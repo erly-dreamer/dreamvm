@@ -608,6 +608,137 @@ async fn accept_surfaces_corrupt_tls_handshake_bytes() {
         matches!(err, TlsDistTokioError::TlsHandshakeIo(_)),
         "expected TLS handshake I/O error, got {err:?}"
     );
+    // The failure must be a TLS protocol rejection, not bare socket I/O:
+    // tokio-rustls stores the rustls error as the io::Error's inner payload.
+    let TlsDistTokioError::TlsHandshakeIo(source) = &err else {
+        unreachable!("matched above");
+    };
+    assert!(
+        source
+            .get_ref()
+            .and_then(|r| r.downcast_ref::<rustls::Error>())
+            .is_some(),
+        "corrupt TLS bytes must carry a rustls::Error, not plain socket I/O; got {source:?}"
+    );
+}
+
+/// The TLS initiator accumulates every missing mandatory flag before
+/// reporting, like the plaintext tokio and blocking adapters.
+///
+/// The scripted TLS acceptor replies `ok`, then sends a `send_challenge`
+/// whose flag set strips two flags outside the OTP-25 expansion set
+/// (`UnlinkId`, `V4Nc`). The shared machine emits one `MissingMandatoryFlag`
+/// event per flag and a terminal `FlagNegotiationFailed`; the initiator must
+/// report the complete set (`dist_util.erl` accumulates all missing flags
+/// before reporting).
+///
+/// Fail-when-reverted: an initiator that returns on the first per-flag event
+/// reports a one-flag set and the assertions below fail.
+#[tokio::test]
+async fn initiator_accumulates_all_missing_mandatory_flags() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // TLS dist frames with Packet4: 4-byte big-endian length prefix.
+    fn frame4(body: &[u8]) -> Vec<u8> {
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    let certs = generate_test_certs();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(certs.server_cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.server_key_der.clone())),
+        )
+        .expect("server tls config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    // These two flags are NOT in the OTP-25 expand_mandatory_25_flag
+    // expansion set, so they are still absent after expansion.
+    let peer_flags = DFlags::default()
+        .clear(DFlag::UnlinkId)
+        .clear(DFlag::V4Nc)
+        .bits();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept tcp");
+        let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+
+        // Drain the initiator's send_name frame.
+        let mut len_buf = [0u8; 4];
+        tls.read_exact(&mut len_buf)
+            .await
+            .expect("read send_name length");
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        let mut frame_body = vec![0u8; frame_len];
+        tls.read_exact(&mut frame_body)
+            .await
+            .expect("read send_name");
+
+        // Reply: status "ok", then a challenge carrying the stripped flags.
+        tls.write_all(&frame4(b"sok")).await.expect("write status");
+        let name = b"server@127.0.0.1";
+        let mut challenge = vec![b'N'];
+        challenge.extend_from_slice(&peer_flags.to_be_bytes());
+        challenge.extend_from_slice(&12345u32.to_be_bytes());
+        challenge.extend_from_slice(&7u32.to_be_bytes());
+        challenge.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        challenge.extend_from_slice(name);
+        tls.write_all(&frame4(&challenge))
+            .await
+            .expect("write challenge");
+
+        // Hold the stream open so the initiator can read both frames.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tls
+    });
+
+    let local_id = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_dist::tokio::tls::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+        alive_resolution: erly_dist::tokio::tls::AliveResolution::Decline,
+        dynamic_name_admission: None,
+    };
+    let err = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .await
+        .expect_err("peer missing mandatory flags must be rejected");
+
+    let missing = match err {
+        TlsDistTokioError::MissingMandatoryFlags { missing } => missing,
+        other => panic!("expected MissingMandatoryFlags, got: {other:?}"),
+    };
+    assert!(
+        missing.bits() & DFlag::UnlinkId.bits() != 0,
+        "UnlinkId must be in the missing set; got missing={:#x}",
+        missing.bits()
+    );
+    assert!(
+        missing.bits() & DFlag::V4Nc.bits() != 0,
+        "V4Nc must be in the missing set; got missing={:#x}",
+        missing.bits()
+    );
+
+    // The scripted peer must have completed its script.
+    let _tls = server_task.await.expect("scripted peer task");
 }
 
 #[tokio::test]

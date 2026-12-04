@@ -249,7 +249,12 @@ impl TlsDistListener {
 
     /// Accept the next incoming TLS connection, waiting at most `timeout`.
     ///
-    /// Returns `Ok(None)` if `timeout` elapses before a connection arrives.
+    /// Returns `Ok(None)` if `timeout` elapses before a fully-established
+    /// connection (the timeout spans socket arrival, the TLS handshake, and
+    /// the dist handshake). A peer that arrives but stalls mid-handshake
+    /// surfaces the typed handshake [`TlsDistTokioError::Timeout`] error
+    /// instead, because the inner future completes with that error before
+    /// the outer bound fires.
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
@@ -379,7 +384,12 @@ impl TlsDistListenerNoEpmd {
 
     /// Accept the next incoming TLS connection, waiting at most `timeout`.
     ///
-    /// Returns `Ok(None)` if `timeout` elapses before a connection arrives.
+    /// Returns `Ok(None)` if `timeout` elapses before a fully-established
+    /// connection (the timeout spans socket arrival, the TLS handshake, and
+    /// the dist handshake). A peer that arrives but stalls mid-handshake
+    /// surfaces the typed handshake [`TlsDistTokioError::Timeout`] error
+    /// instead, because the inner future completes with that error before
+    /// the outer bound fires.
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
@@ -573,6 +583,11 @@ fn validate_accept_options(opts: &TlsAcceptOptions) -> Result<(), TlsDistTokioEr
             reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
         });
     }
+    if opts.max_pending_writes_bytes == 0 {
+        return Err(TlsDistTokioError::InvalidConfig {
+            reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
+        });
+    }
     Ok(())
 }
 
@@ -626,5 +641,32 @@ mod tests {
             connect.validate(),
             Err(TlsDistTokioError::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn tls_options_reject_zero_write_watermark() {
+        let accept = TlsAcceptOptions {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_accept_options(&accept),
+            Err(TlsDistTokioError::InvalidConfig { .. })
+        ));
+
+        let connect = TlsConnectOptions {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            connect.validate(),
+            Err(TlsDistTokioError::InvalidConfig { .. })
+        ));
+
+        let connect = TlsConnectOptions {
+            max_pending_writes_bytes: 1,
+            ..Default::default()
+        };
+        connect.validate().expect("one-byte watermark is valid");
     }
 }

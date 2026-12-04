@@ -279,6 +279,7 @@ impl QuicConnectOptions {
             self.tick_intensity,
             self.backpressure_warn_pct,
             self.backpressure_recover_pct,
+            self.max_pending_writes_bytes,
         )?;
         validate_quic_tls_versions(&self.tls.allowed_versions)?;
         self.transport.validate()
@@ -374,6 +375,7 @@ impl QuicAcceptOptions {
             self.tick_intensity,
             self.backpressure_warn_pct,
             self.backpressure_recover_pct,
+            self.max_pending_writes_bytes,
         )?;
         validate_quic_tls_versions(&self.tls.allowed_versions)?;
         self.transport.validate()
@@ -405,11 +407,17 @@ fn validate_common_timings(
     tick_intensity: u32,
     warn: u8,
     recover: u8,
+    max_pending_writes_bytes: usize,
 ) -> Result<(), QuicDistError> {
     validate_tick_timing(net_ticktime, tick_intensity)?;
     if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
         return Err(QuicDistError::InvalidConfig {
             reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
+        });
+    }
+    if max_pending_writes_bytes == 0 {
+        return Err(QuicDistError::InvalidConfig {
+            reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
         });
     }
     Ok(())
@@ -1356,5 +1364,37 @@ mod config_unit_tests {
                 ConfigError::InvalidPolicy { .. }
             ))
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_reject_zero_write_watermark() {
+        let connect = QuicConnectOptions {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            connect.validate(),
+            Err(QuicDistError::InvalidConfig { .. })
+        ));
+
+        let accept = QuicAcceptOptions {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            accept.validate(),
+            Err(QuicDistError::InvalidConfig { .. })
+        ));
+
+        let connect = QuicConnectOptions {
+            max_pending_writes_bytes: 1,
+            ..Default::default()
+        };
+        connect.validate().expect("one-byte watermark is valid");
     }
 }

@@ -180,6 +180,11 @@ impl ConnectOptions {
                 reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
             });
         }
+        if self.max_pending_writes_bytes == 0 {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
+            });
+        }
         Ok(())
     }
 
@@ -369,6 +374,11 @@ impl AcceptOptions {
                 reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
             });
         }
+        if self.max_pending_writes_bytes == 0 {
+            return Err(DistTokioError::InvalidConfig {
+                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
+            });
+        }
         Ok(())
     }
 }
@@ -376,6 +386,34 @@ impl AcceptOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_reject_zero_write_watermark() {
+        let connect = ConnectOptions {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            connect.validate(),
+            Err(DistTokioError::InvalidConfig { .. })
+        ));
+
+        let accept = AcceptOptions {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            accept.validate(),
+            Err(DistTokioError::InvalidConfig { .. })
+        ));
+
+        // One byte is the supported minimum.
+        let connect = ConnectOptions {
+            max_pending_writes_bytes: 1,
+            ..Default::default()
+        };
+        connect.validate().expect("one-byte watermark is valid");
+    }
 
     #[test]
     fn options_reject_unrepresentable_net_ticktime() {

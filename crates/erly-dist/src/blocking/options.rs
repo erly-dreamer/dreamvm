@@ -133,6 +133,11 @@ impl ConnectOptions {
                 reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
             });
         }
+        if self.tick.max_pending_writes_bytes == 0 {
+            return Err(DistBlockingError::InvalidTickConfig {
+                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
+            });
+        }
         Ok(())
     }
 }
@@ -276,6 +281,11 @@ impl AcceptOptions {
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
             return Err(DistBlockingError::InvalidTickConfig {
                 reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
+            });
+        }
+        if self.tick.max_pending_writes_bytes == 0 {
+            return Err(DistBlockingError::InvalidTickConfig {
+                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
             });
         }
         Ok(())

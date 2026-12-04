@@ -270,6 +270,13 @@ where
     // at lines 1041-1050: updates HSData.this_node / this_creation and passes
     // the updated values to do_setnode. We mirror that here.
     let mut assigned_identity: Option<(NodeName, u32)> = None;
+    // Accumulate per-flag MissingMandatoryFlag events; the terminal
+    // FlagNegotiationFailed event signals when the full set is known.
+    // The shared machine emits one event per named missing flag, then the
+    // terminal diagnostic (or a Closed carrying the full mask when only
+    // unnamed bits are absent) -- report the complete set like the
+    // plaintext tokio and blocking adapters do.
+    let mut missing_flags = DFlags::from_bits(0);
 
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout_at(deadline, stream.read(&mut read_buf))
@@ -307,9 +314,7 @@ where
                     return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(TlsDistTokioError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
@@ -364,10 +369,14 @@ where
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. }
                 | HandshakeEvent::AcceptorUpPending { .. }
                 | HandshakeEvent::WaitPending { .. }
                 | HandshakeEvent::DynamicPeerName { .. } => {}
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(TlsDistTokioError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
             }
         }
     };
@@ -470,6 +479,9 @@ where
 
     // Feed the initial send_name frame.
     let events = handshake.feed_bytes(&full_frame);
+    // Accumulate per-flag MissingMandatoryFlag events; the terminal
+    // FlagNegotiationFailed event signals when the full set is known.
+    let mut missing_flags = DFlags::from_bits(0);
     let mut pending = VecDeque::from(events);
     while let Some(event) = pending.pop_front() {
         match event {
@@ -486,14 +498,16 @@ where
                 return Err(TlsDistTokioError::AuthFailed { stage });
             }
             HandshakeEvent::MissingMandatoryFlag { flag } => {
-                return Err(TlsDistTokioError::MissingMandatoryFlags {
-                    missing: DFlags::from_bits(flag.bits()),
-                });
+                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
             }
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
             }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {}
+            HandshakeEvent::FlagNegotiationFailed { .. } => {
+                return Err(TlsDistTokioError::MissingMandatoryFlags {
+                    missing: missing_flags,
+                });
+            }
             HandshakeEvent::HandshakeComplete { .. } => unreachable!(
                 "HandshakeComplete cannot fire from AwaitingName on the TLS acceptor path"
             ),
@@ -608,17 +622,19 @@ where
                     return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    return Err(TlsDistTokioError::MissingMandatoryFlags {
-                        missing: DFlags::from_bits(flag.bits()),
-                    });
+                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
                 HandshakeEvent::StatusAlive { .. }
                 | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch
-                | HandshakeEvent::CookieEncodingError { .. }
-                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                | HandshakeEvent::CookieEncodingError { .. } => {}
+                HandshakeEvent::FlagNegotiationFailed { .. } => {
+                    return Err(TlsDistTokioError::MissingMandatoryFlags {
+                        missing: missing_flags,
+                    });
+                }
                 // AcceptorUpPending / WaitPending: unreachable on the TLS
                 // acceptor path because run_acceptor_dist_handshake never
                 // calls mark_up_pending, and the sans-io machine gates both
@@ -810,6 +826,9 @@ pub(crate) fn map_close_reason(reason: CloseReason) -> TlsDistTokioError {
         match err.as_ref() {
             DistError::PeerStatusNok => return TlsDistTokioError::PeerStatusNok,
             DistError::PeerStatusNotAllowed => return TlsDistTokioError::PeerStatusNotAllowed,
+            DistError::MandatoryFlagsMissing { missing } => {
+                return TlsDistTokioError::MissingMandatoryFlags { missing: *missing };
+            }
             DistError::ConnectionAliveDeclined => {
                 return TlsDistTokioError::ConnectionAliveDeclined;
             }
