@@ -15,7 +15,7 @@ use dreamvm_core_actor::genserver::{
     outcome_from_sys_reply,
 };
 use dreamvm_core_actor::substrate::{
-    GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnRequest, SubstrateEvent,
+    GenCallEnvelope, GenCallTag, SpawnRequest, SubstrateEvent,
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
