@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId, DedupAdmission,
-    DedupKey,     DurabilityMode, FS_WAL_SHARDS, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer,
-    FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions,
-    GrainResidence, GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore,
-    JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy,
-    PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord,
-    ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind,
-    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, StoreId, build_snapshot_record,
-    filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
+    DedupKey, DurabilityMode, FS_WAL_SHARDS, FaultAction, FaultOp, ForwarderReply,
+    ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError,
+    GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
+    InFlightDedup, InMemoryGrainStore, JournalFilter, JournalRecord, JournalReplayCursor,
+    JournalTurnKind, PartitionPolicy, PassivationOutcome, QuorumLease, ReentrancyGate,
+    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReminderScheduler,
+    RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch,
+    StatelessWorkerPool, StorageError, StoreId, build_snapshot_record, filter_should_journal,
+    reminder_occurrence_id, wake_with_schema_upcast,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::Atom;
@@ -625,9 +626,12 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     // the persisted reminders come back with their deadlines intact.
     let mut sched2 = ReminderScheduler::new();
     let rehydrated = sched2
-        .rehydrate_shard(&store, key.shard_index(FS_WAL_SHARDS), FS_WAL_SHARDS, |_| {
-            epoch1
-        })
+        .rehydrate_shard(
+            &store,
+            key.shard_index(FS_WAL_SHARDS),
+            FS_WAL_SHARDS,
+            |_| epoch1,
+        )
         .expect("rehydrate");
     assert_eq!(rehydrated, 2);
     assert_eq!(sched2.peek_next_due_ms(), Some(300));
@@ -645,7 +649,9 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     assert!(retries.is_empty());
     assert_eq!(due2.len(), 2); // r_once (500) and r_rep (550)
     assert_eq!(
-        due2.iter().map(|d| d.reminder.reminder_id).collect::<Vec<_>>(),
+        due2.iter()
+            .map(|d| d.reminder.reminder_id)
+            .collect::<Vec<_>>(),
         [r_once, r_rep],
         "the second poll returns both reminders in deadline order"
     );
