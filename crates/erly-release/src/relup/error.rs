@@ -179,12 +179,10 @@ impl std::fmt::Display for ToplevelDetail {
 /// Error returned by [`super::print_relup`] and
 /// [`super::print_low_level_instruction`] when the value contains a
 /// [`erly_etf::Term`] variant that cannot be rendered as valid Erlang
-/// source syntax.
-///
-/// The structural-equivalence contract holds for terms composed of atoms,
-/// integers, floats, lists, tuples, and binaries. Exotic variants (Pid,
-/// Port, Reference, Map, BitBinary, Export, NewFun) have no source-level
-/// Erlang literal form and produce this error.
+/// source syntax (Pid, Port, Reference, NewFun, NativeRecord), or a
+/// noncanonical `BigInt` that would silently change variant on re-parse.
+/// Terms read from source (atoms, integers, floats, lists, tuples,
+/// binaries, maps, bitstrings, external funs) print and round-trip.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("term variant cannot be printed as Erlang source: {type_name}")]
 pub struct PrintError {
