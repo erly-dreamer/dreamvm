@@ -170,37 +170,47 @@ fn streaming_corrupted_middle_yields_corruption_then_resumes() {
     // iter_events should yield events, then Corruption, then more events.
     let items: Vec<_> = iter_events(&corrupted).collect();
 
-    let event_count = items
-        .iter()
-        .filter(|i| matches!(i, StreamItem::Event(_)))
-        .count();
-    let corruption_count = items
-        .iter()
-        .filter(|i| matches!(i, StreamItem::Corruption { .. }))
-        .count();
-
-    assert!(
-        event_count > 0,
-        "expected events before the Corruption; got 0"
-    );
-    assert!(
-        corruption_count >= 1,
-        "expected at least one Corruption item in the corrupted stream"
-    );
-
-    // The three Drop frames should appear after the Corruption marker.
+    // The prefix (first third of the fixture) must yield only events,
+    // counted separately from the tail: an all-items count would be
+    // satisfiable by suffix events alone.
     let corruption_pos = items
         .iter()
         .position(|i| matches!(i, StreamItem::Corruption { .. }))
-        .expect("Corruption item not found");
-
-    let after_corruption = &items[corruption_pos + 1..];
-    let drop10_found = after_corruption
-        .iter()
-        .any(|i| matches!(i, StreamItem::Event(FprofEvent::Drop { dropped: 10 })));
+        .expect("expected a Corruption item in the corrupted stream");
+    let prefix = &items[..corruption_pos];
     assert!(
-        drop10_found,
-        "expected Drop(10) event after Corruption; tail: {after_corruption:?}"
+        !prefix.is_empty(),
+        "expected events before the Corruption; got 0"
+    );
+    assert!(
+        prefix
+            .iter()
+            .all(|i| matches!(i, StreamItem::Event(_))),
+        "everything before the Corruption must be an Event; got {prefix:?}"
+    );
+
+    // The recovery suffix is exactly the three Drop frames, in their
+    // written order, with no further errors or corruption.
+    let suffix = &items[corruption_pos + 1..];
+    assert!(matches!(items[corruption_pos], StreamItem::Corruption { .. }));
+    let expected_drops = [10u32, 20, 30];
+    let mut expected_iter = expected_drops.iter();
+    for item in suffix {
+        match (item, expected_iter.next()) {
+            (StreamItem::Event(FprofEvent::Drop { dropped }), Some(expected)) => {
+                assert_eq!(
+                    dropped, expected,
+                    "recovered Drop frames must resume in their written order"
+                );
+            }
+            other => panic!(
+                "expected only the ordered Drop(10/20/30) events after the Corruption, got {other:?}"
+            ),
+        }
+    }
+    assert!(
+        expected_iter.next().is_none(),
+        "all three Drop frames must be recovered; got {suffix:?}"
     );
 }
 

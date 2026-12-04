@@ -133,7 +133,16 @@ fn oracle_matches_every_fixture() {
                 .collect();
 
             for (mfa_str, oracle_count) in &oracle_mod.top_funcs {
-                let our_count = our_by_mfa.get(mfa_str).copied().unwrap_or(0);
+                // Membership first: defaulting a missing MFA to zero
+                // would let an expected function vanish from our parse
+                // and still agree with a zero-count oracle row.
+                let our_count = *our_by_mfa.get(mfa_str).unwrap_or_else(|| {
+                    panic!(
+                        "{fixture} module={} mfa={mfa_str}: expected function missing \
+                         from parsed output (oracle_count={oracle_count})",
+                        oracle_mod.module
+                    )
+                });
                 assert_eq!(
                     our_count, *oracle_count,
                     "{fixture} module={} mfa={mfa_str}: call_count mismatch \

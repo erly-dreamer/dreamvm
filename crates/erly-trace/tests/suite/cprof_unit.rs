@@ -539,16 +539,22 @@ fn hidden_call_count_zero_mod_count() {
 fn analysis_new_round_trips_fields_through_accessors() {
     // The doc on `CprofAnalysis::new` calls it out as the entry point for
     // downstream simulators and test harnesses; pin that contract with a
-    // round-trip test asserting the accessors surface the constructor input.
+    // round-trip test asserting the accessors surface the constructor
+    // input, including the nested per-module totals and function rows.
     let modules = vec![
         make_module("a_mod", 5, &[("a_mod", "foo", 0, 3)]),
         make_module("b_mod", 7, &[("b_mod", "bar", 1, 7)]),
     ];
     let analysis = CprofAnalysis::new(42, modules.clone());
     assert_eq!(analysis.total_call_count(), 42);
-    assert_eq!(analysis.modules().len(), 2);
-    assert_eq!(analysis.modules()[0].module.as_str(), "a_mod");
-    assert_eq!(analysis.modules()[1].module.as_str(), "b_mod");
+
+    let out = analysis.modules();
+    assert_eq!(out.len(), modules.len());
+    for (expected, actual) in modules.iter().zip(out) {
+        assert_eq!(actual.module, expected.module);
+        assert_eq!(actual.mod_call_count, expected.mod_call_count);
+        assert_eq!(actual.functions, expected.functions);
+    }
 }
 
 #[test]

@@ -514,54 +514,50 @@ fn exception_throw_fixture_analysis_runs_without_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 4 (F-0004): Double init_cnt decrement in [_ | _] multi-level catch-all
-// with CP defined (fprof.erl:2688-2696).
+// Multi-level catch-all with defined CP after the init budget is spent
+// (fprof.erl:2688-2696).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn trace_call_multilevel_catchall_with_cp_decrements_init_cnt_twice() {
+fn trace_call_multilevel_catchall_with_unknown_cp_pins_catchall_outcome() {
     // Reproduce the [_ | _] multi-level catch-all (fprof.erl:2676-2696)
-    // branch with CP defined.  OTP calls init_log twice in this branch
-    // (once for CP at line 2689, once for Func at line 2691), so
-    // init_cnt must be decremented by 2 rather than 1.
+    // branch with CP defined and CP not in the stack at all: OTP calls
+    // init_log twice in this branch (once for CP at line 2689, once for
+    // Func at line 2691), so trace_call decrements init_cnt a second
+    // time inline (analysis.rs, the `proc_init_cnt` arm inside the
+    // catch-all).
     //
-    // The observable effect: if init_cnt starts at 2 and is decremented
-    // twice in one call, it reaches 0.  If decremented only once (bug),
-    // it reaches 1 and the init_cnt=1 arm might fire on the NEXT call,
-    // causing incorrect timestamp selection.
-    //
-    // We construct a sequence that puts the process in the multi-level
-    // catch-all state and verify that the subsequent call does NOT trigger
-    // the init_cnt=1 arm (i.e., init_cnt is already 0).
+    // That second decrement is counter-neutral in every reachable
+    // sequence: init_log runs once per call (fprof.erl:3004-3005), a
+    // spawned process starts with init_cnt=2, and building a multi-level
+    // stack takes at least two calls -- so by the time the catch-all
+    // arm can run, the budget is already at 0 and the guard `*n > 0`
+    // makes the second decrement (and any hypothetical omission of it)
+    // unobservable. This test therefore pins the arm's observable stack
+    // outcome instead: the unknown CP is introduced via a shove on the
+    // current level, the callee is pushed as a new top level, and the
+    // spawned-first-call arm (init_cnt==1, single level matching the
+    // callee) must NOT fire.
     //
     // Setup:
     //   Spawned(p2) -> init_cnt=2 for p2.
-    //   In(p2, w:r, T=10) -> stack=[[{w:r,10}]], init_cnt still 2.
-    //   Call(p2, w:r, None, T=20) -> init_cnt=2 arm fires (decrement to 1),
-    //     stack=[[{w:r,10}]].  (The spawned-process first-call arm.)
-    //   Call(p2, foo, cp=ext, T=30):
-    //     Stack is [[{w:r,10}]], single level, CP=ext not at front.
-    //     Single-level catch-all (fprof.erl:2665-2675): insert ext as second
-    //     level, then shove foo. init_cnt=1 -> decremented to 0 here.
-    //   Call(p2, bar, cp=w:r, T=40):
-    //     Stack is [[{foo,30},{w:r,10}],[{ext,10}]], multi-level, CP=w:r
-    //     is in the level 0 tail (not at front). CP not at front or second
-    //     level front.  Falls into multi-level catch-all. CP=w:r IS in the
-    //     stack (in the tail of level 0), so cp_in_stack=true -> shove only.
-    //     init_cnt=0 -> decrement clamps at 0 (no change).
-    //
-    // Actually for the double-decrement test, we need the specific sub-branch
-    // where CP is NOT in the stack at all (the `else if let Some(cp_entry) = &cp`
-    // arm).  Build a 3-level stack and a new call with an unknown CP.
-    //
-    // Simpler sequence: call ext with CP=unknown on a 2-level stack.
+    //   In(p2, w, T=5) -> stack=[[{w,5}]], init_cnt still 2.
+    //   Call(p2, w, None, T=10) -> general decrement 2->1; spawned
+    //     first-call arm fires, stack=[[{w,5}]].
+    //   Call(p2, foo, cp=ext, T=20) -> general decrement 1->0;
+    //     single-level catch-all (fprof.erl:2665-2675) inserts ext as
+    //     the second level, then shoves foo.
+    //   Call(p2, w, cp=baz, T=30) -> general decrement no-op;
+    //     multi-level catch-all with unknown CP: shove baz onto level 0,
+    //     push w as a new top level (this branch carries the inert
+    //     second decrement).
 
     let w = mfa("worker", "w", 0);
     let foo = mfa("m", "foo", 0);
     let ext = mfa("m", "ext", 0);
+    let baz = mfa("m", "baz", 0);
     let p2 = pid2();
 
-    // Set up a 2-level stack by calling two levels normally.
     let events = vec![
         // Spawned -> init_cnt=2 for p2.
         FprofEvent::Spawned {
@@ -579,12 +575,10 @@ fn trace_call_multilevel_catchall_with_cp_decrements_init_cnt_twice() {
         // insert ext as second level, shove foo). Decrements init_cnt 1->0.
         call_pid(p2.clone(), foo.clone(), Some(ext.clone()), 20),
         // Now: stack=[[{foo,20},{w,5}],[{ext,5}]], init_cnt=0.
-        // Call(w, cp=baz) where baz is not in stack: multi-level catch-all,
-        // CP not in stack -> double decrement branch. init_cnt=0, no change.
-        // We verify: this call does NOT trigger init_cnt=1 arm
-        // (w IS in the stack level 0 tail, but CP=baz is not).
-        // Because init_cnt is already 0, the init_cnt=1 arm can't fire.
-        call_pid(p2.clone(), w.clone(), Some(mfa("m", "baz", 0)), 30),
+        // Call(w, cp=baz) where baz is not in the stack: multi-level
+        // catch-all, CP not in stack -> shove baz, push w. The inline
+        // second decrement fires here with init_cnt=0 (no change).
+        call_pid(p2.clone(), w.clone(), Some(baz.clone()), 30),
         return_to_pid(p2.clone(), Some(foo.clone()), 40),
         return_to_pid(p2.clone(), None, 50),
     ];
@@ -592,14 +586,19 @@ fn trace_call_multilevel_catchall_with_cp_decrements_init_cnt_twice() {
     let analysis = FprofAnalysis::compute(&events)
         .expect("well-formed trace events must not produce inconsistent state");
 
-    // Verify that w appeared in the analysis. If init_cnt was decremented
-    // correctly (twice in the catch-all), w's second appearance is a normal
-    // stack shove. If init_cnt was wrong (only once), the init_cnt=1 arm
-    // would fire incorrectly, producing different timing attribution.
-    let w_t = analysis.mfa(&w);
-    assert!(w_t.is_some(), "worker:w/0 must appear in analysis");
-    // w:r was called: cnt must be at least 1.
-    assert!(w_t.unwrap().cnt >= 1, "worker:w/0 cnt must be at least 1");
+    // Exact call counts pin the branch routing: w was pushed twice
+    // (spawned arm + catch-all push), foo once (catch-all shove), baz
+    // once (the unknown-CP introduction). Had the spawned arm wrongly
+    // fired again on the last call, the stack would have been rebuilt
+    // from the FirstInTS entry and the subsequent unwind attribution
+    // below would drift from these pinned values.
+    assert_eq!(analysis.mfa(&w).expect("w in analysis").cnt, 2);
+    assert_eq!(analysis.mfa(&foo).expect("foo in analysis").cnt, 1);
+    assert_eq!(analysis.mfa(&baz).expect("baz in analysis").cnt, 1);
+    // ext is introduced without a call event, so it never earns a cnt.
+    if let Some(ext_t) = analysis.mfa(&ext) {
+        assert_eq!(ext_t.cnt, 0, "introduced CP carries no call count");
+    }
 }
 
 // ---------------------------------------------------------------------------
