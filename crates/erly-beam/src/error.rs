@@ -21,11 +21,15 @@ pub enum BeamError {
     /// did not match.
     InvalidMagic,
     /// The form-size header named more bytes than the input
-    /// contained. The IFF form length is authoritative; the parser
-    /// slices to the declared form end and silently ignores trailing
-    /// bytes past it, matching `beam_lib`'s behaviour (some toolchains
-    /// pad beyond the declared form end). This variant is returned when
-    /// `declared` exceeds `actual`, i.e. the file is genuinely truncated.
+    /// contained. The IFF form length is authoritative for this
+    /// parser: it bounds the form at the declared end and silently
+    /// ignores trailing bytes past it (some toolchains pad beyond the
+    /// declared form end). This variant is returned when the declared
+    /// size plus the 8-byte `FOR1`+size header exceeds `actual`, i.e.
+    /// the file is genuinely truncated. OTP `beam_lib` by contrast
+    /// binds the header size without using it and scans chunk
+    /// positions to end of file, so the declared-end bound is a local
+    /// admission policy, not a `beam_lib` behaviour.
     BadFormSize {
         /// Bytes the form-size header named (excludes the FOR1+size
         /// pair itself per IFF convention).
@@ -92,10 +96,14 @@ pub enum BeamError {
         /// Underlying ETF decoder error.
         source: erly_etf::DecodeError,
     },
-    /// `flate2` decompression of a compressed payload (today, only
-    /// `LitT` from OTP <= 27) failed. The underlying `io::Error`
-    /// from the `ZlibDecoder` is preserved as the error source via
-    /// `Arc` so the enum remains `Clone` (`io::Error` is not `Clone`).
+    /// `flate2` decompression of a compressed payload failed: the
+    /// `LitT` uncompressed-literal table (OTP <= 27, `chunk` is
+    /// `LitT`), or a gzip-wrapped full `.beam` stream (`0x1f 0x8b`;
+    /// `chunk` is then `BEAM`). Both require the `deflate` feature;
+    /// without it the gzip path returns this variant with an
+    /// `Unsupported` error. The underlying `io::Error` from the
+    /// decompressor is preserved as the error source via `Arc` so the
+    /// enum remains `Clone` (`io::Error` is not `Clone`).
     Decompress {
         /// Chunk id whose payload could not be decompressed.
         chunk: [u8; 4],
@@ -162,6 +170,14 @@ pub enum EncodeError {
         /// The 4-byte id of the missing mandatory chunk.
         id: crate::iff::ChunkId,
     },
+    /// A chunk carried a 4-byte id outside the printable ASCII range
+    /// the reader accepts (`crate::ParsedBeam::parse` rejects such ids
+    /// with [`BeamError::NonAsciiChunkId`]); emitting it would produce
+    /// a file this crate's own reader refuses.
+    NonAsciiChunkId {
+        /// Index of the offending chunk in the encoded chunk list.
+        index: usize,
+    },
 }
 
 impl fmt::Display for BeamError {
@@ -177,7 +193,8 @@ impl fmt::Display for BeamError {
             Self::BadFormSize { declared, actual } => {
                 write!(
                     f,
-                    "form size {declared} exceeds actual input length {actual}"
+                    "form needs {} bytes (8-byte IFF header plus declared form size {declared}) but input has {actual} bytes",
+                    declared.saturating_add(8),
                 )
             }
             Self::NonAsciiChunkId { offset } => {
@@ -287,6 +304,9 @@ impl fmt::Display for EncodeError {
                     "mandatory chunk {:?} missing -- beam_lib will reject this file",
                     String::from_utf8_lossy(id)
                 )
+            }
+            Self::NonAsciiChunkId { index } => {
+                write!(f, "chunk at index {index} carries a non-ASCII chunk id")
             }
         }
     }

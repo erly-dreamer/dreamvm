@@ -353,9 +353,15 @@ pub fn stamp_spec_verified(
 
     let encoded_attr = encode_with_prefix(&etf_proper_list(pairs));
     let mut chunks = parsed.to_chunks();
-    if let Some(attr_chunk) = chunks.iter_mut().find(|c| c.id == *b"Attr") {
-        attr_chunk.data = encoded_attr;
-    } else if verified {
+    // Update every Attr occurrence: the tooling reader (first occurrence)
+    // and the executable index (final occurrence) then observe the same
+    // stamped value even on a malformed file that repeats the chunk.
+    let mut saw_attr = false;
+    for chunk in chunks.iter_mut().filter(|chunk| chunk.id == *b"Attr") {
+        chunk.data = encoded_attr.clone();
+        saw_attr = true;
+    }
+    if !saw_attr && verified {
         let insert_pos = chunks
             .iter()
             .position(|c| c.id == *b"CInf")

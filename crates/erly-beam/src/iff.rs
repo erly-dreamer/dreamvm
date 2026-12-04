@@ -649,9 +649,20 @@ impl<'a> ParsedBeam<'a> {
     /// Decoded OTP 28/29 `"DbgB"` (`+beam_debug_info`) chunk, or `None` if absent.
     ///
     /// Returns `Some(Ok(None))` when `"DbgB"` is present with an unsupported
-    /// future version word or zero items (matching `beam_file.c`).
+    /// future version word or zero items (matching `beam_file.c`). The chunk
+    /// header is classified first, so those outcomes never surface an
+    /// unrelated `LitT` decode error.
     pub fn dbgb(&self) -> Option<Result<Option<crate::dbgb::BeamDebugInfo>, BeamError>> {
         let raw = self.chunk(b"DbgB")?;
+
+        if raw.data.is_empty() {
+            // OTP gates every optional chunk on `size > 0`: an empty
+            // `"DbgB"` is absent debug information.
+            return None;
+        }
+        if crate::dbgb::dbgb_header_decides_without_operands(raw.data) {
+            return Some(Ok(None));
+        }
         let literals = match self.literals() {
             Some(Ok(lits)) => lits,
             Some(Err(err)) => return Some(Err(err)),
@@ -682,13 +693,16 @@ impl<'a> ParsedBeam<'a> {
     /// is preserved from the original.
     ///
     /// Returns [`EncodeError::FormSizeOverflow`],
-    /// [`EncodeError::ChunkSizeOverflow`], or
-    /// [`EncodeError::MandatoryChunkMissing`] if the total form size or any
-    /// individual chunk payload exceeds the 4 GiB `u32::MAX` IFF limit, or
+    /// [`EncodeError::ChunkSizeOverflow`],
+    /// [`EncodeError::MandatoryChunkMissing`], or
+    /// [`EncodeError::NonAsciiChunkId`] if the total form size or any
+    /// individual chunk payload exceeds the 4 GiB `u32::MAX` IFF limit,
     /// if any of the OTP-mandatory chunks (`Code`, `ExpT`, `ImpT`, `StrT`)
-    /// are absent. These conditions cannot arise for a `ParsedBeam` obtained
-    /// via `parse()` (which enforces them at parse time), but may arise for
-    /// `ParsedBeam` values constructed by other means.
+    /// are absent, or if a chunk id is outside the printable ASCII range
+    /// the reader accepts. These conditions cannot arise for a
+    /// `ParsedBeam` obtained via `parse()` (which enforces them at parse
+    /// time), but may arise for `ParsedBeam` values constructed by other
+    /// means.
     ///
     /// Round-trip property: `parse(bytes).encode()? == bytes` for any
     /// fixture whose original emitter zeroed the pad bytes (every
@@ -776,10 +790,10 @@ fn chunk_data_end(
 /// caller decodes and re-encodes ETF-bearing chunks through `erly-etf`), then
 /// re-emit with this function. Unchanged chunks round-trip verbatim.
 ///
-/// The same OTP-mandatory chunk gate (`Code`, `ExpT`, `ImpT`, `StrT`) and the
-/// same 4 GiB overflow checks apply as [`ParsedBeam::encode`]; they surface as
-/// the same [`EncodeError`] variants. Modified files are not expected to
-/// byte-match the original.
+/// The same OTP-mandatory chunk gate (`Code`, `ExpT`, `ImpT`, `StrT`), the
+/// printable-ASCII chunk-id check, and the same 4 GiB overflow checks apply
+/// as [`ParsedBeam::encode`]; they surface as the same [`EncodeError`]
+/// variants. Modified files are not expected to byte-match the original.
 pub fn encode_chunks(chunks: &[Chunk]) -> Result<Vec<u8>, EncodeError> {
     encode_inner(chunks)
 }
@@ -794,9 +808,21 @@ fn encode_inner<C: BeamChunk>(chunks: &[C]) -> Result<Vec<u8>, EncodeError> {
         (4 - n % 4) % 4
     }
 
+    // Chunk ids must satisfy the same printable-ASCII contract the
+    // reader enforces, so encode output and parse admission agree.
+    // Checked first: a corrupted id can also hide a mandatory chunk.
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.id().iter().any(|&b| !(b' '..=b'~').contains(&b)) {
+            return Err(EncodeError::NonAsciiChunkId { index });
+        }
+    }
+
     // Validate mandatory chunks before allocating anything. OTP
     // `beam_lib:mandatory_chunks/0` (`lib/stdlib/src/beam_lib.erl:1391-1392`)
     // names these four; a BEAM missing any of them is rejected on load.
+    // Note `beam_lib` does not list an atom chunk as mandatory, but every
+    // reader (including [`ParsedBeam::parse`]) requires an `AtU8`/`Atom`
+    // table, so an encoded image without one parses nowhere.
     for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
         if !chunks.iter().any(|c| c.id() == *required) {
             return Err(EncodeError::MandatoryChunkMissing { id: *required });

@@ -24,13 +24,6 @@ fn be_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-/// Read a big-endian `u16` at `bytes[offset..offset+2]`. Caller
-/// must length-guard.
-#[inline]
-fn be_u16(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
-}
-
 /// One entry in the `ExpT` (export table) chunk.
 ///
 /// Note: `erly_etf` has its own `Export` type representing an
@@ -74,10 +67,13 @@ pub struct Local {
 /// The BEAM `Line` chunk numbers files 0-based over the conceptual
 /// array `[primary-source | Fnames]` (see `beam_disasm`'s
 /// `array:from_list([Source] ++ Fnames)`). Index 0 is the module's own
-/// source file, whose name lives in the `CInf` chunk (the `source`
-/// compile-info key), *not* in the `Line` chunk, so it cannot be
-/// named from `Line` bytes alone. Indices 1.. name the extra files in
-/// [`LineTable::files`] (e.g. `-include`d headers, `-file` directives).
+/// source file. The `Line` chunk carries no name for it; consumers
+/// derive it from module metadata -- commonly the `CInf` chunk's
+/// `source` compile-info key, while OTP's loader falls back to a name
+/// built from the module atom (`<module>.erl`,
+/// `erts/emulator/beam/beam_file.c`). Indices 1.. name the extra files
+/// in [`LineTable::files`] (e.g. `-include`d headers, `-file`
+/// directives).
 ///
 /// This is why the type is a sum rather than a bare index: an ordinary
 /// single-file module's lines all reference index 0, emitted on the
@@ -85,8 +81,10 @@ pub struct Local {
 /// 0 after visiting another, as `tag_a(0)`). Both are well-formed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineFile {
-    /// Wire index 0: the module's primary source. Resolve the name via
-    /// the `CInf` chunk's `source` key (`compile_info`).
+    /// Wire index 0: the module's primary source. The `Line` chunk
+    /// carries no name for it; resolve it from module metadata such as
+    /// the `CInf` chunk's `source` key (`compile_info`), falling back to
+    /// a module-derived name the way OTP's loader does.
     Source,
     /// Wire index 1..: the 0-based index into [`LineTable::files`]
     /// (wire index minus one).
@@ -478,39 +476,13 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
                         num_fnames: num_fnames as u32,
                     });
                 }
+                // OTP's `parse_line_chunk` updates the file state and
+                // continues: a marker consumes no line item, so two
+                // consecutive markers are well-formed and the last one
+                // applies to the following items.
                 current_wire_file = wire_fname;
                 pos = next_pos;
-
-                // Consume the required following TAG_I.
-                let (tag2, value2, next_pos2) = decode_beam_tag_value(data, pos).ok_or_else(
-                    || BeamError::UnexpectedTermShape {
-                        chunk: *b"Line",
-                        detail: format!(
-                            "Line stream: tag_a at offset {pos} with no following tag_i (stream truncated)"
-                        ),
-                    },
-                )?;
-                if tag2 != TAG_I {
-                    return Err(BeamError::UnexpectedTermShape {
-                        chunk: *b"Line",
-                        detail: format!(
-                            "Line stream: expected tag_i after tag_a, got tag {tag2} at offset {pos}"
-                        ),
-                    });
-                }
-                if value2 > u32::MAX as u64 {
-                    return Err(BeamError::UnexpectedTermShape {
-                        chunk: *b"Line",
-                        detail: format!(
-                            "Line stream: tag_i value {value2} after tag_a at offset {pos} exceeds u32::MAX"
-                        ),
-                    });
-                }
-                entries.push(LineEntry {
-                    file: line_file(current_wire_file),
-                    line: value2 as u32,
-                });
-                pos = next_pos2;
+                continue;
             }
             TAG_I => {
                 if value > u32::MAX as u64 {
@@ -565,7 +537,20 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
                 ),
             });
         }
-        let name_len = be_u16(data, pos) as usize;
+        // OTP reads the name length as a *signed* 16-bit word and rejects
+        // negative values (`beamreader_read_i16` + `name_length >= 0`,
+        // `beam_file.c`); mirror that domain rather than admitting the
+        // high half as huge positive lengths.
+        let name_len_raw = i16::from_be_bytes([data[pos], data[pos + 1]]);
+        if name_len_raw < 0 {
+            return Err(BeamError::UnexpectedTermShape {
+                chunk: *b"Line",
+                detail: format!(
+                    "Line fnames: negative name length {name_len_raw} for fname {i} at offset {pos}"
+                ),
+            });
+        }
+        let name_len = name_len_raw as usize;
         pos += 2;
 
         let name_end = pos

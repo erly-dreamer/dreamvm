@@ -1,9 +1,13 @@
 //! OTP 28/29 `"DbgB"` BEAM debug-information chunk decoder (`+beam_debug_info`).
 //!
-//! Layout (`beam_asm` / `beam_bif_load.c`):
+//! Wire layout (`lib/compiler/src/beam_asm.erl` writes it;
+//! `erts/emulator/beam/beam_file.c` reads it):
 //! - Three big-endian `u32` header words: `version` (`1`; other versions return
-//!   `Ok(None)` per OTP convention), `count` (number of debug items), and
-//!   `total_num_terms`.
+//!   `Ok(None)` per OTP convention), `count` (number of frame-size records,
+//!   i.e. debug items), and `total_num_terms` (total extra operands across
+//!   the non-frame records -- each non-frame record's operand count is
+//!   subtracted from it, while each frame record subtracts one from
+//!   `count`).
 //! - A stream of compact-encoded `call/2` (opcode `4`) entries:
 //!   - `entry_type == 0`: frame size (`none`, `entry`, or non-negative word count).
 //!   - `entry_type == 1`: active variable mappings (`Name -> X | Y | Value`).
@@ -145,7 +149,7 @@ pub enum DebugInfoChunkError {
     LiteralOutOfRange(u64),
     /// An operand carried an unexpected tag byte.
     UnexpectedTag {
-        /// Raw tag value encountered.
+        /// Low tag bits (`byte & 0b111`) of the unexpected tag byte.
         tag: u8,
         /// Byte offset in the chunk.
         offset: usize,
@@ -193,13 +197,24 @@ impl std::error::Error for DebugInfoChunkError {}
 
 /// Decode a `"DbgB"` chunk into [`BeamDebugInfo`].
 ///
+/// Records are consumed until both header counters reach zero (each
+/// frame-size record decrements `count`; each non-frame record's
+/// operand count decrements `total_num_terms`). Bytes remaining after
+/// both counters are exhausted are ignored and never surfaced.
+///
 /// Returns `Ok(None)` if the chunk version is not `1` (ignored per OTP
-/// `beam_file.c` forward-compatibility convention) or contains zero items.
+/// `beam_file.c` forward-compatibility convention), if it contains zero
+/// items, or if it is empty (OTP treats an empty debug chunk as absent).
 pub fn decode_dbgb_chunk(
     bytes: &[u8],
     atoms: &[Atom],
     literals: &[Term],
 ) -> Result<Option<BeamDebugInfo>, DebugInfoChunkError> {
+    if bytes.is_empty() {
+        // OTP gates every optional chunk on `size > 0`, so an empty
+        // `"DbgB"` is absent debug information, not a malformed table.
+        return Ok(None);
+    }
     if bytes.len() < 4 {
         return Err(DebugInfoChunkError::Truncated(bytes.len()));
     }
@@ -212,8 +227,11 @@ pub fn decode_dbgb_chunk(
     }
     let count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let total_num_terms = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if count > i32::MAX as u32 || total_num_terms > i32::MAX as u32 {
+    if count > i32::MAX as u32 {
         return Err(DebugInfoChunkError::IntegerOutOfRange(4));
+    }
+    if total_num_terms > i32::MAX as u32 {
+        return Err(DebugInfoChunkError::IntegerOutOfRange(8));
     }
 
     let mut cursor = Cursor {
@@ -241,9 +259,12 @@ pub fn decode_dbgb_chunk(
             });
         }
 
+        let entry_type_offset = cursor.pos;
         let entry_type_u = cursor.decode_nested_u()?;
         if entry_type_u > i32::MAX as u64 {
-            return Err(DebugInfoChunkError::IntegerOutOfRange(cursor.pos + 12));
+            return Err(DebugInfoChunkError::IntegerOutOfRange(
+                entry_type_offset + 12,
+            ));
         }
         let entry_type = entry_type_u as usize;
 
@@ -318,6 +339,26 @@ pub fn decode_dbgb_chunk(
 enum Magnitude<'a> {
     Word(u64),
     Bytes(&'a [u8]),
+}
+
+/// Whether the chunk header alone selects an outcome that needs no
+/// operand decoding: an unsupported version word, or version 1 with both
+/// counters zero (an empty table). Callers that decode literal tables as
+/// a side input can check this first and skip that unrelated work.
+pub(crate) fn dbgb_header_decides_without_operands(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let version = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if version != DEBUG_CHUNK_VERSION {
+        return true;
+    }
+    if bytes.len() < 12 {
+        return false;
+    }
+    let count = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let total_num_terms = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    count == 0 && total_num_terms == 0
 }
 
 fn unsigned_word(bytes: &[u8]) -> Option<u64> {
@@ -479,9 +520,15 @@ impl<'a> Cursor<'a> {
                 offset: start + 12,
             });
         }
-        // A nested unsigned word with `(b & 0x18) == 0x18` and `b >> 5 == 7`
-        // encodes at least 9 magnitude bytes, which cannot fit in `u64`.
-        // Rejecting it here avoids recursive `read_magnitude -> decode_nested_u`.
+        // A nested unsigned word in the `n == 7` extended-length form
+        // (both mode bits set, `b >> 5 == 7`) declares a magnitude of at
+        // least 9 bytes. `decode_u_magnitude` accepts at most 8 magnitude
+        // bytes (a `u64`), so this form can never succeed; rejecting it
+        // here also breaks the recursive
+        // `read_magnitude -> decode_nested_u -> decode_u_magnitude` cycle.
+        if (b & 0x18) == 0x18 && (b >> 5) == 7 {
+            return Err(DebugInfoChunkError::IntegerOutOfRange(start + 12));
+        }
         if (b & 0x18) == 0x18 && (b >> 5) == 7 {
             return Err(DebugInfoChunkError::IntegerOutOfRange(start + 12));
         }
@@ -597,6 +644,11 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Maximum register index OTP's loader admits (`MAX_REG`,
+    /// `erts/emulator/beam/beam_load.h`); the structural executable reader
+    /// applies the same bound.
+    const MAX_REG: u64 = 1024;
+
     fn decode_var_value(&mut self) -> Result<BeamVarValue, DebugInfoChunkError> {
         let start = self.pos;
         let b = self.next_byte()?;
@@ -621,14 +673,14 @@ impl<'a> Cursor<'a> {
             }
             3 => {
                 let reg = self.decode_u_magnitude(b)?;
-                if reg > i32::MAX as u64 {
+                if reg >= Self::MAX_REG {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
                 }
                 Ok(BeamVarValue::X(reg as u32))
             }
             4 => {
                 let reg = self.decode_u_magnitude(b)?;
-                if reg > i32::MAX as u64 {
+                if reg >= Self::MAX_REG {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
                 }
                 Ok(BeamVarValue::Y(reg as u32))
@@ -651,9 +703,14 @@ impl<'a> Cursor<'a> {
                     let inner_b = self.next_byte()?;
                     let inner_tag = inner_b & 0b111;
                     let reg = self.decode_u_magnitude(inner_b)?;
-                    if reg > i32::MAX as u64 {
+                    if reg >= Self::MAX_REG {
                         return Err(DebugInfoChunkError::Malformed(inner_start + 12));
                     }
+                    // The type index names an entry in the module's `Type`
+                    // chunk, which this standalone decoder does not receive
+                    // (no `Type` table is passed in), so it is consumed and
+                    // discarded here; the executable structural reader
+                    // validates it against the table before materialization.
                     let _type_idx = self.decode_nested_u()?;
                     match inner_tag {
                         3 => Ok(BeamVarValue::X(reg as u32)),
@@ -771,6 +828,12 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Consume one operand of any tag without materializing it, walking
+    /// the same extents the structural debug reader does: `z=0` carries
+    /// an 8-byte float, `z=2` a nested unsigned register index, `z=3` a
+    /// count of kind/value pairs, `z=1` an argument list, `z=4` a nested
+    /// unsigned literal index, and `z=5` an inner register operand
+    /// followed by a nested unsigned type index.
     fn skip_operand(&mut self) -> Result<(), DebugInfoChunkError> {
         let mut pending: usize = 1;
         let mut trailing_nested_u: Vec<usize> = Vec::new();
@@ -784,6 +847,10 @@ impl<'a> Cursor<'a> {
                         let _ = self.read_magnitude(b)?;
                     }
                     7 => match b >> 4 {
+                        0 => {
+                            // z=0: legacy IEEE-754 float payload.
+                            let _ = self.take(8)?;
+                        }
                         1 => {
                             let count = usize::try_from(self.decode_nested_u()?)
                                 .map_err(|_| DebugInfoChunkError::Malformed(self.pos + 12))?;
@@ -791,10 +858,27 @@ impl<'a> Cursor<'a> {
                                 .checked_add(count)
                                 .ok_or(DebugInfoChunkError::Malformed(self.pos + 12))?;
                         }
+                        2 => {
+                            // z=2: floating-point register (nested u).
+                            let _ = self.decode_nested_u()?;
+                        }
+                        3 => {
+                            // z=3: allocation list -- a nested-u pair count,
+                            // then that many (kind, count) nested-u pairs.
+                            let count = usize::try_from(self.decode_nested_u()?)
+                                .map_err(|_| DebugInfoChunkError::Malformed(self.pos + 12))?;
+                            for _ in 0..count {
+                                let _ = self.decode_nested_u()?;
+                                let _ = self.decode_nested_u()?;
+                            }
+                        }
                         4 => {
                             let _ = self.decode_nested_u()?;
                         }
                         5 => {
+                            // z=5: type-annotated register -- the inner
+                            // register operand, then a nested-u type index
+                            // consumed after the pending operand run.
                             trailing_nested_u.push(pending);
                             pending = 1;
                         }
@@ -832,7 +916,9 @@ pub struct DebugInfoEntry {
 /// Materialize `code:get_debug_info/1` entries (`code_get_debug_info_1` in
 /// `beam_bif_load.c`) for items referenced by an instrumented `debug_line`
 /// instruction. `item_lines[i]` supplies item `i`'s 1-based line, or `None`
-/// if unreferenced.
+/// if unreferenced. An item whose index lies past the end of `item_lines`
+/// is omitted from the result, so a shorter slot slice projects a prefix
+/// of the items.
 #[must_use]
 pub fn debug_info_entries(info: &BeamDebugInfo, item_lines: &[Option<u32>]) -> Vec<DebugInfoEntry> {
     info.items

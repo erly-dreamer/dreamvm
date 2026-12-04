@@ -4,7 +4,10 @@
 //! `build_beam` helper, and asserts the specific error variant via pattern
 //! matching. One per error path; mirrors the erly-etf decode_unit.rs style.
 
-use erly_beam::{AtomEncoding, BeamError, DebugInfo, LineFile, ParsedBeam};
+use erly_beam::{
+    AtomEncoding, BeamError, Chunk, DebugInfo, EncodeError, LineEntry, LineFile, ParsedBeam,
+    encode_chunks,
+};
 
 // ---------------------------------------------------------------------------
 // BEAM builder helper
@@ -1572,6 +1575,75 @@ fn parse_line_dangling_tag_a() {
 }
 
 #[test]
+fn parse_line_consecutive_tag_a_updates_state() {
+    // OTP's `parse_line_chunk` updates the file state on each tag_a and
+    // advances the item count only on tag_i, so two consecutive markers
+    // are well-formed and the last one applies to the following items.
+    // Hand-built stream: tag_a(1), tag_a(0), tag_i(5), tag_i(6); both
+    // lines land in the module's own source.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&2u32.to_be_bytes()); // num_lines = 2
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
+    payload.extend(encode_tag_byte(2 /* tag_a */, 1));
+    payload.extend(encode_tag_byte(2 /* tag_a */, 0));
+    payload.extend(encode_tag_byte(1 /* tag_i */, 5));
+    payload.extend(encode_tag_byte(1 /* tag_i */, 6));
+    let name = b"x.erl";
+    payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    payload.extend_from_slice(name);
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+    assert_eq!(table.entries.len(), 2);
+    assert_eq!(
+        table.entries[0],
+        LineEntry {
+            file: LineFile::Source,
+            line: 5
+        }
+    );
+    assert_eq!(
+        table.entries[1],
+        LineEntry {
+            file: LineFile::Source,
+            line: 6
+        }
+    );
+}
+
+#[test]
+fn parse_line_negative_fname_length_rejected() {
+    // OTP reads each fname length as a *signed* 16-bit word and refuses
+    // negatives (`beamreader_read_i16` + `name_length >= 0`). A length
+    // of 0xFFFF (-1) must be rejected even though enough name bytes
+    // follow for an unsigned reader to admit it.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_lines = 0
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
+    payload.extend_from_slice(&0xFFFFu16.to_be_bytes()); // Len = -1 as i16
+    payload.extend_from_slice(b"abcde"); // bytes an unsigned reader would consume
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for a negative fname length");
+    };
+    assert_eq!(&chunk, b"Line");
+    assert!(detail.contains("negative name length"), "got: {detail}");
+}
+
+#[test]
 fn parse_line_unknown_tag() {
     // Stream contains a tag value that is not tag_u(0), tag_i(1), or tag_a(2).
     // Tag 3 is unknown in the line-item context.
@@ -2236,4 +2308,130 @@ fn executable_form_rejects_unsigned_high_bit_size() {
     assert!(
         matches!(ParsedBeam::parse_executable(&bytes), Err(BeamError::BadFormSize { declared, .. }) if declared == u32::MAX as usize)
     );
+}
+
+#[test]
+fn encode_chunks_rejects_non_ascii_chunk_id() {
+    // The reader refuses non-printable chunk ids; the writer must apply
+    // the same contract rather than emitting an image nothing can parse.
+    let chunks = vec![
+        Chunk {
+            id: *b"Co\xFFe",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"ExpT",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"ImpT",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"StrT",
+            data: Vec::new(),
+        },
+    ];
+    let err = encode_chunks(&chunks).expect_err("non-ASCII chunk id must be rejected");
+    assert!(
+        matches!(err, EncodeError::NonAsciiChunkId { index: 0 }),
+        "expected NonAsciiChunkId {{ index: 0 }}, got: {err}"
+    );
+}
+
+#[test]
+fn dbgb_accessor_classifies_header_before_literals() {
+    // A `"DbgB"` chunk with an unsupported version word decodes to
+    // Ok(None) without touching LitT: the accessor must classify the
+    // header first, so a corrupt literal table cannot mask the
+    // forward-compatibility outcome.
+    let litt = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&16u32.to_be_bytes()); // declared size (compressed path)
+        payload.extend_from_slice(b"not-a-zlib-stream");
+        payload
+    };
+    let dbgb_unsupported_version = {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2u32.to_be_bytes()); // version 2
+        payload
+    };
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"LitT", &litt),
+        (b"DbgB", &dbgb_unsupported_version),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    assert!(
+        parsed.literals().is_some_and(|r| r.is_err()),
+        "corrupt LitT must decode to an error for the premise to hold"
+    );
+    assert!(
+        matches!(
+            parsed.dbgb().expect("DbgB chunk should be present"),
+            Ok(None)
+        ),
+        "unsupported version must yield Ok(None) without a literal error"
+    );
+}
+
+#[test]
+fn dbgb_accessor_returns_none_for_empty_chunk() {
+    // OTP treats an empty optional chunk as absent; an empty `"DbgB"`
+    // must therefore be `None` (not a decode) through the accessor too.
+    let atu8 = build_atu8(&["mymod"]);
+    let beam = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"DbgB", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    assert!(
+        parsed.dbgb().is_none(),
+        "empty DbgB is absent debug information"
+    );
+}
+
+#[test]
+fn stamp_spec_verified_updates_every_attr_occurrence() {
+    // The tooling reader (first Attr) and the executable index (final
+    // Attr) select different occurrences; stamping must update them all
+    // so both observe the same marker state.
+    let attr_payload = erly_etf::encode_with_prefix(&erly_etf::Term::Nil);
+    let atu8 = build_atu8(&["mymod"]);
+    let original = build_beam(&[
+        (b"AtU8", &atu8),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+        (b"Attr", &attr_payload),
+        (b"Attr", &attr_payload),
+    ]);
+    let stamped = erly_beam::stamp_spec_verified(&original, true).expect("stamp succeeds");
+    let parsed = ParsedBeam::parse(&stamped).expect("stamped image parses");
+    let attrs: Vec<_> = parsed
+        .chunks()
+        .into_iter()
+        .filter(|chunk| &chunk.id == b"Attr")
+        .collect();
+    assert!(
+        attrs.len() >= 2,
+        "premise: the input carries duplicate Attr chunks"
+    );
+    for pair in attrs.windows(2) {
+        assert_eq!(
+            pair[0].data, pair[1].data,
+            "every Attr occurrence must carry the same stamped payload"
+        );
+    }
+    assert!(erly_beam::is_spec_verified(&stamped).expect("spec check"));
 }

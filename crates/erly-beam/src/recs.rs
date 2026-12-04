@@ -121,7 +121,15 @@ pub fn decode_recs_chunk(
             return Err(err("invalid field list in Recs"));
         }
         let field_count = list_len / 2;
-        total_fields = total_fields.saturating_add(field_count);
+        // Reject a cumulative count past the declared total before
+        // reserving and materializing this record's fields.
+        let new_total = total_fields
+            .checked_add(field_count)
+            .ok_or_else(|| err("Recs field count or trailing bytes mismatch"))?;
+        if new_total > declared_fields {
+            return Err(err("Recs field count or trailing bytes mismatch"));
+        }
+        total_fields = new_total;
         let mut fields: Vec<NativeRecordField> = Vec::with_capacity(field_count);
         let mut seen_fields: HashSet<&str> = HashSet::with_capacity(field_count);
         for _ in 0..field_count {
@@ -222,6 +230,15 @@ impl<'a> RecsCursor<'a> {
         if (b & 0b111) != 0 {
             return Err(err("expected nested TAG_u"));
         }
+        // The `n == 7` extended-length form (`b & 0xF8 == 0xF8`) reads its
+        // own length through this same nested reader, recursing once per
+        // byte of crafted input. `decode_u` rejects any magnitude wider
+        // than 8 bytes, so the form can never yield a value; reject the
+        // byte shape here to bound the descent.
+
+        if (b & 0xF8) == 0xF8 {
+            return Err(err("recursive nested length in Recs"));
+        }
         self.decode_u(b)
     }
 
@@ -234,9 +251,10 @@ impl<'a> RecsCursor<'a> {
         if idx == 0 {
             return Ok(None);
         }
+        let index = usize::try_from(idx - 1).map_err(|_| err("Recs atom index out of range"))?;
         let atom = self
             .atoms
-            .get((idx - 1) as usize)
+            .get(index)
             .ok_or_else(|| err("Recs atom index out of range"))?;
         Ok(Some(atom))
     }
@@ -255,9 +273,11 @@ impl<'a> RecsCursor<'a> {
                 if idx == 0 {
                     return Ok(Some(NativeRecordDefault::Inline(Term::Nil)));
                 }
+                let index =
+                    usize::try_from(idx - 1).map_err(|_| err("Recs default atom out of range"))?;
                 let atom = self
                     .atoms
-                    .get((idx - 1) as usize)
+                    .get(index)
                     .cloned()
                     .ok_or_else(|| err("Recs default atom out of range"))?;
                 Ok(Some(NativeRecordDefault::Inline(Term::Atom(atom))))
