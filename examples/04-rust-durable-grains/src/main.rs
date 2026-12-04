@@ -135,14 +135,19 @@ async fn step_4_reminder_after_restart(
     let vm = start_ledger_vm(wal_dir).await?;
     let fired = vm.node().grain_host().tick_due_reminders(settle_at_ms);
     let bob = vm.node().grain::<LedgerGrain>("acct-bob");
-    let mut notices = Vec::new();
-    for _ in 0..100 {
-        notices = inspect(&bob).await?.settlement_notices;
-        if !notices.is_empty() {
-            break;
+    let notices = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let notices = inspect(&bob).await?.settlement_notices;
+            if !notices.is_empty() {
+                return Ok::<Vec<String>, Box<dyn Error>>(notices);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .map_err(|_| {
+        Box::<dyn Error>::from("the settlement reminder did not record a notice in time")
+    })??;
     println!(
         "Step 4: acct-bob asleep (accounts in memory {awake_before} -> {awake_after}); \
          after a restart {fired} reminder fired; notices {notices:?}"
