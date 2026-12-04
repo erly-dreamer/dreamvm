@@ -42,8 +42,9 @@
 %%         {unlink,   none},
 %%         {nodedown, noconnection}]}.
 %%
-%% Determinism: each observable is a fixed OTP semantic (not timing-dependent
-%% beyond the bounded waits), so re-running yields the identical term.
+%% Determinism: each observable is a fixed OTP semantic on the normal path;
+%% a bounded wait that misses its semantic yields a non-canonical capture,
+%% which publish_oracle/2 rejects, so re-running writes the identical term.
 %%
 %% Run against the mise-pinned OTP:
 %%
@@ -117,7 +118,12 @@ publish_oracle(OutDir, Steps) ->
     Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
     Term = io_lib:format("~tp.~n", [{exit_link_oracle, Steps}]),
     Bytes = unicode:characters_to_binary([Header, Term]),
-    ok = file:write_file(filename:join(OutDir, "exit_link.oracle"), Bytes),
+    %% Stage then rename so an interrupted generation cannot truncate the
+    %% committed oracle (the staged-publication guarantee the generic fixture
+    %% producer in xtask gives its outputs).
+    Tmp = filename:join(OutDir, "exit_link.oracle.tmp"),
+    ok = file:write_file(Tmp, Bytes),
+    ok = file:rename(Tmp, filename:join(OutDir, "exit_link.oracle")),
     io:format("dist_exit_link oracle written to ~s: ~p~n",
               [OutDir, {exit_link_oracle, Steps}]),
     ok.

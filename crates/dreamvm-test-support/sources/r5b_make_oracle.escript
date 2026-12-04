@@ -90,9 +90,7 @@ main(_) ->
         _ = peer:call(Peer1, application, ensure_all_started, [r5_dist_app]),
         _ = peer:call(Peer2, application, ensure_all_started, [r5_dist_app]),
         %% Give dist_ac placement a moment to settle.
-        ok = await_app(Peer1, Peer2),
-        S1 = app_status(Peer1),
-        S2 = app_status(Peer2),
+        {S1, S2} = await_app(Peer1, Peer2),
         Oracle = {placement_oracle, [{n1, S1}, {n2, S2}]},
         Header = io_lib:format("%% OTP (mise-pinned canonical): ~s~n", [read_otp_version()]),
         Term = io_lib:format("~tp.~n", [Oracle]),
@@ -164,9 +162,12 @@ await_app(Peer1, Peer2) ->
 await_app(_P1, _P2, 0) ->
     {error, placement_never_settled};
 await_app(P1, P2, N) ->
-    case {app_status(P1), app_status(P2)} of
-        {running, _} -> ok;
-        {_, running} -> ok;
+    %% Gate on the committed disposition (primary running, standby loaded)
+    %% and return the observation that passed, so the published rows are the
+    %% gated pair rather than a later reread that can see a different
+    %% placement if a node changes state in between.
+    case Pair = {app_status(P1), app_status(P2)} of
+        {running, loaded} -> Pair;
         _ ->
             timer:sleep(250),
             await_app(P1, P2, N - 1)

@@ -82,8 +82,10 @@ main(_) ->
         try
             _ = peer:call(Peer1, application, ensure_all_started, [r5_dist_app]),
             _ = peer:call(Peer2, application, ensure_all_started, [r5_dist_app]),
-            ok = await(fun() -> app_status(Peer1) =:= running end, 60),
-            [{n1, app_status(Peer1)}, {n2, app_status(Peer2)}]
+            %% Gate on the committed disposition and publish the pair that
+            %% passed, not a later reread that can see different placement.
+            {S1, S2} = await_placement(Peer1, Peer2),
+            [{n1, S1}, {n2, S2}]
         catch C1:R1 ->
             io:format(standard_error, "step1 failed: ~p:~p~n", [C1, R1]),
             erlang:error({placement_failed, C1, R1})
@@ -96,7 +98,9 @@ main(_) ->
             %% Hard-kill N1 (abrupt, like kill -9): erlang:halt aborts the node
             %% so N2 receives {nodedown, N1} via net_kernel monitoring.
             catch peer:call(Peer1, erlang, halt, [0]),
-            catch peer:stop(Peer1),
+            %% Retirement must succeed before `down` is recorded: a peer that
+            %% refuses to stop is a generation error, not an observed state.
+            ok = peer:stop(Peer1),
             %% N2's dist_ac re-elects: it is the sole survivor -> failover.
             ok = await(fun() -> app_status(Peer2) =:= running end, 80),
             [{n1, down}, {n2, app_status(Peer2)}]
@@ -199,29 +203,43 @@ write_sys_config(Name, Env) ->
     ok = file:write_file(Path, Bytes),
     Path.
 
-%% Poll a predicate until true or the attempt budget is exhausted.
+%% Poll a predicate until true or the attempt budget is exhausted. A raising
+%% predicate propagates: an observation error must surface as a generation
+%% failure, not retry until a generic timeout.
 await(_Pred, 0) -> {error, timeout};
 await(Pred, N) ->
-    case (catch Pred()) of
+    case Pred() of
         true -> ok;
         _ -> timer:sleep(250), await(Pred, N - 1)
     end.
 
-%% running | loaded | absent for r5_dist_app on a peer node.
-app_status(undefined) -> down;
+%% Wait for the committed placement pair (primary running, standby loaded)
+%% and return the observation that matched it, so what main/1 publishes is
+%% exactly the gated pair.
+await_placement(P1, P2) -> await_placement(P1, P2, 60).
+
+await_placement(_P1, _P2, 0) -> {error, placement_never_settled};
+await_placement(P1, P2, N) ->
+    case Pair = {app_status(P1), app_status(P2)} of
+        {running, loaded} -> Pair;
+        _ ->
+            timer:sleep(250),
+            await_placement(P1, P2, N - 1)
+    end.
+
+%% running | loaded | absent for r5_dist_app on a peer node. Query failures
+%% raise: a poll error must surface as a generation error, never masquerade
+%% as a node state.
 app_status(Peer) ->
-    case catch peer:call(Peer, application, which_applications, []) of
-        Running when is_list(Running) ->
-            case lists:keymember(r5_dist_app, 1, Running) of
-                true -> running;
-                false ->
-                    Loaded = peer:call(Peer, application, loaded_applications, []),
-                    case lists:keymember(r5_dist_app, 1, Loaded) of
-                        true -> loaded;
-                        false -> absent
-                    end
-            end;
-        _ -> down
+    Running = peer:call(Peer, application, which_applications, []),
+    case lists:keymember(r5_dist_app, 1, Running) of
+        true -> running;
+        false ->
+            Loaded = peer:call(Peer, application, loaded_applications, []),
+            case lists:keymember(r5_dist_app, 1, Loaded) of
+                true -> loaded;
+                false -> absent
+            end
     end.
 
 build_app_ebin(FixturesCrate) ->

@@ -79,15 +79,26 @@ main(_) ->
 
     %% --- step 2: kill N1, observe failover to N2 --------------------------
     catch peer:call(P1, erlang, halt, [0]),
-    catch peer:stop(P1),
+    %% Retirement must succeed before `down` is recorded: a peer that
+    %% refuses to stop is a generation error, not an observed state.
+    ok = peer:stop(P1),
     ok = await(fun() -> status(P2) =:= running end, 160),
     Failover = [{n1, down}, {n2, status(P2)}, {n3, status(P3)}],
     io:format("R7 step2 failover: ~p~n", [Failover]),
 
     %% --- step 3: restart N1 -----------------------------------------------
     {ok, P1b, N1} = start_node(N1, Cookie, Ebin, Env(N1)),
-    catch peer:call(P1b, application, ensure_all_started, [?APP]),
-    timer:sleep(2000),
+    %% The restart's application start must succeed: passing the connectivity
+    %% gate below with a failed start would observe a broken placement.
+    {ok, _} = peer:call(P1b, application, ensure_all_started, [?APP]),
+    %% Gate the rejoin itself (sync_dacs mesh + dist connections) instead of
+    %% trusting a fixed sleep: the contention step below needs N1 and N3
+    %% contending over a connected cluster. Unreached connectivity fails the
+    %% generation rather than recording observations of a broken cluster.
+    ok = await(fun() ->
+                       Peers = peer:call(P1b, erlang, nodes, []),
+                       lists:all(fun(N) -> lists:member(N, Peers) end, [N2, N3])
+               end, 80),
     io:format("R7 step3 rejoin: ~p~n",
               [[{n1, status(P1b)}, {n2, status(P2)}, {n3, status(P3)}]]),
 
@@ -105,6 +116,19 @@ main(_) ->
       end, [{t1, P1b}, {t3, P3}]),
     R1 = receive {t1, X1} -> X1 after 90000 -> timeout end,
     R3 = receive {t3, X3} -> X3 after 90000 -> timeout end,
+    %% A missing or failed takeover reply leaves the running count
+    %% meaningless, so reject it before counting. OTP answers
+    %% {error, {already_running_locally, App}} when the caller already hosts
+    %% the app, which still satisfies the single-runner contract recorded
+    %% here (OTP 29.1.2 kernel/src/dist_ac.erl:337,456).
+    lists:foreach(
+      fun({Tag, Reply}) ->
+              case Reply of
+                  ok -> ok;
+                  {error, {already_running_locally, ?APP}} -> ok;
+                  Other -> erlang:error({takeover_reply_rejected, Tag, Other})
+              end
+      end, [{t1, R1}, {t3, R3}]),
     io:format("R7 step4 takeover replies: n1=~p n3=~p~n", [R1, R3]),
     timer:sleep(3000),
 
@@ -167,28 +191,26 @@ write_sys_config(Name, Env) ->
 
 await(_Pred, 0) -> {error, timeout};
 await(Pred, N) ->
-    case (catch Pred()) of
+    %% A raising predicate propagates: an observation error must surface as
+    %% a generation failure, not retry until a generic timeout.
+    case Pred() of
         true -> ok;
         _ -> timer:sleep(250), await(Pred, N - 1)
     end.
 
-status(undefined) -> down;
+%% running | loaded | absent for the app on a peer node. Query failures
+%% raise: a poll error must surface as a generation error, never masquerade
+%% as a node state.
 status(Peer) ->
-    case catch peer:call(Peer, application, which_applications, []) of
-        Running when is_list(Running) ->
-            case lists:keymember(?APP, 1, Running) of
-                true -> running;
-                false ->
-                    case catch peer:call(Peer, application, loaded_applications, []) of
-                        Loaded when is_list(Loaded) ->
-                            case lists:keymember(?APP, 1, Loaded) of
-                                true -> loaded;
-                                false -> absent
-                            end;
-                        _ -> down
-                    end
-            end;
-        _ -> down
+    Running = peer:call(Peer, application, which_applications, []),
+    case lists:keymember(?APP, 1, Running) of
+        true -> running;
+        false ->
+            Loaded = peer:call(Peer, application, loaded_applications, []),
+            case lists:keymember(?APP, 1, Loaded) of
+                true -> loaded;
+                false -> absent
+            end
     end.
 
 build_app_ebin(FixturesCrate) ->
