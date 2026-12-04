@@ -121,14 +121,15 @@ impl AsyncAnchorClient<crate::deps::erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// Build an `AsyncAnchorClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke). Bypasses
-    /// [`AsyncAnchorClient::connect`] when the caller already holds an
-    /// authenticated `(adapter, rpc, peer_info)` triple: chain several
-    /// client constructors on a single connection without re-running EPMD
-    /// lookup + dist handshake. Also the entry point tests use to drive the
-    /// lifecycle through a recording
-    /// `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
+    /// Takes ownership of `adapter` and moves it into the client's
+    /// spawned RPC driver; the adapter is not returned on
+    /// [`close`](Self::close). Use this constructor to wire a
+    /// non-default transport (TLS, bespoke), or when the caller
+    /// already holds an authenticated `(adapter, rpc, peer_info)`
+    /// triple -- typically tests driving the lifecycle through a
+    /// recording `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
+    /// It bypasses [`AsyncAnchorClient::connect`], so no EPMD lookup or
+    /// dist handshake is re-run.
     ///
     /// Callers supply a pre-configured [`Rpc`] (tests typically via
     /// `mock_rpc()` from `erly-otp-harness`).
@@ -139,16 +140,6 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
             anchor_pid: None,
             action_count: 0,
         }
-    }
-
-    /// The per-call RPC timeout. Defaults to 5 s.
-    pub fn rpc_timeout(&self) -> Duration {
-        self.inner.rpc_timeout()
-    }
-
-    /// Set the per-call RPC timeout.
-    pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.inner.set_rpc_timeout(timeout);
     }
 
     /// The validated identity of the remote peer.

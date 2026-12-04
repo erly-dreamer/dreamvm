@@ -93,8 +93,11 @@ pub enum AnchorTokioClientError {
         last_known_state: OrphanState,
     },
 
-    /// The registered action count overflows `i32`, the wire width the
-    /// companion expects for the second arg of `cleanup_anchor/2`.
+    /// The registered action count exceeds `i32::MAX`, the bound the
+    /// local encoder converts through for the second arg of
+    /// `cleanup_anchor/2`. The peer accepts any nonnegative integer;
+    /// the bound is local to the Rust encoder, not a peer wire-width
+    /// limit.
     #[error(transparent)]
     ActionCountOverflow(#[from] ActionCountOverflow),
 

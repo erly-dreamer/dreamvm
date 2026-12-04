@@ -33,18 +33,23 @@ pub use erly_etf::TermDescription;
 // ActionCountOverflow
 // ---------------------------------------------------------------------------
 
-/// The registered action count overflows `i32`, which is the wire
-/// width the companion expects for the second arg of
-/// `cleanup_anchor/2`. The companion guards
-/// `is_integer(ActionCount), ActionCount >= 0`; a silent truncation
-/// here would either underflow or wrap to a tiny value, collapsing
+/// The registered action count exceeds `i32::MAX`, the bound this
+/// crate's encoder converts through for the second arg of
+/// `cleanup_anchor/2` (see [`crate::anchor::args_cleanup_anchor`],
+/// which emits the count as a 32-bit ETF integer). The peer's
+/// admission guard is broader -- the companion accepts any
+/// nonnegative integer (`is_integer(ActionCount), ActionCount >= 0`,
+/// `erly_companion.erl`) -- so this bound is local to the Rust
+/// encoder, not a peer wire-width limit. A silent truncation here
+/// would either underflow or wrap to a tiny value, collapsing
 /// the scaled reply timeout for what would actually be a huge
 /// cleanup list.
 ///
 /// In practice this is unreachable (registered action counts are
-/// small), but the guard is documentation: the wire type is `i32`,
-/// not `usize`. Returned by [`crate::anchor::args_cleanup_anchor`]
-/// when its `action_count` does not fit `i32`.
+/// small), but the guard is documentation: the encoded count is a
+/// 32-bit integer, not a `usize`. Returned by
+/// [`crate::anchor::args_cleanup_anchor`] when its `action_count`
+/// does not fit `i32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("action_count {action_count} exceeds i32::MAX")]
 pub struct ActionCountOverflow {

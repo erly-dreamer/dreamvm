@@ -120,10 +120,12 @@ pub fn args_ping_anchor(anchor_pid: &Pid) -> Term {
 /// do not false-timeout while the peer is still running cleanup.
 ///
 /// Returns [`ActionCountOverflow`] if `action_count` does not fit in
-/// `i32` (the wire width the companion expects). In practice unreachable
-/// (registered action counts are small), but the guard is documentation:
-/// silent truncation would underflow or wrap to a tiny value, collapsing
-/// the scaled reply timeout.
+/// `i32`, the 32-bit integer this encoder emits on the wire. The
+/// peer's own guard is broader (any nonnegative integer), so the
+/// bound is local to this encoder, not a peer admission limit. In
+/// practice unreachable (registered action counts are small), but
+/// the guard is documentation: silent truncation would underflow or
+/// wrap to a tiny value, collapsing the scaled reply timeout.
 pub fn args_cleanup_anchor(
     anchor_pid: &Pid,
     action_count: usize,
