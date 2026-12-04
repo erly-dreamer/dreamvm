@@ -119,9 +119,10 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     /// peer accepted the install and spawned the anchor process.
     // erly-no-badrpc-check: the `match initial_probe` arm here matches on
     // ProbeOutcome (a local enum), not on a raw RPC reply Term.  Every
-    // drive_pending result is immediately passed to a same-file decode helper
-    // (decode_otp_release, decode_load_binary) or to probe_companion_version,
-    // each of which carries its own badrpc guard via erly_inspect::anchor::decoding.
+    // drive_pending result is immediately passed to a sibling-module decode
+    // helper (`crate::anchor::decoding::{decode_otp_release,
+    // decode_load_binary}`) or to probe_companion_version, each of which
+    // carries its own badrpc guard in that decoding module.
     pub fn install(
         rpc: &'a mut Rpc,
         adapter: &'a mut A,
@@ -148,7 +149,7 @@ impl<'a, A: Adapter> Anchor<'a, A> {
 
         let beams = crate::deps::erly_companion_beams::all();
         let supported_range = otp_range(beams);
-        let otp_major = decode_otp_release(release_reply, supported_range)?;
+        let otp_major = decode_otp_release(release_reply)?;
 
         // Step 2: pick matching .beam (eagerly, so a missing OTP version
         // surfaces before we waste an RPC on the version probe).
@@ -316,14 +317,17 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     ///
     /// On success (`Ok(())`) all actions ran. On
     /// [`CompanionError::CleanupFailed`] the peer ran all actions but one or
-    /// more raised exceptions -- the caller should escalate. On
+    /// more raised exceptions: the caller should escalate. On
     /// [`CompanionError::CleanupTimeoutStillRunning`] the reply window expired
-    /// before the anchor responded; the anchor may still be running actions on
-    /// the peer and the caller should poll or retry.
+    /// before the anchor responded. That result cannot be retried: the
+    /// cleanup is one-shot and the anchor exits once it finishes, so a
+    /// second RPC would surface `noproc`. Save
+    /// [`Anchor::anchor_pid`](Self::anchor_pid) before calling and
+    /// observe liveness later with `ping_anchor/1` over a usable
+    /// connection.
     pub fn cleanup_now(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
-        let anchor_pid = self.anchor_pid.clone();
         let action_count = self.action_count;
-        let args = args_cleanup_anchor(&anchor_pid, action_count)?;
+        let args = args_cleanup_anchor(&self.anchor_pid, action_count)?;
         let minimum = min_cleanup_timeout(action_count);
         if timeout < minimum {
             return Err(AnchorError::CleanupTimeoutTooShort {
@@ -363,11 +367,10 @@ impl<'a, A: Adapter> Anchor<'a, A> {
     /// suffices: both the success path and the caller-death path run
     /// `resume`.
     pub fn dismiss(self, timeout: Duration) -> Result<(), AnchorError<A::Error>> {
-        let anchor_pid = self.anchor_pid.clone();
         let (pending_id, msg) = self.rpc.call(
             atom("erly_companion"),
             atom("dismiss_anchor"),
-            args_dismiss_anchor(&anchor_pid),
+            args_dismiss_anchor(&self.anchor_pid),
         );
         send_msg(self.rpc, self.adapter, pending_id, msg)?;
         let reply = drive_pending(
@@ -573,9 +576,11 @@ fn drive_install_pending<A: Adapter>(
 /// inbound buffer when the deadline fires: between the previous `poll` and
 /// the deadline check, the reply can land while the loop is inside
 /// `take_outbound` / `adapter.send`. OTP's `gen:call` (`gen.erl` `do_call/4`)
-/// avoids this race by selecting the reply arm in the same `receive` that
-/// observes the timeout, so a reply the remote already computed is never
-/// lost to a coincident deadline.
+/// avoids losing such a reply by selecting the reply arm in the same
+/// `receive` that observes the timeout and doing one final zero-time
+/// receive after demonitoring, so a reply already visible in the caller's
+/// mailbox is never lost to a coincident deadline. (A reply the remote is
+/// still computing is a different case: the deadline genuinely fires.)
 ///
 /// One non-blocking `poll(ZERO)` drains whatever is buffered, feeds it to
 /// the `Rpc`, re-drains outbound, and re-checks the pending slot. `Ready`

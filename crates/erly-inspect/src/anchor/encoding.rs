@@ -90,7 +90,9 @@ pub fn args_system_info_otp_release() -> Term {
 ///
 /// `install_anchor(LocalNodeName, Actions)`.
 pub fn args_install_anchor(local_node: &NodeName, actions: Vec<CleanupAction>) -> Term {
-    let node_atom = node_name_atom(local_node);
+    // NodeName owns an already-validated atom; reuse it rather than
+    // re-validating the bytes through `Atom::from_utf8`.
+    let node_atom = Term::Atom(local_node.as_atom().clone());
     let actions_list = encode_actions(actions);
     proper_list(vec![node_atom, actions_list])
 }
@@ -160,10 +162,6 @@ fn proper_list(elems: Vec<Term>) -> Term {
             tail: Box::new(Term::Nil),
         }
     }
-}
-
-fn node_name_atom(node: &NodeName) -> Term {
-    Term::Atom(Atom::from_utf8(node.as_str().as_bytes()).expect("node name fits OTP atom cap"))
 }
 
 /// Encode a `&str` as an Erlang charlist (proper list of integer codepoints).
@@ -296,7 +294,19 @@ mod tests {
         match &args {
             Term::List { elements, tail } => {
                 assert_eq!(elements.len(), 2);
-                assert!(matches!(elements[0], Term::Atom(_)));
+                assert_eq!(
+                    elements[0],
+                    Term::Atom(Atom::known("erly@127.0.0.1")),
+                    "the node arg must carry the caller's local node atom"
+                );
+                assert_eq!(
+                    elements[1],
+                    Term::List {
+                        elements: vec![Term::Atom(Atom::known("stop_tracer"))],
+                        tail: Box::new(Term::Nil),
+                    },
+                    "the actions arg must be the encoded action list"
+                );
                 assert!(matches!(tail.as_ref(), Term::Nil));
             }
             other => panic!("expected list, got {other:?}"),
@@ -332,6 +342,24 @@ mod tests {
         let too_big = (i32::MAX as usize) + 1;
         let err = args_cleanup_anchor(&pid, too_big).unwrap_err();
         assert_eq!(err.action_count, too_big);
+    }
+
+    /// A successful `args_cleanup_anchor` call preserves the supplied
+    /// anchor pid and action count: a proper 2-list
+    /// `[AnchorPid, ActionCount]` with the count as the wire integer.
+    #[test]
+    fn args_cleanup_anchor_preserves_pid_and_count() {
+        let pid = Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1);
+        let args = args_cleanup_anchor(&pid, 5).expect("5 fits i32");
+        match &args {
+            Term::List { elements, tail } => {
+                assert_eq!(elements.len(), 2);
+                assert!(matches!(&elements[0], Term::Pid(p) if p == &pid));
+                assert_eq!(elements[1], Term::Integer(5));
+                assert!(matches!(tail.as_ref(), Term::Nil));
+            }
+            other => panic!("expected 2-list, got {other:?}"),
+        }
     }
 
     /// `AnchorError::ActionCountOverflow` is reachable via the `From`

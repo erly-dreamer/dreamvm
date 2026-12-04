@@ -159,9 +159,11 @@ pub enum AnchorError<E: std::error::Error + 'static> {
         last_known_state: OrphanState,
     },
 
-    /// The registered action count overflows `i32`, which is the wire
-    /// width the companion expects for the second arg of
-    /// `cleanup_anchor/2`. See [`ActionCountOverflow`].
+    /// The registered action count overflows `i32`, the 32-bit integer
+    /// the local encoder emits on the wire. The peer's own admission
+    /// guard is broader (any nonnegative integer), so this bound is
+    /// local to the Rust encoder, not a peer wire-width limit. See
+    /// [`ActionCountOverflow`].
     #[error(transparent)]
     ActionCountOverflow(#[from] ActionCountOverflow),
 
@@ -253,10 +255,14 @@ pub enum CompanionError {
         reason: Term,
     },
 
-    /// The peer already has an `erly_companion` loaded whose version
-    /// differs from the one this build ships. The existing module is
-    /// left untouched: install probes the version before loading and
-    /// aborts on mismatch rather than overwriting a working companion.
+    /// The peer already has an `erly_companion` loaded whose version is
+    /// below the minimum this build accepts
+    /// ([`MIN_COMPANION_VERSION`](crate::anchor::MIN_COMPANION_VERSION)).
+    /// A peer version at or above the minimum is accepted unchanged;
+    /// this error fires only when the reported version is too old. The
+    /// existing module is left untouched: install probes the version
+    /// before loading and aborts on a too-old peer rather than
+    /// overwriting a working companion.
     #[error("companion version mismatch: peer has vsn {peer_vsn}, we need {our_vsn}")]
     CompanionVsnMismatch {
         /// The version number reported by the already-loaded companion.
@@ -317,9 +323,17 @@ pub enum CompanionError {
     /// and exits normally once all actions have run or hit their
     /// per-action cap.
     ///
-    /// **Recovery**: poll or retry after a delay rather than treating this
-    /// as a permanent failure. The peer-side state is not corrupted; the
-    /// cleanup is in progress.
+    /// **Recovery**: this error is terminal for the result, not a retry
+    /// prompt. The cleanup is one-shot on the peer: the anchor runs the
+    /// remaining actions after the timeout fires and exits when done, so
+    /// a second `cleanup_anchor` RPC (which carries a fresh reference)
+    /// addresses a dead process and surfaces `noproc` rather than the
+    /// original result. To observe liveness, save
+    /// [`Anchor::anchor_pid`](crate::anchor::Anchor::anchor_pid) before
+    /// calling `cleanup_now` and later send `ping_anchor/1` for that pid
+    /// over a usable connection: `pong` means the cleanup is still
+    /// running; `noproc` means the anchor exited, so its actions ran to
+    /// completion or hit their per-action cap.
     #[error("cleanup reply timeout: peer may still be running actions (elapsed: {elapsed:?})")]
     CleanupTimeoutStillRunning {
         /// Approximate elapsed time at the point the timeout fired.

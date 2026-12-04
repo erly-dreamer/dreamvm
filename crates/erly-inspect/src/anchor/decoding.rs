@@ -21,6 +21,10 @@ use crate::anchor::error::{ActionFailure, AnchorError, CompanionError};
 /// `rpcify_exception/1` lines 540-563). Without this guard the envelope
 /// would either decode as `Ok(_)` via fabrication or be swallowed as
 /// `UnexpectedReply`; both discard the typed source.
+///
+/// The reason is cloned rather than moved out of the reply because
+/// `Term` implements `Drop`, which forbids partial field moves; this
+/// helper only runs on the badrpc error path.
 fn check_badrpc<E: std::error::Error + 'static>(
     reply: &Term,
     call: &'static str,
@@ -64,17 +68,17 @@ pub fn decode_version<E: std::error::Error + 'static>(reply: Term) -> Result<u32
 ///
 /// OTP returns the ASCII decimal major release as a charlist. Accumulate its
 /// digits directly into a `u32`, without allocating an intermediate string.
-/// A non-charlist reply or a charlist that is not a decimal `u32` surfaces as
-/// `UnexpectedReply` with the original term; we surface the actual shape we
-/// got rather than fabricate a `PeerOtpUnsupported { saw: 0 }`, because a
-/// future OTP shape like `"27.1"` or `"rc-28"` is something we have not seen
-/// and the caller deserves the real term, not a fabricated zero.
-/// `PeerOtpUnsupported` is reserved for the case where the parsed major
-/// is genuinely outside the bundled `for_otp_major` matrix: that check
-/// lives in the caller (`Anchor::install`), not here.
+/// A non-charlist reply or a charlist that is not a decimal `u32` surfaces
+/// as `UnexpectedReply` carrying a description of the term that arrived; we
+/// surface the actual shape we got rather than fabricate a
+/// `PeerOtpUnsupported { saw: 0 }`, because a future OTP shape like `"27.1"`
+/// or `"rc-28"` is something we have not seen and the caller deserves the
+/// real shape, not a fabricated zero. `PeerOtpUnsupported` is reserved for
+/// the case where the parsed major is genuinely outside the bundled
+/// `for_otp_major` matrix: that check lives in the caller
+/// (`Anchor::install`), not here.
 pub fn decode_otp_release<E: std::error::Error + 'static>(
     reply: Term,
-    _supported_range: (u32, u32),
 ) -> Result<u32, AnchorError<E>> {
     check_badrpc(&reply, "erlang:system_info(otp_release)")?;
     parse_otp_release_major(&reply).map_err(|error| AnchorError::UnexpectedReply {
@@ -279,9 +283,9 @@ fn map_cleanup_error<E: std::error::Error + 'static>(
 /// `Vec<ActionFailure>`.
 ///
 /// Fails loud on malformed entries (an entry that is not a 2-tuple)
-/// rather than silently dropping them: an `UnexpectedReply` carrying the
-/// offending term is surfaced instead of a fabricated empty or truncated
-/// failure list.
+/// rather than silently dropping them: an `UnexpectedReply` carrying a
+/// description of the offending term is surfaced instead of a fabricated
+/// empty or truncated failure list.
 ///
 /// An empty failure list is also `UnexpectedReply`: the companion answers
 /// `ok` when every action succeeded (`erly_companion.erl` cleanup path),
@@ -427,7 +431,7 @@ fn parse_otp_release_major(t: &Term) -> Result<u32, OtpReleaseParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use erly_etf::Term;
+    use erly_etf::{Term, TermDescription};
     use erly_symbols::{Atom, Pid};
 
     fn atom_term(s: &str) -> Term {
@@ -496,15 +500,14 @@ mod tests {
     #[test]
     fn decode_otp_release_charlist() {
         let release = charlist("27");
-        let result: Result<u32, AnchorError<std::io::Error>> =
-            decode_otp_release(release, (26, 28));
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_otp_release(release);
         assert_eq!(result.unwrap(), 27);
     }
 
     #[test]
     fn decode_otp_release_non_charlist() {
         let result: Result<u32, AnchorError<std::io::Error>> =
-            decode_otp_release(atom_term("nope"), (26, 28));
+            decode_otp_release(atom_term("nope"));
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::UnexpectedReply {
@@ -519,8 +522,7 @@ mod tests {
         // "27.1" is a valid charlist but does not parse as u32; the
         // parse failure surfaces as UnexpectedReply, not a fabricated
         // major version.
-        let result: Result<u32, AnchorError<std::io::Error>> =
-            decode_otp_release(charlist("27.1"), (26, 28));
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_otp_release(charlist("27.1"));
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::UnexpectedReply {
@@ -532,8 +534,7 @@ mod tests {
 
     #[test]
     fn decode_otp_release_empty_charlist() {
-        let result: Result<u32, AnchorError<std::io::Error>> =
-            decode_otp_release(Term::Nil, (26, 28));
+        let result: Result<u32, AnchorError<std::io::Error>> = decode_otp_release(Term::Nil);
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::UnexpectedReply {
@@ -546,7 +547,7 @@ mod tests {
     #[test]
     fn decode_otp_release_overflow() {
         let result: Result<u32, AnchorError<std::io::Error>> =
-            decode_otp_release(charlist("4294967296"), (26, 28));
+            decode_otp_release(charlist("4294967296"));
         assert!(matches!(
             result.unwrap_err(),
             AnchorError::UnexpectedReply {
@@ -584,10 +585,12 @@ mod tests {
     fn decode_load_binary_error() {
         let reply = error_tuple(atom_term("badfile"));
         let result: Result<(), AnchorError<std::io::Error>> = decode_load_binary(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::CompanionLoadFailed { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::CompanionLoadFailed { reason }) => {
+                assert!(matches!(&reason, Term::Atom(a) if a.as_str() == "badfile"));
+            }
+            other => panic!("expected CompanionLoadFailed, got {other:?}"),
+        }
     }
 
     // --- install_anchor ---
@@ -602,13 +605,16 @@ mod tests {
 
     #[test]
     fn decode_install_anchor_bad_action() {
-        let reason = Term::Tuple(vec![atom_term("bad_action"), atom_term("unknown_action")]);
+        let offending = atom_term("unknown_action");
+        let reason = Term::Tuple(vec![atom_term("bad_action"), offending.clone()]);
         let reply = error_tuple(reason);
         let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::InvalidAction { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::InvalidAction {
+                offending_action, ..
+            }) => assert_eq!(*offending_action, offending),
+            other => panic!("expected InvalidAction, got {other:?}"),
+        }
     }
 
     /// The offending action term (`{bad_action, Action}` second element)
@@ -646,23 +652,25 @@ mod tests {
     fn decode_install_anchor_peer_error() {
         let reply = error_tuple(atom_term("noproc"));
         let result: Result<Pid, AnchorError<std::io::Error>> = decode_install_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::PeerError { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::PeerError { reason }) => {
+                assert!(matches!(&reason, Term::Atom(a) if a.as_str() == "noproc"));
+            }
+            other => panic!("expected PeerError, got {other:?}"),
+        }
     }
 
     #[test]
     fn decode_install_anchor_unexpected() {
         let result: Result<Pid, AnchorError<std::io::Error>> =
             decode_install_anchor(atom_term("wat"));
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::UnexpectedReply {
-                context: "erly_companion:install_anchor",
-                ..
+        match result.unwrap_err() {
+            AnchorError::UnexpectedReply { context, term } => {
+                assert_eq!(context, "erly_companion:install_anchor");
+                assert_eq!(term, TermDescription::Atom("wat".to_owned()));
             }
-        ));
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
     }
 
     // --- ping_anchor ---
@@ -677,28 +685,30 @@ mod tests {
     fn decode_ping_peer_error() {
         let reply = error_tuple(atom_term("noproc"));
         let result: Result<(), AnchorError<std::io::Error>> = decode_ping_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::PeerError { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::PeerError { reason }) => {
+                assert!(matches!(&reason, Term::Atom(a) if a.as_str() == "noproc"));
+            }
+            other => panic!("expected PeerError, got {other:?}"),
+        }
     }
 
     /// A reply shape that is neither `pong` nor `{error, _}` must surface
-    /// as `UnexpectedReply` carrying the original term -- never collapse
-    /// silently to `Ok(())` or to `PeerError`. Mirrors the install-anchor
-    /// unexpected-reply test; covers the `_ => {}` fallback in
-    /// `decode_ping_anchor`.
+    /// as `UnexpectedReply` carrying a description of the term that
+    /// arrived, never collapsing silently to `Ok(())` or to `PeerError`.
+    /// Mirrors the install-anchor unexpected-reply test; covers the
+    /// `_ => {}` fallback in `decode_ping_anchor`.
     #[test]
     fn decode_ping_anchor_unexpected() {
         let reply = Term::Tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")]);
         let result: Result<(), AnchorError<std::io::Error>> = decode_ping_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::UnexpectedReply {
-                context: "erly_companion:ping_anchor",
-                ..
+        match result.unwrap_err() {
+            AnchorError::UnexpectedReply { context, term } => {
+                assert_eq!(context, "erly_companion:ping_anchor");
+                assert_eq!(term, TermDescription::Tuple(3));
             }
-        ));
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
     }
 
     // --- update_anchor ---
@@ -713,26 +723,28 @@ mod tests {
     fn decode_update_peer_error() {
         let reply = error_tuple(atom_term("timeout"));
         let result: Result<(), AnchorError<std::io::Error>> = decode_update_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::PeerError { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::PeerError { reason }) => {
+                assert!(matches!(&reason, Term::Atom(a) if a.as_str() == "timeout"));
+            }
+            other => panic!("expected PeerError, got {other:?}"),
+        }
     }
 
     /// A reply shape that is neither `ok` nor `{error, _}` must surface as
-    /// `UnexpectedReply` carrying the original term. Covers the `_ => {}`
-    /// fallback in `decode_update_anchor`.
+    /// `UnexpectedReply` carrying a description of the term that arrived.
+    /// Covers the `_ => {}` fallback in `decode_update_anchor`.
     #[test]
     fn decode_update_anchor_unexpected() {
         let reply = Term::Tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")]);
         let result: Result<(), AnchorError<std::io::Error>> = decode_update_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::UnexpectedReply {
-                context: "erly_companion:update_anchor",
-                ..
+        match result.unwrap_err() {
+            AnchorError::UnexpectedReply { context, term } => {
+                assert_eq!(context, "erly_companion:update_anchor");
+                assert_eq!(term, TermDescription::Tuple(3));
             }
-        ));
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
     }
 
     // --- cleanup_anchor ---
@@ -749,15 +761,19 @@ mod tests {
         let reply = error_tuple(atom_term("noproc"));
         let result: Result<(), AnchorError<std::io::Error>> =
             decode_cleanup_anchor(reply, std::time::Duration::ZERO);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::PeerError { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::PeerError { reason }) => {
+                assert!(matches!(&reason, Term::Atom(a) if a.as_str() == "noproc"));
+            }
+            other => panic!("expected PeerError, got {other:?}"),
+        }
     }
 
-    /// `{error, timeout}` from the companion surfaces as
-    /// `CleanupTimeoutStillRunning`, not the generic `PeerError`.
-    /// The peer is still running actions; the caller should retry.
+    /// `{error, timeout}` from the companion projects to
+    /// `CleanupTimeoutStillRunning` (carrying the measured elapsed
+    /// window), not the generic `PeerError`. The peer-side liveness and
+    /// retry guidance are documented on the error variant, not asserted
+    /// by this decode-level fixture.
     #[test]
     fn decode_cleanup_timeout_surfaces_still_running() {
         let reply = error_tuple(atom_term("timeout"));
@@ -800,7 +816,8 @@ mod tests {
     }
 
     /// Malformed entries in `{error, {action_failures, [...]}}` surface
-    /// as `UnexpectedReply` carrying the offending term, NOT as
+    /// as `UnexpectedReply` carrying a description of the offending
+    /// term, NOT as
     /// `CleanupFailed { failures: [] }`. This matches the decode
     /// discipline across the rest of the crate (no silent fabrication
     /// on malformed input).
@@ -816,8 +833,9 @@ mod tests {
         let result: Result<(), AnchorError<std::io::Error>> =
             decode_cleanup_anchor(reply, std::time::Duration::ZERO);
         match result.unwrap_err() {
-            AnchorError::UnexpectedReply { context, .. } => {
+            AnchorError::UnexpectedReply { context, term } => {
                 assert_eq!(context, "cleanup_anchor action-failure entry");
+                assert_eq!(term, TermDescription::Atom("bogus_atom".to_owned()));
             }
             other => {
                 panic!("expected UnexpectedReply for malformed action-failure entry, got {other:?}")
@@ -848,10 +866,9 @@ mod tests {
 
     /// `{badrpc, undef}` (companion module not loaded on the peer) must
     /// surface as `AnchorError::BadRpc` rather than `UnexpectedReply`.
-    /// This exercises the discipline for all eight decoders -- a single
-    /// success here demonstrates that `check_badrpc` runs before the
-    /// shape-match in each one (verified by inspection in the other
-    /// decoders).
+    /// This one fixture pins the install decoder's call label and reason
+    /// retention; the cross-decoder sweep below drives every reply
+    /// decoder through the same envelope.
     #[test]
     fn decode_install_anchor_badrpc_surfaces_bad_rpc() {
         let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("undef")]);
@@ -874,10 +891,9 @@ mod tests {
     /// fall through to `UnexpectedReply` and lose the typed source.
     ///
     /// The eight decoder shapes have slightly different signatures
-    /// (extra `_supported_range` on `decode_otp_release`, `elapsed` on
-    /// `decode_cleanup_anchor`); we drive each by name rather than via a
-    /// generic helper so a signature change is a compile-time prompt to
-    /// update this test.
+    /// (extra `elapsed` on `decode_cleanup_anchor`); we drive each by name
+    /// rather than via a generic helper so a signature change is a
+    /// compile-time prompt to update this test.
     #[test]
     fn every_reply_decoder_surfaces_badrpc() {
         fn assert_badrpc<T>(result: Result<T, AnchorError<std::io::Error>>, expected_call: &str)
@@ -901,7 +917,7 @@ mod tests {
 
         assert_badrpc(decode_version(badrpc_reply()), "erly_companion:version");
         assert_badrpc(
-            decode_otp_release(badrpc_reply(), (26, 28)),
+            decode_otp_release(badrpc_reply()),
             "erlang:system_info(otp_release)",
         );
         assert_badrpc(decode_load_binary(badrpc_reply()), "code:load_binary");
@@ -940,26 +956,28 @@ mod tests {
     fn decode_dismiss_peer_error() {
         let reply = error_tuple(atom_term("noproc"));
         let result: Result<(), AnchorError<std::io::Error>> = decode_dismiss_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::Companion(CompanionError::PeerError { .. })
-        ));
+        match result.unwrap_err() {
+            AnchorError::Companion(CompanionError::PeerError { reason }) => {
+                assert!(matches!(&reason, Term::Atom(a) if a.as_str() == "noproc"));
+            }
+            other => panic!("expected PeerError, got {other:?}"),
+        }
     }
 
     /// A reply shape that is neither `ok` nor `{error, _}` must surface as
-    /// `UnexpectedReply` carrying the original term. Covers the `_ => {}`
-    /// fallback in `decode_dismiss_anchor`.
+    /// `UnexpectedReply` carrying a description of the term that arrived.
+    /// Covers the `_ => {}` fallback in `decode_dismiss_anchor`.
     #[test]
     fn decode_dismiss_anchor_unexpected() {
         let reply = Term::Tuple(vec![atom_term("a"), atom_term("b"), atom_term("c")]);
         let result: Result<(), AnchorError<std::io::Error>> = decode_dismiss_anchor(reply);
-        assert!(matches!(
-            result.unwrap_err(),
-            AnchorError::UnexpectedReply {
-                context: "erly_companion:dismiss_anchor",
-                ..
+        match result.unwrap_err() {
+            AnchorError::UnexpectedReply { context, term } => {
+                assert_eq!(context, "erly_companion:dismiss_anchor");
+                assert_eq!(term, TermDescription::Tuple(3));
             }
-        ));
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
     }
 
     // helper
