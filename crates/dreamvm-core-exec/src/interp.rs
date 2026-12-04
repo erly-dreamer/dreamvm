@@ -83,6 +83,9 @@ pub struct InterpTurnEnv<'a, 'code> {
     pub code_server: Option<&'code CodeServer>,
     pub atoms: Option<&'code AtomTable>,
     pub timer_wheel: &'a mut LocalTimerWheel,
+    /// Pending cooperative sends. Payloads stay raw coordinates into `heap` until the
+    /// driver drains the outbox after the turn, so a collection inside the turn must
+    /// visit them as roots (`gc_turn_roots_impl`).
     pub outbox: &'a mut Vec<OutboundMsg>,
 }
 
@@ -3032,6 +3035,7 @@ fn gc_turn_roots_impl(
         let regs = &mut env.regs[..window];
         let stack_slice = &mut env.saved_words[minor_watermark..];
         let mailbox = &mut *env.mailbox;
+        let outbox = &mut *env.outbox;
         let msg_head = *env.msg_head;
         let cold_suspended = &mut *env.cold_suspended;
         let parked_slice = &mut parked_roots[..];
@@ -3045,6 +3049,11 @@ fn gc_turn_roots_impl(
                 relocate(r);
             }
             mailbox.visit_live_roots_mut(msg_head, relocate);
+            // A pending cooperative send is not yet delivered: its payload is live
+            // in this heap and the driver reads it from here after the turn.
+            for msg in outbox.iter_mut() {
+                relocate(&mut msg.payload);
+            }
             if let Some(cold) = cold_suspended.as_deref_mut()
                 && let Some(tok) = cold.seq_token.as_mut()
             {
