@@ -187,12 +187,13 @@ unused() -> <<"unreachable_dead_module_payload">>.
     let cargo_toml = std::fs::read_to_string(eject_aot_only.join("Cargo.toml")).unwrap();
     assert!(cargo_toml.contains("lto = \"thin\""));
 
-    // Verify via `cargo tree` on the ejected `aot-only` crate that ZERO `cranelift-*` or `memmap2`
-    // crates are in the active dependency graph of the linked binary!
+    // Verify via `cargo tree` on the ejected `aot-only` crate that ZERO
+    // Cranelift-family or `memmap2` crates are in the active dependency graph
+    // of the linked binary, resolved against the lock the build produced!
     let tree_out = Command::new("cargo")
         .args(["tree", "--manifest-path"])
         .arg(eject_aot_only.join("Cargo.toml"))
-        .args(["--edges", "normal", "--offline"])
+        .args(["--edges", "normal", "--offline", "--locked"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("run cargo tree on ejected aot-only crate");
@@ -203,10 +204,7 @@ unused() -> <<"unreachable_dead_module_payload">>.
     );
     let tree_stdout = String::from_utf8_lossy(&tree_out.stdout);
     assert!(
-        !tree_stdout.contains("cranelift-codegen")
-            && !tree_stdout.contains("cranelift-jit")
-            && !tree_stdout.contains("cranelift-object")
-            && !tree_stdout.contains("memmap2"),
+        !tree_stdout.contains("cranelift") && !tree_stdout.contains("memmap2"),
         "`--codegen aot-only` must link 0 Cranelift or memmap2 crates, got:\n{tree_stdout}"
     );
 
@@ -214,9 +212,7 @@ unused() -> <<"unreachable_dead_module_payload">>.
     let shaken_zip =
         std::fs::read(eject_aot_only.join(".dreamvm/applications/aot_app-0.1.0.zip")).unwrap();
     let zip_arch = zip::ZipArchive::new(Cursor::new(shaken_zip)).unwrap();
-    let zip_names: Vec<String> = (0..zip_arch.len())
-        .map(|i| zip_arch.clone_name(i))
-        .collect();
+    let zip_names: Vec<String> = zip_arch.file_names().map(str::to_owned).collect();
     assert!(zip_names.iter().any(|n| n == "ebin/aot_app_main.beam"));
     assert!(zip_names.iter().any(|n| n == "ebin/aot_app_dyn.beam"));
     assert!(zip_names.iter().any(|n| n == "ebin/aot_app_kept.beam"));
@@ -228,13 +224,17 @@ unused() -> <<"unreachable_dead_module_payload">>.
     let clean_dir = tempdir("perf1-aot-only-clean");
     let copied_only = clean_dir.join("dreamvm_aot_only");
     let home = tempdir("perf1-aot-only-home");
+    let cache = home.join("cache");
     std::fs::copy(&bin_aot_only, &copied_only).unwrap();
     let run_only = assert_cmd::Command::new(&copied_only)
         .args(["run", "aot_app_main", "aot_app_main:compute/0"])
         .current_dir(&clean_dir)
         .env_remove("DREAMVM_OTP_ROOT")
         .env_remove("DREAMVM_EMBED_OTP_ROOT")
+        .env("ERL_LIBS", "")
+        .env("PATH", &clean_dir)
         .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .timeout(Duration::from_secs(60))
         .output()
         .expect("execute aot-only binary");
@@ -285,7 +285,10 @@ unused() -> <<"unreachable_dead_module_payload">>.
         .current_dir(&clean_dir)
         .env_remove("DREAMVM_OTP_ROOT")
         .env_remove("DREAMVM_EMBED_OTP_ROOT")
+        .env("ERL_LIBS", "")
+        .env("PATH", &clean_dir)
         .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
         .timeout(Duration::from_secs(60))
         .output()
         .expect("execute aot-closed binary");
@@ -296,14 +299,4 @@ unused() -> <<"unreachable_dead_module_payload">>.
         String::from_utf8_lossy(&run_closed.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run_closed.stdout), expected_ans);
-}
-
-trait ZipNameExt {
-    fn clone_name(&self, idx: usize) -> String;
-}
-
-impl<R: std::io::Read + std::io::Seek> ZipNameExt for zip::ZipArchive<R> {
-    fn clone_name(&self, idx: usize) -> String {
-        self.file_names().nth(idx).unwrap_or("").to_owned()
-    }
 }

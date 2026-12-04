@@ -1,7 +1,9 @@
-//! A generated DREAM executable carries an application's dependency closure.
+//! A generated DREAM executable carries every application the build manifest
+//! names.
 //!
 //! This test deliberately runs the published binary from an otherwise empty
-//! directory. Application A calls application B, and both verify their `.app`
+//! directory. The manifest explicitly lists both fixture applications:
+//! application A calls application B, and both verify their `.app`
 //! metadata and `priv` resources from the executable.
 
 mod support;
@@ -63,7 +65,7 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             "erl",
             "-noshell",
             "-eval",
-            "Info = dreamvm:build_info(), [AppA, AppB] = maps:get(applications, Info), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"BUNDLE_SHA=~s~n\", [maps:get(application_bundle_sha256, Info)]), io:format(\"APPS=~s:~s:~B,~s:~s:~B~n\", [maps:get(name, AppA), maps:get(version, AppA), byte_size(maps:get(sha256, AppA)), maps:get(name, AppB), maps:get(version, AppB), byte_size(maps:get(sha256, AppB))]), case catch bundle_probe:probe() of {'EXIT', Reason} -> io:format(\"PROBE_ERROR=~p~n\", [Reason]), halt(1); Result -> io:format(\"RESULT=~p~n\", [Result]), halt(0) end.",
+            "Info = dreamvm:build_info(), [AppA, AppB] = maps:get(applications, Info), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"BUNDLE_SHA=~s~n\", [maps:get(application_bundle_sha256, Info)]), io:format(\"APPS=~s:~s:~s,~s:~s:~s~n\", [maps:get(name, AppA), maps:get(version, AppA), binary_to_list(maps:get(sha256, AppA)), maps:get(name, AppB), maps:get(version, AppB), binary_to_list(maps:get(sha256, AppB))]), case catch bundle_probe:probe() of {'EXIT', Reason} -> io:format(\"PROBE_ERROR=~p~n\", [Reason]), halt(1); Result -> io:format(\"RESULT=~p~n\", [Result]), halt(0) end.",
         ])
         .current_dir(&clean)
         .env_remove("DREAMVM_OTP_ROOT")
@@ -102,9 +104,45 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
         "bundle digest must be lowercase hex: {digest}"
     );
-    assert!(
-        stdout.contains("APPS=bundle_probe:1.0.0:64,dependency_probe:2.0.0:64"),
-        "application provenance lost manifest order: {stdout}"
+    let apps_line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("APPS="))
+        .expect("build info must report per-application provenance");
+    let entries: Vec<Vec<&str>> = apps_line
+        .split(',')
+        .map(|entry| entry.split(':').collect())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        2,
+        "exactly two provenance entries: {apps_line}"
+    );
+    let expected_apps = [("bundle_probe", "1.0.0"), ("dependency_probe", "2.0.0")];
+    let mut digests = Vec::new();
+    for (entry, (name, version)) in entries.iter().zip(expected_apps) {
+        assert_eq!(entry.first(), Some(&name), "application order: {apps_line}");
+        assert_eq!(
+            entry.get(1),
+            Some(&version),
+            "application version: {apps_line}"
+        );
+        let digest = entry.get(2).copied().unwrap_or("");
+        assert_eq!(
+            digest.len(),
+            64,
+            "{name} digest must be SHA-256 hex: {apps_line}"
+        );
+        assert!(
+            digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "{name} digest must be lowercase hex: {apps_line}"
+        );
+        digests.push(digest);
+    }
+    assert_ne!(
+        digests[0], digests[1],
+        "distinct applications must carry distinct digests: {apps_line}"
     );
     assert_eq!(
         std::fs::read_dir(&clean)
