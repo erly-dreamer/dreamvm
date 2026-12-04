@@ -15,13 +15,23 @@ const VERSION_TWO: u8 = 2;
 const MAX_FILES: u32 = 65000;
 
 /// Parsed `.idx` content. The `cur_file` field names the segment
-/// currently being written; the oldest segment to read from is
-/// `(cur_file mod max_files) + 1` per OTP's `find_first_file/1`
-/// (which is caller-side orchestration).
+/// currently being written. Per OTP's `find_first_file/1`
+/// (`disk_log_1.erl:1473-1482`), reading starts from the candidate
+/// `(cur_file mod max_files) + 1` and then skips forward over absent
+/// segment files until one exists or the current file is reached --
+/// the computed candidate is the starting point of that search, not
+/// a guarantee that the oldest existing segment has that number
+/// (filesystem enumeration stays caller-side for this byte-only
+/// parser).
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskLogIndex {
-    /// On-disk format version (0, 1, or 2).
+    /// On-disk format version (0, 1, or 2). Note: the parser's
+    /// fallback for an empty or unrecognised `.idx` is OTP's
+    /// `{1, 0, 0, 0}`, surfaced as `version: 0` with `cur_file: 1`
+    /// and no counters -- shape-identical to a minimal recognised
+    /// legacy v0 file, so `version == 0` alone cannot distinguish a
+    /// fallback result from real legacy data.
     pub version: u8,
     /// 1-based current-file number.
     pub cur_file: u32,

@@ -56,7 +56,12 @@ pub enum DiskLogError {
         offset: u64,
         /// Declared size in the entry's size word.
         declared: u32,
-        /// Remaining bytes after the entry header.
+        /// Remaining bytes when the overflow was detected. Phase-
+        /// dependent by construction: normally counted from the
+        /// payload start (after the 8-byte frame header and, for a
+        /// large entry, its 16-byte MD5), but when a large entry's
+        /// MD5 itself is truncated the count starts at the MD5
+        /// position instead. Diagnostic context, not a layout offset.
         remaining: u64,
     },
     /// ETF decode of an entry payload failed.

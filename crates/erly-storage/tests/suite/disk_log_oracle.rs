@@ -1,19 +1,22 @@
-//! Differential oracle (ADR 0008) for erly-disk-log.
+//! Differential oracle for `erly_storage::disk_log`.
 //!
-//! The probe drives `disk_log:chunk/2` over committed fixtures and
-//! emits each entry's `term_to_binary/1` as a hex string. We round-
-//! trip the parsed `Term` back through `erly_etf::encode_with_prefix`
-//! and compare hex-for-hex. Two byte-identity guarantees underwrite
-//! this:
+//! The committed oracle was captured by historical tooling (an OTP-side
+//! probe that drove `disk_log:chunk/2` over the committed fixtures and
+//! emitted each entry's `term_to_binary/1` as a hex string; that probe
+//! has since been retired from the tree). This test parses the same
+//! fixtures, decodes each entry through `erly_etf::decode_with_prefix`,
+//! re-encodes the decoded `Term` through `erly_etf::encode_with_prefix`,
+//! and compares the sorted hex multisets per segment. Entry order
+//! within a segment and cross-segment chronology are deliberately not
+//! asserted.
 //!
-//! 1. erly-disk-log decoded the same payload bytes that OTP's
-//!    `disk_log:chunk/2` did (via `erly_etf::decode_with_prefix`).
-//! 2. erly-etf's encoder matches OTP's `term_to_binary/1` byte-for-
-//!    byte for canonical shapes, validated by ADR 0008's etf oracle.
-//!
-//! A divergence here therefore signals either a disk_log framing bug
-//! or an etf decode/encode asymmetry; both are in scope for this
-//! oracle to catch.
+//! Matching sorted multisets therefore shows that erly recovered the
+//! same *terms* OTP's chunker did, provided the etf encoder matches
+//! OTP's `term_to_binary/1` byte-for-byte for canonical shapes --
+//! separately validated by the etf oracle (ADR 0008). A divergence
+//! here thus signals either a disk_log framing bug or an etf
+//! decode/encode asymmetry; both are in scope for this oracle to
+//! catch.
 
 use erly_storage::disk_log::{SegmentStatus, parse_index, parse_segment, parse_size};
 use serde::Deserialize;

@@ -67,14 +67,16 @@
 //! - [`write_halt_log`] - the same encoder plus a whole-file
 //!   `std::fs::write`.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
 //! - [`erly_etf`] - the external term format decoder used for each
 //!   entry's payload.
-//! - `erly-ets-snapshot` - reads ETS `tab2file/1` snapshots, whose
-//!   outer container is a `disk_log` segment. Bytes that probe as
-//!   `disk_log` may be ETS snapshots; disambiguation happens at parse.
-//! - `erly-dets` - sibling format parser for OTP DETS on-disk tables.
+//! - `crate::ets` - reads and writes ETS `tab2file/1` snapshots,
+//!   whose outer container is a `disk_log` segment. Bytes that probe
+//!   as `disk_log` may be ETS snapshots; disambiguation happens at
+//!   parse.
+//! - [`crate::dets`] - sibling format reader for OTP DETS on-disk
+//!   tables (and the `.DCD` / `.DAT` members of a mnesia directory).
 //!
 //! ## Runtime stance and limitations
 //!
