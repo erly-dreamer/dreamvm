@@ -116,6 +116,17 @@ pub enum CoverTokioClientError {
         call: &'static str,
     },
 
+    /// `begin` called while a session is already active. The active
+    /// session must be closed with `end` (which collects its final
+    /// snapshot and stops the peer's coverage mode) before a new one
+    /// can begin. This is a client-side precondition violation, not a
+    /// wire-level error.
+    #[error("cover session is already begun (call end first): {call}")]
+    SessionAlreadyBegun {
+        /// Static call name describing which method was rejected.
+        call: &'static str,
+    },
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {

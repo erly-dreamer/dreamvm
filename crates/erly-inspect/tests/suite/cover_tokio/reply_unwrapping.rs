@@ -745,6 +745,50 @@ async fn end_then_begin_again_is_allowed() {
     client.begin(config).await.unwrap();
 }
 
+/// A second `begin` while a session is active is rejected client-side
+/// before any RPC: replacing the recorded mode and roster would skip the
+/// active session's final snapshot. The first session must remain
+/// endable with its own roster intact.
+#[tokio::test]
+async fn begin_while_active_is_rejected_and_first_session_still_ends() {
+    let fn_entry = fn_coverage_entry("run", 0, true);
+    let replies = vec![
+        // first begin
+        atom_term("true"),      // coverage_support
+        atom_list(&["my_mod"]), // erlang:loaded
+        atom_term("function"),  // set_coverage_mode
+        // end: final snapshot + set_coverage_mode(none)
+        proper_list(vec![fn_entry]),
+        atom_term("none"), // set_coverage_mode(none) reply
+    ];
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let mut client = CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let config = native_config_include("my_mod");
+    client.begin(config.clone()).await.unwrap();
+    let sent_after_begin = sent.lock().unwrap().len();
+
+    let err = client.begin(config).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CoverTokioClientError::SessionAlreadyBegun { call: "begin" }
+        ),
+        "expected SessionAlreadyBegun, got {err:?}"
+    );
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        sent_after_begin,
+        "a rejected begin must not issue any RPC"
+    );
+
+    // The first session still owns its mode and roster, so `end` collects
+    // its final snapshot and clears the peer mode.
+    let snap = client.end().await.unwrap();
+    assert_eq!(snap.modules.len(), 1);
+    let f = &snap.modules[0].functions[0];
+    assert_eq!(f.function.as_str(), "run");
+}
+
 // ---------------------------------------------------------------------------
 // between
 // ---------------------------------------------------------------------------

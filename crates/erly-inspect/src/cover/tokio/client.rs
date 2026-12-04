@@ -42,8 +42,8 @@ const MAX_IN_FLIGHT_MODULE_RPCS: usize = 64;
 /// ## Lifecycle
 ///
 /// The typical session sequence:
-/// 1. [`begin`] -- probe `coverage_support`, resolve the path, record the
-///    filtered loaded-module roster, call `set_coverage_mode`.
+/// 1. [`begin`] probes `coverage_support`, resolves the path, records the
+///    filtered loaded-module roster, and calls `set_coverage_mode`.
 /// 2. [`snapshot`] (repeat as needed) -- read counters without resetting.
 /// 3. [`reset`] (optional) -- zero counters for a "next N seconds" window.
 /// 4. [`end`] -- final snapshot + stop coverage mode.
@@ -191,6 +191,12 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Begin a single-peer coverage session.
     ///
+    /// Returns [`CoverTokioClientError::SessionAlreadyBegun`] without
+    /// issuing any RPC when a session is already active: the active
+    /// session owns the peer's coverage mode and the recorded roster,
+    /// and a second `begin` would replace both without collecting the
+    /// first session's final snapshot. Call [`end`](Self::end) first.
+    ///
     /// Probes `code:coverage_support()` to resolve [`CoverPath::Auto`] or an
     /// explicit [`CoverPath::Native`]. Returns
     /// [`CoverTokioClientError::FormPatchDeferred`] when the resolved path
@@ -211,15 +217,6 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// (`erl_bif_coverage.c` raises badarg otherwise); the snapshot
     /// reports per-module reality and skips such modules.
     ///
-    /// Calling `begin` while a session is active replaces the recorded
-    /// mode and roster without collecting the earlier session's final
-    /// snapshot, and leaves the peer's mode at the new session's value.
-    /// Call [`end`](Self::end) first to close a session cleanly. A `begin`
-    /// whose roster query fails after a successful mode write (retry
-    /// paths aside) leaves the peer default set while local state stays
-    /// `SessionNotBegun`; recover by calling `begin` again and `end`ing
-    /// the replacement session, or by restarting the peer.
-    ///
     /// The `config.module_filter` is applied against the peer's loaded module
     /// list (queried via `erlang:loaded/0`). `AnchorPolicy` is accepted in
     /// [`CoverConfig`] for API parity with the blocking sibling but has no
@@ -227,6 +224,13 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// [`CoverTokioClient::end`] is sufficient cleanup because the native
     /// path holds no per-module state worth anchoring.
     pub async fn begin(&mut self, config: CoverConfig) -> Result<(), CoverTokioClientError> {
+        // Reject a second begin before any RPC: the active session owns
+        // the recorded mode and roster, and replacing them would skip the
+        // earlier session's final snapshot.
+        if self.mode.is_some() {
+            return Err(CoverTokioClientError::SessionAlreadyBegun { call: "begin" });
+        }
+
         // Resolve the instrumentation path.
         let resolved_path = if config.path == CoverPath::FormPatch {
             return Err(CoverTokioClientError::FormPatchDeferred {
