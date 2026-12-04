@@ -18,6 +18,7 @@ use crate::file::{
 };
 use erly_symbols::NodeName;
 
+use crate::file::decoding::parse_file_info_reply_matching_format;
 use crate::file::tokio::FileTokioClientError;
 
 /// Default `read_file` response cap of 16 MiB.
@@ -126,11 +127,13 @@ impl<A: AsyncAdapter + Send + 'static> FileTokioClient<A> {
         path: &str,
         options: FileInfoOptions,
     ) -> Result<FileInfo, FileTokioClientError> {
+        let time_format = options.time_format;
         let reply = self
             .0
             .run_rpc(encode_read_file_info_with_options_call(path, options))
             .await?;
-        parse_file_info_reply(reply, "file:read_file_info/2").map_err(Into::into)
+        parse_file_info_reply_matching_format(reply, "file:read_file_info/2", time_format)
+            .map_err(Into::into)
     }
 
     /// Write bytes, replacing existing contents.
@@ -224,11 +227,13 @@ impl<A: AsyncAdapter + Send + 'static> FileTokioClient<A> {
         path: &str,
         options: FileInfoOptions,
     ) -> Result<FileInfo, FileTokioClientError> {
+        let time_format = options.time_format;
         let reply = self
             .0
             .run_rpc(encode_read_link_info_with_options_call(path, options))
             .await?;
-        parse_file_info_reply(reply, "file:read_link_info/2").map_err(Into::into)
+        parse_file_info_reply_matching_format(reply, "file:read_link_info/2", time_format)
+            .map_err(Into::into)
     }
 
     /// Create a hard link.

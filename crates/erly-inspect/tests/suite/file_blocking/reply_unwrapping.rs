@@ -600,3 +600,93 @@ fn link_queries_decode_target_and_symlink_metadata() {
         &proper_list(vec![wire_charlist("/tmp/sym"), expected_opts])
     );
 }
+
+/// A reply in the other time representation is not the answer to the
+/// request: OTP honors `{time, posix}` with epoch seconds and
+/// `{time, local}`/`{time, universal}` with calendar tuples, so the
+/// option-aware wrappers reject a mismatched shape instead of returning
+/// times in the wrong representation.
+#[test]
+fn read_file_info_with_options_rejects_time_format_mismatch() {
+    // Calendar reply, Posix requested.
+    let mut live = build_live(vec![make_file_info_reply(1024, "regular")]);
+    let err = live
+        .read_file_info_with_options(
+            "/etc/hostname",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Posix,
+                raw: false,
+            },
+        )
+        .expect_err("calendar reply to a posix request must be rejected");
+    assert!(
+        matches!(
+            err,
+            FileClientError::Codec(FileError::WrongFieldType { .. })
+        ),
+        "expected WrongFieldType for the calendar reply, got {err:?}"
+    );
+
+    // Posix reply, Local requested.
+    let posix_time = Term::Integer(1_700_000_000);
+    let posix_reply = make_file_info_reply_with_time(1024, "regular", posix_time);
+    let mut live = build_live(vec![posix_reply]);
+    let err = live
+        .read_file_info_with_options(
+            "/etc/hostname",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Local,
+                raw: false,
+            },
+        )
+        .expect_err("posix reply to a local request must be rejected");
+    assert!(
+        matches!(
+            err,
+            FileClientError::Codec(FileError::WrongFieldType { .. })
+        ),
+        "expected WrongFieldType for the posix reply, got {err:?}"
+    );
+}
+
+/// The link-info variant shares the format check.
+#[test]
+fn read_link_info_with_options_rejects_time_format_mismatch() {
+    let mut live = build_live(vec![make_file_info_reply(1, "symlink")]);
+    let err = live
+        .read_link_info_with_options(
+            "/tmp/link",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Posix,
+                raw: false,
+            },
+        )
+        .expect_err("calendar reply to a posix link-info request must be rejected");
+    assert!(
+        matches!(
+            err,
+            FileClientError::Codec(FileError::WrongFieldType { .. })
+        ),
+        "expected WrongFieldType, got {err:?}"
+    );
+}
+
+/// A file_info tuple with an arbitrary time term in all three slots.
+fn make_file_info_reply_with_time(size: i32, file_type: &str, time: Term) -> Term {
+    ok_reply(Term::Tuple(vec![
+        atom_term("file_info"),
+        Term::Integer(size),
+        atom_term(file_type),
+        atom_term("read"),
+        time.clone(),
+        time.clone(),
+        time,
+        Term::Integer(0o644),
+        Term::Integer(1),
+        Term::Integer(8),
+        Term::Integer(0),
+        Term::Integer(12345),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ]))
+}

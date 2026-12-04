@@ -243,3 +243,91 @@ fn node_down_display_names_call() {
     };
     assert!(error.to_string().contains("file:read_link/1"));
 }
+
+/// A reply in the other time representation is not the answer to the
+/// request: OTP honors `{time, posix}` with epoch seconds and
+/// `{time, local}`/`{time, universal}` with calendar tuples, so the
+/// option-aware wrappers reject a mismatched shape instead of returning
+/// times in the wrong representation.
+#[tokio::test]
+async fn read_file_info_with_options_rejects_time_format_mismatch() {
+    // Calendar reply, Posix requested.
+    let (live, _sent) = client_with_sent(vec![file_info("regular")]);
+    let err = live
+        .read_file_info_with_options(
+            "/etc/hostname",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Posix,
+                raw: false,
+            },
+        )
+        .await
+        .expect_err("calendar reply to a posix request must be rejected");
+    assert!(
+        matches!(
+            err,
+            FileTokioClientError::Codec(FileError::WrongFieldType { .. })
+        ),
+        "expected WrongFieldType for the calendar reply, got {err:?}"
+    );
+
+    // Posix reply, Local requested.
+    let posix_time = Term::Integer(1_700_000_000);
+    let posix_reply = ok(Term::Tuple(vec![
+        atom("file_info"),
+        Term::Integer(3),
+        atom("regular"),
+        atom("read_write"),
+        posix_time.clone(),
+        posix_time.clone(),
+        posix_time,
+        Term::Integer(0o640),
+        Term::Integer(1),
+        Term::Integer(1),
+        Term::Integer(0),
+        Term::Integer(2),
+        Term::Integer(1000),
+        Term::Integer(1000),
+    ]));
+    let (live, _sent) = client_with_sent(vec![posix_reply]);
+    let err = live
+        .read_file_info_with_options(
+            "/etc/hostname",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Local,
+                raw: false,
+            },
+        )
+        .await
+        .expect_err("posix reply to a local request must be rejected");
+    assert!(
+        matches!(
+            err,
+            FileTokioClientError::Codec(FileError::WrongFieldType { .. })
+        ),
+        "expected WrongFieldType for the posix reply, got {err:?}"
+    );
+}
+
+/// The link-info variant shares the format check.
+#[tokio::test]
+async fn read_link_info_with_options_rejects_time_format_mismatch() {
+    let (live, _sent) = client_with_sent(vec![file_info("symlink")]);
+    let err = live
+        .read_link_info_with_options(
+            "/tmp/link",
+            FileInfoOptions {
+                time_format: FileTimeFormat::Posix,
+                raw: false,
+            },
+        )
+        .await
+        .expect_err("calendar reply to a posix link-info request must be rejected");
+    assert!(
+        matches!(
+            err,
+            FileTokioClientError::Codec(FileError::WrongFieldType { .. })
+        ),
+        "expected WrongFieldType, got {err:?}"
+    );
+}

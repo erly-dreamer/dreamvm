@@ -13,10 +13,10 @@
 //! posix atoms surface as `PosixError::Other(atom)`.
 
 use crate::deps::erly_rpc::take_badrpc_reason;
-use erly_etf::{Term, term_to_i64, term_to_u64};
+use erly_etf::{Term, TermDescription, term_to_i64, term_to_u64};
 
 use crate::file::error::{FileError, PosixError, describe_term};
-use crate::file::types::{Access, FileInfo, FileTime, FileType};
+use crate::file::types::{Access, FileInfo, FileTime, FileTimeFormat, FileType};
 
 // ---------------------------------------------------------------------------
 // file:read_file/1
@@ -159,6 +159,51 @@ pub fn parse_list_dir_reply(mut term: Term) -> Result<Vec<String>, FileError> {
 /// Reference: `kernel/include/file.hrl`, `kernel/src/file.erl:665-666`.
 pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
     parse_file_info_reply(term, "file:read_file_info/1")
+}
+
+/// Parse a `read_file_info/2` or `read_link_info/2` reply and check the
+/// decoded time fields against the representation the request asked for.
+///
+/// OTP honors the `{time, _}` option (`file.erl`): a `posix` request is
+/// answered with epoch-seconds integers and a `local`/`universal`
+/// request with calendar tuples. The option-blind [`parse_file_info_reply`]
+/// accepts either shape, so a reply in the other representation would
+/// silently type-check; this boundary rejects it instead.
+///
+/// The shared sans-I/O codec keeps its option-blind signature (the
+/// borrowed [`crate::file::calls`] descriptors decode replies without
+/// seeing the request); only the four option-aware client wrappers route
+/// through here.
+pub(crate) fn parse_file_info_reply_matching_format(
+    term: Term,
+    call: &'static str,
+    time_format: FileTimeFormat,
+) -> Result<FileInfo, FileError> {
+    let info = parse_file_info_reply(term, call)?;
+    let expect_posix = matches!(time_format, FileTimeFormat::Posix);
+    let times = [
+        info.atime.as_ref(),
+        info.mtime.as_ref(),
+        info.ctime.as_ref(),
+    ];
+    let offending = times
+        .into_iter()
+        .flatten()
+        .find(|t| matches!(t, FileTime::Posix { .. }) != expect_posix);
+    if let Some(offending) = offending {
+        // Describe the observed wire shape: an epoch-seconds integer for
+        // a Posix time, the outer 2-tuple of a calendar datetime.
+        let got = match offending {
+            FileTime::Posix { seconds } => TermDescription::Integer(*seconds),
+            FileTime::Calendar { .. } => TermDescription::Tuple(2),
+        };
+        return Err(FileError::WrongFieldType {
+            field: "atime/mtime/ctime",
+            call,
+            got,
+        });
+    }
+    Ok(info)
 }
 
 /// Parse a `file:read_file_info/1,2` or `file:read_link_info/1,2` reply.
@@ -505,8 +550,12 @@ fn decode_access(t: &Term, call: &'static str) -> Result<Access, FileError> {
 /// argument form with `{time, posix}` returns a non-negative integer.
 ///
 /// Calendar fields must lie in the `calendar:datetime()` domains (month
-/// 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60); a value outside
-/// its domain is `WrongFieldType` even though its integer width fits.
+/// 1-12, day 1-31, hour 0-23, minute 0-59, second 0-59 per
+/// `calendar.erl:170-176`), with second 60 additionally tolerated for
+/// platforms that report leap seconds -- the documented
+/// [`FileTime::Calendar`] range, which is wider than OTP's `calendar`
+/// domain. Any other out-of-domain value is `WrongFieldType` even though
+/// its integer width fits.
 ///
 /// Reference: `kernel/include/file.hrl:32-43`.
 fn decode_file_time(
@@ -577,11 +626,13 @@ fn decode_file_time(
     let minute = require_u8(&time_fields[1], field, call)?;
     let second = require_u8(&time_fields[2], field, call)?;
 
-    // Calendar domains per the `FileTime::Calendar` contract (OTP's
-    // `calendar:datetime()`): month 1-12, day 1-31, hour 0-23, minute
-    // 0-59, second 0-59 or 60 for a leap second. Integer-width checks
-    // above cannot catch an out-of-domain value; publishing one would
-    // violate the typed value's documented ranges.
+    // Calendar domains per `calendar:datetime()` (`calendar.erl:170-176`:
+    // month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-59), with
+    // second 60 additionally tolerated for platforms that report leap
+    // seconds, matching the `FileTime::Calendar` contract's documented
+    // range. Integer-width checks above cannot catch an out-of-domain
+    // value; publishing one would violate the typed value's documented
+    // ranges.
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || hour > 23
