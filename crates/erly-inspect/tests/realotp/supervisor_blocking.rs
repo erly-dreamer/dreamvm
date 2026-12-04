@@ -215,8 +215,17 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 start_and_block() ->
-    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
-    receive stop -> ok end.
+    case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
+        {ok, _Sup} ->
+            receive stop -> ok end;
+        %% A lost RPC reply makes the one-shot driver retry erlang:spawn/3
+        %% without reconciling the first attempt. The first attempt owns the
+        %% registered name; this duplicate exits instead of crashing the
+        %% fixture (its abnormal link exit does not reach the winning
+        %% supervisor's parent).
+        {error, {already_started, _Sup}} ->
+            exit(normal)
+    end.
 
 init([]) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
@@ -237,7 +246,11 @@ worker_loop() ->
 ";
 
 /// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
-/// Returns the raw reply `Term` on success, panics on timeout or transport error.
+/// Retries transient connect/send/poll failures on a fresh connection until
+/// the 20s overall deadline; panics if no reply has arrived by then. Note
+/// that a timed-out attempt whose call still executed on the peer is NOT
+/// reconciled before resubmission -- fixture-side subjects spawned through
+/// this helper therefore handle a duplicate start (see `start_and_block`).
 fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
     let peer = fixture.peer_node_name();
     let mut opts = fixture.connect_options();
@@ -286,6 +299,20 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
                 };
             for ev in events {
                 rpc.on_event(ev);
+            }
+            // The peer's rpc worker monitors our synthesised caller pid, and
+            // the state machine answers its MONITOR_P with a queued
+            // MONITOR_P_EXIT that only reaches the wire if this driver
+            // drains it -- the same contract as the cover fixture driver.
+            let mut outbound_ok = true;
+            while let Some(out) = rpc.take_outbound() {
+                if DistConnection::send(&mut conn, out).is_err() {
+                    outbound_ok = false;
+                    break;
+                }
+            }
+            if !outbound_ok {
+                break None;
             }
             match rpc.poll(pending_id) {
                 Status::Ready(reply) => break Some(reply),
@@ -558,8 +585,17 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 start_and_block() ->
-    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
-    receive stop -> ok end.
+    case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
+        {ok, _Sup} ->
+            receive stop -> ok end;
+        %% A lost RPC reply makes the one-shot driver retry erlang:spawn/3
+        %% without reconciling the first attempt. The first attempt owns the
+        %% registered name; this duplicate exits instead of crashing the
+        %% fixture (its abnormal link exit does not reach the winning
+        %% supervisor's parent).
+        {error, {already_started, _Sup}} ->
+            exit(normal)
+    end.
 
 init([]) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
@@ -783,8 +819,17 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 start_and_block() ->
-    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
-    receive stop -> ok end.
+    case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
+        {ok, _Sup} ->
+            receive stop -> ok end;
+        %% A lost RPC reply makes the one-shot driver retry erlang:spawn/3
+        %% without reconciling the first attempt. The first attempt owns the
+        %% registered name; this duplicate exits instead of crashing the
+        %% fixture (its abnormal link exit does not reach the winning
+        %% supervisor's parent).
+        {error, {already_started, _Sup}} ->
+            exit(normal)
+    end.
 
 init([]) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},

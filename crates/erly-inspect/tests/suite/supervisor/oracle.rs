@@ -9,6 +9,33 @@ use erly_inspect::supervisor::{
 
 const ORACLE_TOML: &str = include_str!("../../fixtures/supervisor_oracle.toml");
 
+/// The captured scenario roster, in fixture order. Guards the same way the
+/// system-info oracle does: a fixture that loses, gains, reorders, or
+/// duplicates a scenario is a drift from the pinned capture, not a silent
+/// subset.
+const EXPECTED_SCENARIOS: &[&str] = &[
+    "which_children empty",
+    "which_children one worker running",
+    "which_children terminated child undefined state",
+    "which_children supervisor type child",
+    "which_child found",
+    "which_child not_found",
+    "check_childspecs valid",
+    "check_childspecs valid with auto_shutdown",
+    "count_children empty supervisor",
+    "count_children one worker running",
+    "count_children worker terminated",
+    "get_childspec found",
+    "get_childspec not_found",
+    "get_callback_module returns module atom",
+    "start_child simple_one_for_one ok",
+    "terminate_child ok",
+    "delete_child ok after terminate",
+    "restart_child ok after terminate",
+    "stop default reason and timeout",
+    "stop explicit reason and finite timeout",
+];
+
 // ---------------------------------------------------------------------------
 // Oracle TOML schema
 // ---------------------------------------------------------------------------
@@ -37,6 +64,16 @@ struct Entry {
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let descriptions: Vec<&str> = parsed
+        .entry
+        .iter()
+        .map(|e| e.description.as_str())
+        .collect();
+    assert_eq!(
+        descriptions.as_slice(),
+        EXPECTED_SCENARIOS,
+        "oracle scenario roster drifted from the pinned capture"
+    );
     parsed.entry
 }
 
@@ -57,7 +94,8 @@ fn decode_reply(entry: &Entry) -> Term {
 }
 
 /// Parse a `name:type;...` children string into an ordered vec of
-/// `(name, type_str)` pairs.
+/// `(name, type_str)` pairs, matching the archived producer's grammar:
+/// each spec must split into exactly the two fields.
 fn parse_children(children: &str) -> Vec<(&str, &str)> {
     if children.is_empty() {
         return vec![];
@@ -66,16 +104,26 @@ fn parse_children(children: &str) -> Vec<(&str, &str)> {
         .split(';')
         .filter(|s| !s.is_empty())
         .map(|spec| {
-            let mut parts = spec.splitn(2, ':');
+            let mut parts = spec.split(':');
             let name = parts.next().expect("child name");
-            let typ = parts.next().expect("child type");
+            let typ = parts.next().unwrap_or_else(|| {
+                panic!("child spec must be name:type, got {spec:?}")
+            });
+            assert!(
+                parts.next().is_none(),
+                "child spec must be name:type, got {spec:?}"
+            );
             (name, typ)
         })
         .collect()
 }
 
-/// Parse a `op:arg;...` setup_ops string into an ordered vec.
+/// Parse a `op:arg;...` setup_ops string into an ordered vec, matching the
+/// archived producer's grammar: every op must be one of the producer's
+/// supported two-field forms, otherwise the producer performed no setup and
+/// the consumer's derived expectations would be silently wrong.
 fn parse_setup_ops(setup_ops: &str) -> Vec<(&str, &str)> {
+    const SUPPORTED_VERBS: [&str; 3] = ["start_child_soo", "terminate_child", "delete_child"];
     if setup_ops.is_empty() {
         return vec![];
     }
@@ -83,9 +131,20 @@ fn parse_setup_ops(setup_ops: &str) -> Vec<(&str, &str)> {
         .split(';')
         .filter(|s| !s.is_empty())
         .map(|op| {
-            let mut parts = op.splitn(2, ':');
+            let mut parts = op.split(':');
             let verb = parts.next().expect("setup op verb");
-            let arg = parts.next().unwrap_or("");
+            let arg = parts
+                .next()
+                .unwrap_or_else(|| panic!("setup op must be verb:arg, got {op:?}"));
+            assert!(
+                parts.next().is_none(),
+                "setup op must be verb:arg, got {op:?}"
+            );
+            assert!(
+                SUPPORTED_VERBS.contains(&verb),
+                "setup op verb {verb:?} is not a producer-supported form"
+            );
+            assert!(!arg.is_empty(), "setup op argument must be nonempty: {op:?}");
             (verb, arg)
         })
         .collect()
@@ -167,11 +226,16 @@ fn assert_which_children(entry: &Entry, reply: Term) {
             )
         });
 
-        // Verify type matches the declared type.
-        let expected_type = if *type_str == "supervisor" {
-            ChildType::Supervisor
-        } else {
-            ChildType::Worker
+        // Verify type matches the declared type. The captured fixture
+        // domain is exactly the two OTP child types; anything else is
+        // fixture drift, not a worker.
+        let expected_type = match *type_str {
+            "supervisor" => ChildType::Supervisor,
+            "worker" => ChildType::Worker,
+            other => panic!(
+                "{}: unsupported declared child type {other:?}",
+                entry.description
+            ),
         };
         assert_eq!(
             child_info.child_type, expected_type,
@@ -242,15 +306,20 @@ fn assert_count_children(entry: &Entry, reply: Term) {
 
     let children = parse_children(&entry.children);
     let setup_ops = parse_setup_ops(&entry.setup_ops);
-    let terminated_count = setup_ops
+    // A terminated non-temporary child keeps its spec (pid becomes
+    // undefined), so active drops by one per distinct terminated target.
+    // Repeated terminate_child ops for one target are not distinct child
+    // states; OTP's second terminate would report not_found.
+    let terminated: std::collections::HashSet<&str> = setup_ops
         .iter()
         .filter(|(v, _)| *v == "terminate_child")
-        .count();
+        .map(|(_, id)| *id)
+        .collect();
 
     let worker_count = children.iter().filter(|(_, t)| *t == "worker").count() as u64;
     let sup_count = children.iter().filter(|(_, t)| *t == "supervisor").count() as u64;
     let total_specs = children.len() as u64;
-    let expected_active = total_specs - terminated_count as u64;
+    let expected_active = total_specs - terminated.len() as u64;
 
     assert_eq!(
         result.specs, total_specs,
