@@ -1037,6 +1037,18 @@ fn pid_ext_node_atom_cache_ref_without_attab_returns_atom_cache_ref_error() {
     );
 }
 
+#[test]
+fn pid_ext_node_atom_cache_ref_without_index_returns_atom_cache_ref_error() {
+    // The table check precedes the index read in both cache-ref positions,
+    // so a tag byte with no index reports AtomCacheRef from the atom
+    // position too instead of Truncated from the failed index read.
+    let v = [103, 82]; // PID_EXT whose node position is ATOM_CACHE_REF, no tix
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v.to_vec())).unwrap_err(),
+        DecodeError::AtomCacheRef
+    );
+}
+
 // ---------------------------------------------------------------------------
 // COMPRESSED wrapper
 // ---------------------------------------------------------------------------
@@ -1050,6 +1062,31 @@ fn compressed_wrapper() {
     assert_eq!(
         decode_with_prefix(&with_prefix(compress_raw_term(&inner))).unwrap(),
         Term::Atom(Atom::known("hello"))
+    );
+}
+
+#[test]
+fn compressed_declared_size_mismatch_reports_decompress_error() {
+    // A complete zlib body whose declared uncompressed size disagrees with
+    // the inflated bytes is a corrupt wrapper (Decompress), not a
+    // truncated term body.
+    use std::io::Write as _;
+
+    let inner: Vec<u8> = vec![97, 1]; // SMALL_INTEGER_EXT 1: two bytes
+    let mut compressed = Vec::new();
+    {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::default());
+        encoder.write_all(&inner).unwrap();
+        encoder.finish().unwrap();
+    }
+    let mut wrapper = vec![80];
+    wrapper.extend_from_slice(&1u32.to_be_bytes()); // declared one byte
+    wrapper.extend_from_slice(&compressed);
+    let err = decode_with_prefix(&with_prefix(wrapper)).unwrap_err();
+    assert!(
+        matches!(err, DecodeError::Decompress(_)),
+        "expected Decompress for the size mismatch, got {err:?}"
     );
 }
 
@@ -1624,10 +1661,12 @@ fn compressed_size_at_cap_with_tiny_stream_is_bounded() {
     let mut v = vec![80];
     v.extend_from_slice(&(32_u32 * 1024 * 1024).to_be_bytes());
     v.extend_from_slice(&compressed);
-    assert_eq!(
+    // The inflated byte count disagrees with the declared size: a corrupt
+    // wrapper reports Decompress, not a truncated term body.
+    assert!(matches!(
         decode_with_prefix(&with_prefix(v)).unwrap_err(),
-        DecodeError::Truncated,
-    );
+        DecodeError::Decompress(_)
+    ),);
 }
 
 #[test]
@@ -1650,10 +1689,12 @@ fn compressed_declared_size_larger_than_inflated() {
     v.extend_from_slice(&1000u32.to_be_bytes());
     v.extend_from_slice(&compressed);
 
-    assert_eq!(
+    // The inflated byte count disagrees with the declared size: a corrupt
+    // wrapper reports Decompress, not a truncated term body.
+    assert!(matches!(
         decode_with_prefix(&with_prefix(v)).unwrap_err(),
-        DecodeError::Truncated
-    );
+        DecodeError::Decompress(_)
+    ));
 }
 
 #[test]
@@ -1661,10 +1702,10 @@ fn compressed_declared_size_smaller_than_inflated_is_rejected() {
     let bytes = compress_raw_term(&vec![97; 1024 * 1024]);
     let mut undersized = bytes;
     undersized[1..5].copy_from_slice(&1u32.to_be_bytes());
-    assert_eq!(
+    assert!(matches!(
         decode_with_prefix(&with_prefix(undersized)).unwrap_err(),
-        DecodeError::Truncated
-    );
+        DecodeError::Decompress(_)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,6 +1995,35 @@ fn new_fun_ext_non_pid_in_pid_position() {
         err,
         DecodeError::NewFunPidExpected { observed_tag: 106 },
         "expected NewFunPidExpected(106) for NIL_EXT in Pid position, got {err:?}"
+    );
+}
+
+#[test]
+fn new_fun_ext_creator_tuple_header_without_child_is_pid_type_error() {
+    // A creator position holding a SMALL_TUPLE_EXT tag with no child is a
+    // non-pid creator. The typed pid reader rejects it before any frame
+    // opens, so the tree decoder reports NewFunPidExpected instead of
+    // decoding the tuple shape and hitting Truncated for its missing
+    // child.
+    let uniq = [0u8; 16];
+    let mut payload: Vec<u8> = Vec::new();
+    payload.push(0u8); // arity
+    payload.extend_from_slice(&uniq);
+    payload.extend_from_slice(&0u32.to_be_bytes()); // index
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+    payload.extend_from_slice(&[119, 1, b'm']); // module atom "m"
+    payload.extend_from_slice(&[97, 0]); // old_index
+    payload.extend_from_slice(&[97, 0]); // old_uniq
+    payload.push(104); // SMALL_TUPLE_EXT tag in Pid position, no child follows
+    let size = (4 + payload.len()) as u32;
+    let mut v = vec![112]; // NEW_FUN_EXT tag
+    v.extend_from_slice(&size.to_be_bytes());
+    v.extend_from_slice(&payload);
+    let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
+    assert_eq!(
+        err,
+        DecodeError::NewFunPidExpected { observed_tag: 104 },
+        "expected NewFunPidExpected(104) for a tuple header in Pid position, got {err:?}"
     );
 }
 

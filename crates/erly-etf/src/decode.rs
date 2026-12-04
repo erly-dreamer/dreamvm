@@ -193,8 +193,7 @@ enum BuildFrame {
         module: Option<erly_symbols::Atom>,
         old_index: i32,
         old_uniq: i32,
-        creator_tag: u8,
-        pid: Option<Pid>,
+        pid: Pid,
         free_vars: Vec<Term>,
         remaining_free_vars: usize,
     },
@@ -597,7 +596,12 @@ impl<'a, 'b> Decoder<'a, 'b> {
         };
         self.pos += consumed;
         if inflated.len() != uncompressed_size {
-            return Err(DecodeError::Truncated);
+            // A mismatch between the declared and actual inflated sizes is
+            // a corrupt compressed wrapper, not a truncated term body.
+            return Err(DecodeError::Decompress(format!(
+                "declared uncompressed size {uncompressed_size} does not match {} decompressed bytes",
+                inflated.len()
+            )));
         }
         Ok(inflated)
     }
@@ -998,8 +1002,25 @@ impl<'a, 'b> Decoder<'a, 'b> {
         // OldIndex and OldUniq are encoded as SMALL_INTEGER_EXT or INTEGER_EXT.
         let old_index = self.read_integer_term()?;
         let old_uniq = self.read_integer_term()?;
-        // Pid is encoded as a PID term (new or legacy).
+        // The creator is a PID term (new or legacy). Reading it through the
+        // typed pid reader before the frame opens settles the field's type
+        // at its read boundary: a non-pid tag reports NewFunPidExpected
+        // here instead of after an unrelated term shape decodes.
         let pid_tag = self.read_u8()?;
+        let pid = self.read_pid_for_tag(pid_tag)?;
+        if num_free == 0 {
+            return Ok(DecodeStep::Complete(Term::new_fun(NewFun {
+                size,
+                arity,
+                uniq,
+                index,
+                module,
+                old_index,
+                old_uniq,
+                pid,
+                free_vars: Vec::new(),
+            })));
+        }
         Ok(DecodeStep::Descend {
             frame: BuildFrame::NewFun {
                 size,
@@ -1009,12 +1030,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 module: Some(module),
                 old_index,
                 old_uniq,
-                creator_tag: pid_tag,
-                pid: None,
+                pid,
                 free_vars: Vec::with_capacity(num_free as usize),
                 remaining_free_vars: num_free as usize,
             },
-            request: Request::Tagged(pid_tag),
+            request: Request::Term,
         })
     }
 
@@ -1195,49 +1215,25 @@ impl BuildFrame {
                 module,
                 old_index,
                 old_uniq,
-                creator_tag,
                 pid,
                 free_vars,
                 remaining_free_vars,
             } => {
-                if pid.is_some() {
-                    free_vars.push(term);
-                    *remaining_free_vars -= 1;
-                    if *remaining_free_vars == 0 {
-                        Ok(FrameStep::Complete(Term::new_fun(NewFun {
-                            size: *size,
-                            arity: *arity,
-                            uniq: *uniq,
-                            index: *index,
-                            module: module.take().expect("a new-fun frame retains its module"),
-                            old_index: *old_index,
-                            old_uniq: *old_uniq,
-                            pid: pid.take().expect("a new-fun frame has decoded its creator"),
-                            free_vars: core::mem::take(free_vars),
-                        })))
-                    } else {
-                        Ok(FrameStep::Descend(Request::Term))
-                    }
+                free_vars.push(term);
+                *remaining_free_vars -= 1;
+                if *remaining_free_vars == 0 {
+                    Ok(FrameStep::Complete(Term::new_fun(NewFun {
+                        size: *size,
+                        arity: *arity,
+                        uniq: *uniq,
+                        index: *index,
+                        module: module.take().expect("a new-fun frame retains its module"),
+                        old_index: *old_index,
+                        old_uniq: *old_uniq,
+                        pid: pid.clone(),
+                        free_vars: core::mem::take(free_vars),
+                    })))
                 } else {
-                    let Term::Pid(creator) = &term else {
-                        return Err(DecodeError::NewFunPidExpected {
-                            observed_tag: *creator_tag,
-                        });
-                    };
-                    *pid = Some(creator.clone());
-                    if *remaining_free_vars == 0 {
-                        return Ok(FrameStep::Complete(Term::new_fun(NewFun {
-                            size: *size,
-                            arity: *arity,
-                            uniq: *uniq,
-                            index: *index,
-                            module: module.take().expect("a new-fun frame retains its module"),
-                            old_index: *old_index,
-                            old_uniq: *old_uniq,
-                            pid: pid.take().expect("a new-fun frame has decoded its creator"),
-                            free_vars: core::mem::take(free_vars),
-                        })));
-                    }
                     Ok(FrameStep::Descend(Request::Term))
                 }
             }
