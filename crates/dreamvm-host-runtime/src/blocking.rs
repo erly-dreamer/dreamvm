@@ -93,7 +93,15 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the worker entered the blocking region within 5s");
-        assert_eq!(runtime.block_on(async { 35 }), 35);
+
+        // The sole worker core must be handed off: a second task completes
+        // while the first task is blocked on this thread.
+        let (second_tx, second_rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move { second_tx.send(()).expect("report second task") });
+        second_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second task ran on the handed-off worker");
+
         release_tx.send(()).expect("release blocked worker");
         let joined = runtime
             .block_on(async { tokio::time::timeout(Duration::from_secs(5), blocked).await })
