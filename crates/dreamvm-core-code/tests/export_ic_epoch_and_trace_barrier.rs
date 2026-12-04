@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Export inline-cache lifetime across unrelated module loads, using real BEAM fixtures.
+//! Export inline-cache lifetime across unrelated module loads, using real BEAM fixtures:
+//! `CodeServer` epochs, `ExportIC` probe/populate/invalidation over sequential target
+//! generations, and the `OriginAlloc<Code>` byte reclaim around them.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

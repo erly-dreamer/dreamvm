@@ -5760,13 +5760,11 @@ mod loader_distill {
                 119, 10, b'e', b'l', b'i', b'x', b'i', b'r', b'_', b'e', b'r', b'l',
             ]);
             term.extend_from_slice(&[104, 3]);
+            term.extend_from_slice(&[119, 9, b'e', b'l', b'i', b'x', b'i', b'r', b'_', b'v', b'1']);
             term.extend_from_slice(&[
-                119, 9, b'e', b'l', b'i', b'x', b'i', b'r', b'_', b'v', b'1',
-            ]);
-            term.extend_from_slice(&[
-                116, 0, 0, 0, 1, 119, 6, b's', b't', b'r', b'u', b'c', b't', 108, 0, 0, 0, 1,
-                116, 0, 0, 0, 1, 119, 5, b'f', b'i', b'e', b'l', b'd', 119, 4, b's', b'i', b'z',
-                b'e', 106, 106,
+                116, 0, 0, 0, 1, 119, 6, b's', b't', b'r', b'u', b'c', b't', 108, 0, 0, 0, 1, 116,
+                0, 0, 0, 1, 119, 5, b'f', b'i', b'e', b'l', b'd', 119, 4, b's', b'i', b'z', b'e',
+                106, 106,
             ]);
             term.push(106);
 
@@ -5782,7 +5780,10 @@ mod loader_distill {
             let mut exact_compressed = vec![131, 80];
             exact_compressed.extend_from_slice(&(term.len() as u32).to_be_bytes());
             exact_compressed.extend_from_slice(&compressed);
-            assert_eq!(extract_elixir_struct_field_names_slim(&exact_compressed), keys);
+            assert_eq!(
+                extract_elixir_struct_field_names_slim(&exact_compressed),
+                keys
+            );
 
             let mut wrong_size = vec![131, 80];
             wrong_size.extend_from_slice(&((term.len() as u32) + 1).to_be_bytes());

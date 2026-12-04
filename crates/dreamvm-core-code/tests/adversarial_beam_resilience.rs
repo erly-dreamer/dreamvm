@@ -131,7 +131,10 @@ fn truncated_real_beam_and_corrupted_code_chunks_return_typed_errors() {
     let atoms = AtomTable::with_bootstrap();
     let real = sample_beam_bytes();
 
-    // Every truncated prefix of a real .beam must fail closed without panicking
+    // Sampled truncation boundaries of a real .beam: each must fail closed
+    // without panicking. The sampled lens cover the container header, the
+    // first chunk header, mid-payload, and the final byte; exhaustiveness
+    // over every prefix length is not claimed.
     for len in [1usize, 4, 8, 11, 12, 20, 64, real.len() / 2, real.len() - 1] {
         let err = load_beam_module(&real[..len], &atoms);
         assert!(
@@ -247,7 +250,12 @@ fn line_table_versions_and_corrupted_litt_resilience() {
     let atoms = AtomTable::with_bootstrap();
     let real = sample_beam_bytes();
 
-    // Unknown Line version (v1): OTP accepts and discards line table cleanly
+    // Unknown Line version (v1). This is a DREAM-only assertion: the loader
+    // parses and loads the module and discards the line table. Stock OTP
+    // 29.1.2 behaves the same way (it loads a Line-v1-patched module without
+    // parsing the line contents, treating success as an admitted optional
+    // table); that precedent was probed on the pinned runtime, not asserted
+    // here.
     let (_, line_start, line_size) = find_chunk(&real, b"Line");
     assert!(line_size >= 20, "real fixture must have Line chunk");
     let mut future_line = real.clone();
@@ -287,8 +295,9 @@ fn gzip_wrapped_and_obsolete_latin1_atom_beam_diagnostics() {
     let atoms = AtomTable::with_bootstrap();
     let real = sample_beam_bytes();
 
-    // Gzip-compressed bytes passed directly to load_beam_module (currently raw IFF expected)
-    // Verify no panic on raw gzip stream or corrupted gzip trailer
+    // A malformed gzip stream (valid gzip header followed by raw, uncompressed
+    // `.beam` bytes) must fail closed without panicking. Valid gzip wrapping is
+    // accepted and is exercised separately below.
     let mut gz = Vec::new();
     gz.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 3])
         .unwrap();

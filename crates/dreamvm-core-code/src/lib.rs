@@ -2629,7 +2629,11 @@ pub struct CodeModule {
     /// its located items when loaded instrumented, else `[]`.
     pub debug_info_lit: RawWord,
     /// Optional runtime coverage tables. Loading under [`CoverageMode::None`]
-    /// can still produce line counters when the compiler requests them.
+    /// can still produce line counters when the compiler requests them; a
+    /// compiler-forced module without executable lines loads with
+    /// `line_counters` mode, where line coverage answers `[]` and function
+    /// coverage is empty only when the module tracks no functions, as OTP's
+    /// loader does.
     pub coverage: Option<Arc<ModuleCoverage>>,
     pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
     pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
