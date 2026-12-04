@@ -836,7 +836,7 @@ async fn start_profiling_all_processes_expands_pid_list_and_starts() {
     };
     let replies = vec![
         ok_pid_reply(),         // eprof:start
-        pid_list.clone(),       // erlang:processes/0 -- pid list for AllProcesses
+        pid_list.clone(),       // erlang:processes/0: pid list for AllProcesses
         atom_term("profiling"), // eprof:start_profiling(pids, pattern) -- step 2
     ];
     let (live, sent) = build_live_with_sent(replies);

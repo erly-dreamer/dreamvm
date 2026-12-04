@@ -672,14 +672,16 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Not cancellation-safe as a whole: dropping the future loses the
     /// measurement result. The *cleanup* is custody-owned: once the
     /// `eprof:start/0` reply is accepted, the window holds a private
-    /// cleanup owner, and dropping the future at any later point
-    /// hands the still-owed `eprof:stop_profiling/0` / `eprof:stop/0` to a
-    /// task spawned on the runtime captured at construction (fprof's
-    /// custody pattern), so a peer that acknowledged this window's
-    /// profiling is not left with tracing enabled and a leaked gen_server.
-    /// Each cleanup leg is issued exactly once: the sample's own legs
-    /// disarm the matching obligation immediately before issuing, and a
-    /// drop re-issues nothing the sample already claimed.
+    /// cleanup owner, and every owed `eprof:stop_profiling/0` /
+    /// `eprof:stop/0` leg is submitted by a task spawned on the runtime
+    /// captured at construction (fprof's custody pattern): the sample's
+    /// own legs claim custody and await the task's reply, and dropping
+    /// the future hands any still-armed leg to the same task path. A peer
+    /// that acknowledged this window's profiling is therefore not left
+    /// with tracing enabled and a leaked gen_server, whatever point the
+    /// future is dropped at. Each leg is issued exactly once: a claim
+    /// consumes the obligation before the task spawns, and a drop
+    /// re-issues nothing the sample already claimed.
     ///
     /// [`stop_profiling_with_timeout`]: EprofTokioClient::stop_profiling_with_timeout
     pub async fn sample(
@@ -734,18 +736,23 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // closes `fd`).
         //
         // Process tracing was already stopped in step 5 (`stop_profiling`)
-        // and the temp report was already collected/deleted; stopping the
-        // idle `eprof` singleton here is best-effort so a teardown hiccup
-        // never discards an already-collected analysis -- but an
-        // unacknowledged stop after a successful analysis surfaces: the
-        // gen_server may still be running with tracing state on the peer.
+        // and the temp report was already collected/deleted; the terminal
+        // stop is submitted by a tracked runtime task (see the owner), so
+        // a teardown hiccup after a successful analysis surfaces as an
+        // unacknowledged stop: the gen_server may still be running with
+        // tracing state on the peer.
         if cleanup.server_stop_owed {
-            // Disarm before issuing so a drop during the reply wait cannot
-            // re-issue the same stop.
-            cleanup.disarm_server_stop();
-            let stop_result = self
-                .run_rpc(encode_eprof_stop_call())
+            let stop_result = cleanup
+                .claim_server_stop_attempt()
                 .await
+                .unwrap_or_else(|_| {
+                    // The captured runtime shut down before the attempt's
+                    // reply arrived; the same bucket run_rpc uses when the
+                    // driver task is gone.
+                    Err(EprofTokioClientError::DriverGone {
+                        call: "eprof:stop/0",
+                    })
+                })
                 .and_then(extract_stopped_reply);
             match analysis_result {
                 // A failed analysis outranks the stop error.
@@ -799,15 +806,10 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
                 // This sample acquired the profile (step 2), so the process
                 // trace flags are its to clean up: best-effort stop_profiling
                 // before returning the log error, so a failed output redirect
-                // does not leave tracing enabled on the peer. Disarm the
-                // obligation first so a drop during the reply wait cannot
-                // re-issue the same request.
-                cleanup.disarm_stop_profiling();
-                let _ = self
-                    .0
-                    .rpc
-                    .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
-                    .await;
+                // does not leave tracing enabled on the peer. Claim custody
+                // so the request is submitted by the tracked task even if
+                // this future is dropped first.
+                let _ = cleanup.claim_stop_profiling_attempt().await;
                 return Err(e);
             }
         };
@@ -826,15 +828,20 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // Step 5: stop profiling -- always attempted so tracing is removed,
         // and its receipt gates the analysis: only `profiling_stopped`
         // confirms this sample's collection (see
-        // `extract_sample_collection_receipt`). Disarm the obligation
-        // first so a drop during the reply wait cannot re-issue the same
-        // request.
-        cleanup.disarm_stop_profiling();
-        let stop_prof_result = self
-            .0
-            .rpc
-            .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+        // `extract_sample_collection_receipt`). The claim submits the
+        // request through the tracked task, so the sample awaiting the
+        // reply below cannot lose the leg to cancellation.
+        let stop_prof_result = cleanup
+            .claim_stop_profiling_attempt()
             .await
+            .unwrap_or_else(|_| {
+                // The captured runtime shut down before the attempt's
+                // reply arrived; the same bucket run_rpc uses when the
+                // driver task is gone.
+                Err(EprofTokioClientError::DriverGone {
+                    call: "eprof:stop_profiling/0",
+                })
+            })
             .and_then(|reply| extract_sample_collection_receipt(reply, "eprof:stop_profiling/0"));
 
         // Propagate sleep error after stop_profiling attempt.
@@ -1103,15 +1110,18 @@ enum StartCustody {
 ///
 /// Mirrors fprof's `SampleStopOwner` custody: while the window runs, the
 /// owner records which cleanup legs the peer's acknowledgements have made
-/// this window's to issue. The sample's own legs disarm the matching flag
-/// immediately before issuing the same request (no await between disarm
-/// and issue); if the sample future is dropped with flags still armed,
-/// `Drop` spawns a runtime-owned task on the handle captured at
-/// construction that issues whatever is still owed (stop_profiling first,
-/// then the server stop, mirroring the live path's order). Each leg is
-/// therefore issued exactly once whichever side wins the race, and a peer
-/// that acknowledged this window's profiling is never left with tracing
-/// enabled and a leaked gen_server.
+/// this window's to issue. Claiming a leg consumes its flag and spawns
+/// the single attempt as a tracked runtime-owned task; the sample awaits
+/// the attempt's reply through the returned receiver. Because the task
+/// owns the submission, cancelling the sample at any point after the
+/// claim (even between the command being queued and the driver dequeuing
+/// it, where the driver skips commands whose caller vanished) cannot
+/// lose the leg. If the sample future is dropped with flags still armed,
+/// `Drop` spawns the still-owed attempts the same way (stop_profiling
+/// first, then the server stop, mirroring the live path's order). Each
+/// leg is therefore issued exactly once whichever side wins the race,
+/// and a peer that acknowledged this window's profiling is never left
+/// with tracing enabled and a leaked gen_server.
 struct SampleCleanupOwner<A: AsyncAdapter + Send + 'static> {
     driver: Arc<SampleDriver<A>>,
     /// The per-call timeout captured by value when the owner was created;
@@ -1128,14 +1138,46 @@ struct SampleCleanupOwner<A: AsyncAdapter + Send + 'static> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> SampleCleanupOwner<A> {
-    /// Claim the `eprof:stop_profiling/0` leg for the sample's own step 5.
-    fn disarm_stop_profiling(&mut self) {
+    /// Claim the `eprof:stop_profiling/0` leg for the sample's own step 5
+    /// (or the log-failure cleanup): spawns the single attempt and returns
+    /// the reply receiver.
+    ///
+    /// Called synchronously (no await between the claim and the spawn), so
+    /// no drop can fall between handing over and issuing the request.
+    fn claim_stop_profiling_attempt(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<Result<Term, EprofTokioClientError>> {
         self.stop_profiling_owed = false;
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let driver = Arc::clone(&self.driver);
+        let runtime = driver.runtime.clone();
+        let task = runtime.spawn(async move {
+            let result = driver
+                .rpc
+                .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+                .await;
+            let _ = result_tx.send(result);
+        });
+        self.driver.track_cleanup(task);
+        result_rx
     }
 
-    /// Claim the `eprof:stop/0` leg for the sample's own step 9.
-    fn disarm_server_stop(&mut self) {
+    /// Claim the `eprof:stop/0` leg for the sample's own step 9; same
+    /// custody, bounded at the timeout captured when the window was armed.
+    fn claim_server_stop_attempt(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<Result<Term, EprofTokioClientError>> {
         self.server_stop_owed = false;
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let driver = Arc::clone(&self.driver);
+        let timeout = self.stop_timeout;
+        let runtime = driver.runtime.clone();
+        let task = runtime.spawn(async move {
+            let result = driver.run_rpc(encode_eprof_stop_call(), timeout).await;
+            let _ = result_tx.send(result);
+        });
+        self.driver.track_cleanup(task);
+        result_rx
     }
 }
 
@@ -1428,7 +1470,122 @@ mod tests {
     };
     use erly_symbols::NodeName;
 
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use dreamvm_test_support::otp_harness::mock::extract_alias;
+
+    use crate::deps::erly_erldist::{DFlags, DistEvent, DistMessage};
+
     use super::*;
+
+    /// Serves the first `unconditional` scripted replies unconditionally,
+    /// then parks further replies until `released` is set, after which the
+    /// remaining replies flow to whichever future polls next (the dropped
+    /// window's cleanup task).
+    ///
+    /// One reply may be served per recorded send (the mock-adapter arming
+    /// discipline): a reply consumed before its call is issued would find
+    /// no correlation and be lost.
+    struct ParkSleepThenServe {
+        /// Number of replies served without waiting for `released`.
+        unconditional: usize,
+        sent: Arc<Mutex<Vec<DistMessage>>>,
+        replies: Mutex<VecDeque<Term>>,
+        served: AtomicUsize,
+        released: Arc<AtomicBool>,
+        /// One reply may be served per recorded send (the mock-adapter
+        /// arming discipline): a reply consumed before its call is
+        /// issued would find no correlation and be lost.
+        armed: AtomicBool,
+    }
+
+    #[derive(Debug)]
+    struct PollError;
+    impl std::fmt::Display for PollError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("poll error")
+        }
+    }
+    impl std::error::Error for PollError {}
+
+    impl ParkSleepThenServe {
+        /// Build one AliasSend reply event for the most recent send.
+        fn alias_reply(&self, reply: Term) -> Option<DistEvent> {
+            let sent = self.sent.lock().unwrap();
+            let msg = sent.last()?;
+            let (alias, from) = extract_alias(msg)?;
+            let tag = Term::List {
+                elements: vec![Term::Atom(Atom::known("alias"))],
+                tail: Box::new(Term::Reference(alias.clone())),
+            };
+            let message = Term::Tuple(vec![tag, reply]);
+            Some(DistEvent::Message(Box::new(DistMessage::AliasSend {
+                from,
+                alias,
+                message,
+                trace_token: None,
+            })))
+        }
+    }
+
+    impl crate::deps::erly_erldist::AsyncAdapter for ParkSleepThenServe {
+        type Error = PollError;
+
+        async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+            self.sent.lock().unwrap().push(msg);
+            self.armed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn enqueue(
+            &mut self,
+            msg: DistMessage,
+        ) -> Result<(), crate::deps::erly_erldist::EnqueueError<Self::Error>> {
+            self.sent.lock().unwrap().push(msg);
+            self.armed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            0
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            tokio::task::yield_now().await;
+            if !self.armed.swap(false, Ordering::SeqCst) {
+                return Ok(vec![]);
+            }
+            let gate_open = self.served.load(Ordering::SeqCst) < self.unconditional
+                || self.released.load(Ordering::SeqCst);
+            if !gate_open {
+                // The sleep leg's send stays armed until the test
+                // releases the cleanup replies.
+                self.armed.store(true, Ordering::SeqCst);
+                return Ok(vec![]);
+            }
+            let mut replies = self.replies.lock().unwrap();
+            match replies.pop_front() {
+                Some(reply) => {
+                    self.served.fetch_add(1, Ordering::SeqCst);
+                    Ok(self.alias_reply(reply).into_iter().collect())
+                }
+                None => {
+                    self.armed.store(true, Ordering::SeqCst);
+                    Ok(vec![])
+                }
+            }
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
 
     /// A local identity with creation 0 is rejected with `ZeroCreation`
     /// before any transport setup: no EPMD lookup or handshake runs, so
@@ -1717,6 +1874,31 @@ mod tests {
         assert_eq!(sent.lock().unwrap().len(), 1);
     }
 
+    /// RegSend `{call, M, F, Args, Gleader}` -> (M, F), mirroring the
+    /// suite-side `extract_call_target`.
+    fn extract_call_target(msg: &DistMessage) -> (String, String) {
+        let DistMessage::RegSend {
+            to_name, message, ..
+        } = msg
+        else {
+            panic!("expected RegSend, got {msg:?}");
+        };
+        assert_eq!(to_name.as_str(), "rex");
+        let Term::Tuple(envelope) = message else {
+            panic!("expected tuple envelope");
+        };
+        let Term::Tuple(request) = &envelope[2] else {
+            panic!("request element should be a tuple");
+        };
+        let Term::Atom(m) = &request[1] else {
+            panic!("M should be an atom");
+        };
+        let Term::Atom(f) = &request[2] else {
+            panic!("F should be an atom");
+        };
+        (m.as_str().to_owned(), f.as_str().to_owned())
+    }
+
     /// Dropping the `sample` future while it awaits the sleep leg must
     /// hand the acknowledged cleanup (stop_profiling, then the server
     /// stop) to a runtime-owned task: the peer acknowledged this window's
@@ -1724,14 +1906,6 @@ mod tests {
     /// custody pattern).
     #[tokio::test]
     async fn sample_drop_during_sleep_issues_owed_cleanup() {
-        use std::collections::VecDeque;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        use dreamvm_test_support::otp_harness::mock::extract_alias;
-        use std::sync::Mutex;
-
-        use crate::deps::erly_erldist::{DFlags, DistEvent, DistMessage, NodeDownReason};
-
         let atom_term = |s: &str| Term::Atom(Atom::known(s));
         // `{ok, Pid}` reply for `eprof:start/0` (fresh gen_server start).
         let ok_pid_reply = || {
@@ -1740,135 +1914,9 @@ mod tests {
                 Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1)),
             ])
         };
-        // RegSend `{call, M, F, Args, Gleader}` -> (M, F), mirroring the
-        // suite-side `extract_call_target`.
-        let extract_call_target = |msg: &DistMessage| -> (String, String) {
-            let DistMessage::RegSend {
-                to_name, message, ..
-            } = msg
-            else {
-                panic!("expected RegSend, got {msg:?}");
-            };
-            assert_eq!(to_name.as_str(), "rex");
-            let Term::Tuple(envelope) = message else {
-                panic!("expected tuple envelope");
-            };
-            let Term::Tuple(request) = &envelope[2] else {
-                panic!("request element should be a tuple");
-            };
-            let Term::Atom(m) = &request[1] else {
-                panic!("M should be an atom");
-            };
-            let Term::Atom(f) = &request[2] else {
-                panic!("F should be an atom");
-            };
-            (m.as_str().to_owned(), f.as_str().to_owned())
-        };
-
-        /// Serves the first three scripted replies unconditionally (the
-        /// start/profiling/log legs), then parks the sleep leg until
-        /// `released` is set -- after which the remaining replies flow to
-        /// the dropped window's cleanup task.
-        struct ParkSleepThenServe {
-            sent: Arc<Mutex<Vec<DistMessage>>>,
-            replies: Mutex<VecDeque<Term>>,
-            served: AtomicUsize,
-            released: Arc<AtomicBool>,
-            /// One reply may be served per recorded send (the mock-adapter
-            /// arming discipline): a reply consumed before its call is
-            /// issued would find no correlation and be lost.
-            armed: AtomicBool,
-        }
-
-        #[derive(Debug)]
-        struct PollError;
-        impl std::fmt::Display for PollError {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("poll error")
-            }
-        }
-        impl std::error::Error for PollError {}
-
-        impl ParkSleepThenServe {
-            /// Build one AliasSend reply event for the most recent send.
-            fn alias_reply(&self, reply: Term) -> Option<DistEvent> {
-                let sent = self.sent.lock().unwrap();
-                let msg = sent.last()?;
-                let (alias, from) = extract_alias(msg)?;
-                let tag = Term::List {
-                    elements: vec![Term::Atom(Atom::known("alias"))],
-                    tail: Box::new(Term::Reference(alias.clone())),
-                };
-                let message = Term::Tuple(vec![tag, reply]);
-                Some(DistEvent::Message(Box::new(DistMessage::AliasSend {
-                    from,
-                    alias,
-                    message,
-                    trace_token: None,
-                })))
-            }
-        }
-
-        impl crate::deps::erly_erldist::AsyncAdapter for ParkSleepThenServe {
-            type Error = PollError;
-
-            async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
-                self.sent.lock().unwrap().push(msg);
-                self.armed.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-
-            fn enqueue(
-                &mut self,
-                msg: DistMessage,
-            ) -> Result<(), crate::deps::erly_erldist::EnqueueError<Self::Error>> {
-                self.sent.lock().unwrap().push(msg);
-                self.armed.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-
-            fn try_flush(&mut self) -> Result<usize, Self::Error> {
-                Ok(0)
-            }
-
-            fn pending_write_bytes(&self) -> usize {
-                0
-            }
-
-            async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
-                tokio::task::yield_now().await;
-                if !self.armed.swap(false, Ordering::SeqCst) {
-                    return Ok(vec![]);
-                }
-                let gate_open =
-                    self.served.load(Ordering::SeqCst) < 3 || self.released.load(Ordering::SeqCst);
-                if !gate_open {
-                    // The sleep leg's send stays armed until the test
-                    // releases the cleanup replies.
-                    self.armed.store(true, Ordering::SeqCst);
-                    return Ok(vec![]);
-                }
-                let mut replies = self.replies.lock().unwrap();
-                match replies.pop_front() {
-                    Some(reply) => {
-                        self.served.fetch_add(1, Ordering::SeqCst);
-                        Ok(self.alias_reply(reply).into_iter().collect())
-                    }
-                    None => {
-                        self.armed.store(true, Ordering::SeqCst);
-                        Ok(vec![])
-                    }
-                }
-            }
-
-            fn negotiated_flags(&self) -> DFlags {
-                DFlags::default()
-            }
-        }
-        let _ = NodeDownReason::ConnectionClosed; // keep the import list honest
-
         let released = Arc::new(AtomicBool::new(false));
         let adapter = ParkSleepThenServe {
+            unconditional: 3,
             sent: Arc::new(Mutex::new(Vec::new())),
             replies: Mutex::new(VecDeque::from(vec![
                 ok_pid_reply(),                 // step 1: eprof:start
@@ -1893,7 +1941,10 @@ mod tests {
             .await
         });
 
-        // Wait until the window is parked awaiting the sleep leg.
+        // Wait until the window is parked awaiting the sleep leg: the
+        // sleep send must be on the wire before the abort, otherwise the
+        // sample is cancelled too early and the exact-sequence assertion
+        // below would fail despite correct cleanup.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let targets: Vec<(String, String)> = sent_handle
@@ -1902,12 +1953,12 @@ mod tests {
                 .iter()
                 .map(extract_call_target)
                 .collect();
-            if targets.contains(&("eprof".to_owned(), "log".to_owned())) {
+            if targets.contains(&("timer".to_owned(), "sleep".to_owned())) {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "sample never reached the log leg; sent {targets:?}"
+                "sample never reached the sleep leg; sent {targets:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -1944,6 +1995,110 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "cleanup task never issued the owed legs; sent {targets:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Cancelling the window while it awaits the stop_profiling reply
+    /// must not lose either cleanup leg: the claim already submitted
+    /// the stop through the tracked task, and the still-armed server
+    /// stop goes out through the drop handler. This pins the
+    /// claim-submits-via-task shape that closes the driver's
+    /// caller-vanished command discard.
+    #[tokio::test]
+    async fn sample_drop_during_stop_reply_issues_both_legs() {
+        let atom_term = |s: &str| Term::Atom(Atom::known(s));
+        let ok_pid_reply = || {
+            Term::Tuple(vec![
+                atom_term("ok"),
+                Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1)),
+            ])
+        };
+
+        let released = Arc::new(AtomicBool::new(false));
+        let adapter = ParkSleepThenServe {
+            unconditional: 4,
+            sent: Arc::new(Mutex::new(Vec::new())),
+            replies: Mutex::new(VecDeque::from(vec![
+                ok_pid_reply(),                 // step 1: eprof:start
+                atom_term("profiling"),         // step 2: start_profiling
+                atom_term("ok"),                // step 3: eprof:log
+                atom_term("ok"),                // step 4: timer:sleep
+                atom_term("profiling_stopped"), // cleanup leg: stop_profiling
+                atom_term("stopped"),           // cleanup leg: eprof:stop
+            ])),
+            served: AtomicUsize::new(0),
+            released: Arc::clone(&released),
+            armed: AtomicBool::new(false),
+        };
+        let sent_handle = Arc::clone(&adapter.sent);
+        let live = EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+        let task = tokio::spawn(async move {
+            live.sample(
+                &EprofScope::Empty,
+                &EprofPattern::ANY,
+                Duration::from_millis(50),
+            )
+            .await
+        });
+
+        // Wait until the window is parked awaiting the stop_profiling
+        // reply: the send must be recorded before the abort so the
+        // subsequent legs are attributable to cancellation custody.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let targets: Vec<(String, String)> = sent_handle
+                .lock()
+                .unwrap()
+                .iter()
+                .map(extract_call_target)
+                .collect();
+            if targets.contains(&("eprof".to_owned(), "stop_profiling".to_owned())) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sample never reached the stop_profiling leg; sent {targets:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        task.abort();
+
+        // Release the parked replies; the tracked stop task and the
+        // drop handler must issue eprof:stop exactly once.
+        released.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let targets: Vec<(String, String)> = sent_handle
+                .lock()
+                .unwrap()
+                .iter()
+                .map(extract_call_target)
+                .collect();
+            let stops = targets
+                .iter()
+                .filter(|t| *t == &("eprof".to_owned(), "stop".to_owned()))
+                .count();
+            if stops == 1 {
+                assert_eq!(
+                    targets,
+                    vec![
+                        ("eprof".to_owned(), "start".to_owned()),
+                        ("eprof".to_owned(), "start_profiling".to_owned()),
+                        ("eprof".to_owned(), "log".to_owned()),
+                        ("timer".to_owned(), "sleep".to_owned()),
+                        ("eprof".to_owned(), "stop_profiling".to_owned()),
+                        ("eprof".to_owned(), "stop".to_owned()),
+                    ],
+                    "cancellation during the stop reply must still issue the owed legs"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancellation cleanup never issued eprof:stop; sent {targets:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
