@@ -584,11 +584,12 @@ fn sample_rejects_foreign_collection_receipt() {
     );
 }
 
-/// Once `stop_profiling` and report collection have succeeded, terminal
-/// `eprof:stop/0` teardown of the idle singleton is best-effort and preserves
-/// the collected `EprofAnalysis`.
+/// Once `stop_profiling` and report collection have succeeded, the
+/// terminal `eprof:stop/0` acknowledgement is still checked: a successful
+/// analysis surfaces an unacknowledged stop, because the gen_server may
+/// still be running with tracing state on the peer.
 #[test]
-fn sample_preserves_collected_analysis_on_failed_terminal_stop() {
+fn sample_surfaces_unacknowledged_terminal_stop() {
     let replies = vec![
         Term::Tuple(vec![atom_term("ok"), pid_term()]), // eprof:start
         atom_term("profiling"),                         // start_profiling
@@ -598,15 +599,26 @@ fn sample_preserves_collected_analysis_on_failed_terminal_stop() {
         atom_term("ok"),                                // analyze -> ok
         read_file_ok_reply(),                           // file:read_file
         atom_term("ok"),                                // file:delete
-        atom_term("bad_stop_reply"),                    // eprof:stop -> ignored best-effort
+        atom_term("bad_stop_reply"),                    // eprof:stop -> unacknowledged
     ];
     let (mut live, _) = build_live(replies);
-    live.sample(
-        &EprofScope::Empty,
-        &EprofPattern::ANY,
-        Duration::from_millis(1),
-    )
-    .expect("collected analysis is preserved across best-effort stop failure");
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .expect_err("an unacknowledged terminal stop must surface");
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "eprof:stop/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply from the terminal stop, got {err:?}"
+    );
 }
 
 /// A failed analysis result still outranks a failed terminal stop: the
