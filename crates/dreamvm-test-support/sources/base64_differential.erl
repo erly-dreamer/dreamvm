@@ -13,7 +13,7 @@
 %% shapes bad input -> badarg, bad padding -> badarith.
 %%
 %% All expected values verified live (mise exec -- erl -noshell) and recorded
-%% as `%% OTP:` comments below.
+%% as `%% OTP 29.0.1:` comments below.
 %%
 %% OTP source: lib/stdlib/src/base64.erl
 %%   encode/1,2, decode/1,2, mime_decode/1,2,

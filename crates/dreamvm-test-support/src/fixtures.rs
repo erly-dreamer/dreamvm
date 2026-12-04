@@ -332,9 +332,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // ordinary mailbox traffic (FIFO within class). Drives alias([priority]) +
     // erlang:send(Alias, Msg, [priority]) and the two negative controls.
     "eep76_priority_msg_test",
-    // Dynamic-apply intercept-dispatch consolidation: direct vs apply differential
-    // for the previously-diverging intercept families exercised by the artifact
-    // (erlang:hibernate/3, maps:iterator/2 fun-comparator HO form, load_nif).
+    // Dynamic-apply intercept-dispatch consolidation: the direct and apply
+    // source forms compile to the same call_ext for hibernate/3 and the
+    // maps:iterator/2 fun-comparator form; load_nif/2 exercises runtime apply.
     "apply_intercept_dispatch_test",
     // Foreign process-info preserves target messages but its caller-side
     // helper resets the receive save pointer before the outer removal.
