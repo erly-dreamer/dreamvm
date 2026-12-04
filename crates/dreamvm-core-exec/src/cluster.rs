@@ -20,7 +20,7 @@ use dreamvm_core_actor::{
     SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnRefusal, SpawnTarget, SuspendSignal,
     TermTooLarge, ThreadBridge, ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool,
     TimerToken, TurnOutcome, TurnOutcomeView, TypedGenServer, XRegFile, alloc_kernel_ref_id,
-    fold_signal_into_actor, gate_bits, pack_alias_ref_id_ext, read_local_ref_id, send_tagged_reply,
+    fold_signal_into_actor, gate_bits, read_local_ref_id, send_tagged_reply,
 };
 use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
@@ -2425,33 +2425,22 @@ pub fn try_eval_kernel_bif<'code>(
                     Some("badtype"),
                 )));
             }
-            let alloc_mon_or_alias_ref_id = |self_pid: RawWord,
+            let alloc_mon_or_alias_ref_id = |dir: &PidSlotDirectory,
+                                             self_pid: RawWord,
                                              cold_suspended: &mut Option<
                 Box<dreamvm_core_actor::ColdSuspendedState, OriginAlloc<Processes>>,
             >,
                                              reply_demonitor_target: Option<RawWord>|
              -> u64 {
                 if alias_mode != 0 {
-                    let (sched_id, generation, slot_idx) = self_pid.as_pid().unwrap_or((0, 1, 0));
                     let cold = ensure_cold_state(cold_suspended);
-                    let mut ref_id = pack_alias_ref_id_ext(
-                        sched_id,
-                        generation,
-                        slot_idx,
-                        alias_mode == 3,
-                        alias_prio,
-                    );
+                    let mut ref_id =
+                        dir.pack_local_alias_ref(self_pid, alias_mode == 3, alias_prio);
                     for _ in 0..65_536 {
                         if !cold.active_aliases.contains(&ref_id) {
                             break;
                         }
-                        ref_id = pack_alias_ref_id_ext(
-                            sched_id,
-                            generation,
-                            slot_idx,
-                            alias_mode == 3,
-                            alias_prio,
-                        );
+                        ref_id = dir.pack_local_alias_ref(self_pid, alias_mode == 3, alias_prio);
                     }
                     cold.active_aliases.push(ref_id);
                     if alias_mode == 1 {
@@ -2488,7 +2477,8 @@ pub fn try_eval_kernel_bif<'code>(
                 None
             };
             if let Some(reason) = immediate_reason {
-                let mon_ref_id = alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, None);
+                let mon_ref_id =
+                    alloc_mon_or_alias_ref_id(kctx.dir, env.self_pid, env.cold_suspended, None);
                 if alias_mode >= 2
                     && let Some(cold) = env.cold_suspended.as_mut()
                 {
@@ -2508,8 +2498,12 @@ pub fn try_eval_kernel_bif<'code>(
                 )));
             }
             if is_ext_pid {
-                let mon_ref_id =
-                    alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, Some(RawWord::NIL));
+                let mon_ref_id = alloc_mon_or_alias_ref_id(
+                    kctx.dir,
+                    env.self_pid,
+                    env.cold_suspended,
+                    Some(RawWord::NIL),
+                );
                 if let (Some(subs), Some(atoms)) = (kctx.dir.subsystems(), env.atoms) {
                     if let Err(err_a) = subs.dist_monitor_remote(
                         env.self_pid,
@@ -2606,6 +2600,7 @@ pub fn try_eval_kernel_bif<'code>(
                             )));
                         }
                         let mon_ref_id = alloc_mon_or_alias_ref_id(
+                            kctx.dir,
                             env.self_pid,
                             env.cold_suspended,
                             Some(RawWord::NIL),
@@ -2650,7 +2645,7 @@ pub fn try_eval_kernel_bif<'code>(
                     )));
                 };
             let mon_ref_id =
-                alloc_mon_or_alias_ref_id(env.self_pid, env.cold_suspended, resolved_pid);
+                alloc_mon_or_alias_ref_id(kctx.dir, env.self_pid, env.cold_suspended, resolved_pid);
             if let Some(target) = resolved_pid {
                 if target != env.self_pid {
                     if alias_prio {
@@ -2885,16 +2880,17 @@ pub fn try_eval_kernel_bif<'code>(
                     }
                 }
             }
-            let (sched_id, generation, slot_idx) = env.self_pid.as_pid().unwrap_or((0, 1, 0));
             let cold = ensure_cold_state(env.cold_suspended);
-            let mut alias_id =
-                pack_alias_ref_id_ext(sched_id, generation, slot_idx, reply_only, priority);
+            let mut alias_id = kctx
+                .dir
+                .pack_local_alias_ref(env.self_pid, reply_only, priority);
             for _ in 0..65_536 {
                 if !cold.active_aliases.contains(&alias_id) {
                     break;
                 }
-                alias_id =
-                    pack_alias_ref_id_ext(sched_id, generation, slot_idx, reply_only, priority);
+                alias_id = kctx
+                    .dir
+                    .pack_local_alias_ref(env.self_pid, reply_only, priority);
             }
             cold.active_aliases.push(alias_id);
             let ref_w = alloc_local_ref_gc(env, alias_id);

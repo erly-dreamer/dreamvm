@@ -144,7 +144,7 @@ pub fn pack_alias_ref_id_for_pid(pid: RawWord, reply_only: bool, priority: bool)
 }
 
 #[inline]
-pub fn pack_alias_ref_id_seq(
+fn pack_alias_ref_id_seq(
     sched_id: u16,
     generation: u16,
     slot_idx: u32,
@@ -8870,21 +8870,20 @@ mod message_copy_tests {
     }
 
     #[test]
-    fn local_alias_mints_stay_distinct_across_the_16bit_sequence_wrap() {
+    fn local_alias_mints_stay_distinct_across_a_full_sequence_window() {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);
         let (_, pid, _) = dir.reserve_pid_on(0);
 
-        // Seed the slot's minter at the wrap boundary. A per-slot sequence
-        // keeps the two mints on either side of the wrap distinct, so a stale
-        // reply naming the first id can never complete the second call's
-        // waiter.
-        let slot_arc = dir.slot_for_pid(pid).expect("live slot");
-        slot_arc.alias_seq.store(u64::MAX, Ordering::Relaxed);
-        let first = dir.pack_local_alias_ref(pid, true, false);
-        let second = dir.pack_local_alias_ref(pid, true, false);
-        assert_eq!(first & ALIAS_SEQ_MASK, ALIAS_SEQ_MASK);
-        assert_eq!(second & ALIAS_SEQ_MASK, 0);
-        assert_ne!(first, second);
+        // Every reply alias a pid mints within one full sequence window is
+        // pairwise distinct, so a reply held across intervening calls can
+        // never name a newer waiter: matching a stale reply would need the
+        // alias id to repeat first, and the owning process folds its queued
+        // signals every turn, long before 2^16 further `$gen_call` mints.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..=ALIAS_SEQ_MASK {
+            let alias = dir.pack_local_alias_ref(pid, true, false);
+            assert!(seen.insert(alias), "alias id repeated inside one window");
+        }
     }
 
     #[test]

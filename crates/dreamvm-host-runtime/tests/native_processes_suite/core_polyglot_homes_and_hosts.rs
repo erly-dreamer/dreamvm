@@ -241,6 +241,170 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
     }
 }
 
+/// Log of the reply tags a service captured for its deferred calls, shared
+/// between the test's service and caller bodies.
+#[derive(Default)]
+struct HeldReplyLog {
+    tags: std::sync::Mutex<Vec<(i64, u64)>>,
+}
+
+impl HeldReplyLog {
+    fn record(&self, req: i64, tag_ref_id: u64) {
+        self.tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((req, tag_ref_id));
+    }
+
+    fn tag_for(&self, req: i64) -> u64 {
+        self.tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(r, _)| *r == req)
+            .map(|(_, tag)| *tag)
+            .expect("deferred call recorded its reply tag")
+    }
+}
+
+/// A service that defers negative calls and answers each one with its own
+/// magnitude once any cast arrives, retaining the deferred replies for as
+/// long as the caller likes.
+struct HeldReplyService {
+    deferred: Vec<(i64, CoreDeferredReply)>,
+    log: std::sync::Arc<HeldReplyLog>,
+}
+
+impl HeldReplyService {
+    fn new(log: std::sync::Arc<HeldReplyLog>) -> Self {
+        Self {
+            deferred: Vec::new(),
+            log,
+        }
+    }
+}
+
+impl CoreTypedService for HeldReplyService {
+    type CallReq = i64;
+    type CallReply = i64;
+    type CastMsg = i64;
+
+    fn handle_call(
+        &mut self,
+        from: GenCallFrom,
+        req: Self::CallReq,
+        ctx: &mut CoreServiceCtx<'_>,
+    ) -> CoreCallReply<Self::CallReply> {
+        if req < -500 {
+            self.log
+                .record(req, from.tag_ref_id().expect("alias reply tag"));
+            self.deferred.push((req, ctx.defer(from)));
+            return CoreCallReply::Defer;
+        }
+        // A regular call answers every deferred call first, each with its own
+        // magnitude.
+        for (deferred_req, waiter) in self.deferred.drain(..) {
+            let _ = ctx.reply_deferred(waiter, &-deferred_req);
+        }
+        CoreCallReply::Reply(100 + req)
+    }
+}
+
+/// A reply a service holds across later calls must never complete one of
+/// those later calls' waiters: the held reply names an alias minted for the
+/// abandoned call, and newer waiters mint distinct ids.
+#[test]
+fn a_held_reply_is_never_matched_by_a_newer_call_waiter() {
+    for vm in boot_native_and_default_vms(|| {
+        CoreVmConfig::new()
+            .node_name("held_reply_test@localhost")
+            .schedulers(2)
+            .drain_timeout(Duration::from_millis(500))
+    }) {
+        let node = vm.node().clone();
+        let log = std::sync::Arc::new(HeldReplyLog::default());
+        let svc_log = std::sync::Arc::clone(&log);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let echo_svc = node
+            .spawn_service(HeldReplyService::new(svc_log), Some("held_reply_svc"))
+            .expect("spawn held_reply_svc");
+        let echo_pid = echo_svc.raw_pid();
+
+        let caller_log = std::sync::Arc::clone(&log);
+        let _caller = node
+            .spawn_process(CoreProcessSpec::async_fn(
+                move |ctx: CoreAsyncCtx| async move {
+                    ctx.register("held_reply_caller").expect("register self");
+
+                    // A deferred call abandoned at its deadline: the service
+                    // now holds a reply addressed to this call's alias.
+                    let held_err: Result<i64, CallError> = ctx
+                        .call(
+                            ProcessDest::from(echo_pid),
+                            &-999_i64,
+                            Duration::from_millis(20),
+                        )
+                        .await;
+                    assert!(matches!(held_err, Err(CallError::Timeout)));
+
+                    // Consume reference ids up to the one whose low bits
+                    // precede the held reply's alias sequence, so a mint that
+                    // truncates the process-wide reference counter would hand
+                    // the next call exactly the held reply's alias id.
+                    let held_tag = caller_log.tag_for(-999);
+                    let boundary = held_tag.wrapping_sub(1) & 0xFFFF;
+                    while dreamvm_core_actor::alloc_kernel_ref_id() & 0xFFFF != boundary {}
+
+                    // The newer call stays in flight while a follow-up call
+                    // makes the service answer every deferred reply (the
+                    // follow-up is handled after the newer call arrived, so
+                    // the held reply races the newer waiter).
+                    let newer_fut = ctx.call::<i64, i64>(
+                        ProcessDest::from(echo_pid),
+                        &-777_i64,
+                        Duration::from_secs(5),
+                    );
+                    let ack_fut = ctx.call::<i64, i64>(
+                        ProcessDest::from(echo_pid),
+                        &1_i64,
+                        Duration::from_secs(5),
+                    );
+                    let newer: i64 = newer_fut.await.expect("the newer call answers");
+                    // The held reply's value is 999; the newer call's own
+                    // answer is 777.
+                    assert_eq!(newer, 777, "held reply must not answer the newer call");
+                    let ack: i64 = ack_fut.await.expect("the follow-up call answers");
+                    assert_eq!(ack, 101);
+
+                    // The caller's mailbox holds no stale reply.
+                    ctx.send(
+                        ProcessDest::from(ctx.raw_pid()),
+                        &("clean_mailbox".to_owned(), 42_i64),
+                    )
+                    .expect("self send");
+                    let marker: (String, i64) = ctx
+                        .recv_timeout(Duration::from_millis(200))
+                        .await
+                        .expect("recv clean marker");
+                    assert_eq!(marker, ("clean_mailbox".to_owned(), 42));
+
+                    let _ = done_tx.send(newer);
+                },
+            ))
+            .expect("spawn caller");
+
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("caller finished"),
+            777
+        );
+        let _ = echo_svc.exit("kill");
+        assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
+    }
+}
+
 // ============================================================================
 // 2. `CoreThreadCtx`: `ThreadTierPool` ceiling + `DrainThreadIdle` + finalizer
 // ============================================================================
