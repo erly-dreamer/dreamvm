@@ -1456,10 +1456,14 @@ fn specs_compatible(
         return false;
     }
 
-    // Both directions must hold:
-    // 1. Every implementation clause must satisfy at least one callback clause.
-    // 2. Every callback clause must be covered by at least one implementation clause
-    //    (catching omitted clauses in overloaded `-callback` declarations).
+    // Both directions must hold, judged by the gradual overlap policy of
+    // `clauses_compatible` (argument overlap plus covariant returns), not
+    // by whole-domain coverage:
+    // 1. Every implementation clause must be compatible with at least one
+    //    callback clause.
+    // 2. Every callback clause must be matched by at least one
+    //    implementation clause (catching omitted clauses in overloaded
+    //    `-callback` declarations).
     let per_clause_ok = impl_spec.clauses.iter().all(|impl_clause| {
         cb_spec
             .clauses
@@ -1565,6 +1569,12 @@ fn returns_overlap(
 /// Replace every free [`ParamId`] in `ty` with `any()` so gradual
 /// implementation-vs-callback comparisons compare shape, not variable
 /// identity.
+///
+/// The substitution is uniform and syntactic: it applies at every
+/// polarity, including beneath [`TypeKind::Negation`]. It is therefore
+/// not a set widening: `~param` becomes `~any()` (empty), which is
+/// smaller than the original, so callers must treat the result as a
+/// gradual shape comparison, not a containment-preserving rewrite.
 ///
 /// Parameter collection is memoized per node handle, so shared subterms
 /// are visited once and deep or cyclic-shaped trees cannot blow up. A
