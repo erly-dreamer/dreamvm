@@ -34,7 +34,8 @@ pub enum AppupError {
     MalformedInstructionList {
         /// Which side of the appup (upgrades or downgrades).
         side: VersionSide,
-        /// Human-readable description; includes the entry's version selector.
+        /// Human-readable description; includes the entry's one-based
+        /// position and version selector.
         detail: String,
     },
 

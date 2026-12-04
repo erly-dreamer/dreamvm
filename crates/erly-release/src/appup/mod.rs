@@ -46,11 +46,6 @@
 //! where the second element is the upgrade script and the third is the
 //! rollback script.
 //!
-//! If you are coming from Rust and have not worked with OTP releases:
-//! think of `.appup` as a declarative migration script, one list of
-//! instructions for the forward path and one for the rollback, executed
-//! by the VM's release handler rather than by your application code.
-//!
 //! ## Main entry points
 //!
 //! - [`from_term`] - parse an [`erly_etf::Term`] into an [`Appup`],

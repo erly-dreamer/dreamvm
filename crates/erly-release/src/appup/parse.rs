@@ -135,13 +135,15 @@ fn parse_versioned_list(
 
     entries
         .into_iter()
-        .map(|entry| parse_versioned_entry(entry, side))
+        .enumerate()
+        .map(|(entry_index, entry)| parse_versioned_entry(entry, side, entry_index))
         .collect()
 }
 
 fn parse_versioned_entry(
     term: Term,
     side: VersionSide,
+    entry_index: usize,
 ) -> Result<VersionedInstructions, AppupError> {
     let mut tuple = erly_etf::into_tuple(term, 2)
         .map_err(|got| AppupError::MalformedVersionMatch {
@@ -159,16 +161,21 @@ fn parse_versioned_entry(
 
     let from_or_to = parse_version_match(vsn_term, side)?;
 
-    // The selector is already parsed here, so name it: "which entry has a
-    // malformed instruction list" is the first thing a reader needs.
-    let selector = match &from_or_to {
-        VersionMatch::Exact(v) => v.0.clone(),
-        VersionMatch::Regex(r) => String::from_utf8_lossy(&r.0).into_owned(),
-    };
     let instructions = erly_etf::into_list(instructions_term).map_err(|_| {
+        // Built only on the failure path, and named by one-based position
+        // plus selector: a selector can repeat across entries, the position
+        // cannot.
+        let selector = match &from_or_to {
+            VersionMatch::Exact(v) => v.0.clone(),
+            VersionMatch::Regex(r) => String::from_utf8_lossy(&r.0).into_owned(),
+        };
         AppupError::MalformedInstructionList {
             side,
-            detail: format!("entry {selector}: instruction list must be a proper list"),
+            detail: format!(
+                "entry {} ({}): instruction list must be a proper list",
+                entry_index + 1,
+                selector
+            ),
         }
     })?;
     let instructions = instructions
