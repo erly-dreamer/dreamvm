@@ -872,7 +872,7 @@ pub struct NodeTable {
     /// `"auto" | "embedded" | "external" | "private" | "none"`.
     #[serde(default)]
     pub epmd_mode: Option<UnifiedEpmdMode>,
-    /// EPMD `host:port` socket address.
+    /// EPMD socket address (`IP:port`, parsed as [`SocketAddr`]; no DNS lookup).
     #[serde(default)]
     pub epmd: Option<String>,
     /// `"tcp" | "tls" | "quic"`.
@@ -1451,7 +1451,7 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
         return Err(UnifiedConfigError::InvalidSetting {
             field: "node.epmd".to_owned(),
             value: epmd.clone(),
-            expected: "a host:port socket address",
+            expected: "an IP:port socket address such as \"127.0.0.1:4369\" or \"[::1]:4369\"",
         });
     }
     if let Some([lo, hi]) = ov.node.port_range
@@ -1506,7 +1506,7 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
         return Err(UnifiedConfigError::InvalidSetting {
             field: "observability.health_bind".to_owned(),
             value: bind.clone(),
-            expected: "a host:port socket address",
+            expected: "an IP:port socket address such as \"127.0.0.1:8080\" or \"[::1]:8080\"",
         });
     }
     if let Some(cd) = &ov.observability.crashdump
@@ -1565,7 +1565,9 @@ impl SubcommandKind {
         }
     }
 
-    /// Whether `dreamvm.local.toml` may participate (when `--locked` is false).
+    /// Whether `dreamvm.local.toml` may participate (when `--locked` is false):
+    /// every subcommand except [`SubcommandKind::Build`] — Dev, Run, Test, and
+    /// unlocked Daemon each load it; Build never does.
     #[must_use]
     pub const fn allows_local_override(self) -> bool {
         !matches!(self, Self::Build)
@@ -1722,13 +1724,13 @@ pub struct UnifiedCliOverrides {
     pub cookie: Option<String>,
     /// `--epmd-mode <mode>`.
     pub epmd_mode: Option<UnifiedEpmdMode>,
-    /// `--epmd-address <host:port>`.
+    /// `--epmd-address <ip:port>` (parsed as [`SocketAddr`]).
     pub epmd: Option<SocketAddr>,
     /// `--log-level <level>`.
     pub log_level: Option<String>,
     /// `--log-format <text|json>`.
     pub log_format: Option<String>,
-    /// `--healthz-addr <host:port>`.
+    /// `--healthz-addr <ip:port>` (parsed as [`SocketAddr`]).
     pub health_bind: Option<SocketAddr>,
     /// `--crashdump-format <both|cbor|text>`.
     pub crashdump_format: Option<CrashdumpFormat>,
@@ -2045,7 +2047,8 @@ impl UnifiedEnvOverrides {
             let bs = ByteSize::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
                 field: "DREAMVM_MAX_MEMORY".to_owned(),
                 value: raw,
-                expected: "a byte integer or human unit such as \"2GiB\"",
+                expected: "a non-negative byte integer or `<count><unit>` with unit \
+                           B, KiB, MiB, GiB, TiB, KB, MB, GB, or TB",
             })?;
             Some((bs, "DREAMVM_MAX_MEMORY"))
         } else {
@@ -2141,7 +2144,7 @@ impl UnifiedEnvOverrides {
                     .map_err(|_| UnifiedConfigError::InvalidSetting {
                         field: "DREAMVM_EPMD_ADDRESS".to_owned(),
                         value: raw,
-                        expected: "a host:port socket address",
+                        expected: "an IP:port socket address such as \"127.0.0.1:4369\" or \"[::1]:4369\"",
                     })?;
             Some((addr, "DREAMVM_EPMD_ADDRESS"))
         } else if let Some(raw_port) = text("DREAMVM_EPMD_PORT")? {
@@ -2216,7 +2219,7 @@ impl UnifiedEnvOverrides {
                     .map_err(|_| UnifiedConfigError::InvalidSetting {
                         field: "DREAMVM_HEALTH_BIND".to_owned(),
                         value: raw,
-                        expected: "a host:port socket address",
+                        expected: "an IP:port socket address such as \"127.0.0.1:8080\" or \"[::1]:8080\"",
                     })?;
             Some((addr, "DREAMVM_HEALTH_BIND"))
         } else {
