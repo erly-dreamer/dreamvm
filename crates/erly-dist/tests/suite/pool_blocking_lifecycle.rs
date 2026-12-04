@@ -391,6 +391,12 @@ fn fan_out_two_up_peers() {
     assert!(result.failures.is_empty());
     assert!(result.skipped.is_empty());
     assert!(result.successes.iter().all(|(_, v)| *v == 42));
+    assert!(
+        result.successes.iter().any(|(n, _)| *n == n1)
+            && result.successes.iter().any(|(n, _)| *n == n2),
+        "both registered peers must appear in successes; got {:?}",
+        result.successes
+    );
 }
 
 #[test]
@@ -531,6 +537,15 @@ fn fan_out_failed_peer_is_skipped() {
     assert_eq!(result.skipped.len(), 1);
     assert_eq!(result.skipped[0].0, n_fail);
     assert!(matches!(result.skipped[0].1, SkipReason::Failed { .. }));
+    assert_eq!(
+        result.successes[0].0, n_up,
+        "the up peer must be the success"
+    );
+    assert!(
+        result.failures.is_empty(),
+        "a skipped peer is not a failure; got {:?}",
+        result.failures
+    );
 }
 
 /// `fan_out` on an empty pool returns empty result.
@@ -740,7 +755,12 @@ fn poll_events_zero_returns_immediately() {
         elapsed < Duration::from_millis(100),
         "poll_events(ZERO) blocked: {elapsed:?}"
     );
-    drop(events); // events may or may not be empty
+    // No peers were ever registered, so a non-blocking sweep must find
+    // nothing queued.
+    assert!(
+        events.is_empty(),
+        "a pool with no peers must yield no events; got {events:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -892,9 +912,14 @@ fn worker_panic_emits_peer_down_panicked() {
     // WorkerEvent::Panicked, which becomes PeerDown { Panicked }.
     // The with_peer call returns PeerExited because the reply channel drops
     // when the panic unwinds before the reply is sent.
-    let _ = pool.with_peer(&n, |_adapter, _rpc| {
+    let reply = pool.with_peer(&n, |_adapter, _rpc| {
         panic!("test panic payload");
     });
+    assert!(
+        matches!(reply, Err(PoolError::PeerExited { .. })),
+        "a panicking callback must be reported as PeerExited to its caller; \
+         got {reply:?}"
+    );
 
     // Wait for PeerDown { Panicked }.
     let events = wait_for_event(&mut pool, is_peer_down, BUDGET);
@@ -1117,8 +1142,10 @@ fn panic_replacement_waits_for_reconnect_deadline_and_keeps_history() {
 // NodeDownReason mapping (unit: no thread needed)
 // ---------------------------------------------------------------------------
 
-/// The `nodedown_reason_maps_one_to_one` test from pool.rs is preserved.
-/// Covered by the inline #[test] in pool.rs; repeated here for completeness.
+/// The direct `NodeDownReason` -> `PeerDownReason` mapping is unit-covered by
+/// the inline `nodedown_reason_maps_one_to_one` test in `pool.rs`. This
+/// fixture exercises the threaded path instead: the mapped reason must
+/// survive publication through the worker's event queue.
 #[test]
 fn nodedown_reason_event_emission() {
     let closing = MockAdapter::closing_with_reason(erly_dist::NodeDownReason::ConnectionClosed).0;

@@ -1,6 +1,6 @@
-//! Integration tests for the tokio pool.
+//! Integration tests for the tokio pool (`erly_dist::pool::tokio`).
 //!
-//! Uses `MockAsyncAdapter` from `erly-otp-harness` for all I/O. Tests are
+//! Uses `MockAsyncAdapter` from `dreamvm_test_support` for all I/O. Tests are
 //! parameterised over `PoolLayout::TaskPerPeer` and `PoolLayout::Multiplexed`
 //! where the two layouts are expected to behave equivalently.
 
@@ -121,8 +121,13 @@ both_layouts!(
         assert_eq!(pool.peer_count(), 0);
 
         pool.add_peer(node.clone()).await;
-        // Give the background connect task a moment to run.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The background connect task finishes asynchronously; wait for it
+        // within a bounded deadline rather than assuming a fixed delay
+        // always suffices.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pool.healthy_count() < 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
 
         assert_eq!(pool.peer_count(), 1);
         assert_eq!(pool.healthy_count(), 1);
