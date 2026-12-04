@@ -61,11 +61,12 @@ fn encode_large_bitcode_length(len: u64) -> Vec<u8> {
 }
 
 #[test]
-fn an_absurd_length_prefix_does_not_allocate() {
-    // Test both paths in `bitcode`:
+fn an_absurd_length_prefix_is_a_decode_error() {
+    // Both absurd-length paths in `bitcode` reject the input as a typed
+    // `Decode` error before anything is read:
     // - `1 << 60` (>= `HUGE_LEN`), rejected immediately in `LengthDecoder`.
     // - `1 << 40` (< `HUGE_LEN`), rejected by `StrDecoder`'s `consume_bytes`
-    //   before allocating a `String`.
+    //   (which also happens to avoid allocating the `String`).
     for claimed in [1u64 << 60, 1u64 << 40] {
         let mut bytes = encode_large_bitcode_length(claimed);
         bytes.extend_from_slice(b"short");
@@ -74,9 +75,10 @@ fn an_absurd_length_prefix_does_not_allocate() {
 }
 
 #[test]
-fn an_absurd_map_length_does_not_allocate() {
+fn an_absurd_map_length_is_a_decode_error() {
     // First three fields of `ModuleInterface` (`name = "m"`, `Origin::Src`,
-    // `package = "p"`), followed by `types` claiming 2^60 or 2^40 entries.
+    // `package = "p"`), followed by `types` claiming 2^60 or 2^40 entries;
+    // both are rejected as typed `Decode` errors.
     for claimed in [1u64 << 60, 1u64 << 40] {
         let mut bytes = vec![1u8, b'm', 0u8, 1u8, b'p'];
         bytes.extend_from_slice(&encode_large_bitcode_length(claimed));

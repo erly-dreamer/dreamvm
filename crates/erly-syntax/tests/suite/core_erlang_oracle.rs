@@ -891,38 +891,43 @@ fn oracle_var_field_sentinel() {
 // ---------------------------------------------------------------------------
 
 /// Sanity check: all named fixtures are present and decode without error.
+///
+/// The fixture inventory under `crates/xtask/oracles/core-erlang/outputs`
+/// is committed, so a missing directory or file is a broken checkout, not
+/// a skippable condition: the test fails rather than passing vacuously.
 #[test]
 fn all_fixtures_decode_etf() {
     let root = workspace_root();
     let outputs_dir = root.join(ORACLE_OUTPUTS);
-    if !outputs_dir.exists() {
-        eprintln!(
-            "skipping oracle tests: the committed fixtures at {} are missing \
-             from this checkout",
-            outputs_dir.display()
-        );
-        return;
-    }
+    assert!(
+        outputs_dir.is_dir(),
+        "committed oracle fixtures missing at {}; the checkout is incomplete",
+        outputs_dir.display()
+    );
 
-    let mut found_any = false;
+    let mut checked = 0usize;
     for name in FIXTURE_NAMES {
-        if let Some(module) = load_etf_module(name) {
-            found_any = true;
-            assert_eq!(
-                module.name.as_str(),
-                *name,
-                "module name mismatch for fixture {name}"
+        let Some(module) = load_etf_module(name) else {
+            panic!(
+                "committed oracle fixture {name}.cmodule.etf.hex is missing under {}",
+                outputs_dir.display()
             );
-            assert!(
-                !module.defs.is_empty(),
-                "fixture {name}: expected non-empty defs"
-            );
-        } else {
-            eprintln!("skipping {name}: fixture file not present");
-        }
+        };
+        checked += 1;
+        assert_eq!(
+            module.name.as_str(),
+            *name,
+            "module name mismatch for fixture {name}"
+        );
+        assert!(
+            !module.defs.is_empty(),
+            "fixture {name}: expected non-empty defs"
+        );
     }
 
-    if !found_any {
-        eprintln!("WARNING: no oracle fixtures were found; decode test was vacuous");
-    }
+    assert!(
+        checked == FIXTURE_NAMES.len() && checked > 0,
+        "expected all {} fixtures, checked {checked}",
+        FIXTURE_NAMES.len()
+    );
 }

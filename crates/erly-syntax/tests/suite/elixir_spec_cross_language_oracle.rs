@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 
 use erly_beam::{DebugInfo, ParsedBeam};
+use erly_symbols::Atom;
 use erly_syntax::erl_ast::{Anno, FunctionType, TypeConstraint, TypeExpr};
 use erly_syntax::spec::TypeDeclKind;
 
@@ -430,6 +431,37 @@ fn elixir_only_declarations_parse_correctly() {
         macro_cb.clauses.len(),
         1,
         "macrocallback must have 1 clause"
+    );
+    // The clause body must carry the declared shape: Elixir types the
+    // injected __CALLER__ slot as `term()` and keeps the declared
+    // `Macro.t()` argument and result as remote `Elixir.Macro:t` types.
+    // Anno values are ignored: the fixture carries source columns the
+    // rebuilt shape cannot know.
+    let is_call = |t: &TypeExpr, module: Option<&str>, name: &str| {
+        matches!(t,
+            TypeExpr::Call { module: m, name: n, args: a, .. }
+                if a.is_empty() && m.as_ref().map(Atom::as_str) == module && n.as_str() == name)
+    };
+    let clause = &macro_cb.clauses[0];
+    assert_eq!(
+        clause.args.len(),
+        2,
+        "MACRO-macro_callback takes the declared argument plus __CALLER__"
+    );
+    assert!(
+        is_call(&clause.args[0], None, "term"),
+        "the injected __CALLER__ argument decodes as term(); got {:?}",
+        clause.args[0]
+    );
+    assert!(
+        is_call(&clause.args[1], Some("Elixir.Macro"), "t"),
+        "the declared argument must be Macro.t(); got {:?}",
+        clause.args[1]
+    );
+    assert!(
+        is_call(&clause.result, Some("Elixir.Macro"), "t"),
+        "result must be Macro.t(); got {:?}",
+        clause.result
     );
 }
 

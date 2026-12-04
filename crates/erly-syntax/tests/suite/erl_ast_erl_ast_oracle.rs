@@ -32,12 +32,25 @@ struct Entry {
     fingerprint: String,
 }
 
-fn hex_decode(s: &str) -> Vec<u8> {
+fn hex_decode(s: &str, entry: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
+    assert!(
+        bytes.len().is_multiple_of(2),
+        "oracle entry {entry}: odd hex length {}",
+        bytes.len()
+    );
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for i in (0..bytes.len()).step_by(2) {
-        let hi = (bytes[i] as char).to_digit(16).unwrap() as u8;
-        let lo = (bytes[i + 1] as char).to_digit(16).unwrap() as u8;
+        let hi = (bytes[i] as char)
+            .to_digit(16)
+            .unwrap_or_else(|| panic!("oracle entry {entry}: invalid hex digit at offset {i}"))
+            as u8;
+        let lo = (bytes[i + 1] as char).to_digit(16).unwrap_or_else(|| {
+            panic!(
+                "oracle entry {entry}: invalid hex digit at offset {}",
+                i + 1
+            )
+        }) as u8;
         out.push((hi << 4) | lo);
     }
     out
@@ -85,34 +98,27 @@ fn fingerprint(module: &erly_syntax::erl_ast::Module) -> String {
         .iter()
         .map(|f| match f {
             Form::WildAttribute { name, .. } => format!("attr:{}", name.as_str()),
-            _ => {
-                // reuse the static slice from above -- find by position is awkward;
-                // just re-match here.
-                match f {
-                    Form::Module { .. } => "module".to_string(),
-                    Form::Export { .. } => "export".to_string(),
-                    Form::Import { .. } => "import".to_string(),
-                    Form::ImportRecord { .. } => "import_record".to_string(),
-                    Form::ExportRecord { .. } => "export_record".to_string(),
-                    Form::File { .. } => "file".to_string(),
-                    Form::Behaviour { attribute_atom, .. } => attribute_atom.as_str().to_string(),
-                    Form::Compile { .. } => "compile".to_string(),
-                    Form::Record { .. } => "record".to_string(),
-                    Form::Type { kind, .. } => match kind {
-                        TypeKind::Type => "type".to_string(),
-                        TypeKind::Opaque => "opaque".to_string(),
-                        TypeKind::Nominal => "nominal".to_string(),
-                    },
-                    Form::Spec { target, .. } => match target {
-                        SpecTarget::Callback => "callback".to_string(),
-                        _ => "spec".to_string(),
-                    },
-                    Form::Function { .. } => "function".to_string(),
-                    Form::NativeRecord { .. } => "native_record".to_string(),
-                    Form::Eof { .. } => "eof".to_string(),
-                    Form::WildAttribute { .. } => unreachable!(),
-                }
-            }
+            Form::Module { .. } => "module".to_string(),
+            Form::Export { .. } => "export".to_string(),
+            Form::Import { .. } => "import".to_string(),
+            Form::ImportRecord { .. } => "import_record".to_string(),
+            Form::ExportRecord { .. } => "export_record".to_string(),
+            Form::File { .. } => "file".to_string(),
+            Form::Behaviour { attribute_atom, .. } => attribute_atom.as_str().to_string(),
+            Form::Compile { .. } => "compile".to_string(),
+            Form::Record { .. } => "record".to_string(),
+            Form::Type { kind, .. } => match kind {
+                TypeKind::Type => "type".to_string(),
+                TypeKind::Opaque => "opaque".to_string(),
+                TypeKind::Nominal => "nominal".to_string(),
+            },
+            Form::Spec { target, .. } => match target {
+                SpecTarget::Callback => "callback".to_string(),
+                _ => "spec".to_string(),
+            },
+            Form::Function { .. } => "function".to_string(),
+            Form::NativeRecord { .. } => "native_record".to_string(),
+            Form::Eof { .. } => "eof".to_string(),
         })
         .collect();
 
@@ -133,7 +139,7 @@ fn erl_ast_oracle_matches_our_parser() {
     let mut failures: Vec<String> = Vec::new();
 
     for entry in &oracle.entry {
-        let bytes = hex_decode(&entry.absform_etf_hex);
+        let bytes = hex_decode(&entry.absform_etf_hex, &entry.description);
 
         let term = erly_etf::decode_with_prefix(&bytes).unwrap_or_else(|e| {
             panic!(

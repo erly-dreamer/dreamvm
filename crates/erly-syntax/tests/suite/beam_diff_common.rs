@@ -1,9 +1,9 @@
-//! Shared proptest generators for `erly-beam-diff` property tests.
+//! Shared proptest generators for the `erly_syntax::beam_diff` property
+//! tests.
 //!
-//! Used by `proptest_diff_self_empty.rs` and
-//! `proptest_diff_symmetry.rs`. Extracted here so each proptest file
-//! does not carry a duplicate copy of the generators; the two files
-//! previously drifted in sync only by convention.
+//! Included by `beam_diff_proptest_diff_symmetry.rs` (and usable by any
+//! other suite binary that wants the same generators), so no test file
+//! carries a duplicate copy.
 
 use proptest::prelude::*;
 
@@ -51,7 +51,9 @@ pub fn term_strategy() -> impl Strategy<Value = Term> {
 }
 
 pub fn export_strategy() -> impl Strategy<Value = Export> {
-    (small_atom_strategy(), 0u32..=10, 0u32..=255).prop_map(|(name, arity, label)| Export {
+    // Arity spans the whole u8 domain FunctionRef admits, including the
+    // 255 boundary; the wire field is u32 but OTP-valid arities fit u8.
+    (small_atom_strategy(), 0u32..=255, 0u32..=255).prop_map(|(name, arity, label)| Export {
         name,
         arity,
         label,
@@ -59,7 +61,7 @@ pub fn export_strategy() -> impl Strategy<Value = Export> {
 }
 
 pub fn import_strategy() -> impl Strategy<Value = Import> {
-    (small_atom_strategy(), small_atom_strategy(), 0u32..=10).prop_map(|(module, name, arity)| {
+    (small_atom_strategy(), small_atom_strategy(), 0u32..=255).prop_map(|(module, name, arity)| {
         Import {
             module,
             name,

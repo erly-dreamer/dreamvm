@@ -1,14 +1,18 @@
-//! Property: symmetry inversion across all diff axes.
+//! Property: symmetry inversion across the diff axes this file asserts.
 //!
 //! `diff_modules(a, b).exports.added == diff_modules(b, a).exports.removed`
-//! and likewise for `removed`, and per-axis for imports, attributes,
-//! behaviours, compile_info, and the absform sub-diffs.
+//! and likewise for `removed`, and per-axis for imports, behaviours,
+//! attributes (including changed-value payloads), compile info (including
+//! one-sided presence and the options axis), and the absform sub-diffs
+//! (added/removed plus changed-record projections). Module identity is
+//! intentionally excluded: `ModuleDiff::module_name` is derived from the
+//! inputs' own `ModuleRef`s and is exercised by the unit suite.
 //!
 //! Per scope-doc Test strategy "symmetry-inversion property."
 //! The generator reuses the shared `compiled_module_strategy` from
-//! `tests/common.rs`, which now produces non-trivial values for
+//! `super::beam_diff_common`, which produces non-trivial values for
 //! behaviours, compiler_version, source, and abstract_form so the
-//! symmetry properties are exercised across all diff axes.
+//! symmetry properties are exercised across the axes below.
 
 use super::beam_diff_common as common;
 
@@ -118,7 +122,30 @@ proptest! {
                 "compile_info.other[{}].left(a,b) must equal .right(b,a)",
                 k.as_str()
             );
+            prop_assert_eq!(
+                &ab_diff.right, &ba_diff.left,
+                "compile_info.other[{}].right(a,b) must equal .left(b,a)",
+                k.as_str()
+            );
         }
+        // The typed compile-info axes must agree on presence under both
+        // orderings: a difference visible in one direction must be visible
+        // in the other.
+        prop_assert_eq!(
+            ab.compile_info.compiler_version_changed.is_some(),
+            ba.compile_info.compiler_version_changed.is_some(),
+            "compiler_version_changed presence must be order-independent"
+        );
+        prop_assert_eq!(
+            ab.compile_info.source_changed.is_some(),
+            ba.compile_info.source_changed.is_some(),
+            "source_changed presence must be order-independent"
+        );
+        prop_assert_eq!(
+            ab.compile_info.options_changed.is_some(),
+            ba.compile_info.options_changed.is_some(),
+            "options_changed presence must be order-independent"
+        );
         // compiler_version_changed: when both sides differ the pair is
         // symmetric (left, right) vs (right, left).
         if let (Some((l_cv, r_cv)), Some((bl_cv, br_cv))) = (
@@ -136,6 +163,14 @@ proptest! {
             prop_assert_eq!(l_s, br_s, "source_changed left(a,b) == right(b,a)");
             prop_assert_eq!(r_s, bl_s, "source_changed right(a,b) == left(b,a)");
         }
+        // options_changed too, over the term-list payloads.
+        if let (Some((l_o, r_o)), Some((bl_o, br_o))) = (
+            &ab.compile_info.options_changed,
+            &ba.compile_info.options_changed,
+        ) {
+            prop_assert_eq!(l_o, br_o, "options_changed left(a,b) == right(b,a)");
+            prop_assert_eq!(r_o, bl_o, "options_changed right(a,b) == left(b,a)");
+        }
     }
 
     #[test]
@@ -145,6 +180,13 @@ proptest! {
     ) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
+        // The absform axis is populated only when BOTH inputs carry an
+        // abstract form, so its presence must be order-independent.
+        prop_assert_eq!(
+            ab.absform.is_some(),
+            ba.absform.is_some(),
+            "absform presence must be order-independent"
+        );
         if let (Some(ab_abs), Some(ba_abs)) = (&ab.absform, &ba.absform) {
             prop_assert_eq!(
                 &ab_abs.records.added, &ba_abs.records.removed,
@@ -154,6 +196,29 @@ proptest! {
                 &ab_abs.records.removed, &ba_abs.records.added,
                 "records.removed(a,b) must equal records.added(b,a)"
             );
+            prop_assert_eq!(
+                ab_abs.records.changed.keys().collect::<Vec<_>>(),
+                ba_abs.records.changed.keys().collect::<Vec<_>>(),
+                "records.changed key set must be order-independent"
+            );
+            for (name, ab_diff) in &ab_abs.records.changed {
+                let ba_diff = &ba_abs.records.changed[name];
+                prop_assert_eq!(
+                    &ab_diff.added, &ba_diff.removed,
+                    "records.changed[{}].added(a,b) must equal .removed(b,a)",
+                    name.as_str()
+                );
+                prop_assert_eq!(
+                    &ab_diff.removed, &ba_diff.added,
+                    "records.changed[{}].removed(a,b) must equal .added(b,a)",
+                    name.as_str()
+                );
+                prop_assert_eq!(
+                    ab_diff.reordered, ba_diff.reordered,
+                    "records.changed[{}].reordered must be order-independent",
+                    name.as_str()
+                );
+            }
         }
     }
 
@@ -164,6 +229,11 @@ proptest! {
     ) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
+        prop_assert_eq!(
+            ab.absform.is_some(),
+            ba.absform.is_some(),
+            "absform presence must be order-independent"
+        );
         if let (Some(ab_abs), Some(ba_abs)) = (&ab.absform, &ba.absform) {
             prop_assert_eq!(
                 &ab_abs.callbacks_present.added, &ba_abs.callbacks_present.removed,
@@ -183,6 +253,11 @@ proptest! {
     ) {
         let ab = diff_modules(&a, &b);
         let ba = diff_modules(&b, &a);
+        prop_assert_eq!(
+            ab.absform.is_some(),
+            ba.absform.is_some(),
+            "absform presence must be order-independent"
+        );
         if let (Some(ab_abs), Some(ba_abs)) = (&ab.absform, &ba.absform) {
             prop_assert_eq!(
                 &ab_abs.functions_present.added, &ba_abs.functions_present.removed,

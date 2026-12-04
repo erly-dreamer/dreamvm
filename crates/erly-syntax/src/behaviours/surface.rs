@@ -204,8 +204,11 @@ mod tests {
         decode_optional_callbacks(&value, &mut out);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].name.as_str(), "init");
+        assert_eq!(out[0].arity, 1);
         assert_eq!(out[1].name.as_str(), "terminate");
+        assert_eq!(out[1].arity, 2);
         assert_eq!(out[2].name.as_str(), "handle_info");
+        assert_eq!(out[2].arity, 2);
     }
 
     #[test]

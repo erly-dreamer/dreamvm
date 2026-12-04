@@ -3,7 +3,9 @@
 //
 // Covered here (variants with no prior direct test):
 //   - ExpectedInteger
-//   - ExpectedList
+//   - ExpectedList (also exercised for the function-clause slot by
+//     parse_complex_forms_unit's `function_form_non_list_clauses_error`;
+//     the export-list shapes below are this file's own)
 //   - ExpectedString
 //   - UnknownFormTag (top-level form with unrecognised tag)
 //   - BadAtomInForm (Display + Error::source coverage; triggering via parsing

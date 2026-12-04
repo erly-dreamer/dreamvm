@@ -1,12 +1,14 @@
-// Unit tests for the four complex forms implemented in item 18b:
-// Function, Record, Type/Opaque, Spec/Callback.
+// Unit tests for the complex-form shapes: Function, Record,
+// Type/Opaque/Nominal, Spec/Callback, plus the native record export form.
 //
 // Each test hand-assembles an absform-shaped Term and asserts the
 // parsed Form or ParseError variant.  No I/O; no compiled BEAM bytes.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
-use erly_syntax::erl_ast::{Anno, Form, ParseError, SpecTarget, TypeExpr, TypeKind, parse_form};
+use erly_syntax::erl_ast::{
+    Anno, Expr, Form, ParseError, SpecTarget, TypeExpr, TypeKind, parse_form,
+};
 
 // ---------------------------------------------------------------------------
 // Construction helpers
@@ -227,7 +229,15 @@ fn record_form_field_with_default() {
             assert_eq!(name, Atom::known("point"));
             assert_eq!(fields.len(), 1);
             assert_eq!(fields[0].name, Atom::known("x"));
-            assert!(fields[0].default.is_some());
+            let default = fields[0].default.as_ref().expect("default present");
+            assert_eq!(
+                default.value,
+                Expr::Integer {
+                    value: 0,
+                    anno: Anno::new(0),
+                },
+                "the declared default value must round-trip"
+            );
             assert!(fields[0].field_type.is_none());
         }
         other => panic!("expected Record, got {other:?}"),
@@ -253,7 +263,16 @@ fn record_form_field_with_type_only() {
         Form::Record { fields, .. } => {
             assert_eq!(fields.len(), 1);
             assert!(fields[0].default.is_none());
-            assert!(fields[0].field_type.is_some());
+            assert_eq!(
+                fields[0].field_type.as_ref().expect("type present"),
+                &TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("any"),
+                    args: vec![],
+                    anno: Anno::new(0),
+                },
+                "the declared field type must round-trip"
+            );
         }
         other => panic!("expected Record, got {other:?}"),
     }
@@ -278,8 +297,23 @@ fn record_form_field_with_default_and_type() {
     let form = parse_form(term).unwrap();
     match form {
         Form::Record { fields, .. } => {
-            assert!(fields[0].default.is_some());
-            assert!(fields[0].field_type.is_some());
+            let default = fields[0].default.as_ref().expect("default present");
+            assert_eq!(
+                default.value,
+                Expr::Integer {
+                    value: 42,
+                    anno: Anno::new(0),
+                }
+            );
+            assert_eq!(
+                fields[0].field_type.as_ref().expect("type present"),
+                &TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("any"),
+                    args: vec![],
+                    anno: Anno::new(0),
+                },
+            );
         }
         other => panic!("expected Record, got {other:?}"),
     }
@@ -456,15 +490,24 @@ fn local_spec_form() {
 
 #[test]
 fn multi_clause_spec_form() {
-    // Two fun-type clauses, separated by `;` in source.
+    // Two fun-type clauses, separated by `;` in source. The clauses are
+    // distinguishable (0-arg vs 1-arg) so the assertion pins their
+    // retained order, not just the count.
     let ft1 = fun_type(vec![], type_any());
-    let ft2 = fun_type(vec![], type_any());
+    let ft2 = fun_type(vec![var_term("T")], type_any());
     let name_spec = tuple(vec![term_atom("bar"), small_int(0)]);
     let value = tuple(vec![name_spec, list(vec![ft1, ft2])]);
     let term = attribute(anno(1), "spec", value);
     let form = parse_form(term).unwrap();
     match form {
-        Form::Spec { clauses, .. } => assert_eq!(clauses.len(), 2),
+        Form::Spec { clauses, .. } => {
+            assert_eq!(clauses.len(), 2);
+            assert!(
+                clauses[0].args.is_empty() && clauses[1].args.len() == 1,
+                "clauses must retain source order; got arg counts {:?}",
+                clauses.iter().map(|c| c.args.len()).collect::<Vec<_>>()
+            );
+        }
         other => panic!("expected Spec, got {other:?}"),
     }
 }
@@ -599,7 +642,7 @@ fn spec_name_spec_wrong_arity_error() {
 }
 
 // ---------------------------------------------------------------------------
-// parse_forms round-trip: module with all four new form types
+// parse_forms: module with all form families assembled and classified
 // ---------------------------------------------------------------------------
 
 #[test]

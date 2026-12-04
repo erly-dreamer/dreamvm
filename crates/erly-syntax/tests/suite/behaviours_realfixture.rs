@@ -1,12 +1,14 @@
-// Real-fixture end-to-end tests for erly-behaviours.
+// Real-fixture end-to-end tests for the behaviours module.
 //
-// Each test loads a committed .beam file from tests/fixtures/ via the
-// erly-beam-format -> erly-erl-ast chain, then runs the erly-behaviours
-// entry points against the resulting Module value.
+// Each test loads a committed .beam file via the erly-beam -> erly-syntax
+// erl_ast chain, then runs the behaviours entry points against the
+// resulting Module value.
 //
 // Fixture provenance:
-//   gen_server.beam            -- copied from OTP stdlib ebin by gen-behaviours-fixtures.
-//   supervisor.beam            -- copied from OTP stdlib ebin by gen-behaviours-fixtures.
+//   gen_server.beam            -- committed under
+//                                 dreamvm-test-support/fixtures/otp/.
+//   supervisor.beam            -- committed under
+//                                 dreamvm-test-support/fixtures/otp/.
 //   minimal_gen_server.beam    -- compiled from tests/fixtures/sources/
 //   incomplete_gen_server.beam -- compiled from tests/fixtures/sources/
 
@@ -62,14 +64,14 @@ fn gen_server_surface_callback_count() {
         "gen_server",
         "surface behaviour name should match module name"
     );
-    // OTP 28 gen_server declares 9 callbacks:
+    // The pinned-OTP gen_server fixture declares 9 callbacks:
     //   init/1, handle_call/3, handle_cast/2, handle_info/2,
     //   handle_continue/2, terminate/2, code_change/3,
     //   format_status/1, format_status/2
     assert_eq!(
         surface.callbacks.len(),
         9,
-        "gen_server should declare 9 callbacks in OTP 28"
+        "gen_server should declare 9 callbacks"
     );
 }
 
@@ -78,31 +80,30 @@ fn gen_server_required_callbacks() {
     let m = load_module(GEN_SERVER_BEAM, "gen_server");
     let surface = extract_callback_surface(&m);
 
-    let optional_names: Vec<&str> = surface.optional.iter().map(|fr| fr.name.as_str()).collect();
+    // Optional identities as (name, arity) pairs.
+    let optional: Vec<(String, u32)> = surface
+        .optional
+        .iter()
+        .map(|fr| (fr.name.as_str().to_owned(), fr.arity))
+        .collect();
 
     // Required (not in optional set): init/1, handle_call/3, handle_cast/2
-    let required_callbacks: Vec<_> = surface
+    let mut required: Vec<(String, u32)> = surface
         .callbacks
         .iter()
-        .filter(|cb| !optional_names.contains(&cb.name.as_str()))
+        .map(|cb| (cb.name.as_str().to_owned(), cb.arity))
+        .filter(|id| !optional.contains(id))
         .collect();
+    required.sort();
 
-    let required_names: Vec<&str> = required_callbacks
-        .iter()
-        .map(|cb| cb.name.as_str())
-        .collect();
-
-    assert!(
-        required_names.contains(&"init"),
-        "init should be required; required={required_names:?}"
-    );
-    assert!(
-        required_names.contains(&"handle_call"),
-        "handle_call should be required; required={required_names:?}"
-    );
-    assert!(
-        required_names.contains(&"handle_cast"),
-        "handle_cast should be required; required={required_names:?}"
+    let expected = vec![
+        ("handle_call".to_owned(), 3),
+        ("handle_cast".to_owned(), 2),
+        ("init".to_owned(), 1),
+    ];
+    assert_eq!(
+        required, expected,
+        "required callbacks must be exactly the init/handle_call/handle_cast identities"
     );
 }
 
@@ -186,18 +187,24 @@ fn minimal_gen_server_present_required() {
     let impl_m = load_module(MINIMAL_GEN_SERVER_BEAM, "minimal_gen_server");
     let validation = validate(&impl_m, &surface);
 
-    // minimal_gen_server exports init/1, handle_call/3, handle_cast/2.
-    let present_names: Vec<&str> = validation
+    // minimal_gen_server exports init/1, handle_call/3, handle_cast/2 --
+    // the complete present_required identity set, not just names.
+    let mut present: Vec<(String, u32)> = validation
         .present_required
         .iter()
-        .map(|fr| fr.name.as_str())
+        .map(|fr| (fr.name.as_str().to_owned(), fr.arity))
         .collect();
-    for name in &["init", "handle_call", "handle_cast"] {
-        assert!(
-            present_names.contains(name),
-            "{name} should be in present_required; present={present_names:?}"
-        );
-    }
+    present.sort();
+
+    let expected = vec![
+        ("handle_call".to_owned(), 3),
+        ("handle_cast".to_owned(), 2),
+        ("init".to_owned(), 1),
+    ];
+    assert_eq!(
+        present, expected,
+        "present_required must be exactly the three exported required identities"
+    );
 }
 
 #[test]

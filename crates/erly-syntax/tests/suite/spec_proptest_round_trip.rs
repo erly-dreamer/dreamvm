@@ -91,10 +91,10 @@ fn type_expr_strategy() -> impl Strategy<Value = TypeExpr> {
 }
 
 proptest! {
-    /// Printing a TypeExpr twice (once direct, once via re-wrap) yields
-    /// the same string. This catches regressions where the placeholder
-    /// wrapper or slicing in `print_type_expr` accidentally produces
-    /// non-idempotent output.
+    /// Printing the same TypeExpr twice yields the same string. The
+    /// printer is a pure function of its input, so this pins
+    /// deterministic repeatability: no hidden state or ordering may make
+    /// successive prints of one value disagree.
     #[test]
     fn print_type_expr_is_stable(t in type_expr_strategy()) {
         let first = print_type_expr(&t);
