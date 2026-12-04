@@ -107,19 +107,32 @@ fn load_companion_on_peer(
         for event in events {
             rpc.on_event(event);
         }
-        if let Status::Ready(reply) = rpc.poll(id) {
-            // {module, erly_companion} is the success shape; the acknowledged
-            // module must be the one this helper requested.
-            match reply {
-                Term::Tuple(ref elems)
-                    if elems.len() == 2
-                        && matches!(&elems[0], Term::Atom(a) if a.as_str() == "module")
-                        && matches!(&elems[1], Term::Atom(m) if m == &companion_module) =>
-                {
-                    return;
+        match rpc.poll(id) {
+            Status::Ready(reply) => {
+                // {module, erly_companion} is the success shape; the
+                // acknowledged module must be the one this helper requested.
+                match reply {
+                    Term::Tuple(ref elems)
+                        if elems.len() == 2
+                            && matches!(&elems[0], Term::Atom(a) if a.as_str() == "module")
+                            && matches!(&elems[1], Term::Atom(m) if m == &companion_module) =>
+                    {
+                        return;
+                    }
+                    other => panic!("unexpected load_binary reply: {other:?}"),
                 }
-                other => panic!("unexpected load_binary reply: {other:?}"),
             }
+            // Still in flight: keep polling.
+            Status::Pending => {}
+            // The correlation is gone. For this freshly issued call that
+            // means a Closed event retired it (`Rpc::on_disconnect`);
+            // re-polling the same id cannot repair it, so report the
+            // observed close instead of looping to a generic timeout.
+            Status::Unknown => panic!(
+                "load_binary correlation retired before the reply arrived \
+                 (close reason: {:?})",
+                rpc.close_reason()
+            ),
         }
     }
 }

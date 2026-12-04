@@ -24,7 +24,9 @@ fn connect_options(fixture: &OtpFixture) -> ConnectOptions {
 ///
 /// The blocking `connect_live_with_retry` helper is not usable here
 /// because `AppRuntimeClient::connect` is async; the retry logic is
-/// inlined directly.
+/// inlined directly. One whole-attempt deadline governs the loop: the
+/// connect and the sentinel run inside the remaining allowance, so a
+/// single slow attempt cannot overshoot the budget.
 async fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient<DistConnection> {
     let budget = Duration::from_secs(10);
     let deadline = Instant::now() + budget;
@@ -35,30 +37,44 @@ async fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient<DistConnec
     let cookie = fixture.cookie().to_string();
 
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < deadline,
+            !remaining.is_zero(),
             "connect_to_fixture: warmed AppRuntimeClient not obtained within 10s"
         );
 
-        let client = match AppRuntimeClient::connect(&local, &peer, &cookie, &opts).await {
-            Ok(c) => c,
-            Err(_) => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
+        // The whole attempt (connect + sentinel round trip) is bounded by
+        // the remaining allowance, so the 10s budget is a real cap rather
+        // than a between-attempts check.
+        let attempt = tokio::time::timeout(remaining, async {
+            let client = match AppRuntimeClient::connect(&local, &peer, &cookie, &opts).await {
+                Ok(c) => c,
+                Err(_) => return None,
+            };
 
-        // Sentinel: verify kernel is in the running set before handing back.
-        match client.which_applications().await {
-            Ok(apps) if apps.iter().any(|a| a.name.as_str() == "kernel") => return client,
-            Ok(_)
-            | Err(AppRuntimeClientError::NodeDown { .. })
-            | Err(AppRuntimeClientError::RpcTimeout { .. }) => {
-                client.close().await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            // Sentinel: verify kernel is in the running set before handing back.
+            match client.which_applications().await {
+                Ok(apps) if apps.iter().any(|a| a.name.as_str() == "kernel") => Some(client),
+                Ok(_)
+                | Err(AppRuntimeClientError::NodeDown { .. })
+                | Err(AppRuntimeClientError::RpcTimeout { .. }) => {
+                    client.close().await;
+                    None
+                }
+                Err(e) => panic!("connect_to_fixture sentinel fatal: {e:?}"),
             }
-            Err(e) => panic!("connect_to_fixture sentinel fatal: {e:?}"),
+        })
+        .await;
+
+        match attempt {
+            Ok(Some(client)) => return client,
+            // Attempt exhausted its slice or hit a transient failure.
+            Ok(None) => {}
+            Err(_elapsed) => {
+                panic!("connect_to_fixture: attempt outlived the whole-attempt budget")
+            }
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
