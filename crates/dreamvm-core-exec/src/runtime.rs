@@ -121,9 +121,9 @@ pub fn turn_entry_fast_pc(actor: &Actor) -> Option<u32> {
 }
 
 /// Executes one scheduler turn of `reduction_budget` reductions on `actor`. The 16-byte
-/// `TurnOutcome` is returned by value as a scalar pair (in `rax`/`rdx` on x86-64, with no
-/// `sret` spill). The cooperative driver runs BEAM and Rust async homes. Other homes
-/// require the sharded runtime.
+/// `TurnOutcome` is returned by value as a scalar pair (in `rax`/`rdx` under the System
+/// V AMD64 ABI, with no `sret` spill). The cooperative driver runs BEAM and Rust async
+/// homes. Other homes require the sharded runtime.
 pub fn poll_actor_turn_with_code(
     actor: &mut Actor,
     reduction_budget: u32,
@@ -415,13 +415,15 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
 
     /// Checked version of [`SchedulerRuntime::run_until_quiescent`].
     ///
-    /// The check is policy admission only: [`SandboxPolicy::validate_preemption`] rejects
-    /// `Cooperative` slicing when finite fuel is configured (`has_fuel` or the policy's own
-    /// `max_fuel`) below [`SandboxSurface::TrustedNode`], and the per-turn budget is clamped
-    /// to `<= 4,000` reductions on an untrusted [`CodeServer`]. This method itself runs
-    /// `reduction_budget` reductions per turn for at most `max_turns` turns and carries no
-    /// cumulative fuel balance; a caller that needs a cumulative fuel limit owns that
-    /// accounting (the fuel-owning driver API reports it as `ClusterFuelStep::FuelExhausted`).
+    /// The check is policy admission only:
+    /// [`dreamvm_core_bif::SandboxPolicy::validate_preemption`] rejects `Cooperative`
+    /// slicing when finite fuel is configured (`has_fuel` or the policy's own `max_fuel`)
+    /// below [`dreamvm_core_bif::SandboxSurface::TrustedNode`]. Each turn then runs the
+    /// effective budget: `reduction_budget` as requested on a trusted [`CodeServer`],
+    /// clamped to `<= 4,000` reductions on an untrusted one, for at most `max_turns`
+    /// turns. The method carries no cumulative fuel balance; a caller that needs a
+    /// cumulative fuel limit owns that accounting (the fuel-owning driver API reports
+    /// it as `ClusterFuelStep::FuelExhausted`).
     pub fn run_until_quiescent_checked(
         &mut self,
         reduction_budget: u32,

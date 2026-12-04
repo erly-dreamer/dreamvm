@@ -2123,7 +2123,8 @@ pub struct MultiNodeRunSummary {
 }
 
 /// Multi-node deterministic simulation cluster (`1..=16` isolated `SimCluster` nodes
-/// stepped on a single OS thread with `O(1)` virtual-clock timeout compression).
+/// stepped on a single OS thread, advancing virtual time by jumping to the next timer
+/// epoch without real sleeping).
 ///
 /// Cross-node distribution models sends to remote PIDs and `{RegName, Node}`,
 /// links, process monitors (including `process_info(_, monitors)` target readback),
@@ -2603,8 +2604,10 @@ impl MultiNodeSimCluster {
         }
     }
 
-    /// Advances virtual time across all `M` nodes' BIF timers, `LocalTimerWheel`s, and
-    /// `SimNetFabric` in-flight packets in `O(1)` without real sleeping.
+    /// Jumps virtual time to `target_ms` across all `M` nodes without real sleeping, then
+    /// services what falls due: in-flight `SimNetFabric` frames, each node's BIF timers,
+    /// and every shard's `LocalTimerWheel` epochs. Work scales with the nodes, shards,
+    /// and timers actually due, not with elapsed virtual time.
     pub fn advance_virtual_clock_to(&mut self, target_ms: u64) {
         let next_ms = target_ms.max(self.virtual_ms);
         self.virtual_ms = next_ms;

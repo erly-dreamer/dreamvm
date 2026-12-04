@@ -237,12 +237,16 @@ pub(crate) fn flight_sender_candidate(
 }
 
 /// Computes a bounded 64-bit structural digest over a sample of state words +
-/// `process_dict`. The sample is the first 16 supplied words (each term digested with a
-/// 4-word bound) and the first 16 process-dictionary entries (each key/value with a
-/// 3-word bound); the slice and dictionary lengths feed the digest first, so longer
-/// inputs change it. The dictionary mix XORs per-entry hashes, so reordering entries
-/// inside the selected prefix does not change the digest, while an entry moving across
-/// the 16-entry prefix boundary does.
+/// `process_dict`. The sample is the first 16 supplied words and the first 16
+/// process-dictionary entries; the slice and dictionary lengths feed the digest
+/// first, so longer inputs change it. Each sampled term goes through
+/// [`digest_word_bounded`], whose argument limits traversal depth (4 levels for
+/// words, 3 for each dictionary key and value) alongside that digest's 64-term
+/// visit cap and 16-element tuple/map fan-out, so a small tuple still
+/// contributes all of its elements. The dictionary mix XORs per-entry hashes,
+/// so reordering entries inside the selected prefix does not change the
+/// digest, while an entry moving across the 16-entry prefix boundary can
+/// change it.
 #[must_use]
 pub fn digest_words_and_pdict(heap: &RegionOwner, words: &[RawWord]) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
@@ -266,9 +270,11 @@ pub fn digest_words_and_pdict(heap: &RegionOwner, words: &[RawWord]) -> u64 {
 
 /// Computes a structural state digest for a parked or between-turns BEAM [`Actor`].
 ///
-/// The sample is the top call frame's saved words when one exists, otherwise the six
-/// inline `hot.x` words; the extended X register window is not part of the digest.
-/// Either slice then goes through [`digest_words_and_pdict`]'s 16-word / 16-entry bound.
+/// The sample is the top call frame's saved words when that slice is nonempty;
+/// a missing frame and an empty top frame both fall back to the six inline
+/// `hot.x` words. The extended X register window is not part of the digest.
+/// Either slice then goes through [`digest_words_and_pdict`]'s 16-word /
+/// 16-entry sample bound.
 #[must_use]
 pub fn digest_actor_beam_state(actor: &Actor) -> u64 {
     let ExecutionHome::Beam(beam) = &actor.exec.home else {

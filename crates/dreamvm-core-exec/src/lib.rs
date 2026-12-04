@@ -5,7 +5,8 @@
 //!
 //! End-to-end composed execution runtime uniting:
 //! - Single-loop 64-bit `Insn(u64)` bytecode interpreter (`run_turn`) returning a 16-byte
-//!   `ScalarPair` `TurnOutcome` by value (in `rax`/`rdx` on x86-64, `0` `sret` spills),
+//!   `ScalarPair` `TurnOutcome` by value (in `rax`/`rdx` under the System V AMD64 ABI,
+//!   `0` `sret` spills),
 //! - Polyglot `SchedulerRuntime<D: RuntimeDriver>` (`RealDriver` + deterministic `SimDriver`)
 //!   executing BEAM bytecode actors and Rust `AsyncActorBody` actors under unified `Pid`s,
 //!   `[Option<Actor>]::get_disjoint_mut` zero-slab same-scheduler delivery, `LocalTimerWheel`,
