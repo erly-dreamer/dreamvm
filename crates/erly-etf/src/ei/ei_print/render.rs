@@ -413,22 +413,21 @@ fn write_export<W: Write>(out: &mut W, e: &Export) -> fmt::Result {
 
 /// `NEW_FUN_EXT` -> `ei`'s `#Fun{%s.%ld.%lu}` (closure branch):
 /// module, fun index, and uniq. `ei`'s `fun.u.closure.uniq` is the
-/// 32-bit `old_uniq` field of the new-fun (it is what
-/// `ei_decode_fun` stores in `closure.uniq` for a NEW_FUN_EXT, per
-/// `decode_fun.c:123`).
+/// `old_uniq` field of the new-fun (it is what `ei_decode_fun` stores in
+/// `closure.uniq` for a NEW_FUN_EXT, per `decode_fun.c`'s
+/// `ei_decode_long` into the `long` field of `ei.h`'s closure struct).
 ///
-/// `ei` prints `closure.uniq` with `%lu` over a C `long`. For the
-/// realistic positive-hash `old_uniq` the `i32 as u32` cast is exact.
-/// A NEGATIVE `old_uniq` would sign-extend into the `long` and print
-/// as a large 64-bit unsigned value; that path is not reproduced here,
-/// so the rendering diverges from `ei` for negative-`old_uniq` funs.
+/// `ei` prints `closure.uniq` with `%lu` over that C `long`, so a
+/// NEGATIVE `old_uniq` sign-extends into the 64-bit `long` and prints as
+/// a large unsigned value; the `i64 as u64` conversion reproduces that
+/// LP64 rendering exactly, and positive values pass through unchanged.
 fn write_newfun<W: Write>(out: &mut W, nf: &NewFun) -> fmt::Result {
     write!(
         out,
         "#Fun{{{}.{}.{}}}",
         nf.module.as_str(),
         nf.index,
-        nf.old_uniq as u32
+        (nf.old_uniq as i64) as u64
     )
 }
 
@@ -757,6 +756,26 @@ mod tests {
             free_vars: vec![],
         };
         assert_eq!(p(&Term::new_fun(nf)), "#Fun{mymod.5.42}");
+    }
+
+    #[test]
+    fn closure_fun_negative_old_uniq_sign_extends_like_c_long() {
+        // `ei` decodes old_uniq into a C `long` (ei_decode_fun) and prints
+        // it with `%lu`, so a negative value sign-extends to 64 bits:
+        // -1 prints as 18446744073709551615 on LP64.
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        let nf = NewFun {
+            size: 0,
+            arity: 1,
+            uniq: [0u8; 16],
+            index: 5,
+            module: erly_symbols::Atom::known("mymod"),
+            old_index: 5,
+            old_uniq: -1,
+            pid: erly_symbols::Pid::new(node, 0, 0, 0),
+            free_vars: vec![],
+        };
+        assert_eq!(p(&Term::new_fun(nf)), "#Fun{mymod.5.18446744073709551615}");
     }
 
     // ----- nested realistic RPC result -----

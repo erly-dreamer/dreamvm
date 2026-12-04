@@ -173,7 +173,10 @@
 //! The tree decoder checks byte extents before copying payloads and limits
 //! initial tuple and map reserves to small allocations. With `std`, the
 //! tree and streaming decoders accept a compressed wrapper directly after the
-//! version byte and cap its declared decompressed output at 32 MiB. Traversal
+//! version byte and cap its declared decompressed output at 32 MiB. The tree
+//! decoders decode the first term of the inflated body and leave any inner
+//! trailing bytes unread; `visit_with_prefix` requires the inflated body to
+//! hold exactly one term. Traversal
 //! and term storage grow with the input. There is no per-call heap or work
 //! budget.
 //!

@@ -417,7 +417,9 @@ impl Encoder<'_> {
             }
             Term::Binary(bytes) => {
                 self.push_u8(TAG_BINARY_EXT);
-                self.push_u32_be(bytes.len() as u32);
+                let len = u32::try_from(bytes.len())
+                    .expect("BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
+                self.push_u32_be(len);
                 self.push_bytes(bytes);
             }
             Term::BitBinary(bb) => {
@@ -430,8 +432,10 @@ impl Encoder<'_> {
                     self.push_u8(TAG_BINARY_EXT);
                     self.push_u32_be(0);
                 } else {
+                    let len = u32::try_from(bb.bytes().len())
+                        .expect("BIT_BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
                     self.push_u8(TAG_BIT_BINARY_EXT);
-                    self.push_u32_be(bb.bytes().len() as u32);
+                    self.push_u32_be(len);
                     self.push_u8(bb.bits_in_last_byte());
                     self.push_bytes(bb.bytes());
                 }

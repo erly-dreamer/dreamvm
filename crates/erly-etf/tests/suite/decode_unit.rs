@@ -434,13 +434,14 @@ fn map_ext_one_pair() {
 
 #[test]
 fn map_ext_duplicate_key_rejected() {
-    // #{ok => 1, ok => 2} -- duplicate key
+    // #{ok => 1, ok => 2} -- duplicate key with distinct values, so the
+    // rejection can only come from key repetition, not pair repetition.
     let mut v = vec![116];
     v.extend_from_slice(&2u32.to_be_bytes());
-    for _ in 0..2 {
-        v.extend_from_slice(&[119, 2, b'o', b'k']);
-        v.extend_from_slice(&[97, 1]);
-    }
+    v.extend_from_slice(&[119, 2, b'o', b'k']);
+    v.extend_from_slice(&[97, 1]);
+    v.extend_from_slice(&[119, 2, b'o', b'k']);
+    v.extend_from_slice(&[97, 2]);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap_err(),
         DecodeError::DuplicateMapKey

@@ -72,10 +72,6 @@ enum Frame {
 #[derive(Default)]
 struct ListFrame {
     acc: ListAcc,
-    /// The C `res` counter. Not `acc.elements.len()`: the eager-`|` path
-    /// returns 0 no matter how many elements it collected, and
-    /// [`finish_list`] keys off that.
-    size: i32,
     /// The byte `plist` read as `after` in the iteration that descended.
     /// Only meaningful between [`Scanner::list_advance`] returning
     /// "needs an element" and the matching [`Scanner::list_accept`].
@@ -353,10 +349,12 @@ impl Scanner<'_> {
         loop {
             let c = self.bump();
             // C: `if (c == 0) return -1;` -- the NUL terminator (end of
-            // input, or an embedded NUL) means unterminated.
+            // input, or an embedded NUL) means unterminated. The offset
+            // names where the scan gave up: the embedded NUL itself, or
+            // end of input.
             if c == 0 {
                 return Err(ParseError::new(
-                    self.bytes.len(),
+                    (self.pos - 1).min(self.bytes.len()),
                     ParseErrorKind::UnterminatedQuotedAtom,
                 ));
             }
@@ -402,10 +400,11 @@ impl Scanner<'_> {
         self.pos += 1;
         loop {
             let c = self.bump();
-            // C: `if (c == '\0') return -1;`
+            // C: `if (c == '\0') return -1;` -- the offset names where the
+            // scan gave up: an embedded NUL itself, or end of input.
             if c == 0 {
                 return Err(ParseError::new(
-                    self.bytes.len(),
+                    (self.pos - 1).min(self.bytes.len()),
                     ParseErrorKind::UnterminatedString,
                 ));
             }
@@ -498,7 +497,12 @@ impl Scanner<'_> {
                     if after != b'|' {
                         f.acc.emitted_nil = true;
                     }
-                    return Ok(Some(finish_list(std::mem::take(&mut f.acc), f.size)));
+                    // `res > 0` exactly when elements were collected: the
+                    // proper path pushes one element per iteration before
+                    // returning here, and the eager-`|` path returns early
+                    // with an explicit 0.
+                    let res = f.acc.elements.len();
+                    return Ok(Some(finish_list(std::mem::take(&mut f.acc), res)));
                 }
                 b'|' | b',' => {
                     if after == b'|' || after == b',' {
@@ -518,15 +522,16 @@ impl Scanner<'_> {
     /// `elem`. `Some(term)` closes the list (the eager-`|` improper
     /// form); `None` means the loop continues.
     fn list_accept(&mut self, f: &mut ListFrame, elem: Term) -> Result<Option<Term>, ParseError> {
-        f.size += 1;
         if f.after == b'|' {
             // Improper tail (eager `|`): require the next non-space byte
             // to be `]`. `eiformat` returned 0 for the element
             // (ei_x_encode_* returns 0 on success), so `res` becomes 0 and
             // the header is skipped. The element is the improper tail.
+            // The cursor sits ON the offending byte (skip_space does not
+            // advance past it), so the offset is the cursor itself.
             self.skip_space();
             if self.cur() != b']' {
-                return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadList));
+                return Err(ParseError::new(self.pos, ParseErrorKind::BadList));
             }
             f.acc.elements.push(elem);
             return Ok(Some(finish_list(std::mem::take(&mut f.acc), 0)));
@@ -601,9 +606,12 @@ impl Scanner<'_> {
     /// key that was scanned, `Some` means it is the value.
     fn map_accept(&mut self, f: &mut MapFrame, term: Term) -> Result<FrameStep, ParseError> {
         if f.pending_key.is_none() {
+            // Lookahead: the cursor sits ON the expected `=>`, so the
+            // offset names that byte (err_pos is for a cursor already
+            // past the offending byte).
             self.skip_space();
             if !(self.cur() == b'=' && self.peek1() == b'>') {
-                return Err(ParseError::new(self.err_pos(), ParseErrorKind::BadMap));
+                return Err(ParseError::new(self.pos, ParseErrorKind::BadMap));
             }
             self.pos += 2;
             f.pending_key = Some(term);
@@ -637,9 +645,10 @@ impl Scanner<'_> {
 // ---------------------------------------------------------------------------
 
 /// Turn a finished `plist` walk into the `Term` `eiformat`'s `[` arm
-/// would have built. `res` is the C result code, not the element count:
-/// the list header is encoded only when `plist` returns `res > 0`,
-/// mirroring `if (res > 0) ei_x_encode_list_header(x, res)`.
+/// would have built. `res` mirrors the C result code the header encoding
+/// keys off: a proper list returns its element count (the header is
+/// encoded only when `res > 0`), while the eager-`|` improper form and
+/// the degenerate empty forms return 0.
 ///
 /// Three resulting `Term` shapes:
 /// - `res > 0` (proper list, >= 1 element): `List { elements, Nil }`.
@@ -650,7 +659,7 @@ impl Scanner<'_> {
 ///   element bytes with NO header here (a degenerate encoding that no
 ///   single ETF term reproduces); we return the correct improper-list
 ///   `Term` and mark these as value-divergent in the oracle.
-fn finish_list(mut acc: ListAcc, res: i32) -> Term {
+fn finish_list(mut acc: ListAcc, res: usize) -> Term {
     if res > 0 {
         // Proper list. The nil-terminator branch always runs for a proper
         // list (it ends at `]` with `after != '|'`).

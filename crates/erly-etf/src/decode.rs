@@ -301,18 +301,20 @@ impl<'a, 'b> Decoder<'a, 'b> {
             tag::ATOM_CACHE_REF => {
                 // ATOM_CACHE_REF in an atom position inside a compound term
                 // (Pid node, Port node, Ref node, NewFun module/function).
-                // Resolve inline when an attab is available; otherwise surface
-                // AtomCacheRef so callers see the same error from any ATOM_CACHE_REF
-                // path (top-level in decode_for_tag or nested here).
+                // Check the table before reading the index byte so both
+                // positions take the same precedence (top-level in
+                // decode_for_tag or nested here): without an attab the
+                // AtomCacheRef error fires before the index is consumed,
+                // and a tag byte with no index is AtomCacheRef rather than
+                // Truncated.
+                let Some(attab) = self.attab else {
+                    return Err(DecodeError::AtomCacheRef);
+                };
                 let tix = self.read_u8()? as usize;
-                if let Some(attab) = self.attab {
-                    attab
-                        .get(tix)
-                        .cloned()
-                        .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })
-                } else {
-                    Err(DecodeError::AtomCacheRef)
-                }
+                attab
+                    .get(tix)
+                    .cloned()
+                    .ok_or(DecodeError::InvalidAtomCacheRef { tix: tix as u8 })
             }
             tag::ATOM_UTF8_EXT => {
                 let len = self.read_u16()? as usize;

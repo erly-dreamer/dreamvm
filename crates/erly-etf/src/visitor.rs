@@ -155,7 +155,9 @@ enum VisitFrame {
 ///
 /// Trailing bytes in the term body are checked after that term's callbacks
 /// run. For compressed input, bytes after the zlib stream are checked before
-/// any callbacks run.
+/// any callbacks run, and the inflated body must hold exactly one term: a
+/// tree decoder ([`decode_with_prefix`]) accepts trailing inner bytes after
+/// the first inner term instead.
 ///
 /// # Errors
 ///
@@ -676,8 +678,17 @@ impl<'a> EtfSink<'a> {
         self.enc.push_bytes(bytes);
     }
 
-    /// Write a `BIT_BINARY_EXT` (tag 77), emitting an empty `BINARY_EXT` when `bytes` is empty.
+    /// Write a `BIT_BINARY_EXT` (tag 77), emitting an empty `BINARY_EXT`
+    /// when `bytes` is empty.
+    ///
+    /// For non-empty `bytes`, `bits_in_last_byte` must be `1..=8` -- the
+    /// count of significant bits in the final byte, high bits first --
+    /// the same domain [`BitBinary`](crate::BitBinary) validates.
     pub fn write_bit_binary(&mut self, bytes: &[u8], bits_in_last_byte: u8) {
+        debug_assert!(
+            bytes.is_empty() || (1..=8).contains(&bits_in_last_byte),
+            "bits_in_last_byte must be 1..=8 for a non-empty bit binary"
+        );
         if bytes.is_empty() {
             self.enc.push_u8(TAG_BINARY_EXT);
             self.enc.push_u32_be(0);
@@ -749,13 +760,25 @@ impl<'a> EtfSink<'a> {
     }
 
     /// Write a `LIST_EXT` header; caller must follow with `len` elements and a tail term.
+    ///
+    /// `len` must fit the 32-bit wire field (`u32::MAX`).
     pub fn write_list_header(&mut self, len: usize) {
+        debug_assert!(
+            u32::try_from(len).is_ok(),
+            "LIST_EXT element count exceeds the u32 wire field"
+        );
         self.enc.push_u8(TAG_LIST_EXT);
         self.enc.push_u32_be(len as u32);
     }
 
     /// Write a `MAP_EXT` header; caller must follow with `len` `(key, value)` term pairs.
+    ///
+    /// `len` must fit the 32-bit wire field (`u32::MAX`).
     pub fn write_map_header(&mut self, len: usize) {
+        debug_assert!(
+            u32::try_from(len).is_ok(),
+            "MAP_EXT pair count exceeds the u32 wire field"
+        );
         self.enc.push_u8(TAG_MAP_EXT);
         self.enc.push_u32_be(len as u32);
     }

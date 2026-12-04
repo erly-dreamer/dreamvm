@@ -115,23 +115,30 @@ fn dbgi_chunk_decodes_to_tuple() {
 fn dbgi_chunk_structure_matches_expected_shape() {
     // Verify the Dbgi has the expected OTP 27 debug_info_v1 structure:
     //   {debug_info_v1, erl_abstract_code, ...}
+    // The committed fixture is one concrete file, so its shape is pinned
+    // exactly: a three-field tuple led by the debug_info_v1 atom
+    // (`lib/compiler/src/compile.erl` debug_info wrapper).
     let dbgi = find_beam_chunk(BEAM, b"Dbgi").expect("Dbgi chunk not found");
     let term = decode_with_prefix(dbgi).expect("decode failed");
 
-    match term {
-        Term::Tuple(ref elements) if elements.len() == 3 => {
-            // Check elements[0] is the atom debug_info_v1
-            if let Term::Atom(a) = &elements[0] {
-                assert_eq!(
-                    a.as_str(),
-                    "debug_info_v1",
-                    "expected debug_info_v1 at position 0"
-                );
-            }
-        }
-        Term::Tuple(_) => {
-            // Some OTP versions use different tuple arities; accept any tuple.
-        }
-        _ => panic!("Dbgi top level must be a tuple"),
-    }
+    let Term::Tuple(ref elements) = term else {
+        panic!("Dbgi top level must be a tuple");
+    };
+    assert_eq!(
+        elements.len(),
+        3,
+        "expected the three-field debug_info_v1 tuple, got arity {}",
+        elements.len()
+    );
+    let Term::Atom(marker) = &elements[0] else {
+        panic!(
+            "expected the debug_info_v1 atom at position 0, got {:?}",
+            elements[0]
+        );
+    };
+    assert_eq!(
+        marker.as_str(),
+        "debug_info_v1",
+        "expected debug_info_v1 at position 0"
+    );
 }
