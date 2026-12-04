@@ -37,9 +37,9 @@ pub use erly_etf::TermDescription;
 /// crate's encoder converts through for the second arg of
 /// `cleanup_anchor/2` (see [`crate::anchor::args_cleanup_anchor`],
 /// which emits the count as a 32-bit ETF integer). The peer's
-/// admission guard is broader -- the companion accepts any
+/// admission guard is broader: the companion accepts any
 /// nonnegative integer (`is_integer(ActionCount), ActionCount >= 0`,
-/// `erly_companion.erl`) -- so this bound is local to the Rust
+/// `erly_companion.erl`), so this bound is local to the Rust
 /// encoder, not a peer wire-width limit. A silent truncation here
 /// would either underflow or wrap to a tiny value, collapsing
 /// the scaled reply timeout for what would actually be a huge

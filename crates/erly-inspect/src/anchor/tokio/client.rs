@@ -126,8 +126,8 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// [`close`](Self::close). Use this constructor to wire a
     /// non-default transport (TLS, bespoke), or when the caller
     /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- typically tests driving the lifecycle through a
-    /// recording `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
+    /// triple (typically tests driving the lifecycle through a
+    /// recording `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`).
     /// It bypasses [`AsyncAnchorClient::connect`], so no EPMD lookup or
     /// dist handshake is re-run.
     ///

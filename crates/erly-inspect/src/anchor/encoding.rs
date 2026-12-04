@@ -321,10 +321,11 @@ mod tests {
     }
 
     /// `args_cleanup_anchor` rejects an `action_count` that does not fit
-    /// `i32`. The wire width the companion expects for the second arg of
-    /// `cleanup_anchor/2` is `i32`; a silent truncation here would either
-    /// underflow or wrap to a tiny value, collapsing the scaled reply
-    /// timeout. The guard is the documentation.
+    /// `i32`, the 32-bit integer this encoder emits on the wire. The
+    /// peer's own guard is broader (any nonnegative integer), so the
+    /// bound is local to this encoder, not a peer admission limit. A
+    /// silent truncation would underflow or wrap to a tiny value,
+    /// collapsing the scaled reply timeout.
     #[test]
     fn args_cleanup_anchor_rejects_action_count_overflow() {
         let pid = Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1);
