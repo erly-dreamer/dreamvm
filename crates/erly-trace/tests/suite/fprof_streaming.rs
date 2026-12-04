@@ -183,16 +183,17 @@ fn streaming_corrupted_middle_yields_corruption_then_resumes() {
         "expected events before the Corruption; got 0"
     );
     assert!(
-        prefix
-            .iter()
-            .all(|i| matches!(i, StreamItem::Event(_))),
+        prefix.iter().all(|i| matches!(i, StreamItem::Event(_))),
         "everything before the Corruption must be an Event; got {prefix:?}"
     );
 
     // The recovery suffix is exactly the three Drop frames, in their
     // written order, with no further errors or corruption.
     let suffix = &items[corruption_pos + 1..];
-    assert!(matches!(items[corruption_pos], StreamItem::Corruption { .. }));
+    assert!(matches!(
+        items[corruption_pos],
+        StreamItem::Corruption { .. }
+    ));
     let expected_drops = [10u32, 20, 30];
     let mut expected_iter = expected_drops.iter();
     for item in suffix {

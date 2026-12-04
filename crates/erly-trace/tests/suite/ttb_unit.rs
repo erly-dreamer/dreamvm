@@ -472,7 +472,10 @@ fn open_strict_keeps_the_sidecar_path_on_metadata_parse_failures() {
                 matches!(**source, TtbError::MetadataTruncated { .. }),
                 "expected MetadataTruncated as the source, got: {source:?}"
             );
-            assert_eq!(err.to_string(), format!("TTB metadata parse failed for {path:?}"));
+            assert_eq!(
+                err.to_string(),
+                format!("TTB metadata parse failed for {path:?}")
+            );
             path.clone()
         }
         other => panic!("expected MetadataParse, got {other:?}"),

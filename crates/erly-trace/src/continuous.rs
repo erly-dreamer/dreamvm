@@ -263,9 +263,7 @@ impl SlackGatedProfiler {
         // Publish the actual elapsed interval, not a window-floored
         // substitute: flooring inflated the ratio denominator and
         // understated the measured overhead on short sessions.
-        let elapsed = self
-            .start_ns
-            .map_or(0, |s| now_ns.saturating_sub(s));
+        let elapsed = self.start_ns.map_or(0, |s| now_ns.saturating_sub(s));
         // An empty interval has no denominator: 0 bps when no cost was
         // measured inside it, saturated when cost exists without any
         // elapsed time to spread it over.
@@ -276,8 +274,7 @@ impl SlackGatedProfiler {
                 u32::MAX
             }
         } else {
-            let bps_u128 = (u128::from(self.total_profiler_cost_ns) * 10_000)
-                / u128::from(elapsed);
+            let bps_u128 = (u128::from(self.total_profiler_cost_ns) * 10_000) / u128::from(elapsed);
             u32::try_from(bps_u128).unwrap_or(u32::MAX)
         };
         ObserverEffectReport {

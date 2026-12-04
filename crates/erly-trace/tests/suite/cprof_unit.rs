@@ -666,3 +666,23 @@ fn hidden_call_count_sums_without_overflow_panic() {
     // The visible sum saturates at u64::MAX, so hidden saturates to 0.
     assert_eq!(m.hidden_call_count(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Error source traversal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn etf_error_exposes_its_source() {
+    // CprofError::Etf annotates the wrapped DecodeError with
+    // #[source], so standard error-source traversal (anyhow, error
+    // chains, reports) reaches the underlying decode failure.
+    let bad = erly_etf::decode_with_prefix(b"\x00")
+        .expect_err("a lone zero byte is not a valid ETF term");
+    let err = CprofError::Etf(bad);
+    let source = std::error::Error::source(&err)
+        .expect("Etf must expose its wrapped DecodeError as the source");
+    assert!(
+        source.is::<erly_etf::DecodeError>(),
+        "source should be the DecodeError, got {source:?}"
+    );
+}

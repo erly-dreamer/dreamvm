@@ -1268,12 +1268,11 @@ fn parse_mfa_with_args(
                     // argument count: a checked conversion keeps
                     // `Mfa.arity` and `args.len()` in agreement on
                     // platforms where `usize` is wider than `u32`.
-                    let len = u32::try_from(elems.len()).map_err(|_| {
-                        TraceError::InvalidTagPayload {
+                    let len =
+                        u32::try_from(elems.len()).map_err(|_| TraceError::InvalidTagPayload {
                             tag,
                             detail: "MFA arg list length exceeds the u32 arity range",
-                        }
-                    })?;
+                        })?;
                     (len, Some(elems))
                 }
                 // Integer arity (spawn/spawned emit arity when undef MFA)

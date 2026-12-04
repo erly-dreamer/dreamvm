@@ -43,10 +43,7 @@ fn oracle_matches_parser() {
         .unwrap_or_else(|e| panic!("failed to read oracle {}: {e}", oracle_path.display()));
     let oracle: OracleFile =
         toml::from_str(&oracle_text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
-    assert!(
-        !oracle.entry.is_empty(),
-        "oracle TOML must contain entries"
-    );
+    assert!(!oracle.entry.is_empty(), "oracle TOML must contain entries");
 
     for entry in &oracle.entry {
         check_entry(entry);
@@ -132,7 +129,8 @@ fn check_entry(entry: &OracleEntry) {
         entry.fixture
     );
     assert_eq!(
-        decoded_count + skipped_count, term_frame_count,
+        decoded_count + skipped_count,
+        term_frame_count,
         "fixture {}: every term frame must decode or be counted as skipped",
         entry.fixture
     );

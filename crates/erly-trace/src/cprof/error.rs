@@ -11,7 +11,7 @@ pub enum CprofError {
     /// ETF decode failed. The bytes were not valid ETF or the 131
     /// version prefix was missing.
     #[error("ETF decode failed: {0}")]
-    Etf(erly_etf::DecodeError),
+    Etf(#[source] erly_etf::DecodeError),
 
     /// The top-level term shape was not a recognised cprof `analyse`
     /// return. Covers wrong tuple arity, unexpected variant types, and

@@ -1566,7 +1566,10 @@ mod tests {
         });
         let term = Term::Tuple(vec![Term::SmallInteger(0), over, Term::SmallInteger(0)]);
         assert!(
-            matches!(parse_timestamp(&term, 3), Err(FprofError::FieldShape { .. })),
+            matches!(
+                parse_timestamp(&term, 3),
+                Err(FprofError::FieldShape { .. })
+            ),
             "seconds above u32::MAX must not truncate"
         );
     }

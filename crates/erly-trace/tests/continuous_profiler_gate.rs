@@ -50,7 +50,12 @@ fn slack_gating_admits_under_idle_slack_and_throttles_when_busy_or_saturated() {
     // The hook already ran to produce the rejected sample, so its cost
     // is part of the observer effect even though the sample was
     // dropped and the window budget was untouched.
-    assert_eq!(profiler.observer_effect_report(1_000_000).total_profiler_cost_ns, 500);
+    assert_eq!(
+        profiler
+            .observer_effect_report(1_000_000)
+            .total_profiler_cost_ns,
+        500
+    );
 
     // 2. Sufficient slack admits samples up to max_overhead_ns_per_window (50_000 ns).
     for i in 0..5 {
