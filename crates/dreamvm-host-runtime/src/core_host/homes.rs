@@ -7254,6 +7254,11 @@ impl CoreNode {
         det_args: &[DetachedTerm],
         timeout: Duration,
     ) -> Result<DetachedTermSlab, EvalError> {
+        // Answer a stopped VM before the backend check: a stopped native VM
+        // reports `VmStopped` like every other eval entry, not `Unavailable`.
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(EvalError::VmStopped);
+        }
         let deadline = dreamvm_core_actor::instant_after(timeout);
         if !self.ensure_eval_target_loaded(module, function, det_args.len(), deadline)? {
             return Err(EvalError::Undef {
@@ -10186,6 +10191,31 @@ mod tty_tests {
         .expect("fiber starts");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
         assert_eq!(&*captured.lock().expect("capture"), b"through the host");
+    }
+}
+
+#[cfg(all(test, feature = "beam-core"))]
+mod stopped_eval_tests {
+    use std::time::Duration;
+
+    use crate::sdk::EvalError;
+    use crate::{ShutdownOutcome, Vm, VmConfig};
+    use dreamvm_nif::core_codec::OwnedTerm;
+
+    /// A stopped VM answers the typed eval with `VmStopped` even when its
+    /// backend is native, like every other eval entry.
+    #[test]
+    fn a_stopped_native_vm_answers_typed_eval_with_vm_stopped() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("native VM boots");
+        let node = vm.node().clone();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        let result = node
+            .core()
+            .eval_beam_blocking::<OwnedTerm, OwnedTerm>("erlang", "node", &[], Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(EvalError::VmStopped)),
+            "a stopped VM must answer VmStopped, got {result:?}"
+        );
     }
 }
 
