@@ -139,6 +139,32 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_zero_read_timeout() {
+        // std's TcpStream::set_read_timeout rejects a zero duration, so a
+        // `Some(zero)` limit would surface as a confusing stream error
+        // during setup instead of a recipe error. `None` stays unbounded.
+        let zero = Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: Some(Duration::ZERO),
+        };
+        assert!(
+            zero.validate().is_err(),
+            "zero read_timeout must be rejected"
+        );
+        assert!(
+            Limits {
+                max_events: None,
+                max_duration: None,
+                read_timeout: None,
+            }
+            .validate()
+            .is_ok(),
+            "unbounded read_timeout must be accepted"
+        );
+    }
+
+    #[test]
     fn record_event_stops_at_max_events() {
         let mut tracker = LimitTracker::new(Limits {
             max_events: Some(3),

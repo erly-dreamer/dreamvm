@@ -254,10 +254,18 @@ fn function_wildcard_local_scope_uses_tpl() {
 
 #[test]
 fn encodes_raw_action_verbatim() {
+    // The raw literal deliberately differs from every named action's
+    // encoding (Default emits an empty body; ReturnTrace emits
+    // [{return_trace}]; ExceptionTrace emits [{exception_trace}]), so the
+    // byte-for-byte equality below can only pass if the caller's list is
+    // forwarded verbatim rather than substituted by a named action.
     let raw = list(vec![Term::Tuple(vec![
         atom_term("_"),
         Term::Nil,
-        list(vec![Term::Tuple(vec![atom_term("return_trace")])]),
+        list(vec![Term::Tuple(vec![
+            atom_term("message"),
+            atom_term("captured"),
+        ])]),
     ])]);
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
@@ -372,10 +380,10 @@ fn rejects_raw_action_with_non_list_body() {
     ));
 }
 
-/// `Pattern::Raw(Term::Nil)` is an empty match spec `[]`; it passes
-/// structural validation (it is a proper-list-or-nil shape) but matches
-/// nothing -- a silent no-op.  Validation must reject it so consumers
-/// get an explicit error instead of a session that traces nothing.
+/// `Pattern::Raw(Term::Nil)` is the empty match spec `[]`: a well-formed
+/// term that matches nothing -- a silent no-op. Validation must reject it
+/// so consumers get an explicit error instead of a session that traces
+/// nothing.
 #[test]
 fn rejects_raw_action_with_empty_match_spec_list() {
     let recipe = Recipe {
@@ -401,6 +409,41 @@ fn rejects_raw_action_with_empty_match_spec_list() {
             erly_inspect::trace::blocking::TraceClientError::InvalidRecipe(_)
         ),
         "expected InvalidRecipe for empty match-spec list, got {err:?}"
+    );
+}
+
+/// A constructed `Term::List` with no elements and a `Nil` tail is the
+/// same empty match spec as `Term::Nil`; the non-empty predicate must
+/// reject that representation too.
+#[test]
+fn rejects_raw_action_with_constructed_empty_list() {
+    let raw = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    let recipe = Recipe {
+        patterns: vec![Pattern::Mfa {
+            module: Atom::known("m"),
+            function: Atom::known("f"),
+            arity: 1,
+            action: PatternAction::Raw(raw),
+            scope: PatternScope::Exported,
+        }],
+        processes: ProcessSelector::All,
+        flags: ProcessFlags::default(),
+        limits: Limits {
+            max_events: None,
+            max_duration: None,
+            read_timeout: None,
+        },
+    };
+    let err = encode_recipe_envelopes(&recipe).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            erly_inspect::trace::blocking::TraceClientError::InvalidRecipe(_)
+        ),
+        "expected InvalidRecipe for constructed empty list, got {err:?}"
     );
 }
 

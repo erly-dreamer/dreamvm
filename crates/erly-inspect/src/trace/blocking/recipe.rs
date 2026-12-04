@@ -261,15 +261,24 @@ impl Limits {
     ///
     /// Returns `InvalidRecipe` when `read_timeout` exceeds
     /// `max_duration` (a quiet stream cannot block the iterator past
-    /// the wall-clock cap), or when `max_events` is `Some(0)`: the
-    /// reader delivers an event and then honors the stop decision, so a
-    /// zero cap would still admit one event.
+    /// the wall-clock cap), when `read_timeout` is zero (`None` is
+    /// "no timeout"; `Some(zero)` is not, and std's
+    /// `TcpStream::set_read_timeout` rejects a zero duration outright),
+    /// or when `max_events` is `Some(0)`: the reader delivers an event
+    /// and then honors the stop decision, so a zero cap would still
+    /// admit one event.
     pub fn validate(&self) -> Result<(), TraceClientError> {
         if let (Some(max_dur), Some(rt)) = (self.max_duration, self.read_timeout)
             && rt > max_dur
         {
             return Err(TraceClientError::InvalidRecipe(
                 "Limits::read_timeout must not exceed Limits::max_duration",
+            ));
+        }
+        if self.read_timeout.is_some_and(|rt| rt.is_zero()) {
+            return Err(TraceClientError::InvalidRecipe(
+                "Limits::read_timeout of zero is rejected by TcpStream::set_read_timeout; \
+                 use None for unbounded reads",
             ));
         }
         if self.max_events == Some(0) {
@@ -562,7 +571,7 @@ fn validate_action(action: &PatternAction) -> Result<(), TraceClientError> {
         && !is_valid_match_spec_arg(term)
     {
         return Err(TraceClientError::InvalidRecipe(
-            "Pattern::Raw must be a non-empty proper list of match-spec tuples \
+            "Pattern::Raw must be a non-empty proper list \
              or a dbg built-in alias (c, x, cx, caller_trace, exception_trace, \
              caller_exception_trace); empty list [] matches nothing",
         ));
@@ -620,12 +629,18 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
 }
 
 /// Return `true` if `t` is a valid `Pattern::Raw` argument: either an atom
-/// registered by `dbg.erl:new_pattern_table/0` or a non-empty proper list of
-/// match-spec clauses.
+/// registered by `dbg.erl:new_pattern_table/0` or a non-empty proper list.
+///
+/// List members are forwarded verbatim; their match-spec semantics are
+/// validated by the peer (`dbg:tp/4` rejects malformed clauses with
+/// `{error, _}`, which surfaces as `TracePatternRefused`). Only the local
+/// carrier shape is checked here.
 ///
 /// `Term::Nil` (the empty list `[]`) is explicitly rejected: an empty match
 /// spec matches nothing and silently traces nothing, which is almost never
-/// the caller's intent.
+/// the caller's intent. The same rejection covers a `Term::List` with no
+/// elements and a `Nil` tail, which is the constructed form of the same
+/// empty list.
 fn is_valid_match_spec_arg(t: &Term) -> bool {
     match t {
         Term::Nil => false,
@@ -633,7 +648,7 @@ fn is_valid_match_spec_arg(t: &Term) -> bool {
             atom.as_str(),
             "c" | "x" | "cx" | "caller_trace" | "exception_trace" | "caller_exception_trace"
         ),
-        Term::List { tail, .. } => matches!(tail.as_ref(), Term::Nil),
+        Term::List { elements, tail } => matches!(tail.as_ref(), Term::Nil) && !elements.is_empty(),
         _ => false,
     }
 }
