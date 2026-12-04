@@ -48,8 +48,8 @@ fn build_beam(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 // Build a minimal valid AtU8 payload for a list of atom names (classic form,
 // count as unsigned u32, each atom <<Len:8, Name/binary>>).
-// Helper domain: each name must fit the one-byte length field (<= 255 bytes,
-// which OTP's atom cap also enforces); callers pass short module names.
+// Helper domain: each name must fit the classic one-byte length field
+// (at most 255 bytes); callers pass short module names.
 fn build_atu8(names: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(names.len() as u32).to_be_bytes());
@@ -62,8 +62,9 @@ fn build_atu8(names: &[&str]) -> Vec<u8> {
 }
 
 // Build a legacy Atom payload (same wire shape as classic AtU8 but latin-1).
-// Helper domain: each name must fit the one-byte length field (<= 255 bytes);
-// callers pass short ASCII or single-byte latin-1 names.
+// Helper domain: each name must fit the classic one-byte length field
+// (at most 255 bytes); callers pass short ASCII or single-byte latin-1
+// names.
 fn build_atom_latin1(names: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(names.len() as u32).to_be_bytes());
@@ -225,6 +226,11 @@ fn parse_non_printable_chunk_id() {
     assert!(
         matches!(err, BeamError::NonAsciiChunkId { offset: 12 }),
         "unexpected error: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("non-printable chunk id at offset 12"),
+        "diagnostic must name the printable-range rejection: {err}"
     );
 }
 
@@ -638,12 +644,19 @@ fn parse_trailing_bytes_silently_ignored() {
     // Extra bytes after the declared form end should not cause an
     // error, and the parsed value must still expose the declared
     // form's chunks and atoms (trailing bytes are custody-free, not
-    // parsed).
+    // parsed). Re-encoding writes only the indexed chunks, so the
+    // re-encoded image drops the trailing bytes and byte-matches the
+    // original complete form.
     let mut beam = minimal_valid_beam();
     beam.extend_from_slice(&[0xFF; 16]);
     let parsed = ParsedBeam::parse(&beam).expect("trailing bytes should be ignored");
     assert_eq!(parsed.chunks().len(), 5);
     assert_eq!(parsed.atoms()[0].as_str(), "mymod");
+    assert_eq!(
+        parsed.encode().expect("re-encode the indexed chunks"),
+        minimal_valid_beam(),
+        "re-encoded image must be the complete form without the trailing bytes"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -814,10 +827,11 @@ fn build_etf_blob(term: &erly_etf::Term) -> Vec<u8> {
 
 #[test]
 fn parse_attributes_decodes_etf() {
-    // Attr chunk contains an ETF-encoded list [{vsn, <<MD5:16-binary>>}]
-    // -- an arbitrary attribute shape exercising the ETF decode path.
-    // (OTP's compiler-inserted default vsn is a different shape: the
-    // module MD5 as a 128-bit integer in a one-element list,
+    // Attr chunk contains an ETF-encoded list of {Key, Value} tuples,
+    // here [{vsn, [<<MD5:16-binary>>]}]: the vsn value is itself a
+    // one-element list holding a 16-byte binary. An arbitrary shape
+    // exercising the ETF decode path. (OTP's compiler-inserted default
+    // vsn carries the module MD5 as a 128-bit integer in that list,
     // {vsn, [Number]}, per `set_vsn_attribute/2` in beam_asm.erl; an
     // explicitly supplied vsn attribute is preserved as-is.)
     use erly_etf::Term;
@@ -2429,10 +2443,15 @@ fn encode_chunks_rejects_non_ascii_chunk_id() {
             data: Vec::new(),
         },
     ];
-    let err = encode_chunks(&chunks).expect_err("non-ASCII chunk id must be rejected");
+    let err = encode_chunks(&chunks).expect_err("non-printable chunk id must be rejected");
     assert!(
         matches!(err, EncodeError::NonAsciiChunkId { index: 0 }),
         "expected NonAsciiChunkId {{ index: 0 }}, got: {err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("chunk at index 0 carries a non-printable chunk id"),
+        "diagnostic must name the printable-range rejection: {err}"
     );
 }
 

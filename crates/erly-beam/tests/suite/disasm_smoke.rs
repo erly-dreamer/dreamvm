@@ -95,6 +95,50 @@ fn flip_resolves_external_call_to_lists_reverse() {
 }
 
 #[test]
+fn ext_calls_resolves_gc_bif_to_erlang_length_1() {
+    let beam = ParsedBeam::parse(CORPUS_CORE).unwrap();
+    let dis = disassemble(&beam).unwrap();
+
+    let ext_calls = dis
+        .functions
+        .iter()
+        .find(|f| f.name.as_str() == "ext_calls" && f.arity == 1)
+        .expect("ext_calls/1 present");
+
+    // length/1 lowers to gc_bif1: wire [Fail, Live, Bif, Arg, Dst],
+    // and the resolver places the import at operand 2. beam_disasm
+    // reports only the bif name atom for gc_bif, so the full MFA is
+    // pinned here against the compiler's import table.
+    let gc = ext_calls
+        .instructions
+        .iter()
+        .find(|i| i.op.name == "gc_bif1")
+        .expect("length(L) lowers to gc_bif1");
+    let [fail, live, bif, arg, dst] = gc.args.as_slice() else {
+        panic!("gc_bif1 has five operands, got {:?}", gc.args);
+    };
+    assert!(matches!(fail, Operand::Label(_)), "fail operand: {fail:?}");
+    assert!(matches!(live, Operand::U(_)), "live operand: {live:?}");
+    let Operand::ExtFunc {
+        module,
+        function,
+        arity,
+    } = bif
+    else {
+        panic!("operand 2 is the resolved BIF import, got {bif:?}");
+    };
+    assert_eq!(
+        (module.as_str(), function.as_str(), *arity),
+        ("erlang", "length", 1)
+    );
+    assert!(matches!(arg, Operand::XReg(_)), "argument operand: {arg:?}");
+    assert!(
+        matches!(dst, Operand::XReg(_)),
+        "destination operand: {dst:?}"
+    );
+}
+
+#[test]
 fn classify_case_lowers_to_select_val_with_a_list_operand() {
     let beam = ParsedBeam::parse(SMOKE).unwrap();
     let dis = disassemble(&beam).unwrap();

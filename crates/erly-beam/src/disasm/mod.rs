@@ -102,9 +102,7 @@
 //!
 //! Operands are preserved in wire order. OTP's `beam_disasm.erl`
 //! regroups operands per instruction into Erlang-tuple shapes; this
-//! crate keeps the original ordering (semantic roles such as fail
-//! label or destination follow from the opcode, not from operand
-//! position). Source locations for
+//! crate keeps the original ordering. Source locations for
 //! `line` instructions are attached out-of-band via
 //! [`Instruction::location`] rather than rewriting the operand list.
 

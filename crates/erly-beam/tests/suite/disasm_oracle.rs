@@ -81,20 +81,31 @@ fn read_fixture(rel_path: &str) -> Vec<u8> {
     std::fs::read(&full).unwrap_or_else(|e| panic!("failed to read fixture {rel_path}: {e}"))
 }
 
-fn hex_decode(s: &str) -> Vec<u8> {
+fn hex_decode(fixture: &str, s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         panic!(
-            "oracle hex has odd length {} (need pairs of hex digits)",
+            "{fixture}: oracle hex has odd length {} (need hex digit pairs)",
             bytes.len()
         );
     }
+    fn digit(fixture: &str, byte_offset: usize, b: u8) -> u8 {
+        match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => panic!(
+                "{fixture}: oracle hex byte {byte_offset} is not a hex digit ({:#04x})",
+                b
+            ),
+        }
+    }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
-        let hex = std::str::from_utf8(pair).expect("oracle hex is ASCII");
-        let byte = u8::from_str_radix(hex, 16)
-            .unwrap_or_else(|e| panic!("oracle hex byte pair {i} ({hex:?}) is not hex: {e}"));
-        out.push(byte);
+        let byte_offset = 2 * i;
+        let hi = digit(fixture, byte_offset, pair[0]);
+        let lo = digit(fixture, byte_offset + 1, pair[1]);
+        out.push((hi << 4) | lo);
     }
     out
 }
@@ -144,12 +155,17 @@ enum Cmp {
     List(Vec<Cmp>),
     /// A z=3 allocation list: `(kind, value)` pairs, kind 0/1/2.
     Alloc(Vec<(u8, u64)>),
-    /// A resolved lambda: `(module, function, arity, old_uniq)`. Label /
-    /// index / num_free are not in `beam_disasm`'s make_fun tuple, so
-    /// they are absent from this generic projection; the make_fun2 /
-    /// make_fun3 comparators additionally check the reference OldIndex
-    /// and OldUniq fields against the resolved lambda, and the
-    /// smoke/unit tests cover FunT decode of the rest.
+    /// A resolved lambda: `(module, function, arity, old_uniq)`, the
+    /// fields the generic projection carries. The per-opcode
+    /// make_fun comparators check more: `cmp_lambda_mfa` additionally
+    /// compares the reference `OldIndex` (the legacy fun ordinal the
+    /// tuple carries; distinct from the FunT row's current `index`
+    /// field, which `beam_disasm` drops) and `OldUniq` against the
+    /// resolved lambda, `cmp_make_fun2` also checks `NumFree` (present
+    /// in the reference `{make_fun2,{M,F,A},OldIndex,OldUniq,NumFree}`
+    /// tuple), and `cmp_make_fun3` checks the destination and
+    /// environment instead. The smoke/unit tests cover FunT decode of
+    /// the remaining fields.
     Lambda(String, String, u32, u32),
     /// A character (`h` tag). Rare; kept for completeness.
     Char(u32),
@@ -880,9 +896,10 @@ fn cmp_lists(
 /// upgraded the Bif operand to ExtFunc{m,bifname,arity}.
 ///
 /// Comparison scope: the reference tuple carries only the bif *name*
-/// atom, so the Bif operand is matched on its function name (the
-/// import's module and arity have no reference counterpart here;
-/// import-table contents are covered by the fixture import checks).
+/// atom (`resolve_inst` matches `{extfunc,_Mod,BifName,_Arity}` and
+/// drops Mod/Arity), so the name is the compared field. The module and
+/// arity it drops are fixed for a BIF import by the opcode family
+/// itself (bifN calls an arity-N `erlang` BIF) and are checked here.
 /// The fail label, argument list, and destination compare as usual.
 fn cmp_bif(
     our_name: &str,
@@ -902,36 +919,51 @@ fn cmp_bif(
     };
     let bifname = atom_str(their_bifname, where_)?;
 
-    // Validate the expected wire shape before selecting fields; a
-    // short operand list means our decoder disagreed with the opcode
-    // table and should be reported as-is.
-    let (our_fail, our_bif, our_inner, our_dst) = match our_name {
-        // bif0: [Bif, Reg]; no fail (beam_disasm shows `nofail`).
-        "bif0" if our_args.len() == 2 => (None, &our_args[0], &our_args[1..1], &our_args[1]),
-        // bifN: [Fail, Bif, A1.., Reg].
-        name if name.starts_with("bif") && our_args.len() >= 3 => (
-            Some(&our_args[0]),
-            &our_args[1],
-            &our_args[2..our_args.len() - 1],
-            &our_args[our_args.len() - 1],
-        ),
-        _ => {
+    // Exact wire shapes: bif0 is [Bif, Dst] with no fail slot, and a
+    // fail-carrying bifN has at least one argument. Anything else is a
+    // decoder divergence reported as-is.
+    let (our_fail, our_bif, our_inner, our_dst) = match (our_name, our_args) {
+        ("bif0", [bif, dst]) => (None, bif, &our_args[0..0], dst),
+        (name, [fail, bif, inner @ .., dst]) if name.starts_with("bif") && !inner.is_empty() => {
+            (Some(fail), bif, inner, dst)
+        }
+        (name, args) => {
             return Err(format!(
-                "{where_}: {our_name} wire arity {}: expected bif0 [Bif, Reg] or bifN [Fail, Bif, A1.., Reg]",
-                our_args.len()
+                "{where_}: {name} wire shape {args:?}: expected bif0 [Bif, Dst] or bifN [Fail, Bif, A1.., Dst]"
             ));
         }
     };
 
     // Bif operand: we upgraded it to ExtFunc; its function name must be
-    // the bif name beam_disasm reports.
-    match our_bif {
-        Operand::ExtFunc { function, .. } if function.as_str() == bifname => {}
+    // the bif name beam_disasm reports, and the fields the reference
+    // drops must satisfy the BIF-import invariants.
+    let (module, function, arity) = match our_bif {
+        Operand::ExtFunc {
+            module,
+            function,
+            arity,
+        } => (module, function, *arity),
         other => {
             return Err(format!(
-                "{where_}: {our_name} bif operand {other:?} != bif name {bifname:?}"
+                "{where_}: {our_name} bif operand {other:?} is not a resolved import"
             ));
         }
+    };
+    if function.as_str() != bifname {
+        return Err(format!(
+            "{where_}: {our_name} bif operand {function:?} != bif name {bifname:?}"
+        ));
+    }
+    if module.as_str() != "erlang" {
+        return Err(format!(
+            "{where_}: {our_name} bif import is {module:?}, not erlang"
+        ));
+    }
+    if arity as usize != our_inner.len() {
+        return Err(format!(
+            "{where_}: {our_name} bif import arity {arity} does not match {} argument(s)",
+            our_inner.len()
+        ));
     }
 
     // Fail label.
@@ -986,28 +1018,48 @@ fn cmp_gc_bif(
         ));
     };
     let bifname = atom_str(their_name_atom, where_)?;
-    // Validate the expected wire shape [Fail, Live, Bif, A1.., Reg]
-    // before selecting fields.
-    if our_args.len() < 4 {
+    // Exact wire shape: gc_bifN is [Fail, Live, Bif, A1.., Dst] with at
+    // least one argument (there is no gc_bif0).
+    let [our_fail, our_live, our_bif, our_inner @ .., our_dst] = our_args else {
         return Err(format!(
-            "{where_}: {our_name} wire arity {}: expected [Fail, Live, Bif, A1.., Reg]",
-            our_args.len()
+            "{where_}: {our_name} wire shape {our_args:?}: expected [Fail, Live, Bif, A1.., Dst]"
+        ));
+    };
+    if our_inner.is_empty() {
+        return Err(format!(
+            "{where_}: {our_name} wire shape {our_args:?} carries no argument"
         ));
     }
-    // ours: [Fail, Live, Bif, A1.., Reg]
-    let our_fail = &our_args[0];
-    let our_live = &our_args[1];
-    let our_bif = &our_args[2];
-    let our_inner = &our_args[3..our_args.len() - 1];
-    let our_dst = &our_args[our_args.len() - 1];
 
-    match our_bif {
-        Operand::ExtFunc { function, .. } if function.as_str() == bifname => {}
+    // Same import invariants as cmp_bif: the reference tuple drops the
+    // module and arity, which must be erlang and the argument count.
+    let (module, function, arity) = match our_bif {
+        Operand::ExtFunc {
+            module,
+            function,
+            arity,
+        } => (module, function, *arity),
         other => {
             return Err(format!(
-                "{where_}: {our_name} bif operand {other:?} != bif name {bifname:?}"
+                "{where_}: {our_name} bif operand {other:?} is not a resolved import"
             ));
         }
+    };
+    if function.as_str() != bifname {
+        return Err(format!(
+            "{where_}: {our_name} bif operand {function:?} != bif name {bifname:?}"
+        ));
+    }
+    if module.as_str() != "erlang" {
+        return Err(format!(
+            "{where_}: {our_name} bif import is {module:?}, not erlang"
+        ));
+    }
+    if arity as usize != our_inner.len() {
+        return Err(format!(
+            "{where_}: {our_name} bif import arity {arity} does not match {} argument(s)",
+            our_inner.len()
+        ));
     }
     cmp_one(our_fail, their_fail, where_, "gc_bif fail")?;
     cmp_one(our_live, their_live, where_, "gc_bif live")?;
@@ -2599,22 +2651,6 @@ fn project_ref_location(location: Option<(String, u32)>) -> Vec<Cmp> {
     }
 }
 
-/// Order-insensitive equality: same elements, any order.
-fn multiset_eq(a: &[ProjInst], b: &[ProjInst]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut remaining: Vec<&ProjInst> = b.iter().collect();
-    for item in a {
-        if let Some(pos) = remaining.iter().position(|r| *r == item) {
-            remaining.swap_remove(pos);
-        } else {
-            return false;
-        }
-    }
-    remaining.is_empty()
-}
-
 // ---------------------------------------------------------------------
 // The test
 // ---------------------------------------------------------------------
@@ -2632,7 +2668,7 @@ fn beam_disasm_oracle_matches_our_decoder() {
         let beam = ParsedBeam::parse(&bytes).unwrap_or_else(|e| panic!("{desc}: parse: {e}"));
         let ours = disassemble(&beam).unwrap_or_else(|e| panic!("{desc}: disassemble: {e}"));
 
-        let etf = hex_decode(&entry.disasm_hex);
+        let etf = hex_decode(desc, &entry.disasm_hex);
         let term = decode_with_prefix(&etf).unwrap_or_else(|e| panic!("{desc}: ETF: {e}"));
 
         let their_funcs = beam_file_functions(&term);
@@ -2678,18 +2714,15 @@ fn beam_disasm_oracle_matches_our_decoder() {
                 their_fn.code,
             );
 
-            // beam_disasm's leading label/line run ordering is an
-            // artifact of its get_fun/labels_r accumulation: the run
-            // peeled off the previous body arrives reordered, and not
-            // uniformly (the first function agrees with wire order;
-            // later functions are sometimes flipped, sometimes not,
-            // depending on which accumulation path built the run).
-            // Re-deriving that artifact would mean reimplementing
-            // beam_disasm's function walk, so this oracle asserts the
-            // leading run as a multiset of projected instructions
-            // (contents, not order) and leaves ordering to the
-            // func_info-onward body below, which is compared in order
-            // and covers the wire-order guarantee where it matters.
+            // The leading label/line run before func_info is compared
+            // in sequence: beam_disasm's get_function_chunks /
+            // labels_r walk peels each function's leading run off the
+            // previous body without reordering it (`get_fun` returns
+            // the peeled run as `Ls` in wire order, beam_disasm.erl
+            // ~387-411), and our decoder keeps wire order, so both
+            // sides put `label` before `line` exactly as the committed
+            // Code bytes do. The func_info-onward body below is
+            // compared in order as well.
             let our_lead_end = leading_run_len(&our_fn.instructions);
             let their_lead_end = leading_run_len_terms(&their_fn.code);
             assert_eq!(
@@ -2698,13 +2731,12 @@ fn beam_disasm_oracle_matches_our_decoder() {
                 their_fn.name, their_fn.arity
             );
 
-            // Leading run: compare as multisets of projected operand
-            // lists (contents only; see the ordering note above).
+            // Leading run: element-for-element, in sequence.
             let our_lead = project_insts(&our_fn.instructions[..our_lead_end]);
             let their_lead = project_terms(&their_fn.code[..their_lead_end]);
             assert!(
-                multiset_eq(&our_lead, &their_lead),
-                "{desc}: {}/{} leading-run mismatch (order-insensitive)\n  ours:   {our_lead:?}\n  theirs: {their_lead:?}",
+                our_lead == their_lead,
+                "{desc}: {}/{} leading-run mismatch\n  ours:   {our_lead:?}\n  theirs: {their_lead:?}",
                 their_fn.name,
                 their_fn.arity
             );

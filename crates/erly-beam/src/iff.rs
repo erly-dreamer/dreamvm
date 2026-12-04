@@ -705,12 +705,16 @@ impl<'a> ParsedBeam<'a> {
     /// may arise for a `ParsedBeam` from `parse_executable()` (which
     /// permits an absent `StrT`) or constructed by other means.
     ///
-    /// Round-trip property: `parse(bytes).encode()? == bytes` for any
-    /// *plain* (non-gzip-wrapped) fixture whose original emitter zeroed
-    /// the pad bytes (every modern OTP/Elixir/Gleam toolchain does).
+    /// Round-trip property: `parse(bytes).encode()? == bytes` for a
+    /// *complete* plain (non-gzip-wrapped) tooling form: no data past
+    /// the declared form end, zeroed pad bytes (every modern
+    /// OTP/Elixir/Gleam toolchain emits exactly that). Trailing bytes
+    /// past the declared form end are custody-free: parse stops at the
+    /// declared end and encode re-emits only the indexed chunks, so a
+    /// form with trailing data re-encodes to the shorter indexed image.
     /// A gzip-wrapped input re-emits as its decompressed plain form,
-    /// and an executable parse's selected chunk index is not a
-    /// verbatim image, so neither round-trips byte-for-byte.
+    /// and an executable parse's selected chunk index can change the
+    /// output; neither round-trips byte-for-byte.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let chunks = self.chunks();
         encode_inner(&chunks)
@@ -763,13 +767,14 @@ impl<'a> ParsedBeam<'a> {
     /// MD5: `beam_asm:set_vsn_attribute/2` stores it as the 128-bit
     /// integer `[Number]` in the `Attr` chunk, and it retains an
     /// explicitly supplied `vsn` unchanged. So `module_md5()` and a
-    /// compiler-default `vsn` agree in value -- 16 raw digest bytes
-    /// here versus one bignum-list attribute there -- while an
-    /// explicit `vsn` is independent of the file bytes. Callers wanting
-    /// a stable module-identity digest derived from the *file* should
-    /// use `module_md5`; callers wanting the `vsn` attribute should
-    /// call `attributes()` and extract the `vsn` key from the resulting
-    /// `Term::Map`.
+    /// compiler-default `vsn` agree in value: 16 raw digest bytes
+    /// here, one bignum-list attribute there. An explicit `vsn` is
+    /// independent of the file bytes. Callers wanting a stable
+    /// module-identity digest derived from the *file* should use
+    /// `module_md5`; callers wanting the `vsn` attribute should call
+    /// `attributes()` and extract the `vsn` entry from the decoded
+    /// attribute term (OTP writes `Attr` as a list of `{Key, Value}`
+    /// tuples).
     pub fn module_md5(&self) -> [u8; 16] {
         let chunks = self.chunks();
         module_md5_from_chunks(&chunks)
