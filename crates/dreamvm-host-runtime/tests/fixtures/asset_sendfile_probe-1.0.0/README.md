@@ -14,3 +14,7 @@ mise exec -- erlc +debug_info +deterministic \
 
 The producer is OTP 29.1.2. The asset is generated deterministically in the
 Rust test; no captured network data or machine-local path is committed.
+
+This artifact lives outside the crate `fixtures/` provenance manifest that
+`cargo xtask check-fixture-provenance` fingerprints; the regeneration command
+above is its provenance owner.

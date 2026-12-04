@@ -132,7 +132,7 @@ role(Fd,Kind,Offset,Count) ->
     end,
     Result = try socket:sendfile(S,Fd,Offset,Count,1000) catch C:R -> {C,R} end,
     ok = socket:close(S),
-    case Other of none -> ok; _ -> socket:close(Other) end,
+    case Other of none -> ok; _ -> ok = socket:close(Other) end,
     iolist_to_binary(io_lib:format("~0p",[{Kind,Offset,Count,Result}])).
 
 ownership(Path) -> [ownership_case(Path,T) || T <- [classic,modern]].
