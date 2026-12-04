@@ -403,8 +403,8 @@ impl fmt::Display for AbiStampMismatch {
             Self::BuildMismatch => write!(
                 f,
                 "leaf cdylib was built for a different target, profile, DREAM version, or \
-                 runtime feature set (host target={}, profile={}, dreamvm={}, features={}); \
-                 rebuild it with exactly these `dreamvm-host-runtime` features",
+                 runtime feature set (host target={}, profile family:opt={}, dreamvm={}, \
+                 features={}); rebuild it with exactly these `dreamvm-host-runtime` features",
                 env!("DREAMVM_DEV_TARGET"),
                 env!("DREAMVM_DEV_PROFILE_FLAGS"),
                 env!("CARGO_PKG_VERSION"),
