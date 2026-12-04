@@ -30,12 +30,8 @@ pub fn decode_version(reply: Term) -> Result<u32, AnchorTokioClientError> {
 }
 
 // erly-no-badrpc-check: delegates to crate::anchor::_decoding::decode_otp_release which calls check_badrpc
-pub fn decode_otp_release(
-    reply: Term,
-    supported_range: (u32, u32),
-) -> Result<u32, AnchorTokioClientError> {
-    crate::anchor::_decoding::decode_otp_release::<DummyErr>(reply, supported_range)
-        .map_err(from_blocking)
+pub fn decode_otp_release(reply: Term) -> Result<u32, AnchorTokioClientError> {
+    crate::anchor::_decoding::decode_otp_release::<DummyErr>(reply).map_err(from_blocking)
 }
 
 // erly-no-badrpc-check: delegates to crate::anchor::_decoding::decode_load_binary which calls check_badrpc

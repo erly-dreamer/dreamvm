@@ -217,7 +217,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 
         let beams = crate::deps::erly_companion_beams::all();
         let supported_range = otp_range(beams);
-        let otp_major = decode_otp_release(release_reply, supported_range)?;
+        let otp_major = decode_otp_release(release_reply)?;
 
         // Step 2: pick matching .beam -- surface OtpUnsupported before any RPC.
         let companion_beam = crate::deps::erly_companion_beams::for_otp_major(otp_major)
@@ -352,8 +352,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
         timeout: Duration,
     ) -> Result<(), AnchorTokioClientError> {
         let new_count = actions.len();
-        let anchor_pid = self.require_anchor_pid("update");
-        let args = args_update_anchor(&anchor_pid, actions);
+        let args = args_update_anchor(self.require_anchor_pid("update"), actions);
         let result = self
             .inner
             .run_rpc_with_timeout(make_update_anchor_env(args), timeout)
@@ -376,10 +375,9 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     ///
     /// Panics if called before `install`.
     pub async fn ping(&mut self, timeout: Duration) -> Result<(), AnchorTokioClientError> {
-        let anchor_pid = self.require_anchor_pid("ping");
         let reply = self
             .inner
-            .run_rpc_with_timeout(make_ping_anchor(&anchor_pid), timeout)
+            .run_rpc_with_timeout(make_ping_anchor(self.require_anchor_pid("ping")), timeout)
             .await?;
         decode_ping_anchor(reply)
     }
@@ -405,10 +403,9 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// # Panics
     ///
     /// Panics if called before `install`.
-    pub async fn cleanup_now(mut self, timeout: Duration) -> Result<(), AnchorTokioClientError> {
+    pub async fn cleanup_now(self, timeout: Duration) -> Result<(), AnchorTokioClientError> {
         let action_count = self.action_count;
-        let anchor_pid = self.require_anchor_pid("cleanup_now");
-        let args = args_cleanup_anchor(&anchor_pid, action_count)
+        let args = args_cleanup_anchor(self.require_anchor_pid("cleanup_now"), action_count)
             .map_err(AnchorTokioClientError::ActionCountOverflow)?;
         let minimum = min_cleanup_timeout(action_count);
         if timeout < minimum {
@@ -436,11 +433,13 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// # Panics
     ///
     /// Panics if called before `install`.
-    pub async fn dismiss(mut self, timeout: Duration) -> Result<(), AnchorTokioClientError> {
-        let anchor_pid = self.require_anchor_pid("dismiss");
+    pub async fn dismiss(self, timeout: Duration) -> Result<(), AnchorTokioClientError> {
         let reply = self
             .inner
-            .run_rpc_with_timeout(make_dismiss_anchor(&anchor_pid), timeout)
+            .run_rpc_with_timeout(
+                make_dismiss_anchor(self.require_anchor_pid("dismiss")),
+                timeout,
+            )
             .await?;
         decode_dismiss_anchor(reply)
     }
@@ -453,9 +452,9 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     ///
     /// The panic is a programming error (the caller skipped `install`), not a
     /// runtime error. The caller docstring documents the precondition.
-    fn require_anchor_pid(&mut self, call: &str) -> Pid {
+    fn require_anchor_pid(&self, call: &str) -> &Pid {
         self.anchor_pid
-            .clone()
+            .as_ref()
             .unwrap_or_else(|| panic!("AsyncAnchorClient::{call} called before install"))
     }
 
@@ -508,16 +507,6 @@ fn proper_list(elems: Vec<Term>) -> Term {
             tail: Box::new(Term::Nil),
         }
     }
-}
-
-fn node_name_atom(node: &NodeName) -> Term {
-    // NodeName::parse enforces the 255-codepoint OTP atom cap
-    // (NodeName::TooLong error), so this conversion cannot fail on a
-    // value that passed parse. The panic here is an invariant check,
-    // not a fallible runtime condition.
-    Term::Atom(Atom::from_utf8(node.as_str().as_bytes()).expect(
-        "NodeName invariant: fits OTP atom cap (255 codepoints); enforced at NodeName::parse",
-    ))
 }
 
 fn charlist(s: &str) -> Term {
@@ -600,7 +589,9 @@ fn make_version() -> RpcEnvelope {
 }
 
 fn make_install_anchor(local_node: &NodeName, actions: Vec<CleanupAction>) -> RpcEnvelope {
-    let node_atom = node_name_atom(local_node);
+    // NodeName owns an already-validated atom; reuse it rather than
+    // re-validating the bytes through `Atom::from_utf8`.
+    let node_atom = Term::Atom(local_node.as_atom().clone());
     let actions_list = encode_actions(actions);
     RpcEnvelope {
         module: Atom::known("erly_companion"),
