@@ -556,22 +556,20 @@ fn decode_start_child_error(
     if matches!(&reason, Term::Atom(atom) if atom.as_str() == "already_present") {
         return Ok(StartChildResult::AlreadyPresent);
     }
-    if matches!(
-        &reason,
-        Term::Tuple(fields)
-            if fields.len() == 2
-                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "already_started")
-    ) {
-        let child = match &reason {
-            Term::Tuple(fields) => decode_child_pid_or_undefined(&fields[1]),
-            _ => unreachable!("validated already_started tuple"),
-        };
-        return child
-            .map(|child| StartChildResult::AlreadyStarted { child })
-            .ok_or(SupervisorError::UnexpectedReply {
-                call,
-                term: Box::new(reason),
-            });
+    if let Term::Tuple(fields) = &reason {
+        if fields.len() == 2
+            && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "already_started")
+        {
+            // Only the complete known shape (`Child` is a `pid()` or
+            // `undefined`) classifies as `AlreadyStarted`. OTP forwards the
+            // start function's error reason verbatim, so an
+            // `{already_started, Other}` tuple is an opaque callback reason
+            // that falls through to `StartError` with the reason preserved --
+            // not a wire violation.
+            if let Some(child) = decode_child_pid_or_undefined(&fields[1]) {
+                return Ok(StartChildResult::AlreadyStarted { child });
+            }
+        }
     }
     Ok(StartChildResult::StartError { reason })
 }

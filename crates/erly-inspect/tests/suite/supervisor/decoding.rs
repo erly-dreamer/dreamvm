@@ -1139,6 +1139,21 @@ fn start_child_error_already_started_with_pid() {
 }
 
 #[test]
+fn start_child_error_already_started_with_opaque_child_is_start_error() {
+    // The start function's error reason is forwarded verbatim, so an
+    // `{already_started, X}` tuple whose `X` is not a `pid()`/`undefined` is
+    // an opaque callback reason, not a wire violation: the full reason must
+    // be preserved as `StartError` rather than dropped as `UnexpectedReply`.
+    let inner = Term::Tuple(vec![atom_term("already_started"), atom_term("locked")]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner.clone()]);
+    let result = parse_start_child_reply(reply, START_CHILD).expect("ok");
+    match result {
+        StartChildResult::StartError { reason } => assert_eq!(reason, inner),
+        other => panic!("expected StartError, got {other:?}"),
+    }
+}
+
+#[test]
 fn start_child_error_arbitrary_reason_is_start_error() {
     // {error, {shutdown, whatever}} -- arbitrary start-link failure term.
     let inner = Term::Tuple(vec![atom_term("shutdown"), atom_term("whatever")]);
@@ -1217,15 +1232,6 @@ fn start_child_unrecognised_child_slot_is_unexpected_reply() {
     assert!(
         matches!(err, SupervisorError::UnexpectedReply { .. }),
         "expected UnexpectedReply for a non-pid/non-undefined child, got {err:?}"
-    );
-
-    // Same closed-slot rule inside {error, {already_started, _}}.
-    let inner = Term::Tuple(vec![atom_term("already_started"), Term::SmallInteger(9)]);
-    let reply = Term::Tuple(vec![atom_term("error"), inner]);
-    let err = parse_start_child_reply(reply, START_CHILD).unwrap_err();
-    assert!(
-        matches!(err, SupervisorError::UnexpectedReply { .. }),
-        "expected UnexpectedReply for a bad already_started child, got {err:?}"
     );
 }
 

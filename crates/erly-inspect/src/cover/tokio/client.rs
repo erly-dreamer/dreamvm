@@ -88,11 +88,11 @@ impl CoverTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, CoverTokioClientError> {
+        let lc = LocalCaller::try_from(local).map_err(CoverTokioClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(CoverTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(CoverTokioClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self {

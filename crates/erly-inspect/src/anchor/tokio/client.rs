@@ -101,11 +101,11 @@ impl AsyncAnchorClient<crate::deps::erly_erldist_tokio::DistConnection> {
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, AnchorTokioClientError> {
+        let lc = LocalCaller::try_from(local).map_err(AnchorTokioClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(AnchorTokioClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(AnchorTokioClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self {
