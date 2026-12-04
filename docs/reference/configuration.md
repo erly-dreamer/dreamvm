@@ -254,7 +254,7 @@ topology, and TLS/mTLS transport.
 | `node.cookie_file` | path | `$HOME/.erlang.cookie` | Explicit cookie file path overriding the default `$HOME/.erlang.cookie`. |
 | `node.cookie_mode` | `"auto-mint" \| "warn-if-missing" \| "fail-if-missing"` | `"auto-mint"` | Policy when no cookie is configured and the cookie file is absent (see table below; snake_case aliases are also accepted). Overridden by `DREAMVM_COOKIE_MODE`. |
 | `node.epmd_mode` | `"auto" \| "embedded" \| "external" \| "private" \| "none"` | `"auto"` | EPMD discovery mode (see table below). Overridden by `--epmd-mode` or `DREAMVM_EPMD_MODE`. |
-| `node.epmd` | `"host:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address (bare host without port is rejected). Overridden by `--epmd-address`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. |
+| `node.epmd` | `"ip:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address, parsed as a numeric `SocketAddr` (no DNS lookup; a bare host without port is rejected). Overridden by `--epmd-address`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. |
 | `node.transport` | `"tcp" \| "tls" \| "quic"` | `"tcp"` | Distribution wire transport (`inet_tcp_dist`, `inet_tls_dist`, or `inet_quic_dist`). |
 | `node.topology` | `"full-mesh" \| "hub-tier"` | `"full-mesh"` | Cluster connection topology (`hub-tier` keeps `O(N)` worker sockets; snake_case aliases are also accepted). |
 | `node.seed_nodes` | array of `"name@host"` strings | `[]` | Peer nodes dialed on boot and reconnected on drop. The node's own name is ignored; order is preserved. |
@@ -317,7 +317,7 @@ zero value fails startup. Omitting both writes to a single unbounded file.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `health_bind` | `"host:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot, `200` once `start_apps` and distribution readiness complete, and `503` again during shutdown). Overridden by `--healthz-addr` and `DREAMVM_HEALTH_BIND`. |
+| `health_bind` | `"ip:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot, `200` once `start_apps` and distribution readiness complete, and `503` again during shutdown). Parsed as a numeric `SocketAddr` (no DNS lookup). Overridden by `--healthz-addr` and `DREAMVM_HEALTH_BIND`. |
 | `crashdump` | table (`[observability.crashdump]`) | enabled (`"both"`) | Crashdump settings (see below). |
 
 <a id="crashdump-table"></a>

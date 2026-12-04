@@ -1110,6 +1110,18 @@ pub enum UnifiedConfigError {
         /// Human-readable expectation.
         expected: &'static str,
     },
+    /// Validation failure whose parser reported why it rejected the value.
+    #[error("invalid `{field}` value `{value}`: expected {expected} ({cause})")]
+    InvalidSettingCause {
+        /// Dotted config field or env var name.
+        field: String,
+        /// Rejected value.
+        value: String,
+        /// Human-readable expectation.
+        expected: &'static str,
+        /// The parser's own rejection reason.
+        cause: String,
+    },
     /// Incomplete TLS configuration (`cert`, `key`, and `ca` must all be supplied together).
     #[error("incomplete `[node.tls]` configuration: `cert`, `key`, and `ca` are all required")]
     IncompleteNodeTls,
@@ -2044,11 +2056,14 @@ impl UnifiedEnvOverrides {
         )?;
 
         let max_memory = if let Some(raw) = text("DREAMVM_MAX_MEMORY")? {
-            let bs = ByteSize::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
-                field: "DREAMVM_MAX_MEMORY".to_owned(),
-                value: raw,
-                expected: "a non-negative byte integer or `<count><unit>` with unit \
-                           B, KiB, MiB, GiB, TiB, KB, MB, GB, or TB",
+            let bs = ByteSize::parse(&raw).map_err(|cause| {
+                UnifiedConfigError::InvalidSettingCause {
+                    field: "DREAMVM_MAX_MEMORY".to_owned(),
+                    value: raw,
+                    expected: "a non-negative byte integer or `<count><unit>` with unit \
+                               B, KiB, MiB, GiB, TiB, KB, MB, GB, or TB",
+                    cause,
+                }
             })?;
             Some((bs, "DREAMVM_MAX_MEMORY"))
         } else {
@@ -6042,6 +6057,48 @@ mod tests {
                 assert!(disp.contains("<redacted>"), "{disp}");
             }
         }
+    }
+
+    #[test]
+    fn env_diagnostics_preserve_the_parser_cause_and_numeric_syntax() {
+        let socket_err = |var: &'static str, value: &str| {
+            format!(
+                "{}",
+                UnifiedEnvOverrides::from_lookup(|k| (k == var).then(|| OsString::from(value)))
+                    .expect_err("a hostname is not a numeric socket address")
+            )
+        };
+        let epmd = socket_err("DREAMVM_EPMD_ADDRESS", "localhost:4369");
+        assert!(
+            epmd.contains("expected an IP:port socket address"),
+            "{epmd}"
+        );
+        let health = socket_err("DREAMVM_HEALTH_BIND", "localhost:8080");
+        assert!(
+            health.contains("expected an IP:port socket address"),
+            "{health}"
+        );
+
+        let memory_err = |value: &str| {
+            format!(
+                "{}",
+                UnifiedEnvOverrides::from_lookup(|k| {
+                    (k == "DREAMVM_MAX_MEMORY").then(|| OsString::from(value))
+                })
+                .expect_err("invalid byte size")
+            )
+        };
+        let unknown_unit = memory_err("1XB");
+        assert!(
+            unknown_unit.contains("unknown byte unit `XB` in `1XB`"),
+            "{unknown_unit}"
+        );
+        let overflow = memory_err("18446744073709551615GiB");
+        assert!(overflow.contains("overflows u64"), "{overflow}");
+        assert_ne!(
+            unknown_unit, overflow,
+            "the two failures must stay distinguishable"
+        );
     }
 
     #[cfg(unix)]
