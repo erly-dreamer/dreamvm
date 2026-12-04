@@ -474,10 +474,32 @@ fn io_error_for_missing_file() {
 #[test]
 fn malformed_unknown_header() {
     let err = parse("not-a-valid-eprof-line\n").expect_err("expected Malformed");
-    assert!(
-        matches!(err, EprofError::Malformed { .. }),
-        "expected Malformed, got {err:?}"
-    );
+    match err {
+        EprofError::Malformed { line, detail } => {
+            assert_eq!(line, 1, "unrecognised header is the first line: {detail}");
+            assert!(
+                detail.contains("expected `****** Process` or `FUNCTION` header"),
+                "got {detail}"
+            );
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
+}
+
+#[test]
+fn block_after_process_header_without_column_header_reports_header_line() {
+    // A process header followed by end of input: the empty-block
+    // diagnostic must point at the process header line (2), not at an
+    // arbitrary line 1.
+    let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n";
+    let err = parse(text).expect_err("expected Malformed");
+    match err {
+        EprofError::Malformed { line, detail } => {
+            assert_eq!(line, 2, "diagnostic must carry the process-header line: {detail}");
+            assert!(detail.contains("column header"), "got {detail}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// All errors this crate can produce.
+/// All errors the eprof reader can produce.
 ///
 /// The `Io` variant uses `std::io::Error` (not `ErrorKind`) so the
 /// underlying OS diagnostic is preserved. `PartialEq` is not
@@ -22,7 +22,10 @@ pub enum EprofError {
     /// columns). The parser surfaces what line confused it.
     #[error("malformed eprof block at line {line}: {detail}")]
     Malformed {
-        /// 1-based line number where the parse stopped.
+        /// 1-based line locating the failure: the offending line when
+        /// one exists, otherwise the nearest preceding context line
+        /// (e.g. the process header when input ends mid-block, or the
+        /// bottom separator when the Total row is missing).
         line: usize,
         /// Human-readable description of what was expected vs. found.
         detail: String,

@@ -21,7 +21,11 @@ impl EprofAnalysis {
         self.path.as_deref()
     }
 
-    /// Which `eprof:analyze/1,2` mode produced this file.
+    /// Which `eprof:analyze/1,2` mode the file was parsed as.
+    ///
+    /// Empty (or all-whitespace) input carries no mode header; the
+    /// parser reports it as `Procs` with no processes. That is a
+    /// parser fallback, not a statement about the producer.
     pub fn mode(&self) -> EprofMode {
         self.mode
     }
@@ -43,8 +47,13 @@ impl EprofAnalysis {
         }
     }
 
-    /// Total `(call_count, time_us)` summed across all rows in
-    /// all processes.
+    /// Total `(call_count, time_us)` across the analysis: the sum of
+    /// the per-block `Total:` rows.
+    ///
+    /// eprof computes those footer totals before any display
+    /// filtering, so the sum can exceed what the surviving detail
+    /// rows show (a filtered-empty block has no rows yet a nonzero
+    /// total).
     ///
     /// Both sums saturate at `u64::MAX`: each per-process total is
     /// independently bounded, so a wide Procs-mode report can carry
@@ -60,7 +69,11 @@ impl EprofAnalysis {
     }
 }
 
-/// Which `eprof:analyze/1,2` mode produced the file.
+/// Which `eprof:analyze/1,2` layout the parser detected.
+///
+/// Empty or all-whitespace input has no mode header and is reported
+/// as `Procs` with no processes; that is a parser fallback, not a
+/// statement about the producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EprofMode {
@@ -150,9 +163,12 @@ pub struct EprofRow {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofTotalRow {
-    /// Total call count across all rows in this block.
+    /// Total call count eprof reports for this block. Computed by
+    /// eprof before display filtering, so it can exceed the sum of
+    /// the rows this parser retained.
     pub calls: u64,
-    /// Total microseconds across all rows in this block.
+    /// Total microseconds eprof reports for this block, with the
+    /// same before-filtering caveat as `calls`.
     pub time_us: u64,
     /// `~.2f` average microseconds per call for this block.
     pub us_per_call: f64,
@@ -161,8 +177,9 @@ pub struct EprofTotalRow {
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node index
 /// appears, always 0 for non-distributed runs). The raw triple
-/// is surfaced; callers that know the local node atom can
-/// assemble a [`erly_symbols::Pid`] via [`EprofPid::with_node`].
+/// is surfaced; callers that know the local node atom can build a
+/// [`erly_symbols::Pid`] via [`EprofPid::with_node`], but the result
+/// is a placeholder identity (see [`EprofPid::with_node`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofPid {
@@ -176,8 +193,10 @@ pub struct EprofPid {
 
 impl EprofPid {
     /// Build a [`erly_symbols::Pid`] using the supplied node atom.
-    /// `creation` is set to `0`, since eprof text carries no creation
-    /// value.
+    ///
+    /// `creation` is `0`: a placeholder, since eprof text carries no
+    /// creation value, so the result matches the printed identity but
+    /// cannot be guaranteed to be the original full pid.
     pub fn with_node(self, node: Atom) -> Pid {
         Pid::new(node, self.id, self.serial, 0u32)
     }

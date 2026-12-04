@@ -5,10 +5,12 @@
 //!
 //! Row-splitting strategy: peel fixed columns from the right tail
 //! without collecting intermediate tokens:
-//!   last token    = `[<float>]`   (us_per_call wrapped in `[...]`)
+//!   last token     = `[<float>]`   (us_per_call wrapped in `[...]`)
 //!   second-to-last = time_us      (integer)
-//!   third-to-last  = pct or "100.00%"  (float with optional %)
-//!   fourth-to-last = calls         (integer)
+//!   third-to-last  = pct          (data rows: a bare float, no `%`
+//!                                  sign; the Total row: the literal
+//!                                  `100.00%`)
+//!   fourth-to-last = calls        (integer)
 //!   everything before those four  = MFA column
 //!
 //! This tail-anchored approach handles any column width and any
@@ -36,26 +38,20 @@ pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {
         });
     }
 
-    // Find the first non-blank line to determine mode.
+    // Find the first non-blank line (with its 1-based number) to
+    // determine mode; the number doubles as the diagnostic location for
+    // an unrecognised header and as the block context for Total mode.
     let first_non_blank = text
         .lines()
         .enumerate()
-        .find(|(_, l)| !l.trim().is_empty())
-        .map(|(_, l)| l);
+        .find(|(_, l)| !l.trim().is_empty());
 
-    let mode = match first_non_blank {
-        Some(l) if l.trim_start().starts_with("****** Process ") => EprofMode::Procs,
-        Some(l) if l.trim_start().starts_with("FUNCTION") => EprofMode::Total,
-        Some(l) => {
-            // Line number: find it properly.
-            let line_no = text
-                .lines()
-                .enumerate()
-                .find(|(_, ln)| !ln.trim().is_empty())
-                .map(|(i, _)| i + 1)
-                .unwrap_or(1);
+    let mode = match &first_non_blank {
+        Some((_, l)) if l.trim_start().starts_with("****** Process ") => EprofMode::Procs,
+        Some((_, l)) if l.trim_start().starts_with("FUNCTION") => EprofMode::Total,
+        Some((i, l)) => {
             return Err(EprofError::Malformed {
-                line: line_no,
+                line: i + 1,
                 detail: format!("expected `****** Process` or `FUNCTION` header, got: {l:?}"),
             });
         }
@@ -73,7 +69,7 @@ pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {
 
     match mode {
         EprofMode::Procs => parse_procs(numbered),
-        EprofMode::Total => parse_total(numbered),
+        EprofMode::Total => parse_total(numbered, first_non_blank.map_or(1, |(i, _)| i + 1)),
     }
 }
 
@@ -100,7 +96,7 @@ fn parse_procs<'a>(
         }
         let (pid, pct) = parse_process_header(lineno, line)?;
         lines.next();
-        let proc = parse_block(&mut lines, Some(pid), Some(pct))?;
+        let proc = parse_block(&mut lines, Some(pid), Some(pct), lineno)?;
         processes.push(proc);
     }
 
@@ -117,9 +113,10 @@ fn parse_procs<'a>(
 
 fn parse_total<'a>(
     lines: impl Iterator<Item = (usize, &'a str)>,
+    first_lineno: usize,
 ) -> Result<EprofAnalysis, EprofError> {
     let mut lines = lines.peekable();
-    let proc = parse_block(&mut lines, None, None)?;
+    let proc = parse_block(&mut lines, None, None, first_lineno)?;
 
     // A stock `eprof:analyze(total)` report ends at the Total row
     // (eprof.erl analyze/4 writes only the block); a later nonblank line
@@ -146,10 +143,17 @@ fn parse_total<'a>(
 // Block parser (column header + top sep + data rows + bottom sep + total)
 // ---------------------------------------------------------------------------
 
+/// Parse one block: column header + top sep + data rows + bottom sep
+/// + total row.
+///
+/// `context_lineno` is the line the empty-block diagnostic points at
+/// when input ends before a column header: the enclosing process
+/// header in Procs mode, or the report's first line in Total mode.
 fn parse_block<'a, I>(
     lines: &mut std::iter::Peekable<I>,
     pid: Option<EprofPid>,
     pct_of_total: Option<f64>,
+    context_lineno: usize,
 ) -> Result<EprofProcess, EprofError>
 where
     I: Iterator<Item = (usize, &'a str)>,
@@ -160,7 +164,7 @@ where
     }
 
     let (header_lineno, header) = lines.next().ok_or_else(|| EprofError::Malformed {
-        line: 1,
+        line: context_lineno,
         detail: "block is empty; expected column header".into(),
     })?;
     if !header.trim_start().starts_with("FUNCTION") {
@@ -633,12 +637,13 @@ fn find_mfa_arity_slash(s: &str) -> Option<usize> {
 /// | `\xHH`   | one byte 0..=255 (two hex digits)                |
 /// | `\x{H..}`| Unicode scalar (one or more hex digits, braces)  |
 ///
-/// `~w`'s `unicode_as_latin1` emitter (lib/stdlib/src/io_lib.erl:1175-1178)
-/// writes codepoints `>= $\377` as `\x{HEX}`; module atoms in eprof's
+/// `~w`'s `unicode_as_latin1` emitter writes the Latin-1 range (160
+/// through 255) verbatim and codepoints above 255 as `\x{HEX}`
+/// (lib/stdlib/src/io_lib.erl:1178-1181); module atoms in eprof's
 /// `~w:~tw/~w` format string (lib/tools/src/eprof.erl:779) route through
 /// `~w`, so a Unicode module atom shows up here as `\x{HEX}` escapes,
 /// not as raw UTF-8 bytes. The `\xHH` two-digit form (lib/stdlib/src/
-/// erl_scan.erl:1735-1747) is accepted for completeness with the
+/// erl_scan.erl:1740-1743) is accepted for completeness with the
 /// scanner's canonical set even though io_lib does not emit it for
 /// atoms.
 ///
@@ -668,13 +673,16 @@ fn atom_from_str(lineno: usize, raw: &str) -> Result<Atom, EprofError> {
 /// (the content between the outer `'` delimiters, after they have been
 /// stripped by the caller).
 ///
-/// The canonical escape set is the one OTP's scanner accepts
-/// (`lib/stdlib/src/erl_scan.erl:1735-1747`). Sequences outside that set
-/// (a backslash followed by a non-escape character such as `\g`) pass
-/// through as-is; the io_lib emitter never produces these, so a stray
-/// backslash either means user-quoted source the eprof output is echoing
-/// verbatim or surfaces as a later `Atom::from_utf8` error if the result
-/// is not valid UTF-8.
+/// The escape set decoded here is the subset OTP's io_lib atom printer
+/// emits (`lib/stdlib/src/io_lib.erl` `string_char/4`, lines 1170-1194)
+/// plus the scanner's octal and `\x` forms (`lib/stdlib/src/erl_scan.erl`
+/// `scan_escape/2`). The scanner additionally accepts `\s`, `\^X`, and
+/// escaped-generic-character sequences that the printer never produces
+/// for atom text; sequences outside the decoded set (a backslash
+/// followed by a non-escape character such as `\g`) pass through as-is.
+/// The io_lib emitter never produces these either, so a stray
+/// backslash means user-quoted source the eprof output is echoing
+/// verbatim.
 ///
 /// `\x{HEX}` and `\xHH` escapes that *are* malformed (non-hex digit,
 /// missing `}`, or a value outside the Unicode scalar range) surface
@@ -717,7 +725,9 @@ fn unescape_atom(s: &str) -> Result<String, ()> {
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(val).unwrap_or('\u{FFFD}'));
+                // The value is at most 0o777 (three octal digits), which
+                // is always a valid Unicode scalar.
+                out.push(char::from_u32(val).expect("octal escape fits a char"));
             }
             // Unknown escape: pass through as-is (backslash + char).
             Some(other) => {
@@ -734,8 +744,9 @@ fn unescape_atom(s: &str) -> Result<String, ()> {
 /// Decode the body of a `\x` escape after the `\x` prefix has been
 /// consumed. Accepts both the braced (`{HEX}`, one or more hex digits,
 /// any value in the Unicode scalar range) and bare (`HH`, exactly two
-/// hex digits, byte 0..=255) forms per `lib/stdlib/src/erl_scan.erl
-/// :1735-1747`. Returns `Err(())` on a malformed body so the caller
+/// hex digits, byte 0..=255) forms per `lib/stdlib/src/erl_scan.erl`
+/// `scan_escape/2` (the `\x{...}` arm and the two-hex-digit arm).
+/// Returns `Err(())` on a malformed body so the caller
 /// can surface a typed error rather than fabricate output.
 fn decode_hex_escape(chars: &mut std::str::Chars<'_>) -> Result<char, ()> {
     match chars.next() {

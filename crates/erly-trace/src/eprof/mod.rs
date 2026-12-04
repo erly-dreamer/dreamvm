@@ -76,8 +76,10 @@
 //! The parser decodes single-quoted atom escapes the way OTP's
 //! `io_lib` writes them, so quoted module or function atoms
 //! (including Unicode) round-trip correctly. Pids in eprof text lose
-//! the node atom; use [`EprofPid::with_node`] to attach one when
-//! assembling a full [`erly_symbols::Pid`].
+//! the node atom; [`EprofPid::with_node`] builds a
+//! [`erly_symbols::Pid`] from one, but the result is a placeholder
+//! identity: creation is zero and the printed node index is dropped,
+//! so it need not be the original full pid.
 //!
 //! The `serde` feature (off by default) adds `Serialize` and
 //! `Deserialize` derives on the public types.
@@ -90,7 +92,7 @@ pub use error::EprofError;
 pub use types::{EprofAnalysis, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow};
 
 // Re-export the identity types carried by public fields and signatures
-// (`EprofRow::mfa`, `EprofPidRef::with_node`) so callers need no direct
+// (`EprofRow::mfa`, `EprofPid::with_node`) so callers need no direct
 // `erly-symbols` dependency.
 pub use erly_symbols::{Atom, Mfa, Pid};
 
@@ -98,14 +100,16 @@ use std::path::Path;
 
 /// Return `true` if `bytes` looks like an OTP eprof analysis file.
 ///
-/// Checks two conditions:
+/// Two conditions:
 ///
-/// 1. `bytes` is valid UTF-8 (eprof always writes UTF-8).
+/// 1. `bytes` is valid UTF-8 (eprof always writes UTF-8). The whole
+///    slice is validated before any structural look.
 /// 2. The first non-blank line starts with `"****** Process "` (Procs
-///    mode) or `"FUNCTION"` (Total mode).
+///    mode) or `"FUNCTION"` (Total mode). Only that line is read.
 ///
-/// The check is bounded: it reads only as far as the first non-blank
-/// line and makes no heap allocations for the structural check.
+/// So the structural check is bounded to the first non-blank line and
+/// allocates nothing, while the UTF-8 validation above it always
+/// covers the whole input.
 ///
 /// False negatives on edge inputs (such as a truncated file with no
 /// column header yet) are acceptable. This function never panics, even
