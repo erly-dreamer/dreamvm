@@ -1102,8 +1102,16 @@ fn head_is_any(term: &Term) -> bool {
 }
 
 /// Parse `{type, ANNO, product, [Args]}` and return the arg type list.
+///
+/// The leading `type` tag is required: this helper also runs outside the
+/// tag-dispatching entry points (a fixed `fun` body), so a differently
+/// tagged tuple must not decode as a product.
 fn parse_product_args(term: &Term) -> Result<Vec<TypeExpr>, ParseError> {
     let elems = tuple_elements(term, 4, "product")?;
+    let tag = expect_atom(elems[0].clone())?;
+    if tag.as_str() != "type" {
+        return Err(ParseError::UnknownTypeTag { tag });
+    }
     let prod_name = expect_atom(elems[2].clone())?;
     if prod_name.as_str() != "product" {
         return Err(ParseError::UnknownTypeTag { tag: prod_name });
@@ -1179,11 +1187,17 @@ fn parse_unbounded_fun_type(term: &Term) -> Result<FunctionType, ParseError> {
 }
 
 /// Parse `{type, ANNO, 'fun', [{type, _, product, [Args]}, Result]}`.
-/// Returns (args, result, Some(anno)).
+/// Returns (args, result, Some(anno)). The leading `type` tag is
+/// required: this helper also runs outside the tag-dispatching entry
+/// points (a `bounded_fun` body).
 fn parse_fixed_fun_term(
     term: &Term,
 ) -> Result<(Vec<TypeExpr>, TypeExpr, Option<Anno>), ParseError> {
     let elems = tuple_elements(term, 4, "fun")?;
+    let tag = expect_atom(elems[0].clone())?;
+    if tag.as_str() != "type" {
+        return Err(ParseError::UnknownTypeTag { tag });
+    }
     let anno = decode_anno(elems[1].clone())?;
     let fun_name = expect_atom(elems[2].clone())?;
     if fun_name.as_str() != "fun" {

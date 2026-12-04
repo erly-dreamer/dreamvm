@@ -865,6 +865,52 @@ fn ann_type_pair_rejects_non_var_name_node() {
 }
 
 #[test]
+fn fixed_fun_rejects_non_type_outer_tag() {
+    // A bounded spec's inner fun node reaches the fixed-fun helper
+    // without the entry point's own tag dispatch, so the helper must
+    // validate the documented `type` tag itself.
+    let bogus_fun = tuple(vec![
+        term_atom("bogus"),
+        small_int(1),
+        term_atom("fun"),
+        list(vec![product_type(0, vec![]), type_any(1)]),
+    ]);
+    let term = bounded_fun(1, bogus_fun, vec![]);
+    match parse_function_type(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("bogus"));
+        }
+        other => panic!("expected UnknownTypeTag(bogus), got {other:?}"),
+    }
+}
+
+#[test]
+fn product_rejects_non_type_outer_tag() {
+    // The fun body's product node must be tagged `type`; a differently
+    // tagged tuple has no vocabulary in that position.
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("fun"),
+        list(vec![
+            tuple(vec![
+                term_atom("bogus"),
+                small_int(0),
+                term_atom("product"),
+                list(vec![]),
+            ]),
+            type_any(1),
+        ]),
+    ]);
+    match parse_function_type(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("bogus"));
+        }
+        other => panic!("expected UnknownTypeTag(bogus), got {other:?}"),
+    }
+}
+
+#[test]
 fn type_list_maybe_improper() {
     // maybe_improper_list(integer(), atom()) -- a two-parameter type that
     // we surface as TypeExpr::Call so both args are preserved (the earlier
