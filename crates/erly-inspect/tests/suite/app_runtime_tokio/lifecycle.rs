@@ -6,8 +6,8 @@ use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_
 use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_inspect::app_runtime::tokio::{
-    AppRuntimeClient, AppRuntimeClientError, ApplicationKey, ConnectOptions, DFlags,
-    HandshakeIdentity, HandshakeRole, PidOrModule,
+    AppRuntimeClient, AppRuntimeClientError, ApplicationKey, ClosedReason, ConnectOptions, DFlags,
+    ErrorKey, HandshakeIdentity, HandshakeRole, PidOrModule, TermDescription,
 };
 use erly_symbols::{NodeName, Pid};
 
@@ -117,8 +117,23 @@ async fn sequential_calls_send_five_envelopes_in_order() {
 #[tokio::test]
 async fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
+    // The mock holds its own reference to the send log, and the driver
+    // task owns the mock. Dropping the client closes the command
+    // channel, which shuts the driver down and releases the mock's
+    // reference; wait (bounded) until this test holds the only remaining
+    // one, so the empty-log claim observes a terminated driver.
     drop(live);
-    tokio::task::yield_now().await;
+    for _ in 0..100 {
+        if Arc::strong_count(&sent) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        Arc::strong_count(&sent),
+        1,
+        "the dropped client's driver must release the adapter's send log"
+    );
     let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
 }
@@ -130,13 +145,23 @@ async fn decode_error_connection_remains_usable() {
     let (live, sent) = build_live_with_replies(vec![bad, good]);
 
     let first = live.which_applications().await;
-    assert!(
-        matches!(first, Err(AppRuntimeClientError::DecodeKey { .. })),
-        "first call should fail with DecodeKey, got {first:?}"
-    );
+    match first {
+        Err(AppRuntimeClientError::DecodeKey { call, key, got }) => {
+            assert_eq!(call, "application:which_applications");
+            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(got, TermDescription::Integer(999));
+        }
+        other => panic!("first call should fail with DecodeKey, got {other:?}"),
+    }
 
-    let second = live.which_applications().await;
-    assert!(second.is_ok(), "second call should succeed, got {second:?}");
+    let second = live
+        .which_applications()
+        .await
+        .expect("second call should succeed");
+    assert!(
+        second.is_empty(),
+        "the recovered value is the decoded empty application list, got {second:?}"
+    );
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -152,10 +177,19 @@ async fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAsyncAdapter::dropping_after_send();
     let live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.which_applications().await;
-    assert!(
-        matches!(result, Err(AppRuntimeClientError::NodeDown { .. })),
-        "expected NodeDown after channel closure, got {result:?}"
-    );
+    match result {
+        Err(AppRuntimeClientError::NodeDown { call, reason }) => {
+            assert_eq!(
+                call, "application:which_applications",
+                "NodeDown must carry the interrupted call's label"
+            );
+            assert!(
+                matches!(reason, ClosedReason::ConnectionClosed),
+                "a dropped channel resolves to ConnectionClosed, got {reason:?}"
+            );
+        }
+        other => panic!("expected NodeDown after channel closure, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -163,6 +197,10 @@ async fn peer_returns_constructed_peer_info() {
     let (live, _) = build_live_with_replies(vec![]);
     let peer = live.peer();
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
+    assert_eq!(
+        peer.creation, 7,
+        "the mock peer's creation is preserved alongside the name"
+    );
 }
 
 #[tokio::test]
@@ -170,13 +208,21 @@ async fn rpc_timeout_accessors_drive_call_timeout() {
     let (mut live, _sent) = build_live_with_replies(vec![]);
     assert_eq!(live.rpc_timeout(), Duration::from_secs(5));
 
-    live.set_rpc_timeout(Duration::from_millis(1));
-    assert_eq!(live.rpc_timeout(), Duration::from_millis(1));
+    live.set_rpc_timeout(Duration::from_millis(50));
+    assert_eq!(live.rpc_timeout(), Duration::from_millis(50));
 
+    let started = std::time::Instant::now();
     let result = live.which_applications().await;
+    match result {
+        Err(AppRuntimeClientError::RpcTimeout { call }) => {
+            assert_eq!(call, "application:which_applications");
+        }
+        other => panic!("expected RpcTimeout, got {other:?}"),
+    }
+    let elapsed = started.elapsed();
     assert!(
-        matches!(result, Err(AppRuntimeClientError::RpcTimeout { .. })),
-        "expected RpcTimeout, got {result:?}"
+        elapsed < Duration::from_secs(2),
+        "the configured 50 ms deadline, not the five second default, must end the wait; waited {elapsed:?}"
     );
 }
 

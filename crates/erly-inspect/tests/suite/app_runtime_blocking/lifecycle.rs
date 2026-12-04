@@ -9,7 +9,7 @@ use erly_etf::Term;
 use erly_symbols::Pid;
 
 use erly_inspect::app_runtime::blocking::{
-    AppRuntimeClient, AppRuntimeClientError, ApplicationKey, PidOrModule,
+    AppRuntimeClient, AppRuntimeClientError, ApplicationKey, ErrorKey, PidOrModule,
 };
 
 fn build_live_with_replies(
@@ -132,13 +132,30 @@ fn sequential_calls_send_five_envelopes_in_order() {
     assert_eq!(f4, "get_key");
 }
 
-/// Drop does not send any cleanup RPC.
+/// Drop of a never-called client does not send any cleanup RPC.
+/// Drop after accepted commands is covered separately by
+/// `drop_after_operations_sends_no_extra_envelope`.
 #[test]
 fn drop_does_not_send_any_envelope() {
     let (live, sent) = build_live_with_replies(vec![]);
     drop(live);
     let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 0, "Drop must not send any envelope");
+}
+
+/// Drop after accepted commands records no additional envelope beyond
+/// the commands themselves.
+#[test]
+fn drop_after_operations_sends_no_extra_envelope() {
+    let (mut live, sent) = build_live_with_replies(vec![which_apps_reply()]);
+    live.which_applications().expect("which_applications");
+    drop(live);
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        1,
+        "Drop after an accepted command must not send any extra envelope"
+    );
 }
 
 /// Behavioural guarantee 4: a `DecodeKey` error leaves the connection
@@ -152,13 +169,26 @@ fn decode_error_connection_remains_usable() {
     let (mut live, sent) = build_live_with_replies(vec![bad, good]);
 
     let first = live.which_applications();
-    assert!(
-        matches!(first, Err(AppRuntimeClientError::DecodeKey { .. })),
-        "first call should fail with DecodeKey, got {first:?}"
-    );
+    match first {
+        Err(AppRuntimeClientError::DecodeKey { call, key, got }) => {
+            assert_eq!(call, "application:which_applications");
+            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(
+                got,
+                erly_etf::TermDescription::Integer(999),
+                "DecodeKey must describe the rejected term"
+            );
+        }
+        other => panic!("first call should fail with DecodeKey, got {other:?}"),
+    }
 
-    let second = live.which_applications();
-    assert!(second.is_ok(), "second call should succeed, got {second:?}");
+    let second = live
+        .which_applications()
+        .expect("second call should succeed");
+    assert!(
+        second.is_empty(),
+        "the recovered value is the decoded empty application list, got {second:?}"
+    );
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -169,36 +199,16 @@ fn decode_error_connection_remains_usable() {
     );
 }
 
-/// `get_key` sends the application module (not erlang).
-#[test]
-fn get_key_sends_application_module() {
-    let (mut live, sent) = build_live_with_replies(vec![get_key_reply()]);
-    live.get_key(atom("kernel"), ApplicationKey::Vsn)
-        .expect("get_key");
-    let messages = sent.lock().unwrap();
-    let (m, f) = extract_call_target(&messages[0]);
-    assert_eq!(m, "application");
-    assert_eq!(f, "get_key");
-}
-
-/// `get_application` sends the correct function name.
-#[test]
-fn get_application_sends_correct_function() {
-    let (mut live, sent) = build_live_with_replies(vec![get_application_reply()]);
-    live.get_application(PidOrModule::Pid(make_pid()))
-        .expect("get_application");
-    let messages = sent.lock().unwrap();
-    let (m, f) = extract_call_target(&messages[0]);
-    assert_eq!(m, "application");
-    assert_eq!(f, "get_application");
-}
-
 /// `peer()` returns the peer info that was passed at construction.
 #[test]
 fn peer_returns_constructed_peer_info() {
     let (live, _) = build_live_with_replies(vec![]);
     let peer = live.peer();
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
+    assert_eq!(
+        peer.creation, 7,
+        "the mock peer's creation is preserved alongside the name"
+    );
 }
 
 /// `Status::Unknown` -> `AppRuntimeClientError::NodeDown` routing path.
@@ -213,8 +223,13 @@ fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
     let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.which_applications();
-    assert!(
-        matches!(result, Err(AppRuntimeClientError::NodeDown { .. })),
-        "expected NodeDown after channel closure, got {result:?}"
-    );
+    match result {
+        Err(AppRuntimeClientError::NodeDown { call }) => {
+            assert_eq!(
+                call, "application:which_applications",
+                "NodeDown must carry the interrupted call's label"
+            );
+        }
+        other => panic!("expected NodeDown after channel closure, got {other:?}"),
+    }
 }

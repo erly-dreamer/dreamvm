@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::mock::{
-    MockAdapter, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
+    MockAdapter, MockError, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply,
+    proper_list,
 };
 use erly_etf::Term;
 use erly_inspect::app_runtime::blocking::{AppRuntimeClient, AppRuntimeClientError};
@@ -14,6 +15,36 @@ fn build_live(replies: Vec<Term>) -> AppRuntimeClient<MockAdapter> {
 fn build_failing_live() -> AppRuntimeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::failing();
     AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Extract the sent `(module, function, args)` from a RegSend envelope.
+fn sent_call(msg: &erly_dist::DistMessage) -> (String, String, Term) {
+    let erly_dist::DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 4);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -74,15 +105,21 @@ fn get_all_key_ok_returns_some_app_keys() {
 // Live-only failure paths
 // ---------------------------------------------------------------------------
 
-/// `Adapter` error: the adapter's `send` returns an Err.
+/// `Adapter` error: the adapter's `send` returns an Err, retained as the
+/// variant's boxed source.
 #[test]
 fn adapter_send_error_surfaces_as_adapter_variant() {
     let mut live = build_failing_live();
     let err = live.which_applications().unwrap_err();
-    assert!(
-        matches!(err, AppRuntimeClientError::Adapter(_)),
-        "expected Adapter error, got {err:?}"
-    );
+    match err {
+        AppRuntimeClientError::Adapter(source) => {
+            let mock_err = source
+                .downcast_ref::<MockError>()
+                .expect("the retained source must be the mock adapter's error");
+            assert_eq!(mock_err.0, "send failure");
+        }
+        other => panic!("expected Adapter error, got {other:?}"),
+    }
 }
 
 /// `RpcTimeout`: the adapter never returns events so the poll loop times out.
@@ -112,8 +149,10 @@ fn rpc_timeout_surfaces_on_no_reply() {
     );
 }
 
-/// `NodeDown` fires in practice when the dist channel closes mid-call.
-/// Construct the variant directly to assert its `Display` carries the call name.
+/// `NodeDown`'s `Display` carries the call name. The variant is
+/// constructed directly because this test pins formatting only; the
+/// close-path selection of the label is asserted by
+/// `channel_close_after_send_surfaces_as_nodedown` in lifecycle.rs.
 #[test]
 fn node_down_error_displays_call_name() {
     let err = AppRuntimeClientError::NodeDown {
@@ -127,14 +166,22 @@ fn node_down_error_displays_call_name() {
 }
 
 // ---------------------------------------------------------------------------
-// Mutation BIFs: envelope-through-drive-loop sanity + typed error surfacing
+// Mutations (application module functions): envelope-through-drive-loop
+// sanity + typed error surfacing
 // ---------------------------------------------------------------------------
 
-/// `ok` reply flows through the drive loop for a mutation BIF.
+/// `load` with an `ok` reply flows through the drive loop and sends
+/// `application:load([kernel])`.
 #[test]
 fn load_ok_flows_through_drive_loop() {
-    let mut live = build_live(vec![atom_term("ok")]);
+    let replies = vec![atom_term("ok")];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     live.load(atom("kernel")).expect("load");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "load"));
+    assert_eq!(args, proper_list(vec![atom_term("kernel")]));
 }
 
 /// `{error, Reason}` reply surfaces as `MutationFailed` with the reason
@@ -178,22 +225,46 @@ fn ensure_all_started_error_surfaces_typed_error() {
     let err = live
         .ensure_all_started(AppsArg::One(atom("crypto")))
         .unwrap_err();
-    assert!(
-        matches!(err, AppRuntimeClientError::EnsureAllStartedFailed { .. }),
-        "expected EnsureAllStartedFailed, got {err:?}"
-    );
+    match err {
+        AppRuntimeClientError::EnsureAllStartedFailed { call, app, reason } => {
+            assert_eq!(call, "application:ensure_all_started");
+            assert_eq!(app, atom("crypto"));
+            assert_eq!(*reason, atom_term("bad_application"));
+        }
+        other => panic!("expected EnsureAllStartedFailed, got {other:?}"),
+    }
 }
 
-/// A bare `ok` reply flows through the drive loop for `set_env`.
+/// A bare `ok` reply flows through the drive loop for `set_env`, which
+/// sends `application:set_env([Config])` with the caller's config list.
 #[test]
 fn set_env_ok_flows_through_drive_loop() {
-    let mut live = build_live(vec![atom_term("ok")]);
+    let replies = vec![atom_term("ok")];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     live.set_env(vec![]).expect("set_env");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "set_env"));
+    assert_eq!(args, proper_list(vec![Term::Nil]));
 }
 
-/// A bare `ok` reply flows through the drive loop for `permit`.
+/// A bare `ok` reply flows through the drive loop for `permit`, which
+/// sends `application:permit(App, Bool)`.
 #[test]
 fn permit_ok_flows_through_drive_loop() {
-    let mut live = build_live(vec![atom_term("ok")]);
+    let replies = vec![atom_term("ok")];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     live.permit(atom("kernel"), true).expect("permit");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "permit"));
+    assert_eq!(
+        args,
+        proper_list(vec![
+            atom_term("kernel"),
+            Term::Atom(erly_symbols::Atom::known("true"))
+        ])
+    );
 }

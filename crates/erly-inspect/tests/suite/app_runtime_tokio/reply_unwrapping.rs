@@ -177,10 +177,13 @@ async fn get_key_badrpc_surfaces_bad_rpc() {
         .get_key(Atom::known("kernel"), ApplicationKey::Vsn)
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, AppRuntimeClientError::BadRpc { .. }),
-        "expected BadRpc, got {err:?}"
-    );
+    match err {
+        AppRuntimeClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "application:get_key");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
 }
 
 /// `get_application` with `undefined` returns `None`.
@@ -233,7 +236,8 @@ async fn which_applications_entry_list_returns_typed() {
 }
 
 /// `which_applications_with_timeout(Millis)` reply flows through the
-/// async drive loop.
+/// async drive loop and the finite timeout is emitted as the call's
+/// integer argument.
 #[tokio::test]
 async fn which_applications_with_timeout_millis_entry_list_returns_typed() {
     use erly_inspect::app_runtime::tokio::AppTimeout;
@@ -243,26 +247,41 @@ async fn which_applications_with_timeout_millis_entry_list_returns_typed() {
         charlist("9.0"),
     ]);
     let reply = proper_list(vec![entry]);
-    let live = build_live(vec![reply]);
+    let (live, sent) = build_live_with_sent(vec![reply]);
     let result = live
         .which_applications_with_timeout(AppTimeout::Millis(5000))
         .await
         .expect("which_applications_with_timeout(Millis)");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].name.as_str(), "kernel");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!(
+        (m.as_str(), f.as_str()),
+        ("application", "which_applications")
+    );
+    assert_eq!(args, proper_list(vec![Term::Integer(5000)]));
 }
 
 /// `which_applications_with_timeout(Infinity)` reply flows through the
-/// async drive loop.
+/// async drive loop and the infinite timeout is emitted as the call's
+/// `infinity` atom argument.
 #[tokio::test]
 async fn which_applications_with_timeout_infinity_empty_reply_returns_empty_vec() {
     use erly_inspect::app_runtime::tokio::AppTimeout;
-    let live = build_live(vec![Term::Nil]);
+    let (live, sent) = build_live_with_sent(vec![Term::Nil]);
     let result = live
         .which_applications_with_timeout(AppTimeout::Infinity)
         .await
         .expect("which_applications_with_timeout(Infinity)");
     assert!(result.is_empty());
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!(
+        (m.as_str(), f.as_str()),
+        ("application", "which_applications")
+    );
+    assert_eq!(args, proper_list(vec![atom_term("infinity")]));
 }
 
 /// `get_all_env` reply flows through the async drive loop and returns a
@@ -302,21 +321,30 @@ async fn get_all_env_empty_reply_returns_empty_pairs() {
 
 /// Adapter send error surfaces as `NodeDown` in the async tier.
 ///
-/// When `send` fails, the driver calls `drain_wakers_closed` which fires
-/// `Status::Unknown` on all pending wakers before returning
-/// `StepResult::AdapterError`. The client receives `Status::Unknown` on the
-/// reply oneshot, which maps to `NodeDown`. Unlike the blocking path (where
-/// `run_rpc` calls `send` directly and gets the typed adapter error back),
-/// the async path funnels adapter send failures through the node-down waker
+/// When `send` fails, the driver calls `close_and_drain_wakers`, which
+/// resolves the dist close reason and wakes every pending caller with a
+/// typed `CallOutcome::Closed(reason)` before returning
+/// `StepResult::AdapterError`. The client maps that outcome to
+/// `NodeDown { call, reason }`. Unlike the blocking path (where `run_rpc`
+/// calls `send` directly and gets the typed adapter error back), the
+/// async path funnels adapter send failures through the node-down waker
 /// drain.
 #[tokio::test]
 async fn adapter_send_error_surfaces_as_node_down() {
     let live = build_failing_live();
     let err = live.which_applications().await.unwrap_err();
-    assert!(
-        matches!(err, AppRuntimeClientError::NodeDown { .. }),
-        "expected NodeDown (async: adapter send error drains wakers with Unknown), got {err:?}"
-    );
+    match err {
+        AppRuntimeClientError::NodeDown { call, reason } => {
+            assert_eq!(call, "application:which_applications");
+            assert!(
+                matches!(reason, ClosedReason::ConnectionClosed),
+                "a failing adapter resolves to ConnectionClosed, got {reason:?}"
+            );
+        }
+        other => panic!(
+            "expected NodeDown (async: adapter send error drains wakers with Closed), got {other:?}"
+        ),
+    }
 }
 
 /// `NodeDown` variant displays the call name.
@@ -346,28 +374,43 @@ async fn which_applications_badrpc_surfaces_bad_rpc() {
 }
 
 // ---------------------------------------------------------------------------
-// Mutation BIFs
+// Mutations (application module functions)
 // ---------------------------------------------------------------------------
 
-/// `load` with `ok` reply flows through the async drive loop.
+/// `load` with `ok` reply flows through the async drive loop and sends
+/// `application:load([kernel])`.
 #[tokio::test]
 async fn load_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.load(Atom::known("kernel")).await.expect("load");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "load"));
+    assert_eq!(args, proper_list(vec![atom_term("kernel")]));
 }
 
-/// `unload` with `ok` reply flows through the async drive loop.
+/// `unload` with `ok` reply flows through the async drive loop and sends
+/// `application:unload([kernel])`.
 #[tokio::test]
 async fn unload_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.unload(Atom::known("kernel")).await.expect("unload");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "unload"));
+    assert_eq!(args, proper_list(vec![atom_term("kernel")]));
 }
 
-/// `start` with `ok` reply flows through the async drive loop.
+/// `start` with `ok` reply flows through the async drive loop and sends
+/// `application:start([kernel])`.
 #[tokio::test]
 async fn start_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.start(Atom::known("kernel")).await.expect("start");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "start"));
+    assert_eq!(args, proper_list(vec![atom_term("kernel")]));
 }
 
 /// `start` with `{error, Reason}` surfaces as `MutationFailed`, reason
@@ -439,10 +482,14 @@ async fn ensure_all_started_error_surfaces_typed_error() {
         .ensure_all_started(AppsArg::One(Atom::known("crypto")))
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, AppRuntimeClientError::EnsureAllStartedFailed { .. }),
-        "expected EnsureAllStartedFailed, got {err:?}"
-    );
+    match err {
+        AppRuntimeClientError::EnsureAllStartedFailed { call, app, reason } => {
+            assert_eq!(call, "application:ensure_all_started");
+            assert_eq!(app, Atom::known("crypto"));
+            assert_eq!(*reason, atom_term("bad_application"));
+        }
+        other => panic!("expected EnsureAllStartedFailed, got {other:?}"),
+    }
 }
 
 /// `ensure_all_started_with_mode` with `{ok, Started}` reply flows through.
@@ -462,13 +509,21 @@ async fn ensure_all_started_with_mode_ok_flows_through_drive_loop() {
     assert!(started.is_empty());
 }
 
-/// `permit` with `ok` reply flows through the async drive loop.
+/// `permit` with `ok` reply flows through the async drive loop and sends
+/// `application:permit(App, Bool)`.
 #[tokio::test]
 async fn permit_ok_flows_through_drive_loop() {
-    let live = build_live(vec![atom_term("ok")]);
+    let (live, sent) = build_live_with_sent(vec![atom_term("ok")]);
     live.permit(Atom::known("kernel"), true)
         .await
         .expect("permit");
+    let messages = sent.lock().unwrap();
+    let (m, f, args) = sent_call(&messages[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("application", "permit"));
+    assert_eq!(
+        args,
+        proper_list(vec![atom_term("kernel"), atom_term("true")])
+    );
 }
 
 /// `set_env` with a bare `ok` reply flows through the async drive loop and
