@@ -398,9 +398,10 @@ fn install_with_zero_actions_sends_nil_actions_arg() {
     };
     assert!(matches!(tail.as_ref(), Term::Nil));
     assert_eq!(args.len(), 2, "install_anchor takes 2 args, got {args:?}");
-    assert!(
-        matches!(&args[0], Term::Atom(_)),
-        "the first arg must be the local node atom, got {:?}",
+    assert_eq!(
+        args[0],
+        Term::Atom(Atom::known("erly@127.0.0.1")),
+        "the first arg must be the install's local node atom, got {:?}",
         args[0]
     );
     assert!(

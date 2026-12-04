@@ -241,9 +241,12 @@ async fn install_version_mismatch_surfaces_companion_error() {
         our_vsn, COMPANION_PROTOCOL_VSN,
         "the error must report this build's expected version"
     );
-    // Only 2 RPCs: system_info + version probe. No load_binary.
+    // Exactly 2 RPCs (system_info + version probe), and no load_binary.
     let messages = sent.lock().unwrap();
     assert_eq!(messages.len(), 2, "no load_binary on mismatch");
+    let mfs: Vec<_> = messages.iter().map(extract_call_mf).collect();
+    assert_eq!(mfs[0], ("erlang".into(), "system_info".into()));
+    assert_eq!(mfs[1], ("erly_companion".into(), "version".into()));
 }
 
 // ---------------------------------------------------------------------------

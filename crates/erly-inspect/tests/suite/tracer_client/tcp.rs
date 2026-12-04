@@ -23,18 +23,22 @@ fn live_tcp_listener_pipes_basic_procs() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind failed");
     let addr = listener.local_addr().expect("local_addr failed");
 
-    // Server thread: accept one connection, write all fixture bytes, close.
+    // Client: connect to the bound listener first, so a failed connect
+    // cannot leave an accept worker detached; the pending connection
+    // waits in the listener's backlog for the worker spawned below.
+    let client = connect(addr).expect("connect failed");
+
+    // Server thread: accept the established connection, write all fixture
+    // bytes, close. Closing the stream signals EOF to the reader.
     let server_bytes = bytes.clone();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept failed");
         use std::io::Write;
         stream.write_all(&server_bytes).expect("write_all failed");
-        // Closing the stream signals EOF to the reader.
     });
 
-    // Client: connect and collect events, joining the server on every path
-    // before any expect on the collected results can unwind.
-    let client = connect(addr).expect("connect failed");
+    // Collect events, joining the server on every path before any expect
+    // on the collected results can unwind.
     let collected: Vec<Result<TraceEvent, _>> = client.collect();
     server.join().expect("server thread panicked");
 

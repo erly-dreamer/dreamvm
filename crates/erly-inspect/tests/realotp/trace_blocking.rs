@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::{
-    OtpFixture, OtpNodeSpec, SentinelStep, erl_available, try_with_retry,
+    OtpFixture, OtpNodeSpec, SentinelStep, epmd_available, erl_available, try_with_retry,
 };
 use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
@@ -124,9 +124,9 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
             tail: Box::new(Term::Nil),
         };
         let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("whereis"), args);
-        if DistConnection::send(&mut conn, msg).is_err() {
+        if let Err(e) = DistConnection::send(&mut conn, msg) {
             // Send failed; drop the connection and retry.
-            last_detail = "whereis send failed".to_owned();
+            last_detail = format!("whereis send failed: {e}");
             if Instant::now() >= deadline {
                 eprintln!("wait_for_dbg_clear: budget expired; last detail: {last_detail}");
                 return false;
@@ -158,16 +158,23 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
             match rpc.poll(pending_id) {
                 Status::Ready(reply) => {
                     // `erlang:whereis/1` returns `undefined` when the dbg
-                    // server is gone, or a `Pid` when still alive.
-                    let cleared = matches!(reply, Term::Atom(ref a) if a.as_str() == "undefined");
-                    last_detail = format!(
-                        "whereis(dbg) observed {}",
-                        if cleared {
-                            "undefined".to_owned()
-                        } else {
-                            format!("still registered: {reply:?}")
+                    // server is gone, or a `Pid` when still alive. Any
+                    // other shape (e.g. `{badrpc, _}`) is an observation
+                    // failure, not evidence either way.
+                    let cleared = match &reply {
+                        Term::Atom(a) if a.as_str() == "undefined" => {
+                            last_detail = "whereis(dbg) observed undefined".to_owned();
+                            true
                         }
-                    );
+                        Term::Pid(pid) => {
+                            last_detail = format!("whereis(dbg) still registered: {pid:?}");
+                            false
+                        }
+                        other => {
+                            last_detail = format!("unexpected whereis reply: {other:?}");
+                            false
+                        }
+                    };
                     break cleared;
                 }
                 Status::Pending => continue,
@@ -210,7 +217,7 @@ fn iterate_to_completion_clears_trace_state() {
     // that fails inside the retry loop is a failed attempt and must stay
     // one: treating it as a skip would let a real regression turn into a
     // green run on a later attempt.
-    if !erl_available() {
+    if !erl_available() || !epmd_available() {
         return;
     }
     let result: Result<(), String> = try_with_retry(
@@ -257,6 +264,7 @@ fn iterate_to_completion_clears_trace_state() {
                         erly_trace::events::TraceEventKind::Call { mfa, .. }
                             if mfa.module.as_str() == "lists"
                                 && mfa.function.as_str() == "seq"
+                                && mfa.arity == 2
                     ),
                     _ => false,
                 });
@@ -359,7 +367,7 @@ fn explicit_stop_clears_trace_state() {
     // that fails inside the retry loop is a failed attempt and must stay
     // one: treating it as a skip would let a real regression turn into a
     // green run on a later attempt.
-    if !erl_available() {
+    if !erl_available() || !epmd_available() {
         return;
     }
     let result: Result<(), String> = try_with_retry(
@@ -449,7 +457,7 @@ fn receive_events_carry_the_peer_node_discriminator() {
     // that fails inside the retry loop is a failed attempt and must stay
     // one: treating it as a skip would let a real regression turn into a
     // green run on a later attempt.
-    if !erl_available() {
+    if !erl_available() || !epmd_available() {
         return;
     }
     let result: Result<(), String> = try_with_retry(

@@ -165,12 +165,12 @@ async fn install_peer_otp_unsupported() {
 async fn ping_noproc_surfaces_companion_peer_error() {
     let mut client = installed_client(vec![error_tuple(atom_term("noproc"))]).await;
     let err = client.ping(TIMEOUT).await.expect_err("expected PeerError");
+    let AnchorTokioClientError::Companion(CompanionError::PeerError { reason }) = err else {
+        panic!("expected PeerError for ping");
+    };
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(CompanionError::PeerError { .. })
-        ),
-        "expected PeerError for ping, got {err:?}"
+        matches!(reason, Term::Atom(ref a) if a.as_str() == "noproc"),
+        "the PeerError must retain the noproc reason, got {reason:?}"
     );
 }
 
@@ -187,12 +187,12 @@ async fn dismiss_noproc_surfaces_companion_peer_error() {
         .dismiss(TIMEOUT)
         .await
         .expect_err("expected PeerError");
+    let AnchorTokioClientError::Companion(CompanionError::PeerError { reason }) = err else {
+        panic!("expected PeerError for dismiss");
+    };
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(CompanionError::PeerError { .. })
-        ),
-        "expected PeerError for dismiss, got {err:?}"
+        matches!(reason, Term::Atom(ref a) if a.as_str() == "noproc"),
+        "the PeerError must retain the noproc reason, got {reason:?}"
     );
 }
 
@@ -232,10 +232,11 @@ async fn cleanup_now_timeout_still_running() {
         panic!("expected CleanupTimeoutStillRunning");
     };
     // The reply arrives from the mock immediately, so the measured
-    // elapsed time is round-trip overhead, nowhere near the budget.
+    // elapsed time is local round-trip overhead, nowhere near the 60 s
+    // budget.
     assert!(
-        elapsed < CLEANUP_TIMEOUT,
-        "the retained elapsed time must reflect the local round trip, got {elapsed:?}"
+        elapsed < Duration::from_secs(1),
+        "the retained elapsed time must be the measured round trip, not the budget; got {elapsed:?}"
     );
 }
 

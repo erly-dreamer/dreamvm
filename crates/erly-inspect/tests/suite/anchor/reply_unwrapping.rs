@@ -1092,10 +1092,17 @@ fn install_reply_wins_over_coincident_deadline() {
             }
             Ok(())
         }
-        fn poll(&mut self, _timeout: Duration) -> Result<Vec<DistEvent>, StubError> {
+        fn poll(&mut self, timeout: Duration) -> Result<Vec<DistEvent>, StubError> {
             // install reply queued by the auto-reply send wins on the
-            // next poll (the finalize poll(ZERO)).
+            // next poll (the finalize poll(ZERO)). Assert the bound so
+            // the reply can only be won by the non-blocking finalize
+            // poll, not by a later timed poll.
             if self.install_reply_pending {
+                assert_eq!(
+                    timeout,
+                    Duration::ZERO,
+                    "the winning poll must be the non-blocking finalize poll"
+                );
                 self.install_reply_pending = false;
                 let (alias, from) = self
                     .install_alias
