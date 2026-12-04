@@ -2604,7 +2604,7 @@ impl MultiNodeSimCluster {
     }
 
     /// Advances virtual time across all `M` nodes' BIF timers, `LocalTimerWheel`s, and
-    /// `SimNetFabric` in-flight packets in `O(1)` (`0ms` real sleep!).
+    /// `SimNetFabric` in-flight packets in `O(1)` without real sleeping.
     pub fn advance_virtual_clock_to(&mut self, target_ms: u64) {
         let next_ms = target_ms.max(self.virtual_ms);
         self.virtual_ms = next_ms;

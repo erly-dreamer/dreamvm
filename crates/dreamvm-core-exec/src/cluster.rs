@@ -14084,7 +14084,7 @@ pub struct RestoredActorInput {
 
 /// Deterministic multi-scheduler discrete-event cluster:
 /// - Schedules `N` `SchedulerShard`s via a seeded `SplitMix64` PRNG (`seed`),
-/// - Compresses virtual time across all `N` `LocalTimerWheel`s in `O(1)` (`0.00ms` real sleep!),
+/// - Compresses virtual time across all `N` `LocalTimerWheel`s in `O(1)` without real sleeping,
 /// - Guarantees bit-identical execution trajectories across replays with the same `seed`.
 pub struct SimCluster {
     pub code_server: Arc<CodeServer>,

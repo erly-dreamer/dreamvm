@@ -5,7 +5,7 @@
 //!
 //! End-to-end composed execution runtime uniting:
 //! - Single-loop 64-bit `Insn(u64)` bytecode interpreter (`run_turn`) returning a 16-byte
-//!   `ScalarPair` `TurnOutcome` directly in `(rax, rdx)` (`0` `sret` spills),
+//!   `ScalarPair` `TurnOutcome` by value (in `rax`/`rdx` on x86-64, `0` `sret` spills),
 //! - Polyglot `SchedulerRuntime<D: RuntimeDriver>` (`RealDriver` + deterministic `SimDriver`)
 //!   executing BEAM bytecode actors and Rust `AsyncActorBody` actors under unified `Pid`s,
 //!   `[Option<Actor>]::get_disjoint_mut` zero-slab same-scheduler delivery, `LocalTimerWheel`,
@@ -588,7 +588,9 @@ mod tests {
         );
         rt.monitor(client_pid, server_pid).unwrap();
 
-        // `SimDriver` automatically jumps from `1_000 ms` -> `1_250 ms` in `0.00ms` real time!
+        // `SimDriver` automatically advances the virtual clock from `1_000 ms` to
+        // `1_250 ms` across the timer epoch, and the test asserts the virtual
+        // epochs rather than elapsed wall time.
         rt.run_until_quiescent(100, 100);
         assert_eq!(rt.driver.virtual_ms, 1_250);
         assert_eq!(rt.driver.wake_epochs_ms, vec![1_250]);

@@ -72,7 +72,8 @@ impl RuntimeDriver for RealDriver {
     }
 }
 
-/// Deterministic discrete-event virtual-clock simulation driver (`0.00ms` real sleep!).
+/// Deterministic discrete-event virtual-clock simulation driver: virtual time advances
+/// by timer-wheel epochs without any real sleeping.
 pub struct SimDriver {
     pub virtual_ms: u64,
     pub auto_advance: bool,
@@ -119,9 +120,10 @@ pub fn turn_entry_fast_pc(actor: &Actor) -> Option<u32> {
     Some(actor.hot.pc)
 }
 
-/// Executes one scheduler turn of `reduction_budget` reductions on `actor`, returning
-/// the 16-byte `TurnOutcome` directly in `(rax, rdx)`. The cooperative driver
-/// runs BEAM and Rust async homes. Other homes require the sharded runtime.
+/// Executes one scheduler turn of `reduction_budget` reductions on `actor`. The 16-byte
+/// `TurnOutcome` is returned by value as a scalar pair (in `rax`/`rdx` on x86-64, with no
+/// `sret` spill). The cooperative driver runs BEAM and Rust async homes. Other homes
+/// require the sharded runtime.
 pub fn poll_actor_turn_with_code(
     actor: &mut Actor,
     reduction_budget: u32,
@@ -411,9 +413,15 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
         )
     }
 
-    /// Checked version of [`SchedulerRuntime::run_until_quiescent`] rejecting `Cooperative`
-    /// slicing with finite fuel below `TrustedNode` and clamping sandboxed slices to `<= 4,000`
-    /// reductions.
+    /// Checked version of [`SchedulerRuntime::run_until_quiescent`].
+    ///
+    /// The check is policy admission only: [`SandboxPolicy::validate_preemption`] rejects
+    /// `Cooperative` slicing when finite fuel is configured (`has_fuel` or the policy's own
+    /// `max_fuel`) below [`SandboxSurface::TrustedNode`], and the per-turn budget is clamped
+    /// to `<= 4,000` reductions on an untrusted [`CodeServer`]. This method itself runs
+    /// `reduction_budget` reductions per turn for at most `max_turns` turns and carries no
+    /// cumulative fuel balance; a caller that needs a cumulative fuel limit owns that
+    /// accounting (the fuel-owning driver API reports it as `ClusterFuelStep::FuelExhausted`).
     pub fn run_until_quiescent_checked(
         &mut self,
         reduction_budget: u32,
@@ -501,7 +509,10 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
             };
             turns += 1;
 
-            // Zero-slab `[Option<Actor>]::get_disjoint_mut` delivery for every outbound message!
+            // Drain the turn's outbox through `ActorTable::send_direct`. Distinct resident
+            // actors deliver via `[Option<Actor>]::get_disjoint_mut` (self-sends push the
+            // actor-owned value, absent senders have their own admission branch); the
+            // returned boolean only says whether to queue the destination for waking.
             for i in 0..self.scratch.outbox.len() {
                 let msg = self.scratch.outbox[i];
                 if self.actors.send_direct(

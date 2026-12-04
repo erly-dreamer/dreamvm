@@ -1,5 +1,5 @@
 //! Single-loop 64-bit `Insn(u64)` bytecode interpreter returning a 16-byte `ScalarPair`
-//! `TurnOutcome` directly in `(rax, rdx)` (`0` `sret` spills), executing both synthetic
+//! `TurnOutcome` by value (in `rax`/`rdx` on x86-64, `0` `sret` spills), executing both synthetic
 //! micro-core streams and lowered OTP 29 `.beam` modules (`SPACE_LITERAL`, `ExportIC`,
 //! `MapKeyIC`, `BifIC`, `SelectVal`, `UpdateRecord`, and selective receive).
 
@@ -159,8 +159,8 @@ impl<'code> InterpTurnEnv<'_, 'code> {
     }
 }
 
-/// Fast single-instruction step probe used to verify `(rax, rdx)` `TurnOutcome` return
-/// with zero `sret` spills and zero `panic_bounds_check` calls.
+/// Fast single-instruction step probe used to verify the by-value `TurnOutcome` return
+/// (in `rax`/`rdx` on x86-64) with zero `sret` spills and zero `panic_bounds_check` calls.
 #[inline(always)]
 pub fn step_fast_insn(
     regs: &mut [RawWord; MAX_X_REGS],
