@@ -33,7 +33,7 @@ use crate::type_table::{
 };
 use crate::{CodeLoadError, CodeServer};
 use dreamvm_core_heap::{AllocCategory, Code};
-use dreamvm_core_word::AtomTable;
+use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
@@ -248,18 +248,26 @@ end
         let sh = &mod_ex.type_table.struct_shapes[spread_params[0].struct_shape_idx as usize];
         // `__struct__`, `ask`, `bid`, `lots`, `symbol` = 5 sorted atom keys, interned in `SPACE_LITERAL`.
         assert_eq!(sh.sorted_key_atoms.len(), 5);
-        let mut key_names: Vec<String> = sh
+        let key_names: Vec<String> = sh
             .sorted_key_atoms
             .iter()
             .map(|&atom| atoms.resolve(atom).expect("struct key atom is interned"))
             .collect();
-        key_names.sort_unstable();
         assert_eq!(
             key_names,
             ["__struct__", "ask", "bid", "lots", "symbol"],
-            "the shape must name the defstruct's fields"
+            "the shape must name the defstruct's fields in stored order"
         );
         assert!((sh.root_lit_idx as usize) < mod_ex.root_literals.len());
+        assert_eq!(
+            relocated_key_tuple_names(
+                &mod_ex.literal_pool,
+                &atoms,
+                mod_ex.root_literals[sh.root_lit_idx as usize],
+            ),
+            ["__struct__", "ask", "bid", "lots", "symbol"],
+            "the relocated root literal must be the defstruct key tuple"
+        );
         assert_eq!(spread_params[1].bounds.lower(), Some(0));
         assert_eq!(spread_fn.ret.tags, TypeTagBits::FINITE_FLOAT);
 
@@ -324,6 +332,9 @@ pub fn run_frame(f: Frame, a: Float, b: Float) -> Float {
 
         let mod_gdep = load_beam_module_with_gleam_cache(&gdep_beam, &gdep_cache, &atoms).unwrap();
         let mut mod_gmain = load_beam_module(&gmain_beam, &atoms).unwrap();
+        // Keep a clone alive across the attachment: a shared completion must
+        // detach rather than refuse or corrupt the attachment.
+        let keep_alive = mod_gmain.clone_with_fresh_ics();
         mod_gmain
             .attach_gleam_cache_with_deps(&gmain_cache, &[&gdep_cache], &atoms)
             .unwrap();
@@ -361,6 +372,9 @@ combine(_N, X, Y) -> X + Y.
             .find_function(atoms.intern("combine"), 3)
             .unwrap();
         assert_eq!(g_combine.sig_fingerprint, erl_combine.sig_fingerprint);
+
+        // The kept clone still reads its own un-attached table.
+        assert!(keep_alive.type_table.get().typed_imports.is_empty());
 
         // `gmain` resolved `gdep.combine/3` into `typed_imports`!
         assert!(mod_gmain.type_table.typed_imports.iter().any(|imp| {
@@ -421,7 +435,7 @@ pkt_len(Tup, Bin) -> tuple_size(Tup) + byte_size(Bin).
         assert!(pkt_params[0].exact_tuple_arity);
         assert_eq!(pkt_params[1].tags, TypeTagBits::BINARY);
 
-        // Corrupted `DrmT` bytes do not fail module load; the chunk is ignored.
+        // Corrupted `DrmT` bytes do not fail module load.
         let corrupted_drmt = append_drmt_chunk(&stripped_erl, &[131, 99, 0, 1, 2]).unwrap();
         assert!(load_beam_module(&corrupted_drmt, &atoms).is_ok());
 
@@ -837,4 +851,29 @@ encode(_) -> 42.
                 .iter()
                 .any(|(f, a, _, _)| f == "encode" && *a == 1)
     }));
+}
+
+/// Resolves the elements of a relocated literal tuple by name, reading
+/// through a turn over the pool that relocated it.
+fn relocated_key_tuple_names(
+    literals: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    atoms: &AtomTable,
+    root: RawWord,
+) -> Vec<String> {
+    use dreamvm_core_heap::region::RegionOwner;
+    let owner = RegionOwner::with_literals(8, 8, literals.clone());
+    owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            let slice = read.space_slice(root.0);
+            let index = root.ptr_index();
+            let arity = RawWord::header_payload(slice[index].0);
+            (0..arity)
+                .map(|i| {
+                    let element = slice[index + 1 + i];
+                    let atom = element.as_atom().expect("key tuple element is an atom");
+                    atoms.resolve(atom).expect("key atom is interned")
+                })
+                .collect()
+        })
+        .expect("TurnRead over the module's literal pool")
 }

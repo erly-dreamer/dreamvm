@@ -190,24 +190,48 @@ impl TypeTagBits {
     #[inline]
     #[must_use]
     pub const fn semantic_disjoint(self, other: Self) -> bool {
-        const fn expand(b: u16) -> u16 {
-            let mut out = b;
-            if (out & TypeTagBits::ATOM.0) != 0 {
-                out |= TypeTagBits::BOOLEAN.0;
-            }
-            if (out & TypeTagBits::MAP.0) != 0 {
-                out |= TypeTagBits::FLAT_MAP.0;
-            }
-            if (out & TypeTagBits::BITSTRING.0) != 0 {
-                out |= TypeTagBits::BINARY.0;
-            }
-            out
-        }
         if self.0 == 0 || other.0 == 0 || self.is_any() || other.is_any() {
             return false;
         }
-        (expand(self.0) & expand(other.0)) == 0
+        (expand_supertype_tags(self) & expand_supertype_tags(other)) == 0
     }
+
+    /// Drops a leaf variant that arrives together with its covering
+    /// supertype, so an expanded intersection keeps the compact spelling it
+    /// was built from.
+    #[inline]
+    #[must_use]
+    pub const fn collapse_covered_leaves(self) -> Self {
+        let mut out = self.0;
+        if (out & Self::ATOM.0) != 0 {
+            out &= !Self::BOOLEAN.0;
+        }
+        if (out & Self::MAP.0) != 0 {
+            out &= !Self::FLAT_MAP.0;
+        }
+        if (out & Self::BITSTRING.0) != 0 {
+            out &= !Self::BINARY.0;
+        }
+        Self(out)
+    }
+}
+
+/// Widens supertype tags to the leaf variants they cover (`ATOM` also covers
+/// `BOOLEAN`, `MAP` also covers `FLAT_MAP`, `BITSTRING` also covers `BINARY`).
+#[inline]
+#[must_use]
+pub const fn expand_supertype_tags(tags: TypeTagBits) -> u16 {
+    let mut out = tags.0;
+    if (out & TypeTagBits::ATOM.0) != 0 {
+        out |= TypeTagBits::BOOLEAN.0;
+    }
+    if (out & TypeTagBits::MAP.0) != 0 {
+        out |= TypeTagBits::FLAT_MAP.0;
+    }
+    if (out & TypeTagBits::BITSTRING.0) != 0 {
+        out |= TypeTagBits::BINARY.0;
+    }
+    out
 }
 
 impl core::ops::BitOr for TypeTagBits {
@@ -348,10 +372,20 @@ impl IntBounds {
         }
     }
 
+    /// Whether both ends are present and exclude each other, so no value
+    /// satisfies the interval.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        (self.flags & (Self::HAS_LOW | Self::HAS_HIGH)) == (Self::HAS_LOW | Self::HAS_HIGH)
+            && self.low > self.high
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn fits_i61(self) -> bool {
-        (self.flags & (Self::HAS_LOW | Self::HAS_HIGH)) == (Self::HAS_LOW | Self::HAS_HIGH)
+        !self.is_empty()
+            && (self.flags & (Self::HAS_LOW | Self::HAS_HIGH)) == (Self::HAS_LOW | Self::HAS_HIGH)
             && self.low >= SMALL_MIN
             && self.high <= SMALL_MAX
     }
@@ -559,6 +593,11 @@ impl ParamTypeSummary {
     }
 
     /// Refines `self` (e.g. OTP `"Type"` chunk summary) with a richer spec/Gleam/`DrmT` summary.
+    ///
+    /// Both summaries' tags are widened to the leaf variants they cover before
+    /// intersection, so a subtype of one side keeps its membership. A summary
+    /// that contradicts `self` (no common tags, or bounds and tuple arities
+    /// with no common value) is discarded: `self` stays the answer.
     #[must_use]
     pub fn refine_with(self, spec: Self) -> Self {
         if !spec.tags.is_known() {
@@ -567,25 +606,22 @@ impl ParamTypeSummary {
         if !self.tags.is_known() {
             return spec;
         }
-        let intersected = self.tags & spec.tags;
-        let mut tags = if intersected != TypeTagBits::NONE {
-            intersected
-        } else if self.tags == TypeTagBits::INTEGER && spec.tags == TypeTagBits::SMALL_I61 {
-            TypeTagBits::SMALL_I61
-        } else if self.tags == TypeTagBits::MAP && spec.tags == TypeTagBits::FLAT_MAP {
-            TypeTagBits::FLAT_MAP
-        } else if self.tags == TypeTagBits::BITSTRING && spec.tags == TypeTagBits::BINARY {
-            TypeTagBits::BINARY
-        } else if self.tags == TypeTagBits::ATOM && spec.tags == TypeTagBits::BOOLEAN {
-            TypeTagBits::BOOLEAN
-        } else {
-            spec.tags
-        };
-        let bounds = self.bounds.intersect(spec.bounds);
+        let mut tags =
+            TypeTagBits(expand_supertype_tags(self.tags) & expand_supertype_tags(spec.tags))
+                .collapse_covered_leaves();
+        if tags == TypeTagBits::NONE {
+            return self;
+        }
+        let mut bounds = self.bounds.intersect(spec.bounds);
+        if bounds.is_empty() {
+            bounds = self.bounds;
+        }
         if tags == TypeTagBits::INTEGER && bounds.fits_i61() {
             tags = TypeTagBits::SMALL_I61;
         }
-        let exact_tuple_arity = self.exact_tuple_arity || spec.exact_tuple_arity;
+        let exact_tuple_arity = self.exact_tuple_arity
+            && spec.exact_tuple_arity
+            && self.min_tuple_arity == spec.min_tuple_arity;
         let min_tuple_arity = self.min_tuple_arity.max(spec.min_tuple_arity);
         let struct_shape_idx = if spec.struct_shape_idx != NO_STRUCT_SHAPE {
             spec.struct_shape_idx
@@ -978,28 +1014,6 @@ struct LazyDbgiSeed {
     pub(super) exports_meta: Box<[(CodeBytes, u32)], OriginAlloc<Code>>,
 }
 
-#[cfg(feature = "loader")]
-impl Clone for LazyDbgiSeed {
-    fn clone(&self) -> Self {
-        Self {
-            mod_atom: self.mod_atom,
-            raw_dbgi: alloc_code_slice(&self.raw_dbgi),
-            sorted_mod_atoms: alloc_code_vec_with(self.sorted_mod_atoms.len(), |i| {
-                (
-                    alloc_code_slice(&self.sorted_mod_atoms[i].0),
-                    self.sorted_mod_atoms[i].1,
-                )
-            }),
-            exports_meta: alloc_code_vec_with(self.exports_meta.len(), |i| {
-                (
-                    alloc_code_slice(&self.exports_meta[i].0),
-                    self.exports_meta[i].1,
-                )
-            }),
-        }
-    }
-}
-
 /// Lazily distilled `CodeModule::type_table` wrapper (`Deref<Target = ModuleTypeTable>`):
 /// - Cold boot (`load_beam_module_with`) eagerly builds only the binary `"Type"` chunk, `"Attr"`
 ///   behaviour/import attributes, optional `"DrmT"` chunk, and (when `"__struct__"` is present)
@@ -1013,7 +1027,8 @@ pub struct LazyTypeTable {
     /// The loader's `"Attr"` result (`Some(true/false)`), or `None` for hand-built modules
     /// whose `"Attr"` list lives in the literal pool.
     pub(super) module_spec_verified: Option<bool>,
-    eager_base: ModuleTypeTable,
+    /// The immutable pre-distillation view, shared with every clone.
+    eager_base: std::sync::Arc<ModuleTypeTable>,
     /// Distillation state shared with every clone, so a clone never observes
     /// the seed taken but the distilled table not yet published.
     distillation: std::sync::Arc<LazyDistillation>,
@@ -1048,7 +1063,7 @@ impl Clone for LazyTypeTable {
             has_declared_behaviours: self.has_declared_behaviours,
             has_explicit_import_specs: self.has_explicit_import_specs,
             module_spec_verified: self.module_spec_verified,
-            eager_base: self.eager_base.clone(),
+            eager_base: std::sync::Arc::clone(&self.eager_base),
             distillation: std::sync::Arc::clone(&self.distillation),
         }
     }
@@ -1072,7 +1087,7 @@ impl LazyTypeTable {
             has_declared_behaviours: false,
             has_explicit_import_specs: false,
             module_spec_verified: None,
-            eager_base: ModuleTypeTable::empty(),
+            eager_base: std::sync::Arc::new(ModuleTypeTable::empty()),
             distillation: std::sync::Arc::new(LazyDistillation {
                 cell: {
                     let c = std::sync::OnceLock::new();
@@ -1097,7 +1112,7 @@ impl LazyTypeTable {
             has_declared_behaviours,
             has_explicit_import_specs,
             module_spec_verified: None,
-            eager_base: ModuleTypeTable::empty(),
+            eager_base: std::sync::Arc::new(ModuleTypeTable::empty()),
             distillation: std::sync::Arc::new(LazyDistillation {
                 cell,
                 #[cfg(feature = "loader")]
@@ -1196,7 +1211,7 @@ impl LazyTypeTable {
                         self.module_spec_verified == Some(true),
                         live_atoms,
                     ),
-                    None => self.eager_base.clone(),
+                    None => (*self.eager_base).clone(),
                 }
             })
         }
@@ -1205,7 +1220,7 @@ impl LazyTypeTable {
             let _ = live_atoms;
             self.distillation
                 .cell
-                .get_or_init(|| self.eager_base.clone())
+                .get_or_init(|| (*self.eager_base).clone())
         }
     }
 
@@ -1219,15 +1234,111 @@ impl LazyTypeTable {
         atoms: &AtomTable,
     ) {
         let _ = self.get_with_atoms(atoms);
-        // Attachment happens at load time, before the module (and any clone of
-        // its table) is shared; a shared completion must not be mutated.
-        let distillation = std::sync::Arc::get_mut(&mut self.distillation)
-            .expect("type table attached after a clone shared its completion");
-        if let Some(tbl_mut) = distillation.cell.get_mut() {
-            tbl_mut.attach_gleam_interface(iface, dep_interfaces, exports_map, atoms);
-            self.has_declared_behaviours = !tbl_mut.declared_behaviours.is_empty();
-            self.has_explicit_import_specs = !tbl_mut.typed_imports.is_empty();
+        if let Some(distillation) = std::sync::Arc::get_mut(&mut self.distillation) {
+            if let Some(tbl_mut) = distillation.cell.get_mut() {
+                tbl_mut.attach_gleam_interface(iface, dep_interfaces, exports_map, atoms);
+                self.has_declared_behaviours = !tbl_mut.declared_behaviours.is_empty();
+                self.has_explicit_import_specs = !tbl_mut.typed_imports.is_empty();
+            }
+            return;
         }
+        // A clone shares this completion, so it cannot be mutated in place:
+        // detach a fresh completion for `self` with the attachment applied.
+        // The clone keeps the un-attached view it already observes.
+        let mut attached = self
+            .distillation
+            .cell
+            .get()
+            .cloned()
+            .expect("distilled by get_with_atoms above");
+        attached.attach_gleam_interface(iface, dep_interfaces, exports_map, atoms);
+        self.has_declared_behaviours = !attached.declared_behaviours.is_empty();
+        self.has_explicit_import_specs = !attached.typed_imports.is_empty();
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(attached);
+        self.distillation = std::sync::Arc::new(LazyDistillation {
+            cell,
+            seed: std::sync::Mutex::new(None),
+        });
+    }
+}
+
+#[cfg(test)]
+mod type_summary_refinement {
+    use super::*;
+
+    /// A compound summary refined by one that names a leaf keeps the leaf's
+    /// membership instead of losing it to the raw-bit intersection.
+    #[test]
+    fn refinement_keeps_a_leaf_membership_inside_a_compound_summary() {
+        let compound = ParamTypeSummary::from_tags(TypeTagBits::ATOM | TypeTagBits::PID);
+        let leaf_named = ParamTypeSummary::from_tags(TypeTagBits::BOOLEAN | TypeTagBits::PID);
+        let refined = compound.refine_with(leaf_named);
+        assert_eq!(refined.tags, TypeTagBits::BOOLEAN | TypeTagBits::PID);
+    }
+
+    /// A supertype summary refined by one of its subtypes stays on the
+    /// subtype instead of widening to the spec.
+    #[test]
+    fn refinement_of_a_supertype_by_its_subtype_stays_on_the_subtype() {
+        let refined = ParamTypeSummary::from_tags(TypeTagBits::BOOLEAN)
+            .refine_with(ParamTypeSummary::from_tags(TypeTagBits::ATOM));
+        assert_eq!(refined.tags, TypeTagBits::BOOLEAN);
+        let refined = ParamTypeSummary::from_tags(TypeTagBits::MAP)
+            .refine_with(ParamTypeSummary::from_tags(TypeTagBits::FLAT_MAP));
+        assert_eq!(refined.tags, TypeTagBits::FLAT_MAP);
+    }
+
+    /// A spec with no semantic overlap with the trusted summary is a
+    /// contradictory narrowing and is discarded whole.
+    #[test]
+    fn refinement_discards_a_contradictory_summary() {
+        let trusted = ParamTypeSummary::from_tags(TypeTagBits::ATOM);
+        let contradictory = ParamTypeSummary::from_tags(TypeTagBits::MAP);
+        let refined = trusted.refine_with(contradictory);
+        assert_eq!(refined.tags, TypeTagBits::ATOM);
+    }
+
+    /// Bounds that exclude each other are a contradictory narrowing: the
+    /// refined summary keeps the trusted bounds and never describes a
+    /// reversed interval.
+    #[test]
+    fn refinement_discards_contradictory_bounds() {
+        let trusted = ParamTypeSummary::with_bounds(TypeTagBits::INTEGER, IntBounds::bounded(0, 2));
+        let contradictory =
+            ParamTypeSummary::with_bounds(TypeTagBits::INTEGER, IntBounds::bounded(4, 6));
+        let refined = trusted.refine_with(contradictory);
+        assert_eq!(refined.bounds, IntBounds::bounded(0, 2));
+        assert_eq!(refined.tags, TypeTagBits::SMALL_I61);
+        assert!(IntBounds::bounded(4, 2).is_empty());
+        let reversed =
+            ParamTypeSummary::with_bounds(TypeTagBits::INTEGER, IntBounds::bounded(4, 2));
+        assert_eq!(
+            reversed.tags,
+            TypeTagBits::INTEGER,
+            "a reversed interval must not claim the small representation"
+        );
+    }
+
+    /// An exact arity refined by a wider minimum is contradictory, so the
+    /// result never claims an exact arity it did not prove.
+    #[test]
+    fn refinement_does_not_invent_an_exact_tuple_arity() {
+        let exact_two = ParamTypeSummary {
+            tags: TypeTagBits::TUPLE,
+            exact_tuple_arity: true,
+            min_tuple_arity: 2,
+            ..ParamTypeSummary::from_tags(TypeTagBits::TUPLE)
+        };
+        let at_least_three = ParamTypeSummary {
+            tags: TypeTagBits::TUPLE,
+            exact_tuple_arity: false,
+            min_tuple_arity: 3,
+            ..ParamTypeSummary::from_tags(TypeTagBits::TUPLE)
+        };
+        let refined = exact_two.refine_with(at_least_three);
+        assert!(!refined.exact_tuple_arity);
+        assert_eq!(refined.min_tuple_arity, 3);
     }
 }
 
@@ -2172,7 +2283,7 @@ mod loader_distill {
             has_declared_behaviours,
             has_explicit_import_specs,
             module_spec_verified: Some(module_spec_verified),
-            eager_base: base_table,
+            eager_base: std::sync::Arc::new(base_table),
             distillation: std::sync::Arc::new(LazyDistillation {
                 cell: std::sync::OnceLock::new(),
                 seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
