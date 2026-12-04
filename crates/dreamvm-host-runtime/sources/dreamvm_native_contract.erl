@@ -58,16 +58,20 @@ gone() ->
 timeout() ->
     Silent = spawn(fun() -> receive {system, _, get_state} -> idle() end end),
     Busy = dreamvm_native:get_state(Silent, 20),
-    %% The reply that comes too late must not reach the caller's mailbox.
+    %% The reply that comes too late must not reach the caller's mailbox:
+    %% wait until the late target has actually sent its reply before
+    %% observing the silence, so the check cannot pass on an unsent reply.
+    Probe = self(),
     Late = spawn(fun() ->
         receive
             {system, From, get_state} ->
                 receive after 100 -> ok end,
-                reply(From, {ok, late})
+                reply(From, {ok, late}),
+                Probe ! late_replied
         end
     end),
     BusyAgain = dreamvm_native:get_state(Late, 10),
-    receive after 200 -> ok end,
+    receive late_replied -> ok after 5000 -> erlang:error(late_reply_not_sent) end,
     Leftover = receive Message -> {leftover, Message} after 0 -> none end,
     check({Busy, BusyAgain, Leftover}, {'$busy', '$busy', none}).
 

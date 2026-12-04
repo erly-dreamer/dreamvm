@@ -251,7 +251,8 @@ b2a(Atom) when is_atom(Atom) -> Atom;
 b2a(L) when is_list(L) -> list_to_atom(L).
 
 %% Restores CLI arguments on a cached Elixir boot snapshot and executes either a cached
-%% `-e` module, compiles/caches a safe `-e` expression, or runs `Elixir.Kernel.CLI:main/1`.
+%% `-e` module, compiles/caches an `-e` expression whose AST passes the cache
+%% eligibility gate (`is_safe_eval_ast/1`), or runs `Elixir.Kernel.CLI:main/1`.
 run_cached_elixir(RawFlags, PlainBins, EvalSpec) ->
     ok = set_proxy_init_args(RawFlags, PlainBins),
     ok = ensure_noshell_stdin(RawFlags),

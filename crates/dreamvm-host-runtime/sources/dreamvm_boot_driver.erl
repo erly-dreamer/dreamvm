@@ -1,19 +1,16 @@
 %% DREAM-shipped boot-script driver, in BEAM.
 %%
-%% Mirrors the role OTP `init.erl::do_boot/2` plays: walk a parsed
-%% boot-script as Erlang code, applying `primLoad`/`kernelProcess`/`apply`
-%% directives in order, with `trap_exit = true` so a linked-process exit
-%% during boot becomes an EXIT message rather than killing the driver.
+%% Mirrors the role OTP `init.erl::do_boot/2` plays: walk a boot-script
+%% as Erlang code, applying its `kernelProcess` and `apply` directives
+%% in order (the script this driver receives carries no `primLoad`
+%% directives; module loading is the embedded host's code path's job),
+%% with `trap_exit = true` so a linked-process exit during boot becomes
+%% an EXIT message rather than killing the driver.
 %%
-%% DREAM's former Rust `BootExecutor` used to walk the script
-%% in Rust and spawn a fresh process per `apply` directive. That
-%% diverged from OTP's "apply inline on do_boot" semantics in two
-%% observable ways: `self()` was different per apply, and `trap_exit`
-%% was `false` in the apply'd MFA. The empirical Phase 3 loop was on
-%% track to surface both as real failures (the moment an apply linked
-%% to anything during boot). The driver here closes both: every
-%% directive runs in *this* process, `self()` is stable across the
-%% whole script, and `trap_exit = true` is set up front.
+%% Every directive runs in *this* process, matching OTP's "apply inline
+%% on do_boot" semantics: `self()` is stable across the whole script, and
+%% `trap_exit = true` is set up front, so an apply that links to anything
+%% during boot is not killed by the link.
 %%
 %% Protocol:
 %%   run(Script) where
@@ -36,12 +33,13 @@
 %%         the raised term, Stack is the OTP-shaped stacktrace list
 %%         (`[{M, F, A, Loc}, ...]`).
 %%
-%% Note: `process_flag(trap_exit, true)` is intentional. A linked
-%% process exiting *normally* is ignored by BEAM regardless of
-%% trap_exit; it matters for abnormal exits propagating during boot
-%% (the OTP do_boot equivalent). With trap_exit on, those become
-%% messages and the driver keeps walking the script -- matching OTP's
-%% behaviour.
+%% Note: `process_flag(trap_exit, true)` is intentional. Without it a
+%% linked process exiting *abnormally* would kill this driver mid-boot;
+%% with it every linked exit -- including a *normal* one -- arrives as
+%% an `{'EXIT', Pid, Reason}` message the driver does not act on, and
+%% boot continues (the OTP do_boot equivalent). That is also why each
+%% started kernel process is unlinked below: a trapping process still
+%% receives `{'EXIT', Driver, normal}` when the driver exits normally.
 -module(dreamvm_boot_driver).
 
 -export([run/1, ensure_application_started/1]).

@@ -226,10 +226,10 @@
 %% `init/1` must return before the cluster-wide `sync_dacs` transaction runs,
 %% or `start_link/0` (and with it the whole boot instruction list) would block
 %% behind a peer's lock.  DREAM has no `kernel_config` to send `{go, _}` --
-%% its sync_nodes barrier is a Rust one -- so the cast itself is the go-ahead
-%% and `handle_cast(init_sync, ...)` runs the transaction directly.  It is the
-%% first message in this process's own mailbox, so nothing else is served
-%% before the cluster sync completes.
+%% its sync_nodes barrier is a Rust one -- so the cast is the go-ahead:
+%% `handle_cast(init_sync, ...)` re-arms the transaction as a self-message
+%% that polls until distribution is up, keeping this process responsive to
+%% other messages in the meantime.
 start_link() ->
     case gen_server:start_link({local, ?DIST_AC}, ?MODULE, [], []) of
         {ok, Pid} ->
@@ -1005,8 +1005,11 @@ flat_nodes(Nodes) when is_list(Nodes) ->
 %%       send_after(Appl#appl.restart_time, {internal_restart_appl, AppName})
 %%     end, lists:reverse(Appls)).
 %%
-%% DREAM: for restart_time = 0, notify AC immediately; for a finite delay,
-%% spawn a send_timeout helper that delivers after the delay.
+%% DREAM: every case schedules the `{internal_restart_appl, Name}` event
+%% through `send_after/2` -- `restart_time = 0` delivers it into this
+%% process's own mailbox at once, and a finite delay spawns a `send_timeout`
+%% helper that delivers after the delay. The `internal_restart_appl` handler
+%% then decides whether to request the start from the AC.
 restart_appls(Appls) ->
     lists:foreach(
         fun(Appl) ->
