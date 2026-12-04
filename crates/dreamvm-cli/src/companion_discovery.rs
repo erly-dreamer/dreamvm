@@ -84,9 +84,10 @@ pub(crate) fn discover_all_bif_module_names(crate_roots: &[PathBuf]) -> BTreeSet
 /// `companion_modules` by scanning `crate_roots` for `#[bif]` / `bif_module!`
 /// declarations.
 ///
-/// Every requested entry in `companion_modules` produces a deterministic
-/// [`CompanionModuleInput`] (with zero exports if no matching `#[bif]` was
-/// found in the scanned Rust sources).
+/// Every requested entry produces a deterministic [`CompanionModuleInput`]
+/// (with zero exports if no matching `#[bif]` was found in the scanned Rust
+/// sources). Normalization skips empty entries and repeated names, so one
+/// entry per distinct nonempty module name is produced.
 pub(crate) fn discover_companion_modules(
     companion_modules: &[String],
     crate_roots: &[PathBuf],

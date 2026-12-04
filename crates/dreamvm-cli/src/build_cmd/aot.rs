@@ -71,12 +71,15 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
         return Ok(None);
     };
 
+    // Name the selected mode in bundle errors, not the plain `aot` flag: the
+    // same preparation runs for `aot`, `aot-only` and `aot-closed`.
+    let codegen_flag = format!("--codegen {}", manifest.build.codegen.as_str());
     let Some(runtime_bundle) = load_materialized_runtime_bundle(
         manifest,
         crate_dir,
         otp_archive_bytes,
         elixir_archive_bytes,
-        "--codegen aot",
+        &codegen_flag,
     )?
     else {
         remove_stale_aot_artifacts(crate_dir)?;
@@ -93,7 +96,11 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
             )
             .then(dreamvm_embedded_bundles::embedded_frozen_atoms_bytes)
             .flatten()
-            .and_then(|bytes| FrozenAtomBase::from_static_bytes(bytes).ok());
+            .map(|bytes| {
+                FrozenAtomBase::from_static_bytes(bytes)
+                    .map_err(|e| format!("embedded frozen atom table does not decode: {e}"))
+            })
+            .transpose()?;
             #[cfg(not(feature = "embedded-otp"))]
             let base_opt: Option<FrozenAtomBase> = None;
             let built = build_bundle_aot_frozen_atoms(&runtime_bundle, base_opt.as_ref())
@@ -171,7 +178,11 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
     )))
 }
 
-/// Removes stale `.dreamvm/aot` objects and `src/aot_modules.rs` when rebuilding with `--codegen jit`.
+/// Retires the generated AOT outputs (`.dreamvm/aot` objects and
+/// `src/aot_modules.rs`) on every build where no AOT artifacts are emitted:
+/// `--codegen jit`, a runtime profile without BEAM stdlib support, the `none`
+/// runtime profile, an AOT-incompatible Rust target, or an empty optional
+/// runtime bundle.
 pub(super) fn remove_stale_aot_artifacts(crate_dir: &Path) -> Result<(), String> {
     super::remove_generated_directory(&crate_dir.join(".dreamvm/aot"))
         .map_err(|e| e.to_string())?;
