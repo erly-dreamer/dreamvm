@@ -222,6 +222,7 @@ async fn closed_event_carries_real_reason() {
 #[tokio::test]
 async fn reply_wins_over_simultaneous_close() {
     use dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter;
+    use erly_dist::tokio::rpc::ClosedReason;
 
     // replies_then_drop: the call's reply is delivered, then the next poll
     // emits Closed. The reply must win.
@@ -236,7 +237,9 @@ async fn reply_wins_over_simultaneous_close() {
     send.expect("issue ok");
 
     // Step: poll synthesises the reply; on_event resolves + fires the waker.
-    // The Closed the mock emits on the *next* poll never reaches this waker.
+    // The Closed the mock emits on the *next* poll never reaches this waker
+    // (it was removed on dispatch), and that next step must surface the
+    // close cleanly.
     let r1 = driver.step().await;
     assert!(matches!(r1, StepResult::Continue), "step: {r1:?}");
 
@@ -244,6 +247,19 @@ async fn reply_wins_over_simultaneous_close() {
     assert!(
         matches!(outcome, CallOutcome::Reply(erly_dist::rpc::Status::Ready(ref t)) if t == &reply),
         "reply should win over the subsequent close: {outcome:?}"
+    );
+
+    // The close the mock emits after the script is exhausted surfaces on the
+    // next step, without disturbing the already-resolved waker.
+    let r2 = driver.step().await;
+    assert!(
+        matches!(
+            r2,
+            StepResult::Closed {
+                reason: ClosedReason::ConnectionClosed
+            }
+        ),
+        "the follow-up close must surface as StepResult::Closed, got {r2:?}"
     );
 }
 

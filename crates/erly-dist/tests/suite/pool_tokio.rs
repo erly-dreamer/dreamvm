@@ -2296,19 +2296,20 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
 
     pool.shutdown().await;
 
-    // Collect events from the broadcast stream with a short bound.
-    let mut disconnect_events = Vec::new();
+    // Collect events from the broadcast stream with a short bound, keeping
+    // each event's peer so the terminal identities can be compared with the
+    // peers that were up.
+    let mut down_nodes = Vec::new();
     let collect = tokio::time::timeout(Duration::from_millis(200), async {
         while let Some(ev) = events.next().await {
-            if matches!(
-                ev,
-                PoolEvent::PeerDown {
-                    reason: PeerDownReason::Disconnect,
-                    ..
-                }
-            ) {
-                disconnect_events.push(ev);
-                if disconnect_events.len() == 2 {
+            if let PoolEvent::PeerDown {
+                reason: PeerDownReason::Disconnect,
+                node,
+                ..
+            } = ev
+            {
+                down_nodes.push(node);
+                if down_nodes.len() == 2 {
                     break;
                 }
             }
@@ -2318,9 +2319,19 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
     let _ = collect;
 
     assert_eq!(
-        disconnect_events.len(),
+        down_nodes.len(),
         2,
-        "expected 2 PeerDown(Disconnect) events from shutdown; got: {disconnect_events:?}"
+        "expected 2 PeerDown(Disconnect) events from shutdown; got: {down_nodes:?}"
+    );
+    // Both disconnects must be for the peers that were up, not duplicates
+    // for one of them.
+    let mut down = down_nodes.clone();
+    down.sort();
+    let mut expected = vec![n1.clone(), n2.clone()];
+    expected.sort();
+    assert_eq!(
+        down, expected,
+        "shutdown must disconnect each up peer exactly once; got: {down_nodes:?}"
     );
 }
 
@@ -2362,12 +2373,10 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
     let node = test_node("backoff-exp@localhost");
     pool.add_peer(node.clone()).await;
 
-    // Collect ReconnectAttempt events with their timestamps. We use event
-    // timestamps (from `at` fields) and the attempt numbers to verify the
-    // delay grows geometrically. We collect the times when each
-    // ReconnectAttempt event fires (as a proxy for when the delay expired)
-    // and check that attempt 2 fires at least 2x longer after attempt 1
-    // than attempt 1 fired after peer registration.
+    // Collect ReconnectAttempt events with their timestamps. Event
+    // timestamps publish at or after each scheduled delay expires, so the
+    // inter-attempt gaps lower-bound the scheduled delays; the assertion
+    // below checks those gaps against the geometric schedule.
     let mut attempt_times: Vec<(u32, Instant)> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
 
@@ -2399,10 +2408,11 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
         );
     }
 
-    // Verify the gap between attempt 1 and attempt 2 is at least as large
-    // as the initial delay (50ms). The exponential formula with no jitter and
-    // multiplier=2 gives attempt 1 -> 50ms, attempt 2 -> 100ms. We only check
-    // the lower bound here to avoid flakiness from scheduling jitter.
+    // Verify the geometric lower bounds. With no jitter and multiplier=2 the
+    // scheduled delays are attempt 1 -> 50ms, attempt 2 -> 100ms, attempt 3
+    // -> 200ms; the attempt timestamps publish at or after each delay
+    // expires, so each inter-attempt gap is at least the scheduled delay
+    // (upper bounds are scheduling-dependent and not asserted).
     if attempt_times.len() >= 2 {
         let gap = attempt_times[1]
             .1
@@ -2412,6 +2422,16 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
             "gap between attempts 1 and 2 ({gap:?}) must be >= initial delay ({initial:?})"
         );
     }
+    if attempt_times.len() >= 3 {
+        let gap = attempt_times[2]
+            .1
+            .saturating_duration_since(attempt_times[1].1);
+        assert!(
+            gap >= initial * 2,
+            "gap between attempts 2 and 3 ({gap:?}) must be >= 2x initial delay ({:?})",
+            initial * 2
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2419,9 +2439,10 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
 // ---------------------------------------------------------------------------
 
 /// Two pools built with the same `jitter_seed` must produce identical
-/// inter-attempt delays (the seed governs the PRNG, so both runs draw the
-/// same sequence). This exercises the `jitter_seed` field and its effect
-/// on `sample_jitter_rand`.
+/// attempt sequences (the seed governs the PRNG, so both runs draw the
+/// same jitter values). This exercises the `jitter_seed` field's effect
+/// on `sample_jitter` end to end; the sampled values themselves are
+/// pinned by `sample_jitter`'s unit tests.
 #[tokio::test]
 async fn jitter_seed_produces_reproducible_delays() {
     use std::time::Instant;
@@ -2469,6 +2490,9 @@ async fn jitter_seed_produces_reproducible_delays() {
     // We don't compare absolute timestamps (which vary by scheduling), but
     // we DO assert that the attempt sequence is identical, which is what the
     // seed discipline guarantees (same jitter factor -> same delay sequence).
+    // The per-attempt delay values themselves are pinned at the sampler
+    // level in `pool::types` (`sample_jitter`) unit tests; this fixture pins
+    // the pool event-stream determinism end to end.
     let run_a = collect_attempt_times(42).await;
     let run_b = collect_attempt_times(42).await;
 
@@ -2484,15 +2508,6 @@ async fn jitter_seed_produces_reproducible_delays() {
         attempts_a, attempts_b,
         "seeded jitter must produce the same attempt sequence across two runs"
     );
-
-    // A run with a DIFFERENT seed must NOT be identical (different jitter ->
-    // different delays -> potentially different number of attempts observed in
-    // the same wall-clock window). We relax this to: at minimum the seeds
-    // should produce different-looking jitter values, not necessarily
-    // different attempt counts in a short window. Structural test: same seed
-    // -> same count; that is the load-bearing assertion.
-    let run_c = collect_attempt_times(99).await;
-    let _ = run_c; // Different seed; not asserting equality.
 }
 
 // ---------------------------------------------------------------------------

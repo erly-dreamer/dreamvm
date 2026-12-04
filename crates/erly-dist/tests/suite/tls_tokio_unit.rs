@@ -336,11 +336,19 @@ async fn connect_and_accept_with_tick_intensity(
         dynamic_name_admission: None,
     };
 
-    let client_conn = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
-        .await
-        .expect("connect_at");
+    let client_result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).await;
 
-    let server_conn = server_handle.await.expect("server task panicked");
+    // Resolve the accept task on both setup outcomes: a client failure must
+    // not detach the spawned accept half. The wait is bounded so a client
+    // failure that leaves nothing to accept cannot hang the helper; the
+    // client result is carried into the panic message for diagnosis.
+    let server_conn = match tokio::time::timeout(Duration::from_secs(10), server_handle).await {
+        Ok(joined) => joined.expect("server task panicked"),
+        Err(_elapsed) => {
+            panic!("accept task did not settle within 10 s; client result: {client_result:?}")
+        }
+    };
+    let client_conn = client_result.expect("connect_at");
 
     (client_conn, server_conn)
 }
@@ -984,12 +992,16 @@ async fn listener_advertises_pre_accept_final_creation() {
 }
 
 // ---------------------------------------------------------------------------
-// enqueue_tick respects the write-buffer cap, on the same predicate as
-// enqueue_message
+// health_check's tick respects the write-buffer cap, on the same
+// pre-append predicate as enqueue_message
 // ---------------------------------------------------------------------------
 
+/// A full write buffer must refuse the auxiliary `health_check` tick with
+/// the typed watermark error, reporting the actually-queued extent rather
+/// than a post-append projection. (The periodic in-`poll` tick path never
+/// reaches the watermark: its `should_send_tick` requires an empty buffer.)
 #[tokio::test]
-async fn enqueue_tick_rejected_when_buffer_full() {
+async fn health_check_rejected_when_buffer_full() {
     use erly_dist::DistMessage;
     use erly_etf::Term;
     use erly_symbols::{Atom, Pid};
@@ -1073,13 +1085,18 @@ async fn enqueue_tick_rejected_when_buffer_full() {
         client_conn.pending_write_bytes()
     );
 
-    // With the queue at or above the cap, the tick is refused, and the
-    // reported count is what is actually queued rather than a post-append
-    // projection.
+    // With the queue at or above the cap, the auxiliary health-check tick is
+    // refused, the queue is unchanged by the refused probe, and the reported
+    // count is what is actually queued rather than a post-append projection.
+    let queued_before = client_conn.pending_write_bytes();
     let result = client_conn.health_check().await;
     let Err(TlsDistTokioError::WriteBufferFull { pending_bytes }) = result else {
         panic!("expected WriteBufferFull, got {result:?}");
     };
+    assert_eq!(
+        pending_bytes, queued_before,
+        "the refused probe must not change the queue extent"
+    );
     assert_eq!(
         pending_bytes,
         client_conn.pending_write_bytes(),
@@ -1132,16 +1149,19 @@ async fn health_check_does_not_lose_application_messages() {
     // Must NOT read or discard the RegSend that is waiting.
     client_conn.health_check().await.expect("health_check");
 
-    // The RegSend must still surface from the next poll.
+    // The RegSend must still surface from the next poll, byte-identical:
+    // same destination and payload the server sent.
     let events = client_conn.poll().await.expect("poll after health_check");
     assert!(
         events.iter().any(|e| matches!(
             e,
             erly_dist::DistEvent::Message(msg) if matches!(
-                msg.as_ref(), DistMessage::RegSend { .. }
+                msg.as_ref(), DistMessage::RegSend { to_name, message, .. }
+                    if to_name.as_str() == "test_target"
+                        && *message == Term::Atom(Atom::from_latin1(b"hello").expect("valid atom"))
             )
         )),
-        "RegSend was lost by health_check; events: {events:?}"
+        "the original RegSend was lost or altered by health_check; events: {events:?}"
     );
 }
 
@@ -1816,10 +1836,12 @@ async fn dynamic_peer_name_rejected_without_assigner() {
         "acceptor must return DynamicPeerNameNotAllowed; got {server_result:?}"
     );
 
-    // Initiator sees a PeerStatusNotAllowed (the not_allowed frame we sent).
+    // Initiator sees a PeerStatusNotAllowed (the not_allowed frame we sent),
+    // surfaced through the typed protocol-error close mapping.
+    let client_err = client_result.expect_err("initiator must fail when assigner rejects; got Ok");
     assert!(
-        client_result.is_err(),
-        "initiator must fail when assigner rejects; got Ok"
+        matches!(client_err, TlsDistTokioError::PeerStatusNotAllowed),
+        "initiator must see PeerStatusNotAllowed; got {client_err:?}"
     );
 }
 

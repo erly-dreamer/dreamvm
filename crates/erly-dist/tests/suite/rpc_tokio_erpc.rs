@@ -373,8 +373,13 @@ async fn drive_loop_issue_erpc_call_spawn_not_negotiated_fires_waker() {
     );
 }
 
+/// The SpawnRequest the client sends carries the requested MFA. The
+/// comparison scope is module / function / arity against a locally-encoded
+/// expectation built through the same `Rpc::erpc_call` builder; the full
+/// wire shape (control tuple, options, token, alias) is pinned separately
+/// by the recorded RPC differential oracle (`rpc_oracle.rs`).
 #[tokio::test]
-async fn erpc_call_sent_message_matches_codec_direct() {
+async fn erpc_call_sent_message_carries_requested_mfa() {
     let mut rpc_direct = rpc_with_spawn();
     let (_expected_id, expected_msg) = rpc_direct
         .erpc_call(atom("erlang"), atom("node"), vec![])

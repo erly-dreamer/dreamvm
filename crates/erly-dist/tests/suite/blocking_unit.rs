@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use erly_dist::blocking::connect_at;
 use erly_dist::blocking::{
@@ -835,12 +835,10 @@ fn close_flushes_pending_writes() {
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Force bytes into the write buffer without flushing by setting an
-    // extremely short write timeout so the non-blocking flush in `send`
-    // almost certainly stalls. We then call close() to flush.
-    //
-    // Simpler approach: just verify close() doesn't panic and the harness
-    // received something.
+    // Smoke check: `send` flushed the frame (or left it queued) and `close`
+    // must drain whatever is still queued, so the harness receives the whole
+    // message. The queued-at-close drain with an explicitly non-reading peer
+    // is pinned by `write_buffer_full` above.
     use erly_etf::Term;
     use erly_symbols::{Atom, Pid};
 
@@ -898,10 +896,23 @@ fn drop_after_peer_closed_does_not_panic() {
         ..Default::default()
     };
 
-    let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
+    let mut conn =
+        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Give the harness a moment to close its side.
-    thread::sleep(Duration::from_millis(50));
+    // Wait until the connection has observed the peer's FIN, so the drop
+    // below really happens after the peer closed; a fixed sleep races the
+    // harness closure under load.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = conn.poll(Duration::from_millis(50)).expect("poll");
+        if events.iter().any(|e| matches!(e, DistEvent::Closed { .. })) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "peer EOF never surfaced before the drop"
+        );
+    }
 
     // Dropping conn should not panic even though the peer already closed.
     drop(conn);
@@ -945,7 +956,12 @@ fn peer_eof_surfaces_connection_closed() {
 // Tests for DistBlockingError variants not covered above.
 // ---------------------------------------------------------------------------
 
-/// Timeout { stage: Connect } when the TCP connect hangs.
+/// Connect-stage failure when the TCP connect cannot complete.
+///
+/// TEST-NET-1 (RFC 5737) is non-routable, so the connect normally hangs
+/// into `Timeout { stage: Connect }`; a sandboxed network that refuses or
+/// unroutes the attempt earlier surfaces as `Connect`. The test pins a
+/// connect-stage failure, not the specific error shape.
 #[test]
 fn error_connect_timeout() {
     // Use a non-routable IP with a short timeout so it reliably times out.
@@ -974,8 +990,10 @@ fn error_connect_timeout() {
 #[test]
 fn error_handshake_read_timeout() {
     // Harness accepts the connection, drains send_name, then sleeps without
-    // sending status -- the consumer's handshake-read fires HandshakeRead
-    // before connect_timeout elapses.
+    // sending status. The handshake-read stage derives its deadline from
+    // `connect_timeout` here (see `run_handshake`), so the 100 ms budget
+    // surfaces as Timeout { stage: HandshakeRead } -- the test pins the
+    // typed outcome of that single stage, not a whole-handshake budget.
     let (addr, _handle) = spawn_harness(|mut stream| {
         let mut len_buf = [0u8; 2];
         stream.read_exact(&mut len_buf).expect("read len");
@@ -1025,6 +1043,28 @@ fn error_invalid_tick_config() {
     };
     let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
         .expect_err("should fail with InvalidTickConfig");
+    assert!(
+        matches!(err, DistBlockingError::InvalidTickConfig { .. }),
+        "expected InvalidTickConfig, got: {err}"
+    );
+}
+
+/// InvalidTickConfig when `max_pending_writes_bytes` is zero: a zero
+/// watermark refuses every outbound send, so the validators reject it
+/// before dialing.
+#[test]
+fn error_zero_write_watermark_config() {
+    let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
+    let opts = ConnectOptions {
+        address: Some(addr.ip()),
+        tick: TickConfig {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
+        .expect_err("a zero write watermark must fail with InvalidTickConfig");
     assert!(
         matches!(err, DistBlockingError::InvalidTickConfig { .. }),
         "expected InvalidTickConfig, got: {err}"
@@ -1097,7 +1137,7 @@ fn error_sub_millisecond_tick_interval_config_on_bind() {
     );
 }
 
-/// WriteBufferFull Display and Error impls.
+/// WriteBufferFull Display formatting includes the pending byte count.
 #[test]
 fn error_write_buffer_full_display() {
     let err = DistBlockingError::WriteBufferFull { pending_bytes: 42 };
@@ -1253,7 +1293,8 @@ fn send_blocking_timeout_when_peer_never_reads() {
 /// Lifecycle events include `HandshakeComplete` after a successful connect.
 ///
 /// `HandshakeBegin` and `HandshakeComplete` are emitted immediately after
-/// `connect` returns, before any `poll`. Verify their presence and order.
+/// `connect` returns, before any `poll`. Verify their presence and
+/// first-occurrence order.
 #[test]
 fn lifecycle_handshake_events_present_after_connect() {
     let (addr, _handle) = spawn_success_harness();
@@ -1299,7 +1340,8 @@ fn lifecycle_tick_events() {
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Poll for twice the tick interval (tick_interval = 50ms with fast opts).
+    // Poll well past a tick interval (tick_interval = 50 ms with fast opts)
+    // so at least one tick fires and drains.
     let _ = conn.poll(Duration::from_millis(200));
 
     let events = conn.lifecycle_events();
