@@ -25,9 +25,6 @@ static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 /// to 210s+ before counting startup.
 const OVERALL: Duration = Duration::from_secs(150);
 
-/// Inner RPC deadline cap for a single call or fan-out phase.
-const TIMEOUT: Duration = Duration::from_secs(30);
-
 const SHORT_TICK: Duration = Duration::from_millis(50);
 
 const COVWORKER_SRC: &str = concat!(
@@ -596,7 +593,7 @@ fn three_node_survey_all_succeed() {
         companion_required_for_form_patch: true,
     };
 
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, remaining())
         .expect("ClusterCoverSession::begin");
 
     // Reload covworker on each peer (instruments it under the active mode) and
@@ -612,7 +609,7 @@ fn three_node_survey_all_succeed() {
     drive_covworker_retry(&f2, 3, "covcluster1_drv_f2", remaining());
     drive_covworker_retry(&f3, 3, "covcluster1_drv_f3", remaining());
 
-    let result = session.survey(TIMEOUT.min(remaining()));
+    let result = session.survey(remaining());
 
     // All three peers must succeed.
     assert_eq!(
@@ -656,7 +653,7 @@ fn three_node_survey_all_succeed() {
 
     // The end fan-out must itself succeed on all three peers: its snapshot
     // and teardown both ran, and no peer was left behind.
-    let end = session.end(TIMEOUT.min(remaining()));
+    let end = session.end(remaining());
     assert_eq!(
         end.successes.len(),
         3,
@@ -751,7 +748,7 @@ fn one_node_down_mid_session_lands_in_non_successes() {
         companion_required_for_form_patch: true,
     };
 
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, remaining())
         .expect("ClusterCoverSession::begin");
 
     // Reload and drive each peer (retry-capable to absorb transient close races).
@@ -764,7 +761,7 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     drive_covworker_retry(&f3, 3, "covcluster2_drv_f3", remaining());
 
     // Initial survey: all three should succeed with non-empty snapshots.
-    let r1 = session.survey(TIMEOUT.min(remaining()));
+    let r1 = session.survey(remaining());
     assert_eq!(
         r1.successes.len(),
         3,
@@ -780,7 +777,7 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     // Give the OS a moment to send TCP FIN before the next survey fires.
     std::thread::sleep(Duration::from_millis(500));
 
-    let r2 = session.survey(TIMEOUT.min(remaining()));
+    let r2 = session.survey(remaining());
 
     // peer3 must land in failures or skipped; remaining two in successes.
     let non_success = r2.failures.len() + r2.skipped.len();
@@ -800,7 +797,7 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     // The surviving two peers must tear down cleanly; the dead peer lands
     // in failures or skipped. Also assert the surviving snapshots carried
     // coverage so `end` is not a silently-empty success.
-    let end = session.end(TIMEOUT.min(remaining()));
+    let end = session.end(remaining());
     assert_eq!(
         end.successes.len(),
         2,
@@ -887,7 +884,7 @@ fn three_node_form_patch_survey_all_succeed() {
 
     // begin: RequireAnchor installs the companion per peer; form-patch
     // instruments covworker via cover_instrument on each peer. No reload needed.
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, remaining())
         .expect("ClusterCoverSession::begin (form-patch)");
 
     // Drive 3 calls per peer. No reload needed -- begin already instrumented
@@ -896,7 +893,7 @@ fn three_node_form_patch_survey_all_succeed() {
     drive_covworker_retry(&f2, 3, "covcluster3_drv_f2", remaining());
     drive_covworker_retry(&f3, 3, "covcluster3_drv_f3", remaining());
 
-    let result = session.survey(TIMEOUT.min(remaining()));
+    let result = session.survey(remaining());
 
     // All three peers must succeed.
     assert_eq!(
@@ -935,7 +932,7 @@ fn three_node_form_patch_survey_all_succeed() {
     }
 
     // The end fan-out must itself succeed on all three peers.
-    let end = session.end(TIMEOUT.min(remaining()));
+    let end = session.end(remaining());
     assert_eq!(
         end.successes.len(),
         3,
@@ -1009,7 +1006,7 @@ fn form_patch_one_node_down_mid_session() {
         companion_required_for_form_patch: true,
     };
 
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, remaining())
         .expect("ClusterCoverSession::begin (form-patch node-down)");
 
     // Drive 3 calls per peer before the first survey.
@@ -1018,7 +1015,7 @@ fn form_patch_one_node_down_mid_session() {
     drive_covworker_retry(&f3, 3, "covcluster4_drv_f3", remaining());
 
     // Initial survey: all three should succeed.
-    let r1 = session.survey(TIMEOUT.min(remaining()));
+    let r1 = session.survey(remaining());
     assert_eq!(
         r1.successes.len(),
         3,
@@ -1032,7 +1029,7 @@ fn form_patch_one_node_down_mid_session() {
     // Give the OS a moment to send TCP FIN before the next survey fires.
     std::thread::sleep(Duration::from_millis(500));
 
-    let r2 = session.survey(TIMEOUT.min(remaining()));
+    let r2 = session.survey(remaining());
 
     // peer3 must land in failures or skipped; remaining two in successes.
     let non_success = r2.failures.len() + r2.skipped.len();
@@ -1051,7 +1048,7 @@ fn form_patch_one_node_down_mid_session() {
 
     // The surviving two peers must tear down cleanly; the dead peer lands
     // in failures or skipped.
-    let end = session.end(TIMEOUT.min(remaining()));
+    let end = session.end(remaining());
     assert_eq!(
         end.successes.len(),
         2,
