@@ -4,7 +4,9 @@ use dreamvm_test_support::otp_harness::mock::{atom_term, charlist, mock_rpc, ok_
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_etf::{Term, TermDescription};
-use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, CompanionError};
+use erly_inspect::anchor::tokio::{
+    AnchorTokioClientError, AsyncAnchorClient, ClosedReason, CompanionError, Status,
+};
 use erly_symbols::{Atom, NodeName, Pid};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -33,7 +35,8 @@ fn badrpc_undef() -> Term {
     ])
 }
 
-/// Install sequence replies with companion already loaded + custom final reply.
+/// The three install-sequence replies for the companion-already-loaded
+/// path; callers append their own subsequent replies.
 fn prelude_installed(anchor_pid: Pid) -> Vec<Term> {
     vec![
         charlist("27"),
@@ -68,10 +71,16 @@ async fn installed_client(extra_replies: Vec<Term>) -> AsyncAnchorClient<MockAsy
 async fn ping_badrpc_variant() {
     let mut client = installed_client(vec![badrpc(atom_term("nodedown"))]).await;
     let err = client.ping(TIMEOUT).await.expect_err("expected BadRpc");
-    assert!(
-        matches!(err, AnchorTokioClientError::BadRpc { call, .. } if call == "erly_companion:ping_anchor"),
-        "expected BadRpc for ping, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erly_companion:ping_anchor");
+            assert!(
+                matches!(&*reason, Term::Atom(a) if a.as_str() == "nodedown"),
+                "BadRpc must retain the supplied reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc for ping, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -81,10 +90,16 @@ async fn update_badrpc_variant() {
         .update(vec![], TIMEOUT)
         .await
         .expect_err("expected BadRpc");
-    assert!(
-        matches!(err, AnchorTokioClientError::BadRpc { call, .. } if call == "erly_companion:update_anchor"),
-        "expected BadRpc for update, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erly_companion:update_anchor");
+            assert!(
+                matches!(&*reason, Term::Atom(a) if a.as_str() == "nodedown"),
+                "BadRpc must retain the supplied reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc for update, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -94,20 +109,32 @@ async fn cleanup_now_badrpc_variant() {
         .cleanup_now(CLEANUP_TIMEOUT)
         .await
         .expect_err("expected BadRpc");
-    assert!(
-        matches!(err, AnchorTokioClientError::BadRpc { call, .. } if call == "erly_companion:cleanup_anchor"),
-        "expected BadRpc for cleanup_now, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erly_companion:cleanup_anchor");
+            assert!(
+                matches!(&*reason, Term::Atom(a) if a.as_str() == "nodedown"),
+                "BadRpc must retain the supplied reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc for cleanup_now, got {other:?}"),
+    }
 }
 
 #[tokio::test]
 async fn dismiss_badrpc_variant() {
     let client = installed_client(vec![badrpc(atom_term("nodedown"))]).await;
     let err = client.dismiss(TIMEOUT).await.expect_err("expected BadRpc");
-    assert!(
-        matches!(err, AnchorTokioClientError::BadRpc { call, .. } if call == "erly_companion:dismiss_anchor"),
-        "expected BadRpc for dismiss, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "erly_companion:dismiss_anchor");
+            assert!(
+                matches!(&*reason, Term::Atom(a) if a.as_str() == "nodedown"),
+                "BadRpc must retain the supplied reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected BadRpc for dismiss, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -130,13 +157,15 @@ async fn install_companion_load_failed() {
         .await
         .expect_err("expected CompanionLoadFailed");
 
-    assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(CompanionError::CompanionLoadFailed { .. })
-        ),
-        "expected CompanionLoadFailed, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::Companion(CompanionError::CompanionLoadFailed { reason }) => {
+            assert!(
+                matches!(&reason, Term::Atom(a) if a.as_str() == "bad_module"),
+                "CompanionLoadFailed must retain the peer's reason, got {reason:?}"
+            );
+        }
+        other => panic!("expected CompanionLoadFailed, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -152,13 +181,21 @@ async fn install_peer_otp_unsupported() {
         .await
         .expect_err("expected PeerOtpUnsupported");
 
-    assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(CompanionError::PeerOtpUnsupported { .. })
-        ),
-        "expected PeerOtpUnsupported, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::Companion(CompanionError::PeerOtpUnsupported { saw, range }) => {
+            assert_eq!(saw, 999);
+            let beams = erly_beam::companion::all();
+            let expected = (
+                beams.iter().map(|b| b.otp_major).min().unwrap_or(0),
+                beams.iter().map(|b| b.otp_major).max().unwrap_or(0),
+            );
+            assert_eq!(
+                range, expected,
+                "PeerOtpUnsupported must carry the bundled companion matrix"
+            );
+        }
+        other => panic!("expected PeerOtpUnsupported, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -257,6 +294,15 @@ async fn cleanup_now_action_failures_surface_cleanup_failed() {
     match err {
         AnchorTokioClientError::Companion(CompanionError::CleanupFailed { failures }) => {
             assert_eq!(failures.len(), 1);
+            assert!(
+                matches!(&failures[0].action, Term::Atom(a) if a.as_str() == "stop_tracer"),
+                "expected stop_tracer as the failing action"
+            );
+            assert!(
+                matches!(&failures[0].reason, Term::Atom(a) if a.as_str() == "notsup"),
+                "the failure entry must retain the peer's reason, got {:?}",
+                failures[0].reason
+            );
         }
         other => panic!("expected CleanupFailed, got {other:?}"),
     }
@@ -307,8 +353,25 @@ async fn install_node_down_pre_install_surfaces_error() {
     // wakers with `Status::Unknown`, surfacing as `NodeDown` (not `Adapter`).
     // The lifecycle test `install_adapter_error_surfaces_as_node_down_not_adapter`
     // documents this unification in the async tier.
-    assert!(
-        matches!(err, AnchorTokioClientError::NodeDown { .. }),
-        "expected NodeDown (drive loop converts adapter send errors to Closed), got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::NodeDown {
+            call,
+            status,
+            reason,
+        } => {
+            assert_eq!(call, "erlang:system_info(otp_release)");
+            assert_eq!(
+                *status,
+                Status::Unknown,
+                "the pending call must be recorded Unknown at closure"
+            );
+            assert!(
+                matches!(reason, ClosedReason::ConnectionClosed),
+                "a failing adapter resolves to ConnectionClosed, got {reason:?}"
+            );
+        }
+        other => panic!(
+            "expected NodeDown (drive loop converts adapter send errors to Closed), got {other:?}"
+        ),
+    }
 }

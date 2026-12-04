@@ -4,13 +4,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::mock::{
-    atom_term, charlist, extract_alias, mock_rpc, ok_reply,
+    atom_term, charlist, extract_alias, mock_rpc, ok_reply, proper_list,
 };
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
 use erly_dist::{AsyncAdapter, DistEvent, DistMessage, EnqueueError};
 use erly_etf::Term;
-use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, CleanupAction};
+use erly_inspect::anchor::tokio::{
+    AnchorTokioClientError, AsyncAnchorClient, CleanupAction, ClosedReason, Status,
+};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
@@ -350,7 +352,9 @@ async fn cleanup_now_short_timeout_is_rejected() {
 // Dismiss
 // ---------------------------------------------------------------------------
 
-/// Happy path: install -> dismiss (anchor exits without running actions).
+/// Happy path mock: install -> dismiss. The scripted `ok` reply surfaces
+/// as a local dismissal success; the peer-side process exit is not
+/// observed by this fixture.
 #[tokio::test]
 async fn dismiss_after_install() {
     let pid = make_pid();
@@ -367,10 +371,9 @@ async fn dismiss_after_install() {
 // Lifecycle-before-install panic
 // ---------------------------------------------------------------------------
 
-/// Calling `ping` before `install` panics with the documented precondition
-/// message. All lifecycle methods (`ping`, `update`, `cleanup_now`, `dismiss`)
-/// go through the same `require_anchor_pid` helper, so this test covers the
-/// shared path.
+/// Calling a lifecycle method before `install` panics with the
+/// documented precondition message. Each entry names itself in the
+/// panic, so each lifecycle entry gets its own assertion.
 #[tokio::test]
 #[should_panic(expected = "AsyncAnchorClient::ping called before install")]
 async fn ping_before_install_panics() {
@@ -379,6 +382,33 @@ async fn ping_before_install_panics() {
         AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     // Should panic: no install called yet.
     client.ping(TIMEOUT).await.ok();
+}
+
+#[tokio::test]
+#[should_panic(expected = "AsyncAnchorClient::update called before install")]
+async fn update_before_install_panics() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let mut client: AsyncAnchorClient<MockAsyncAdapter> =
+        AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.update(vec![], TIMEOUT).await.ok();
+}
+
+#[tokio::test]
+#[should_panic(expected = "AsyncAnchorClient::cleanup_now called before install")]
+async fn cleanup_now_before_install_panics() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let client: AsyncAnchorClient<MockAsyncAdapter> =
+        AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.cleanup_now(CLEANUP_TIMEOUT).await.ok();
+}
+
+#[tokio::test]
+#[should_panic(expected = "AsyncAnchorClient::dismiss called before install")]
+async fn dismiss_before_install_panics() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let client: AsyncAnchorClient<MockAsyncAdapter> =
+        AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    client.dismiss(TIMEOUT).await.ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -413,10 +443,23 @@ async fn install_adapter_error_surfaces_as_node_down_not_adapter() {
     // In the async tier, adapter errors ARE NodeDown -- the drive loop
     // unifies them. This is documented in error.rs AnchorTokioClientError::Adapter
     // and in the install() mid-install-zone comment in client.rs.
-    assert!(
-        matches!(err, AnchorTokioClientError::NodeDown { .. }),
-        "adapter failure (via drive loop Closed path) should surface as NodeDown, got {err:?}"
-    );
+    match err {
+        AnchorTokioClientError::NodeDown {
+            call,
+            status,
+            reason,
+        } => {
+            assert_eq!(call, "erlang:system_info(otp_release)");
+            assert_eq!(*status, Status::Unknown);
+            assert!(
+                matches!(reason, ClosedReason::ConnectionClosed),
+                "a failing adapter resolves to ConnectionClosed, got {reason:?}"
+            );
+        }
+        other => panic!(
+            "adapter failure (via drive loop Closed path) should surface as NodeDown, got {other:?}"
+        ),
+    }
 }
 
 /// Adapter that delivers the scripted replies, then panics from `poll`
@@ -440,6 +483,36 @@ impl std::fmt::Display for PanicAdapterError {
     }
 }
 impl std::error::Error for PanicAdapterError {}
+
+/// Extract the `rex` request's `(module, function, args)` from a
+/// recorded envelope.
+fn extract_call_args(msg: &DistMessage) -> (String, String, Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 4);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
+}
 
 fn is_install_anchor_send(msg: &DistMessage) -> bool {
     let DistMessage::RegSend { message, .. } = msg else {
@@ -608,7 +681,7 @@ async fn full_happy_path_install_ping_update_cleanup_now() {
         // install (already loaded)
         charlist("27"),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        ok_reply(Term::Pid(pid)),
+        ok_reply(Term::Pid(pid.clone())),
         // ping
         atom_term("pong"),
         // update
@@ -616,7 +689,7 @@ async fn full_happy_path_install_ping_update_cleanup_now() {
         // cleanup_now
         atom_term("ok"),
     ];
-    let (mut client, _sent) = build_with_replies(replies);
+    let (mut client, sent) = build_with_replies(replies);
     let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
 
     client
@@ -626,6 +699,47 @@ async fn full_happy_path_install_ping_update_cleanup_now() {
     client.ping(TIMEOUT).await.unwrap();
     client.update(vec![], TIMEOUT).await.unwrap();
     client.cleanup_now(CLEANUP_TIMEOUT).await.unwrap();
+
+    // The full lifecycle moved action ownership across the six verbs in
+    // order: system_info, version, install_anchor, ping_anchor,
+    // update_anchor, cleanup_anchor.
+    let messages = sent.lock().unwrap();
+    let expected = [
+        ("erlang", "system_info"),
+        ("erly_companion", "version"),
+        ("erly_companion", "install_anchor"),
+        ("erly_companion", "ping_anchor"),
+        ("erly_companion", "update_anchor"),
+        ("erly_companion", "cleanup_anchor"),
+    ];
+    assert_eq!(messages.len(), expected.len());
+    for (msg, (m, f)) in messages.iter().zip(expected) {
+        assert_eq!(extract_call_mf(msg), (m.to_string(), f.to_string()));
+    }
+
+    // The action lists and pid arguments travelled with the calls: the
+    // install registered StopTracer under the local node atom, ping and
+    // update addressed the anchor pid, update replaced the list with an
+    // empty one (acknowledged, so the cleanup count drops to zero), and
+    // cleanup addressed the same pid with that count.
+    let install_args = [
+        Term::Atom(Atom::known("erly@127.0.0.1")),
+        proper_list(vec![Term::Atom(Atom::known("stop_tracer"))]),
+    ];
+    let update_args = [Term::Pid(pid.clone()), Term::Nil];
+    let cleanup_args = [Term::Pid(pid.clone()), Term::Integer(0)];
+    for (index, args) in [(2, &install_args), (4, &update_args), (5, &cleanup_args)] {
+        let (m, f, got) = extract_call_args(&messages[index]);
+        let want: Vec<Term> = args.to_vec();
+        assert_eq!(
+            got,
+            proper_list(want),
+            "{m}:{f} must carry the audited argument list"
+        );
+    }
+    let (_, f, ping_args) = extract_call_args(&messages[3]);
+    assert_eq!(f, "ping_anchor");
+    assert_eq!(ping_args, proper_list(vec![Term::Pid(pid)]));
 }
 
 // ---------------------------------------------------------------------------
@@ -638,10 +752,10 @@ async fn full_happy_path_install_dismiss() {
     let replies = vec![
         charlist("27"),
         Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
-        ok_reply(Term::Pid(pid)),
+        ok_reply(Term::Pid(pid.clone())),
         atom_term("ok"), // dismiss
     ];
-    let (mut client, _sent) = build_with_replies(replies);
+    let (mut client, sent) = build_with_replies(replies);
     let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
 
     client
@@ -649,4 +763,21 @@ async fn full_happy_path_install_dismiss() {
         .await
         .unwrap();
     client.dismiss(TIMEOUT).await.unwrap();
+
+    // The dismissal addressed the anchor pid, and the install carried
+    // the registered action list under the local node atom.
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 4);
+    let (_, f, install_args) = extract_call_args(&messages[2]);
+    assert_eq!(f, "install_anchor");
+    assert_eq!(
+        install_args,
+        proper_list(vec![
+            Term::Atom(Atom::known("erly@127.0.0.1")),
+            proper_list(vec![Term::Atom(Atom::known("stop_tracer"))]),
+        ])
+    );
+    let (_, f, dismiss_args) = extract_call_args(&messages[3]);
+    assert_eq!(f, "dismiss_anchor");
+    assert_eq!(dismiss_args, proper_list(vec![Term::Pid(pid)]));
 }
