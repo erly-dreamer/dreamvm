@@ -11,8 +11,9 @@
 # tooling (`cargo xtask gen-code-server-oracle` / verify). DREAM runtime tests
 # do not read it as an integration oracle.
 #
-# Values are verified against the pinned OTP release recorded in `[provenance]`
-# below.
+# The driveable `otp_expr` rows are captured from the pinned OTP release
+# recorded in `[provenance]` below; the `curated` rows are not driveable
+# through a headless `code:` expression and cite OTP source instead.
 #
 # Boot-script oracle entries verify DREAM's ETF parser produces the same
 # instruction structure that OTP's init.erl would process. We use
@@ -45,8 +46,7 @@ note = "code: BIF subset authored from the pinned OTP release; mechanism entries
 #
 # Each projects a deterministic, environment-stable scalar -- the
 # CLASSIFICATION of the result, never an absolute path (OTP's install and
-# DREAM's would never agree on the path). The consuming test runs the
-# BEAM-observable equivalent against the real DREAM CodePath / CodeServer.
+# DREAM's would never agree on the path).
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -73,12 +73,11 @@ expected_value = "file_tuple"
 # ---------------------------------------------------------------------------
 # Two-version model entries (curated)
 #
-# loaded / upgraded / not_purged are DREAM LoadResult variants naming OTP's
-# PRIVATE code_server.erl::load_code/4 state machine. No code: BIF returns
-# these atoms from a headless expression, so they cannot be driven; verified
-# manually against the cited OTP source. These rows are OTP-behavior
-# reference values, not a contract on DREAM's current Rust load/purge API
-# types.
+# loaded / upgraded / not_purged name the PRIVATE code_server.erl
+# load_code/4 state machine: the first load fills curr, the second promotes
+# curr to old, and a third is blocked while old is still occupied. No code:
+# BIF returns these atoms from a headless expression, so these rows cite
+# OTP source instead of being captured.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -202,12 +201,11 @@ expected_value = "ok"
 # ---------------------------------------------------------------------------
 # Soft/hard purge entries (curated)
 #
-# These exercise DREAM's internal registry remove_old for the
-# nothing-live-in-old legs. OTP's soft_purge/1 + purge/1 verdicts depend on
-# live-frame inspection inside erts_code_purger; the headless return value
-# (true) does not capture the registry decision the consuming test asserts.
-# These rows are OTP-behavior reference values, not a contract on DREAM's
-# current Rust purge API (boolean purge results).
+# OTP's soft_purge/1 retires old code when no live frame runs it, and
+# purge/1 retires it unconditionally; both verdicts come from live-frame
+# inspection inside erts_code_purger. The headless return value (true)
+# does not capture that inspection, so these rows cite OTP source instead
+# of being captured.
 # ---------------------------------------------------------------------------
 
 [[entries]]

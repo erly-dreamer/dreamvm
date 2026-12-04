@@ -163,7 +163,7 @@ fn the_control_frame_loads() {
 }
 
 #[test]
-fn allocation_lists_follow_otp_bounds_and_large_needs_load_exactly() {
+fn allocation_lists_follow_otp_bounds_and_a_large_need_stays_admitted() {
     let test_heap = |list: Vec<u8>| op(OP_TEST_HEAP, &[list, enc(TAG_U, 0)]);
     // `marshal_allocation_list`: at most three entries.
     let four = alloc_list(&[(0, 1), (0, 1), (1, 1), (2, 1)]);
