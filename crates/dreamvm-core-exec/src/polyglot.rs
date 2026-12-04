@@ -900,8 +900,7 @@ fn drive_home_turn(
                         req_payload,
                         timeout_ms,
                     } => {
-                        let alias_ref =
-                            dreamvm_core_actor::pack_alias_ref_id_for_pid(pid, true, false);
+                        let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
                         pending_start_calls.push(PendingStartCall {
                             act_id,
@@ -1030,8 +1029,7 @@ fn drive_home_turn(
                         req_payload,
                         timeout_ms,
                     } => {
-                        let alias_ref =
-                            dreamvm_core_actor::pack_alias_ref_id_for_pid(pid, true, false);
+                        let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = dreamvm_core_actor::alloc_kernel_ref_id();
                         pending_start_calls.push(PendingStartCall {
                             act_id,

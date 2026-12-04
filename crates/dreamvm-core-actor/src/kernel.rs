@@ -144,15 +144,15 @@ pub fn pack_alias_ref_id_for_pid(pid: RawWord, reply_only: bool, priority: bool)
 }
 
 #[inline]
-pub fn pack_alias_ref_id_ext(
+pub fn pack_alias_ref_id_seq(
     sched_id: u16,
     generation: u16,
     slot_idx: u32,
+    seq: u64,
     reply_only: bool,
     priority: bool,
 ) -> u64 {
     debug_assert!(u64::from(slot_idx) <= ALIAS_SLOT_MASK);
-    let seq = dreamvm_core_word::alloc_ref_id() & ALIAS_SEQ_MASK;
     let gen_tag = u64::from(alias_gen_tag(generation));
     let oneshot = if reply_only {
         ALIAS_ONESHOT_REPLY_FLAG
@@ -166,7 +166,25 @@ pub fn pack_alias_ref_id_ext(
         | (((sched_id as u64) & 0x3FF) << ALIAS_SCHED_SHIFT)
         | (((slot_idx as u64) & ALIAS_SLOT_MASK) << ALIAS_SLOT_SHIFT)
         | (gen_tag << ALIAS_GEN_SHIFT)
-        | seq
+        | (seq & ALIAS_SEQ_MASK)
+}
+
+#[inline]
+pub fn pack_alias_ref_id_ext(
+    sched_id: u16,
+    generation: u16,
+    slot_idx: u32,
+    reply_only: bool,
+    priority: bool,
+) -> u64 {
+    pack_alias_ref_id_seq(
+        sched_id,
+        generation,
+        slot_idx,
+        dreamvm_core_word::alloc_ref_id(),
+        reply_only,
+        priority,
+    )
 }
 
 #[inline]
@@ -1908,6 +1926,9 @@ pub struct PidSlot {
     pub run_queue_wait_ns: AtomicU64,
     pub receive_wait_ns: AtomicU64,
     pub trap_offload_wait_ns: AtomicU64,
+    /// Monotonic minter of this slot's local reply-alias sequences, so a mint
+    /// never repeats an id a still-unfolded stale reply could name.
+    alias_seq: AtomicU64,
 }
 
 /// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`PidSlot::frame_mod_bloom`].
@@ -1968,6 +1989,7 @@ impl PidSlot {
             run_queue_wait_ns: AtomicU64::new(0),
             receive_wait_ns: AtomicU64::new(0),
             trap_offload_wait_ns: AtomicU64::new(0),
+            alias_seq: AtomicU64::new(0),
         }
     }
 
@@ -6027,6 +6049,35 @@ impl PidSlotDirectory {
         slot.matches_live(generation).then_some(slot)
     }
 
+    /// Packs a local reply-alias id for `pid`, drawing its sequence from the
+    /// owning slot's monotonic counter.
+    ///
+    /// The 16-bit sequence field cannot carry the process-wide reference
+    /// counter: `pack_alias_ref_id_ext` masks `alloc_ref_id()` every mint, so
+    /// two same-slot calls whose raw ids are a multiple of 2^16 apart mint the
+    /// same alias id and a reply to the first (already deactivated) alias
+    /// completes the second call's waiter. A per-slot counter keeps ids
+    /// distinct across 2^16 consecutive mints; every `$gen_call` mint yields
+    /// the caller's turn, and each turn folds queued signals, so a stale reply
+    /// is folded and dropped long before any wrap can reissue the id.
+    ///
+    /// Falls back to the process-wide counter (as `pack_alias_ref_id_for_pid`)
+    /// when `pid` names no live slot, which callers minting for their own body
+    /// never hit.
+    #[must_use]
+    pub fn pack_local_alias_ref(&self, pid: RawWord, reply_only: bool, priority: bool) -> u64 {
+        let (sched_id, generation, slot_idx) = pid.as_pid().unwrap_or((0, 1, 0));
+        let seq = self
+            .shards
+            .get(sched_id as usize)
+            .and_then(|shard| shard.slot_arc(slot_idx))
+            .map_or_else(
+                || dreamvm_core_word::alloc_ref_id() & ALIAS_SEQ_MASK,
+                |slot| slot.alias_seq.fetch_add(1, Ordering::Relaxed),
+            );
+        pack_alias_ref_id_seq(sched_id, generation, slot_idx, seq, reply_only, priority)
+    }
+
     /// Records the registered type atom of a native child started from BEAM. Call it
     /// after reserving the pid and before the child can exit.
     pub fn set_native_type_name(&self, pid: RawWord, type_atom: u32) {
@@ -8816,6 +8867,43 @@ mod message_copy_tests {
             DetachedTerm::immediate(RawWord::small(123)),
         ));
         assert_eq!(slot_arc.pending_signal_len(), 1);
+    }
+
+    #[test]
+    fn local_alias_mints_stay_distinct_across_the_16bit_sequence_wrap() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+
+        // Seed the slot's minter at the wrap boundary. A per-slot sequence
+        // keeps the two mints on either side of the wrap distinct, so a stale
+        // reply naming the first id can never complete the second call's
+        // waiter.
+        let slot_arc = dir.slot_for_pid(pid).expect("live slot");
+        slot_arc.alias_seq.store(u64::MAX, Ordering::Relaxed);
+        let first = dir.pack_local_alias_ref(pid, true, false);
+        let second = dir.pack_local_alias_ref(pid, true, false);
+        assert_eq!(first & ALIAS_SEQ_MASK, ALIAS_SEQ_MASK);
+        assert_eq!(second & ALIAS_SEQ_MASK, 0);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn local_alias_mint_does_not_reuse_the_process_wide_ref_counters_low_bits() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        for _ in 0..16 {
+            let first = dir.pack_local_alias_ref(pid, true, false);
+            // Consume reference ids up to the one whose low 16 bits precede
+            // `first`'s sequence, so a mint that truncates the process-wide
+            // counter would draw exactly `first`'s sequence next and collide.
+            let boundary = (first.wrapping_sub(1)) & ALIAS_SEQ_MASK;
+            while dreamvm_core_word::alloc_ref_id() & ALIAS_SEQ_MASK != boundary {}
+            let second = dir.pack_local_alias_ref(pid, true, false);
+            assert_ne!(
+                first, second,
+                "consecutive same-slot mints never share an alias id"
+            );
+        }
     }
 
     #[test]

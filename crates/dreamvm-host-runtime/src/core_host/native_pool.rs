@@ -25,7 +25,7 @@ use dreamvm_core_actor::{
     PendingSpawn, PidSlotDirectory, ProcessEffect, ServiceTurnStep, SignalEnvelope,
     SignalFoldResult, SpawnTarget, TIMER_KIND_ACTOR_RECV, TIMER_KIND_CALL_DEADLINE,
     TIMER_KIND_NATIVE_SLEEP, ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome,
-    alloc_kernel_ref_id, cancel_all_call_waits, fold_signal_into_actor, pack_alias_ref_id_for_pid,
+    alloc_kernel_ref_id, cancel_all_call_waits, fold_signal_into_actor,
     prepare_call_wait_submission, retire_call_wait_timeout, retire_cancelled_call_wait_in_turn,
     rust_panic_exit_reason,
 };
@@ -1297,7 +1297,7 @@ fn drive_home_turn(
                         req_payload,
                         timeout_ms,
                     } => {
-                        let alias_ref = pack_alias_ref_id_for_pid(pid, true, false);
+                        let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = alloc_kernel_ref_id();
                         pending_start_calls.push(PendingStartCall {
                             act_id,
@@ -1417,7 +1417,7 @@ fn drive_home_turn(
                         req_payload,
                         timeout_ms,
                     } => {
-                        let alias_ref = pack_alias_ref_id_for_pid(pid, true, false);
+                        let alias_ref = dir.pack_local_alias_ref(pid, true, false);
                         let mon_ref = alloc_kernel_ref_id();
                         pending_start_calls.push(PendingStartCall {
                             act_id,
