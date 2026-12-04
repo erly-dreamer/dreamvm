@@ -1,12 +1,14 @@
-# dets_oracle.toml -- committed differential oracle for erly-dets
+# dets_oracle.toml -- committed differential oracle for the DETS reader in
+# erly-storage (`erly_storage::dets`).
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-dets-fixtures
-#   cargo xtask gen-dets-oracle
+# Historical artifact: fixture blobs and oracle rows were captured from a
+# real OTP node by tooling that has since been retired from the tree (the
+# former `crates/xtask/oracles/dets/probe.erl` probe and the
+# `cargo xtask gen-dets-fixtures` / `gen-dets-oracle` commands). There is
+# no in-tree regeneration command today; the committed bytes are the
+# custody record, and the suite test re-verifies them on every run.
 #
-# OTP release: 29
-# Probe:       crates/xtask/oracles/dets/probe.erl
-# Fixtures:    crates/erly-dets/tests/fixtures/
+# Fixtures:    crates/erly-storage/tests/fixtures/dets/
 #
 # Schema:
 #   [[entry]]

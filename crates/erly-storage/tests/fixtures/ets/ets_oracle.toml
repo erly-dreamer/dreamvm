@@ -1,12 +1,15 @@
-# ets_oracle.toml -- committed differential oracle for erly-ets-snapshot
+# ets_oracle.toml -- committed differential oracle for the ETS snapshot
+# reader in erly-storage (`erly_storage::ets`).
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-ets-snapshot-fixtures
-#   cargo xtask gen-ets-snapshot-oracle
+# Historical artifact: fixture blobs and oracle rows were captured from a
+# real OTP node by tooling that has since been retired from the tree (the
+# former `crates/xtask/oracles/ets-snapshot/probe.erl` probe and the
+# `cargo xtask gen-ets-snapshot-fixtures` / `gen-ets-snapshot-oracle`
+# commands). There is no in-tree regeneration command today; the
+# committed bytes are the custody record, and the suite test re-verifies
+# them on every run.
 #
-# OTP release: 28
-# Probe:       crates/xtask/oracles/ets-snapshot/probe.erl
-# Fixtures:    crates/erly-ets-snapshot/tests/fixtures/
+# Fixtures:    crates/erly-storage/tests/fixtures/ets/
 #
 # Schema:
 #   [[entry]]

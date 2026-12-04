@@ -1,19 +1,21 @@
-# mnesia_oracle.toml -- committed differential oracle for erly-storage
+# mnesia_oracle.toml -- committed differential oracle for the mnesia
+# directory reader in erly-storage (`erly_storage::mnesia`).
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-mnesia-fixtures
-#   cargo xtask gen-mnesia-oracle
+# Historical artifact: fixture blobs and oracle rows were captured from a
+# real OTP node by tooling that has since been retired from the tree (the
+# former `crates/xtask/oracles/mnesia/probe.erl` probe and the
+# `cargo xtask gen-mnesia-fixtures` / `gen-mnesia-oracle` commands).
+# There is no in-tree regeneration command today; the committed bytes are
+# the custody record, and the suite test re-verifies them on every run.
 #
-# OTP release: 29
-# Probe:       crates/xtask/oracles/mnesia/probe.erl
-# Fixtures:    crates/erly-storage/tests/fixtures/
+# Fixtures:    crates/erly-storage/tests/fixtures/mnesia/
 #
 # Schema is per-entry-tagged via `kind`:
 #   kind = "table"   -- one per (fixture, table); fields:
 #     fixture, table, table_type, storage,
 #     records_hex (term_to_binary per record, hex, sorted lex).
 #   kind = "cstruct" -- one per (fixture, user table); the
-#     eight audit-added typed #cstruct{} fields:
+#     eight additional typed #cstruct{} fields:
 #     access_mode, load_order, majority, local_content,
 #     snmp_hex, user_properties_hex, frag_properties_hex,
 #     storage_properties_hex (the four *_hex are

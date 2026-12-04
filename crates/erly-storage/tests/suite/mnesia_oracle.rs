@@ -4,14 +4,15 @@
 //! directory, calls `mnesia:dirty_match_object/1` per user table,
 //! and emits each record's `term_to_binary/1` as a hex string. We
 //! open the same directory with `erly_storage::mnesia::open`, walk
-//! `read_table`, and compare hex-for-hex after re-encoding through
-//! `erly_etf::encode_with_prefix`.
+//! `read_table`, and compare sorted hex multisets after re-encoding
+//! through `erly_etf::encode_with_prefix`.
 //!
 //! The oracle pins:
 //! - per (fixture, table): table_type, storage, sorted-hex
-//!   records.
-//! - per fixture: declared table count and the sorted basenames
-//!   of files present in the directory.
+//!   records (membership and multiplicity; record order is not
+//!   asserted here).
+//! - per fixture: declared table count and the recorded file
+//!   roster, asserted against the committed directory contents.
 
 use std::collections::HashMap;
 use std::fs;
@@ -62,12 +63,9 @@ enum OracleEntry {
     Dir {
         fixture: String,
         table_count: u32,
-        // `files` is committed in the oracle for forensic
-        // visibility (it documents what mnesia put on disk for
-        // each fixture) but is not consumed by the assertion
-        // path; the directory-state surface is exercised in
-        // unit.rs.
-        #[allow(dead_code)]
+        /// The recorded fixture-directory inventory (sorted
+        /// basenames at capture time), asserted against the
+        /// committed directory contents by the Dir arm below.
         files: Vec<String>,
     },
 }
@@ -537,7 +535,7 @@ fn oracle_matches_every_fixture() {
             OracleEntry::Dir {
                 fixture,
                 table_count,
-                files: _,
+                files,
             } => {
                 let dir = openers.get(fixture).unwrap();
                 // Schema includes the `schema` table itself, plus
@@ -553,10 +551,23 @@ fn oracle_matches_every_fixture() {
                     user_tables, *table_count,
                     "{fixture}: user table count mismatch"
                 );
-                // The `files` field in the oracle is informational
-                // (committed for forensic visibility); we do not
-                // assert against it because directory-state
-                // surfacing is tested separately.
+                // Custody: the recorded roster must equal the committed
+                // directory contents, so a file added to or removed from
+                // a fixture without an oracle refresh fails here.
+                let mut on_disk: Vec<String> = fs::read_dir(dir.root())
+                    .unwrap_or_else(|e| panic!("{fixture}: reading directory: {e}"))
+                    .map(|e| {
+                        e.expect("dir entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                on_disk.sort();
+                assert_eq!(
+                    &on_disk, files,
+                    "{fixture}: directory inventory drifted from the recorded roster"
+                );
             }
         }
     }

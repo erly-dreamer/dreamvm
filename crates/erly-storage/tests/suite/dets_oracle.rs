@@ -1,18 +1,18 @@
-//! Differential oracle (ADR 0008) for erly-dets.
+//! Differential oracle for `erly_storage::dets`.
 //!
-//! The probe at `crates/xtask/oracles/dets/probe.erl` walks each
-//! committed `.dets` fixture via OTP's `dets:foldl/3`, encodes each
-//! object via `term_to_binary/1`, hex-encodes the bytes, sorts
-//! lexicographically, and emits the result as
-//! `dets_oracle.toml`. This test parses the same fixtures via
-//! `erly_storage::dets::parse`, encodes each decoded object via
-//! `erly_etf::encode_with_prefix`, and asserts the sorted hex
-//! sequences match the oracle byte-for-byte. All 17 documented
-//! header fields are asserted against the oracle on every fixture.
+//! The committed oracle was captured by historical tooling (an OTP-side
+//! probe that walked each committed `.dets` fixture via `dets:foldl/3`,
+//! encoded each object via `term_to_binary/1`, hex-encoded the bytes,
+//! sorted lexicographically, and emitted `dets_oracle.toml`; that probe
+//! has since been retired from the tree). This test parses the same
+//! fixtures via `erly_storage::dets::parse`, encodes each decoded object
+//! via `erly_etf::encode_with_prefix`, and asserts the sorted hex
+//! sequences match the oracle byte-for-byte. All 17 documented header
+//! fields are asserted against the oracle on every fixture.
 
 use erly_storage::dets::{ClosedStatus, HashMethod, TableType, parse};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -85,16 +85,33 @@ fn oracle_matches_every_fixture() {
         "oracle TOML must contain at least one entry"
     );
 
-    // Index by fixture name to surface entries in source order.
-    let mut by_name: BTreeMap<&str, &OracleEntry> = BTreeMap::new();
-    for e in &oracle.entry {
-        by_name.insert(e.fixture.as_str(), e);
-    }
+    // Custody: the oracle roster and the committed `.dets` inventory
+    // must name exactly the same fixtures, so a blob added or removed
+    // without a matching oracle row fails here instead of silently
+    // escaping comparison.
+    let mut on_disk: Vec<String> = fs::read_dir(fixtures_dir())
+        .expect("fixture directory readable")
+        .map(|e| e.expect("dir entry"))
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "dets"))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    on_disk.sort();
+    let mut oracle_fixtures: Vec<&str> = oracle.entry.iter().map(|e| e.fixture.as_str()).collect();
+    oracle_fixtures.sort();
     assert_eq!(
-        by_name.len(),
-        oracle.entry.len(),
-        "oracle TOML must not contain duplicate fixture names"
+        on_disk, oracle_fixtures,
+        "committed fixture inventory must match the oracle roster"
     );
+
+    // Uniqueness: one oracle row per fixture name.
+    let mut names: HashSet<&str> = HashSet::new();
+    for e in &oracle.entry {
+        assert!(
+            names.insert(e.fixture.as_str()),
+            "oracle TOML must not contain duplicate fixture names: {}",
+            e.fixture
+        );
+    }
 
     for entry in &oracle.entry {
         let path = fixtures_dir().join(&entry.fixture);

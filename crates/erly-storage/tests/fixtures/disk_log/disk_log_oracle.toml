@@ -1,12 +1,14 @@
-# disk_log_oracle.toml -- committed differential oracle for erly-disk-log
+# disk_log_oracle.toml -- committed differential oracle for the disk_log
+# reader in erly-storage (`erly_storage::disk_log`).
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-disk-log-fixtures
-#   cargo xtask gen-disk-log-oracle
+# Historical artifact: fixture blobs and oracle rows were captured from a
+# real OTP node by tooling that has since been retired from the tree (the
+# former `crates/xtask/oracles/disk-log/probe.erl` probe and the
+# `cargo xtask gen-disk-log-fixtures` / `gen-disk-log-oracle` commands).
+# There is no in-tree regeneration command today; the committed bytes are
+# the custody record, and the suite test re-verifies them on every run.
 #
-# OTP release: 29
-# Probe:       crates/xtask/oracles/disk-log/probe.erl
-# Fixtures:    crates/erly-disk-log/tests/fixtures/
+# Fixtures:    crates/erly-storage/tests/fixtures/disk_log/
 #
 # Schema is per-entry-tagged via `kind`:
 #   kind = "log"  -- segment file (halt or wrap segment); fields:
