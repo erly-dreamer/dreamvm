@@ -2,7 +2,8 @@
 //! `[header, keys, V1..Vn]` where `keys` is an ordinary tuple (`{}` when empty) that map
 //! versions with the same key set share. The header carries the keys' flags.
 //! Atom lookups use a chunked scan and can cache a key slot in `MapKeyIC`.
-//! Updating an existing value shares the keys tuple with the original map.
+//! Updating an existing flatmap value shares the keys tuple with the original map
+//! (large-map updates go through the trie, which copies inline pairs).
 
 use core::hint::cold_path;
 
@@ -49,14 +50,17 @@ pub fn find_atom_key_simd_sse41(keys: &[RawWord], needle: RawWord) -> Option<usi
     None
 }
 
-/// Portable chunked branchless atom-key scan using `[RawWord]::as_chunks()` (`1.88`) and
-/// `u32::lowest_one()` (`1.97`), written in **100% `#![forbid(unsafe_code)]` safe Rust**.
+/// Portable chunked branchless atom-key scan using `[RawWord]::as_chunks()` and
+/// `u32::lowest_one()`, written in **100% `#![forbid(unsafe_code)]` safe Rust**.
 ///
-/// Under `RUSTFLAGS="-C target-cpu=native"` (where `avx2` is enabled on modern `x86_64`) or on
-/// `aarch64`, the 4-wide `[RawWord; 4]` chunk loop auto-vectorizes directly to `vpbroadcastq` +
-/// `vpcmpeqq` + `tzcntl` (or NEON `cmeq`) without calling `#[target_feature]` functions from a
-/// non-`#[target_feature]` context (`rustc` `target_feature_11` `E0133`). On baseline targets,
-/// the 2-wide `[RawWord; 2]` chunk loop avoids register spills on small maps/structs.
+/// The 4-wide `[RawWord; 4]` chunk loop (selected when `avx2` is enabled at compile
+/// time, or on `aarch64`) is laid out to auto-vectorize; the exact instructions
+/// (`vpbroadcastq` + `vpcmpeqq` + `tzcntl`, or NEON `cmeq`) depend on the build's
+/// target flags and compiler, so any instruction-level claim should be checked
+/// against the built artifact. The loop shape also avoids calling
+/// `#[target_feature]` functions from a non-`#[target_feature]` context (rustc
+/// `target_feature_11`, E0133). On baseline targets, the 2-wide `[RawWord; 2]`
+/// chunk loop keeps register pressure low on small maps/structs.
 #[inline(always)]
 pub fn find_atom_key_fast(keys: &[RawWord], needle: RawWord) -> Option<usize> {
     #[cfg(any(target_feature = "avx2", target_arch = "aarch64"))]
@@ -128,7 +132,12 @@ pub const fn try_encode_ic(keys_word: RawWord, val_idx: usize) -> Option<u32> {
     }
 }
 
-/// `O(1)` 1-slot inline-cached atom lookup on `FlatMap` (`conn.status`, `socket.assigns`).
+/// Inline-cached atom lookup on `FlatMap` (`conn.status`, `socket.assigns`). A
+/// populated, matching cache slot answers in `O(1)`; any other case falls back to
+/// `map_get_atom_slow`, which scans the keys tuple and repopulates the slot.
+/// The hit path trusts the canonical flatmap shape (`<= 32` keys, keys-tuple arity
+/// matching the header, same-owner storage as produced by this crate) and
+/// revalidates the hint by matching the cached atom before reading the value slot.
 /// Each `ic_slot` belongs to a specific static `key_atom_idx` instruction site (`MapKeyIC`).
 #[inline(always)]
 pub fn map_get_atom<'a, 'turn>(
@@ -201,10 +210,14 @@ fn map_get_atom_slow<'a, 'turn>(
     Some(BrandWord::from_raw_unchecked_brand(map_words[2 + val_idx]))
 }
 
-/// Exact-key `FlatMap` functional update (`%{map | key => new_val}`).
-/// Reuses `keys_tuple_word` with **zero key copying**, cloning small struct bodies via
-/// overlapping 4-word XMM register loads/stores (`4 × movups`) with **zero `memcpy` calls**
-/// and **zero `panic_fmt` blocks**.
+/// Exact-key map functional update (`%{map | key => new_val}`). FlatMap branches
+/// reuse `keys_tuple_word` with **zero key copying**: a same-value update returns
+/// the original map unchanged, the eligible small hot path copies the checked map
+/// window with fixed-size chunk copies, and anything else takes the general cold
+/// path. A large-map (HAMT) input instead goes through the inserting traversal,
+/// which copies inline pairs. The committed word-count test (seven words for a
+/// five-entry changed-value flatmap update) is evidence for that case, not a claim
+/// about a particular instruction mix.
 #[inline(always)]
 pub fn update_map_exact_raw(
     heap: &mut HeapMut<'_>,
@@ -307,15 +320,28 @@ fn update_map_exact_slow(
         let _ = crate::hamt::hamt_get_in_heap(heap, None, map, target)?;
         return crate::hamt::hamt_insert_raw(heap, None, map, target, new_val);
     }
-    let (flags, keys_word, mut vals, val_idx) = inspect_flatmap_lookup(heap, map, target)?;
-    if let Some(encoded) = try_encode_ic(keys_word, val_idx) {
-        *ic_slot = encoded;
-    }
-    if vals[val_idx] == new_val {
-        return Ok(map);
-    }
+    let (flags, keys_word, arity, val_idx, vals) = {
+        let view = flatmap_view(heap, map)?;
+        let val_idx = find_atom_key_fast(view.keys, target).ok_or(HeapErr::BadKey)?;
+        if let Some(encoded) = try_encode_ic(view.keys_word, val_idx) {
+            *ic_slot = encoded;
+        }
+        // Return the original map when the key already holds this value,
+        // before staging any copy of the values.
+        if view.vals[val_idx] == new_val {
+            return Ok(map);
+        }
+        (
+            view.flags,
+            view.keys_word,
+            view.arity,
+            val_idx,
+            view.vals.to_vec(),
+        )
+    };
+    let mut vals = vals;
     vals[val_idx] = new_val;
-    let arity = vals.len();
+    debug_assert_eq!(vals.len(), arity);
     let total = 2 + arity;
     let any_overflow = (keys_word.0 & TAG_MASK) == TAG_OVERFLOW
         || vals.iter().any(|v| (v.0 & TAG_MASK) == TAG_OVERFLOW);
@@ -333,6 +359,53 @@ fn update_map_exact_slow(
     Ok(heap.overflow_mut().alloc_flatmap(flags, keys_word, &vals))
 }
 
+/// A checked, borrowed projection of a canonical `FlatMap`: header flags, keys-tuple
+/// word, and the key and value slices of one map instance.
+struct FlatmapView<'a> {
+    flags: u8,
+    keys_word: RawWord,
+    arity: usize,
+    keys: &'a [RawWord],
+    vals: &'a [RawWord],
+}
+
+/// Validates the boxed flatmap envelope (`HDR_FLATMAP`, `<= 32` keys, matching
+/// keys-tuple tuple-header arity) and returns its borrowed key/value slices, or
+/// `HeapErr::BadMap` (`HeapErr::BadKey` for an empty map, whose keys word is the
+/// immediate empty tuple).
+fn flatmap_view<'a>(heap: &'a HeapMut<'_>, map_raw: RawWord) -> Result<FlatmapView<'a>, HeapErr> {
+    let tail = heap
+        .object_tail(map_raw, TAG_BOXED)
+        .ok_or(HeapErr::BadMap)?;
+    let hdr_word = *tail.first().ok_or(HeapErr::BadMap)?;
+    if (hdr_word.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
+        return Err(HeapErr::BadMap);
+    }
+    let arity = RawWord::header_payload(hdr_word.0);
+    if arity > MAX_FLATMAP_ARITY {
+        return Err(HeapErr::BadMap);
+    }
+    if arity == 0 {
+        return Err(HeapErr::BadKey);
+    }
+    let map_words = tail.get(..2 + arity).ok_or(HeapErr::BadMap)?;
+    let keys_word = map_words[1];
+    let keys_tail = heap
+        .object_tail(keys_word, TAG_TUPLE)
+        .ok_or(HeapErr::BadMap)?;
+    let keys_hdr = *keys_tail.first().ok_or(HeapErr::BadMap)?;
+    if (keys_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(keys_hdr.0) != arity {
+        return Err(HeapErr::BadMap);
+    }
+    Ok(FlatmapView {
+        flags: HeaderWord(hdr_word.0).flags(),
+        keys_word,
+        arity,
+        keys: keys_tail.get(1..1 + arity).ok_or(HeapErr::BadMap)?,
+        vals: map_words.get(2..2 + arity).ok_or(HeapErr::BadMap)?,
+    })
+}
+
 /// General `erlang:map_get/2` lookup by `=:=` supporting both `FlatMap` (`<= 32` keys) and
 /// `HAMT` (`>= 33` keys).
 pub fn flatmap_or_hamt_get_in_heap(
@@ -341,105 +414,28 @@ pub fn flatmap_or_hamt_get_in_heap(
     map_raw: RawWord,
     target_key: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let Some(tail) = heap.object_tail(map_raw, TAG_BOXED) else {
-        return Err(HeapErr::BadMap);
-    };
-    let Some(&hdr_word) = tail.first() else {
-        return Err(HeapErr::BadMap);
-    };
-    if (hdr_word.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE {
+    let is_hamt = heap
+        .object_tail(map_raw, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE);
+    if is_hamt {
         return crate::hamt::hamt_get_in_heap(heap, atoms, map_raw, target_key);
     }
-    if (hdr_word.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
-        return Err(HeapErr::BadMap);
-    }
-    let arity = RawWord::header_payload(hdr_word.0);
-    if arity > MAX_FLATMAP_ARITY {
-        return Err(HeapErr::BadMap);
-    }
-    let Some(map_words) = tail.get(..2 + arity) else {
-        return Err(HeapErr::BadMap);
-    };
-    if arity == 0 {
-        return Err(HeapErr::BadKey);
-    }
-    let keys_word = map_words[1];
-    let Some(keys_tail) = heap.object_tail(keys_word, TAG_TUPLE) else {
-        return Err(HeapErr::BadMap);
-    };
-    let Some(&keys_hdr) = keys_tail.first() else {
-        return Err(HeapErr::BadMap);
-    };
-    if (keys_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(keys_hdr.0) != arity {
-        return Err(HeapErr::BadMap);
-    }
-    let Some(keys) = keys_tail.get(1..1 + arity) else {
-        return Err(HeapErr::BadMap);
-    };
+    let view = flatmap_view(heap, map_raw)?;
     let val_idx = if target_key.is_atom() {
-        find_atom_key_fast(keys, target_key).ok_or(HeapErr::BadKey)?
+        find_atom_key_fast(view.keys, target_key).ok_or(HeapErr::BadKey)?
     } else if (target_key.0 & 0b110) == 0 {
-        keys.iter()
+        view.keys
+            .iter()
             .position(|&k| k == target_key)
             .ok_or(HeapErr::BadKey)?
     } else {
-        keys.iter()
+        view.keys
+            .iter()
             .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, atoms, k, target_key))
             .ok_or(HeapErr::BadKey)?
     };
-    Ok(map_words[2 + val_idx])
-}
-
-fn inspect_flatmap_lookup(
-    heap: &HeapMut<'_>,
-    map_raw: RawWord,
-    target_key: RawWord,
-) -> Result<(u8, RawWord, Vec<RawWord>, usize), HeapErr> {
-    let Some(tail) = heap.object_tail(map_raw, TAG_BOXED) else {
-        return Err(HeapErr::BadMap);
-    };
-    let Some(&hdr_word) = tail.first() else {
-        return Err(HeapErr::BadMap);
-    };
-    if (hdr_word.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
-        return Err(HeapErr::BadMap);
-    };
-    let arity = RawWord::header_payload(hdr_word.0);
-    if arity > MAX_FLATMAP_ARITY {
-        return Err(HeapErr::BadMap);
-    };
-    let Some(map_words) = tail.get(..2 + arity) else {
-        return Err(HeapErr::BadMap);
-    };
-    if arity == 0 {
-        return Err(HeapErr::BadKey);
-    }
-    let keys_word = map_words[1];
-    let Some(keys_tail) = heap.object_tail(keys_word, TAG_TUPLE) else {
-        return Err(HeapErr::BadMap);
-    };
-    let Some(&keys_hdr) = keys_tail.first() else {
-        return Err(HeapErr::BadMap);
-    };
-    if (keys_hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(keys_hdr.0) != arity {
-        return Err(HeapErr::BadMap);
-    }
-    let Some(keys) = keys_tail.get(1..1 + arity) else {
-        return Err(HeapErr::BadMap);
-    };
-    let flags = HeaderWord(hdr_word.0).flags();
-    let val_idx = if target_key.is_atom() {
-        find_atom_key_fast(keys, target_key).ok_or(HeapErr::BadKey)?
-    } else if (target_key.0 & 0b110) == 0 {
-        keys.iter()
-            .position(|&k| k == target_key)
-            .ok_or(HeapErr::BadKey)?
-    } else {
-        keys.iter()
-            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, None, k, target_key))
-            .ok_or(HeapErr::BadKey)?
-    };
-    Ok((flags, keys_word, map_words[2..2 + arity].to_vec(), val_idx))
+    Ok(view.vals[val_idx])
 }
 
 /// Allocates a flatmap's keys, in the order given, as an ordinary tuple on `Young` (or
@@ -452,9 +448,15 @@ pub fn alloc_flatmap_keys(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> RawWord {
     }
 }
 
-/// Sorts `keys` in DREAM flat-map key order (`RawWord::atom(idx).0` ascending for all-atom
-/// maps; canonical `beam_cmp_in_heap(..., exact = true)` otherwise) and allocates them as a keys
-/// tuple on a stack buffer (`0` `Vec` allocs).
+/// Sorts `keys` in DREAM flat-map key order and allocates them as a keys tuple.
+/// All-atom maps sort by ascending `RawWord::atom(idx).0`; all-immediate non-atom
+/// maps sort with `RawWord::immediate_key_cmp`; any other mix sorts structurally
+/// with `beam_cmp_in_heap(..., exact = true)` and no atom-name resolver.
+///
+/// Preconditions: at most `MAX_FLATMAP_ARITY` keys (debug-asserted; the fixed staging
+/// buffer slices to the given length) and no duplicate keys. Staging itself uses a
+/// fixed stack array; only the structural-comparison sort branch may allocate a work
+/// `Vec` inside `beam_cmp_in_heap`.
 pub fn alloc_key_tuple_raw(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> (u8, RawWord) {
     let n = keys.len();
     debug_assert!(n <= MAX_FLATMAP_ARITY);
@@ -477,8 +479,9 @@ pub fn alloc_key_tuple_raw(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> (u8, Raw
     )
 }
 
-/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single sort over
-/// stack buffers (`0` `Vec` allocs).
+/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single sort.
+/// Pairs must already have distinct keys (upstream callers such as the codecs
+/// deduplicate first); staging uses fixed stack arrays.
 pub fn alloc_flatmap_pairs_raw(
     heap: &mut HeapMut<'_>,
     pairs: &[(RawWord, RawWord)],
@@ -486,9 +489,11 @@ pub fn alloc_flatmap_pairs_raw(
     alloc_flatmap_pairs_with_atoms_raw(heap, None, pairs)
 }
 
-/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single sort over
-/// stack buffers (`0` `Vec` allocs): all-atom maps sort by `RawWord::atom(idx).0` ascending;
-/// mixed maps sort by canonical `beam_cmp_in_heap(..., exact = true)`.
+/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs with a single
+/// sort: all-atom maps sort by ascending `RawWord::atom(idx).0`; all-immediate
+/// non-atom maps sort with `RawWord::immediate_key_cmp`; any other mix sorts
+/// structurally with `beam_cmp_in_heap(..., exact = true)`, which may allocate a
+/// work `Vec`. Pairs must already have distinct keys.
 pub fn alloc_flatmap_pairs_with_atoms_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -532,7 +537,10 @@ pub fn alloc_flatmap_pairs_with_atoms_raw(
     alloc_flatmap_with_descriptor_raw(heap, flags, keys_tuple, &vals[..n])
 }
 
-/// Allocates a `FlatMap` sharing an existing sorted `keys_tuple` descriptor.
+/// Allocates a `FlatMap` sharing an existing sorted `keys_tuple` descriptor. The descriptor
+/// is trusted: `keys_tuple` must be a same-owner tuple whose arity equals `vals.len()` and
+/// whose order matches `flags` and the value positions (as produced by
+/// [`alloc_key_tuple_raw`] / [`alloc_flatmap_pairs_raw`]); only the value count is checked here.
 pub fn alloc_flatmap_with_descriptor_raw(
     heap: &mut HeapMut<'_>,
     flags: u8,
@@ -591,7 +599,7 @@ mod tests {
     use crate::region::RegionOwner;
 
     #[test]
-    fn flatmap_ic_lookup_simd_atom_scan_and_zero_key_copy_update() {
+    fn flatmap_ic_lookup_atom_scan_and_zero_key_copy_update() {
         let mut owner = RegionOwner::with_capacity(128, 128);
         let keys: Vec<RawWord> = (1u32..=5).map(RawWord::atom).collect();
         let kt_lit = owner.intern_literal_key_tuple(&keys);
