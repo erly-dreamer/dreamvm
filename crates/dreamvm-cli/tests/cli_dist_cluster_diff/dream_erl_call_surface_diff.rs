@@ -13,7 +13,7 @@
 //!
 //! The forms covered are the whole documented flag set except the two switches
 //! DREAM's `erl_call` refuses outright rather than accepting and ignoring
-//! (`-R` -- DREAM's dist stack cannot request a dynamic client name -- and
+//! (`-R`, whose dynamic client name DREAM's dist stack cannot request, and
 //! OTP's private `-__uh_test__`; see the `dreamvm-runner` `erl_call_cmd`
 //! module docs):
 //!

@@ -401,7 +401,7 @@ fn dream_dets_advanced_matches_otp() {
         otp_lines.len(),
         PROBE_LINES,
         "sanity: pinned OTP dets driver emitted {} lines (want {PROBE_LINES}); \
-         the driver likely failed before completing -- output:\n{}",
+         the driver likely failed before completing; output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );

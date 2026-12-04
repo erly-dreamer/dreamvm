@@ -236,7 +236,7 @@ fn dream_gizmo_otp_application_matches_otp() {
     for pin in PINNED {
         assert!(
             otp_lines.iter().any(|l| l == pin),
-            "The pinned OTP oracle drifted -- expected pinned line {pin:?} not in\n{otp_lines:#?}\nOTP full output:\n{}",
+            "The pinned OTP oracle drifted: expected pinned line {pin:?} not in\n{otp_lines:#?}\nOTP full output:\n{}",
             otp.report()
         );
     }
@@ -248,7 +248,8 @@ fn dream_gizmo_otp_application_matches_otp() {
         })
         .collect();
     assert_eq!(
-        otp_tags, EMIT_TAGS,
+        otp_tags,
+        EMIT_TAGS,
         "the gizmo driver's emitted tag inventory drifted:\n{}",
         otp.report()
     );
@@ -264,7 +265,8 @@ fn dream_gizmo_otp_application_matches_otp() {
         otp.report()
     );
     assert_eq!(
-        dream.code, otp.code,
+        dream.code,
+        otp.code,
         "exit code diverged: dream={} otp={}\n=== DREAM ===\n{}\n=== OTP ===\n{}",
         dream.code,
         otp.code,

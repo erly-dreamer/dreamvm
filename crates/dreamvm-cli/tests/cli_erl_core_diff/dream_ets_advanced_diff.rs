@@ -688,7 +688,7 @@ errors() ->
         ets:info(T, no_such_ets_info_key_xyz)
     end),
     %% ets:info/2 on a nonexistent table name returns `undefined` (not badarg)
-    %% for the valid `size` key -- distinct from the live-table unknown-key
+    %% for the valid `size` key, distinct from the live-table unknown-key
     %% case above.
     p("info2_dead_table_undefined", fun() ->
         ets:info(no_table_named_like_this_xyz_abc, size)

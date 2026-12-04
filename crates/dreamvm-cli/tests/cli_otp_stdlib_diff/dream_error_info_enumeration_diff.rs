@@ -5,8 +5,8 @@
 //!
 //! By ENUMERATION, not by sampling. Eighteen upstream suites define an
 //! `error_info/1` case; eleven of them drive it through `error_info_lib`, and
-//! the rest carry a private copy of the same helper. That enumeration -- 828
-//! calls across the thirteen suites that run without a live peer node -- is
+//! the rest carry a private copy of the same helper. That enumeration (828
+//! calls across the thirteen suites that run without a live peer node) is
 //! what selected the surface; it is the only way to tell a fixed function from
 //! a fixed *shape*.
 //!

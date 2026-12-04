@@ -122,8 +122,8 @@ fn dream_uds_datagram_matches_otp() {
         otp_lines,
         OTP_ROWS,
         "sanity: pinned OTP uds-datagram driver emitted {} of {} expected rows; \
-         the driver likely failed before completing or the pinned OTP shifted -- \
-         output:\n{}",
+         the driver likely failed before completing or the pinned OTP \
+         shifted; output:\n{}",
         otp_lines.len(),
         OTP_ROWS.len(),
         otp_lines.join("\n")

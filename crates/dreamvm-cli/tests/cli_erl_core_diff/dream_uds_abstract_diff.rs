@@ -183,8 +183,8 @@ fn dream_uds_abstract_addresses_match_otp() {
         otp_lines,
         OTP_ROWS,
         "sanity: pinned OTP uds-abstract driver emitted {} of {} expected rows; \
-         the driver likely failed before completing or the pinned OTP shifted -- \
-         output:\n{}",
+         the driver likely failed before completing or the pinned OTP \
+         shifted; output:\n{}",
         otp_lines.len(),
         PROBE_LINES,
         otp_lines.join("\n")

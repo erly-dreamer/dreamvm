@@ -79,7 +79,7 @@ fn a_dotted_host_under_short_names_is_refused_like_otp() {
 // OTP semantics (verified against OTP 29, citing init.erl run_args_to_mfa):
 //
 // - `-noshell`: suppress the interactive shell. Node still runs.
-// - `-s M F A...`: apply M:F([A1atoms,...]) during boot (bs2as converter) --
+// - `-s M F A...`: apply M:F([A1atoms,...]) during boot (bs2as converter):
 //   one argument, the list of trailing atoms as atoms.
 //   `-s M F` = M:F() (no args); `-s M` = M:start() (no args).
 // - `-run M F A...`: apply M:F(["A1","A2",...]) during boot (bs2ss converter).
