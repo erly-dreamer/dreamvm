@@ -7538,6 +7538,83 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "embedded-otp")]
+    fn standalone_aot_rejects_a_malformed_carried_frozen_seed() {
+        // A carried table that does not decode must fail the build. The base
+        // behavior silently mapped the decode error to a missing seed and
+        // rebuilt from the runtime bundle instead.
+        let malformed: &'static [u8] =
+            Box::leak(vec![0xd4, 0x21, 0x07, 0xff, 0x00].into_boxed_slice());
+        let error = aot::decode_carried_frozen_seed(ManifestRuntimeProfile::Otp, Some(malformed))
+            .expect_err("a malformed carried frozen seed must be rejected");
+        assert!(error.contains("does not decode"), "{error}");
+        assert!(error.contains("frozen atom table"), "{error}");
+
+        // The rejection is the failure path only: the real embedded table
+        // decodes, and profiles that carry no seed keep receiving none.
+        assert!(
+            aot::decode_carried_frozen_seed(
+                ManifestRuntimeProfile::Otp,
+                dreamvm_embedded_bundles::embedded_frozen_atoms_bytes(),
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(
+            aot::decode_carried_frozen_seed(ManifestRuntimeProfile::Minimal, Some(malformed)),
+            Ok(None),
+            "a profile that carries no seed must ignore the carried bytes"
+        );
+    }
+
+    #[test]
+    fn standalone_aot_bundle_errors_name_the_selected_codegen_mode() {
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let app_root = dir.path().join("mini_app");
+        std::fs::create_dir_all(app_root.join("ebin")).expect("create ebin");
+        std::fs::write(
+            app_root.join("ebin/mini_app.app"),
+            b"{application, mini_app, [{vsn, \"0.1.0\"}, {modules, [factorial]}, {applications, []}, {mod, {factorial, []}}]}.",
+        )
+        .expect("write .app");
+        std::fs::write(
+            app_root.join("ebin/factorial.beam"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
+        )
+        .expect("write factorial.beam");
+
+        // No materialization step runs, so the application archive is missing
+        // and bundle preparation must fail naming the selected AOT mode.
+        let generated = dir.path().join("generated");
+        std::fs::create_dir_all(generated.join("src")).expect("create src");
+        let empty_excludes = std::collections::BTreeSet::new();
+        for mode in ["aot-only", "aot-closed"] {
+            let raw_toml = format!(
+                "[project]\nruntime = \"otp\"\n\n\
+                 [[project.applications]]\nname = \"mini_app\"\nversion = \"0.1.0\"\npath = {:?}\n\n\
+                 [build]\ncodegen = \"{mode}\"\nsnapshot = false\n",
+                app_root.display().to_string()
+            );
+            let manifest = BuildManifest::parse(&raw_toml).unwrap();
+            let error = aot::emit_aot_artifacts(aot::AotEmitInputs {
+                manifest: &manifest,
+                crate_dir: &generated,
+                has_beam_std: true,
+                rust_target: "x86_64-unknown-linux-gnu",
+                snapshot_frozen_atoms: None,
+                otp_archive_bytes: Some(&[]),
+                elixir_archive_bytes: None,
+                extra_exclude_modules: &empty_excludes,
+            })
+            .expect_err("a missing application archive must fail AOT emission");
+            assert!(
+                error.contains(&format!("--codegen {mode}")),
+                "mode {mode} must appear in the bundle error: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn runtime_none_and_non_beam_std_features_emit_run_assembled_and_reject_beam_payloads() {
         let manifest = BuildManifest::parse("[project]\nruntime = \"none\"\n").unwrap();
         assert!(!manifest.runtime.snapshot);

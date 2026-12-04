@@ -90,17 +90,10 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
         Some(snap) => (snap, false),
         None => {
             #[cfg(feature = "embedded-otp")]
-            let base_opt = matches!(
+            let base_opt = decode_carried_frozen_seed(
                 manifest.runtime.profile,
-                super::ManifestRuntimeProfile::Otp | super::ManifestRuntimeProfile::Elixir
-            )
-            .then(dreamvm_embedded_bundles::embedded_frozen_atoms_bytes)
-            .flatten()
-            .map(|bytes| {
-                FrozenAtomBase::from_static_bytes(bytes)
-                    .map_err(|e| format!("embedded frozen atom table does not decode: {e}"))
-            })
-            .transpose()?;
+                dreamvm_embedded_bundles::embedded_frozen_atoms_bytes(),
+            )?;
             #[cfg(not(feature = "embedded-otp"))]
             let base_opt: Option<FrozenAtomBase> = None;
             let built = build_bundle_aot_frozen_atoms(&runtime_bundle, base_opt.as_ref())
@@ -176,6 +169,29 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
         &report.objects,
         emit_frozen_file,
     )))
+}
+
+/// Decodes the frozen-atom seed a standalone AOT build carries from the
+/// embedded bundle under the selected runtime profile. A carried table that
+/// does not decode is a packaging fault, so it fails the build rather than
+/// silently rebuilding the table from the runtime bundle.
+#[cfg(feature = "embedded-otp")]
+pub(super) fn decode_carried_frozen_seed(
+    profile: super::ManifestRuntimeProfile,
+    carried: Option<&'static [u8]>,
+) -> Result<Option<FrozenAtomBase>, String> {
+    if !matches!(
+        profile,
+        super::ManifestRuntimeProfile::Otp | super::ManifestRuntimeProfile::Elixir
+    ) {
+        return Ok(None);
+    }
+    carried
+        .map(|bytes| {
+            FrozenAtomBase::from_static_bytes(bytes)
+                .map_err(|e| format!("embedded frozen atom table does not decode: {e}"))
+        })
+        .transpose()
 }
 
 /// Retires the generated AOT outputs (`.dreamvm/aot` objects and
