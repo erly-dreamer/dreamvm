@@ -1151,9 +1151,9 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::LazyTypeTa
 /// in `insns` and to VM-relative coordinates in `literal_pool`. The caller
 /// supplies this association.
 ///
-/// The decoder performs framing validation only. Cross-table references
-/// (PCs, literal indices, atom ids), `x_regs_needed`, and the per-function
-/// JIT slot count (capped at the function-table length, minimum one slot)
+/// The decoder checks framing and the per-function JIT slot count (rejected
+/// above the function-table length, one synthetic slot on restore); cross
+/// table references (PCs, literal indices, atom ids) and `x_regs_needed`
 /// are trusted from that same image.
 pub fn decode_module_meta(
     insns: CodeSlice<Insn>,
