@@ -236,10 +236,11 @@ fn recv_reply_or_closed(
     rpc: &mut Rpc,
     conn: &mut DistConnection,
     pending_id: erly_dist::rpc::PendingId,
-    budget: Duration,
+    deadline: Instant,
 ) -> Result<Option<Term>, String> {
-    let deadline = Instant::now() + budget;
     loop {
+        // Absolute deadline: a receive admitted near the fleet deadline
+        // cannot start a fresh budget of its own.
         if Instant::now() >= deadline {
             return Err("recv_reply timeout".to_owned());
         }
@@ -334,7 +335,7 @@ fn reload_covworker_retry(
             continue;
         }
 
-        match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, budget) {
+        match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, deadline) {
             Err(e) => panic!("reload_covworker_retry: {e}"),
             Ok(None) => {
                 // Observed disconnect before reply -- retry with a fresh
@@ -367,8 +368,12 @@ fn reload_covworker_retry(
 /// Retries with a fresh connection if the connection closes transiently.
 /// On a successful connection, all `n` calls are driven before returning.
 /// Acknowledged calls are retained as progress across attempts: a retry
-/// re-drives only the calls whose replies were never observed, so a
-/// lost reply cannot silently duplicate peer-side work.
+/// re-drives only the calls whose replies were never observed. The
+/// workload is therefore **at-least-once across a reconnect**: the first
+/// unanswered call may have executed on the peer before its reply was
+/// lost, and it is driven again on the fresh connection. The coverage
+/// assertions accept any hit, so a duplicate execution cannot fail the
+/// test; they would catch the opposite (zero hits).
 fn drive_covworker_retry(
     fixture: &OtpFixture,
     n: u32,
@@ -407,7 +412,7 @@ fn drive_covworker_retry(
                 progress = false;
                 break;
             }
-            match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, budget) {
+            match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, deadline) {
                 Err(e) => panic!("drive_covworker_retry: {e}"),
                 Ok(None) => {
                     // Observed disconnect before the reply: call `call`
@@ -501,7 +506,7 @@ fn wait_covworker_loaded(fixture: &OtpFixture, budget: Duration) {
             };
             let (pending_id, msg) = rpc.call(a("code"), a("is_loaded"), args);
             if conn.send(msg).is_ok() {
-                match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, budget) {
+                match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, deadline) {
                     Err(e) => panic!("covworker preload probe failed: {e}"),
                     Ok(Some(reply)) => match &reply {
                         Term::Tuple(elems)
@@ -674,9 +679,14 @@ fn three_node_survey_all_succeed() {
         let (mut conn, mut rpc) = aux_connect(f, &short).expect("mode probe connect");
         let (pending_id, msg) = rpc.call(a("code"), a("get_coverage_mode"), Term::Nil);
         conn.send(msg).expect("send mode probe");
-        let reply = recv_reply_or_closed(&mut rpc, &mut conn, pending_id, remaining())
-            .expect("mode probe drive")
-            .expect("mode probe reply");
+        let reply = recv_reply_or_closed(
+            &mut rpc,
+            &mut conn,
+            pending_id,
+            Instant::now() + remaining(),
+        )
+        .expect("mode probe drive")
+        .expect("mode probe reply");
         assert!(
             matches!(&reply, Term::Atom(atom) if atom.as_str() == "none"),
             "coverage mode must reset to none after fleet end, got {reply:?}"
@@ -794,24 +804,30 @@ fn one_node_down_mid_session_lands_in_non_successes() {
         r2.failures, r2.skipped,
     );
 
-    // The surviving two peers must tear down cleanly; the dead peer lands
-    // in failures or skipped. Also assert the surviving snapshots carried
-    // coverage so `end` is not a silently-empty success.
+    // The surviving two peers must tear down cleanly and the dropped peer
+    // alone must land out: compare identities, not counts, so a success
+    // for the dead peer paired with a failure for a survivor cannot pass.
     let end = session.end(remaining());
+    let mut ended: Vec<NodeName> = end.successes.iter().map(|(n, _)| n.clone()).collect();
+    ended.sort();
+    let mut survivors = vec![peer1.clone(), peer2.clone()];
+    survivors.sort();
     assert_eq!(
-        end.successes.len(),
-        2,
-        "expected the two surviving peers to end cleanly: failures={:?} skipped={:?}",
-        end.failures,
-        end.skipped,
+        ended, survivors,
+        "expected the surviving peers to end cleanly: failures={:?} skipped={:?}",
+        end.failures, end.skipped,
     );
+    let mut landed_out: Vec<NodeName> = end
+        .failures
+        .iter()
+        .map(|(n, _)| n.clone())
+        .chain(end.skipped.iter().map(|(n, _)| n.clone()))
+        .collect();
+    landed_out.sort();
     assert_eq!(
-        end.failures.len() + end.skipped.len(),
-        1,
-        "expected exactly one non-success at end for the dropped peer: \
-         failures={:?} skipped={:?}",
-        end.failures,
-        end.skipped,
+        landed_out,
+        vec![peer3.clone()],
+        "expected exactly the dropped peer to land out at end"
     );
 }
 
@@ -1046,23 +1062,29 @@ fn form_patch_one_node_down_mid_session() {
         r2.failures, r2.skipped,
     );
 
-    // The surviving two peers must tear down cleanly; the dead peer lands
-    // in failures or skipped.
+    // The surviving two peers must tear down cleanly and the dropped peer
+    // alone must land out: compare identities, not counts.
     let end = session.end(remaining());
+    let mut ended: Vec<NodeName> = end.successes.iter().map(|(n, _)| n.clone()).collect();
+    ended.sort();
+    let mut survivors = vec![peer1.clone(), peer2.clone()];
+    survivors.sort();
     assert_eq!(
-        end.successes.len(),
-        2,
-        "form-patch: expected the two surviving peers to end cleanly: \
+        ended, survivors,
+        "form-patch: expected the surviving peers to end cleanly: \
          failures={:?} skipped={:?}",
-        end.failures,
-        end.skipped,
+        end.failures, end.skipped,
     );
+    let mut landed_out: Vec<NodeName> = end
+        .failures
+        .iter()
+        .map(|(n, _)| n.clone())
+        .chain(end.skipped.iter().map(|(n, _)| n.clone()))
+        .collect();
+    landed_out.sort();
     assert_eq!(
-        end.failures.len() + end.skipped.len(),
-        1,
-        "form-patch: expected exactly one non-success at end for the dropped peer: \
-         failures={:?} skipped={:?}",
-        end.failures,
-        end.skipped,
+        landed_out,
+        vec![peer3.clone()],
+        "form-patch: expected exactly the dropped peer to land out at end"
     );
 }

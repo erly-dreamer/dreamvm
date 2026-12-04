@@ -74,7 +74,14 @@ async fn connect_to_fixture(fixture: &OtpFixture) -> AppRuntimeClient<DistConnec
                 panic!("connect_to_fixture: attempt outlived the whole-attempt budget")
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The backoff sits inside the overall budget too: sleep at most
+        // what remains, so the 10s deadline stays a real cap.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "connect_to_fixture: warmed AppRuntimeClient not obtained within 10s"
+        );
+        tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
     }
 }
 

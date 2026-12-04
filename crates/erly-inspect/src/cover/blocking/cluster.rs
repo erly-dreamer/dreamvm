@@ -176,15 +176,14 @@ where
     /// loop waits for them via `peers()` snapshots without draining the
     /// caller's event queue.
     ///
-    /// `timeout` bounds each per-peer worker stage (path resolution, loaded
-    /// query, anchor install, instrumentation) and each pool fan-out wait;
-    /// it does not bound the whole operation. The retry loop adds a fixed
-    /// 100 ms backoff per attempt and paces with `peers()` snapshots.
-    /// Deterministic setup failures (unsupported mode or path, absent
-    /// companion, modules already covered) and peers whose mid-setup
-    /// rollback failed (leaving coverage state mutated) are not retried;
-    /// peers dropped either way are omitted from the session rather than
-    /// reported.
+    /// `timeout` bounds the whole begin operation: the first fan-out runs
+    /// with the full budget and each retry attempt is capped at the
+    /// remaining allowance, so a caller's countdown is honored across
+    /// attempts instead of being restarted per stage. Deterministic setup
+    /// failures (unsupported mode or path, absent companion, modules
+    /// already covered) and peers whose mid-setup rollback failed (leaving
+    /// coverage state mutated) are not retried; peers dropped either way
+    /// are omitted from the session rather than reported.
     pub fn begin(
         pool: &'a mut Pool<A>,
         local_caller: LocalCaller,
@@ -192,6 +191,9 @@ where
         timeout: Duration,
     ) -> Result<Self, CoverClientError> {
         let cfg = config.clone();
+        // Absolute end of the whole begin operation; every stage and retry
+        // draws from what remains rather than reusing the full budget.
+        let overall = deadline_after(timeout);
 
         // First pass: fan_out to all currently-Up peers.
         let initial: FanOutResult<Result<(NodeName, PeerCoverState), BeginPeerError>, FanOutError> =
@@ -235,9 +237,13 @@ where
         }
         // Skipped peers are not retried (they weren't Up).
 
-        // Retry loop: absorb transient first-contact Closed races.
+        // Retry loop: absorb transient first-contact Closed races. Each
+        // attempt is capped at the remaining whole-begin allowance.
         for _ in 0..4 {
             if pending_nodes.is_empty() {
+                break;
+            }
+            if Instant::now() >= overall {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
@@ -247,8 +253,9 @@ where
             // pool, so consumed batches could not be handed back.
             let _ = pool.peers();
 
+            let remaining = overall.saturating_duration_since(Instant::now());
             let (new_ok, still_failed) =
-                retry_begin_peers(pool, pending_nodes, &local_caller, &config, timeout);
+                retry_begin_peers(pool, pending_nodes, &local_caller, &config, remaining);
             for (node, cs) in new_ok {
                 cover_state.insert(node, cs);
             }
