@@ -25,16 +25,19 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::app_runtime::tokio::error::AppRuntimeClientError;
 
-/// An async connection to a remote BEAM node for querying application information.
+/// An async connection to a remote BEAM node for querying and managing
+/// remote applications.
 ///
-/// Wraps `application:which_applications/0`, `application:which_applications/1`,
-/// `application:loaded_applications/0`, `application:get_all_env/1`,
-/// `application:get_all_key/1`, `application:get_application/1`, and
-/// `application:get_key/2` via the BEAM distribution protocol.
+/// Wraps the `application` module's query surface
+/// (`which_applications/0,1`, `loaded_applications/0`, `get_all_env/1`,
+/// `get_all_key/1`, `get_application/1`, `get_key/2`) and its lifecycle
+/// and environment mutations (`load`, `unload`, `start`, `stop`,
+/// `ensure_started`, `ensure_all_started`, `permit`, `set_env`,
+/// `unset_env`) via the BEAM distribution protocol.
 ///
 /// Wraps [`AsyncClient`] (which owns the adapter task, the RPC correlation
 /// state machine, and the per-call timeout) plus the validated peer identity;
-/// this type adds the typed application-query surface. Generic over the
+/// this type adds the typed application surface. Generic over the
 /// control-plane adapter so tests can substitute a recording mock; production
 /// code uses the default [`erly_dist::tokio::DistConnection`] adapter via
 /// [`AppRuntimeClient::connect`].
@@ -69,12 +72,12 @@ impl AppRuntimeClient<crate::deps::erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> AppRuntimeClient<A> {
     /// Build an `AppRuntimeClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`AppRuntimeClient::connect`] when the caller
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
+    /// Constructor for wiring a non-default transport (TLS, bespoke) or
+    /// adopting the `(adapter, rpc, peer_info)` triple another client
+    /// family already assembled. The parts move by value into this
+    /// client and this wrapper exposes no way to split them back out;
+    /// sharing one connection across several client types happens in the
+    /// caller's adapter or ownership structure, not through this type.
     /// Also the entry point tests use to drive the lifecycle through
     /// a recording `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {

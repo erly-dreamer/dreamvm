@@ -1,4 +1,4 @@
-//! Async tokio client for OTP application queries.
+//! Async tokio client for OTP application queries and lifecycle mutations.
 //!
 //! Wraps the sans-io codec ([`crate::app_runtime`]) and exposes its typed
 //! API as async methods, each driven over a tokio dist adapter. A tool
@@ -41,7 +41,8 @@
 //! The difference is runtime: the blocking client owns a thread and
 //! blocks on each call; this client drives the same codec over a tokio
 //! task and awaits each call. Use this when your application is already
-//! tokio-based and you want non-blocking application introspection.
+//! tokio-based and you want non-blocking application introspection and
+//! control.
 //!
 //! If you are coming from the BEAM side: this is like calling
 //! `rpc:call/4` from inside a GenServer, where the caller's process is

@@ -25,16 +25,19 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::app_runtime::blocking::error::AppRuntimeClientError;
 
-/// A live connection to a remote BEAM node for querying application information.
+/// A live connection to a remote BEAM node for querying and managing
+/// remote applications.
 ///
-/// Wraps `application:which_applications/0`, `application:which_applications/1`,
-/// `application:loaded_applications/0`, `application:get_all_env/1`,
-/// `application:get_all_key/1`, `application:get_application/1`, and
-/// `application:get_key/2` via the BEAM distribution protocol.
+/// Wraps the `application` module's query surface
+/// (`which_applications/0,1`, `loaded_applications/0`, `get_all_env/1`,
+/// `get_all_key/1`, `get_application/1`, `get_key/2`) and its lifecycle
+/// and environment mutations (`load`, `unload`, `start`, `stop`,
+/// `ensure_started`, `ensure_all_started`, `permit`, `set_env`,
+/// `unset_env`) via the BEAM distribution protocol.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter, the
 /// RPC correlation state machine, and the per-call timeout); this type adds the
-/// typed application-query surface. Generic over the control-plane adapter so
+/// typed application surface. Generic over the control-plane adapter so
 /// tests can substitute a recording mock; production code uses the default
 /// [`DistConnection`] adapter via [`AppRuntimeClient::connect`].
 pub struct AppRuntimeClient<A: Adapter = DistConnection>(BlockingClient<A, AppRuntimeClientError>);
@@ -58,23 +61,23 @@ impl AppRuntimeClient<DistConnection> {
 impl<A: Adapter> AppRuntimeClient<A> {
     /// Build an `AppRuntimeClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`AppRuntimeClient::connect`] when the caller
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple: chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
+    /// Constructor for wiring a non-default transport (TLS, bespoke) or
+    /// adopting the `(adapter, rpc, peer_info)` triple another client
+    /// family already assembled. The parts move by value into this
+    /// client and this wrapper exposes no way to split them back out;
+    /// sharing one connection across several client types happens in the
+    /// caller's adapter or ownership structure, not through this type.
     /// Also the entry point tests use to drive the lifecycle through a
     /// mock adapter.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
-    /// Override the per-call RPC timeout.
-    ///
-    /// Only for testing: production code uses the 5s default. Setting a short
-    /// deadline lets the `RpcTimeout` error path be exercised without waiting
-    /// for the full 5-second wall-clock budget.
+    /// Builder-form override of the per-call RPC timeout; same effect as
+    /// [`AppRuntimeClient::set_rpc_timeout`]. The default is 5s
+    /// (see [`AppRuntimeClient::rpc_timeout`]). A short deadline lets
+    /// tests exercise the `RpcTimeout` error path without waiting the
+    /// full default budget.
     #[doc(hidden)]
     pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
         self.0.set_rpc_timeout(timeout);

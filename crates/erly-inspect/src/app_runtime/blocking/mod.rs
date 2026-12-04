@@ -1,8 +1,8 @@
-//! Blocking client for OTP application queries.
+//! Blocking client for OTP application queries and lifecycle mutations.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and
-//! calls `application` BIFs with typed results. Owns the dist
-//! connection; each method is a synchronous round-trip.
+//! calls `application` module functions with typed results. Owns the
+//! dist connection; each method is a synchronous round-trip.
 //!
 //! ## Quick start
 //!
