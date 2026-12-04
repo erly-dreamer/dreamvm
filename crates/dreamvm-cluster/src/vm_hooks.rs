@@ -2551,7 +2551,9 @@ fn dist_listen_bind_ip(host: &str) -> std::net::Ipv4Addr {
     std::net::Ipv4Addr::UNSPECIFIED
 }
 
-/// The POSIX reason atom `inet` reports for a listen failure.
+/// The POSIX reason atom `inet` reports for a listen failure. Only the three
+/// common listen errors are named individually; every other `io::ErrorKind`
+/// falls back to `einval`.
 fn posix_atom(error: &std::io::Error, atoms: &AtomTable) -> u32 {
     let name = match error.kind() {
         std::io::ErrorKind::AddrInUse => "eaddrinuse",

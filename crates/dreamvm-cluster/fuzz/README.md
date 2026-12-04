@@ -13,7 +13,7 @@ a `DistEvent::BadFrame` or simply emit no events is a finding.
 
 ## Entry point
 
-`erly_erldist::Connection::feed_bytes(bytes: &[u8]) -> Vec<DistEvent>`
+`erly_dist::Connection::feed_bytes(bytes: &[u8]) -> Vec<DistEvent>`
 
 The fuzz target constructs a minimal post-handshake `Connection` via the
 public `Connection::establish` constructor (DFlags::default, creation=1 for
@@ -85,5 +85,5 @@ cargo +nightly fuzz tmin decode_frame <path-to-artifact>
 
 Drop any raw distribution frame bytes (4-byte length prefix + body) into
 `corpus/decode_frame/`. Well-formed frames from a live OTP node capture or
-from the `erly-erldist` integration tests are good candidates. The more
+from the `erly-dist` integration tests are good candidates. The more
 structurally diverse the seeds, the better the coverage-guided fuzzer performs.

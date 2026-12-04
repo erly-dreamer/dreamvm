@@ -358,7 +358,6 @@ pub enum CoreDistEvent {
         /// Distribution opcode.
         opcode: u8,
     },
-    /// `DOP_GROUP_LEADER` (7) received.
     /// `DOP_SPAWN_REQUEST` (29 / 30) received; arg list is carried zero-AST as a [`DetachedTerm`].
     SpawnRequest {
         /// Originating remote correlation reference.
@@ -382,7 +381,10 @@ pub enum CoreDistEvent {
         /// The requester's token for a `DOP_SPAWN_REQUEST_TT`.
         seq_trace: Option<Box<InboundSpawnSeqTrace>>,
     },
-    /// `DOP_SPAWN_REPLY` (31 / 32) received and delivered as `{spawn_reply, ReqRef, ok | error, Result}`.
+    /// `DOP_SPAWN_REPLY` (31 / 32) received. Delivery is conditional: when the
+    /// requester's reply policy (`OutboundSpawnReplyMode`) accepts the
+    /// outcome, `{ReplyTag, ReqRef, ok | error, Result}` is enqueued to the
+    /// requester, with `ReplyTag` from the policy (default `spawn_reply`).
     SpawnReply {
         /// Request reference word1 (`mon_ref_id`).
         req_ref_id: u64,
@@ -776,7 +778,9 @@ impl FairPeerTxQueue {
         Some((hdr, body))
     }
 
-    /// Pops the next length-prefixed wire frame (`Lane 0 -> Lane 1 -> Lane 2 RR`).
+    /// Pops the next length-prefixed wire frame: strict lane priority (lane 0
+    /// ticks, then lane 1 small frames, then lane 2), with lane 2 draining its
+    /// active fragment streams round-robin.
     pub fn pop_next_wire_frame(&mut self) -> Option<Vec<u8>> {
         let frame = self.pop_next_internal()?;
         self.total_queued_bytes = self.total_queued_bytes.saturating_sub(frame.wire_len());
@@ -859,7 +863,8 @@ pub struct CoreDistPeer {
     pub reassembler: FragmentReassembler,
     /// Chunk-resumable zero-AST `'D'`/`'E'`/`'F'` decoder streaming straight into `SPACE_DETACHED` `DetachedEtfSlab`.
     pub stream_table: StreamFragTable<CoreDistEvent>,
-    /// Outbound 3-lane fair wire queue (`Lane 0 -> Lane 1 -> Lane 2 RR`).
+    /// Outbound 3-lane fair wire queue: strict priority lane 0 -> lane 1 ->
+    /// lane 2, with lane 2's active fragment streams taking round-robin turns.
     pub tx_queue: FairPeerTxQueue,
     /// Reject unknown atoms on inbound `DIST_HEADER` / payload terms when `true`.
     pub safe_mode: bool,
@@ -1009,7 +1014,9 @@ impl CoreDistPeer {
         self.tx_queue.pop_next_wire_parts()
     }
 
-    /// Pops the next length-prefixed wire frame: ticks first, then send order.
+    /// Pops the next length-prefixed wire frame: strict lane priority (lane 0
+    /// ticks, then lane 1 small frames, then lane 2), with lane 2 draining its
+    /// active fragment streams round-robin.
     pub fn pop_next_wire_frame(&mut self) -> Option<Vec<u8>> {
         self.tx_queue.pop_next_wire_frame()
     }
@@ -4985,7 +4992,8 @@ fn copy_word_into_slab(
     if !root.is_direct_ptr() && root.tag() != TAG_OVERFLOW {
         return Ok(root);
     }
-    // Iterative deep-copy from `RawWordSource` into `DetachedEtfSlab` (zero recursion, shares RefcBin).
+    // Iterative deep-copy from `RawWordSource` into `DetachedEtfSlab` (zero recursion;
+    // refc binaries copy into fresh slab-owned shared backing, never sharing the source's).
     enum CopyStep {
         CopyToSlot { word: RawWord, dst_idx: usize },
     }
