@@ -21,6 +21,10 @@ const BOOT_EVAL: &str =
 /// `{'EXIT', {badarg, _}}`, which is what OTP's `pg:which_groups/1`
 /// produces when the ETS table for the scope doesn't exist yet
 /// (`pg.erl` lines 411-413 call `ets:match` with no `try`/`catch`).
+///
+/// The inner reason must be the full two-element `{badarg, Stack}` error
+/// shape: matching only the first element would also admit unrelated
+/// reasons that merely start with the `badarg` atom.
 fn is_ets_badarg(reason: &Term) -> bool {
     // {'EXIT', {badarg, _stacktrace}}
     if let Term::Tuple(outer) = reason
@@ -28,6 +32,7 @@ fn is_ets_badarg(reason: &Term) -> bool {
         && let Term::Atom(tag) = &outer[0]
         && tag.as_str() == "EXIT"
         && let Term::Tuple(inner) = &outer[1]
+        && inner.len() == 2
         && let Some(Term::Atom(a)) = inner.first()
     {
         return a.as_str() == "badarg";

@@ -96,11 +96,19 @@ fn rand_nanos() -> u32 {
         & 0xffff
 }
 
-/// Check whether an ETS table named `table_name` exists on the fixture
+/// Probe whether an ETS table named `table_name` exists on the fixture
 /// using a fresh blocking connection via the fixture's EPMD port.
-fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
+///
+/// Returns `Ok(true)` when the peer returned table metadata (the proplist
+/// shape of an existing table), `Ok(false)` when it returned the atom
+/// `undefined` (explicit absence), and `Err` for a transport-side probe
+/// failure (connect, send, poll, reply deadline, channel closed). Any
+/// other reply shape, including a completed RPC failure term, is evidence
+/// of neither presence nor absence and fails the test immediately
+/// (panics) with the offending term.
+fn ets_table_state(fixture: &OtpFixture, table_name: Atom) -> Result<bool, String> {
     let probe_short = format!("tokanchorprobe{:x}", rand_nanos());
-    let reply = try_with_retry(
+    try_with_retry(
         5,
         Duration::from_millis(300),
         |_: &String| true,
@@ -133,16 +141,46 @@ fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
                     rpc.on_event(ev);
                 }
                 match rpc.poll(id) {
-                    Status::Ready(reply) => return Ok(reply),
+                    Status::Ready(reply) => {
+                        return match &reply {
+                            // ets:info/1 returns `undefined` exactly when the
+                            // table is absent, and table metadata (a property
+                            // list) when it exists.
+                            Term::Atom(a) if a.as_str() == "undefined" => Ok(false),
+                            Term::List { .. } => Ok(true),
+                            other => panic!(
+                                "ets:info({table_name:?}) returned {other:?}; expected table metadata or the atom undefined"
+                            ),
+                        };
+                    }
                     Status::Pending => continue,
                     Status::Unknown => return Err("probe NodeDown".into()),
                 }
             }
         },
     )
-    .unwrap_or_else(|e| panic!("ets_table_exists probe failed after retries: {e}"));
+}
 
-    !matches!(&reply, Term::Atom(a) if a.as_str() == "undefined")
+/// Wait for the fixture's table-owning eval to finish.
+///
+/// Table presence is exactly the state every scenario asserts on, so
+/// readiness polls the table itself: the registered owner name can appear
+/// before the spawned owner process has executed `ets:new`, which would
+/// race a subsequent presence assertion.
+fn wait_for_table(fixture: &OtpFixture, table_name: &Atom) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match ets_table_state(fixture, table_name.clone()) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => panic!("ets probe failed during startup wait: {e}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "table {table_name:?} never appeared after fixture startup"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -168,15 +206,10 @@ async fn delete_ets_table_fires_on_async_disconnect() {
 
     let table_name = Atom::known("erly_anchor_tokio_tbl1");
 
-    assert!(
-        fixture.wait_for_registered_name("erly_anchor_tokio_owner1", Duration::from_secs(10)),
-        "eval did not complete"
-    );
-
-    assert!(
-        ets_table_exists(&fixture, table_name.clone()),
-        "table should exist after fixture startup"
-    );
+    // Wait for the eval to complete by polling for the table itself: the
+    // registered owner name can appear before the spawned owner has
+    // created the table.
+    wait_for_table(&fixture, &table_name);
 
     let local_node = fixture.local_identity("anchorasynclocal1").node_name;
     let mut client = connect_async_client(&fixture, "anchorasynclocal1").await;
@@ -199,14 +232,20 @@ async fn delete_ets_table_fires_on_async_disconnect() {
         "async anchor driver should shut down cleanly"
     );
 
-    // Poll until the table is deleted or the budget expires.
+    // Poll until the table is deleted or the budget expires. A failed
+    // probe observation counts neither way; a persistent failure is fatal
+    // with its diagnostic.
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut table_gone = false;
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if !ets_table_exists(&fixture, table_name.clone()) {
-            table_gone = true;
-            break;
+        match ets_table_state(&fixture, table_name.clone()) {
+            Ok(false) => {
+                table_gone = true;
+                break;
+            }
+            Ok(true) => {}
+            Err(e) => panic!("ets probe failed during cleanup wait: {e}"),
         }
     }
     assert!(table_gone, "ETS table should be deleted after disconnect");
@@ -232,17 +271,8 @@ async fn cleanup_now_runs_actions_synchronously() {
 
     let table_name = Atom::known("erly_anchor_tokio_tbl2");
 
-    assert!(
-        fixture.wait_for_registered_name("erly_anchor_tokio_owner2", Duration::from_secs(10)),
-        "eval did not complete"
-    );
-
-    // Establish the table's presence independently of the anchor's own
-    // install acknowledgement, mirroring the blocking cleanup fixture.
-    assert!(
-        ets_table_exists(&fixture, table_name.clone()),
-        "table should exist after fixture startup"
-    );
+    // Wait for the eval to complete by polling for the table itself.
+    wait_for_table(&fixture, &table_name);
 
     let local_node = fixture.local_identity("anchorasynclocal2").node_name;
     let mut client = connect_async_client(&fixture, "anchorasynclocal2").await;
@@ -260,10 +290,11 @@ async fn cleanup_now_runs_actions_synchronously() {
         .await
         .expect("cleanup_now");
 
-    assert!(
-        !ets_table_exists(&fixture, table_name),
-        "ETS table should be deleted after cleanup_now"
-    );
+    match ets_table_state(&fixture, table_name) {
+        Ok(false) => {}
+        Ok(true) => panic!("ETS table should be deleted after cleanup_now"),
+        Err(e) => panic!("ets probe failed after cleanup_now: {e}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -286,10 +317,8 @@ async fn dismiss_keeps_table_intact() {
 
     let table_name = Atom::known("erly_anchor_tokio_tbl3");
 
-    assert!(
-        fixture.wait_for_registered_name("erly_anchor_tokio_owner3", Duration::from_secs(10)),
-        "eval did not complete"
-    );
+    // Wait for the eval to complete by polling for the table itself.
+    wait_for_table(&fixture, &table_name);
 
     let local_node = fixture.local_identity("anchorasynclocal3").node_name;
     let mut client = connect_async_client(&fixture, "anchorasynclocal3").await;
@@ -304,8 +333,9 @@ async fn dismiss_keeps_table_intact() {
 
     client.dismiss(TIMEOUT).await.expect("dismiss");
 
-    assert!(
-        ets_table_exists(&fixture, table_name),
-        "ETS table should still exist after dismiss"
-    );
+    match ets_table_state(&fixture, table_name) {
+        Ok(true) => {}
+        Ok(false) => panic!("ETS table should still exist after dismiss"),
+        Err(e) => panic!("ets probe failed after dismiss: {e}"),
+    }
 }

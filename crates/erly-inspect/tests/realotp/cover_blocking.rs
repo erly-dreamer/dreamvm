@@ -30,10 +30,6 @@ const COVWORKER_SRC: &str = concat!(
     "helper(X) -> X * 4.\n"
 );
 
-/// Compile covworker.erl with `+line_coverage` using `erlc` from the host.
-///
-/// Returns the tmp dir path, or an error string. Both the `.erl` and `.beam`
-/// files are written to the returned directory.
 /// The typed dist failures worth another boot attempt: a refused or
 /// unready dist socket, a reply deadline, a channel that closed mid
 /// exchange, or an EPMD name the booting peer has not registered yet.
@@ -87,46 +83,79 @@ fn is_transient_setup_error(error: &str) -> bool {
     error.starts_with("transient")
 }
 
-fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
+/// Compile one fixture module with the selected `erlc`.
+///
+/// One preparation policy for every fixture compile: directory, source
+/// write, nonzero compiler exit, missing output, and any spawn failure
+/// other than a missing tool are hard errors. The only skip is the
+/// selected `erlc` tool being unavailable, which is the sole `Err`
+/// returned (`ErrorKind::NotFound` from the spawn) for the caller's
+/// optional-compiler branch.
+///
+/// The output check exists because `erlc` can exit zero after a compile
+/// failure (for example an undefined parse transform supplied through
+/// `ERL_COMPILER_OPTIONS`), leaving no `.beam` behind.
+fn compile_fixture_module(
+    tmpdir: &str,
+    module_source: &str,
+    module_file: &str,
+    beam_file: &str,
+    erlc_opts: &[&str],
+) -> Result<(), String> {
     use std::fs;
 
-    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
+    fs::create_dir_all(tmpdir).unwrap_or_else(|e| panic!("mkdir {tmpdir}: {e}"));
 
-    let src = format!("{tmpdir}/covworker.erl");
-    fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
+    let src = format!("{tmpdir}/{module_file}");
+    fs::write(&src, module_source).unwrap_or_else(|e| panic!("write {src}: {e}"));
 
-    // Compile with +line_coverage so the same .beam works for all three modes.
-    let status = otp_command("erlc")
-        .args(["+line_coverage", "-o", tmpdir, &src])
-        .status()
-        .map_err(|e| format!("erlc spawn: {e}"))?;
-    if !status.success() {
-        return Err(format!("erlc failed: exit code {status}"));
-    }
-
+    let mut command = otp_command("erlc");
+    command.args(erlc_opts).args(["-o", tmpdir, &src]);
+    let status = match command.status() {
+        Ok(status) => status,
+        // A missing erlc tool is the one legitimate skip.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("erlc spawn: {e}"));
+        }
+        // Any other spawn failure (a non-executable candidate, permission
+        // denied) must not end the test as a successful skip.
+        Err(e) => panic!("erlc spawn failed for {src}: {e}"),
+    };
+    assert!(
+        status.success(),
+        "erlc failed for {src}: exit code {status}"
+    );
+    let beam = format!("{tmpdir}/{beam_file}");
+    assert!(
+        std::path::Path::new(&beam).exists(),
+        "erlc produced no {beam} for {src}; a zero-exit compile failure is a hard error"
+    );
     Ok(())
+}
+
+/// Compile covworker.erl with `+line_coverage` so the same `.beam` works
+/// for all three native modes. Both files are written to `tmpdir`.
+fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
+    compile_fixture_module(
+        tmpdir,
+        COVWORKER_SRC,
+        "covworker.erl",
+        "covworker.beam",
+        &["+line_coverage"],
+    )
 }
 
 /// Compile covworker.erl with `+debug_info` (not `+line_coverage`) for
 /// form-patch tests. `+line_coverage` strips the abstract_code from the Dbgi
 /// chunk (sets it to `none`); form-patch requires the full abstract_code.
 fn prepare_covworker_debug_info(tmpdir: &str) -> Result<(), String> {
-    use std::fs;
-
-    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
-
-    let src = format!("{tmpdir}/covworker.erl");
-    fs::write(&src, COVWORKER_SRC).map_err(|e| format!("write {src}: {e}"))?;
-
-    let status = otp_command("erlc")
-        .args(["+debug_info", "-o", tmpdir, &src])
-        .status()
-        .map_err(|e| format!("erlc spawn: {e}"))?;
-    if !status.success() {
-        return Err(format!("erlc failed: exit code {status}"));
-    }
-
-    Ok(())
+    compile_fixture_module(
+        tmpdir,
+        COVWORKER_SRC,
+        "covworker.erl",
+        "covworker.beam",
+        &["+debug_info"],
+    )
 }
 
 fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
@@ -225,11 +254,18 @@ fn reload_covworker(rpc: &mut Rpc, conn: &mut DistConnection) -> Result<(), Stri
 }
 
 /// RPC `covworker:go()` exactly `n` times (deterministic hit count).
+///
+/// A completed call counts as workload only when the reply is go/0's
+/// product (24): a completed RPC error (a badrpc envelope, a remote EXIT)
+/// must not advance the loop as if the call had run.
 fn drive_covworker(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(), String> {
     for _ in 0..n {
         let (pending_id, msg) = rpc.call(a("covworker"), a("go"), Term::Nil);
         conn.send(msg).map_err(|e| format!("send go: {e}"))?;
-        recv_reply(rpc, conn, pending_id)?;
+        let reply = recv_reply(rpc, conn, pending_id)?;
+        if erly_etf::term_to_u64(&reply) != Some(24) {
+            return Err(format!("covworker:go() returned {reply:?}; expected 24"));
+        }
     }
     Ok(())
 }
@@ -581,22 +617,14 @@ const COVWORKER_BRANCH_SRC: &str = concat!(
 );
 
 fn prepare_branch_worker(tmpdir: &str) -> Result<(), String> {
-    use std::fs;
-
-    fs::create_dir_all(tmpdir).map_err(|e| format!("mkdir {tmpdir}: {e}"))?;
-
-    let src = format!("{tmpdir}/covworker_branch.erl");
-    fs::write(&src, COVWORKER_BRANCH_SRC).map_err(|e| format!("write {src}: {e}"))?;
-
     // debug_info suffices for form-patch (Dbgi abstract_code is present).
-    let status = otp_command("erlc")
-        .args(["+debug_info", "-o", tmpdir, &src])
-        .status()
-        .map_err(|e| format!("erlc spawn: {e}"))?;
-    if !status.success() {
-        return Err(format!("erlc failed: exit code {status}"));
-    }
-    Ok(())
+    compile_fixture_module(
+        tmpdir,
+        COVWORKER_BRANCH_SRC,
+        "covworker_branch.erl",
+        "covworker_branch.beam",
+        &["+debug_info"],
+    )
 }
 
 fn start_form_patch_node(name: &str, tmpdir: &str, module: &str) -> Option<OtpFixture> {
@@ -767,20 +795,28 @@ fn fp_branch_mode_snapshot_has_branch_hits() {
 
             // classify(1) -> positive (true branch); classify(-1) -> nonpositive
             // (false branch). Each call exercises a different branch arm.
-            let drive_classify =
-                |rpc: &mut Rpc, conn: &mut DistConnection, arg: i32| -> Result<(), String> {
-                    let args = Term::List {
-                        elements: vec![Term::Integer(arg)],
-                        tail: Box::new(Term::Nil),
-                    };
-                    let (pending_id, msg) = rpc.call(a("covworker_branch"), a("classify"), args);
-                    conn.send(msg).map_err(|e| format!("send classify: {e}"))?;
-                    recv_reply(rpc, conn, pending_id)?;
-                    Ok(())
+            let drive_classify = |rpc: &mut Rpc,
+                                  conn: &mut DistConnection,
+                                  arg: i32,
+                                  expected: &str|
+             -> Result<(), String> {
+                let args = Term::List {
+                    elements: vec![Term::Integer(arg)],
+                    tail: Box::new(Term::Nil),
                 };
+                let (pending_id, msg) = rpc.call(a("covworker_branch"), a("classify"), args);
+                conn.send(msg).map_err(|e| format!("send classify: {e}"))?;
+                let reply = recv_reply(rpc, conn, pending_id)?;
+                match &reply {
+                    Term::Atom(r) if r.as_str() == expected => Ok(()),
+                    other => Err(format!(
+                        "classify({arg}) returned {other:?}; expected {expected:?}"
+                    )),
+                }
+            };
 
-            drive_classify(&mut aux_rpc, &mut aux_conn, 1)?;
-            drive_classify(&mut aux_rpc, &mut aux_conn, -1)?;
+            drive_classify(&mut aux_rpc, &mut aux_conn, 1, "positive")?;
+            drive_classify(&mut aux_rpc, &mut aux_conn, -1, "nonpositive")?;
 
             let snap = session
                 .snapshot(TIMEOUT)
@@ -1036,6 +1072,9 @@ fn start_elixir_node(
 }
 
 /// Drive `ElixirCalc.add/2` exactly `n` times.
+///
+/// A completed call counts as workload only when the reply is add(3, 4)'s
+/// sum (7).
 fn drive_elixir_calc(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result<(), String> {
     for _ in 0..n {
         let args = Term::List {
@@ -1044,7 +1083,12 @@ fn drive_elixir_calc(rpc: &mut Rpc, conn: &mut DistConnection, n: u32) -> Result
         };
         let (pending_id, msg) = rpc.call(a("Elixir.ElixirCalc"), a("add"), args);
         conn.send(msg).map_err(|e| format!("send: {e}"))?;
-        recv_reply(rpc, conn, pending_id)?;
+        let reply = recv_reply(rpc, conn, pending_id)?;
+        if erly_etf::term_to_u64(&reply) != Some(7) {
+            return Err(format!(
+                "ElixirCalc.add(3, 4) returned {reply:?}; expected 7"
+            ));
+        }
     }
     Ok(())
 }
@@ -1349,20 +1393,28 @@ fn fp_branch_mode_snapshot_has_real_labels_and_node_lines() {
                 .map_err(begin_setup_error)?;
 
             // Drive both arms: classify(1) -> true arm, classify(-1) -> false arm.
-            let drive_classify =
-                |rpc: &mut Rpc, conn: &mut DistConnection, arg: i32| -> Result<(), String> {
-                    let args = Term::List {
-                        elements: vec![Term::Integer(arg)],
-                        tail: Box::new(Term::Nil),
-                    };
-                    let (pending_id, msg) = rpc.call(a("covworker_branch"), a("classify"), args);
-                    conn.send(msg).map_err(|e| format!("send classify: {e}"))?;
-                    recv_reply(rpc, conn, pending_id)?;
-                    Ok(())
+            let drive_classify = |rpc: &mut Rpc,
+                                  conn: &mut DistConnection,
+                                  arg: i32,
+                                  expected: &str|
+             -> Result<(), String> {
+                let args = Term::List {
+                    elements: vec![Term::Integer(arg)],
+                    tail: Box::new(Term::Nil),
                 };
+                let (pending_id, msg) = rpc.call(a("covworker_branch"), a("classify"), args);
+                conn.send(msg).map_err(|e| format!("send classify: {e}"))?;
+                let reply = recv_reply(rpc, conn, pending_id)?;
+                match &reply {
+                    Term::Atom(r) if r.as_str() == expected => Ok(()),
+                    other => Err(format!(
+                        "classify({arg}) returned {other:?}; expected {expected:?}"
+                    )),
+                }
+            };
 
-            drive_classify(&mut aux_rpc, &mut aux_conn, 1)?;
-            drive_classify(&mut aux_rpc, &mut aux_conn, -1)?;
+            drive_classify(&mut aux_rpc, &mut aux_conn, 1, "positive")?;
+            drive_classify(&mut aux_rpc, &mut aux_conn, -1, "nonpositive")?;
 
             let snap = session
                 .snapshot(TIMEOUT)
@@ -1608,24 +1660,35 @@ fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
 
             // Drive all 3 arms of classify/1.
             // arm 0: :pos, arm 1: :neg, arm 2: wildcard (anything else).
-            for atom in &["pos", "neg", "other_val"] {
+            // The expected return atom must come back before the call counts.
+            for (arg, expected) in &[
+                ("pos", "positive"),
+                ("neg", "negative"),
+                ("other_val", "other"),
+            ] {
                 let args = Term::List {
-                    elements: vec![Term::Atom(a(atom))],
+                    elements: vec![Term::Atom(a(arg))],
                     tail: Box::new(Term::Nil),
                 };
                 let (pending_id, msg) =
                     aux_rpc.call(a("Elixir.ElixirBranchy"), a("classify"), args);
                 aux_conn
                     .send(msg)
-                    .map_err(|e| format!("send classify({atom}): {e}"))?;
-                recv_reply(&mut aux_rpc, &mut aux_conn, pending_id)?;
+                    .map_err(|e| format!("send classify({arg}): {e}"))?;
+                let reply = recv_reply(&mut aux_rpc, &mut aux_conn, pending_id)?;
+                match &reply {
+                    Term::Atom(r) if r.as_str() == *expected => {}
+                    other => Err(format!(
+                        "classify({arg}) returned {other:?}; expected {expected:?}"
+                    ))?,
+                }
             }
 
             // Drive both arms of check/1.
             // Elixir if: false arm is index 0, true arm is index 1.
             // check(1): 1>0 == true -> true arm (index 1).
             // check(-1): -1>0 == false -> false arm (index 0).
-            for n in &[1i32, -1i32] {
+            for (n, expected) in &[(1i32, "positive"), (-1i32, "nonpositive")] {
                 let args = Term::List {
                     elements: vec![Term::Integer(*n)],
                     tail: Box::new(Term::Nil),
@@ -1634,7 +1697,13 @@ fn fp_elixir_branch_mode_generated_flag_and_node_lines() {
                 aux_conn
                     .send(msg)
                     .map_err(|e| format!("send check({n}): {e}"))?;
-                recv_reply(&mut aux_rpc, &mut aux_conn, pending_id)?;
+                let reply = recv_reply(&mut aux_rpc, &mut aux_conn, pending_id)?;
+                match &reply {
+                    Term::Atom(r) if r.as_str() == *expected => {}
+                    other => Err(format!(
+                        "check({n}) returned {other:?}; expected {expected:?}"
+                    ))?,
+                }
             }
 
             let snap = session

@@ -3,6 +3,7 @@ use std::time::Duration;
 use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec, SentinelStep, expected_otp_major, selected_otp_version,
 };
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_inspect::process_info::blocking::{
     Item, MonitorTarget, ProcessInfoClient, ProcessInfoClientError,
@@ -50,16 +51,92 @@ fn process_label_available() -> bool {
     major > 27 || (major == 27 && minor >= 2)
 }
 
+/// Run one raw RPC over a fresh dist connection and return the reply term.
+///
+/// The independent observation source for the known-state pins: the typed
+/// projection must agree with the wire terms the peer actually produced,
+/// not merely emit documented variants.
+fn run_raw_rpc(
+    fixture: &OtpFixture,
+    local_short: &str,
+    module: &str,
+    function: &str,
+    args: Term,
+) -> Result<Term, String> {
+    let local = fixture.local_identity(local_short);
+    let peer = fixture.peer_node_name();
+    let mut conn =
+        erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
+            .map_err(|e| format!("raw connect: {e}"))?;
+    let local_caller = LocalCaller::try_from(&local).map_err(|e| format!("local_caller: {e}"))?;
+    let mut rpc = Rpc::new(local_caller, false);
+    let module_atom = Atom::from_utf8(module.as_bytes()).expect("module atom");
+    let function_atom = Atom::from_utf8(function.as_bytes()).expect("function atom");
+    let (pending_id, msg) = rpc.call(module_atom, function_atom, args);
+    erly_dist::blocking::DistConnection::send(&mut conn, msg)
+        .map_err(|e| format!("raw send: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            rpc.cancel(pending_id);
+            return Err("raw RPC timed out".into());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let events = erly_dist::blocking::DistConnection::poll(
+            &mut conn,
+            remaining.min(Duration::from_millis(100)),
+        )
+        .map_err(|e| format!("raw poll: {e}"))?;
+        for ev in events {
+            rpc.on_event(ev);
+        }
+        while let Some(out) = rpc.take_outbound() {
+            erly_dist::blocking::DistConnection::send(&mut conn, out)
+                .map_err(|e| format!("raw send outbound: {e}"))?;
+        }
+        match rpc.poll(pending_id) {
+            Status::Ready(reply) => return Ok(reply),
+            Status::Pending => {}
+            Status::Unknown => return Err("raw RPC went unknown: connection dropped".into()),
+        }
+    }
+}
+
+/// A proper Erlang list term from `elements`.
+fn proper_term_list(elements: Vec<Term>) -> Term {
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
 /// Connect, exercise list_processes, info, info_items, and dead-pid handling.
 #[test]
 fn process_info_live_against_real_otp() {
-    let Some(fixture) = crate::shared_default_fixture() else {
-        return; // toolchain not available; skip gracefully.
+    // The status / priority assertions need a process in a known state:
+    // a spawned process blocked in receive on an empty mailbox is always
+    // `waiting` with the default `normal` priority, independent of this
+    // crate's decoder vocabulary. Matching every populated variant would
+    // pass even with variant misrouting, since the decoder only produces
+    // documented variants.
+    let eval = "spawn(fun() -> \
+                    register(erly_status_probe, self()), \
+                    receive _ -> ok end \
+                end), \
+                timer:sleep(infinity).";
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processinfostatustest").eval(eval)) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
     };
+    assert!(
+        fixture.wait_for_registered_name("erly_status_probe", Duration::from_secs(10)),
+        "status probe process did not register within 10s"
+    );
 
-    let mut live = connect_to_fixture(fixture);
+    let mut live = connect_to_fixture(&fixture);
 
-    // -- list_processes --
+    // list_processes: the typed surface on a plain fixture node.
     let pids = live.list_processes().expect("list_processes");
     assert!(
         !pids.is_empty(),
@@ -67,55 +144,100 @@ fn process_info_live_against_real_otp() {
     );
     eprintln!("list_processes: {} pids", pids.len());
 
-    // -- info (default 17-item set) --
-    let pid = pids[0].clone();
-    let info = live
-        .info(pid.clone())
-        .expect("info call")
-        .expect("process should be alive");
+    // Resolve the probe's pid directly from the peer's registry.
+    let probe_name = Atom::from_utf8(b"erly_status_probe").expect("valid atom");
+    let whereis_reply = run_raw_rpc(
+        &fixture,
+        "pitest_whereis",
+        "erlang",
+        "whereis",
+        proper_term_list(vec![Term::Atom(probe_name.clone())]),
+    )
+    .expect("whereis call");
+    let probe_pid = match &whereis_reply {
+        Term::Pid(pid) => pid.clone(),
+        Term::Atom(a) if a.as_str() == "undefined" => {
+            panic!("erly_status_probe was registered but whereis says undefined")
+        }
+        other => panic!("whereis(erly_status_probe) returned {other:?}"),
+    };
 
-    // Variant-level assertions against real OTP. Spot-checking that
-    // status / priority are Some(_) caught populated-vs-empty but not
-    // variant-misrouting (the SysStatus.module bug shape -- decoder
-    // claims one variant, OTP produces another). Asserting on the
-    // variant set itself locks the decoder against real OTP's atom set.
-    let status = info
-        .status
-        .as_ref()
-        .expect("status should be populated by the default info call");
-    assert!(
-        matches!(
-            status,
-            ProcessStatus::Exiting
-                | ProcessStatus::GarbageCollecting
-                | ProcessStatus::Waiting
-                | ProcessStatus::Running
-                | ProcessStatus::Runnable
-                | ProcessStatus::Suspended
-        ),
-        "status must be a documented ProcessStatus variant; got {status:?}"
+    // Independently confirm the known state on the wire before asserting
+    // the typed projection: the raw process_info terms are what the peer
+    // produced, decoded here without the crate under test. The sleeper
+    // registers before it enters receive, so OTP can schedule this lookup
+    // between registration and the receive; poll within the readiness
+    // budget until the probe has actually blocked.
+    let waiting = Term::Tuple(vec![
+        Term::Atom(Atom::known("status")),
+        Term::Atom(Atom::known("waiting")),
+    ]);
+    let raw_status_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let raw_status = loop {
+        let reply = run_raw_rpc(
+            &fixture,
+            "pitest_rawstatus",
+            "erlang",
+            "process_info",
+            proper_term_list(vec![
+                Term::Pid(probe_pid.clone()),
+                Term::Atom(Atom::known("status")),
+            ]),
+        )
+        .expect("raw status call");
+        if reply == waiting {
+            break reply;
+        }
+        assert!(
+            std::time::Instant::now() < raw_status_deadline,
+            "the probe never became waiting on the wire; last {reply:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!("raw wire status: {raw_status:?}");
+    let raw_priority = run_raw_rpc(
+        &fixture,
+        "pitest_rawprio",
+        "erlang",
+        "process_info",
+        proper_term_list(vec![
+            Term::Pid(probe_pid.clone()),
+            Term::Atom(Atom::known("priority")),
+        ]),
+    )
+    .expect("raw priority call");
+    assert_eq!(
+        raw_priority,
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("priority")),
+            Term::Atom(Atom::known("normal")),
+        ]),
+        "the probe must independently be normal priority on the wire; got {raw_priority:?}"
     );
-    let priority = info
-        .priority
-        .as_ref()
-        .expect("priority should be populated by the default info call");
+
+    // The typed projection must agree with the independently observed wire
+    // state.
+    let info = live
+        .info(probe_pid.clone())
+        .expect("info call")
+        .expect("probe process should be alive");
     assert!(
-        matches!(
-            priority,
-            ProcessPriority::Low
-                | ProcessPriority::Normal
-                | ProcessPriority::High
-                | ProcessPriority::Max
-        ),
-        "priority must be a documented ProcessPriority variant; got {priority:?}"
+        matches!(info.status.as_ref(), Some(ProcessStatus::Waiting)),
+        "the wire-confirmed waiting probe must decode as Waiting; got {:?}",
+        info.status
+    );
+    assert!(
+        matches!(info.priority.as_ref(), Some(ProcessPriority::Normal)),
+        "the wire-confirmed normal-priority probe must decode as Normal; got {:?}",
+        info.priority
     );
     assert!(
         info.message_queue_len.is_some(),
         "message_queue_len should be populated by the default info call"
     );
     eprintln!(
-        "info: status={status:?}, priority={priority:?}, message_queue_len={:?}",
-        info.message_queue_len
+        "info: status={:?}, priority={:?}, message_queue_len={:?}",
+        info.status, info.priority, info.message_queue_len
     );
 
     // info_items: memory + reductions, plus label where OTP supports it.
@@ -124,7 +246,7 @@ fn process_info_live_against_real_otp() {
         items.push(Item::Label);
     }
     let info2 = live
-        .info_items(pid, &items)
+        .info_items(probe_pid, &items)
         .expect("info_items call")
         .expect("process should still be alive");
 

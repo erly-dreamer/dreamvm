@@ -16,6 +16,10 @@ fn code_server_name() -> erly_etf::Term {
 
 fn connect_to_fixture(fixture: &OtpFixture) -> SysClient {
     let client_name = crate::unique_client_name("sysclient");
+    // The intended operation timeout for the test body; the sentinel probe
+    // temporarily shortens it and each Ready path restores it so later
+    // operations do not inherit the boot-race probe budget.
+    let operation_timeout = Duration::from_secs(5);
     fixture
         .connect_live_with_retry(
             &client_name,
@@ -38,7 +42,12 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SysClient {
                 // once the node is ready.
                 live.set_rpc_timeout(Duration::from_millis(500));
                 match live.get_status(code_server_name()) {
-                    Ok(_) => SentinelStep::Ready,
+                    Ok(_) => {
+                        // Restore the operation timeout: the 500ms probe
+                        // budget applies to readiness iterations only.
+                        live.set_rpc_timeout(operation_timeout);
+                        SentinelStep::Ready
+                    }
                     Err(SysClientError::NodeDown { .. })
                     | Err(SysClientError::RpcTimeout { .. })
                     | Err(SysClientError::UnexpectedReply { .. }) => SentinelStep::Transient,

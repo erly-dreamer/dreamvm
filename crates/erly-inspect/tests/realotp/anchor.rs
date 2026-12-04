@@ -52,10 +52,14 @@ const TABLE_OWNER_EVAL3: &str = "Owner = spawn(fun() -> \
 
 /// Connect to the fixture and return a warmed `(DistConnection, Rpc)` pair.
 ///
-/// Uses the harness retry-through-NodeDown helper with a no-op
-/// `erlang:node/0` sentinel so the returned pair has already round-tripped
-/// one RPC before any caller-side anchor operations.
+/// Uses the harness retry-through-NodeDown helper with an `erlang:node/0`
+/// sentinel so the returned pair has already round-tripped one RPC before
+/// any caller-side anchor operations. Readiness requires the sentinel's
+/// reply to be the peer's own node name: `erlang:node/0` runs on the peer,
+/// so any other completed reply (a remote failure term wrapped in a ready
+/// status) is not evidence that the channel works.
 fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConnection, Rpc) {
+    let expected_peer = fixture.peer_node_name();
     fixture
         .connect_live_with_retry(
             local_short_name,
@@ -86,7 +90,17 @@ fn connect_to_fixture(fixture: &OtpFixture, local_short_name: &str) -> (DistConn
                         rpc.on_event(ev);
                     }
                     match rpc.poll(id) {
-                        Status::Ready(_) => return SentinelStep::Ready,
+                        Status::Ready(reply) => match &reply {
+                            Term::Atom(a) if a.as_str() == expected_peer.as_str() => {
+                                return SentinelStep::Ready;
+                            }
+                            other => {
+                                return SentinelStep::Fatal(format!(
+                                    "node sentinel returned {other:?}; expected the peer name {:?}",
+                                    expected_peer.as_str()
+                                ));
+                            }
+                        },
                         Status::Pending => continue,
                         Status::Unknown => return SentinelStep::Transient,
                     }
@@ -142,35 +156,69 @@ fn proper_list(elems: Vec<Term>) -> Term {
     }
 }
 
-/// Check whether an ETS table named `table_name` exists on the fixture
-/// by calling `ets:info(TableName)`. Returns `true` if the table exists
-/// (reply is not `undefined`).
+/// Probe whether an ETS table named `table_name` exists on the fixture
+/// by calling `ets:info(TableName)`.
+///
+/// Returns `Ok(true)` when the peer returned table metadata (the proplist
+/// shape of an existing table), `Ok(false)` when it returned the atom
+/// `undefined` (explicit absence), and `Err` for a transport-side probe
+/// failure (connect, send, poll, reply deadline, channel closed). Any
+/// other reply shape, including a completed RPC failure term, is evidence
+/// of neither presence nor absence and fails the test immediately
+/// (panics) with the offending term.
 ///
 /// Wraps connect + probe in `try_with_retry`: immediately after a prior
 /// connection's teardown the new connect can briefly race with the
 /// node's net_kernel cleanup of the old peer entry, surfacing as
 /// `Status::Unknown` on the probe RPC. The harness helper handles the
 /// transient classifier + retry budget uniformly across realotp tests.
-fn ets_table_exists(fixture: &OtpFixture, table_name: Atom) -> bool {
+fn ets_table_state(fixture: &OtpFixture, table_name: Atom) -> Result<bool, String> {
     let probe_short_name = format!("etsprobe{}", rand_suffix());
-    let reply = try_with_retry(
+    try_with_retry(
         5,
         Duration::from_millis(300),
-        |_e: &String| true, // every probe-side error is a transient worth retrying
+        |_e: &String| true, // transport-side probe errors are transient worth retrying
         || {
             let (mut conn, mut rpc) = connect_to_fixture(fixture, &probe_short_name);
-            let args = proper_list(vec![Term::Atom(table_name.clone())]);
-            run_rpc_call(
+            let reply = run_rpc_call(
                 &mut conn,
                 &mut rpc,
                 Atom::known("ets"),
                 Atom::known("info"),
-                args,
-            )
+                proper_list(vec![Term::Atom(table_name.clone())]),
+            )?;
+            match &reply {
+                // ets:info/1 returns `undefined` exactly when the table is
+                // absent (`lib/stdlib/src/ets.erl`), and table metadata
+                // (a property list) when it exists.
+                Term::Atom(a) if a.as_str() == "undefined" => Ok(false),
+                Term::List { .. } => Ok(true),
+                other => panic!(
+                    "ets:info({table_name:?}) returned {other:?}; expected table metadata or the atom undefined"
+                ),
+            }
         },
     )
-    .unwrap_or_else(|e| panic!("ets probe failed after retries: {e}"));
-    !matches!(&reply, Term::Atom(a) if a.as_str() == "undefined")
+}
+
+/// Wait for the fixture's table-owning eval to finish.
+///
+/// Table presence is exactly the state every scenario asserts on, so
+/// readiness polls the table itself: the registered owner name can appear
+/// before the spawned owner process has executed `ets:new`, which would
+/// race a subsequent presence assertion.
+fn wait_for_table(fixture: &OtpFixture, table_name: &Atom) {
+    poll_until(
+        || match ets_table_state(fixture, table_name.clone()) {
+            Ok(true) => PollStep::Found(()),
+            Ok(false) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("ets probe failed during startup wait: {e}")),
+        },
+        Duration::from_secs(10),
+    )
+    .unwrap_or_else(|msg| {
+        panic!("table {table_name:?} never appeared after fixture startup: {msg}")
+    });
 }
 
 /// Probe whether `pid` is alive on the fixture via
@@ -241,19 +289,10 @@ fn delete_ets_table_fires_on_disconnect() {
 
     let table_name = Atom::known("erly_anchor_test_tbl");
 
-    // Wait for the eval to complete: the -eval registers the table owner
-    // process as `erly_anchor_table_owner`, which is a deterministic
-    // readiness signal. Polling replaces the fixed 300ms sleep that raced
-    // under workspace-parallel preflight load.
-    assert!(
-        fixture.wait_for_registered_name("erly_anchor_table_owner", Duration::from_secs(5)),
-        "erly_anchor_table_owner never registered -- eval did not complete"
-    );
-
-    assert!(
-        ets_table_exists(&fixture, table_name.clone()),
-        "table should exist after fixture startup eval"
-    );
+    // Wait for the eval to complete by polling for the table itself: the
+    // registered owner name can appear before the spawned owner has created
+    // the table, which would race the presence assertion below.
+    wait_for_table(&fixture, &table_name);
 
     // Connect and install the anchor. Retry past transient Rpc(Unknown)
     // during install -- the prior probe's TCP teardown can briefly race
@@ -289,23 +328,25 @@ fn delete_ets_table_fires_on_disconnect() {
     // OTP's monitor_node fires essentially immediately on orderly shutdown, but
     // the fixed 2s sleep raced under workspace-parallel load. Poll until the
     // table is gone (ETS delete is the cleanup action) or the budget expires.
+    // A failed probe observation counts neither way; the probe helper's own
+    // retry budget absorbs the teardown races, and a persistent failure is
+    // fatal with its diagnostic.
     poll_until(
-        || {
-            if !ets_table_exists(&fixture, table_name.clone()) {
-                PollStep::Found(())
-            } else {
-                PollStep::NotYet
-            }
+        || match ets_table_state(&fixture, table_name.clone()) {
+            Ok(false) => PollStep::Found(()),
+            Ok(true) => PollStep::NotYet,
+            Err(e) => PollStep::Fatal(format!("ets probe failed during cleanup wait: {e}")),
         },
         Duration::from_secs(10),
     )
     .unwrap_or_else(|msg| panic!("anchor cleanup never fired within budget: {msg}"));
 
     // Table is gone -- assert the final state for a clear failure message.
-    assert!(
-        !ets_table_exists(&fixture, table_name.clone()),
-        "ETS table should be deleted by anchor cleanup on disconnect"
-    );
+    match ets_table_state(&fixture, table_name.clone()) {
+        Ok(false) => {}
+        Ok(true) => panic!("ETS table should be deleted by anchor cleanup on disconnect"),
+        Err(e) => panic!("ets probe failed after cleanup: {e}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -327,18 +368,8 @@ fn explicit_cleanup_now_runs_synchronously() {
 
     let table_name = Atom::known("erly_anchor_test_tbl2");
 
-    // Wait for the eval to complete: the -eval registers the table owner
-    // process as `erly_anchor_table_owner2`. Polling replaces the fixed
-    // 300ms sleep that raced under workspace-parallel preflight load.
-    assert!(
-        fixture.wait_for_registered_name("erly_anchor_table_owner2", Duration::from_secs(5)),
-        "erly_anchor_table_owner2 never registered -- eval did not complete"
-    );
-
-    assert!(
-        ets_table_exists(&fixture, table_name.clone()),
-        "table should exist after fixture startup eval"
-    );
+    // Wait for the eval to complete by polling for the table itself.
+    wait_for_table(&fixture, &table_name);
 
     // Connect + install + cleanup_now, with install retried past the
     // transient post-probe handshake race (see scenario 1).
@@ -361,21 +392,28 @@ fn explicit_cleanup_now_runs_synchronously() {
             eprintln!("anchor installed, calling cleanup_now");
             anchor.cleanup_now(TIMEOUT)?;
             eprintln!("cleanup_now returned Ok(())");
+            // Probe the deletion while the anchor connection is still live
+            // (`conn` drops only when this closure returns): observing
+            // absence now can only be cleanup_now's work, because the
+            // peer-side {nodedown, _} route has not fired yet. This is the
+            // synchronous contract the test pins.
+            poll_until(
+                || match ets_table_state(&fixture, table_name.clone()) {
+                    Ok(false) => PollStep::Found(()),
+                    Ok(true) => PollStep::Fatal(
+                        "cleanup_now was acknowledged but the table is still present \
+                         while the anchor connection is live"
+                            .to_owned(),
+                    ),
+                    Err(e) => PollStep::Fatal(format!("ets probe failed after cleanup_now: {e}")),
+                },
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|msg| panic!("synchronous cleanup postcondition failed: {msg}"));
             Ok(())
         },
     )
     .unwrap_or_else(|e| panic!("Anchor::install + cleanup_now after retries: {e}"));
-
-    // Give the dist connection time to fully close before reconnecting.
-    // A small sleep avoids the transient case where the OTP node is still
-    // processing the previous connection's teardown.
-    std::thread::sleep(Duration::from_millis(500));
-
-    // The table should be deleted synchronously by cleanup_now.
-    assert!(
-        !ets_table_exists(&fixture, table_name.clone()),
-        "ETS table should be deleted synchronously by cleanup_now"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -403,17 +441,8 @@ fn dismiss_does_not_run_actions() {
 
     let table_name = Atom::known("erly_anchor_test_tbl3");
 
-    // Wait for the eval to complete: the -eval registers the table owner
-    // process as `erly_anchor_table_owner3`.
-    assert!(
-        fixture.wait_for_registered_name("erly_anchor_table_owner3", Duration::from_secs(5)),
-        "erly_anchor_table_owner3 never registered -- eval did not complete"
-    );
-
-    assert!(
-        ets_table_exists(&fixture, table_name.clone()),
-        "table should exist after fixture startup eval"
-    );
+    // Wait for the eval to complete by polling for the table itself.
+    wait_for_table(&fixture, &table_name);
 
     // Connect + install + dismiss. Retry past the transient post-probe
     // handshake race (see scenario 1). The peer-side anchor pid is kept so
@@ -466,8 +495,9 @@ fn dismiss_does_not_run_actions() {
 
     // The table must still exist: dismiss exits the anchor without running
     // the registered actions.
-    assert!(
-        ets_table_exists(&fixture, table_name.clone()),
-        "ETS table must NOT be deleted by dismiss -- actions should not run"
-    );
+    match ets_table_state(&fixture, table_name.clone()) {
+        Ok(true) => {}
+        Ok(false) => panic!("ETS table must NOT be deleted by dismiss; actions should not run"),
+        Err(e) => panic!("ets probe failed after dismiss: {e}"),
+    }
 }

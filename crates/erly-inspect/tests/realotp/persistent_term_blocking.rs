@@ -1,9 +1,35 @@
 use std::time::Duration;
 
-use dreamvm_test_support::otp_harness::{OtpFixture, SentinelStep};
+use dreamvm_test_support::otp_harness::{
+    OtpFixture, SentinelStep, expected_otp_major, selected_otp_version,
+};
 use erly_etf::Term;
 use erly_inspect::persistent_term::blocking::{PersistentTermClient, PersistentTermClientError};
 use erly_symbols::Atom;
+
+/// `persistent_term:put_new/2` was introduced in OTP 28.4
+/// (`erts/preloaded/src/persistent_term.erl`); older selectable peers do not
+/// export it, so the put_new assertions only run when the selected peer
+/// supports it.
+fn put_new_available() -> bool {
+    let version = selected_otp_version();
+    let (major, minor) = match version {
+        Some(version) => {
+            let mut parts = version.split('.');
+            let major = parts
+                .next()
+                .and_then(|part| part.parse::<u32>().ok())
+                .unwrap_or(0);
+            let minor = parts
+                .next()
+                .and_then(|part| part.parse::<u32>().ok())
+                .unwrap_or(0);
+            (major, minor)
+        }
+        None => (expected_otp_major(), 0),
+    };
+    major > 28 || (major == 28 && minor >= 4)
+}
 
 fn connect_to_fixture(fixture: &OtpFixture) -> PersistentTermClient {
     fixture
@@ -108,20 +134,24 @@ fn persistent_term_live_against_real_otp() {
         "get after put should return the stored value"
     );
 
-    let put_new_key = Term::Atom(Atom::known("erly_pt_put_new_key"));
-    let put_new_value = Term::Integer(456);
-    live.put_new(put_new_key.clone(), put_new_value.clone())
-        .expect("put_new (new key)");
-    live.put_new(put_new_key.clone(), put_new_value)
-        .expect("put_new (same value)");
-    let err = live
-        .put_new(put_new_key.clone(), Term::Integer(789))
-        .expect_err("put_new (different existing value)");
-    assert!(
-        matches!(err, PersistentTermClientError::BadRpc { .. }),
-        "different existing value should surface badarg as BadRpc"
-    );
-    assert!(live.erase(put_new_key).expect("erase put_new key"));
+    if put_new_available() {
+        let put_new_key = Term::Atom(Atom::known("erly_pt_put_new_key"));
+        let put_new_value = Term::Integer(456);
+        live.put_new(put_new_key.clone(), put_new_value.clone())
+            .expect("put_new (new key)");
+        live.put_new(put_new_key.clone(), put_new_value)
+            .expect("put_new (same value)");
+        let err = live
+            .put_new(put_new_key.clone(), Term::Integer(789))
+            .expect_err("put_new (different existing value)");
+        assert!(
+            matches!(err, PersistentTermClientError::BadRpc { .. }),
+            "different existing value should surface badarg as BadRpc"
+        );
+        assert!(live.erase(put_new_key).expect("erase put_new key"));
+    } else {
+        eprintln!("skipping put_new assertions: persistent_term:put_new/2 requires OTP 28.4+");
+    }
 
     // -- erase(k) -> true (the key we just put), then false (now absent) --
     let removed = live.erase(mutate_key.clone()).expect("erase (present)");

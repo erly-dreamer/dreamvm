@@ -11,18 +11,25 @@ use erly_dist::rpc::LocalCaller;
 use erly_inspect::cluster::fanout::FleetSession;
 use erly_symbols::NodeName;
 
-// Per-RPC deadline and the multiplier feeding warmup / survey budgets.
+// Per-RPC deadline and the shared scenario budget.
 //
-// 60s rather than the 15s baseline used by lighter realotp suites because
+// 30s rather than the 15s baseline used by lighter realotp suites because
 // cluster-fanout's tests spin up THREE `OtpFixture` BEAMs per test and run
 // fan-out surveys under workspace-parallel preflight load (4800+ tests
 // share the host). Under that pressure a single BEAM peer can be
 // CPU-starved long enough that a per-RPC deadline trips even though the
 // peer is alive. Empirically: 15s flapped ~50% of preflight runs; 30s
-// reduced to ~20%; 60s has held clean across runs. The value is a
-// per-RPC ceiling -- happy-path tests still finish in ~6-10s; the budget
-// only opens up under measurable stress.
+// reduced the flap rate to ~20%. The value is a per-RPC ceiling: happy-path
+// tests still finish in ~6-10s; the budget only opens up under measurable
+// stress.
+//
+// SCENARIO_BUDGET is one deadline each phased scenario draws down: the
+// initial readiness drain, the warm-up retries, and the retried survey
+// all cap their waits at what remains, so the waits a test spends on its
+// own phases sum below the runner cap for this binary (three 60-second
+// periods) and leave room for failure diagnostics.
 const TIMEOUT: Duration = Duration::from_secs(30);
+const SCENARIO_BUDGET: Duration = Duration::from_secs(120);
 const SHORT_TICK: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------------------
@@ -87,21 +94,36 @@ fn drain_until_peers_up(
     while Instant::now() < deadline {
         let events = pool.poll_events(SHORT_TICK);
         all.extend(events);
-        let up_count = all
-            .iter()
-            .filter(|e| {
-                if let PoolEvent::PeerUp { node, .. } = e {
-                    peers.contains(node)
-                } else {
-                    false
-                }
+        // Readiness comes from the pool's current peer states: an
+        // accumulated Up notice for a peer that has since dropped says
+        // nothing about its present readiness, so a notice count (even a
+        // distinct-identity count) can accept Up(A), Down(A), Up(B) as a
+        // ready fleet.
+        let snapshot = pool.peers();
+        let all_up = peers.iter().all(|node| {
+            snapshot.iter().any(|s| {
+                &s.node == node && matches!(s.state, erly_dist::pool::blocking::PeerState::Up)
             })
-            .count();
-        if up_count >= peers.len() {
+        });
+        if all_up {
             return all;
         }
     }
     all
+}
+
+/// Assert every requested peer is currently `Up` in the pool's snapshot.
+fn assert_peers_up(pool: &mut Pool<DistConnection>, peers: &[&NodeName]) {
+    let snapshot = pool.peers();
+    for peer in peers {
+        assert!(
+            snapshot
+                .iter()
+                .any(|s| &s.node == *peer
+                    && matches!(s.state, erly_dist::pool::blocking::PeerState::Up)),
+            "peer {peer} is not Up after the readiness drain: {snapshot:?}"
+        );
+    }
 }
 
 fn local_caller(local_short: &str) -> LocalCaller {
@@ -112,19 +134,18 @@ fn local_caller(local_short: &str) -> LocalCaller {
 /// Warm up the fleet by retrying process_count until `expected_successes`
 /// peers respond without NodeDown. Mitigates the fresh-connection NodeDown
 /// race: the first RPC on a brand-new dist connection can return
-/// `Status::Unknown` before the channel is fully alive. Retry up to
-/// `max_attempts` times with a short sleep between attempts.
+/// `Status::Unknown` before the channel is fully alive. Best-effort: every
+/// wait draws down the caller's shared scenario deadline, and the helper
+/// returns when the deadline is spent or readiness is reached.
 fn warmup_fleet(
     pool: &mut Pool<DistConnection>,
     peers: &[NodeName],
     expected_successes: usize,
-    max_attempts: u32,
+    deadline: Instant,
 ) {
-    let total_budget = TIMEOUT * max_attempts;
-    let deadline = Instant::now() + total_budget;
-
-    for _attempt in 0..max_attempts {
-        if Instant::now() >= deadline {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return;
         }
 
@@ -140,8 +161,9 @@ fn warmup_fleet(
             }
         }
 
-        // Wait for the re-armed peers to come back Up before trying the RPC.
-        let reconnect_deadline = Instant::now() + Duration::from_secs(5);
+        // Wait for the re-armed peers to come back Up before trying the RPC,
+        // never past the scenario deadline.
+        let reconnect_deadline = Instant::now() + Duration::from_secs(5).min(remaining);
         while Instant::now() < reconnect_deadline {
             let evs = pool.poll_events(SHORT_TICK);
             let _ = evs; // drain events // let the pool process events.
@@ -151,21 +173,34 @@ fn warmup_fleet(
         }
 
         if pool.healthy_count() >= expected_successes {
+            let remaining = deadline.saturating_duration_since(Instant::now());
             let mut fleet = FleetSession::new(pool);
-            let r = fleet.process_count(TIMEOUT);
+            let r = fleet.process_count(remaining.min(TIMEOUT));
             if r.success_count() >= expected_successes {
                 return;
             }
         }
 
-        // Brief pause before next attempt.
-        std::thread::sleep(Duration::from_millis(300));
+        // Brief pause before next attempt, never past the scenario deadline.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300).min(remaining));
     }
 }
 
 /// Run a fleet survey operation repeatedly until `expected` peers respond, or
-/// the deadline elapses. Re-arms any peer that drops between attempts. Returns
-/// the last `FleetResult`; the caller asserts on its shape.
+/// the deadline elapses. Re-arms any peer that drops between attempts.
+/// Returns the last completed `FleetResult`; the caller asserts on its
+/// shape.
+///
+/// The shared retry helper dispatches before checking the deadline, so the
+/// operation receives the remaining budget: an attempt never dispatches
+/// with no budget left, and a retry that wakes after the deadline returns
+/// the previous attempt's result instead of an empty placeholder that
+/// would erase that survey's peer failures. Callers cap the per-call
+/// timeout at the customary `TIMEOUT` ceiling themselves.
 ///
 /// Workspace-parallel stress can starve a fixture node long enough for the
 /// adapter to declare it `peer not responding` between warmup and survey;
@@ -179,9 +214,22 @@ fn survey_until_n_successes<T, F>(
 ) -> erly_inspect::cluster::fanout::FleetResult<T>
 where
     F: FnMut(
+        Duration,
         &mut FleetSession<'_, DistConnection>,
     ) -> erly_inspect::cluster::fanout::FleetResult<T>,
 {
+    // The last completed survey, returned when the budget is spent before
+    // the next attempt can dispatch.
+    let mut last_survey = None;
+
+    /// One retry attempt's outcome: either a survey was dispatched (and
+    /// stored with its threshold verdict), or the budget ran out before
+    /// dispatch.
+    enum Attempt {
+        Dispatched { met_threshold: bool },
+        BudgetSpent,
+    }
+
     dreamvm_test_support::otp_harness::retry_until_threshold(
         deadline,
         Duration::from_millis(300),
@@ -199,11 +247,34 @@ where
                 let _ = pool.poll_events(SHORT_TICK);
             }
 
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // Budget spent before this attempt can dispatch.
+                return Attempt::BudgetSpent;
+            }
             let mut fleet = FleetSession::new(pool);
-            op(&mut fleet)
+            let result = op(remaining.min(TIMEOUT), &mut fleet);
+            let met_threshold = result.success_count() >= expected;
+            last_survey = Some(result);
+            Attempt::Dispatched { met_threshold }
         },
-        |r| r.success_count() >= expected,
-    )
+        |attempt| match attempt {
+            Attempt::Dispatched { met_threshold } => *met_threshold,
+            // Nothing more can dispatch once the budget is spent.
+            Attempt::BudgetSpent => true,
+        },
+    );
+
+    // A dispatched survey stored itself; when the budget ran out before a
+    // dispatch, the last completed survey is still held here, so its peer
+    // failures survive instead of an empty placeholder erasing them.
+    last_survey
+        .take()
+        .unwrap_or_else(|| erly_inspect::cluster::fanout::FleetResult {
+            successes: Vec::new(),
+            failures: Vec::new(),
+            skipped: Vec::new(),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -253,34 +324,32 @@ fn process_count_three_nodes() {
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
 
-    let deadline = Instant::now() + TIMEOUT;
-    let events = drain_until_peers_up(
+    let scenario_deadline = Instant::now() + SCENARIO_BUDGET;
+    // Readiness drain and warm-up draw down the scenario's shared budget;
+    // the snapshot, not an accumulated notice count, decides when the
+    // fleet is up.
+    drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        deadline,
+        scenario_deadline,
     );
-    let up_count = events
-        .iter()
-        .filter(|e| matches!(e, PoolEvent::PeerUp { .. }))
-        .count();
-    assert!(up_count >= 3, "expected 3 PeerUp events, got: {up_count}");
+    assert_peers_up(&mut pool, &[&peer1, &peer2, &peer3]);
 
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
     warmup_fleet(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        5,
+        scenario_deadline,
     );
     // Retry the survey under a deadline: workspace-parallel stress can silence a
     // peer between warmup and the first survey attempt.
-    let survey_deadline = Instant::now() + TIMEOUT * 3;
     let result = survey_until_n_successes(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        survey_deadline,
-        |fleet| fleet.process_count(TIMEOUT),
+        scenario_deadline,
+        |budget, fleet| fleet.process_count(budget),
     );
 
     assert_eq!(
@@ -354,11 +423,11 @@ fn one_node_down_mid_survey() {
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
 
-    let deadline = Instant::now() + TIMEOUT;
+    let scenario_deadline = Instant::now() + SCENARIO_BUDGET;
     drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        deadline,
+        scenario_deadline,
     );
 
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
@@ -366,19 +435,18 @@ fn one_node_down_mid_survey() {
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        5,
+        scenario_deadline,
     );
 
-    // Confirm initial 3-peer survey works, retrying under a deadline so
-    // workspace-parallel stress (which can silence a peer between warmup and
-    // survey) doesn't cause a spurious failure.
-    let pre_deadline = Instant::now() + TIMEOUT * 3;
+    // Confirm initial 3-peer survey works, retrying under the scenario's
+    // shared deadline so workspace-parallel stress (which can silence a
+    // peer between warmup and survey) doesn't cause a spurious failure.
     let r = survey_until_n_successes(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        pre_deadline,
-        |fleet| fleet.process_count(TIMEOUT),
+        scenario_deadline,
+        |budget, fleet| fleet.process_count(budget),
     );
     assert_eq!(
         r.success_count(),
@@ -465,11 +533,11 @@ fn whereis_anywhere_finds_well_known_name() {
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
 
-    let deadline = Instant::now() + TIMEOUT;
+    let scenario_deadline = Instant::now() + SCENARIO_BUDGET;
     drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        deadline,
+        scenario_deadline,
     );
 
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
@@ -477,7 +545,7 @@ fn whereis_anywhere_finds_well_known_name() {
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        5,
+        scenario_deadline,
     );
     let mut fleet = FleetSession::new(&mut pool);
 
@@ -569,11 +637,11 @@ fn partition_view_detects_isolated_peers() {
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
 
-    let deadline = Instant::now() + TIMEOUT;
+    let scenario_deadline = Instant::now() + SCENARIO_BUDGET;
     drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        deadline,
+        scenario_deadline,
     );
 
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
@@ -581,7 +649,7 @@ fn partition_view_detects_isolated_peers() {
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        5,
+        scenario_deadline,
     );
     let client_node = NodeName::parse("fanout_pv_client@127.0.0.1").unwrap();
     let mut fleet = FleetSession::new(&mut pool);
@@ -681,11 +749,11 @@ fn health_fingerprints_three_nodes() {
     pool.add_peer(peer2.clone());
     pool.add_peer(peer3.clone());
 
-    let deadline = Instant::now() + TIMEOUT;
+    let scenario_deadline = Instant::now() + SCENARIO_BUDGET;
     drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
-        deadline,
+        scenario_deadline,
     );
 
     // Warm up to clear fresh-connection NodeDown race and net_ticktime flaps.
@@ -693,17 +761,22 @@ fn health_fingerprints_three_nodes() {
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        5,
+        scenario_deadline,
     );
     // Retry the survey under a deadline: workspace-parallel stress can silence a
     // peer between warmup and the first survey attempt.
-    let survey_deadline = Instant::now() + TIMEOUT * 3;
     let result = survey_until_n_successes(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         3,
-        survey_deadline,
-        |fleet| fleet.health_fingerprints(TIMEOUT),
+        scenario_deadline,
+        |budget, fleet| {
+            // The health survey runs three sequential RPCs on each peer,
+            // each honoring the caller's timeout; split the remaining
+            // budget three ways so the calls share one budget instead of
+            // each spending the whole remainder.
+            fleet.health_fingerprints(budget / 3)
+        },
     );
 
     assert_eq!(
