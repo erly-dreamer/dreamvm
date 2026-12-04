@@ -349,6 +349,16 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
         };
     }
 
+    // A URI-shaped tag with a scheme outside the recognized SCM set stays
+    // Unknown: `Mix.SCM.Git.format/1` prints its `:git` URL and
+    // `Mix.SCM.Path.format/1` prints its `:path` verbatim (Elixir
+    // `lib/mix/lib/mix/scm/{git,path}.ex`), so the two producers can emit
+    // the identical label and the tree output alone does not establish
+    // provenance.
+    if has_unrecognized_uri_scheme(tag) {
+        return SourceTag::Unknown(tag.to_string());
+    }
+
     // Mix.SCM.Path.format/1 returns opts[:path] verbatim (see
     // Elixir `lib/mix/lib/mix/scm/path.ex:15-17`), so any
     // relative-ish string with `/` or `.` and no URI scheme is a path dep.
@@ -359,29 +369,49 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
     SourceTag::Unknown(tag.to_string())
 }
 
+/// True when `s` looks like `scheme://...` with a syntactically valid
+/// scheme that [`has_scm_uri_scheme`] does not recognize.
+fn has_unrecognized_uri_scheme(s: &str) -> bool {
+    let Some(idx) = s.find("://") else {
+        return false;
+    };
+    let scheme = &s[..idx];
+    let valid = !scheme.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid && !has_scm_uri_scheme(s)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    /// A `file://` URI is a Git source, not a path: Mix.SCM.Git accepts any
-    /// `:git` URL (git handles local `file://` clones) and prints the URI
-    /// verbatim in `deps.tree`, with the revision after ` - ` when pinned.
+    /// A URI-shaped tag whose scheme is outside the recognized SCM set
+    /// stays Unknown: `Mix.SCM.Git.format/1` prints its `:git` URL and
+    /// `Mix.SCM.Path.format/1` prints its `:path` verbatim, so the two
+    /// producers can emit the identical label and the tree alone cannot
+    /// establish provenance.
     #[test]
-    fn file_scheme_git_uri_is_not_a_path() {
+    fn unrecognized_uri_scheme_tag_stays_unknown() {
+        for tag in ["mirror://host/repo", "mirror://host/repo - 1234567"] {
+            assert_eq!(
+                parse_mix_source_tag(tag),
+                SourceTag::Unknown(tag.to_string()),
+                "URI-shaped tag must not assert Git or Path provenance"
+            );
+        }
+        // Recognized SCM schemes still classify as Git.
+        assert!(matches!(
+            parse_mix_source_tag("https://host/repo"),
+            SourceTag::Git { .. }
+        ));
+        // A plain relative path is still a path dep.
         assert_eq!(
-            parse_mix_source_tag("file:///srv/repos/lib1"),
-            SourceTag::Git {
-                url: Some("file:///srv/repos/lib1".to_string()),
-                ref_: None,
-            }
-        );
-        assert_eq!(
-            parse_mix_source_tag("file:///srv/repos/lib1 - 1234567"),
-            SourceTag::Git {
-                url: Some("file:///srv/repos/lib1".to_string()),
-                ref_: Some("1234567".to_string()),
-            }
+            parse_mix_source_tag("../deps/lib1"),
+            SourceTag::Path("../deps/lib1".into())
         );
     }
 

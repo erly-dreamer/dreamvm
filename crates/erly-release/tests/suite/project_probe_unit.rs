@@ -144,21 +144,17 @@ fn mix_relative_path_dep_still_classified_as_path() {
 }
 
 #[test]
-fn mix_file_uri_source_tag_is_git_not_path() {
-    // Mix.SCM.Git accepts any `:git` URL (`accepts_options/2` puts the
-    // value straight into `opts[:git]`; git itself handles local
-    // `file://` clones) and `format/1` prints the URI verbatim, so a
-    // `file://` tag is a Git source, not a path. Mix.SCM.Path prints its
-    // `:path` option verbatim, and paths are not URIs.
-    let input = "my_app\n|-- local (file:///tmp/local_dep)\n";
+fn mix_uri_scheme_outside_scm_set_stays_unknown() {
+    // `Mix.SCM.Git.format/1` prints its `:git` URL and
+    // `Mix.SCM.Path.format/1` prints its `:path` verbatim, so a URI-shaped
+    // tag outside the recognized SCM schemes could come from either
+    // producer; the tree label alone must not assert Git or Path.
+    let input = "my_app\n|-- local (mirror://host/local_dep)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
     let dep = &tree.roots[0].children[0];
     match &dep.source {
-        SourceTag::Git { url, ref_ } => {
-            assert_eq!(url.as_deref(), Some("file:///tmp/local_dep"));
-            assert_eq!(ref_.as_deref(), None);
-        }
-        other => panic!("expected Git, got {other:?}"),
+        SourceTag::Unknown(tag) => assert_eq!(tag, "mirror://host/local_dep"),
+        other => panic!("expected Unknown, got {other:?}"),
     }
 }
 
