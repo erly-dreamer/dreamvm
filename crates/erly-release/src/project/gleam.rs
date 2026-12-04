@@ -141,17 +141,20 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
     for entry in rd {
         let entry = entry.map_err(|e| io_err(build_dir.to_path_buf(), e))?;
         let path = entry.path();
-        let Some(env_meta) = metadata_or_none(&path)? else {
-            continue;
-        };
-        if !env_meta.is_dir() {
-            continue;
-        }
+        // Filter by name before any metadata call: hidden entries and
+        // non-UTF-8 names are skipped without statting them, so a broken
+        // symlink named `.foo` cannot abort discovery.
         let env_name = match path.file_name().and_then(|n| n.to_str()) {
             Some(n) => n.to_string(),
             None => continue,
         };
         if env_name.starts_with('.') {
+            continue;
+        }
+        let Some(env_meta) = metadata_or_none(&path)? else {
+            continue;
+        };
+        if !env_meta.is_dir() {
             continue;
         }
         // Confirm `erlang/<pkg>` exists under this env to avoid false

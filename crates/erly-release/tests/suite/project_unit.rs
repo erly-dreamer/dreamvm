@@ -235,12 +235,21 @@ fn gleam_config_parse_error_on_malformed_toml() {
     );
 }
 
-/// Returns early (after restoring permissions) when the process can
+/// Returns true (after restoring permissions) when the process can
 /// still read the path despite mode bits -- a privileged process such as
 /// root bypasses permission checks, and the tests below need a real
-/// denial to exercise the error paths.
+/// denial to exercise the error paths. For files.
+#[cfg(unix)]
 fn can_read_despite_mode(path: &std::path::Path) -> bool {
     std::fs::read(path).is_ok()
+}
+
+/// Same precondition probe for paths whose read would fail regardless of
+/// privileges (a directory reads as EISDIR): stat something beneath the
+/// unsearchable directory instead.
+#[cfg(unix)]
+fn can_stat_despite_mode(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok()
 }
 
 #[cfg(unix)]
@@ -364,7 +373,10 @@ fn gleam_build_scan_surfaces_env_metadata_error() {
     let env_dir = dir.path().join("build").join("dev");
     std::fs::create_dir_all(env_dir.join("erlang").join("p")).unwrap();
     std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if can_read_despite_mode(&env_dir.join("erlang")) {
+    // Reading a directory fails as EISDIR regardless of privileges; the
+    // precondition is established by statting a path beneath the
+    // unsearchable directory.
+    if can_stat_despite_mode(&env_dir.join("erlang").join("p")) {
         std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         eprintln!("process bypasses mode-bit denial -- skipping");
         return;
@@ -380,6 +392,42 @@ fn gleam_build_scan_surfaces_env_metadata_error() {
     );
 }
 
+/// A hidden entry under `build/` is skipped by name before any metadata
+/// call, so a self-referential symlink named `.loop` cannot abort
+/// detection.
+#[cfg(unix)]
+#[test]
+fn gleam_build_scan_skips_hidden_entries_before_stat() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gleam.toml"), "name = \"p\"\n").unwrap();
+    let pkg_build = dir
+        .path()
+        .join("build")
+        .join("dev")
+        .join("erlang")
+        .join("p");
+    std::fs::create_dir_all(pkg_build.join("ebin")).unwrap();
+    std::os::unix::fs::symlink(".loop", dir.path().join("build").join(".loop")).unwrap();
+
+    let project = detect_gleam(dir.path())
+        .expect("hidden self-symlink must not abort detection")
+        .expect("gleam.toml present so a project is detected");
+    let envs: Vec<_> = project
+        .beam_dirs
+        .iter()
+        .filter_map(|b| {
+            b.path
+                .parent()?
+                .parent()?
+                .parent()?
+                .file_name()?
+                .to_str()
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(envs, vec!["dev".to_string()]);
+}
+
 // == Edge cases ================================================================
 
 /// Non-UTF-8 directory name: when gleam.toml has no `name` key and the
@@ -387,6 +435,7 @@ fn gleam_build_scan_surfaces_env_metadata_error() {
 /// This aligns with Mix (`MixAppNameUnknown`) and rebar3 (`Rebar3AppNameUnknown`):
 /// fail loud at the format boundary when neither the config nor the filesystem
 /// can supply a valid name.
+#[cfg(unix)]
 #[test]
 fn gleam_non_utf8_dir_name_without_name_key_is_error() {
     use std::ffi::OsStr;
@@ -407,6 +456,7 @@ fn gleam_non_utf8_dir_name_without_name_key_is_error() {
 
 /// Mix with a non-UTF-8 directory name and no app: key returns
 /// MixAppNameUnknown.
+#[cfg(unix)]
 #[test]
 fn mix_non_utf8_dir_name_without_app_key_is_error() {
     use std::ffi::OsStr;
@@ -428,6 +478,7 @@ fn mix_non_utf8_dir_name_without_app_key_is_error() {
 
 /// rebar3 with a non-UTF-8 directory name and no resolvable app name returns
 /// Rebar3AppNameUnknown.
+#[cfg(unix)]
 #[test]
 fn rebar3_non_utf8_dir_name_without_app_name_is_error() {
     use std::ffi::OsStr;
