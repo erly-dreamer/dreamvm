@@ -65,8 +65,12 @@ test_unalias() ->
 
 test_monitor_reply_demonitor() ->
     Self = self(),
-    %% Case 1: Peer sends twice via monitor reply_demonitor alias; only first arrives and monitor is auto-removed
-    {Pid1, _Ref1} = spawn_monitor(fun() ->
+    %% Case 1: the peer replies twice over a reply_demonitor alias monitor.
+    %% Only the first reply arrives, the alias monitor is auto-removed on that
+    %% reply, and the alias reference's 'DOWN' never arrives. The ordinary
+    %% spawn_monitor reference is waited on by its own identity, and every
+    %% step reports a distinct outcome.
+    {Pid1, Ref1} = spawn_monitor(fun() ->
         receive
             {req, AliasRef} ->
                 AliasRef ! reply_one,
@@ -76,14 +80,30 @@ test_monitor_reply_demonitor() ->
     end),
     MonRef1 = monitor(process, Pid1, [{alias, reply_demonitor}]),
     Pid1 ! {req, MonRef1},
-    receive peer_done -> ok after 1000 -> error(timeout_peer) end,
-    R1 = receive X1 -> X1 after 500 -> timeout end,
-    %% Wait for Pid1 to exit; since reply_demonitor deactivated on reply_one, NO 'DOWN' for MonRef1 should arrive
-    receive {'DOWN', _, process, Pid1, normal} -> ok after 1000 -> ok end,
+    PeerDone = receive peer_done -> peer_done after 1000 -> progress_timeout end,
+    %% The ordinary spawn_monitor 'DOWN' can be queued ahead of the reply, so
+    %% consume the mailbox head and record which it was: the receive must fail
+    %% visibly on an early 'DOWN' instead of skipping it.
+    FirstReply = receive
+        reply_one -> reply_one;
+        {'DOWN', _, process, _, _} -> down_before_reply
+    after 500 ->
+        reply_timeout
+    end,
+    OrdinaryDown = receive
+        {'DOWN', Ref1, process, Pid1, normal} -> ordinary_down
+    after 1000 ->
+        ordinary_down_timeout
+    end,
+    AliasDown = receive
+        {'DOWN', MonRef1, process, Pid1, _} -> alias_down_arrived
+    after 500 ->
+        alias_down_absent
+    end,
     self() ! check_end,
     Remaining = drain_until_check_end([]),
 
-    %% Case 2: Peer dies before replying -> 'DOWN' arrives normally
+    %% Case 2: the peer dies before replying -> its 'DOWN' arrives normally.
     {Pid2, _} = spawn_monitor(fun() -> exit(boom) end),
     receive {'DOWN', _, process, Pid2, boom} -> ok after 1000 -> ok end,
     MonRef2 = monitor(process, Pid2, [{alias, reply_demonitor}]),
@@ -92,7 +112,7 @@ test_monitor_reply_demonitor() ->
     after 500 ->
         timeout
     end,
-    {R1, Remaining, DownReason}.
+    {PeerDone, FirstReply, OrdinaryDown, AliasDown, Remaining, DownReason}.
 
 drain_until_check_end(Acc) ->
     receive

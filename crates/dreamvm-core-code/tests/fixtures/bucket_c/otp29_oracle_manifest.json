@@ -40,13 +40,13 @@
     {
       "module": "bucket_c_alias_reply_priority",
       "beam_file": "bucket_c_alias_reply_priority.beam",
-      "beam_sha256": "a377edd8785a621633b8f3af9824a294daa7ae662664885680b86981d4706e4b",
+      "beam_sha256": "7e2ed0f930dde98fba1ff5e71cce21f5987daaba47ea5d867c4bc89ceb10c98e",
       "results": {
-        "run_all/0": "#{unalias => {true,false,after_sentinel,timeout},monitor_reply_demonitor => {reply_one,[],noproc},priority_ordering => [prio_msg,normal_1,normal_2],reply_once => {first_reply,sentinel}}",
+        "run_all/0": "#{unalias => {true,false,after_sentinel,timeout},monitor_reply_demonitor => {peer_done,reply_one,ordinary_down,alias_down_absent,[],noproc},priority_ordering => [prio_msg,normal_1,normal_2],reply_once => {first_reply,sentinel}}",
         "test_reply_alias_once/0": "{first_reply,sentinel}",
         "test_priority_alias_ordering/0": "[prio_msg,normal_1,normal_2]",
         "test_unalias/0": "{true,false,after_sentinel,timeout}",
-        "test_monitor_reply_demonitor/0": "{reply_one,[],noproc}"
+        "test_monitor_reply_demonitor/0": "{peer_done,reply_one,ordinary_down,alias_down_absent,[],noproc}"
       }
     },
     {
