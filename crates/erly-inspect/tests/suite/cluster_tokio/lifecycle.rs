@@ -104,16 +104,16 @@ async fn process_list_returns_pid_list() {
     let node = Atom::from_utf8(b"peer@host").expect("atom");
     let pid = Pid::new(node, 42, 0, 1);
     let reply = Term::List {
-        elements: vec![Term::Pid(pid)],
+        elements: vec![Term::Pid(pid.clone())],
         tail: Box::new(Term::Nil),
     };
     let live = build_live(vec![reply]);
     let result = live.process_list().await.expect("process_list");
-    assert_eq!(result.len(), 1);
+    assert_eq!(result, vec![pid]);
 }
 
 // ---------------------------------------------------------------------------
-// Outbound auto-reply drain (mirrors erly-cluster's drive loops)
+// Outbound auto-reply drain (shared with the sans-io session drive loop)
 // ---------------------------------------------------------------------------
 
 /// A peer `MONITOR_P` against the synthesised `self_pid`, arriving in the
@@ -122,9 +122,10 @@ async fn process_list_returns_pid_list() {
 ///
 /// Without the drain, the peer that ran `erlang:monitor(process, GleaderPid)`
 /// (the `io.erl:1667` path) never receives its `'DOWN'` and hangs. The
-/// blocking sibling drains `take_outbound` after every `on_event` batch
-/// (`erly-cluster/src/lib.rs`); this pins the async drive loop to the same
-/// behaviour.
+/// sans-io session drains `take_outbound` after every `on_event` batch
+/// (`erly_inspect::cluster::Session`); this pins the async drive loop to
+/// the same behaviour. The assertions observe the locally recorded sends,
+/// not receipt by the OTP peer.
 #[tokio::test]
 async fn drive_inner_drains_monitor_p_exit_auto_reply() {
     // Build the rpc up front so we can read its self_pid before handing it to
@@ -160,18 +161,40 @@ async fn drive_inner_drains_monitor_p_exit_auto_reply() {
     let result = live.probe().await.expect("probe should resolve");
     assert_eq!(result.as_str(), "peer@host");
 
-    // And the MONITOR_P_EXIT auto-reply must have been drained and sent.
+    // And the MONITOR_P_EXIT auto-reply must have been drained and sent:
+    // exactly one exit, with every field the dist state machine answers a
+    // monitor against a synthesised identity with (source self pid, target
+    // monitorer, reference, `noproc` reason).
     let sent = sent.lock().unwrap();
-    let saw_monitor_exit = sent.iter().any(|m| {
-        matches!(
-            m,
-            DistMessage::MonitorPExit { to, ref_, .. }
-                if *to == monitorer && *ref_ == mref
-        )
-    });
-    assert!(
-        saw_monitor_exit,
-        "drive loop must drain take_outbound and send the MONITOR_P_EXIT; sent={sent:?}"
+    let monitor_exits: Vec<_> = sent
+        .iter()
+        .filter(|m| matches!(m, DistMessage::MonitorPExit { .. }))
+        .collect();
+    assert_eq!(
+        monitor_exits.len(),
+        1,
+        "exactly one MONITOR_P_EXIT auto-reply must be drained; sent={sent:?}"
+    );
+    let DistMessage::MonitorPExit {
+        from,
+        to,
+        ref_,
+        reason,
+    } = monitor_exits[0]
+    else {
+        unreachable!("filtered to MonitorPExit above")
+    };
+    assert_eq!(
+        *from,
+        MonitorTarget::Pid(self_pid),
+        "the exit source must be the monitored self pid; sent={sent:?}"
+    );
+    assert_eq!(*to, monitorer);
+    assert_eq!(*ref_, mref);
+    assert_eq!(
+        *reason,
+        atom_term("noproc"),
+        "expected the noproc auto-reply reason"
     );
 }
 
@@ -219,14 +242,19 @@ async fn channel_close_after_send_surfaces_as_nodedown() {
         ),
         "expected NodeDown with ConnectionClosed reason, got {result:?}"
     );
+    let msg = result.unwrap_err().to_string();
+    assert!(
+        msg.contains("ConnectionClosed"),
+        "display must include the captured close reason, got {msg}"
+    );
 }
 
 /// A peer that closes with a known dist-layer reason surfaces that reason
 /// in `NodeDown { reason }` rather than dropping it.
 ///
-/// Mirrors the blocking sibling, which captures `observe_close_reason`
+/// Mirrors the sans-io session, which captures `observe_close_reason`
 /// before the `on_event` loop and threads it into `NodeDown`
-/// (`erly-cluster/src/lib.rs`).
+/// (`erly_inspect::cluster::Session`).
 #[tokio::test]
 async fn node_down_carries_net_tick_timeout_reason() {
     let (adapter, _sent) = MockAsyncAdapter::closing_with_reason(NodeDownReason::NetTickTimeout);
@@ -241,6 +269,11 @@ async fn node_down_carries_net_tick_timeout_reason() {
             })
         ),
         "expected NodeDown {{ reason: Some(NetTickTimeout) }}, got {result:?}"
+    );
+    let msg = result.unwrap_err().to_string();
+    assert!(
+        msg.contains("NetTickTimeout"),
+        "display must include the captured close reason, got {msg}"
     );
 }
 
@@ -285,16 +318,22 @@ async fn post_close_calls_preserve_node_down_reason() {
 async fn drive_inner_badrpc_reply_surfaces_as_cluster_bad_rpc() {
     let live = build_live(vec![badrpc_nodedown_reply()]);
     let err = live.probe().await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ClusterTokioClientError::Cluster {
-                call: "probe",
-                source: erly_inspect::cluster::SessionError::BadRpc(_)
-            }
-        ),
-        "expected Cluster(BadRpc(_)) from drive_inner is_badrpc check; got {err:?}"
-    );
+    match err {
+        ClusterTokioClientError::Cluster {
+            call,
+            source: erly_inspect::cluster::SessionError::BadRpc(reason),
+        } => {
+            assert_eq!(call, "probe");
+            assert_eq!(
+                reason,
+                atom_term("nodedown"),
+                "badrpc reason must be preserved"
+            );
+        }
+        other => {
+            panic!("expected Cluster(BadRpc(_)) from drive_inner is_badrpc check; got {other:?}")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -352,19 +391,21 @@ fn session_cluster_error_retains_call() {
     let inner: SessionError<MockAsyncError> =
         SessionError::Cluster(ClusterError::InvalidArgument { reason: "test" });
     let live_err = map_session_error(inner, "process_list");
-    assert!(
-        matches!(
-            live_err,
-            ClusterTokioClientError::Cluster {
-                call: "process_list",
-                source: SessionError::Cluster(
-                    erly_inspect::cluster::tokio::ClusterError::InvalidArgument { .. }
-                )
-            }
-        ),
-        "expected contextual Cluster(InvalidArgument), got {live_err:?}"
-    );
-    assert!(live_err.to_string().contains("during process_list"));
+    let msg = live_err.to_string();
+    match live_err {
+        ClusterTokioClientError::Cluster {
+            call,
+            source:
+                SessionError::Cluster(erly_inspect::cluster::tokio::ClusterError::InvalidArgument {
+                    reason,
+                }),
+        } => {
+            assert_eq!(call, "process_list");
+            assert_eq!(reason, "test", "nested reason must be preserved");
+        }
+        other => panic!("expected contextual Cluster(InvalidArgument), got {other:?}"),
+    }
+    assert!(msg.contains("during process_list"));
 }
 
 /// `map_session_error` retains the call for `BadReply`.
@@ -381,17 +422,25 @@ fn session_bad_reply_retains_call() {
         },
     };
     let live_err = map_session_error(inner, "registered");
-    assert!(
-        matches!(
-            live_err,
-            ClusterTokioClientError::Cluster {
-                call: "registered",
-                source: SessionError::BadReply { .. }
-            }
-        ),
-        "expected contextual BadReply, got {live_err:?}"
-    );
-    assert!(live_err.to_string().contains("during registered"));
+    let msg = live_err.to_string();
+    match live_err {
+        ClusterTokioClientError::Cluster {
+            call,
+            source: SessionError::BadReply { reason },
+        } => {
+            assert_eq!(call, "registered");
+            assert_eq!(
+                reason,
+                ReplyParseError::UnexpectedShape {
+                    context: "test reply",
+                    got: TermDescription::Atom("unexpected".into()),
+                },
+                "forwarded context and description must be preserved"
+            );
+        }
+        other => panic!("expected contextual BadReply, got {other:?}"),
+    }
+    assert!(msg.contains("during registered"));
 }
 
 /// `map_session_error` retains the call for `BadRpc(_)`.
@@ -403,21 +452,26 @@ fn session_bad_rpc_retains_call() {
 
     let inner: SessionError<MockAsyncError> = SessionError::BadRpc(atom_term("undef"));
     let live_err = map_session_error(inner, "process_list");
-    assert!(
-        matches!(
-            live_err,
-            ClusterTokioClientError::Cluster {
-                call: "process_list",
-                source: SessionError::BadRpc(_)
-            }
-        ),
-        "expected contextual BadRpc, got {live_err:?}"
-    );
-    assert!(live_err.to_string().contains("during process_list"));
+    let msg = live_err.to_string();
+    match live_err {
+        ClusterTokioClientError::Cluster {
+            call,
+            source: SessionError::BadRpc(term),
+        } => {
+            assert_eq!(call, "process_list");
+            assert_eq!(
+                term,
+                atom_term("undef"),
+                "forwarded reason term must be preserved"
+            );
+        }
+        other => panic!("expected contextual BadRpc, got {other:?}"),
+    }
+    assert!(msg.contains("during process_list"));
 }
 
 // ---------------------------------------------------------------------------
-// F-0005: close() drains outbound queue
+// close() drains the outbound queue
 // ---------------------------------------------------------------------------
 
 /// `close()` drains the `Rpc` outbound queue before the adapter is dropped.
@@ -464,7 +518,7 @@ async fn close_drains_outbound_before_dropping_adapter() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0007: drive-loop deadline (timeout) path
+// Drive-loop deadline (timeout) path
 // ---------------------------------------------------------------------------
 
 /// A sub-millisecond timeout fires `RpcTimeout` through the drive loop's
@@ -474,9 +528,9 @@ async fn close_drains_outbound_before_dropping_adapter() {
 /// poll (no reply is ever enqueued).  With a 1 ns timeout the deadline
 /// passes before the first poll returns, so the `remaining.is_zero()` guard
 /// or the post-poll `Instant::now() >= deadline` check fires and the call
-/// returns `RpcTimeout`.  The test would pass even without any timeout
-/// logic only if the mock could somehow deliver a reply before the deadline
-/// expires -- which it cannot when the reply queue is empty.
+/// returns `RpcTimeout`.  Without any timeout logic the same mock would
+/// keep the drive loop polling forever, so the call would hang (and the
+/// test with it), not silently pass, because no reply ever arrives.
 #[tokio::test]
 async fn drive_loop_deadline_fires_rpc_timeout() {
     let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
@@ -543,7 +597,7 @@ async fn drive_codec_deadline_fires_rpc_timeout() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0008: cancellation safety
+// Cancellation safety
 // ---------------------------------------------------------------------------
 
 /// Dropping a `probe()` future mid-await leaves the original client's
