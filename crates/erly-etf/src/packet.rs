@@ -1434,7 +1434,11 @@ mod tests {
         );
     }
 
+    // On a 32-bit target usize::MAX fits i64 and the conversion below
+    // succeeds, so the panic contract is only observable on 64-bit
+    // targets.
     #[test]
+    #[cfg(target_pointer_width = "64")]
     #[should_panic(expected = "packet length exceeds the i64 PacketValue field")]
     fn a_caller_built_more_past_i64_does_not_project_as_a_negative_length() {
         // decode_packet caps its totals at i32::MAX; this exercises the
