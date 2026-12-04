@@ -706,13 +706,16 @@ fn test_print_map_and_bitstring_extras_round_trip() {
     let bitstring_extra = Term::BitBinary(
         erly_etf::BitBinary::new(vec![0b1010_0000], 3).expect("sub-byte bitstring"),
     );
+    let export_map_extra =
+        parse_term(br#"#{handler => fun erlang:length/1}."#).expect("external fun map parses");
 
-    for extra in [map_extra, bitstring_extra] {
+    for extra in [map_extra, bitstring_extra, export_map_extra] {
         let instr = LowLevelInstruction::CodeChange {
             mode: CodeChangeMode::Up,
             targets: vec![(mod_a.clone(), extra.clone())],
         };
-        let printed = print_low_level_instruction(&instr).expect("map/bitstring extras print");
+        let printed = print_low_level_instruction(&instr)
+            .unwrap_or_else(|e| panic!("source-parseable extra must print, got {e}: {extra:?}"));
         let reparsed = parse_term(format!("{printed}.").as_bytes())
             .unwrap_or_else(|e| panic!("rendering does not re-parse: {e}\n{printed}"));
         assert_eq!(

@@ -7,9 +7,27 @@ enum Part<'a> {
     Text(&'static str),
 }
 
-/// Append a consult term with the release printers' formatting and rejection
-/// of ETF-only values. Pending children stay on the heap.
-pub(crate) fn push_term(out: &mut String, term: &Term) {
+/// How the shared term writer reports values without a source-level
+/// Erlang literal form.
+pub(crate) enum TermReport {
+    /// Emit the `@@...@@` invalid-syntax placeholders. The app and AppUp
+    /// writers' contract is that runtime-only payloads must not re-parse,
+    /// which the placeholders guarantee loudly.
+    Sentinel,
+    /// Return the unsupported value's name (`"bigint_narrow"` for a
+    /// narrowing big integer, else the `Term` variant's name) so the relup
+    /// writer can surface its typed `PrintError`.
+    TypedError,
+}
+
+/// Append a consult term with the release printers' formatting. Pending
+/// children stay on the heap, so nesting depth is memory-bound. Returns
+/// `Err` only in `TypedError` mode.
+pub(crate) fn push_term_report(
+    out: &mut String,
+    term: &Term,
+    report: TermReport,
+) -> Result<(), &'static str> {
     let mut pending = vec![Part::Term(term)];
     while let Some(part) = pending.pop() {
         let term = match part {
@@ -58,19 +76,44 @@ pub(crate) fn push_term(out: &mut String, term: &Term) {
                     }
                 }
             }
-            Term::BigInt(big) if !canonical_bigint(big) => {
-                out.push_str("@@bignum_narrow@@");
-            }
+            Term::BigInt(big) if !canonical_bigint(big) => match report {
+                TermReport::Sentinel => out.push_str("@@bignum_narrow@@"),
+                TermReport::TypedError => return Err("bigint_narrow"),
+            },
             Term::Float(value) => erly_etf::push_float_literal(out, *value),
             Term::Pid(_)
             | Term::Port(_)
             | Term::Reference(_)
             | Term::NewFun(_)
-            | Term::NativeRecord(_) => out.push_str("@@non_printable@@"),
+            | Term::NativeRecord(_) => match report {
+                TermReport::Sentinel => out.push_str("@@non_printable@@"),
+                TermReport::TypedError => return Err(unsupported_type_name(term)),
+            },
+            // Big integers of any width, binaries, sub-byte bitstrings,
+            // and external funs (`fun M:F/A`) have literal forms the
+            // consult printer emits and its parser reads back.
             Term::BigInt(_) | Term::Binary(_) | Term::BitBinary(_) | Term::Export(_) => {
                 out.push_str(&erly_etf::consult::print_term(term));
             }
         }
+    }
+    Ok(())
+}
+
+/// Append a consult term with the release printers' formatting and rejection
+/// of ETF-only values. Pending children stay on the heap.
+pub(crate) fn push_term(out: &mut String, term: &Term) {
+    let _ = push_term_report(out, term, TermReport::Sentinel);
+}
+
+fn unsupported_type_name(term: &Term) -> &'static str {
+    match term {
+        Term::Pid(_) => "pid",
+        Term::Port(_) => "port",
+        Term::Reference(_) => "reference",
+        Term::NewFun(_) => "new_fun",
+        Term::NativeRecord(_) => "native_record",
+        _ => "term",
     }
 }
 

@@ -8,9 +8,9 @@
 //!
 //! Contract: structural equivalence after re-parse for terms read from
 //! source, composed of atoms, integers, floats, lists, tuples, binaries,
-//! maps, and bitstrings. Exotic `Term` variants (Pid, Port, Reference,
-//! Export, NewFun) have no source-level Erlang literal form; attempting
-//! to print them surfaces a [`super::PrintError`]. A runtime-constructed
+//! maps, bitstrings, and external funs (`fun M:F/A`). `Term` variants
+//! with no source-level literal form (Pid, Port, Reference, NewFun,
+//! NativeRecord) surface a [`super::PrintError`]. A runtime-constructed
 //! ordinary integer within the small range prints as the same decimal
 //! literal and re-parses as the small variant (same value); a narrow or
 //! noncanonical `BigInt` is refused rather than silently changing
@@ -36,8 +36,8 @@ use super::types::{
 /// terminated by a period, suitable for writing to a `.relup` file.
 ///
 /// Returns [`PrintError`] if any [`Term`] field (such as `Descr` or a
-/// `code_change` extra) contains a variant without a source-level Erlang
-/// literal form (e.g. Pid, Port, Reference, Export, NewFun), or a
+/// `code_change` extra) contains a variant with no source-level Erlang
+/// literal form (Pid, Port, Reference, NewFun, NativeRecord), or a
 /// noncanonical `BigInt` that would silently change variant on re-parse.
 pub fn print_relup(relup: &Relup) -> Result<String, PrintError> {
     let mut out = String::new();
@@ -349,120 +349,14 @@ fn push_term_list_inner(out: &mut String, terms: &[Term]) -> Result<(), PrintErr
 // ---------------------------------------------------------------------------
 // Generic Term printer (for `Descr`, `Extra` values, Apply args)
 //
-// Covers the shapes that realistically appear in relup terms. Mirrors
-// crate::appup::print (which delegates to crate::source_text): children
-// stay on an explicit heap stack, so a deeply nested term cannot exhaust
-// the native stack.
+// Delegates to the shared release term writer in typed-error mode: the
+// same iterative traversal the app and AppUp printers use, reporting the
+// first unsupported value's name instead of emitting a placeholder.
 // ---------------------------------------------------------------------------
 
-enum Part<'a> {
-    Term(&'a Term),
-    Text(&'static str),
-}
-
 fn push_term(out: &mut String, term: &Term) -> Result<(), PrintError> {
-    let mut pending = vec![Part::Term(term)];
-    while let Some(part) = pending.pop() {
-        let term = match part {
-            Part::Term(term) => term,
-            Part::Text(text) => {
-                out.push_str(text);
-                continue;
-            }
-        };
-        match term {
-            Term::Atom(a) => push_atom(out, a),
-            Term::SmallInteger(n) => push_display(out, n),
-            Term::Integer(n) => push_display(out, n),
-            Term::BigInt(big) => {
-                // A `BigInt` whose magnitude fits an `i32`, or carrying a
-                // non-canonical trailing zero digit, re-parses as
-                // `SmallInteger` / `Integer` or with a shorter digit
-                // vector -- either way a different `Term` than the one
-                // printed. OTP's encoder never emits `SMALL_BIG_EXT` in
-                // that range, so such a term came from our own
-                // construction; fail loud rather than narrow it. Canonical
-                // values of any width delegate to the consult printer.
-                if !crate::source_text::canonical_bigint(big) {
-                    return Err(PrintError {
-                        type_name: "bigint_narrow",
-                    });
-                }
-                out.push_str(&erly_etf::consult::print_term(term));
-            }
-            Term::Float(f) => erly_etf::push_float_literal(out, *f),
-            Term::Nil => out.push_str("[]"),
-            Term::List { elements, tail } => {
-                // ETF allows LIST_EXT with zero elements and a non-nil tail.
-                // Erlang syntax requires at least one element before `|`, so
-                // `[ | foo]` is invalid. When the element list is empty and
-                // the tail is non-nil, emit just the tail directly (an empty
-                // list prepended to X is X).
-                if elements.is_empty() && !matches!(tail.as_ref(), Term::Nil) {
-                    pending.push(Part::Term(tail));
-                    continue;
-                }
-                out.push('[');
-                pending.push(Part::Text("]"));
-                if !matches!(tail.as_ref(), Term::Nil) {
-                    pending.push(Part::Term(tail));
-                    pending.push(Part::Text(" | "));
-                }
-                push_pending_elements(&mut pending, elements);
-            }
-            Term::Tuple(elems) => {
-                out.push('{');
-                pending.push(Part::Text("}"));
-                push_pending_elements(&mut pending, elems);
-            }
-            Term::Map(pairs) => {
-                out.push_str("#{");
-                pending.push(Part::Text("}"));
-                for (index, (key, value)) in pairs.iter().enumerate().rev() {
-                    pending.push(Part::Term(value));
-                    pending.push(Part::Text(" => "));
-                    pending.push(Part::Term(key));
-                    if index != 0 {
-                        pending.push(Part::Text(", "));
-                    }
-                }
-            }
-            Term::Binary(bytes) => {
-                out.push_str("<<\"");
-                for &byte in bytes {
-                    match byte {
-                        b'"' => out.push_str("\\\""),
-                        b'\\' => out.push_str("\\\\"),
-                        b'\n' => out.push_str("\\n"),
-                        b'\r' => out.push_str("\\r"),
-                        b'\t' => out.push_str("\\t"),
-                        32..=126 => out.push(byte as char),
-                        other => push_display(out, format_args!("\\x{other:02X}")),
-                    }
-                }
-                out.push_str("\">>");
-            }
-            // Sub-byte bitstrings have the `<<5:3>>` literal form; the
-            // consult printer renders it (and handles the sign and any
-            // digit width for canonical big integers).
-            Term::BitBinary(_) => out.push_str(&erly_etf::consult::print_term(term)),
-            other => {
-                return Err(PrintError {
-                    type_name: super::parse::term_type_name(other),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn push_pending_elements<'a>(pending: &mut Vec<Part<'a>>, elements: &'a [Term]) {
-    for (index, element) in elements.iter().enumerate().rev() {
-        pending.push(Part::Term(element));
-        if index != 0 {
-            pending.push(Part::Text(", "));
-        }
-    }
+    crate::source_text::push_term_report(out, term, crate::source_text::TermReport::TypedError)
+        .map_err(|type_name| PrintError { type_name })
 }
 
 /// Append `value`'s `Display` rendering directly to `out`.
