@@ -1,4 +1,4 @@
-%% supervisor_bridge differential driver (vs OTP 29.0.1).
+%% supervisor_bridge differential driver (vs the pinned OTP).
 %%
 %% Proves that DREAM supports supervisor_bridge:start_link/2 correctly:
 %%   9. supervisor_bridge:start_link/2 with a callback that bridges a plain
