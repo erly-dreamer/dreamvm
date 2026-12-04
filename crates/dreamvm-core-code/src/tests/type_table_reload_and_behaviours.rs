@@ -35,9 +35,52 @@ use crate::type_table::{
 use crate::{CodeLoadError, CodeServer};
 use dreamvm_core_heap::{AllocCategory, Code};
 use dreamvm_core_word::{AtomTable, RawWord};
-use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn five_clause_spec_preview_marks_omitted_alternatives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let atoms = AtomTable::with_bootstrap();
+    let beam = compile_erl(
+        tmp.path(),
+        "five_clause_preview",
+        "-module(five_clause_preview).\n-export([f/1]).\n\
+         -spec f(1) -> a; (2) -> b; (3) -> c; (4) -> d; (5) -> e.\n\
+         f(_) -> e.\n",
+        &["+debug_info"],
+    );
+    let module = load_beam_module(&beam, &atoms).unwrap();
+    let f = module
+        .type_table
+        .find_function(atoms.intern("f"), 1)
+        .expect("the spec distills f/1");
+    let arg = module
+        .type_table
+        .arg_type_string(f, 0)
+        .expect("the per-argument preview keeps four alternatives");
+    let compact = module
+        .type_table
+        .compact_sig_for(f)
+        .expect("the compact signature exists");
+    assert!(
+        arg.ends_with(" | ..."),
+        "the per-argument preview must mark omitted alternatives: {arg}"
+    );
+    // The compact signature's tail is the return preview, so ending in the
+    // marker asserts the return side independently of the argument side.
+    assert!(
+        compact.ends_with(" | ..."),
+        "the return preview must mark omitted alternatives: {compact}"
+    );
+}
+
+/// One external compiler invocation (`erlc`, `elixirc`, `gleam compile-package`)
+/// is a seconds-scale operation on real input; the bound only turns a hung
+/// compiler into a killed process group. A test's per-call bounds stay below
+/// the nextest cap, so a wedge still reports the leg that stopped.
+const COMPILE_BOUND: Duration = Duration::from_secs(8);
 
 #[test]
 fn verified_attribute_survives_unpublished_literal_relocation() {

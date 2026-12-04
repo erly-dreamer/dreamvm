@@ -947,6 +947,10 @@ impl ModuleTypeTable {
     }
 
     /// Binary-searches `self.functions` (`O(log N)`) for `(fun_atom, arity)`.
+    ///
+    /// The lookup requires the keys sorted and unique, which the distilling
+    /// builder guarantees (`BTreeMap` order). Tables built by other producers,
+    /// such as a snapshot decode, must uphold the same ordering.
     #[inline]
     #[must_use]
     pub fn find_function(&self, fun_atom: u32, arity: u8) -> Option<&FuncTypeSummary> {
@@ -1155,7 +1159,10 @@ impl LazyTypeTable {
         }
     }
 
-    /// `O(1)` non-forcing module name query for cold-boot `CodeServer` registration.
+    /// Non-forcing module name query for cold-boot `CodeServer` registration:
+    /// reads the cached name without initializing the lazy type table. The
+    /// conversion itself validates the cached UTF-8 bytes, so its cost scales
+    /// with the admitted atom-name length rather than being a fixed bound.
     #[inline]
     #[must_use]
     pub fn module_name_fast(&self) -> Option<&str> {
@@ -1269,6 +1276,35 @@ impl LazyTypeTable {
     }
 }
 
+/// Converts a Gleam `/` module path (`"my_app/math/vec"`) to its BEAM atom spelling (`"my_app@math@vec"`).
+#[must_use]
+pub fn gleam_module_to_beam_name(gleam_mod: &str) -> String {
+    gleam_mod.replace('/', "@")
+}
+
+/// Converts a Gleam PascalCase constructor (`"SomeItem"`, `"Ok"`, `"Http2Error"`) to the snake_case
+/// atom Gleam's Erlang code generator emits (`"some_item"`, `"ok"`, `"http2_error"`).
+#[must_use]
+pub fn gleam_constructor_to_erlang_atom(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+                if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower {
+                    out.push('_');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod type_summary_refinement {
     use super::*;
@@ -1363,35 +1399,6 @@ mod type_summary_refinement {
         assert!(retained.exact_tuple_arity);
         assert_eq!(retained.min_tuple_arity, 3);
     }
-}
-
-/// Converts a Gleam `/` module path (`"my_app/math/vec"`) to its BEAM atom spelling (`"my_app@math@vec"`).
-#[must_use]
-pub fn gleam_module_to_beam_name(gleam_mod: &str) -> String {
-    gleam_mod.replace('/', "@")
-}
-
-/// Converts a Gleam PascalCase constructor (`"SomeItem"`, `"Ok"`, `"Http2Error"`) to the snake_case
-/// atom Gleam's Erlang code generator emits (`"some_item"`, `"ok"`, `"http2_error"`).
-#[must_use]
-pub fn gleam_constructor_to_erlang_atom(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 4);
-    let chars: Vec<char> = name.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = chars[i - 1];
-                let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
-                if prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower {
-                    out.push('_');
-                }
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(feature = "loader")]
@@ -1521,6 +1528,12 @@ mod loader_distill {
             if sorted_key_atoms.is_empty() || sorted_key_atoms.len() > 32 {
                 return None;
             }
+            // `NO_STRUCT_SHAPE` (`u16::MAX`) is the absence sentinel: an
+            // admitted shape index must never collide with it.
+            let admit = |raw: usize| -> Option<u16> {
+                let idx = u16::try_from(raw).ok()?;
+                (idx != NO_STRUCT_SHAPE).then_some(idx)
+            };
             if let Some(pos) = self
                 .struct_shapes
                 .iter()
@@ -1531,9 +1544,9 @@ mod loader_distill {
                 {
                     self.struct_shapes[pos].2 = ridx;
                 }
-                return u16::try_from(pos).ok();
+                return admit(pos);
             }
-            let idx = u16::try_from(self.struct_shapes.len()).ok()?;
+            let idx = admit(self.struct_shapes.len())?;
             let root_lit_idx = intern_kt(&sorted_key_atoms).unwrap_or(NO_ROOT_LIT_IDX);
             self.struct_shapes
                 .push((name_atom, sorted_key_atoms, root_lit_idx));
@@ -1727,9 +1740,12 @@ mod loader_distill {
 
     /// Decodes a `.beam` `"Dbgi"` chunk into [`DebugInfo`] while skipping `{function, ...}` clause ASTs
     /// (Erlang `erl_abstract_code`) and `:definitions` AST bodies (Elixir `:elixir_v1`) directly at the
-    /// raw ETF byte level — avoiding millions of transient `erly_etf::Term` heap allocations during
-    /// self-hosted OTP / Mix compilation! Returns `None` on unfamiliar ETF tags so callers fall back
-    /// cleanly to `ParsedBeam::dbgi()`.
+    /// raw ETF byte level, so no `erly_etf::Term` tree for the discarded clause bodies is built.
+    /// The only tracked caller is the lazy distiller, which keeps its eager table when this
+    /// returns `None`, so a decline omits the lazy debug metadata (specs and callbacks
+    /// distilled from it). Returns `None` on unfamiliar ETF tags or a malformed envelope;
+    /// a compressed payload whose declared uncompressed size disagrees with the inflated
+    /// bytes is declined as [`DebugInfo::Empty`].
     #[must_use]
     pub fn decode_slim_dbgi(raw: &[u8]) -> Option<DebugInfo> {
         use std::io::Read;
@@ -1737,7 +1753,7 @@ mod loader_distill {
         if raw.is_empty() {
             return Some(DebugInfo::Empty);
         }
-        if raw[0] == 0 || raw[0] != 131 {
+        if raw[0] != 131 {
             return None;
         }
         const MAX_DBGI_UNCOMPRESSED: usize = 32 * 1024 * 1024;
@@ -1756,7 +1772,7 @@ mod loader_distill {
             if z.take((MAX_DBGI_UNCOMPRESSED + 1) as u64)
                 .read_to_end(&mut out)
                 .is_err()
-                || out.len() > MAX_DBGI_UNCOMPRESSED
+                || out.len() != uncomp_len
             {
                 return Some(DebugInfo::Empty);
             }
@@ -1922,6 +1938,12 @@ mod loader_distill {
         }
     }
 
+    /// Reads an ETF atom header into its name text. Both the Latin-1-tagged
+    /// families (`ATOM_EXT`, `SMALL_ATOM_EXT`) and the UTF-8-tagged families
+    /// (`ATOM_UTF8_EXT`, `SMALL_ATOM_UTF8_EXT`) are decoded as UTF-8, unlike
+    /// `erly_etf`'s full decoder which distinguishes them; a non-ASCII
+    /// Latin-1-tagged atom therefore decodes lossily here. Callers compare
+    /// ASCII tokens only, which keeps this narrow use correct.
     #[inline]
     fn etf_read_atom_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
         match *buf.get(*pos)? {
@@ -2049,7 +2071,7 @@ mod loader_distill {
             if z.take((MAX_DBGI_UNCOMPRESSED + 1) as u64)
                 .read_to_end(&mut out)
                 .is_err()
-                || out.len() > MAX_DBGI_UNCOMPRESSED
+                || out.len() != uncomp_len
             {
                 return None;
             }
@@ -2132,7 +2154,9 @@ mod loader_distill {
     /// 1. Eagerly distills only the binary `"Type"` chunk, `"Attr"` behaviour/import attributes,
     ///    optional `"DrmT"` chunk, and (when `"__struct__"` is present in `AtU8`) Elixir `defstruct`
     ///    `SPACE_LITERAL` key tuples.
-    /// 2. Defers `"Dbgi"` decompression and `-spec`/`@spec` AST/BDD lowering until first dereference!
+    /// 2. Defers Erlang `-spec` / Elixir `@spec` AST/BDD lowering until first dereference. The
+    ///    eager Elixir struct route still decompresses `"Dbgi"` to read the `defstruct` field
+    ///    names when `"__struct__"` is an atom of the module.
     #[allow(clippy::too_many_arguments)]
     pub fn build_lazy_beam_type_table(
         mod_atom: u32,
@@ -2369,102 +2393,12 @@ mod loader_distill {
         builder.finish()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn distill_beam_type_table(
-        mod_atom: u32,
-        mod_name: &str,
-        atoms: &AtomTable,
-        debug_info: Option<&DebugInfo>,
-        attributes_etf: Option<&Term>,
-        drmt_chunk: Option<&[u8]>,
-        exports_raw: &[Export],
-        disasm_functions: &[DisasmFunction],
-        intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
-    ) -> ModuleTypeTable {
-        let mut builder = TableBuilder::new(mod_name.to_owned());
-        let intern_fn = |s: &str| atoms.intern(s);
-        let export_set: HashSet<(u32, u8)> = exports_raw
-            .iter()
-            .filter_map(|e| {
-                u8::try_from(e.arity)
-                    .ok()
-                    .map(|ar| (atoms.intern(e.name.as_str()), ar))
-            })
-            .collect();
-
-        // 1. Source 1: OTP 29 `.beam` `"Type"` chunk (`beam_ssa_type` compiler-proven bounds).
-        distill_otp_type_chunk(&mut builder, disasm_functions, &export_set, atoms);
-
-        // 2. Always harvest `-behaviour` / `-behavior` / `-dreamvm_spec_verified` / `-dreamvm_import_spec`
-        // from the tiny `"Attr"` chunk (`attributes_etf`) so stripped `.beam` files work identically!
-        let mut module_spec_verified = false;
-        if let Some(attrs) = attributes_etf {
-            extract_attributes_chunk(
-                &mut builder,
-                mod_name,
-                attrs,
-                &intern_fn,
-                &mut module_spec_verified,
-            );
-        }
-
-        // 3. Source 2 & Source 3: Erlang `abstract_code` & Elixir `:elixir_v1` `Dbgi`.
-        match debug_info {
-            Some(DebugInfo::Erlang { abstract_code, .. }) => {
-                distill_erlang_dbgi(
-                    &mut builder,
-                    mod_name,
-                    abstract_code,
-                    exports_raw,
-                    &export_set,
-                    &intern_fn,
-                    module_spec_verified,
-                    intern_struct_key_tuple,
-                );
-            }
-            Some(DebugInfo::Elixir {
-                version,
-                metadata,
-                specs,
-            }) => {
-                distill_elixir_dbgi(
-                    &mut builder,
-                    mod_atom,
-                    mod_name,
-                    version,
-                    metadata,
-                    specs,
-                    &export_set,
-                    &intern_fn,
-                    module_spec_verified,
-                    intern_struct_key_tuple,
-                );
-            }
-            _ => {}
-        }
-
-        // 4. Source 4b: Optional ancillary `"DrmT"` (`DreamType`) `.beam` IFF chunk.
-        if let Some(drmt_bytes) = drmt_chunk {
-            distill_drmt_chunk(
-                &mut builder,
-                mod_name,
-                drmt_bytes,
-                &export_set,
-                atoms,
-                intern_struct_key_tuple,
-            );
-        }
-
-        if !builder.declared_behaviours.is_empty() {
-            builder.behaviour_exports = exports_raw
-                .iter()
-                .map(|e| (e.name.as_str().to_owned(), e.arity))
-                .collect();
-        }
-
-        builder.finish()
-    }
-
+    /// Promotes `"Type"`-chunk `TypedReg` annotations into approximate entry facts: an
+    /// entry-block scan with a scoped destination-write inventory (`move`, `get_hd`, ...)
+    /// stops tracking a parameter after its first recognized write or call. Untyped
+    /// parameters stay approximate; this summary alone is not the JIT's native-check
+    /// policy — the JIT entry builder classifies summaries itself and keeps its
+    /// open-world guard after spec verification.
     fn distill_otp_type_chunk(
         builder: &mut TableBuilder,
         disasm_functions: &[DisasmFunction],
@@ -2910,8 +2844,10 @@ mod loader_distill {
         intern_struct_key_tuple: &mut dyn FnMut(&[u32]) -> Option<u32>,
     ) {
         // Strip `:definitions` AST bodies (`Term::Nil`) before `erly_syntax::elixir_dbgi::parse_module`
-        // so large Elixir modules decode `struct_def`, `attributes`, `specs`, `types`, and
-        // `callbacks` in `< 10 µs`!
+        // so the parser never sees the per-function clause ASTs, whose size dominates real
+        // Elixir `Dbgi` metadata. The remaining rows (`struct_def`, `attributes`, `specs`,
+        // `types`, `callbacks`) decode exactly as they would with definitions present,
+        // and feed the same `defstruct` shape upsert as the eager scan.
         let slim_metadata = match metadata {
             Term::Map(pairs) => {
                 let stripped: Vec<(Term, Term)> = pairs
@@ -3189,6 +3125,9 @@ mod loader_distill {
         format!("({})", args.join(", "))
     }
 
+    /// Renders the bounded per-argument and return preview strings. Only the first four
+    /// raw spec clauses participate; a spec with more clauses appends `" | ..."` to each
+    /// preview so the text never claims to be the complete alternative set.
     fn render_spec_strings(
         raw_spec: Option<&erly_syntax::spec::Spec>,
         ctx: &TypeCtx,
@@ -3199,6 +3138,7 @@ mod loader_distill {
             && let Some(first) = spec.clauses.first()
             && first.args.len() == arity
         {
+            let omitted = spec.clauses.len() > 4;
             let mut arg_strs = Vec::with_capacity(arity);
             for i in 0..arity {
                 let mut parts: Vec<String> = Vec::with_capacity(spec.clauses.len().min(4));
@@ -3210,7 +3150,11 @@ mod loader_distill {
                         }
                     }
                 }
-                arg_strs.push(parts.join(" | "));
+                arg_strs.push(if omitted {
+                    format!("{} | ...", parts.join(" | "))
+                } else {
+                    parts.join(" | ")
+                });
             }
             let mut ret_parts: Vec<String> = Vec::with_capacity(spec.clauses.len().min(4));
             for cl in spec.clauses.iter().take(4) {
@@ -3219,7 +3163,11 @@ mod loader_distill {
                     ret_parts.push(s);
                 }
             }
-            let ret_str = ret_parts.join(" | ");
+            let ret_str = if omitted {
+                format!("{} | ...", ret_parts.join(" | "))
+            } else {
+                ret_parts.join(" | ")
+            };
             let compact = format!("({}) -> {}", arg_strs.join(", "), ret_str);
             return (compact, arg_strs, ret_str);
         }
@@ -3240,6 +3188,10 @@ mod loader_distill {
         (compact, arg_strs, ret_str)
     }
 
+    /// Coarse semantic class of a BDD type the exact summary vocabulary cannot
+    /// express (key supertype checks first, then `ANY`). The returned `tags`
+    /// may be broader than the type itself; `src_flags` stays the provenance
+    /// record of which channel supplied the type and makes no precision claim.
     fn classify_bdd_supertype(
         ctx: &TypeCtx,
         ty: ErlyType,
@@ -3423,8 +3375,12 @@ mod loader_distill {
                 source: src_flags,
                 ..ParamTypeSummary::any()
             },
-            AtomKind::Bitstring { unit, .. } => ParamTypeSummary {
-                tags: if *unit >= 8 && unit.is_multiple_of(8) {
+            AtomKind::Bitstring { unit, base } => ParamTypeSummary {
+                // Byte classification requires the base prefix and every
+                // permitted increment to stay byte-sized: `<<_:16>>` (fixed,
+                // unit 0) and `<<_:16, _:_*8>>` are binaries, while
+                // `<<_:2, _:_*8>>` and `bitstring()` are not.
+                tags: if base.is_multiple_of(8) && unit.is_multiple_of(8) {
                     TypeTagBits::BINARY
                 } else {
                     TypeTagBits::ANY_BITSTRING
@@ -3941,10 +3897,13 @@ mod loader_distill {
                 .collect();
             let ret = summarize_gleam_type(ret_g, iface, atoms, 0);
             let fp = fingerprint_gleam_fn(args_g, ret_g);
-            let arg_strs: Vec<String> = args_g.iter().map(render_gleam_type).collect();
-            let ret_str = render_gleam_type(ret_g);
+            let arg_strs: Vec<String> = args_g.iter().map(|t| render_gleam_type(t, 0)).collect();
+            let ret_str = render_gleam_type(ret_g, 0);
             let compact_sig = format!("({}) -> {ret_str}", arg_strs.join(", "));
-            let full_spec = format!("pub fn {val_name}({}) -> {ret_str}", arg_strs.join(", "));
+            // A type synopsis, not source text: Gleam export publicity is derived
+            // separately from the BEAM export table and the sidecar below, so the
+            // text deliberately carries no visibility marker.
+            let full_spec = format!("fn {val_name}({}) -> {ret_str}", arg_strs.join(", "));
             let fun_atom = atoms.intern(val_name);
             let is_exported = exports_map.contains_key(&(fun_atom, arity_u8))
                 || matches!(
@@ -3990,9 +3949,16 @@ mod loader_distill {
                 let Some((args_g, ret_g)) = unwrap_gleam_fn_type(&vc.type_) else {
                     continue;
                 };
+                // Same arity symmetry the local function path checks: a
+                // descriptor whose advertised arity disagrees with its type's
+                // argument count is not imported.
+                if args_g.len() != usize::from(arity_u8) {
+                    continue;
+                }
                 let fp = fingerprint_gleam_fn(args_g, ret_g);
-                let arg_strs: Vec<String> = args_g.iter().map(render_gleam_type).collect();
-                let ret_str = render_gleam_type(ret_g);
+                let arg_strs: Vec<String> =
+                    args_g.iter().map(|t| render_gleam_type(t, 0)).collect();
+                let ret_str = render_gleam_type(ret_g, 0);
                 let expected_sig = format!("({}) -> {ret_str}", arg_strs.join(", "));
                 let dep_beam = gleam_module_to_beam_name(ref_mod);
                 builder.typed_imports.push(TypedImportContract {
@@ -4011,10 +3977,23 @@ mod loader_distill {
         }
     }
 
+    /// Resolution cap for `Var::Link` chains in Gleam sidecar types, shared by
+    /// summary, fingerprint, and rendering walks. Real compiler output resolves
+    /// links within a handful of steps; the cap only bounds a pathological
+    /// sidecar so no consumer can recurse without limit.
+    const GLEAM_LINK_DEPTH_CAP: u32 = 64;
+
     fn unwrap_gleam_type(t: &GleamType) -> &GleamType {
+        unwrap_gleam_type_bounded(t, GLEAM_LINK_DEPTH_CAP)
+    }
+
+    fn unwrap_gleam_type_bounded(t: &GleamType, depth: u32) -> &GleamType {
+        if depth == 0 {
+            return t;
+        }
         match t {
             GleamType::Var { type_ } => match type_.as_ref() {
-                GleamTypeVar::Link { type_: inner } => unwrap_gleam_type(inner),
+                GleamTypeVar::Link { type_: inner } => unwrap_gleam_type_bounded(inner, depth - 1),
                 _ => t,
             },
             _ => t,
@@ -4251,15 +4230,18 @@ mod loader_distill {
                             return;
                         }
                         "Bool" => {
-                            // Matches `boolean()` (`false | true` sorted union in `write_canonical_erly_type`)!
+                            // The canonical union encoding of `boolean()`: member encodings
+                            // sort by bytes, and `a\x04\x00true` sorts before
+                            // `a\x05\x00false`, matching `write_canonical_erly_type`'s
+                            // sorted-union output for `false | true`.
                             out.push(b'|');
                             out.push(2);
                             out.push(b'a');
-                            out.extend_from_slice(&5u16.to_le_bytes());
-                            out.extend_from_slice(b"false");
-                            out.push(b'a');
                             out.extend_from_slice(&4u16.to_le_bytes());
                             out.extend_from_slice(b"true");
+                            out.push(b'a');
+                            out.extend_from_slice(&5u16.to_le_bytes());
+                            out.extend_from_slice(b"false");
                             return;
                         }
                         "Nil" => {
@@ -4311,14 +4293,26 @@ mod loader_distill {
                     out.push(b'V');
                     out.extend_from_slice(&idx.to_le_bytes());
                 }
-                GleamTypeVar::Link { type_: inner } => {
-                    write_canonical_gleam_type(inner, var_map, out, depth + 1);
+                GleamTypeVar::Link { .. } => {
+                    // This arm is only reached once `unwrap_gleam_type` has
+                    // spent the shared link-resolution cap, so following the
+                    // chain further would let a fingerprint recover a type
+                    // the summary and rendering already declined. Stop at the
+                    // same cap and encode an unresolved variable.
+                    out.push(b'*');
                 }
             },
         }
     }
 
-    fn render_gleam_type(raw: &GleamType) -> String {
+    /// Renders a Gleam type as an Erlang-style synopsis. The depth stop
+    /// matches the fingerprint walk's budget: nested named arguments, tuple
+    /// members, and function parts beyond it render as `...` instead of
+    /// recursing without bound.
+    fn render_gleam_type(raw: &GleamType, depth: u32) -> String {
+        if depth > 10 {
+            return "...".to_owned();
+        }
         match unwrap_gleam_type(raw) {
             GleamType::Named {
                 module,
@@ -4335,7 +4329,7 @@ mod loader_distill {
                         "BitArray" => "bitstring()".to_owned(),
                         "Nil" => "nil".to_owned(),
                         "List" if arguments.len() == 1 => {
-                            return format!("[{}]", render_gleam_type(&arguments[0]));
+                            return format!("[{}]", render_gleam_type(&arguments[0], depth + 1));
                         }
                         other => other.to_owned(),
                     }
@@ -4351,20 +4345,29 @@ mod loader_distill {
                 {
                     head
                 } else {
-                    let rendered: Vec<String> = arguments.iter().map(render_gleam_type).collect();
+                    let rendered: Vec<String> = arguments
+                        .iter()
+                        .map(|t| render_gleam_type(t, depth + 1))
+                        .collect();
                     format!("{head}({})", rendered.join(", "))
                 }
             }
             GleamType::Tuple { elements } => {
-                let rendered: Vec<String> = elements.iter().map(render_gleam_type).collect();
+                let rendered: Vec<String> = elements
+                    .iter()
+                    .map(|t| render_gleam_type(t, depth + 1))
+                    .collect();
                 format!("{{{}}}", rendered.join(", "))
             }
             GleamType::Fn { arguments, return_ } => {
-                let rendered: Vec<String> = arguments.iter().map(render_gleam_type).collect();
+                let rendered: Vec<String> = arguments
+                    .iter()
+                    .map(|t| render_gleam_type(t, depth + 1))
+                    .collect();
                 format!(
                     "fun(({}) -> {})",
                     rendered.join(", "),
-                    render_gleam_type(return_)
+                    render_gleam_type(return_, depth + 1)
                 )
             }
             GleamType::Var { .. } => "term()".to_owned(),
@@ -4762,9 +4765,12 @@ mod loader_distill {
                     )
                 }
                 "bool" | "boolean" => {
+                    // Canonical `boolean()` union encoding in the same sorted
+                    // member order `write_canonical_erly_type` produces
+                    // (`true` sorts before `false`).
                     fp_out.push(b'|');
                     fp_out.push(2);
-                    fp_out.extend_from_slice(b"a\x05\x00falsea\x04\x00true");
+                    fp_out.extend_from_slice(b"a\x04\x00truea\x05\x00false");
                     (
                         ParamTypeSummary {
                             tags: TypeTagBits::BOOLEAN,
@@ -4935,8 +4941,22 @@ mod loader_distill {
                 if matches!(&elems[0], Term::Atom(a) if a.as_str() == "struct")
                     && let Some(keys) = atom_list_sorted(&elems[1], atoms)
                 {
+                    // The fingerprint carries the admitted sorted key layout,
+                    // not just its size: distinct equal-size key sets must not
+                    // share a shape contribution in strict comparison.
                     fp_out.push(b'M');
                     fp_out.extend_from_slice(&(keys.len() as u16).to_le_bytes());
+                    for key in &keys {
+                        fp_out.push(b'a');
+                        match atoms.resolve(*key) {
+                            Some(name) => {
+                                let kb = name.as_bytes();
+                                fp_out.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+                                fp_out.extend_from_slice(kb);
+                            }
+                            None => fp_out.extend_from_slice(&0u16.to_le_bytes()),
+                        }
+                    }
                     let shape_idx = builder
                         .upsert_struct_shape(0, keys, intern_struct_key_tuple)
                         .unwrap_or(NO_STRUCT_SHAPE);
@@ -5042,6 +5062,12 @@ mod loader_distill {
     /// Validates `module`'s declared `-behaviour` / `@behaviour` attributes against loaded custom
     /// behaviour surfaces (or built-in OTP 29 / Elixir `1.20.5` standard surfaces when the behaviour
     /// module itself is not yet loaded in `CodeServer`).
+    ///
+    /// This is advisory export/return-tag inspection, not a callback-contract proof: callback
+    /// names are checked for membership among the module's visible exports, and known return
+    /// tags only warn when they are semantically disjoint from the implementation's summary.
+    /// Forcing lazy type metadata for the implementation or the loaded behaviour happens here,
+    /// so the first validation pays the distillation cost and later calls reuse the table.
     pub fn validate_module_behaviours<'a>(
         module: &crate::CodeModule,
         lookup_loaded_behaviour: impl Fn(u32) -> Option<&'a crate::CodeModule>,
@@ -5337,6 +5363,431 @@ mod loader_distill {
                 ))
             }
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod summary_invariants {
+        use super::*;
+        use erly_syntax::gleam_cache::types::ValueConstructor;
+        use erly_syntax::gleam_cache::version::Version;
+
+        fn noop_builder() -> TableBuilder {
+            TableBuilder::new("test_mod".to_owned())
+        }
+
+        fn summarize_bitstring(unit: u32, base: u32) -> TypeTagBits {
+            let ctx = TypeCtx::new();
+            let mut builder = noop_builder();
+            let no_intern = &mut |_: &[u32]| -> Option<u32> { None };
+            let summary = summarize_erly_type(
+                &ctx,
+                ctx.bitstring(unit, base),
+                TypeSourceFlags::NONE,
+                &mut builder,
+                &|s| unreachable!("unexpected atom interning of {s}"),
+                no_intern,
+                0,
+            );
+            summary.tags
+        }
+
+        /// Byte classification needs the base prefix and the stride to both
+        /// stay byte-sized: fixed-size binaries are binaries, and a non-byte
+        /// base prefix is not, whatever the stride says.
+        #[test]
+        fn bitstring_summaries_classify_byte_alignment_with_the_base() {
+            assert_eq!(summarize_bitstring(8, 0), TypeTagBits::BINARY);
+            assert_eq!(summarize_bitstring(0, 16), TypeTagBits::BINARY);
+            assert_eq!(summarize_bitstring(8, 16), TypeTagBits::BINARY);
+            assert_eq!(summarize_bitstring(1, 0), TypeTagBits::ANY_BITSTRING);
+            assert_eq!(summarize_bitstring(7, 0), TypeTagBits::ANY_BITSTRING);
+            assert_eq!(summarize_bitstring(8, 2), TypeTagBits::ANY_BITSTRING);
+        }
+
+        fn canonical_erly_bytes(ctx: &TypeCtx, ty: ErlyType) -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut param_map = HashMap::new();
+            let mut budget = 256u32;
+            write_canonical_erly_type(ctx, ty, &mut param_map, &mut budget, &mut buf, 0);
+            buf
+        }
+
+        fn gleam_bool_bytes() -> Vec<u8> {
+            let mut out = Vec::new();
+            write_canonical_gleam_type(
+                &GleamType::Named {
+                    publicity: erly_syntax::gleam_cache::types::Publicity::Public,
+                    package: String::new(),
+                    module: "gleam".to_owned(),
+                    name: "Bool".to_owned(),
+                    arguments: Vec::new(),
+                    inferred_variant: None,
+                },
+                &mut HashMap::new(),
+                &mut out,
+                0,
+            );
+            out
+        }
+
+        fn drmt_bool_bytes() -> Vec<u8> {
+            let atoms = AtomTable::with_bootstrap();
+            let mut builder = noop_builder();
+            let no_intern = &mut |_: &[u32]| -> Option<u32> { None };
+            let mut fp = Vec::new();
+            let _ = decode_drmt_type_term(
+                &Term::Atom("bool".parse::<Atom>().unwrap()),
+                &mut builder,
+                &atoms,
+                no_intern,
+                &mut fp,
+            );
+            fp
+        }
+
+        /// `boolean()`, Gleam `Bool`, and the `DrmT` `bool` descriptor all
+        /// describe the same two-atom union, so their canonical fingerprint
+        /// bytes must be identical, in the sorted member order
+        /// `write_canonical_erly_type` produces.
+        #[test]
+        fn boolean_fingerprints_agree_across_sources() {
+            let ctx = TypeCtx::new();
+            let canonical = canonical_erly_bytes(&ctx, ctx.boolean());
+            assert_eq!(gleam_bool_bytes(), canonical);
+            assert_eq!(drmt_bool_bytes(), canonical);
+        }
+
+        fn drmt_struct_bytes(keys: &[&str], atoms: &AtomTable) -> Vec<u8> {
+            let mut builder = noop_builder();
+            let no_intern = &mut |_: &[u32]| -> Option<u32> { None };
+            let elements: Vec<Term> = keys
+                .iter()
+                .map(|k| Term::Atom(k.parse::<Atom>().unwrap()))
+                .collect();
+            let term = Term::Tuple(vec![
+                Term::Atom("struct".parse::<Atom>().unwrap()),
+                Term::List {
+                    elements,
+                    tail: Box::new(Term::Nil),
+                },
+            ]);
+            let mut fp = Vec::new();
+            let _ = decode_drmt_type_term(&term, &mut builder, atoms, no_intern, &mut fp);
+            fp
+        }
+
+        /// The closed-struct fingerprint carries the admitted key layout, not
+        /// just its size: equal-size distinct key sets must not share a shape
+        /// contribution.
+        #[test]
+        fn drmt_struct_fingerprints_carry_the_admitted_key_layout() {
+            let atoms = AtomTable::with_bootstrap();
+            let ab = drmt_struct_bytes(&["aa", "bb"], &atoms);
+            let ac = drmt_struct_bytes(&["aa", "cc"], &atoms);
+            let ab_again = drmt_struct_bytes(&["bb", "aa"], &atoms);
+            assert_ne!(ab, ac);
+            assert_eq!(ab, ab_again, "key order must not matter after sorting");
+        }
+
+        /// Shape admission refuses to hand out the `NO_STRUCT_SHAPE` absence
+        /// sentinel as a real shape index.
+        #[test]
+        fn struct_shape_admission_refuses_the_absence_sentinel_index() {
+            let mut builder = noop_builder();
+            builder.struct_shapes = (0..usize::from(NO_STRUCT_SHAPE))
+                .map(|_| (0, Vec::new(), NO_ROOT_LIT_IDX))
+                .collect();
+            let no_intern = &mut |_: &[u32]| -> Option<u32> { None };
+            assert_eq!(
+                builder.upsert_struct_shape(0, vec![1, 2], no_intern),
+                None,
+                "an admitted index of u16::MAX would read as no shape"
+            );
+        }
+
+        fn gleam_int() -> GleamType {
+            GleamType::Named {
+                publicity: erly_syntax::gleam_cache::types::Publicity::Public,
+                package: String::new(),
+                module: "gleam".to_owned(),
+                name: "Int".to_owned(),
+                arguments: Vec::new(),
+                inferred_variant: None,
+            }
+        }
+
+        fn gleam_fn(arguments: Vec<GleamType>) -> GleamType {
+            GleamType::Fn {
+                arguments,
+                return_: Box::new(gleam_int()),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn module_fn(
+            iface_module: &str,
+            name: &str,
+            arity: u64,
+            type_: GleamType,
+        ) -> ValueConstructor {
+            ValueConstructor {
+                publicity: erly_syntax::gleam_cache::types::Publicity::Public,
+                deprecation: erly_syntax::gleam_cache::types::Deprecation::NotDeprecated,
+                variant: ValueConstructorVariant::ModuleFn {
+                    name: name.to_owned(),
+                    field_map: None,
+                    module: iface_module.to_owned(),
+                    arity,
+                    location: erly_syntax::gleam_cache::types::SrcSpan { start: 0, end: 0 },
+                    documentation: None,
+                    implementations: erly_syntax::gleam_cache::types::Implementations {
+                        gleam: true,
+                        can_run_on_erlang: true,
+                        can_run_on_javascript: false,
+                        uses_erlang_externals: false,
+                        uses_javascript_externals: false,
+                    },
+                    external_erlang: None,
+                    external_javascript: None,
+                    purity: erly_syntax::gleam_cache::types::Purity::Pure,
+                },
+                type_,
+            }
+        }
+
+        fn iface(
+            name: &str,
+            values: BTreeMap<String, ValueConstructor>,
+            references: erly_syntax::gleam_cache::types::References,
+        ) -> ModuleInterface {
+            use erly_syntax::gleam_cache::types::{LineNumbers, Origin};
+            ModuleInterface {
+                name: name.to_owned(),
+                origin: Origin::Src,
+                package: "test_pkg".to_owned(),
+                types: BTreeMap::new(),
+                types_value_constructors: BTreeMap::new(),
+                values,
+                accessors: BTreeMap::new(),
+                line_numbers: LineNumbers {
+                    line_starts: Vec::new(),
+                    length: 0,
+                    mapping: BTreeMap::new(),
+                },
+                src_path: String::new(),
+                is_internal: false,
+                warnings: Vec::new(),
+                minimum_required_version: Version::new(1, 0, 0),
+                type_aliases: BTreeMap::new(),
+                documentation: Vec::new(),
+                contains_echo: false,
+                references,
+            }
+        }
+
+        /// A dependency descriptor whose advertised arity disagrees with its
+        /// type's argument count is not imported, matching the local function
+        /// path's symmetry check.
+        #[test]
+        fn gleam_dependency_arity_mismatch_is_not_imported() {
+            use erly_syntax::gleam_cache::types::References;
+            let atoms = AtomTable::with_bootstrap();
+
+            let dep_values = BTreeMap::from([(
+                "combine".to_owned(),
+                module_fn(
+                    "gdep",
+                    "combine",
+                    2,
+                    gleam_fn(vec![gleam_int(), gleam_int(), gleam_int()]),
+                ),
+            )]);
+            let dep = iface("gdep", dep_values, References::default());
+
+            let main_values = BTreeMap::new();
+            let mut references = References::default();
+            references
+                .value_references
+                .insert(("gdep".to_owned(), "combine".to_owned()), Vec::new());
+            let main = iface("gmain", main_values, references);
+
+            let mut builder = TableBuilder::new("gmain@side".to_owned());
+            let exports_map: HashMap<(u32, u8), u32> = HashMap::new();
+            apply_gleam_interface(&mut builder, &main, &[&dep], &exports_map, &atoms);
+            assert!(
+                builder.typed_imports.is_empty(),
+                "an arity/type mismatch must not become an import contract"
+            );
+
+            let dep_values = BTreeMap::from([(
+                "combine".to_owned(),
+                module_fn(
+                    "gdep",
+                    "combine",
+                    2,
+                    gleam_fn(vec![gleam_int(), gleam_int()]),
+                ),
+            )]);
+            let dep = iface("gdep", dep_values, References::default());
+            let mut builder = TableBuilder::new("gmain@side".to_owned());
+            apply_gleam_interface(&mut builder, &main, &[&dep], &exports_map, &atoms);
+            assert_eq!(builder.typed_imports.len(), 1);
+            assert_eq!(builder.typed_imports[0].arity, 2);
+        }
+
+        /// A `Var::Link` chain longer than the shared resolution cap resolves
+        /// to the innermost reachable value instead of recursing without
+        /// bound; summary, fingerprint, and rendering all decline the same
+        /// chain instead of peeking past the cap.
+        #[test]
+        fn long_gleam_link_chains_resolve_within_the_shared_cap() {
+            let mut ty = gleam_int();
+            for _ in 0..(GLEAM_LINK_DEPTH_CAP + 8) {
+                ty = GleamType::Var {
+                    type_: Box::new(GleamTypeVar::Link {
+                        type_: Box::new(ty),
+                    }),
+                };
+            }
+            let resolved = unwrap_gleam_type(&ty);
+            assert!(
+                matches!(resolved, GleamType::Var { .. }),
+                "the walk stops at the cap on the outermost unresolvable var"
+            );
+            // Rendering the capped var is bounded output, not a hang.
+            let rendered = render_gleam_type(&ty, 0);
+            assert_eq!(rendered, "term()");
+            // The fingerprint walk stops at the same cap: the unresolved
+            // chain encodes as a variable, never as the `Int` it links to.
+            let mut out = Vec::new();
+            write_canonical_gleam_type(&ty, &mut HashMap::new(), &mut out, 0);
+            assert_eq!(out, b"*");
+
+            // A chain within the cap still resolves through to `Int` in all
+            // three walks.
+            let mut short = gleam_int();
+            for _ in 0..3 {
+                short = GleamType::Var {
+                    type_: Box::new(GleamTypeVar::Link {
+                        type_: Box::new(short),
+                    }),
+                };
+            }
+            let mut out = Vec::new();
+            write_canonical_gleam_type(&short, &mut HashMap::new(), &mut out, 0);
+            assert_eq!(out, b"I");
+        }
+
+        /// Named-argument, tuple-member, and function-part rendering stops at
+        /// the same structural depth as the fingerprint walk: deep nesting
+        /// produces bounded `...` output instead of unbounded recursion.
+        #[test]
+        fn gleam_render_stops_at_the_structural_depth_cap() {
+            let mut ty = gleam_int();
+            for _ in 0..12 {
+                ty = GleamType::Tuple { elements: vec![ty] };
+            }
+            let rendered = render_gleam_type(&ty, 0);
+            assert!(
+                rendered.contains("..."),
+                "deep nesting must truncate: {rendered}"
+            );
+            assert!(rendered.len() < 128, "bounded output, got {rendered}");
+        }
+
+        /// A compressed `"Dbgi"` payload whose declared uncompressed size
+        /// disagrees with the inflated bytes is declined as
+        /// [`DebugInfo::Empty`] before any parse, matching the generic ETF
+        /// reader's envelope policy; the same stream with the exact declared
+        /// size parses to the Erlang backend.
+        #[test]
+        fn slim_dbgi_declared_size_mismatch_returns_empty() {
+            use std::io::Write as _;
+
+            // `{debug_info_v1, erl_abstract_code, {[{spec, nil}], nil}}`:
+            // the `spec` needle passes the interest gate, and the reader
+            // keeps zero attribute forms from the forms list.
+            let mut body = Vec::new();
+            body.extend_from_slice(&[104, 3]);
+            body.extend_from_slice(&[
+                119, 13, b'd', b'e', b'b', b'u', b'g', b'_', b'i', b'n', b'f', b'o', b'_', b'v',
+                b'1',
+            ]);
+            body.extend_from_slice(&[
+                119, 17, b'e', b'r', b'l', b'_', b'a', b'b', b's', b't', b'r', b'a', b'c', b't',
+                b'_', b'c', b'o', b'd', b'e',
+            ]);
+            body.extend_from_slice(&[
+                104, 2, 108, 0, 0, 0, 1, 104, 2, 119, 4, b's', b'p', b'e', b'c', 106, 106, 106,
+            ]);
+            body.push(106);
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&body).unwrap();
+            let compressed = enc.finish().unwrap();
+
+            let mut raw = vec![131, 80];
+            raw.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            raw.extend_from_slice(&compressed);
+            assert!(matches!(
+                decode_slim_dbgi(&raw),
+                Some(DebugInfo::Erlang { .. })
+            ));
+
+            // One byte over the declared size: the inflated stream is valid,
+            // so only the envelope equality check can decline it.
+            raw[2..6].copy_from_slice(&((body.len() as u32) + 1).to_be_bytes());
+            assert!(matches!(decode_slim_dbgi(&raw), Some(DebugInfo::Empty)));
+        }
+
+        /// The eager Elixir struct scan enforces the same declared-size
+        /// equality as the lazy decoder: a compressed envelope whose size is
+        /// one byte off declines before any parse, while the exact size
+        /// yields the struct keys.
+        #[test]
+        fn eager_elixir_struct_scan_enforces_declared_size() {
+            use std::io::Write as _;
+
+            // `{debug_info_v1, elixir_erl,
+            //   {elixir_v1, #{struct => [#{field => size}]}, nil}}`.
+            let mut term = Vec::new();
+            term.extend_from_slice(&[104, 3]);
+            term.extend_from_slice(&[
+                119, 13, b'd', b'e', b'b', b'u', b'g', b'_', b'i', b'n', b'f', b'o', b'_', b'v',
+                b'1',
+            ]);
+            term.extend_from_slice(&[
+                119, 10, b'e', b'l', b'i', b'x', b'i', b'r', b'_', b'e', b'r', b'l',
+            ]);
+            term.extend_from_slice(&[104, 3]);
+            term.extend_from_slice(&[
+                119, 9, b'e', b'l', b'i', b'x', b'i', b'r', b'_', b'v', b'1',
+            ]);
+            term.extend_from_slice(&[
+                116, 0, 0, 0, 1, 119, 6, b's', b't', b'r', b'u', b'c', b't', 108, 0, 0, 0, 1,
+                116, 0, 0, 0, 1, 119, 5, b'f', b'i', b'e', b'l', b'd', 119, 4, b's', b'i', b'z',
+                b'e', 106, 106,
+            ]);
+            term.push(106);
+
+            let keys = Some(vec!["__struct__".to_owned(), "size".to_owned()]);
+            let mut exact = vec![131];
+            exact.extend_from_slice(&term);
+            assert_eq!(extract_elixir_struct_field_names_slim(&exact), keys);
+
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&term).unwrap();
+            let compressed = enc.finish().unwrap();
+
+            let mut exact_compressed = vec![131, 80];
+            exact_compressed.extend_from_slice(&(term.len() as u32).to_be_bytes());
+            exact_compressed.extend_from_slice(&compressed);
+            assert_eq!(extract_elixir_struct_field_names_slim(&exact_compressed), keys);
+
+            let mut wrong_size = vec![131, 80];
+            wrong_size.extend_from_slice(&((term.len() as u32) + 1).to_be_bytes());
+            wrong_size.extend_from_slice(&compressed);
+            assert_eq!(extract_elixir_struct_field_names_slim(&wrong_size), None);
         }
     }
 }
