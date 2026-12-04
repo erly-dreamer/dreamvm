@@ -118,15 +118,21 @@ async fn initiator_accumulates_all_missing_mandatory_flags() {
         .expect("bind loopback");
     let listen_addr: SocketAddr = listener.local_addr().expect("local_addr");
 
-    let _peer_task = tokio::spawn(async move {
+    let peer_task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept");
 
         // Drain send_name from the initiator.
         let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await.ok();
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("scripted peer: read send_name length");
         let frame_len = u16::from_be_bytes(len_buf) as usize;
         let mut frame_buf = vec![0u8; frame_len];
-        stream.read_exact(&mut frame_buf).await.ok();
+        stream
+            .read_exact(&mut frame_buf)
+            .await
+            .expect("scripted peer: read send_name");
 
         // Reply: status "ok".
         stream
@@ -180,6 +186,9 @@ async fn initiator_accumulates_all_missing_mandatory_flags() {
         "V4Nc must be in the missing set; got missing={:#x}",
         missing.bits()
     );
+
+    // The scripted peer must have completed its script.
+    peer_task.await.expect("scripted peer task");
 }
 
 // ---------------------------------------------------------------------------
@@ -655,16 +664,19 @@ async fn health_check_does_not_lose_application_messages() {
     // Must NOT read or discard the RegSend that is waiting in the TCP buffer.
     client_conn.health_check().await.expect("health_check");
 
-    // The RegSend must still surface from the next poll.
+    // The RegSend must still surface from the next poll, byte-identical:
+    // same destination and payload the server sent.
     let events = client_conn.poll().await.expect("poll after health_check");
     assert!(
         events.iter().any(|e| matches!(
             e,
             erly_dist::DistEvent::Message(msg) if matches!(
-                msg.as_ref(), DistMessage::RegSend { .. }
+                msg.as_ref(), DistMessage::RegSend { to_name, message, .. }
+                    if to_name.as_str() == "test_target"
+                        && *message == Term::Atom(Atom::from_latin1(b"hello").expect("valid atom"))
             )
         )),
-        "RegSend was lost by health_check; events: {events:?}"
+        "the original RegSend was lost or altered by health_check; events: {events:?}"
     );
 }
 
@@ -768,8 +780,9 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
         .await
         .expect_err("second tick write should fail on the reset connection");
     assert!(
-        matches!(err, DistTokioError::Write(_) | DistTokioError::Closed),
-        "expected a transport Write or Closed error, got {err:?}"
+        matches!(err, DistTokioError::Closed),
+        "expected the typed Closed sentinel (the connection is down by this \
+         point), got {err:?}"
     );
 
     let lifecycle = client_conn.lifecycle_events();
@@ -1045,7 +1058,9 @@ async fn dns_failure_surfaces_as_resolve_variant() {
 // before any I/O is attempted, so no peer is needed.
 #[tokio::test]
 async fn connect_options_validate_rejects_zero_tick_interval() {
-    // net_ticktime 1ms / tick_intensity 4 = Duration::ZERO (integer division).
+    // Two rejected shapes: an exact zero net_ticktime (0 / 4 = ZERO) and a
+    // sub-millisecond quotient (1ms / 4 = 250us) that only the 1ms floor
+    // catches.
     let local = HandshakeIdentity::new(
         NodeName::parse("local@127.0.0.1").expect("valid"),
         1,
@@ -1053,24 +1068,26 @@ async fn connect_options_validate_rejects_zero_tick_interval() {
         DFlags::default(),
     );
     let peer = NodeName::parse("peer@127.0.0.1").expect("valid");
-    let opts = ConnectOptions {
-        net_ticktime: Duration::from_millis(1),
-        tick_intensity: 4,
-        ..Default::default()
-    };
-    let err = connect_at(
-        "127.0.0.1:1".parse().expect("addr"),
-        &local,
-        &peer,
-        COOKIE,
-        &opts,
-    )
-    .await
-    .expect_err("net_ticktime(1ms) / tick_intensity(4) = ZERO must fail validation");
-    assert!(
-        matches!(err, DistTokioError::InvalidConfig { .. }),
-        "expected InvalidConfig for zero tick interval, got: {err:?}"
-    );
+    for net_ticktime in [Duration::ZERO, Duration::from_millis(1)] {
+        let opts = ConnectOptions {
+            net_ticktime,
+            tick_intensity: 4,
+            ..Default::default()
+        };
+        let err = connect_at(
+            "127.0.0.1:1".parse().expect("addr"),
+            &local,
+            &peer,
+            COOKIE,
+            &opts,
+        )
+        .await
+        .expect_err("a zero or sub-millisecond tick interval must fail validation");
+        assert!(
+            matches!(err, DistTokioError::InvalidConfig { .. }),
+            "expected InvalidConfig for tick interval {net_ticktime:?}, got: {err:?}"
+        );
+    }
 }
 
 // bind_without_epmd validates options before binding; InvalidConfig is returned
@@ -1083,28 +1100,30 @@ async fn accept_options_validate_rejects_zero_tick_interval() {
         HandshakeRole::Acceptor,
         DFlags::default(),
     );
-    let opts = AcceptOptions {
-        net_ticktime: Duration::from_millis(1),
-        tick_intensity: 4,
-        ..Default::default()
-    };
-    let result =
-        bind_without_epmd(&local, COOKIE, "127.0.0.1:0".parse().expect("addr"), opts).await;
-    let err = match result {
-        Err(e) => e,
-        Ok(_) => panic!("net_ticktime(1ms) / tick_intensity(4) = ZERO must fail validation"),
-    };
-    assert!(
-        matches!(err, DistTokioError::InvalidConfig { .. }),
-        "expected InvalidConfig for zero tick interval, got: {err:?}"
-    );
+    for net_ticktime in [Duration::ZERO, Duration::from_millis(1)] {
+        let opts = AcceptOptions {
+            net_ticktime,
+            tick_intensity: 4,
+            ..Default::default()
+        };
+        let result =
+            bind_without_epmd(&local, COOKIE, "127.0.0.1:0".parse().expect("addr"), opts).await;
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("a zero or sub-millisecond tick interval must fail validation"),
+        };
+        assert!(
+            matches!(err, DistTokioError::InvalidConfig { .. }),
+            "expected InvalidConfig for tick interval {net_ticktime:?}, got: {err:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
 // accept_with_timeout actually waits for a permit
 //
 // accept_handshake uses try_acquire_owned: fails immediately when all permits
-// are in use (fail-fast semantics; erly-node-tokio relies on this). The old
+// are in use (fail-fast semantics; the tokio pool's per-peer listener relies on this). The old
 // accept_with_timeout wrapped accept_handshake, so a permit shortage also
 // returned TooManyPendingHandshakes immediately rather than waiting up to the
 // timeout.
@@ -1259,15 +1278,17 @@ async fn malformed_handshake_frame_surfaces_typed_error() {
         .await
         .expect_err("malformed handshake frame must produce a typed error");
 
-    // The adapter must surface one of the handshake-close typed errors.
+    // The garbage frame's unknown tag fails the handshake closed with the
+    // typed BadHandshakeMessage protocol error; match the full path.
+    let DistTokioError::ClosedDuringHandshake { reason } = err else {
+        panic!("expected ClosedDuringHandshake, got: {err:?}");
+    };
+    let erly_dist::CloseReason::ProtocolError(source) = reason else {
+        panic!("expected a protocol-error close, got: {reason:?}");
+    };
     assert!(
-        matches!(
-            err,
-            DistTokioError::ClosedDuringHandshake { .. }
-                | DistTokioError::AuthFailed { .. }
-                | DistTokioError::PeerVersionTooOld { .. }
-        ),
-        "expected a typed handshake error, not a panic; got: {err:?}"
+        matches!(*source, erly_dist::DistError::BadHandshakeMessage { .. }),
+        "expected BadHandshakeMessage, got: {source:?}"
     );
 }
 
@@ -1657,8 +1678,9 @@ async fn health_check_failure_delivers_the_typed_close_on_the_next_poll() {
         .await
         .expect_err("second tick write should fail on the reset connection");
     assert!(
-        matches!(err, DistTokioError::Write(_) | DistTokioError::Closed),
-        "expected a transport Write or Closed error, got {err:?}"
+        matches!(err, DistTokioError::Closed),
+        "expected the typed Closed sentinel (the connection is down by this \
+         point), got {err:?}"
     );
 
     let events = client_conn

@@ -1,6 +1,6 @@
-// Round-trip property tests for `erly-rpc`'s state machine.
+// Round-trip property tests for the `Rpc` state machine (`erly_dist::rpc`).
 //
-// erly-rpc is a state machine, not a codec: it builds DistMessage values
+// `Rpc` is a state machine, not a codec: it builds DistMessage values
 // (encoding happens in the dist codec) and extracts Term payloads from
 // DistEvent replies (decoding also happens there). There is no
 // single `encode(x)` -> `decode(bytes)` -> `x` pair at this crate's boundary.

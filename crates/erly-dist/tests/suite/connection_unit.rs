@@ -4257,14 +4257,14 @@ fn spawn_request_non_atom_module_yields_identity_kind_mismatch() {
 /// Two outbound calls land their replies in *reverse* order on the wire.
 /// The decoder must surface each reply as a distinct `DistMessage::Send`
 /// carrying the alias `Reference` that pairs it with its originator;
-/// erly-rpc's correlation table relies on this -- a regression in the
+/// the `Rpc` state machine's correlation table relies on this -- a regression in the
 /// decoder that swapped, collapsed, or cross-talked the two refs would
 /// route reply B to caller A.
 ///
 /// This is the wire-level half of the test described in the
 /// the codec's "Concurrent in-flight RPC verification" documentation
 /// bullet. The higher-level `Rpc::on_event` correlation is covered by
-/// `erly-rpc::tests::two_concurrent_calls_match_independently_in_either_order`.
+/// `rpc_unit::tests::two_concurrent_calls_match_independently_in_either_order`.
 #[test]
 fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
     use erly_dist::{DFlag, DFlags};

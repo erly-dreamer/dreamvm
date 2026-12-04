@@ -410,7 +410,7 @@ fn bool_term(b: bool) -> Term {
 /// Encode a non-negative `u32` as the narrowest ETF integer term that
 /// holds it: `SmallInteger` (0..=255), `Integer` (fits `i32`), or a
 /// positive `BigInt`. Mirrors the `u64_to_pos_integer_term` idiom in
-/// `erly-net-kernel` / `erly-ets-snapshot`, narrowed to `u32`.
+/// the distribution and storage entry points, narrowed to `u32`.
 fn pos_int_term(n: u32) -> Term {
     if let Ok(b) = u8::try_from(n) {
         Term::SmallInteger(b)

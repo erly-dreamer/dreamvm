@@ -702,7 +702,7 @@ fn check_entry(entry: &Entry) {
             // (`dist.c:6128-6130`). The opts list never carries a
             // `{group_leader, _}` 2-tuple -- `erts_parse_spawn_opts`
             // (erl_process.c:12222-12434) rejects that key as badopt, so
-            // OTP itself never emits it. erly-rpc must mirror this.
+            // OTP itself never emits it. `Rpc` must mirror this.
             let spawn_msg = find_spawn_request(&post_events).unwrap_or_else(|| {
                 panic!(
                     "[{}] no SpawnRequest found; events: {:?}",
@@ -1175,7 +1175,7 @@ fn canon_node() -> Atom {
 /// integer widths, and term ordering.
 ///
 /// Two identity-shape divergences this deliberately masks (each pinned by an
-/// explicit assertion in the test, and recorded in the erly-rpc scope doc):
+/// explicit assertion in the test, and recorded in the crate rustdoc):
 ///
 ///  1. Alias reference word-count. OTP's `gen_server:call` reply-alias is a
 ///     5-word *pid-reference* (`gen.erl:252` creates it via
@@ -1409,10 +1409,10 @@ fn call_alias_ref(msg: &DistMessage) -> Ref {
     r.clone()
 }
 
-/// Pin the known alias-reference-shape divergence (erly-rpc Open Q): OTP's
+/// Pin the known alias-reference-shape divergence (recorded open question): OTP's
 /// `gen_server:call` reply-alias is a 5-word pid-reference; erly emits a
 /// 3-word ordinary reference. This is a documented, functionally-correct
-/// wire-fidelity gap (see `IdentityCanon` and the erly-rpc scope doc). The
+/// wire-fidelity gap (see `IdentityCanon` and the crate rustdoc). The
 /// test guards it so a change on either side -- erly starting to emit
 /// pid-refs, or OTP changing the alias shape -- surfaces here rather than
 /// silently passing the masked byte-compare in
@@ -1455,7 +1455,7 @@ fn rpc_alias_ref_shape_divergence_is_pinned() {
     assert_eq!(
         our_ref.ids().len(),
         3,
-        "erly-rpc currently emits a 3-word ordinary reference for the alias; \
+        "the Rpc state machine currently emits a 3-word ordinary reference for the alias; \
          if this becomes a 5-word pid-ref, the fidelity gap is closed -- update \
          IdentityCanon and the scope doc"
     );

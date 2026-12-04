@@ -117,7 +117,7 @@ pub use crate::{
 // `NodeName`.
 pub use erly_symbols::NodeName;
 
-// Re-export AddressFamily from erly-epmd-blocking, along with the EPMD
+// Re-export AddressFamily from `erly_epmd::blocking`, along with the EPMD
 // connect options nested in this crate's own `ConnectOptions::epmd` and
 // the EPMD error `DistBlockingError::EpmdLookup` sources. The options
 // type is aliased because this crate binds `ConnectOptions` itself --

@@ -185,7 +185,7 @@ impl DistListener {
     ///
     /// The returned object owns a handshake permit. Returns
     /// [`DistTokioError::TooManyPendingHandshakes`] immediately when all
-    /// permits are in use (fail-fast). Callers such as `erly-node-tokio`
+    /// permits are in use (fail-fast). Callers such as a pool or node supervisor
     /// that want bounded blocking should use
     /// [`accept_with_timeout`](Self::accept_with_timeout) instead.
     pub async fn accept_handshake(&mut self) -> Result<AcceptedDistHandshake, DistTokioError> {

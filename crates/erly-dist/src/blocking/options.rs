@@ -10,7 +10,7 @@ use crate::blocking::tick::TickConfig;
 /// Closure called during the up_pending acceptor handshake between
 /// challenge_reply validation and challenge_ack send. Use this to
 /// coordinate with whatever tracks active per-peer connections
-/// (erly-node-blocking, an application-side registry, etc.) before allowing
+/// (a cluster client, an application-side registry, etc.) before allowing
 /// the new connection to signal "ready" to the peer.
 ///
 /// Mirrors OTP's `wait_pending/1` in `dist_util.erl:371-381`. OTP

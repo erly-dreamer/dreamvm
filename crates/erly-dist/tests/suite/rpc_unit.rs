@@ -1,4 +1,4 @@
-//! Unit tests for the `erly-rpc` state machine.
+//! Unit tests for the `Rpc` distribution state machine (`erly_dist::rpc`).
 //!
 //! Tests are organised by surface verb (`new`, `call`, `cast`, `on_event`,
 //! `poll`) plus a handful of integration-shaped scenarios that walk a
@@ -457,15 +457,20 @@ fn cast_request_inner_tuple_is_cast_module_function_args_gleader() {
 
 #[test]
 fn cast_does_not_register_pending_state() {
+    // A baseline machine with no cast allocates the first pending id for
+    // its first call; a machine that ran a cast first must allocate the
+    // same first id, proving the cast consumed no id slot.
+    let mut baseline = rpc();
+    let (expected_id, _) = baseline.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+
     let mut r = rpc();
     let _ = r.cast(
         Atom::known("erlang"),
         Atom::known("garbage_collect"),
         Term::Nil,
     );
-    // No PendingId is returned by `cast`. The next `call` should still
-    // see pending_id == 1 since cast did not consume an id slot.
     let (id, _) = r.call(Atom::known("erlang"), Atom::known("node"), Term::Nil);
+    assert_eq!(id, expected_id, "cast must not consume a pending-id slot");
     let after_cast_then_call_status = r.poll(id);
     assert_eq!(after_cast_then_call_status, Status::Pending);
 }
@@ -1528,7 +1533,7 @@ fn erpc_call_options_include_only_monitor_on_the_wire() {
     // Wire-shape pin: OTP's spawn_request/4 BIF strips local-control options
     // (`{reply, ...}`, `reply_tag`) before they hit the wire (`dist.c:5959`).
     // For erpc:call/4 the source-level options are `[{reply, error_only},
-    // monitor]`, but the wire carries `[monitor]` only. erly-rpc mirrors
+    // monitor]`, but the wire carries `[monitor]` only. `Rpc` mirrors
     // this exactly so the encoded SpawnRequest is byte-for-byte equivalent
     // to what OTP emits.
     let mut r = rpc_with_spawn();
@@ -1977,7 +1982,7 @@ fn erpc_cast_emits_spawn_request_with_empty_options_matching_otp_wire() {
     // Wire-shape pin: OTP's `erpc:cast/4` source passes `[{reply, no}]` to
     // `spawn_request/4`, but the BIF strips that option locally
     // (`dist.c:5959`) before the SpawnRequest hits the wire. The wire
-    // OTP emits has an EMPTY options list. erly-rpc mirrors this exactly.
+    // OTP emits has an EMPTY options list. `Rpc` mirrors this exactly.
     let mut r = rpc_with_spawn();
     let msg = r
         .erpc_cast(

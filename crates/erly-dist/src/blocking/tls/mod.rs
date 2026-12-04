@@ -94,9 +94,9 @@
 //! - [`crate::blocking`] - the plaintext (raw TCP) sibling over the same
 //!   driver. This crate re-exports several of its types ([`TickConfig`],
 //!   [`PipeWaker`], stats and lifecycle event types).
-//! - `erly-epmd-blocking` - EPMD client used for node lookup and registration.
-//! - BIF client crates (`erly-supervisor-blocking`, `erly-node-blocking`, ...)
-//!   layer typed RPC on top of either adapter.
+//! - [`erly_epmd`] - EPMD client used for node lookup and registration.
+//! - [`crate::blocking::rpc`] - the blocking RPC layer these host types embed
+//!   for typed RPC on top of either adapter.
 //!
 //! ## Runtime stance and limitations
 //!

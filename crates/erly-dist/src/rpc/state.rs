@@ -1405,7 +1405,7 @@ impl Rpc {
 
     /// Whether `alias` maps to an outstanding (not-yet-resolved) RPC call.
     ///
-    /// Used by transport routers (e.g. `erly-node-blocking`'s `is_rpc_reply`) to
+    /// Used by transport routers (e.g. the blocking RPC client's reply filter) to
     /// decide whether an inbound `AliasSend` / `AltactSigSend(Alias)` is an
     /// RPC reply for this client or unrelated alias traffic that should be
     /// routed elsewhere. Returns `true` only when `alias` is present in the

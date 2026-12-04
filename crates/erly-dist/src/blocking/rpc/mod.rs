@@ -1,17 +1,17 @@
 //! Synchronously drive a sans-io [`crate::rpc::Rpc`] to completion over a
 //! blocking [`crate::Adapter`].
 //!
-//! This crate is the shared base for the per-family `-blocking` client
-//! crates (`erly-supervisor-blocking`, `erly-net-kernel-blocking`, ...).
+//! This module is the shared base for the higher-level blocking client
+//! types in this and sibling crates.
 //! It owns the request/reply round-trip loop once and exposes it as
 //! [`drive`], the [`BlockingClient<A, E>`](BlockingClient) handle, and the
 //! [`BlockingError`] trait that each wrapper's error type implements.
 //!
 //! ## Quick start
 //!
-//! Most callers use a per-family wrapper, which embeds a
+//! Most callers use a higher-level client type, which embeds a
 //! [`BlockingClient`] and adds typed query methods on top. Reach for this
-//! crate directly only when you are writing a new wrapper or driving an
+//! module directly only when you are writing such a host or driving an
 //! ad-hoc RPC by hand.
 //!
 //! Define a per-crate error type that implements [`BlockingError`], then
@@ -70,7 +70,7 @@
 //! Completing one call requires a fixed loop: poll the adapter for
 //! inbound events, feed them to the `Rpc`, drain and send whatever the
 //! `Rpc` queued in response, then check the pending slot. That loop
-//! lives once here, shared across the per-family `-blocking` clients.
+//! lives once here, shared across the blocking client types.
 //!
 //! For a BEAM reader: each [`BlockingClient::run_rpc`] is the blocking
 //! analogue of an Erlang `rpc:call(Node, M, F, A)`. It sends one
@@ -84,7 +84,7 @@
 //!   caller's error type `E: BlockingError`. Construct via
 //!   [`BlockingClient::connect`] for a standalone TCP connection, or
 //!   [`BlockingClient::with_adapter`] to reuse a pre-existing transport.
-//! - [`BlockingError`] - the trait each per-family wrapper's error type
+//! - [`BlockingError`] - the trait each embedding host's error type
 //!   implements so the shared client can build the standard failure
 //!   variants (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
 //!   `ZeroCreation`).

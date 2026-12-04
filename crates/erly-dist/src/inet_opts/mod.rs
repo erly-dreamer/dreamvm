@@ -6,7 +6,7 @@
 //! the common core of that option set as typed Rust values and encodes
 //! / decodes them to and from [`erly_etf::Term`].
 //!
-//! It exists so that `erly-net-kernel::setopts/2` (and any future
+//! It exists so that a distribution entry point's `setopts/2` (and any future
 //! socket-option-carrying BIF codec) has a typed argument to draw from
 //! instead of hand-rolling option tuples inline. Nothing in the
 //! workspace modeled inet options before this crate.

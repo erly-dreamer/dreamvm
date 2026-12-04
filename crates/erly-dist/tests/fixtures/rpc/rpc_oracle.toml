@@ -1,4 +1,4 @@
-# rpc_oracle.toml -- committed differential oracle for erly-rpc
+# rpc_oracle.toml -- committed differential oracle for the Rpc state machine
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-rpc-oracle

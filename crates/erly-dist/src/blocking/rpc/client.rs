@@ -114,7 +114,7 @@ impl<E: BlockingError> BlockingClient<DistConnection, E> {
         // is caller-supplied, the check is local, and the dist handshake
         // would otherwise burn an EPMD lookup + TCP connect on every
         // invalid identity. Matches the early-guard pattern in
-        // `erly-cluster-blocking::ClusterClient::connect`.
+        // a cluster client's connect path.
         let lc = LocalCaller::try_from(local).map_err(E::from_zero_creation)?;
         let conn =
             crate::blocking::connect(local, peer, cookie, options).map_err(E::from_connect)?;
