@@ -54,11 +54,14 @@ impl NetKernelClient<crate::deps::erly_erldist_tokio::DistConnection> {
         cookie: &str,
         options: &crate::deps::erly_erldist_tokio::ConnectOptions,
     ) -> Result<Self, NetKernelClientError> {
+        // Validate the local caller identity before any network I/O so a
+        // zero-creation identity fails typed and local, matching the other
+        // tokio clients in this crate.
+        let lc = LocalCaller::try_from(local).map_err(NetKernelClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_tokio::connect(local, peer, cookie, options)
             .await
             .map_err(NetKernelClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(NetKernelClientError::ZeroCreation)?;
         let rpc = rpc_from_negotiated_flags(lc, conn.negotiated_flags());
         let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self(inner, peer_info))
