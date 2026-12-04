@@ -9,31 +9,60 @@ use erly_inspect::supervisor::{
 
 const ORACLE_TOML: &str = include_str!("../../fixtures/supervisor_oracle.toml");
 
-/// The captured scenario roster, in fixture order. Guards the same way the
+/// The captured scenario roster, in fixture order: every (description,
+/// bif, call_args) triple the pinned run produced. Guards the same way the
 /// system-info oracle does: a fixture that loses, gains, reorders, or
-/// duplicates a scenario is a drift from the pinned capture, not a silent
-/// subset.
-const EXPECTED_SCENARIOS: &[&str] = &[
-    "which_children empty",
-    "which_children one worker running",
-    "which_children terminated child undefined state",
-    "which_children supervisor type child",
-    "which_child found",
-    "which_child not_found",
-    "check_childspecs valid",
-    "check_childspecs valid with auto_shutdown",
-    "count_children empty supervisor",
-    "count_children one worker running",
-    "count_children worker terminated",
-    "get_childspec found",
-    "get_childspec not_found",
-    "get_callback_module returns module atom",
-    "start_child simple_one_for_one ok",
-    "terminate_child ok",
-    "delete_child ok after terminate",
-    "restart_child ok after terminate",
-    "stop default reason and timeout",
-    "stop explicit reason and finite timeout",
+/// substitutes a scenario is a drift from the pinned capture, not a silent
+/// subset, and each row's dispatch identity is pinned with its label.
+const EXPECTED_SCENARIOS: &[(&str, &str, &str)] = &[
+    ("which_children empty", "which_children", "-"),
+    ("which_children one worker running", "which_children", "-"),
+    (
+        "which_children terminated child undefined state",
+        "which_children",
+        "-",
+    ),
+    (
+        "which_children supervisor type child",
+        "which_children",
+        "-",
+    ),
+    ("which_child found", "which_child", "lookup_child"),
+    ("which_child not_found", "which_child", "no_such_child"),
+    ("check_childspecs valid", "check_childspecs", "-"),
+    (
+        "check_childspecs valid with auto_shutdown",
+        "check_childspecs_auto",
+        "never",
+    ),
+    ("count_children empty supervisor", "count_children", "-"),
+    ("count_children one worker running", "count_children", "-"),
+    ("count_children worker terminated", "count_children", "-"),
+    ("get_childspec found", "get_childspec", "spec_child"),
+    ("get_childspec not_found", "get_childspec", "no_such_child"),
+    (
+        "get_callback_module returns module atom",
+        "get_callback_module",
+        "-",
+    ),
+    ("start_child simple_one_for_one ok", "start_child", "-"),
+    ("terminate_child ok", "terminate_child", "worker_e"),
+    (
+        "delete_child ok after terminate",
+        "delete_child",
+        "worker_f",
+    ),
+    (
+        "restart_child ok after terminate",
+        "restart_child",
+        "worker_g",
+    ),
+    ("stop default reason and timeout", "stop", "-"),
+    (
+        "stop explicit reason and finite timeout",
+        "stop_with_reason",
+        "5000",
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -64,16 +93,23 @@ struct Entry {
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
-    let descriptions: Vec<&str> = parsed
+    let identities: Vec<(&str, &str, &str)> = parsed
         .entry
         .iter()
-        .map(|e| e.description.as_str())
+        .map(|e| (e.description.as_str(), e.bif.as_str(), e.call_args.as_str()))
         .collect();
     assert_eq!(
-        descriptions.as_slice(),
+        identities.as_slice(),
         EXPECTED_SCENARIOS,
         "oracle scenario roster drifted from the pinned capture"
     );
+    // Every row's metadata must parse with the archived producer's grammar,
+    // including rows whose dispatch route does not otherwise consult it
+    // (the check_childspecs rows carry no children and no setup ops).
+    for entry in &parsed.entry {
+        parse_children(&entry.children);
+        parse_setup_ops(&entry.setup_ops);
+    }
     parsed.entry
 }
 
@@ -120,8 +156,9 @@ fn parse_children(children: &str) -> Vec<(&str, &str)> {
 
 /// Parse a `op:arg;...` setup_ops string into an ordered vec, matching the
 /// archived producer's grammar: every op must be one of the producer's
-/// supported two-field forms, otherwise the producer performed no setup and
-/// the consumer's derived expectations would be silently wrong.
+/// supported two-field forms (the argument may be empty, e.g.
+/// `start_child_soo:`), otherwise the producer performed no setup and the
+/// consumer's derived expectations would be silently wrong.
 fn parse_setup_ops(setup_ops: &str) -> Vec<(&str, &str)> {
     const SUPPORTED_VERBS: [&str; 3] = ["start_child_soo", "terminate_child", "delete_child"];
     if setup_ops.is_empty() {
@@ -143,10 +180,6 @@ fn parse_setup_ops(setup_ops: &str) -> Vec<(&str, &str)> {
             assert!(
                 SUPPORTED_VERBS.contains(&verb),
                 "setup op verb {verb:?} is not a producer-supported form"
-            );
-            assert!(
-                !arg.is_empty(),
-                "setup op argument must be nonempty: {op:?}"
             );
             (verb, arg)
         })
@@ -298,6 +331,34 @@ fn assert_which_child(entry: &Entry, reply: Term) {
     assert!(matches!(child.child, ChildState::Pid(_)));
 }
 
+/// The active count the setup metadata implies: the declared children whose
+/// IDs are absent from the terminated set. A terminated non-temporary child
+/// keeps its spec (only its pid becomes undefined), an unknown target is
+/// not a declared child and changes nothing, and a repeated termination of
+/// a retained spec returns `ok` without removing a second child
+/// (`supervisor.erl` `terminate_child`: 1103).
+fn expected_active_count(
+    children: &[(&str, &str)],
+    terminated: &std::collections::HashSet<&str>,
+) -> u64 {
+    children
+        .iter()
+        .filter(|(name, _)| !terminated.contains(*name))
+        .count() as u64
+}
+
+#[test]
+fn active_count_ignores_unknown_and_repeated_targets() {
+    let children = [("worker_c", "worker"), ("worker_d", "worker")];
+    // One unknown target plus one repeated target: only worker_c's
+    // termination removes a running child.
+    let terminated: std::collections::HashSet<&str> =
+        ["missing", "worker_c", "worker_c"].into_iter().collect();
+    assert_eq!(expected_active_count(&children, &terminated), 1);
+    // An empty terminated set leaves every declared child active.
+    assert_eq!(expected_active_count(&children, &Default::default()), 2);
+}
+
 fn assert_count_children(entry: &Entry, reply: Term) {
     let result =
         parse_count_children_reply(reply, "supervisor:count_children/1").unwrap_or_else(|e| {
@@ -309,10 +370,6 @@ fn assert_count_children(entry: &Entry, reply: Term) {
 
     let children = parse_children(&entry.children);
     let setup_ops = parse_setup_ops(&entry.setup_ops);
-    // A terminated non-temporary child keeps its spec (pid becomes
-    // undefined), so active drops by one per distinct terminated target.
-    // Repeated terminate_child ops for one target are not distinct child
-    // states; OTP's second terminate would report not_found.
     let terminated: std::collections::HashSet<&str> = setup_ops
         .iter()
         .filter(|(v, _)| *v == "terminate_child")
@@ -322,7 +379,7 @@ fn assert_count_children(entry: &Entry, reply: Term) {
     let worker_count = children.iter().filter(|(_, t)| *t == "worker").count() as u64;
     let sup_count = children.iter().filter(|(_, t)| *t == "supervisor").count() as u64;
     let total_specs = children.len() as u64;
-    let expected_active = total_specs - terminated.len() as u64;
+    let expected_active = expected_active_count(&children, &terminated);
 
     assert_eq!(
         result.specs, total_specs,
@@ -331,7 +388,7 @@ fn assert_count_children(entry: &Entry, reply: Term) {
     );
     assert_eq!(
         result.active, expected_active,
-        "{}: count_children active must equal specs minus terminated",
+        "{}: count_children active must equal declared children not terminated",
         entry.description
     );
     assert_eq!(
