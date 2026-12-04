@@ -1194,24 +1194,120 @@ fn render_bigint_radix(value: &crate::BigInt, base: u32, lowercase: bool) -> Str
 fn prefix_arg_to_string(arg: &Term, control: char) -> Result<String, IoLibError> {
     match arg {
         Term::Atom(a) => Ok(a.as_str().to_string()),
-        // A character list (deep-char-list per OTP). OTP's `control_small`
-        // accepts atoms or `io_lib:deep_char_list`-conformant lists (integers).
-        // Binaries are rejected via the catch-all `badarg` in `control_small`.
-        // No binary can reach here, so the latin1/unicode split is moot; pass
-        // unicode=true to keep accepting full codepoints (deep_char_list).
-        Term::List { .. } | Term::Nil => string_arg(arg, true).map_err(|e| match e {
-            IoLibError::WrongArgumentType { got, .. } => IoLibError::WrongArgumentType {
-                control,
-                expected: "an atom or character-list prefix",
-                got,
-            },
-            other => other,
-        }),
+        // OTP's `control_small` accepts atoms or prefixes passing
+        // `true = io_lib:deep_char_list(Prefix)` (io_lib.erl:1303-1317):
+        // integers in the Unicode scalar range, nested lists, nil
+        // tails -- no binaries, no surrogates, no values past
+        // 0x10FFFF. Anything else crashes OTP's guard, so every
+        // non-conformant prefix is a typed rejection here before the
+        // chardata walker (which alone accepts iolist binaries) runs.
+        Term::List { .. } | Term::Nil => {
+            if !is_deep_char_list(arg) {
+                return Err(IoLibError::wrong_type(
+                    control,
+                    "an atom or character-list prefix",
+                    arg,
+                ));
+            }
+            string_arg(arg, true).map_err(|e| match e {
+                IoLibError::WrongArgumentType { got, .. } => IoLibError::WrongArgumentType {
+                    control,
+                    expected: "an atom or character-list prefix",
+                    got,
+                },
+                other => other,
+            })
+        }
         _ => Err(IoLibError::wrong_type(
             control,
             "an atom or character-list prefix",
             arg,
         )),
+    }
+}
+
+/// One pending list in [`is_deep_char_list`]'s walk.
+struct DeepListFrame<'a> {
+    elements: &'a [Term],
+    next: usize,
+    tail: &'a Term,
+}
+
+/// OTP `io_lib:deep_char_list/1` (io_lib.erl:1303-1317): a possibly deep
+/// list of integer codepoints in the Unicode scalar range -- surrogates
+/// and the noncharacters 0xFFFE/0xFFFF excluded -- nested lists allowed,
+/// binaries rejected, improper tails rejected. Walks iteratively so a
+/// deep prefix needs no Rust call-stack depth.
+fn is_deep_char_list(term: &Term) -> bool {
+    let scalar = |cp: u32| {
+        cp < 0xD800
+            || ((0xDFFF + 1)..0xFFFE).contains(&cp)
+            || ((0xFFFF + 1)..=0x10FFFF).contains(&cp)
+    };
+    let codepoint = |item: &Term| -> Option<u32> {
+        match item {
+            // OTP's guard is `is_integer(C)` plus the range, so a
+            // non-minimal bignum carrying an in-range value qualifies like
+            // the same value in `Term::Integer` position.
+            Term::SmallInteger(v) => Some(u32::from(*v)),
+            Term::Integer(v) => u32::try_from(*v).ok(),
+            Term::BigInt(_) => bigint_to_i64(item).and_then(|v| u32::try_from(v).ok()),
+            _ => None,
+        }
+    };
+    let mut frames: Vec<DeepListFrame<'_>> = Vec::new();
+    let mut current = term;
+    loop {
+        match current {
+            Term::Nil => {}
+            Term::List { elements, tail } => {
+                if let Some(first) = elements.first() {
+                    frames.push(DeepListFrame {
+                        elements,
+                        next: 1,
+                        tail,
+                    });
+                    current = first;
+                    continue;
+                }
+                // An empty element run continues through the tail, which
+                // must itself be a list or `[]`; the walk resumes at the
+                // top so the tail's own elements are still visited.
+                match tail.as_ref() {
+                    Term::Nil => {}
+                    t @ Term::List { .. } => {
+                        current = t;
+                        continue;
+                    }
+                    _ => return false,
+                }
+            }
+            item => match codepoint(item) {
+                Some(cp) if scalar(cp) => {}
+                _ => return false,
+            },
+        }
+        // Advance to the innermost frame's next element; when it runs out,
+        // continue through the frame's list tail.
+        loop {
+            let Some(frame) = frames.last_mut() else {
+                return true;
+            };
+            if let Some(next) = frame.elements.get(frame.next) {
+                frame.next += 1;
+                current = next;
+                break;
+            }
+            let frame = frames.pop().expect("checked non-empty above");
+            match frame.tail {
+                Term::Nil => {}
+                t @ Term::List { .. } => {
+                    current = t;
+                    break;
+                }
+                _ => return false,
+            }
+        }
     }
 }
 
@@ -1837,6 +1933,43 @@ mod tests {
         }
         let binary_tail = list(vec![Term::SmallInteger(b'a')], Term::Binary(b"b".to_vec()));
         assert_eq!(format("~ts", &[binary_tail]).unwrap(), "ab");
+    }
+
+    #[test]
+    fn radix_prefixes_require_otp_deep_char_lists() {
+        // `~x`/`~X` gate their prefix through `true =
+        // io_lib:deep_char_list(Prefix)` (probed on OTP 29.1.2: nested
+        // binaries, surrogates, values past 0x10FFFF, and improper tails
+        // all crash; nested lists of Unicode scalars format).
+        let good = list(
+            vec![Term::SmallInteger(b'.'), Term::Integer(0x1F600)],
+            Term::Nil,
+        );
+        assert_eq!(
+            format("~x", &[Term::SmallInteger(255), good]).unwrap(),
+            ".\u{1F600}255"
+        );
+
+        let with_binary = list(vec![Term::SmallInteger(b'.')], Term::Binary(b"ab".to_vec()));
+        assert!(format("~x", &[Term::SmallInteger(255), with_binary]).is_err());
+
+        let with_surrogate = list(
+            vec![Term::SmallInteger(b'.'), Term::Integer(0xD800)],
+            Term::Nil,
+        );
+        assert!(format("~x", &[Term::SmallInteger(255), with_surrogate]).is_err());
+
+        let with_noncharacter = list(
+            vec![Term::SmallInteger(b'.'), Term::Integer(0xFFFE)],
+            Term::Nil,
+        );
+        assert!(format("~x", &[Term::SmallInteger(255), with_noncharacter]).is_err());
+
+        let improper = list(
+            vec![Term::SmallInteger(b'.'), Term::SmallInteger(b'a')],
+            Term::SmallInteger(b'b'),
+        );
+        assert!(format("~x", &[Term::SmallInteger(255), improper]).is_err());
     }
 
     #[test]
