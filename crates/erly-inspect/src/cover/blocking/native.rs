@@ -17,7 +17,7 @@ use erly_symbols::Atom;
 
 use crate::cover::blocking::error::CoverClientError;
 use crate::cover::blocking::types::{
-    CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
+    CoverPath, CoverageMode, CoverageSnapshot, FunctionCoverage, LineCoverage, ModuleCoverage,
 };
 
 // ---------------------------------------------------------------------------
@@ -229,11 +229,31 @@ pub fn args_set_coverage_mode_none() -> Term {
 
 /// Parse the reply from `code:set_coverage_mode/1`.
 ///
-/// OTP returns `PreviousMode :: coverage_mode()` (an atom). We accept any
-/// atom; we do not validate the previous mode since callers do not need it.
-pub fn parse_set_coverage_mode(reply: Term) -> Result<(), CoverClientError> {
+/// OTP returns `PreviousMode :: coverage_mode()`: exactly one of `none`,
+/// `function`, `function_counters`, `line`, or `line_counters`
+/// (`lib/kernel/src/code.erl:424`; the BIF returns `old_mode` from that
+/// same set, `erts/emulator/beam/erl_bif_coverage.c:49-96`). The parser is
+/// the caller's admission check for a returned mode change, so the atom is
+/// validated against that domain: an atom outside it, or any non-atom
+/// reply, is `UnexpectedReply`. A `{badrpc, Reason}` envelope is lifted
+/// into [`CoverClientError::BadRpc`] with the reason preserved instead of
+/// being flattened into a shape description.
+pub fn parse_set_coverage_mode(mut reply: Term) -> Result<(), CoverClientError> {
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
+        return Err(CoverClientError::BadRpc {
+            call: "code:set_coverage_mode/1",
+            reason: Box::new(reason),
+        });
+    }
     match &reply {
-        Term::Atom(_) => Ok(()),
+        Term::Atom(a)
+            if matches!(
+                a.as_str(),
+                "none" | "function" | "function_counters" | "line" | "line_counters"
+            ) =>
+        {
+            Ok(())
+        }
         _ => Err(CoverClientError::UnexpectedReply {
             context: "code:set_coverage_mode/1",
             term: erly_etf::describe_term(&reply),
@@ -300,12 +320,27 @@ pub fn args_get_coverage(mode: CoverageMode, module: &Atom) -> Term {
 /// returned list is empty (`functions.len() == 1` is not a function count).
 ///
 /// Any other non-list reply is `UnexpectedReply`.
+///
+/// `CoverageMode::Branch` is form-patch only. The normal native paths gate
+/// it before this parser runs (`path.rs` rejects Native/Branch and resolves
+/// Auto/Branch to FormPatch), but this parser is a publicly re-exported
+/// helper that accepts the full [`CoverageMode`] enum, so an explicit
+/// Branch call returns the typed
+/// [`CoverClientError::CoverModeUnsupported`] error rather than reaching
+/// the decoder.
 pub fn parse_get_coverage(
     mode: CoverageMode,
     module: Atom,
     mut reply: Term,
     snapshot: &mut CoverageSnapshot,
 ) -> Result<(), CoverClientError> {
+    if mode == CoverageMode::Branch {
+        return Err(CoverClientError::CoverModeUnsupported {
+            mode,
+            path: CoverPath::Native,
+        });
+    }
+
     // Fast path: bare proper list (the normal OTP reply).
     if matches!(&reply, Term::Nil | Term::List { .. }) {
         let mod_cov = decode_coverage_list(mode, module, reply)?;
@@ -367,10 +402,17 @@ pub fn parse_get_coverage(
         term: shape,
     })
 }
-
 /// Returns `true` if `term` matches `{'EXIT', {badarg, _}}` -- the inner
 /// wrapper that rex places inside `{badrpc, ...}` when a remote call raises
 /// badarg.
+///
+/// The inner reason must be the ordinary two-field `{Reason, Stack}` error
+/// shape (`lib/kernel/src/rpc.erl:306-323`) with a proper stack list:
+/// `code:get_coverage/2` raises an error-class badarg, never a bare
+/// `exit(badarg)`, and a two-field tuple whose second field is not a list
+/// is not the documented form (mirrors `is_exit_undef`'s arity discipline).
+/// Anything else is not a not-covered signal and stays with its caller's
+/// reply-shape reporting.
 fn is_exit_badarg(term: &Term) -> bool {
     let Term::Tuple(elems) = term else {
         return false;
@@ -382,14 +424,13 @@ fn is_exit_badarg(term: &Term) -> bool {
     if !is_exit {
         return false;
     }
-    // Inner: {badarg, _} (or just the atom `badarg`)
-    match &elems[1] {
-        Term::Atom(a) if a.as_str() == "badarg" => true,
-        Term::Tuple(inner) if !inner.is_empty() => {
-            matches!(&inner[0], Term::Atom(a) if a.as_str() == "badarg")
-        }
-        _ => false,
-    }
+    // Inner: {badarg, Stack}
+    let Term::Tuple(inner) = &elems[1] else {
+        return false;
+    };
+    inner.len() == 2
+        && matches!(inner.first(), Some(Term::Atom(a)) if a.as_str() == "badarg")
+        && erly_etf::expect_list_ref(&inner[1]).is_ok()
 }
 
 /// Decode the bare coverage list returned by `code:get_coverage/2` into a
@@ -514,11 +555,12 @@ fn decode_coverage_list(
         }
 
         CoverageMode::Branch => {
-            // Branch is form-patch only; unreachable on the native path
-            // because path selection blocks it before we get here.
+            // Branch is form-patch only; `parse_get_coverage` rejects it
+            // with a typed error before this decoder runs, so reaching
+            // this arm is an internal invariant violation.
             unreachable!(
-                "Branch mode is form-patch only; path selection gates it before \
-                 decode_coverage_list is reached on the native path"
+                "Branch mode is form-patch only; parse_get_coverage rejects it \
+                 before decode_coverage_list is reached on the native path"
             )
         }
     }
@@ -833,6 +875,75 @@ mod tests {
     }
 
     #[test]
+    fn set_coverage_mode_badrpc_preserves_reason() {
+        // A {badrpc, Reason} envelope must keep the remote reason for the
+        // caller's error category instead of collapsing into a shape
+        // description.
+        let inner = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Tuple(vec![Term::Atom(Atom::known("badarg")), Term::Nil]),
+        ]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), inner.clone()]);
+        match parse_set_coverage_mode(reply) {
+            Err(CoverClientError::BadRpc { call, reason }) => {
+                assert_eq!(call, "code:set_coverage_mode/1");
+                assert_eq!(reason.as_ref(), &inner, "reason term not preserved");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_coverage_mode_atom_outside_mode_domain_is_unexpected_reply() {
+        // The setter returns the previous mode from exactly coverage_mode()
+        // (code.erl:424); an atom outside that domain is not a mode-change
+        // acknowledgement.
+        let reply = Term::Atom(Atom::known("sometimes"));
+        assert!(matches!(
+            parse_set_coverage_mode(reply),
+            Err(CoverClientError::UnexpectedReply { .. })
+        ));
+    }
+
+    #[test]
+    fn set_coverage_mode_accepts_every_documented_mode_atom() {
+        for name in [
+            "none",
+            "function",
+            "function_counters",
+            "line",
+            "line_counters",
+        ] {
+            let reply = Term::Atom(Atom::known(name));
+            assert!(
+                parse_set_coverage_mode(reply).is_ok(),
+                "{name} is in the documented coverage_mode() domain"
+            );
+        }
+    }
+
+    #[test]
+    fn get_coverage_branch_mode_returns_typed_unsupported_error() {
+        // Branch is form-patch only. The exported parser accepts the full
+        // CoverageMode enum, so an explicit Branch call must return the
+        // typed unsupported-mode error instead of reaching the decoder.
+        let reply = Term::Nil;
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Branch,
+            path_used: CoverPath::Native,
+            at: std::time::SystemTime::now(),
+        };
+        assert!(matches!(
+            parse_get_coverage(CoverageMode::Branch, Atom::known("mymod"), reply, &mut snap),
+            Err(CoverClientError::CoverModeUnsupported {
+                mode: CoverageMode::Branch,
+                path: CoverPath::Native,
+            })
+        ));
+    }
+
+    #[test]
     fn reset_coverage_ok() {
         let reply = Term::Atom(Atom::known("ok"));
         assert!(parse_reset_coverage(reply).is_ok());
@@ -920,6 +1031,103 @@ mod tests {
             ),
             Err(CoverClientError::NotCovered { .. })
         ));
+    }
+
+    #[test]
+    fn get_coverage_bare_badarg_exit_is_not_a_not_covered_signal() {
+        // {'EXIT', badarg} with a bare atom reason is a distinct exception
+        // class that code:get_coverage/2 does not produce; only the
+        // two-field {badarg, Stack} error shape classifies as NotCovered.
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("badarg")),
+        ]);
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::SystemTime::now(),
+        };
+        assert!(matches!(
+            parse_get_coverage(
+                CoverageMode::Function,
+                Atom::known("mymod"),
+                reply,
+                &mut snap
+            ),
+            Err(CoverClientError::UnexpectedReply { .. })
+        ));
+    }
+
+    #[test]
+    fn get_coverage_badrpc_bare_badarg_exit_lifts_to_bad_rpc() {
+        // {badrpc, {'EXIT', badarg}}: a bare inner atom is not the
+        // documented two-field error shape, so the envelope reason stays
+        // in BadRpc rather than becoming a not-covered classification.
+        let inner = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("badarg")),
+        ]);
+        let reply = Term::Tuple(vec![Term::Atom(Atom::known("badrpc")), inner.clone()]);
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::SystemTime::now(),
+        };
+        match parse_get_coverage(
+            CoverageMode::Function,
+            Atom::known("mymod"),
+            reply,
+            &mut snap,
+        ) {
+            Err(CoverClientError::BadRpc { call, reason }) => {
+                assert_eq!(call, "code:get_coverage/2");
+                assert_eq!(reason.as_ref(), &inner, "reason term not preserved");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn get_coverage_badrpc_badarg_with_non_list_stack_is_not_not_covered() {
+        // {badrpc, {'EXIT', {badarg, not_a_stack}}}: a two-field tuple
+        // whose second field is not the documented stack list is not a
+        // not-covered signal: classifying it as NotCovered would let the
+        // module disappear from a snapshot on a malformed reply.
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("EXIT")),
+                Term::Tuple(vec![
+                    Term::Atom(Atom::known("badarg")),
+                    Term::Atom(Atom::known("not_a_stack")),
+                ]),
+            ]),
+        ]);
+        let mut snap = CoverageSnapshot {
+            modules: Vec::new(),
+            mode: CoverageMode::Function,
+            path_used: CoverPath::Native,
+            at: std::time::SystemTime::now(),
+        };
+        match parse_get_coverage(
+            CoverageMode::Function,
+            Atom::known("mymod"),
+            reply,
+            &mut snap,
+        ) {
+            Err(CoverClientError::BadRpc { reason, .. }) => {
+                assert!(
+                    matches!(reason.as_ref(), Term::Tuple(_)),
+                    "the malformed EXIT reason must stay in the BadRpc envelope, got {reason:?}"
+                );
+            }
+            Err(CoverClientError::NotCovered { .. }) => {
+                panic!("a non-list stack must not classify as NotCovered");
+            }
+            other => panic!("expected BadRpc, got {other:?}"),
+        }
     }
 
     #[test]

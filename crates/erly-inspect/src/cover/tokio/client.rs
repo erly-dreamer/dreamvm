@@ -196,8 +196,15 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// [`CoverTokioClientError::FormPatchDeferred`] when the resolved path
     /// would be [`CoverPath::FormPatch`] (this crate drives the native path
     /// only; use `erly_inspect::cover::blocking` for form-patch coverage). On success,
-    /// calls `set_coverage_mode` on the peer and records the instrumented
-    /// module set.
+    /// calls `set_coverage_mode` on the peer and records the filtered loaded
+    /// inventory as the query roster. That roster is the set of modules
+    /// later snapshots and resets are driven against; it is not a verified
+    /// instrumented set. `code:set_coverage_mode/1` only sets the peer's
+    /// future-load default, so a member loaded before the mode was set
+    /// becomes instrumented when it is reloaded. The peer reports coverage
+    /// for a member only when its loaded code supports the requested level
+    /// (`erl_bif_coverage.c` raises badarg otherwise); the snapshot reports
+    /// per-module reality and skips such modules.
     ///
     /// The `config.module_filter` is applied against the peer's loaded module
     /// list (queried via `erlang:loaded/0`). `AnchorPolicy` is accepted in
@@ -246,10 +253,10 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
 
     /// Snapshot the current counters without resetting.
     ///
-    /// Returns [`SessionNotBegun`] if `begin` has not been called. Modules
-    /// loaded before `begin` was called (or sticky stdlib modules) return
-    /// `NotCovered` from the peer and are silently skipped from the snapshot
-    /// (best-effort per module).
+    /// Returns [`SessionNotBegun`] if `begin` has not been called. A module
+    /// whose loaded code does not support the requested level (loaded before
+    /// `begin`, or sticky stdlib) returns `NotCovered` from the peer and is
+    /// silently skipped from the snapshot (best-effort per module).
     ///
     /// [`SessionNotBegun`]: CoverTokioClientError::SessionNotBegun
     pub async fn snapshot(&self) -> Result<CoverageSnapshot, CoverTokioClientError> {

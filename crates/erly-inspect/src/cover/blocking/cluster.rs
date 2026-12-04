@@ -27,8 +27,8 @@ use crate::cover::blocking::form_patch::{
 };
 use crate::cover::blocking::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
-    is_stdlib_module, parse_coverage_support, parse_get_coverage, parse_reset_coverage,
-    parse_set_coverage_mode,
+    is_instrumentation_invariant_skip, is_stdlib_module, parse_coverage_support,
+    parse_get_coverage, parse_reset_coverage, parse_set_coverage_mode,
 };
 use crate::cover::blocking::path::resolve_path;
 use crate::cover::blocking::session::{
@@ -127,6 +127,17 @@ struct PeerCoverState {
     owner_pid: Pid,
     /// Stashed anchor pid and registered action count.
     anchor_pid: Option<(Pid, usize)>,
+    /// Modules the session drives coverage RPCs against.
+    ///
+    /// On the native path this is the filtered loaded inventory recorded at
+    /// begin time: a survey roster, not a verified instrumented set.
+    /// `code:set_coverage_mode/1` only sets the peer's future-load default,
+    /// so a member loaded before the mode was set becomes instrumented when
+    /// it is reloaded. The peer reports coverage for a member only when its
+    /// loaded code supports the requested level, raising `badarg`
+    /// otherwise; the snapshot reports per-module reality and skips such
+    /// modules. On the form-patch path each member was compiled and loaded
+    /// by `fp_instrument_modules`, so the roster is the instrumented set.
     instrumented: Vec<Atom>,
     resolved_path: CoverPath,
     mode: CoverageMode,
@@ -183,7 +194,9 @@ where
     /// failures (unsupported mode or path, absent companion, modules
     /// already covered) and peers whose mid-setup rollback failed (leaving
     /// coverage state mutated) are not retried; peers dropped either way
-    /// are omitted from the session rather than reported.
+    /// are omitted from the session rather than reported. When every peer
+    /// fails, the returned Cluster error chains a typed setup failure as
+    /// its source.
     pub fn begin(
         pool: &'a mut Pool<A>,
         local_caller: LocalCaller,
@@ -217,17 +230,29 @@ where
 
         let mut cover_state: HashMap<NodeName, PeerCoverState> = HashMap::new();
         let mut pending_nodes: Vec<NodeName> = Vec::new();
+        // A typed setup failure observed on any attempt, carried through
+        // the retries so a fully-failed begin reports its actual cause.
+        let mut last_setup_failure: Option<CoverClientError> = None;
 
         for (node, result) in initial.successes {
             match result {
                 Ok((n, cs)) => {
                     cover_state.insert(n, cs);
                 }
-                Err(e) if begin_peer_retryable(&e) => pending_nodes.push(node),
+                Err(BeginPeerError::Setup {
+                    error,
+                    retryable: true,
+                }) => {
+                    pending_nodes.push(node);
+                    last_setup_failure = Some(error);
+                }
                 // Deterministic setup failure or a mutated peer (a failed
                 // rollback): a retry cannot resolve either, so the peer is
                 // dropped from this begin attempt.
-                Err(_) => {}
+                Err(BeginPeerError::Setup { error, .. })
+                | Err(BeginPeerError::Mutated { error }) => {
+                    last_setup_failure = Some(error);
+                }
             }
         }
         for (node, err) in initial.failures {
@@ -264,13 +289,13 @@ where
             for (node, cs) in new_ok {
                 cover_state.insert(node, cs);
             }
-            pending_nodes = still_failed;
+            let (requeued, cause) = partition_retry_pass(still_failed, last_setup_failure);
+            pending_nodes = requeued;
+            last_setup_failure = cause;
         }
 
         if cover_state.is_empty() {
-            return Err(CoverClientError::Cluster {
-                source: Box::from("no peers initialized for cluster cover session"),
-            });
+            return Err(total_begin_failure(last_setup_failure));
         }
 
         Ok(ClusterCoverSession {
@@ -466,15 +491,17 @@ fn teardown_peer<A: Adapter>(
 }
 
 /// Attempt `begin_peer` via `pool.with_peer` for each node in `pending`.
-/// Returns `(successes, still-failing)`. Used by the retry loop in
-/// [`ClusterCoverSession::begin`].
+/// Returns `(successes, still-failing)` where each still-failing entry
+/// carries the typed attempt cause when the callback ran, and `None` for
+/// pool-level churn (peer gone before dispatch) or an exhausted budget.
+/// Used by the retry loop in [`ClusterCoverSession::begin`].
 fn retry_begin_peers<A>(
     pool: &mut Pool<A>,
     pending: Vec<NodeName>,
     local: &LocalCaller,
     config: &CoverConfig,
     timeout: Duration,
-) -> (Vec<(NodeName, PeerCoverState)>, Vec<NodeName>)
+) -> RetryPassResult
 where
     A: Adapter + Send + 'static,
     A::Error: fmt::Display,
@@ -488,7 +515,7 @@ where
     for node in pending {
         let remaining = overall.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            failures.push(node);
+            failures.push((node, None));
             continue;
         }
         let cfg = config.clone();
@@ -508,17 +535,16 @@ where
         });
         match result {
             Ok(Ok(cs)) => successes.push((node, cs)),
-            Ok(Err(e)) if begin_peer_retryable(&e) => failures.push(node),
             // Deterministic setup failure or a mutated peer (a failed
             // rollback): retrying cannot resolve either, so the peer is
-            // dropped from this begin attempt.
-            Ok(Err(_)) => {}
+            // dropped from this begin attempt with its typed cause.
+            Ok(Err(e)) => failures.push((node, Some(e))),
             Err(
                 PoolError::NoSuchPeer { .. }
                 | PoolError::PeerUnavailable { .. }
                 | PoolError::PeerExited { .. },
             ) => {
-                failures.push(node);
+                failures.push((node, None));
             }
         }
     }
@@ -562,16 +588,73 @@ fn retryable_setup_error(err: &CoverClientError) -> bool {
 /// mode, or an unretired anchor) and the rollback itself failed; retrying
 /// would layer a second instrumentation attempt on unknown state, so the
 /// peer is dropped from the begin attempt instead.
+/// The `begin` aggregation keeps this typed cause so a fully-failed begin
+/// can report what actually went wrong instead of a generic marker.
 #[derive(Debug)]
 enum BeginPeerError {
-    Setup { retryable: bool },
-    Mutated,
+    Setup {
+        error: CoverClientError,
+        retryable: bool,
+    },
+    Mutated {
+        error: CoverClientError,
+    },
 }
 
-/// Whether re-attempting a failed peer setup after the pool's reconnect
-/// cycle can plausibly succeed.
-fn begin_peer_retryable(err: &BeginPeerError) -> bool {
-    matches!(err, BeginPeerError::Setup { retryable: true })
+/// One retry pass's per-peer outcomes: successes publish their recorded
+/// setup state; still-failing peers carry the typed attempt cause when the
+/// callback ran, and `None` for pool-level churn or an exhausted budget.
+type RetryPassResult = (
+    Vec<(NodeName, PeerCoverState)>,
+    Vec<(NodeName, Option<BeginPeerError>)>,
+);
+
+/// Partition one retry pass's still-failing peers.
+///
+/// Peers worth another attempt are re-queued with their remaining retry
+/// budget: a retryable typed cause, and pool-level churn (`None`), where a
+/// peer that was still reconnecting when the pass dispatched must not lose
+/// its remaining attempts. A deterministic typed cause or a mutated peer
+/// is dropped from the begin attempt. The typed cause recorded for a
+/// fully-failed begin is carried through and updated from this pass.
+fn partition_retry_pass(
+    still_failed: Vec<(NodeName, Option<BeginPeerError>)>,
+    last_setup_failure: Option<CoverClientError>,
+) -> (Vec<NodeName>, Option<CoverClientError>) {
+    let mut pending = Vec::new();
+    let mut last = last_setup_failure;
+    for (node, err) in still_failed {
+        match err {
+            Some(BeginPeerError::Setup {
+                error,
+                retryable: true,
+            }) => {
+                pending.push(node);
+                last = Some(error);
+            }
+            Some(BeginPeerError::Setup { error, .. }) | Some(BeginPeerError::Mutated { error }) => {
+                last = Some(error);
+            }
+            None => pending.push(node),
+        }
+    }
+    (pending, last)
+}
+
+/// The typed error a fully-failed begin reports: a typed peer setup
+/// failure becomes the chained source, so a one-peer fleet whose mode
+/// write was refused reports that refusal rather than only a generic
+/// marker. The generic marker remains for a begin whose every attempt
+/// drained the retry budget without a typed cause.
+fn total_begin_failure(last: Option<CoverClientError>) -> CoverClientError {
+    match last {
+        Some(cause) => CoverClientError::Cluster {
+            source: Box::new(cause),
+        },
+        None => CoverClientError::Cluster {
+            source: Box::from("no peers initialized for cluster cover session"),
+        },
+    }
 }
 
 /// Whether a pool-level fan-out failure is safe to retry.
@@ -614,10 +697,11 @@ fn begin_peer<A: Adapter>(
                 // The best-effort rollback itself failed: the peer is left
                 // with mutated coverage state, so the cause's retryability
                 // no longer matters.
-                Err(BeginPeerError::Mutated)
+                Err(BeginPeerError::Mutated { error: e })
             } else {
                 Err(BeginPeerError::Setup {
                     retryable: retryable_setup_error(&e),
+                    error: e,
                 })
             }
         }
@@ -1020,6 +1104,13 @@ fn decode_cleanup_reply(reply: Term, elapsed: Duration) -> Result<(), CoverClien
         .map_err(map_cleanup_anchor_error)
 }
 
+/// Resolve `ModuleFilter` against the loaded module set.
+///
+/// Like the single-target session's `resolve_module_filter`, every branch
+/// applies the `cover_`-prefix invariant skip: `cover_server` and its
+/// helpers are instrumented by no user filter, explicit or not — feeding
+/// them through the fleet's `fp_instrument_modules` would break the cover
+/// machinery itself. Only `All` additionally applies the stdlib skip set.
 fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
     match filter {
         ModuleFilter::All => loaded
@@ -1027,12 +1118,16 @@ fn apply_module_filter(filter: &ModuleFilter, loaded: &[Atom]) -> Vec<Atom> {
             .filter(|m| !is_stdlib_module(m))
             .cloned()
             .collect(),
-        ModuleFilter::Include(modules) => modules.clone(),
+        ModuleFilter::Include(modules) => modules
+            .iter()
+            .filter(|m| !is_instrumentation_invariant_skip(m))
+            .cloned()
+            .collect(),
         ModuleFilter::Exclude(excluded) => {
             let excluded: HashSet<&Atom> = excluded.iter().collect();
             loaded
                 .iter()
-                .filter(|m| !excluded.contains(m))
+                .filter(|m| !excluded.contains(m) && !is_instrumentation_invariant_skip(m))
                 .cloned()
                 .collect()
         }
@@ -1205,6 +1300,30 @@ mod tests {
         assert!(names.contains(&"a"));
         assert!(names.contains(&"c"));
         assert!(!names.contains(&"b"));
+    }
+
+    #[test]
+    fn apply_module_filter_include_drops_instrumentation_invariant_modules() {
+        // The cover machinery itself is instrumented by no user filter:
+        // a counter feedback loop or instrumentation-owner break would
+        // corrupt the cover server on every fleet peer.
+        let filter = ModuleFilter::Include(vec![a("my_app"), a("cover_server")]);
+        let result = apply_module_filter(&filter, &[a("my_app"), a("cover_server")]);
+        let names: Vec<&str> = result.iter().map(|a| a.as_str()).collect();
+        assert_eq!(result.len(), 1);
+        assert!(names.contains(&"my_app"));
+        assert!(!names.contains(&"cover_server"));
+    }
+
+    #[test]
+    fn apply_module_filter_exclude_drops_instrumentation_invariant_modules() {
+        let loaded = vec![a("my_app"), a("cover_server")];
+        let filter = ModuleFilter::Exclude(vec![a("my_app")]);
+        let result = apply_module_filter(&filter, &loaded);
+        assert!(
+            result.is_empty(),
+            "cover_server must be dropped even though the caller excluded only my_app"
+        );
     }
 
     // ---- parse_loaded_atoms ----
@@ -1387,28 +1506,149 @@ mod begin_peer_retry_classification {
         )
         .expect_err("an undecodable mode reply must fail the attempt");
         assert!(
-            matches!(err, BeginPeerError::Mutated),
+            matches!(err, BeginPeerError::Mutated { .. }),
             "unknown coverage mode must classify as Mutated, got {err:?}"
         );
     }
 
-    /// A peer whose mid-setup rollback itself failed is never retried,
-    /// regardless of the underlying cause: the retry would layer a second
-    /// instrumentation attempt on unknown peer state.
+    /// A mode write refused by the peer surfaces as a badrpc envelope, and
+    /// the direct reset that follows succeeds, so the attempt classifies as
+    /// a clean retryable setup failure that keeps the peer's typed cause:
+    /// a fully-failed begin must be able to report that refusal instead of
+    /// a generic marker.
     #[test]
-    fn mutated_rollback_failures_are_never_retryable() {
-        assert!(!begin_peer_retryable(&BeginPeerError::Mutated));
+    fn refused_mode_write_setup_failure_carries_typed_cause() {
+        let mut rpc = test_rpc();
+        let denied = Term::Tuple(vec![
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("denied")),
+        ]);
+        let replies = vec![
+            Term::Atom(Atom::known("true")), // code:coverage_support/0 -> native viable
+            Term::Nil,                       // erlang:loaded/0 -> no modules
+            denied,                          // code:set_coverage_mode/1 -> refused
+            Term::Atom(Atom::known("none")), // direct reset -> succeeds
+        ];
+        let (mut adapter, _sent) = MockAdapter::new(replies);
+
+        let mut cs = PeerCoverState {
+            owner_pid: rpc.self_pid().clone(),
+            anchor_pid: None,
+            instrumented: Vec::new(),
+            resolved_path: CoverPath::Native,
+            mode: CoverageMode::Function,
+            form_patch_states: Vec::new(),
+        };
+        let config = CoverConfig {
+            path: CoverPath::Native,
+            mode: CoverageMode::Function,
+            anchor_policy: AnchorPolicy::NoAnchor,
+            module_filter: ModuleFilter::Include(vec![]),
+            companion_required_for_form_patch: false,
+        };
+
+        let err = begin_peer(
+            &mut rpc,
+            &mut adapter,
+            &mut cs,
+            &config,
+            Duration::from_secs(2),
+        )
+        .expect_err("a refused mode write must fail the attempt");
+        match err {
+            BeginPeerError::Setup {
+                retryable, error, ..
+            } => {
+                assert!(retryable, "a badrpc mode refusal stays retryable");
+                match error {
+                    CoverClientError::BadRpc { call, reason } => {
+                        assert_eq!(call, "code:set_coverage_mode/1");
+                        assert!(
+                            matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "denied"),
+                            "the peer's refusal reason must be preserved, got {reason:?}"
+                        );
+                    }
+                    other => panic!("expected BadRpc, got {other:?}"),
+                }
+            }
+            other => panic!("expected Setup, got {other:?}"),
+        }
     }
 
-    /// A clean setup failure carries its cause's retryability through.
+    /// A fully-failed begin reports a typed cause as the chained source;
+    /// without one it keeps the generic marker.
     #[test]
-    fn setup_failures_keep_cause_retryability() {
-        assert!(begin_peer_retryable(&BeginPeerError::Setup {
-            retryable: true
-        }));
-        assert!(!begin_peer_retryable(&BeginPeerError::Setup {
-            retryable: false
-        }));
+    fn total_begin_failure_chains_the_typed_cause() {
+        let cause = CoverClientError::BadRpc {
+            call: "code:set_coverage_mode/1",
+            reason: Box::new(Term::Atom(Atom::known("denied"))),
+        };
+        let err = total_begin_failure(Some(cause));
+        let CoverClientError::Cluster { source } = &err else {
+            panic!("expected Cluster, got {err:?}");
+        };
+        let CoverClientError::BadRpc { call, reason } = source
+            .downcast_ref::<CoverClientError>()
+            .expect("cover cause")
+        else {
+            panic!("expected the chained cause to be BadRpc, got {source:?}");
+        };
+        assert_eq!(*call, "code:set_coverage_mode/1");
+        assert!(
+            matches!(reason.as_ref(), Term::Atom(a) if a.as_str() == "denied"),
+            "the refusal reason must survive the chain, got {reason:?}"
+        );
+
+        let generic = total_begin_failure(None);
+        assert!(
+            generic.to_string().contains("no peers initialized"),
+            "no typed cause keeps the generic marker, got {generic}"
+        );
+    }
+
+    /// A retry pass re-queues peers worth another attempt: pool-level
+    /// churn (`None`, a peer still reconnecting when the pass dispatched)
+    /// keeps its remaining retry budget, and a retryable typed cause is
+    /// re-queued and recorded. A deterministic typed cause is recorded
+    /// but not re-queued.
+    fn node_name(s: &str) -> NodeName {
+        NodeName::parse(s).expect("valid node name")
+    }
+
+    #[test]
+    fn retry_pass_requeues_churn_and_retryable_causes() {
+        let churn = (node_name("churn@host"), None::<BeginPeerError>);
+        let retryable = (
+            node_name("retryable@host"),
+            Some(BeginPeerError::Setup {
+                retryable: true,
+                error: CoverClientError::Timeout {
+                    context: "code:set_coverage_mode/1",
+                },
+            }),
+        );
+        let deterministic = (
+            node_name("deterministic@host"),
+            Some(BeginPeerError::Setup {
+                retryable: false,
+                error: CoverClientError::CoverModeUnsupported {
+                    mode: CoverageMode::Branch,
+                    path: CoverPath::Native,
+                },
+            }),
+        );
+
+        let (pending, last) = partition_retry_pass(vec![churn, retryable, deterministic], None);
+        let names: Vec<&str> = pending.iter().map(|n| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["churn@host", "retryable@host"],
+            "churn and retryable peers keep their remaining attempts, got {names:?}"
+        );
+        let Some(CoverClientError::CoverModeUnsupported { mode, .. }) = &last else {
+            panic!("the deterministic cause must be recorded, got {last:?}");
+        };
+        assert_eq!(*mode, CoverageMode::Branch);
     }
 
     /// The cause classifier: transport-, reply-, and anchor-shaped causes

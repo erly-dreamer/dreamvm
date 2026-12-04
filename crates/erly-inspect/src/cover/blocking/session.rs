@@ -408,7 +408,15 @@ pub struct CoverSession<'a, A: Adapter> {
     resolved_path: CoverPath,
     /// Coverage mode in effect.
     mode: CoverageMode,
-    /// Modules instrumented by this session; used for cleanup.
+    /// Modules the session drives coverage RPCs against; used for cleanup.
+    ///
+    /// On the native path this is the filtered loaded inventory recorded at
+    /// begin time (a survey roster: `code:set_coverage_mode/1` only sets the
+    /// future-load default, so a member loaded before the mode was set is
+    /// instrumented once reloaded). The peer reports coverage for a member
+    /// only when its loaded code supports the requested level, raising
+    /// `badarg` otherwise. On the form-patch path each member was compiled
+    /// and loaded by `fp_instrument_modules`.
     instrumented: Vec<Atom>,
     /// Per-module state for the form-patch path. Empty on the native path.
     form_patch_states: Vec<FormPatchModuleState>,

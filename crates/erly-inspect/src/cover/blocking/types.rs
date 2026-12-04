@@ -73,8 +73,15 @@ pub enum ModuleFilter {
     /// from its application (for example `lists` in stdlib) is not
     /// matched by the skip set and IS selected for instrumentation.
     All,
-    /// Instrument exactly these modules.
+    /// Instrument exactly these modules, with one exception: a module
+    /// matching the instrumentation-invariant `cover_` prefix
+    /// (`is_instrumentation_invariant_skip`) is dropped even here, because
+    /// instrumenting the cover machinery itself breaks the cover server on
+    /// every peer.
     Include(Vec<Atom>),
-    /// Instrument all loaded user modules except these.
+    /// Instrument all loaded user modules except these. As with
+    /// [`ModuleFilter::Include`], a module matching the
+    /// instrumentation-invariant `cover_` prefix is dropped regardless of
+    /// the caller's exclusion list.
     Exclude(Vec<Atom>),
 }
