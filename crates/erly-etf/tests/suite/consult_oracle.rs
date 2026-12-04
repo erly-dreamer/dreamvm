@@ -143,6 +143,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 use erly_etf::Term;
 
+/// Whether a map occurs anywhere in the term: structural comparison
+/// applies whenever one does, at the top level or nested.
+fn contains_map(term: &Term) -> bool {
+    match term {
+        Term::Map(_) => true,
+        Term::Tuple(elements) => elements.iter().any(contains_map),
+        Term::List { elements, tail } => elements.iter().any(contains_map) || contains_map(tail),
+        _ => false,
+    }
+}
+
 /// Compare two terms for equality, treating maps as order-insensitive
 /// one-to-one pair matches: every left pair must match a distinct right
 /// pair, so repeated left pairs cannot all borrow one right pair.
@@ -242,8 +253,10 @@ fn erl_term_oracle() {
         // value, so the local codec's normalization cannot mask a parser
         // difference by decoding both sides through it. The choice reads
         // the parsed shape, not the source text: a source like `# {a =>
-        // 1}` can spell a map without containing `#{`.
-        if matches!(term, Term::Map(_)) {
+        // 1}` can spell a map without containing `#{`, and the map may
+        // sit anywhere inside the term (OTP's encoder reorders map keys,
+        // so any enclosing byte comparison would fail on order alone).
+        if contains_map(&term) {
             let oracle_term = match decode_with_prefix(&oracle_bytes) {
                 Ok(oracle) => oracle,
                 Err(e) => {

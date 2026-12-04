@@ -1222,3 +1222,9 @@ error_line = 1
 error_col = 1
 otp_error = "bad_term"
 reason = "bad term"
+
+[[entry]]
+description = "tuple of two-key map: OTP key order differs from source order"
+source = "{#{b=>1,a=>2}}"
+outcome = "ok"
+encoded_hex = "836801740000000277016161027701626101"
