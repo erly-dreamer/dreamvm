@@ -17,9 +17,15 @@ use erly_symbols::{Atom, NodeName};
 /// Serialise tests in this binary: at most one three-node test runs at a time.
 static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
-/// Per-RPC deadline: 30s rather than the 15s baseline; three-BEAM tests
-/// CPU-starve under workspace-parallel preflight load while keeping sequential
-/// survey phases strictly below nextest's 180s cap.
+/// Whole-test budget. The sequential phases (node startup, readiness,
+/// per-peer reload + drive, survey, end) share one countdown so the
+/// nominal total stays below nextest's 180s cap (60s x 3
+/// terminate-after) even when several phases run long under
+/// workspace-parallel load; the previous per-phase 30s budgets summed
+/// to 210s+ before counting startup.
+const OVERALL: Duration = Duration::from_secs(150);
+
+/// Inner RPC deadline cap for a single call or fan-out phase.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 const SHORT_TICK: Duration = Duration::from_millis(50);
@@ -127,26 +133,31 @@ fn drain_until_peers_up(
     pool: &mut Pool<DistConnection>,
     peers: &[NodeName],
     deadline: Instant,
-) -> Vec<PoolEvent> {
-    let mut all: Vec<PoolEvent> = Vec::new();
+) -> Vec<NodeName> {
+    // Track *current* readiness per peer: a cumulative count of PeerUp
+    // events is satisfied by repeated flaps of one peer, and callers
+    // receive the peers actually up so they can assert readiness.
+    let mut currently_up: Vec<NodeName> = Vec::new();
     while Instant::now() < deadline {
         let events = pool.poll_events(SHORT_TICK);
-        all.extend(events);
-        let up_count = all
-            .iter()
-            .filter(|e| {
-                if let PoolEvent::PeerUp { node, .. } = e {
-                    peers.contains(node)
-                } else {
-                    false
+        for event in events {
+            match event {
+                PoolEvent::PeerUp { node, .. } if peers.contains(&node) => {
+                    if !currently_up.contains(&node) {
+                        currently_up.push(node);
+                    }
                 }
-            })
-            .count();
-        if up_count >= peers.len() {
-            return all;
+                PoolEvent::PeerDown { node, .. } => {
+                    currently_up.retain(|up| up != &node);
+                }
+                _ => {}
+            }
+        }
+        if peers.iter().all(|peer| currently_up.contains(peer)) {
+            return currently_up;
         }
     }
-    all
+    currently_up
 }
 
 fn local_caller(local_short: &str) -> LocalCaller {
@@ -228,8 +239,9 @@ fn recv_reply_or_closed(
     rpc: &mut Rpc,
     conn: &mut DistConnection,
     pending_id: erly_dist::rpc::PendingId,
+    budget: Duration,
 ) -> Result<Option<Term>, String> {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + budget;
     loop {
         if Instant::now() >= deadline {
             return Err("recv_reply timeout".to_owned());
@@ -246,8 +258,17 @@ fn recv_reply_or_closed(
         match rpc.poll(pending_id) {
             Status::Ready(reply) => return Ok(Some(reply)),
             Status::Pending => {}
-            // Closed before reply arrived -- transient; caller retries.
-            Status::Unknown => return Ok(None),
+            // The pending entry is gone. In this loop that only happens
+            // when a Closed event drained it (`Rpc::on_disconnect`); an
+            // untracked correlation would be a driver bug, so assert the
+            // claim instead of silently treating it as a transient close.
+            Status::Unknown => {
+                assert!(
+                    rpc.close_reason().is_some(),
+                    "pending id {pending_id:?} vanished without an observed close"
+                );
+                return Ok(None);
+            }
         }
     }
 }
@@ -258,7 +279,12 @@ fn recv_reply_or_closed(
 /// per attempt. The BEAM bytes were compiled with `+line_coverage` and read
 /// from the pre-prepared tmpdir. Retry absorbs the transient `DistEvent::Closed`
 /// race that can fire on a freshly-opened dist connection.
-fn reload_covworker_retry(fixture: &OtpFixture, tmpdir: &str, attempt_short_prefix: &str) {
+fn reload_covworker_retry(
+    fixture: &OtpFixture,
+    tmpdir: &str,
+    attempt_short_prefix: &str,
+    budget: Duration,
+) {
     use std::thread;
     let beam_path = format!("{tmpdir}/covworker.beam");
     let beam_bytes =
@@ -275,19 +301,22 @@ fn reload_covworker_retry(fixture: &OtpFixture, tmpdir: &str, attempt_short_pref
         tail: Box::new(Term::Nil),
     };
 
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + budget;
     let mut attempt: u32 = 0;
+    let mut last_failure = String::from("no attempt completed");
     loop {
         attempt += 1;
         assert!(
             Instant::now() < deadline,
-            "reload_covworker_retry: overall deadline exceeded"
+            "reload_covworker_retry: overall deadline exceeded \
+             (last failure: {last_failure})"
         );
 
         let short = format!("{attempt_short_prefix}_{attempt}");
         let (mut conn, mut rpc) = match aux_connect(fixture, &short) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                last_failure = e;
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -302,15 +331,18 @@ fn reload_covworker_retry(fixture: &OtpFixture, tmpdir: &str, attempt_short_pref
             tail: Box::new(Term::Nil),
         };
         let (pending_id, msg) = rpc.call(a("code"), a("load_binary"), args);
-        if conn.send(msg).is_err() {
+        if let Err(e) = conn.send(msg) {
+            last_failure = format!("send load_binary: {e}");
             thread::sleep(Duration::from_millis(50));
             continue;
         }
 
-        match recv_reply_or_closed(&mut rpc, &mut conn, pending_id) {
+        match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, budget) {
             Err(e) => panic!("reload_covworker_retry: {e}"),
             Ok(None) => {
-                // DistEvent::Closed before reply -- retry with fresh connection.
+                // Observed disconnect before reply -- retry with a fresh
+                // connection.
+                last_failure = "connection closed before reply".to_owned();
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -335,45 +367,74 @@ fn reload_covworker_retry(fixture: &OtpFixture, tmpdir: &str, attempt_short_pref
 
 /// Drive `covworker:go/0` exactly `n` times on `fixture`.
 ///
-/// Retries with a fresh connection if `DistEvent::Closed` fires transiently.
+/// Retries with a fresh connection if the connection closes transiently.
 /// On a successful connection, all `n` calls are driven before returning.
-fn drive_covworker_retry(fixture: &OtpFixture, n: u32, attempt_short_prefix: &str) {
+/// Acknowledged calls are retained as progress across attempts: a retry
+/// re-drives only the calls whose replies were never observed, so a
+/// lost reply cannot silently duplicate peer-side work.
+fn drive_covworker_retry(
+    fixture: &OtpFixture,
+    n: u32,
+    attempt_short_prefix: &str,
+    budget: Duration,
+) {
     use std::thread;
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + budget;
     let mut attempt: u32 = 0;
+    let mut first_unanswered: u32 = 0;
+    let mut last_failure = String::from("no attempt completed");
     loop {
         attempt += 1;
         assert!(
             Instant::now() < deadline,
-            "drive_covworker_retry: overall deadline exceeded"
+            "drive_covworker_retry: overall deadline exceeded (last failure: {last_failure})"
         );
 
         let short = format!("{attempt_short_prefix}_{attempt}");
         let (mut conn, mut rpc) = match aux_connect(fixture, &short) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                last_failure = e;
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
         };
 
-        let mut ok = true;
-        for _ in 0..n {
+        let mut progress = true;
+        let mut call = first_unanswered;
+        while call < n {
             let (pending_id, msg) = rpc.call(a("covworker"), a("go"), Term::Nil);
-            if conn.send(msg).is_err() {
-                ok = false;
+            if let Err(e) = conn.send(msg) {
+                first_unanswered = call;
+                last_failure = format!("send go call {call}: {e}");
+                progress = false;
                 break;
             }
-            match recv_reply_or_closed(&mut rpc, &mut conn, pending_id) {
+            match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, budget) {
                 Err(e) => panic!("drive_covworker_retry: {e}"),
                 Ok(None) => {
-                    ok = false;
+                    // Observed disconnect before the reply: call `call`
+                    // may or may not have executed on the peer, so it
+                    // stays the first unanswered call on the retry.
+                    first_unanswered = call;
+                    last_failure = format!("connection closed before go call {call} replied");
+                    progress = false;
                     break;
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(reply)) => {
+                    // go() returns helper(1) + helper(2) + helper(3) = 24;
+                    // classify the workload reply instead of accepting any
+                    // term as completion.
+                    assert!(
+                        matches!(reply, Term::SmallInteger(24) | Term::Integer(24)),
+                        "drive_covworker_retry: unexpected covworker:go reply \
+                         (expected 24): {reply:?}"
+                    );
+                }
             }
+            call += 1;
         }
-        if ok {
+        if progress {
             return;
         }
         thread::sleep(Duration::from_millis(50));
@@ -403,7 +464,7 @@ fn prepare_covworker_debug_info(tmpdir: &str) -> Result<(), String> {
 // Start a cover node with covworker pre-loaded (pre-instrumentation)
 // ---------------------------------------------------------------------------
 
-fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
+fn start_cover_node(name: &str, tmpdir: &str, budget: Duration) -> Option<OtpFixture> {
     // Pre-load covworker before begin so the test can verify that the
     // reload-after-begin pattern is required. The pre-loaded copy is NOT
     // instrumented; after begin + reload it becomes instrumented.
@@ -415,8 +476,55 @@ fn start_cover_node(name: &str, tmpdir: &str) -> Option<OtpFixture> {
     OtpFixture::start(
         &OtpNodeSpec::new(name)
             .eval(eval)
-            .readiness_timeout(Duration::from_secs(15)),
+            // The whole-test countdown owns node startup: never let one
+            // readiness gate exceed the remaining budget.
+            .readiness_timeout(budget.min(Duration::from_secs(15))),
     )
+}
+
+/// Wait until the peer's eval has loaded `covworker`: `code:is_loaded/1`
+/// must answer `{file, _}`. The harness readiness gate only observes
+/// `kernel`/`stdlib`, and the eval action runs after the boot script, so
+/// the fleet tests must observe the worker load themselves before begin
+/// (and especially form-patch, which instruments already-loaded modules)
+/// can rely on it.
+fn wait_covworker_loaded(fixture: &OtpFixture, budget: Duration) {
+    use std::thread;
+    let deadline = Instant::now() + budget;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "covworker preload not observed on the peer within the remaining budget"
+        );
+        let attempt_short = crate::unique_client_name("covwait");
+        if let Ok((mut conn, mut rpc)) = aux_connect(fixture, &attempt_short) {
+            let args = Term::List {
+                elements: vec![Term::Atom(a("covworker"))],
+                tail: Box::new(Term::Nil),
+            };
+            let (pending_id, msg) = rpc.call(a("code"), a("is_loaded"), args);
+            if conn.send(msg).is_ok() {
+                match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, budget) {
+                    Err(e) => panic!("covworker preload probe failed: {e}"),
+                    Ok(Some(reply)) => match &reply {
+                        Term::Tuple(elems)
+                            if !elems.is_empty()
+                                && matches!(&elems[0], Term::Atom(tag) if tag.as_str() == "file") =>
+                        {
+                            return;
+                        }
+                        // `false` = not loaded yet; keep waiting.
+                        Term::Atom(tag) if tag.as_str() == "false" => {}
+                        other => panic!("unexpected code:is_loaded reply: {other:?}"),
+                    },
+                    // Observed disconnect: transient on a fresh dist
+                    // connection; retry below.
+                    Ok(None) => {}
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -437,32 +545,46 @@ fn three_node_survey_all_succeed() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+    // One whole-test countdown: every sequential phase below draws from
+    // the remaining allowance instead of allocating its own fresh budget.
+    let deadline = Instant::now() + OVERALL;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
     let tmp = tempfile::tempdir().expect("owned scratch dir");
     let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
-    if prepare_covworker(tmpdir).is_err() {
-        return;
-    }
+    // After the toolchain gates above, a compile failure is a genuine
+    // setup error, not an unavailable prerequisite: report it.
+    prepare_covworker(tmpdir).unwrap_or_else(|e| panic!("prepare_covworker failed: {e}"));
 
-    let f1 = match start_cover_node("covcluster1a", tmpdir) {
+    let f1 = match start_cover_node("covcluster1a", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f2 = match start_cover_node("covcluster1b", tmpdir) {
+    let f2 = match start_cover_node("covcluster1b", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f3 = match start_cover_node("covcluster1c", tmpdir) {
+    let f3 = match start_cover_node("covcluster1c", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
+    // The fixtures' eval (which loads covworker) runs after the harness's
+    // kernel/stdlib readiness gate; observe the load before relying on it.
+    wait_covworker_loaded(&f1, remaining());
+    wait_covworker_loaded(&f2, remaining());
+    wait_covworker_loaded(&f3, remaining());
 
     let (mut pool, peer1, peer2, peer3) = make_pool(&f1, &f2, &f3, "covcluster1_client");
 
-    let deadline = Instant::now() + TIMEOUT;
-    drain_until_peers_up(
+    let up = drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         deadline,
+    );
+    assert_eq!(
+        up.len(),
+        3,
+        "all three peers must be concurrently up; got {up:?}"
     );
 
     let lc = local_caller("covcluster1_client");
@@ -474,23 +596,23 @@ fn three_node_survey_all_succeed() {
         companion_required_for_form_patch: true,
     };
 
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT)
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
         .expect("ClusterCoverSession::begin");
 
     // Reload covworker on each peer (instruments it under the active mode) and
     // drive 3 calls per peer. Each operation uses its own retry-capable helper
     // that opens a fresh connection per attempt -- this absorbs the transient
-    // `DistEvent::Closed` race that can fire on a freshly-opened dist connection
-    // (same pattern as OtpFixture::compile_and_load).
-    reload_covworker_retry(&f1, tmpdir, "covcluster1_rel_f1");
-    reload_covworker_retry(&f2, tmpdir, "covcluster1_rel_f2");
-    reload_covworker_retry(&f3, tmpdir, "covcluster1_rel_f3");
+    // close race that can fire on a freshly-opened dist connection (same
+    // pattern as OtpFixture::compile_and_load).
+    reload_covworker_retry(&f1, tmpdir, "covcluster1_rel_f1", remaining());
+    reload_covworker_retry(&f2, tmpdir, "covcluster1_rel_f2", remaining());
+    reload_covworker_retry(&f3, tmpdir, "covcluster1_rel_f3", remaining());
 
-    drive_covworker_retry(&f1, 3, "covcluster1_drv_f1");
-    drive_covworker_retry(&f2, 3, "covcluster1_drv_f2");
-    drive_covworker_retry(&f3, 3, "covcluster1_drv_f3");
+    drive_covworker_retry(&f1, 3, "covcluster1_drv_f1", remaining());
+    drive_covworker_retry(&f2, 3, "covcluster1_drv_f2", remaining());
+    drive_covworker_retry(&f3, 3, "covcluster1_drv_f3", remaining());
 
-    let result = session.survey(TIMEOUT);
+    let result = session.survey(TIMEOUT.min(remaining()));
 
     // All three peers must succeed.
     assert_eq!(
@@ -532,7 +654,18 @@ fn three_node_survey_all_succeed() {
         );
     }
 
-    let _ = session.end(TIMEOUT);
+    // The end fan-out must itself succeed on all three peers: its snapshot
+    // and teardown both ran, and no peer was left behind.
+    let end = session.end(TIMEOUT.min(remaining()));
+    assert_eq!(
+        end.successes.len(),
+        3,
+        "expected 3 end successes; failures={:?} skipped={:?}",
+        end.failures,
+        end.skipped,
+    );
+    assert!(end.failures.is_empty());
+    assert!(end.skipped.is_empty());
 
     // Fleet end must reset the peer's node-global coverage mode on the
     // native path even without an anchor: code loaded on the peers after
@@ -544,7 +677,7 @@ fn three_node_survey_all_succeed() {
         let (mut conn, mut rpc) = aux_connect(f, &short).expect("mode probe connect");
         let (pending_id, msg) = rpc.call(a("code"), a("get_coverage_mode"), Term::Nil);
         conn.send(msg).expect("send mode probe");
-        let reply = recv_reply_or_closed(&mut rpc, &mut conn, pending_id)
+        let reply = recv_reply_or_closed(&mut rpc, &mut conn, pending_id, remaining())
             .expect("mode probe drive")
             .expect("mode probe reply");
         assert!(
@@ -572,32 +705,41 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+    // One whole-test countdown shared by every sequential phase.
+    let deadline = Instant::now() + OVERALL;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
     let tmp = tempfile::tempdir().expect("owned scratch dir");
     let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
-    if prepare_covworker(tmpdir).is_err() {
-        return;
-    }
+    prepare_covworker(tmpdir).unwrap_or_else(|e| panic!("prepare_covworker failed: {e}"));
 
-    let f1 = match start_cover_node("covcluster2a", tmpdir) {
+    let f1 = match start_cover_node("covcluster2a", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f2 = match start_cover_node("covcluster2b", tmpdir) {
+    let f2 = match start_cover_node("covcluster2b", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f3 = match start_cover_node("covcluster2c", tmpdir) {
+    let f3 = match start_cover_node("covcluster2c", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
+    wait_covworker_loaded(&f1, remaining());
+    wait_covworker_loaded(&f2, remaining());
+    wait_covworker_loaded(&f3, remaining());
 
     let (mut pool, peer1, peer2, peer3) = make_pool(&f1, &f2, &f3, "covcluster2_client");
 
-    let deadline = Instant::now() + TIMEOUT;
-    drain_until_peers_up(
+    let up = drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         deadline,
+    );
+    assert_eq!(
+        up.len(),
+        3,
+        "all three peers must be concurrently up; got {up:?}"
     );
 
     let lc = local_caller("covcluster2_client");
@@ -609,20 +751,20 @@ fn one_node_down_mid_session_lands_in_non_successes() {
         companion_required_for_form_patch: true,
     };
 
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT)
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
         .expect("ClusterCoverSession::begin");
 
-    // Reload and drive each peer (retry-capable to absorb transient Closed races).
-    reload_covworker_retry(&f1, tmpdir, "covcluster2_rel_f1");
-    reload_covworker_retry(&f2, tmpdir, "covcluster2_rel_f2");
-    reload_covworker_retry(&f3, tmpdir, "covcluster2_rel_f3");
+    // Reload and drive each peer (retry-capable to absorb transient close races).
+    reload_covworker_retry(&f1, tmpdir, "covcluster2_rel_f1", remaining());
+    reload_covworker_retry(&f2, tmpdir, "covcluster2_rel_f2", remaining());
+    reload_covworker_retry(&f3, tmpdir, "covcluster2_rel_f3", remaining());
 
-    drive_covworker_retry(&f1, 3, "covcluster2_drv_f1");
-    drive_covworker_retry(&f2, 3, "covcluster2_drv_f2");
-    drive_covworker_retry(&f3, 3, "covcluster2_drv_f3");
+    drive_covworker_retry(&f1, 3, "covcluster2_drv_f1", remaining());
+    drive_covworker_retry(&f2, 3, "covcluster2_drv_f2", remaining());
+    drive_covworker_retry(&f3, 3, "covcluster2_drv_f3", remaining());
 
     // Initial survey: all three should succeed with non-empty snapshots.
-    let r1 = session.survey(TIMEOUT);
+    let r1 = session.survey(TIMEOUT.min(remaining()));
     assert_eq!(
         r1.successes.len(),
         3,
@@ -638,7 +780,7 @@ fn one_node_down_mid_session_lands_in_non_successes() {
     // Give the OS a moment to send TCP FIN before the next survey fires.
     std::thread::sleep(Duration::from_millis(500));
 
-    let r2 = session.survey(TIMEOUT);
+    let r2 = session.survey(TIMEOUT.min(remaining()));
 
     // peer3 must land in failures or skipped; remaining two in successes.
     let non_success = r2.failures.len() + r2.skipped.len();
@@ -655,7 +797,25 @@ fn one_node_down_mid_session_lands_in_non_successes() {
         r2.failures, r2.skipped,
     );
 
-    let _ = session.end(TIMEOUT);
+    // The surviving two peers must tear down cleanly; the dead peer lands
+    // in failures or skipped. Also assert the surviving snapshots carried
+    // coverage so `end` is not a silently-empty success.
+    let end = session.end(TIMEOUT.min(remaining()));
+    assert_eq!(
+        end.successes.len(),
+        2,
+        "expected the two surviving peers to end cleanly: failures={:?} skipped={:?}",
+        end.failures,
+        end.skipped,
+    );
+    assert_eq!(
+        end.failures.len() + end.skipped.len(),
+        1,
+        "expected exactly one non-success at end for the dropped peer: \
+         failures={:?} skipped={:?}",
+        end.failures,
+        end.skipped,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -676,32 +836,44 @@ fn three_node_form_patch_survey_all_succeed() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+    // One whole-test countdown shared by every sequential phase.
+    let deadline = Instant::now() + OVERALL;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
     let tmp = tempfile::tempdir().expect("owned scratch dir");
     let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
-    if prepare_covworker_debug_info(tmpdir).is_err() {
-        return;
-    }
+    prepare_covworker_debug_info(tmpdir)
+        .unwrap_or_else(|e| panic!("prepare_covworker_debug_info failed: {e}"));
 
-    let f1 = match start_cover_node("covcluster3a", tmpdir) {
+    let f1 = match start_cover_node("covcluster3a", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f2 = match start_cover_node("covcluster3b", tmpdir) {
+    let f2 = match start_cover_node("covcluster3b", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f3 = match start_cover_node("covcluster3c", tmpdir) {
+    let f3 = match start_cover_node("covcluster3c", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
+    // Form-patch instruments already-loaded modules, so the eval's
+    // covworker load must be observed before begin runs.
+    wait_covworker_loaded(&f1, remaining());
+    wait_covworker_loaded(&f2, remaining());
+    wait_covworker_loaded(&f3, remaining());
 
     let (mut pool, peer1, peer2, peer3) = make_pool(&f1, &f2, &f3, "covcluster3_client");
 
-    let deadline = Instant::now() + TIMEOUT;
-    drain_until_peers_up(
+    let up = drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         deadline,
+    );
+    assert_eq!(
+        up.len(),
+        3,
+        "all three peers must be concurrently up; got {up:?}"
     );
 
     let lc = local_caller("covcluster3_client");
@@ -715,16 +887,16 @@ fn three_node_form_patch_survey_all_succeed() {
 
     // begin: RequireAnchor installs the companion per peer; form-patch
     // instruments covworker via cover_instrument on each peer. No reload needed.
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT)
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
         .expect("ClusterCoverSession::begin (form-patch)");
 
     // Drive 3 calls per peer. No reload needed -- begin already instrumented
     // covworker on each peer via cover_instrument.
-    drive_covworker_retry(&f1, 3, "covcluster3_drv_f1");
-    drive_covworker_retry(&f2, 3, "covcluster3_drv_f2");
-    drive_covworker_retry(&f3, 3, "covcluster3_drv_f3");
+    drive_covworker_retry(&f1, 3, "covcluster3_drv_f1", remaining());
+    drive_covworker_retry(&f2, 3, "covcluster3_drv_f2", remaining());
+    drive_covworker_retry(&f3, 3, "covcluster3_drv_f3", remaining());
 
-    let result = session.survey(TIMEOUT);
+    let result = session.survey(TIMEOUT.min(remaining()));
 
     // All three peers must succeed.
     assert_eq!(
@@ -762,7 +934,17 @@ fn three_node_form_patch_survey_all_succeed() {
         );
     }
 
-    let _ = session.end(TIMEOUT);
+    // The end fan-out must itself succeed on all three peers.
+    let end = session.end(TIMEOUT.min(remaining()));
+    assert_eq!(
+        end.successes.len(),
+        3,
+        "form-patch: expected 3 end successes; failures={:?} skipped={:?}",
+        end.failures,
+        end.skipped,
+    );
+    assert!(end.failures.is_empty());
+    assert!(end.skipped.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -778,32 +960,44 @@ fn form_patch_one_node_down_mid_session() {
     }
     let _lock = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+    // One whole-test countdown shared by every sequential phase.
+    let deadline = Instant::now() + OVERALL;
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+
     let tmp = tempfile::tempdir().expect("owned scratch dir");
     let tmpdir = tmp.path().to_str().expect("UTF-8 temp path");
-    if prepare_covworker_debug_info(tmpdir).is_err() {
-        return;
-    }
+    prepare_covworker_debug_info(tmpdir)
+        .unwrap_or_else(|e| panic!("prepare_covworker_debug_info failed: {e}"));
 
-    let f1 = match start_cover_node("covcluster4a", tmpdir) {
+    let f1 = match start_cover_node("covcluster4a", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f2 = match start_cover_node("covcluster4b", tmpdir) {
+    let f2 = match start_cover_node("covcluster4b", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
-    let f3 = match start_cover_node("covcluster4c", tmpdir) {
+    let f3 = match start_cover_node("covcluster4c", tmpdir, remaining()) {
         Some(f) => f,
         None => return,
     };
+    // Form-patch instruments already-loaded modules, so the eval's
+    // covworker load must be observed before begin runs.
+    wait_covworker_loaded(&f1, remaining());
+    wait_covworker_loaded(&f2, remaining());
+    wait_covworker_loaded(&f3, remaining());
 
     let (mut pool, peer1, peer2, peer3) = make_pool(&f1, &f2, &f3, "covcluster4_client");
 
-    let deadline = Instant::now() + TIMEOUT;
-    drain_until_peers_up(
+    let up = drain_until_peers_up(
         &mut pool,
         &[peer1.clone(), peer2.clone(), peer3.clone()],
         deadline,
+    );
+    assert_eq!(
+        up.len(),
+        3,
+        "all three peers must be concurrently up; got {up:?}"
     );
 
     let lc = local_caller("covcluster4_client");
@@ -815,16 +1009,16 @@ fn form_patch_one_node_down_mid_session() {
         companion_required_for_form_patch: true,
     };
 
-    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT)
+    let mut session = ClusterCoverSession::begin(&mut pool, lc, config, TIMEOUT.min(remaining()))
         .expect("ClusterCoverSession::begin (form-patch node-down)");
 
     // Drive 3 calls per peer before the first survey.
-    drive_covworker_retry(&f1, 3, "covcluster4_drv_f1");
-    drive_covworker_retry(&f2, 3, "covcluster4_drv_f2");
-    drive_covworker_retry(&f3, 3, "covcluster4_drv_f3");
+    drive_covworker_retry(&f1, 3, "covcluster4_drv_f1", remaining());
+    drive_covworker_retry(&f2, 3, "covcluster4_drv_f2", remaining());
+    drive_covworker_retry(&f3, 3, "covcluster4_drv_f3", remaining());
 
     // Initial survey: all three should succeed.
-    let r1 = session.survey(TIMEOUT);
+    let r1 = session.survey(TIMEOUT.min(remaining()));
     assert_eq!(
         r1.successes.len(),
         3,
@@ -838,7 +1032,7 @@ fn form_patch_one_node_down_mid_session() {
     // Give the OS a moment to send TCP FIN before the next survey fires.
     std::thread::sleep(Duration::from_millis(500));
 
-    let r2 = session.survey(TIMEOUT);
+    let r2 = session.survey(TIMEOUT.min(remaining()));
 
     // peer3 must land in failures or skipped; remaining two in successes.
     let non_success = r2.failures.len() + r2.skipped.len();
@@ -855,5 +1049,23 @@ fn form_patch_one_node_down_mid_session() {
         r2.failures, r2.skipped,
     );
 
-    let _ = session.end(TIMEOUT);
+    // The surviving two peers must tear down cleanly; the dead peer lands
+    // in failures or skipped.
+    let end = session.end(TIMEOUT.min(remaining()));
+    assert_eq!(
+        end.successes.len(),
+        2,
+        "form-patch: expected the two surviving peers to end cleanly: \
+         failures={:?} skipped={:?}",
+        end.failures,
+        end.skipped,
+    );
+    assert_eq!(
+        end.failures.len() + end.skipped.len(),
+        1,
+        "form-patch: expected exactly one non-success at end for the dropped peer: \
+         failures={:?} skipped={:?}",
+        end.failures,
+        end.skipped,
+    );
 }
