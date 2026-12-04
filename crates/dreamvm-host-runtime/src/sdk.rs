@@ -2691,7 +2691,7 @@ impl crate::process_effects::EffectHost for ServiceContext<'_> {
     }
 }
 
-/// Deferred concurrent reply future created by [`TypedCallReply::defer`].
+/// Deferred concurrent reply future created by `TypedCallReply::defer`.
 pub struct DeferredCallReply<R> {
     runner: Box<dyn FnOnce(Node, ReplyTo, RawWord) + Send>,
     _marker: PhantomData<fn() -> R>,
