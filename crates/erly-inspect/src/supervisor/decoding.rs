@@ -561,7 +561,7 @@ fn decode_start_child_error(reason: Term) -> Result<StartChildResult, Supervisor
         // `undefined`) classifies as `AlreadyStarted`. OTP forwards the
         // start function's error reason verbatim, so an
         // `{already_started, Other}` tuple is an opaque callback reason
-        // that falls through to `StartError` with the reason preserved --
+        // that falls through to `StartError` with the reason preserved,
         // not a wire violation.
         if let Some(child) = decode_child_pid_or_undefined(&fields[1]) {
             return Ok(StartChildResult::AlreadyStarted { child });

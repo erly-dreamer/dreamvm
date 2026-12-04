@@ -7,7 +7,6 @@
 //! triple, with the reply parser bound to the specific verb; driving the
 //! round-trip inline keeps that per-verb parser in scope.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cluster::{ClusterError, ReplyParser, SessionError, app, code, ets, process, system};
@@ -88,7 +87,7 @@ pub struct ClusterTokioClient<
 > {
     inner: Mutex<Inner<A>>,
     peer_info: PeerInfo,
-    timeout_ns: AtomicU64,
+    timeout: Duration,
 }
 
 impl ClusterTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
@@ -155,7 +154,7 @@ where
         Self {
             inner: Mutex::new(Inner { adapter, rpc }),
             peer_info,
-            timeout_ns: AtomicU64::new(DEFAULT_TIMEOUT.as_nanos() as u64),
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 
@@ -187,13 +186,14 @@ where
     /// Override the default per-call timeout.
     ///
     /// Applies to every subsequent call on this client. Initial default: 5s.
+    /// The duration is stored verbatim, so any `Duration` round-trips.
     pub fn set_timeout(&mut self, timeout: Duration) {
-        // Saturate instead of truncating: a duration above u64 nanos
-        // (~584 years) stores as u64::MAX so the accessor reconstructs a
-        // value no shorter than requested rather than an arbitrarily
-        // wrapped one.
-        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
-        self.timeout_ns.store(nanos, Ordering::Relaxed);
+        self.timeout = timeout;
+    }
+
+    /// The per-call timeout applied to every query on this client.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     /// Attempt to acquire the inner mutex without blocking.
@@ -204,10 +204,6 @@ where
     #[doc(hidden)]
     pub fn try_lock_inner_for_test(&self) -> bool {
         self.inner.try_lock().is_ok()
-    }
-
-    fn timeout(&self) -> Duration {
-        Duration::from_nanos(self.timeout_ns.load(Ordering::Relaxed))
     }
 
     /// Acquire the inner mutex within the call's remaining budget.
@@ -976,6 +972,11 @@ where
     }
 
     /// Call `erlang:system_flag(Flag, Value)`.
+    ///
+    /// Flags owned by the calling process are scoped to the call: the
+    /// operation runs in the peer's transient rpc worker. See
+    /// [`system::SystemFlag::MultiScheduling`] and
+    /// [`system::SystemFlag::SchedulerWallTime`].
     pub async fn system_flag(
         &self,
         flag: system::SystemFlag,

@@ -380,13 +380,15 @@ impl SystemInfoKey {
     /// parameterized variants (`WordsizeInternal`, `WordsizeExternal`,
     /// `AllocatorInfo`, `AllocatorSizes`, `CpuTopologyVariant`) have no
     /// atom name: OTP addresses them with a `{KeyAtom, Arg}` tuple, which
-    /// the client query methods build for you.
+    /// [`encode_system_info_call`](crate::system_info::encode_system_info_call)
+    /// builds for you.
     ///
     /// # Panics
     ///
-    /// Panics when called on a parameterized variant. Query such keys
-    /// through the client methods (which accept every variant) instead of
-    /// building the wire term by hand.
+    /// Panics when called on a parameterized variant. Encode such keys
+    /// with `encode_system_info_call` or query them through the client
+    /// methods (which accept every variant) instead of building the wire
+    /// term by hand.
     pub fn atom_name(self) -> &'static str {
         match self {
             Self::SystemVersion => "system_version",
@@ -425,7 +427,9 @@ impl SystemInfoKey {
             Self::SmpSupport => "smp_support",
             Self::Wordsize => "wordsize",
             Self::WordsizeInternal | Self::WordsizeExternal => {
-                panic!("WordsizeInternal/WordsizeExternal are tuple-form keys; use key_term()")
+                panic!(
+                    "WordsizeInternal/WordsizeExternal are tuple-form keys with no atom name; encode them with encode_system_info_call"
+                )
             }
             Self::HeapSizes => "heap_sizes",
             Self::Creation => "creation",
@@ -442,7 +446,7 @@ impl SystemInfoKey {
             Self::Allocator => "allocator",
             Self::AllocatorInfo(_) | Self::AllocatorSizes(_) | Self::CpuTopologyVariant(_) => {
                 panic!(
-                    "AllocatorInfo/AllocatorSizes/CpuTopologyVariant are tuple-form keys; use key_term()"
+                    "AllocatorInfo/AllocatorSizes/CpuTopologyVariant are tuple-form keys with no atom name; encode them with encode_system_info_call"
                 )
             }
             Self::AllocUtilAllocators => "alloc_util_allocators",
@@ -728,6 +732,12 @@ pub enum SystemFlag {
     /// `max_heap_size` -- set the default maximum process heap policy.
     MaxHeapSize(MaxHeapSize),
     /// `scheduler_wall_time` -- enable or disable scheduler wall-time tracking.
+    ///
+    /// Wall-time accounting is tied to the live calling process. A client
+    /// that issues this flag over rpc runs it in the peer's transient rpc
+    /// worker, which exits right after replying, so the accounting
+    /// contribution from this caller ends with the call. Keep a long-lived
+    /// peer-side owner process for measurement that must outlive it.
     SchedulerWallTime(bool),
     /// `microstate_accounting` -- enable, disable, or reset microstate accounting.
     MicrostateAccounting(MicrostateAccountingAction),
@@ -736,6 +746,12 @@ pub enum SystemFlag {
     /// `dirty_cpu_schedulers_online` -- set online dirty CPU schedulers.
     DirtyCpuSchedulersOnline(u32),
     /// `multi_scheduling` -- block or unblock multi-scheduling.
+    ///
+    /// Multi-scheduling blocks are owned by the calling process. A client
+    /// that issues this flag over rpc runs it in the peer's transient rpc
+    /// worker, which exits right after replying, so the block is released
+    /// when that worker exits. Keep a long-lived peer-side owner process
+    /// for a block that must outlive the call.
     MultiScheduling(MultiSchedulingBlockState),
     /// `outstanding_system_requests_limit` -- cap outstanding system requests.
     OutstandingSystemRequestsLimit(u32),

@@ -2,7 +2,9 @@ use dreamvm_test_support::otp_harness::mock::{
     MockAdapter, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
 use erly_etf::{BigInt, Sign, Term};
-use erly_inspect::system_info::blocking::{SystemInfoClient, SystemInfoClientError, SystemInfoKey};
+use erly_inspect::system_info::blocking::{
+    SystemInfoClient, SystemInfoClientError, SystemInfoKey, TermDescription,
+};
 
 fn build_live(replies: Vec<Term>) -> SystemInfoClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -141,5 +143,26 @@ fn schedulers_online_rejects_value_exceeding_u32_max() {
     assert!(
         matches!(err, SystemInfoClientError::DecodeKey { .. }),
         "expected DecodeKey for out-of-range scheduler count, got {err:?}"
+    );
+}
+
+/// A decoded `u64` above `i64::MAX` must not render through an `i64` cast
+/// in the diagnostic: the descriptor falls to `OtherShape` instead of a
+/// wrong-sign integer.
+#[test]
+fn schedulers_online_wide_value_diagnostic_has_no_wrong_sign() {
+    // 1 << 63, little-endian: byte 7 carries the set bit.
+    let wide_bigint = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    });
+    let mut live = build_live(vec![wide_bigint]);
+    let err = live.schedulers_online().unwrap_err();
+    let SystemInfoClientError::DecodeKey { got, .. } = err else {
+        panic!("expected DecodeKey");
+    };
+    assert!(
+        matches!(got, TermDescription::OtherShape),
+        "a magnitude above i64::MAX must describe as OtherShape, got {got}"
     );
 }

@@ -270,17 +270,25 @@ impl CpuTopology {
     ///
     /// Validates the normalized coordinates and retains them in OTP's
     /// processor-first order. Returns `None` for empty or inconsistent
-    /// records, including logical IDs above [`MAX_LOGICAL_CPU_ID`].
+    /// records, including logical IDs above [`MAX_LOGICAL_CPU_ID`] and
+    /// node/processor/core coordinates outside the internal coordinate
+    /// domain (`-1..=MAX_LOGICAL_CPU_ID`) the imported-term validator
+    /// enforces, so the built topology's own projections stay valid.
     #[must_use]
     pub fn from_sysfs_entries(entries: &[SysfsCpuEntry], no_nodes: usize) -> Option<Self> {
         if entries.is_empty() {
             return None;
         }
+        let in_coord_domain = |id: i32| (-1..=MAX_LOGICAL_CPU_ID as i32).contains(&id);
         let mut coords = Vec::with_capacity(entries.len());
         for e in entries {
             let logical = i32::from(u16::try_from(e.logical).ok()?);
+            let node = e.node.unwrap_or(-1);
+            if !in_coord_domain(node) || !in_coord_domain(e.processor) || !in_coord_domain(e.core) {
+                return None;
+            }
             coords.push(CpuCoord {
-                node: e.node.unwrap_or(-1),
+                node,
                 processor: e.processor,
                 processor_node: -1,
                 core: e.core,
@@ -1293,5 +1301,24 @@ mod tests {
             node: None,
         }];
         assert!(CpuTopology::from_sysfs_entries(&overflow_entry, 0).is_none());
+
+        // A physical coordinate outside the internal domain (`-1..=65535`)
+        // must be rejected, not built into a topology whose own projections
+        // fail validation.
+        let wide_core = [SysfsCpuEntry {
+            logical: 0,
+            processor: 0,
+            core: 65536,
+            node: None,
+        }];
+        assert!(CpuTopology::from_sysfs_entries(&wide_core, 0).is_none());
+
+        let negative_core = [SysfsCpuEntry {
+            logical: 0,
+            processor: 0,
+            core: -2,
+            node: None,
+        }];
+        assert!(CpuTopology::from_sysfs_entries(&negative_core, 0).is_none());
     }
 }

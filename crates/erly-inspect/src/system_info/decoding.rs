@@ -632,8 +632,65 @@ fn decode_build_kind(
 /// Apply a decoded `SystemInfoValue` to a `SystemInfo` struct.
 ///
 /// Borrows `key` so callers that retain it for batch bookkeeping do not need
-/// to clone parameterized key payloads solely to select an accumulator field.
-pub fn apply_system_info_value(info: &mut SystemInfo, key: &SystemInfoKey, val: SystemInfoValue) {
+/// to clone parameterized key payloads solely to select an accumulator
+/// field. Returns whether `key` projects into the aggregate at all:
+/// opaque-term keys and the parameterized wordsize variants have no typed
+/// field in [`SystemInfo`], so their decoded value is available only from
+/// `parse_system_info_reply` directly. A projected key applies its value
+/// when the value's variant matches the key's accumulator and reports
+/// success regardless, since the variant pairing is guaranteed by the
+/// per-key decoders.
+pub fn apply_system_info_value(
+    info: &mut SystemInfo,
+    key: &SystemInfoKey,
+    val: SystemInfoValue,
+) -> bool {
+    match key {
+        SystemInfoKey::AllocatedAreas
+        | SystemInfoKey::Allocator
+        | SystemInfoKey::AllocatorInfo(_)
+        | SystemInfoKey::AllocatorSizes(_)
+        | SystemInfoKey::AllocUtilAllocators
+        | SystemInfoKey::CCompilerUsed
+        | SystemInfoKey::CheckIo
+        | SystemInfoKey::CpuTopology
+        | SystemInfoKey::CpuTopologyVariant(_)
+        | SystemInfoKey::Dist
+        | SystemInfoKey::DistCtrl
+        | SystemInfoKey::Embedded3pps
+        | SystemInfoKey::FullsweepAfter
+        | SystemInfoKey::GarbageCollection
+        | SystemInfoKey::HeapType
+        | SystemInfoKey::Info
+        | SystemInfoKey::Loaded
+        | SystemInfoKey::MaxHeapSize
+        | SystemInfoKey::MessageQueueData
+        | SystemInfoKey::MinHeapSize
+        | SystemInfoKey::MinBinVheapSize
+        | SystemInfoKey::ModifiedTimingLevel
+        | SystemInfoKey::MultiSchedulingBlockers
+        | SystemInfoKey::NormalMultiSchedulingBlockers
+        | SystemInfoKey::OsMonotonicTimeSource
+        | SystemInfoKey::OsSystemTimeSource
+        | SystemInfoKey::Procs
+        | SystemInfoKey::SchedulerBindType
+        | SystemInfoKey::SchedulerBindings
+        // Parameterized wordsize variants are per-call; not projected into SystemInfo.
+        | SystemInfoKey::WordsizeInternal
+        | SystemInfoKey::WordsizeExternal => false,
+        _ => {
+            apply_projected_system_info_value(info, key, val);
+            true
+        }
+    }
+}
+
+/// Apply a decoded value for a key known to project into the aggregate.
+fn apply_projected_system_info_value(
+    info: &mut SystemInfo,
+    key: &SystemInfoKey,
+    val: SystemInfoValue,
+) {
     match key {
         SystemInfoKey::SystemVersion => {
             if let SystemInfoValue::String(s) = val {
@@ -989,11 +1046,11 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: &SystemInfoKey, val: 
         | SystemInfoKey::Procs
         | SystemInfoKey::SchedulerBindType
         | SystemInfoKey::SchedulerBindings
-        // Parameterized wordsize variants are per-call; not projected into SystemInfo.
         | SystemInfoKey::WordsizeInternal
         | SystemInfoKey::WordsizeExternal => {
-            // OpaqueTerm keys and parameterized keys are not projected into
-            // SystemInfo fields. Access the value directly from parse_system_info_reply.
+            // Unreachable through `apply_system_info_value`, which routes
+            // these keys to its unprojected arm; retained so this match
+            // stays exhaustive over the key enum.
         }
     }
 }

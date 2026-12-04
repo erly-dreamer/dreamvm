@@ -556,6 +556,13 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// abort the slice; every other error (`Timeout`, `NodeDown`,
     /// `BadReply`, any other `badrpc` reason) returns `Err` immediately
     /// without querying the remaining keys.
+    ///
+    /// Keys with no typed field in the aggregate (opaque-term keys such as
+    /// `cpu_topology`, and the parameterized wordsize variants) are still
+    /// queried and decoded, but their value has no field to land in and is
+    /// dropped: the returned `SystemInfo` simply lacks them. That is this
+    /// slice's documented policy; fetch such keys per-key when the decoded
+    /// term itself is needed.
     pub fn system_info(
         &mut self,
         keys: &[system::SystemInfoKey],
@@ -564,7 +571,13 @@ impl<'a, A: Adapter> Session<'a, A> {
         let mut info = system::SystemInfo::default();
         for key in keys {
             match self.system_info_one(key.clone(), timeout) {
-                Ok(value) => crate::system_info::apply_system_info_value(&mut info, key, value),
+                Ok(value) => {
+                    // The value lands in its aggregate field. Keys without a
+                    // projection report false here and their decoded value is
+                    // dropped, per the documented slice policy above.
+                    let _projected =
+                        crate::system_info::apply_system_info_value(&mut info, key, value);
+                }
                 Err(SessionError::BadRpc(reason)) if is_badarg_badrpc_reason(&reason) => {
                     // The peer rejected this key: the field was never read,
                     // so it stays None and the remaining keys still answer.

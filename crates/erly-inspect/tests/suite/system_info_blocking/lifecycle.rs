@@ -246,8 +246,8 @@ fn system_info_many_short_circuits_on_decode_error() {
     let good1 = uint(4);
     // Second reply: wrong shape -> DecodeKey error.
     let bad = Term::Tuple(vec![atom_term("bad")]);
-    // Third reply: consumed by the post-recovery single call below -- the
-    // mock hands replies to pending aliases in queue order.
+    // Third reply: consumed by the post-recovery single call below, since
+    // the mock hands replies to pending aliases in queue order.
     let good3 = uint(42_000);
     // Fourth reply: never consumed. Its presence pins the FIFO expectation:
     // if the recovery call read this reply instead of the third, the exact
@@ -288,6 +288,25 @@ fn system_info_many_short_circuits_on_decode_error() {
     );
 }
 
+/// `system_info_many` honors repeated keys: each reply is applied in turn,
+/// including when both replies are equal values.
+#[test]
+fn system_info_many_accepts_repeated_keys() {
+    let (mut live, sent) = build_live_with_replies(vec![uint(4), uint(4)]);
+
+    let keys = &[SystemInfoKey::ProcessCount, SystemInfoKey::ProcessCount];
+    let info = live.system_info_many(keys).expect("repeated keys accepted");
+    assert_eq!(info.process_count, Some(4));
+
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        2,
+        "expected exactly 2 envelopes sent, got {}",
+        messages.len()
+    );
+}
+
 /// `system_info_many` rejects a key with no aggregate projection instead of
 /// silently discarding its decoded value: opaque-term keys (here
 /// `cpu_topology`) and the parameterized wordsize variants must be fetched
@@ -296,7 +315,7 @@ fn system_info_many_short_circuits_on_decode_error() {
 fn system_info_many_rejects_keys_without_aggregate_projection() {
     // First reply: valid integer (ProcessCount).
     let good1 = uint(4);
-    // Second reply: opaque term for cpu_topology -- a valid decode with no
+    // Second reply: opaque term for cpu_topology, a valid decode with no
     // aggregate field.
     let opaque = atom_term("some_topology_shape");
 

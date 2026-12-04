@@ -255,7 +255,7 @@ pub enum SystemLogger {
 /// "not queried" (`None`) from "queried and the BIF returned `unknown`"
 /// (`Some(None)`) -- the BIF returns the literal atom `unknown` on
 /// platforms where the count is unavailable.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct SystemInfo {
     /// `system_version`.
     pub system_version: Option<String>,
@@ -459,9 +459,10 @@ pub enum StatisticsValue {
 
 /// Memory snapshot from `erlang:memory/0`.
 ///
-/// All values are in bytes. Fields are `Option<u64>` to allow partial
-/// population from `memory()`. `memory()` populates every well-known field;
-/// unknown keys from newer OTP are silently ignored.
+/// All values are in bytes. Every field is `Option<u64>`: a category the
+/// reply omits leaves its field `None`, because the parser tolerates
+/// partial replies instead of rejecting them. Unknown keys from newer OTP
+/// are silently ignored.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl::memory/0` spec, lines 13018-13035.
 #[derive(Debug, Clone, Default)]

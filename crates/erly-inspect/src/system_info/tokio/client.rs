@@ -121,11 +121,12 @@ impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
     ///
     /// **N round trips**: the BIF takes one key per call; this wrapper loops
     /// on the local side. A single decode error short-circuits and returns
-    /// immediately; the connection remains usable.
+    /// immediately; the connection remains usable. Repeated keys are honored
+    /// (each reply is applied in turn).
     ///
-    /// Keys with no aggregate projection -- opaque-term keys such as
+    /// Keys with no aggregate projection (opaque-term keys such as
     /// `cpu_topology`, and the parameterized `{wordsize, internal |
-    /// external}` variants -- are rejected with
+    /// external}` variants) are rejected with
     /// [`SystemInfoTokioClientError::NoAggregateProjection`] once their
     /// reply decodes: this wrapper would otherwise discard the decoded
     /// value. Fetch those keys with `system_info(key)` directly.
@@ -138,9 +139,7 @@ impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
         let mut info = SystemInfo::default();
         for key in keys {
             let val = self.system_info(key.clone()).await?;
-            let before = info.clone();
-            apply_system_info_value(&mut info, key, val);
-            if info == before {
+            if !apply_system_info_value(&mut info, key, val) {
                 return Err(SystemInfoTokioClientError::NoAggregateProjection { key: key.clone() });
             }
         }
@@ -228,15 +227,9 @@ impl<A: AsyncAdapter + Send + 'static> SystemInfoTokioClient<A> {
     /// returns the previous flag value directly (not wrapped in
     /// `{ok, ...}`).
     ///
-    /// The flag operation runs inside the transient worker process the
-    /// peer's `rpc` machinery spawns for the call (`rpc.erl`
-    /// `do_call`), not inside a caller-owned process. That worker exits
-    /// right after replying, so flags whose semantics are tied to the
-    /// calling process are scoped to the call: a
-    /// [`SystemFlag::MultiScheduling`] block is released and
-    /// `SystemFlag::SchedulerWallTime` accounting stops when the worker
-    /// dies. Keep a long-lived peer-side owner process for flags that
-    /// must outlive the call.
+    /// The operation runs in the peer's transient rpc worker, so flags
+    /// owned by the calling process (see [`SystemFlag::MultiScheduling`]
+    /// and [`SystemFlag::SchedulerWallTime`]) are scoped to the call.
     ///
     /// Heap policy maps use [`crate::system_info::MaxHeapSizeOptions`].
     /// Omitted booleans preserve their current defaults, and the previous

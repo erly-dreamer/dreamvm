@@ -102,6 +102,21 @@ async fn close_stops_driver_without_sending_an_rpc() {
     assert!(sent.lock().unwrap().is_empty());
 }
 
+/// `system_info_many` honors repeated keys: each reply is applied in turn,
+/// including when both replies are equal values.
+#[tokio::test]
+async fn system_info_many_accepts_repeated_keys() {
+    let (live, sent) = build_live(vec![Term::Integer(4), Term::Integer(4)]);
+
+    let keys = &[SystemInfoKey::ProcessCount, SystemInfoKey::ProcessCount];
+    let info = live
+        .system_info_many(keys)
+        .await
+        .expect("repeated keys accepted");
+    assert_eq!(info.process_count, Some(4));
+    assert_eq!(sent.lock().unwrap().len(), 2);
+}
+
 /// `system_info_many` rejects a key with no aggregate projection instead of
 /// silently discarding its decoded value: opaque-term keys (here
 /// `cpu_topology`) and the parameterized wordsize variants must be fetched
@@ -109,7 +124,7 @@ async fn close_stops_driver_without_sending_an_rpc() {
 #[tokio::test]
 async fn system_info_many_rejects_keys_without_aggregate_projection() {
     // First reply: valid integer (ProcessCount). Second reply: opaque term
-    // for cpu_topology -- a valid decode with no aggregate field.
+    // for cpu_topology, a valid decode with no aggregate field.
     let (live, sent) = build_live(vec![Term::Integer(4), atom_term("some_topology_shape")]);
 
     let keys = &[SystemInfoKey::ProcessCount, SystemInfoKey::CpuTopology];

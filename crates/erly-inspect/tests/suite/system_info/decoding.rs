@@ -2347,6 +2347,45 @@ fn logical_processors_u64_overflow_is_rejected() {
     );
 }
 
+/// `1 << 63` exceeds `i64::MAX`, so a diagnostic that renders the decoded
+/// `u64` through an `i64` cast would show a wrong-sign value. The
+/// descriptor must fall to `OtherShape` instead.
+fn wide_positive_bigint() -> Term {
+    use erly_etf::{BigInt, Sign};
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80],
+    })
+}
+
+fn assert_diagnostic_is_other_shape(err: SystemInfoError) {
+    let SystemInfoError::DecodeKey { got, .. } = err else {
+        panic!("expected DecodeKey");
+    };
+    assert!(
+        matches!(got, erly_inspect::system_info::TermDescription::OtherShape),
+        "a magnitude above i64::MAX must describe as OtherShape, got {got}"
+    );
+}
+
+#[test]
+fn logical_processors_wide_value_diagnostic_has_no_wrong_sign() {
+    let err = parse_system_info_reply(
+        wide_positive_bigint(),
+        SystemInfoKey::LogicalProcessors,
+        SYSTEM_INFO,
+    )
+    .unwrap_err();
+    assert_diagnostic_is_other_shape(err);
+}
+
+#[test]
+fn cpu_quota_wide_value_diagnostic_has_no_wrong_sign() {
+    let err = parse_system_info_reply(wide_positive_bigint(), SystemInfoKey::CpuQuota, SYSTEM_INFO)
+        .unwrap_err();
+    assert_diagnostic_is_other_shape(err);
+}
+
 #[test]
 fn cpu_quota_u64_overflow_is_rejected() {
     use erly_etf::{BigInt, Sign};

@@ -490,6 +490,17 @@ async fn drive_loop_deadline_fires_rpc_timeout() {
     );
 }
 
+/// The timeout stores any `Duration` verbatim, including a value above the
+/// u64-nanos boundary that a nanosecond storage format cannot represent.
+#[test]
+fn set_timeout_round_trips_above_u64_nanos() {
+    let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+    let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let timeout = std::time::Duration::from_secs(u64::MAX);
+    live.set_timeout(timeout);
+    assert_eq!(live.timeout(), timeout);
+}
+
 /// Same deadline path through `drive_codec` (the `net_kernel_state` verb).
 ///
 /// Five `drive_codec`-routed methods all share the same timeout machinery.
