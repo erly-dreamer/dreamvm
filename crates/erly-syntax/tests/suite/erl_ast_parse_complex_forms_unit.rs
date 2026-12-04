@@ -551,12 +551,19 @@ fn multi_clause_spec_form() {
     // their retained order by result, not just the count.
     let ft1 = fun_type(vec![var_term("T")], type_any());
     let ft2 = fun_type(vec![var_term("T")], var_term("T"));
-    let name_spec = tuple(vec![term_atom("bar"), small_int(0)]);
+    let name_spec = tuple(vec![term_atom("bar"), small_int(1)]);
     let value = tuple(vec![name_spec, list(vec![ft1, ft2])]);
     let term = attribute(anno(1), "spec", value);
     let form = parse_form(term).unwrap();
     match form {
-        Form::Spec { clauses, .. } => {
+        Form::Spec {
+            name,
+            arity,
+            clauses,
+            ..
+        } => {
+            assert_eq!(name, Atom::known("bar"));
+            assert_eq!(arity, 1, "the declared arity must match the clause shape");
             assert_eq!(clauses.len(), 2);
             assert_eq!(
                 clauses[0].result,

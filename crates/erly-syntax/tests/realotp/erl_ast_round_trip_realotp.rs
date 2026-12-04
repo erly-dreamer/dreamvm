@@ -138,7 +138,7 @@ fn long_list_round_trips() {
 }
 
 /// An annotated member inside a union must keep its own grouping in the
-/// printed text: `'::'` binds tighter than `|`, so the flat
+/// printed text: `|` outranks `::` on re-parse, so the flat
 /// `1 | V :: 2 | 3` re-parses as two members with `2 | 3` inside the
 /// annotation, while the grouped `1 | (V :: 2) | 3` re-parses as the
 /// three members the AST carried.

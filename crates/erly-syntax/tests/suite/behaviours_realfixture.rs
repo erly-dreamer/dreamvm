@@ -192,7 +192,7 @@ fn minimal_gen_server_present_required() {
     let impl_m = load_module(MINIMAL_GEN_SERVER_BEAM, "minimal_gen_server");
     let validation = validate(&impl_m, &surface);
 
-    // minimal_gen_server exports init/1, handle_call/3, handle_cast/2 --
+    // minimal_gen_server exports init/1, handle_call/3, handle_cast/2:
     // the complete present_required identity set, not just names.
     let mut present: Vec<(String, u32)> = validation
         .present_required

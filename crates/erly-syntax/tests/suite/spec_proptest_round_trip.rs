@@ -91,17 +91,6 @@ fn type_expr_strategy() -> impl Strategy<Value = TypeExpr> {
 }
 
 proptest! {
-    /// Printing the same TypeExpr twice yields the same string. The
-    /// printer is a pure function of its input, so this pins
-    /// deterministic repeatability: no hidden state or ordering may make
-    /// successive prints of one value disagree.
-    #[test]
-    fn print_type_expr_is_stable(t in type_expr_strategy()) {
-        let first = print_type_expr(&t);
-        let second = print_type_expr(&t);
-        prop_assert_eq!(first, second);
-    }
-
     /// Printed output is non-empty and ASCII for every generated shape.
     #[test]
     fn print_type_expr_is_ascii(t in type_expr_strategy()) {

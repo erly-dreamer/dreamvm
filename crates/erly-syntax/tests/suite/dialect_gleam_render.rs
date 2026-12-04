@@ -165,7 +165,8 @@ fn gleam_mfa_elixir_prefixed_atom_with_at_is_not_gleam() {
     // An atom that starts with `Elixir.` AND contains `@` is an Elixir
     // module by the canonical `ModuleRef::from_atom` precedence
     // (Elixir prefix first), so the raw-Mfa Gleam renderer must take the
-    // Erlang-form fallback -- not split it on `@` as a Gleam path.
+    // Erlang-form fallback rather than splitting it on `@` as a Gleam
+    // path.
     assert_eq!(
         gleam().mfa(&mfa("Elixir.Foo@bar", "baz", 1)).to_string(),
         "'Elixir.Foo@bar':baz/1"

@@ -1327,13 +1327,13 @@ impl Printer {
                     if i > 0 {
                         self.push(" | ");
                     }
-                    // An annotated member needs its own grouping: `'::'`
-                    // binds tighter than `|` on re-parse (erl_parse.yrl
-                    // precedence), so a bare `V :: T` member would absorb
-                    // the neighbouring members into its annotated body.
-                    // `1 | (V :: 2) | 3` re-parses as three union members;
-                    // `1 | V :: 2 | 3` re-parses as two, with `2 | 3`
-                    // inside the annotation.
+                    // An annotated member needs its own grouping: `|`
+                    // outranks `::` on re-parse (erl_parse.yrl), so an
+                    // ungrouped annotation consumes the following union
+                    // into its body. `1 | V :: 2 | 3` re-parses as two
+                    // members with `2 | 3` inside the annotation; the
+                    // grouped `1 | (V :: 2) | 3` re-parses as the three
+                    // members the AST carried.
                     if matches!(v, TypeExpr::Annotated { .. }) {
                         self.push_char('(');
                         self.print_type_expr(v);

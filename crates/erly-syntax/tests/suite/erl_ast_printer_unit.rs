@@ -392,10 +392,10 @@ fn print_type_alias_no_params() {
 
 #[test]
 fn print_union_annotated_member_is_grouped() {
-    // `'::'` binds tighter than `|` on re-parse, so an annotated union
-    // member must carry its own parentheses: `1 | (V :: 2) | 3` re-parses
-    // as three union members, while the flat `1 | V :: 2 | 3` re-parses
-    // as two with `2 | 3` inside the annotation.
+    // `|` outranks `::` on re-parse, so an ungrouped annotation consumes
+    // the following union into its body: the flat `1 | V :: 2 | 3`
+    // re-parses as two members with `2 | 3` inside the annotation, while
+    // the grouped `1 | (V :: 2) | 3` re-parses as three union members.
     let form = Form::Type {
         kind: TypeKind::Type,
         name: a("u"),
