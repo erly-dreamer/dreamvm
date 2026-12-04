@@ -1,11 +1,12 @@
-// probe() tests for erly-disk-log.
+// probe() tests for erly_storage::disk_log.
 //
-// ADR 0018: erly-disk-log::probe checks bytes[0..4] == [0x01, 0x02, 0x03,
-// 0x04] (?LOGMAGIC from disk_log.hrl:47). No collision with other formats.
+// `disk_log::probe` checks bytes[0..4] == [0x01, 0x02, 0x03, 0x04]
+// (?LOGMAGIC from disk_log.hrl:47). Within the fixture corpus below no
+// other committed format collides with that prefix.
 //
-// Note: erly-ets-snapshot files share this magic (ETS snapshots are disk_log
-// halt-logs). Both probes return true for ETS bytes; distinguishing them is
-// parse territory per ADR 0018.
+// Note: ETS snapshot files (`crate::ets`) share this magic (ETS snapshots
+// are disk_log halt-logs). Both probes return true for ETS bytes;
+// distinguishing them is parse territory.
 
 use erly_storage::disk_log::probe;
 
@@ -65,7 +66,7 @@ const ETS_BYTES: &[u8] = include_bytes!("../fixtures/ets/set-typical/snapshot.et
 #[test]
 fn probe_true_for_ets_snapshot() {
     // ETS snapshots are disk_log halt-logs; both probes return true.
-    // Disambiguation is parse territory per ADR 0018.
+    // Disambiguation is parse territory (see the module comment above).
     assert!(
         probe(ETS_BYTES),
         "disk_log::probe returns true for ETS snapshot bytes (shared magic)"

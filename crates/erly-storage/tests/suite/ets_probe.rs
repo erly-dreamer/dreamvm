@@ -1,10 +1,9 @@
-// probe() tests for erly-ets-snapshot.
+// probe() tests for erly_storage::ets.
 //
-// ADR 0018: erly-ets-snapshot::probe checks bytes[0..4] == [0x01, 0x02,
-// 0x03, 0x04] (?LOGMAGIC from disk_log.hrl:47). ETS snapshots are disk_log
-// halt-logs; the magic is shared. Both erly-disk-log::probe and this probe
-// return true for ETS snapshot bytes -- the shared-magic case is documented
-// and intentional per ADR 0018.
+// `ets::probe` checks bytes[0..4] == [0x01, 0x02, 0x03, 0x04] (?LOGMAGIC
+// from disk_log.hrl:47). ETS snapshots are disk_log halt-logs; the magic
+// is shared. Both `disk_log::probe` and this probe return true for ETS
+// snapshot bytes -- the shared-magic case is documented and intentional.
 
 use erly_storage::ets::probe;
 
@@ -64,7 +63,8 @@ const MNESIA_DCL: &[u8] = include_bytes!("../fixtures/disk_log/mnesia-dcl-typica
 
 #[test]
 fn probe_true_for_halt_log() {
-    // disk_log halt-logs share the magic; shared-magic case per ADR 0018.
+    // disk_log halt-logs share the magic; shared-magic case, as documented
+    // above and on the probe itself.
     assert!(
         probe(HALT_LOG),
         "ets-snapshot::probe returns true for disk_log halt-log (shared magic)"
