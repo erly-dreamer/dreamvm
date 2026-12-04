@@ -161,6 +161,9 @@ ensure_standard_error_tree() ->
     end,
     ok.
 
+%% Discard-only stand-ins for OTP's `standard_error_sup` and the
+%% `standard_error` writer: they hold the registered names so `whereis/1`
+%% resolves and the boot proceeds, and drop every message they receive.
 -spec standard_error_sup_loop() -> no_return().
 standard_error_sup_loop() ->
     receive _ -> standard_error_sup_loop() end.
@@ -192,6 +195,9 @@ start_standard_io(Opts) ->
     Pid = spawn(?MODULE, loop, [Opts, dreamvm_host_stdout]),
     register_spawned(user, Pid).
 
+%% Linked variants for hosts that manage this server's lifetime through a
+%% link. They do not enable `trap_exit`, so an abnormal linked exit kills the
+%% server rather than delivering an `EXIT` tuple to the loop.
 -spec start_link() -> {ok, pid()}.
 start_link() ->
     Pid = spawn_link(?MODULE, loop, [default_opts(), dreamvm_host_stdout]),
@@ -211,6 +217,7 @@ start_standard_error() ->
     Pid = spawn(?MODULE, loop, [default_opts(), dreamvm_host_stderr]),
     register_spawned(standard_error, Pid).
 
+%% See `start_link/0` for the linked-lifetime caveat.
 -spec start_standard_error_link() -> {ok, pid()}.
 start_standard_error_link() ->
     Pid = spawn_link(?MODULE, loop, [default_opts(), dreamvm_host_stderr]),
@@ -365,6 +372,7 @@ init_sink_loop() ->
         {From, {notify_when_started, _Pid}} when is_pid(From) ->
             From ! {init, started};
         {io_request, _From, _ReplyAs, _Req} = IoReq ->
+            %% No `user` server (yet): drop the request instead of crashing.
             case whereis(user) of
                 undefined -> ok;
                 User -> User ! IoReq
@@ -444,11 +452,12 @@ handle_start_shell(Args, false) ->
             %% Subsequent calls hit the `shell_started /= false` guard
             %% and reply `{error, already_started}`.
             %%
-            %% OTP authority: lib/kernel/src/user_drv.erl lines 387-464 (OTP 29.0.1).
-            %%
-            %% Mirror that contract: reply `ok`, flip `ShellStarted` to `true` so
-            %% the next call returns `already_started`.
-            {ok, true};
+             %% OTP authority: lib/kernel/src/user_drv.erl lines 387-467 (OTP 29.1.2).
+             %%
+             %% Mirror the observable reply contract only: answer `ok` and flip
+             %% `ShellStarted` to `true` so the next call returns
+             %% `already_started`. No shell process is actually started.
+             {ok, true};
         _Other ->
             %% A named or `{remote, Node}` shell was requested. This minimal
             %% responder does not implement the tty shell stack; answer enotsup.
@@ -583,14 +592,17 @@ loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending) ->
             reply(From, ReplyAs, {error, request}),
             loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
-        %% -- EXIT from a linked process ---------------------------------------
+        %% -- EXIT messages -----------------------------------------------------
 
         {'EXIT', _Pid, normal} ->
             loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
         {'EXIT', _Pid, _Reason} ->
-            %% On abnormal linked-process exit, stay up. `user` outlives
-            %% individual shell processes. OTP's user_drv restarts the group;
-            %% our stub just keeps running.
+            %% Only explicitly sent `EXIT` tuples reach these clauses. This
+            %% server does not enable `trap_exit`, so a real linked abnormal
+            %% exit is handled by the runtime and terminates the process
+            %% instead of delivering a tuple. OTP's `group`/`user_drv` trap
+            %% exits and restart their group; this stub neither traps nor
+            %% restarts.
             loop(Opts, Device, Input, Decoder, Buffer, Eof, Pending);
 
         %% -- anything else: discard ------------------------------------------

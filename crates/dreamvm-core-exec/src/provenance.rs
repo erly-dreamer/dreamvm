@@ -236,7 +236,13 @@ pub(crate) fn flight_sender_candidate(
     sender
 }
 
-/// Computes a bounded 64-bit structural digest over a slice of state words + `process_dict`.
+/// Computes a bounded 64-bit structural digest over a sample of state words +
+/// `process_dict`. The sample is the first 16 supplied words (each term digested with a
+/// 4-word bound) and the first 16 process-dictionary entries (each key/value with a
+/// 3-word bound); the slice and dictionary lengths feed the digest first, so longer
+/// inputs change it. The dictionary mix XORs per-entry hashes, so reordering entries
+/// inside the selected prefix does not change the digest, while an entry moving across
+/// the 16-entry prefix boundary does.
 #[must_use]
 pub fn digest_words_and_pdict(heap: &RegionOwner, words: &[RawWord]) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
@@ -259,6 +265,10 @@ pub fn digest_words_and_pdict(heap: &RegionOwner, words: &[RawWord]) -> u64 {
 }
 
 /// Computes a structural state digest for a parked or between-turns BEAM [`Actor`].
+///
+/// The sample is the top call frame's saved words when one exists, otherwise the six
+/// inline `hot.x` words; the extended X register window is not part of the digest.
+/// Either slice then goes through [`digest_words_and_pdict`]'s 16-word / 16-entry bound.
 #[must_use]
 pub fn digest_actor_beam_state(actor: &Actor) -> u64 {
     let ExecutionHome::Beam(beam) = &actor.exec.home else {
