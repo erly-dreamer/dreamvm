@@ -17,10 +17,9 @@ proptest! {
 
     /// Strict `parse` over arbitrary bytes never panics; either
     /// returns `Err` or a `DetsFile` whose iterator is sampled
-    /// without panic. The 4096-byte cap is large enough to span the
-    /// 312-byte header plus the 1024-byte segment-array pointer
-    /// region, so some inputs reach segment-table lookups (rather
-    /// than tripping `HeaderTruncated` immediately).
+    /// without panic. The 4096-byte cap spans the 312-byte header
+    /// plus the 1024-byte segment-array pointer region, so samples
+    /// are never rejected for sheer length alone.
     #[test]
     fn parse_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
         // Sampling bound only: consume at most the first 10_000 items
@@ -41,15 +40,14 @@ proptest! {
         }
     }
 
-    /// A 312-byte slice that begins with the magic cookie and other
-    /// plausible header fields still parses and iterates without
-    /// panic. This is a header-admission witness: the generated
-    /// headers leave m = next = 0, so the iterator's slot bound is
-    /// empty and no pointer traversal runs here. Pointer traversal
-    /// under real hash geometry is covered by the committed fixtures
-    /// (`dets_lookup.rs`, `dets_oracle.rs`).
+    /// Header admission: a 312-byte slice that begins with the magic
+    /// cookie and plausible header fields is admitted by the
+    /// permissive parser, and with m = next = 0 the object iterator
+    /// is empty. This witnesses admission and the empty iteration
+    /// bound; pointer traversal under real hash geometry is covered
+    /// by the committed fixtures (`dets_lookup.rs`, `dets_oracle.rs`).
     #[test]
-    fn cookie_plus_random_tail_never_panics(
+    fn cookie_plus_random_tail_admits_and_iterates_empty(
         tail in proptest::collection::vec(any::<u8>(), 0..2048),
     ) {
         let mut bytes = vec![0u8; 312];
@@ -60,8 +58,7 @@ proptest! {
         bytes[28..32].copy_from_slice(&1u32.to_be_bytes());         // keypos=1
         bytes[48..52].copy_from_slice(&1u32.to_be_bytes());         // hash_method=phash2
         bytes.extend(tail);
-        if let Ok(file) = parse_permissive(&bytes) {
-            let _ = file.objects().take(10_000).count();
-        }
+        let file = parse_permissive(&bytes).expect("plausible header is admitted");
+        assert_eq!(file.objects().count(), 0, "next = 0 bounds iteration to nothing");
     }
 }

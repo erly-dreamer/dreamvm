@@ -191,12 +191,14 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Real-fixture test: load each committed v9(c) fixture and assert that
-/// `verify_header_md5()` returns `Ok(())`. The fixtures are committed
-/// artifacts captured from real OTP dets files (see the oracle header in
-/// `tests/fixtures/dets/dets_oracle.toml` for provenance) and are
-/// v9(c) -- each carries a non-zero MD5 at offset 168, asserted below so
-/// the test genuinely exercises the recompute-and-compare path.
+/// Real-fixture test: load four selected committed v9(c) fixtures and
+/// assert that `verify_header_md5()` returns `Ok(())`. The fixtures are
+/// committed artifacts captured from real OTP dets files (see the oracle
+/// header in `tests/fixtures/dets/dets_oracle.toml` for provenance) and
+/// are v9(c): each carries a non-zero MD5 at offset 168, asserted below
+/// so the test genuinely exercises the recompute-and-compare path. The
+/// two indexed fixtures also carry non-zero digests; the oracle covers
+/// them.
 #[test]
 fn verify_header_md5_real_fixtures_ok() {
     for name in &[
@@ -210,7 +212,7 @@ fn verify_header_md5_real_fixtures_ok() {
         assert_ne!(
             dets.header().md5,
             [0u8; 16],
-            "{name}: premise -- fixture must store a non-zero v9(c) digest"
+            "{name}: premise: fixture must store a non-zero v9(c) digest"
         );
         dets.verify_header_md5()
             .unwrap_or_else(|e| panic!("{name}: expected Ok(()), got {e:?}"));

@@ -277,6 +277,14 @@ fn encode_payload(term: &Term, out: &mut Vec<u8>) {
 /// pre-existing file at `path` is truncated and replaced, matching the
 /// `{repair, truncate}` mode `ets:tab2file` opens its log with.
 ///
+/// # Filesystem caveat
+///
+/// The write is a single truncating `std::fs::write`, not an atomic
+/// publication: an I/O failure mid-write can leave a truncated file
+/// whose 8-byte header already carries the terminal `?CLOSED` status.
+/// Readers recover per OTP's opened/truncated-file semantics; callers
+/// that need all-or-nothing publication stage the bytes themselves.
+///
 /// # Errors
 ///
 /// Propagates validation errors from [`encode_snapshot`] and wraps any

@@ -2,7 +2,7 @@
 //!
 //! `disk_log` is OTP's durable append-only log. Mnesia writes its
 //! transaction commit log (`.DCL` files) in this format, ETS
-//! `tab2file/1` snapshots wrap a `disk_log` segment as their outer
+//! `tab2file/2,3` snapshots wrap a `disk_log` segment as their outer
 //! container, and SASL uses it for some crash reports. This crate
 //! reads those files into typed values and writes cleanly-closed
 //! halt-logs back out as bytes OTP accepts.
@@ -71,12 +71,14 @@
 //!
 //! - [`erly_etf`] - the external term format decoder used for each
 //!   entry's payload.
-//! - `crate::ets` - reads and writes ETS `tab2file/1` snapshots,
+//! - `crate::ets` - reads and writes ETS `tab2file/2,3` snapshots,
 //!   whose outer container is a `disk_log` segment. Bytes that probe
 //!   as `disk_log` may be ETS snapshots; disambiguation happens at
 //!   parse.
-//! - [`crate::dets`] - sibling format reader for OTP DETS on-disk
-//!   tables (and the `.DCD` / `.DAT` members of a mnesia directory).
+//! - `crate::dets` (feature-gated) - sibling format reader for OTP
+//!   DETS on-disk tables: a mnesia directory's `schema.DAT` and
+//!   `disc_only_copies` `.DAT` files. The same directory's `.DCD`
+//!   snapshots and `.DCL` redo logs are `disk_log` files, read here.
 //!
 //! ## Runtime stance and limitations
 //!

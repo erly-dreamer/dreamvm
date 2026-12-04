@@ -9,7 +9,7 @@
 ///
 /// The `disk_log` magic is sufficient for this probe. The ETS-specific
 /// header shape (the first `disk_log` entry is a tuple of `{Key, Value}`
-/// pairs, starting with `{name, ...}`) is parse territory, not probe
+/// pairs, the table metadata header) is parse territory, not probe
 /// territory. Both `crate::disk_log::probe` and this function return
 /// `true` for the same bytes; `crate::disk_log::probe` also returns
 /// `true` for ETS snapshot bytes.
@@ -22,10 +22,7 @@
 ///
 /// False negatives: inputs shorter than 4 bytes probe `false`.
 pub fn probe(bytes: &[u8]) -> bool {
-    if bytes.len() < 4 {
-        return false;
-    }
-    // ?LOGMAGIC = <<1,2,3,4>> per disk_log.hrl:47.
-    // ETS snapshots are disk_log halt-logs; the magic is identical.
-    bytes[0] == 0x01 && bytes[1] == 0x02 && bytes[2] == 0x03 && bytes[3] == 0x04
+    // ETS snapshots are disk_log halt-logs; the shared magic and its
+    // byte spelling are owned by the segment parser's probe.
+    crate::disk_log::probe(bytes)
 }

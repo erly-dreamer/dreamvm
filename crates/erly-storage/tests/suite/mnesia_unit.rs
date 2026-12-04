@@ -346,26 +346,6 @@ fn dcl_update_counter_accepts_i64_range_bigint_increment() {
 
 // ----- cstruct ------------------------------------------------------
 
-/// A schema row that declares all four storage lists empty has no
-/// storage location at all and must be rejected (matches OTP's
-/// `mnesia_schema:verify_cstruct/1`). No committed fixture can carry
-/// such a row (mnesia never emits one), and synthesising a full
-/// `schema.DAT`-shaped DETS payload for a single error variant is out
-/// of proportion here, so this test is only a Display smoke test for
-/// the `CstructNoStorage` variant. The decoder owns the rejection at
-/// `mnesia/cstruct.rs` (`dominant_storage`); if a fixture that trips
-/// it ever appears, the parser-level assertion belongs in the oracle.
-#[test]
-fn cstruct_no_storage_variant_exists() {
-    // Smoke test: the variant is constructible and Display-able.
-    let err = MnesiaError::CstructNoStorage {
-        name: "ghost".parse().unwrap(),
-    };
-    let s = format!("{err}");
-    assert!(s.contains("ghost"));
-    assert!(s.contains("no storage location"));
-}
-
 // ----- schema -------------------------------------------------------
 
 #[test]
@@ -445,9 +425,9 @@ fn read_disc_copies_intact_has_no_dcl_recovery() {
 // A corrupt DCL must NOT discard the successfully-read DCD records.
 // OTP's dcd2ets/2 (mnesia_log.erl:942-994) loads the DCD
 // independently and then reads the DCL; a bad DCL contributes zero
-// ops without dropping the DCD. This test asserts full retention --
-// the corrupt-DCL view carries exactly the intact fixture's DCD
-// records -- plus zero replay ops and the exact typed error the
+// ops without dropping the DCD. This test asserts full retention
+// (the corrupt-DCL view carries exactly the intact fixture's DCD
+// records), plus zero replay ops and the exact typed error the
 // garbage bytes produce (the bytes do not open with ?LOGMAGIC, so
 // the segment parse fails before the header check).
 #[test]
@@ -491,18 +471,30 @@ fn read_disc_copies_corrupt_dcl_preserves_dcd_records() {
             dcl_recovery,
             ..
         } => {
+            assert!(
+                !records.is_empty(),
+                "the intact fixture's DCD snapshot is non-empty; an empty \
+                 list here would make the retention equality vacuous"
+            );
             assert_eq!(
                 records, intact_records,
                 "DCD records must survive a corrupt DCL exactly as stored"
             );
             assert!(ops.is_empty(), "corrupt DCL yields zero replay ops");
             // The DCL error is surfaced as a value, not swallowed. The
-            // garbage bytes lack the disk_log file magic, so the typed
-            // cause is `Dcl` wrapping the segment-level error.
+            // garbage bytes lack the disk_log file magic (they open with
+            // "this", word 0x7468_6973), so the typed cause is the
+            // segment-level not-a-segment-file error wrapped in `Dcl`.
             let err = dcl_recovery.expect("corrupt DCL must surface a recovery error");
+            let MnesiaError::Dcl { source, .. } = &*err else {
+                panic!("expected MnesiaError::Dcl, got {err:?}");
+            };
             assert!(
-                matches!(&*err, MnesiaError::Dcl { .. }),
-                "expected MnesiaError::Dcl, got {err:?}"
+                matches!(
+                    source,
+                    erly_storage::disk_log::DiskLogError::NotASegmentFile { magic: 0x7468_6973 }
+                ),
+                "garbage bytes must fail the segment magic check, got {source:?}"
             );
         }
         other => panic!("expected DiscCopies, got {other:?}"),

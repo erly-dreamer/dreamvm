@@ -10,7 +10,7 @@ use crate::mnesia::error::MnesiaError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     /// Every table row, in `DetsFile::objects` traversal order of the
-    /// source `schema.DAT` (DETS slot order -- not the order tables
+    /// source `schema.DAT` (DETS slot order, not the order tables
     /// were declared in mnesia).
     pub tables: Vec<Cstruct>,
 }
@@ -588,15 +588,18 @@ fn decode_index_list(term: &Term) -> Result<Vec<IndexSpec>, MnesiaError> {
         //   1. bare integer or atom  -> {attr_to_pos(P), Preferred}
         //   2. single-atom tuple {A} -> {{A}, Preferred}
         //   3. 2-tuple {P, Type}     -> {attr_to_pos(P), Type}
-        // Erly maps those to IndexSpec { attribute, kind }. For shapes 1
-        // and 2 the persisted form carries no kind, so the parser
-        // substitutes the fixed sentinel `Preferred` (the atom
-        // `ordered`, which is what `cs2list/1` serialises for those
-        // bare forms at mnesia_schema.erl:765-770). OTP's own choice of
-        // `Preferred` is backend-aware and made at table creation
-        // (mnesia_schema.erl:1029-1051); that runtime decision is not
-        // recoverable from the persisted bytes. Shape 3 keeps the
-        // explicit Type. Any other shape is a format error; fail loud.
+        // Erly maps those to IndexSpec { attribute, kind }. For shape 1
+        // (bare integer or atom) the persisted form carries no kind, and
+        // what `cs2list/1` serialises back for it is the atom `ordered`
+        // (mnesia_schema.erl:765-770), so substituting that here mirrors
+        // the persisted shape. Shape 2 (a lone `{PluginAtom}`) is not a
+        // form OTP serialises at all: runtime expansion
+        // (mnesia_schema.erl:1029-1051) resolves it when the index is
+        // created, so the `ordered` substituted for it here is Erly's
+        // own offline default. OTP's runtime `Preferred` is
+        // backend-aware and not recoverable from the persisted bytes.
+        // Shape 3 keeps the explicit Type. Any other shape is a format
+        // error; fail loud.
         let preferred = Term::Atom(Atom::from_latin1(b"ordered").expect("static"));
         let spec = match el {
             // Shape 3: {P, Type} 2-tuple where P is a non-negative integer,
@@ -1315,6 +1318,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, MnesiaError::CstructNoStorage { .. }));
+    }
+
+    /// A schema row that declares no storage list has no storage
+    /// location and is rejected with the typed error at the proplist
+    /// boundary (matches OTP's `mnesia_schema:verify_cstruct/1`). No
+    /// committed fixture can carry such a row, since mnesia never
+    /// emits one, so the decoder is driven directly.
+    #[test]
+    fn no_storage_proplist_is_rejected_with_typed_error() {
+        let err = cstruct_from_proplist(
+            Atom::known("ghost"),
+            vec![(Atom::known("type"), Term::Atom(Atom::known("set")))],
+        )
+        .expect_err("a cstruct with no storage location must be rejected");
+        assert!(
+            matches!(
+                err,
+                MnesiaError::CstructNoStorage { ref name } if *name == Atom::known("ghost")
+            ),
+            "expected CstructNoStorage for `ghost`, got {err:?}"
+        );
     }
 
     #[test]

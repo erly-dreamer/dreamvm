@@ -1,7 +1,8 @@
 //! By-key `DetsFile::lookup` over the committed OTP-produced
 //! fixtures. Covers a hit, a miss, and multi-hit bag /
-//! duplicate_bag keys, plus the exact-equality (`=:=`) contract
-//! that distinguishes an integer key from its float lookalike.
+//! duplicate_bag keys. Structural exact-equality filtering is
+//! witnessed by the collision tests, where two distinct keys share a
+//! slot and lookup must return only the queried key's object.
 
 use erly_etf::{Term, portable_hash};
 use erly_storage::dets::{DetsError, DetsFile, HashMethod, parse, parse_permissive};
@@ -133,21 +134,20 @@ fn set_lookup_miss_is_empty() {
     assert!(hits.is_empty(), "absent key yields empty result");
 }
 
-/// Exact equality (`=:=`): the integer key 5 must NOT match a float
-/// 5.0 lookup. This is the `=:=` vs `==` distinction -- term-order
-/// equality would (wrongly) treat 5 and 5.0 as equal.
+/// A float 5.0, absent from the table, returns an empty result like
+/// any other missing key. The integer key 5 lives in a different
+/// collection, so this witnesses the miss contract rather than
+/// same-slot equality filtering; the collision tests below cover
+/// filtering of distinct keys that do share a slot.
 #[test]
-fn set_lookup_is_exact_equality() {
+fn set_lookup_float_lookalike_miss_is_empty() {
     use erly_etf::EtfFloat;
     let bytes = fs::read(fixture_path("set-typical.dets")).expect("read fixture");
     let dets = parse(&bytes).expect("parse fixture");
 
     let five_point_zero = EtfFloat::try_from(5.0).expect("finite float");
     let hits = dets.lookup(&Term::Float(five_point_zero)).expect("lookup");
-    assert!(
-        hits.is_empty(),
-        "float 5.0 must not match integer key 5 under =:="
-    );
+    assert!(hits.is_empty(), "absent float key yields empty result");
 }
 
 /// bag-typical.dets: key `one` holds three distinct objects; lookup
@@ -260,7 +260,7 @@ fn indexed_lookup_supports_compound_and_identity_keys() {
             assert_eq!(hits.len(), 1, "{fixture}: {marker}");
             assert_eq!(hits[0].key(), &key, "{fixture}: {marker}");
             // The returned object is exactly the object full iteration
-            // yields for that key -- lookup returns whole stored
+            // yields for that key: lookup returns whole stored
             // objects, not key-only projections.
             let expected = dets
                 .objects()
@@ -303,14 +303,14 @@ fn indexed_lookup_falls_back_for_native_records() {
         let hits = dets.lookup(&key).expect("exact native-record fallback");
         assert_eq!(hits.len(), 1, "{fixture}");
         assert_eq!(hits[0].key(), &key, "{fixture}");
-        // The fallback scan returns the same full object iteration yields.
-        let expected = dets
-            .objects()
-            .map(Result::unwrap)
-            .find(|object| object.key() == &key)
-            .expect("{fixture}: native-record object present")
-            .into_object();
-        assert_eq!(hits[0].object(), &expected, "{fixture}");
+        // The stored object is the `{key, marker}` tuple the fixture
+        // persists; asserting it directly keeps the fallback witness
+        // independent of the scan it exercises.
+        assert_eq!(
+            hits[0].object(),
+            &Term::Tuple(vec![key.clone(), atom("native_record_value")]),
+            "{fixture}: fallback returns the stored object"
+        );
     }
 }
 

@@ -1,12 +1,11 @@
-# mnesia_oracle.toml -- committed differential oracle for the mnesia
+# mnesia_oracle.toml, committed differential oracle for the mnesia
 # directory reader in erly-storage (`erly_storage::mnesia`).
 #
 # Historical artifact: fixture blobs and oracle rows were captured from a
-# real OTP node by tooling that has since been retired from the tree (the
-# former `crates/xtask/oracles/mnesia/probe.erl` probe and the
-# `cargo xtask gen-mnesia-fixtures` / `gen-mnesia-oracle` commands).
-# There is no in-tree regeneration command today; the committed bytes are
-# the custody record, and the suite test re-verifies them on every run.
+# real OTP node by capture tooling that has since been retired from the
+# tree, so there is no in-tree regeneration command today. The committed
+# bytes are the custody record, and the suite test re-verifies them on
+# every run.
 #
 # Fixtures:    crates/erly-storage/tests/fixtures/mnesia/
 #

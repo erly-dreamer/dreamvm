@@ -60,8 +60,8 @@ mod ets_gold {
         let bytes = encode_snapshot(&header, objects).expect("valid snapshot");
 
         // Named temp files: dropped (and deleted) when each value goes
-        // out of scope, including on early test failure -- no setup or
-        // launch error can leak either file.
+        // out of scope, including on early test failure, so no setup
+        // or launch error can leak either file.
         let mut snapshot = tempfile::Builder::new()
             .prefix("erly_gold_")
             .suffix(".ets")

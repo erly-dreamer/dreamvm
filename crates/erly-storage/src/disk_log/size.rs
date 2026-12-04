@@ -17,9 +17,13 @@ pub struct DiskLogSize {
     pub version: u8,
     /// Maximum bytes per segment file.
     pub max_size: u64,
-    /// Configured maximum number of segment files (`MaxFiles` in the
-    /// wrap-log size file). This is the rotation ceiling recorded at
-    /// open time, not the number of segment files observed on disk.
+    /// Configured maximum number of segment files (`MaxFiles`), the
+    /// latest configuration recorded in the size file. OTP rewrites
+    /// the file on resize (`disk_log_1.erl:1573-1582`) and keeps
+    /// traversing with the previous limit until a shrink completes,
+    /// so this is the latest recorded configuration, not necessarily
+    /// the limit an in-flight wrap traversal uses, and never a count
+    /// of segment files observed on disk.
     pub max_files: u32,
 }
 

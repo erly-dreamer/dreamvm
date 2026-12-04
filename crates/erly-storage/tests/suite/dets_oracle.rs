@@ -12,7 +12,6 @@
 
 use erly_storage::dets::{ClosedStatus, HashMethod, TableType, parse};
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -84,11 +83,11 @@ fn oracle_matches_every_fixture() {
         !oracle.entry.is_empty(),
         "oracle TOML must contain at least one entry"
     );
-
     // Custody: the oracle roster and the committed `.dets` inventory
-    // must name exactly the same fixtures, so a blob added or removed
-    // without a matching oracle row fails here instead of silently
-    // escaping comparison.
+    // must sort to exactly the same fixture list. A blob added or
+    // removed without a matching oracle row fails here instead of
+    // silently escaping comparison, and so does a duplicated oracle
+    // row, which would unbalance the sorted lists.
     let mut on_disk: Vec<String> = fs::read_dir(fixtures_dir())
         .expect("fixture directory readable")
         .map(|e| e.expect("dir entry"))
@@ -102,16 +101,6 @@ fn oracle_matches_every_fixture() {
         on_disk, oracle_fixtures,
         "committed fixture inventory must match the oracle roster"
     );
-
-    // Uniqueness: one oracle row per fixture name.
-    let mut names: HashSet<&str> = HashSet::new();
-    for e in &oracle.entry {
-        assert!(
-            names.insert(e.fixture.as_str()),
-            "oracle TOML must not contain duplicate fixture names: {}",
-            e.fixture
-        );
-    }
 
     for entry in &oracle.entry {
         let path = fixtures_dir().join(&entry.fixture);

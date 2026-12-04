@@ -4,7 +4,7 @@
 // 0x00ab_cdef, from dets.hrl:33). That single fixed-position cookie is
 // a shallow discriminator: within the fixture corpus checked below no
 // other committed format collides with it. That corpus is what these
-// negatives witness -- not a categorical proof over all byte streams.
+// negatives witness, not a categorical proof over all byte streams.
 //
 // DETS header layout (dets_v9.erl:474-476):
 //   bytes[0..4]  -- FreeList pointer (varies per file)

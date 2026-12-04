@@ -33,7 +33,7 @@
 //! it writes the terminal `?CLOSED` status directly: bytes returned by
 //! [`encode_halt_log`] are identical to what OTP leaves behind after a
 //! clean `disk_log:close/1`. That completion guarantee covers the
-//! in-memory buffer only -- [`write_halt_log`]'s single
+//! in-memory buffer only: [`write_halt_log`]'s single
 //! `std::fs::write` is not atomic, and an I/O failure mid-write can
 //! leave a truncated file at `path` (whose readers then see whatever
 //! prefix reached disk, per OTP's opened/truncated-file semantics).
@@ -144,8 +144,16 @@ where
 ///
 /// Thin I/O wrapper over [`encode_halt_log`]; the framing is identical.
 /// Any pre-existing file at `path` is truncated and replaced, matching
-/// the `{repair, truncate}` posture `ets:tab2file/1` opens a fresh log
-/// with.
+/// the `{repair, truncate}` posture `ets:tab2file/2,3` opens a fresh
+/// log with.
+///
+/// # Filesystem caveat
+///
+/// The write is a single truncating `std::fs::write`, not an atomic
+/// publication: an I/O failure mid-write can leave a truncated file
+/// whose 8-byte header already carries the terminal `?CLOSED` status.
+/// Readers recover per OTP's opened/truncated-file semantics; callers
+/// that need all-or-nothing publication stage the bytes themselves.
 pub fn write_halt_log<P, I, B>(path: P, items: I) -> io::Result<()>
 where
     P: AsRef<Path>,

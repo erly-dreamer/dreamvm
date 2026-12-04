@@ -18,7 +18,7 @@
 //!
 //! // A synthetic minimal header: a 312-byte header with m = next = 0
 //! // (no allocated slots or objects), a zeroed segment-array region,
-//! // and a 4-byte trailer. This is a sequential-scan control -- strict
+//! // and a 4-byte trailer. This is a sequential-scan control: strict
 //! // parse and iteration accept it, but indexed lookup additionally
 //! // needs the real hash geometry (m / next / n) of a file written by
 //! // dets:open_file/2 or mnesia.
@@ -83,8 +83,9 @@
 //!   each DETS object and adapts those terms to the canonical OTP
 //!   portable hash used by indexed lookup. The [`erly_etf::Term`]
 //!   values yielded by iteration come from this crate.
-//! - `erly-disk-log` - the sibling format for mnesia `.DCL`
-//!   transaction-log files, which use `disk_log` rather than DETS.
+//! - `crate::disk_log` (feature-gated) - the sibling format for
+//!   mnesia `.DCL` transaction-log files, which use `disk_log`
+//!   rather than DETS.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -98,7 +99,7 @@
 //!
 //! v9 only. Earlier versions (v8, v7) are pre-R10B and are not
 //! parsed. Mnesia `.DCL` transaction logs use a different on-disk
-//! format and live in `erly-disk-log`.
+//! format and are read by `crate::disk_log`.
 
 mod error;
 mod file;

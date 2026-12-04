@@ -3,7 +3,7 @@
 // `ets::probe` checks bytes[0..4] == [0x01, 0x02, 0x03, 0x04] (?LOGMAGIC
 // from disk_log.hrl:47). ETS snapshots are disk_log halt-logs; the magic
 // is shared. Both `disk_log::probe` and this probe return true for ETS
-// snapshot bytes -- the shared-magic case is documented and intentional.
+// snapshot bytes; the shared-magic case is documented and intentional.
 
 use erly_storage::ets::probe;
 
