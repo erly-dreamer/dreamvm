@@ -950,7 +950,7 @@ fn dbgb_register_value_past_max_reg_is_rejected() {
     use erly_beam::{BeamVarValue, decode_dbgb_chunk};
 
     // OTP bounds x/y register operands at MAX_REG (1024,
-    // beam_load.h); the structural executable reader applies the same
+    // erl_vm.h); the structural executable reader applies the same
     // bound, so the standalone materializer must too. X(1024) is
     // rejected; X(1023) at the boundary decodes.
     let over = dbgb_var_mapping_payload(&[0x11, 0x8B, 0x00]);
@@ -966,43 +966,126 @@ fn dbgb_register_value_past_max_reg_is_rejected() {
 }
 
 #[test]
-fn dbgb_skip_operand_consumes_float_fp_and_alloc_extents() {
+fn dbgb_skip_operand_consumes_fp_register_extent() {
     use erly_beam::{BeamFrameSize, decode_dbgb_chunk};
 
-    // A forward-compatible entry kind (3) carrying one operand of every
-    // extension shape the structural reader walks: a z=0 legacy float
-    // (8-byte payload), a z=2 floating-point register (nested u), and a
-    // z=3 allocation list (pair count + kind/value pairs), plus a plain
-    // trailing operand. Skipping must consume each complete extent so
-    // the trailing operand terminates the stream cleanly.
+    // A forward-compatible entry kind (3) carrying one z=2
+    // floating-point register operand (nested-u index). The next record
+    // is a required frame record, so a skip that consumes the wrong
+    // extent cannot still parse the chunk.
     let mut payload = Vec::new();
     payload.extend_from_slice(&1u32.to_be_bytes()); // version = 1
-    payload.extend_from_slice(&1u32.to_be_bytes()); // count = 1 frame
-    payload.extend_from_slice(&4u32.to_be_bytes()); // total_num_terms = 4
+    payload.extend_from_slice(&2u32.to_be_bytes()); // count = 2 frames
+    payload.extend_from_slice(&1u32.to_be_bytes()); // total_num_terms = 1
 
     // Frame record: opcode 4, entry_type 0, frame size = none (atom 0).
     payload.extend_from_slice(&[4, 0x00, 0x02]);
-
-    // Forward-compat record: opcode 4, entry_type 3, 4 operands via list.
-    payload.extend_from_slice(&[4, 0x30, 0x17, 0x40]);
-
-    // Operand 1: z=0 float -- marker 0x07 + 8 IEEE-754 bytes of 1.5.
-    payload.push(0x07);
-    payload.extend_from_slice(&1.5f64.to_be_bytes());
-    // Operand 2: z=2 fp register -- marker 0x27 + nested u index 0.
+    // Forward-compat record: opcode 4, entry_type 3, one operand (list).
+    payload.extend_from_slice(&[4, 0x30, 0x17, 0x10]);
+    // z=2 fp register: marker + nested u index 0.
     payload.extend_from_slice(&[0x27, 0x00]);
-    // Operand 3: z=3 alloc list -- marker 0x37, count 1, (words, 5).
-    payload.extend_from_slice(&[0x37, 0x10, 0x00, 0x50]);
-    // Operand 4: plain u 0.
-    payload.push(0x00);
+    // Required closing frame record.
+    payload.extend_from_slice(&[4, 0x00, 0x02]);
 
     let decoded = decode_dbgb_chunk(&payload, &[], &[])
-        .expect("complete extents skip cleanly")
+        .expect("fp-register extent skips cleanly")
         .expect("non-empty DbgB items");
-    assert_eq!(decoded.items.len(), 1);
-    assert_eq!(decoded.items[0].frame_size, BeamFrameSize::None);
-    assert!(decoded.items[0].vars.is_empty());
-    assert!(decoded.items[0].calls.is_empty());
+    assert_eq!(decoded.items.len(), 2);
+    assert!(
+        decoded
+            .items
+            .iter()
+            .all(|item| item.frame_size == BeamFrameSize::None)
+    );
+}
+
+#[test]
+fn dbgb_skip_operand_consumes_alloc_list_extent() {
+    use erly_beam::{BeamFrameSize, decode_dbgb_chunk};
+
+    // Same shape with a z=3 allocation list operand: nested-u pair
+    // count, then that many (kind, count) nested-u pairs, followed by a
+    // required frame record.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_be_bytes()); // version = 1
+    payload.extend_from_slice(&2u32.to_be_bytes()); // count = 2 frames
+    payload.extend_from_slice(&1u32.to_be_bytes()); // total_num_terms = 1
+
+    payload.extend_from_slice(&[4, 0x00, 0x02]);
+    payload.extend_from_slice(&[4, 0x30, 0x17, 0x10]);
+    // z=3 alloc list: marker, pair count 1, (words=0, 5).
+    payload.extend_from_slice(&[0x37, 0x10, 0x00, 0x50]);
+    payload.extend_from_slice(&[4, 0x00, 0x02]);
+
+    let decoded = decode_dbgb_chunk(&payload, &[], &[])
+        .expect("allocation-list extent skips cleanly")
+        .expect("non-empty DbgB items");
+    assert_eq!(decoded.items.len(), 2);
+    assert!(
+        decoded
+            .items
+            .iter()
+            .all(|item| item.frame_size == BeamFrameSize::None)
+    );
+}
+
+#[test]
+fn dbgb_skip_operand_rejects_legacy_float() {
+    use erly_beam::decode_dbgb_chunk;
+
+    // The z=0 legacy IEEE-754 float form is superseded; OTP's reader
+    // rejects it outright ("superseded in OTP R16B") rather than
+    // skipping a payload, so the forward-compat skip must too.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_be_bytes()); // version = 1
+    payload.extend_from_slice(&2u32.to_be_bytes()); // count = 2 frames
+    payload.extend_from_slice(&1u32.to_be_bytes()); // total_num_terms = 1
+
+    payload.extend_from_slice(&[4, 0x00, 0x02]);
+    payload.extend_from_slice(&[4, 0x30, 0x17, 0x10]);
+    payload.push(0x07); // z=0 float marker
+    payload.extend_from_slice(&1.5f64.to_be_bytes());
+    payload.extend_from_slice(&[4, 0x00, 0x02]);
+
+    assert!(matches!(
+        decode_dbgb_chunk(&payload, &[], &[]),
+        Err(erly_beam::DebugInfoChunkError::Malformed(_))
+    ));
+}
+
+#[test]
+fn dbgb_typed_register_above_max_reg_is_admitted() {
+    use erly_beam::{BeamVarValue, decode_dbgb_chunk};
+
+    // The structural executable reader and OTP's loader admit
+    // typed-register operands past the signed word, so the materializer
+    // admits them too: z=5 typed X(1024) with type index zero (no Type
+    // table context) and typed X(2^31), the first value above i32::MAX,
+    // both materialize. The plain register branch keeps the MAX_REG
+    // bound (see dbgb_register_value_past_max_reg_is_rejected).
+    let payload = dbgb_var_mapping_payload(&[0x11, 0x57, 0x8B, 0x00, 0x00]);
+    let decoded = decode_dbgb_chunk(&payload, &[], &[])
+        .expect("typed X(1024) is admitted")
+        .expect("items");
+    assert_eq!(decoded.items[0].vars[0].value, BeamVarValue::X(1024));
+
+    // X(2^31): 4-byte payload [0x80, 0, 0, 0], first byte 0x5B.
+    let payload = dbgb_var_mapping_payload(&[0x11, 0x57, 0x5B, 0x80, 0x00, 0x00, 0x00, 0x00]);
+    let decoded = decode_dbgb_chunk(&payload, &[], &[])
+        .expect("typed X(2^31) is admitted")
+        .expect("items");
+    assert_eq!(
+        decoded.items[0].vars[0].value,
+        BeamVarValue::X(2_147_483_648)
+    );
+
+    // A magnitude past the u32 field cannot name a register: 5-byte
+    // payload 2^32 (first byte 0x7B = x-tag with a 5-byte magnitude).
+    let payload = dbgb_var_mapping_payload(&[0x11, 0x57, 0x7B, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    assert!(matches!(
+        decode_dbgb_chunk(&payload, &[], &[]),
+        Err(erly_beam::DebugInfoChunkError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -1074,5 +1157,33 @@ fn recs_recursive_nested_length_is_rejected() {
     assert!(
         error.detail.contains("recursive nested length"),
         "unexpected detail: {error:?}"
+    );
+}
+
+#[test]
+fn recs_field_total_is_checked_before_materialization() {
+    use erly_beam::{Atom, BeamError, decode_recs_chunk};
+
+    // The header declares zero total fields, but a record carries one
+    // field pair whose name is the nil atom. The cumulative-count gate
+    // must reject the record before materialization, so the count error
+    // surfaces (with the gate reverted, materialization would fail with
+    // the field-name error instead).
+    let atoms = [Atom::from_utf8(b"point").unwrap(), Atom::known("true")];
+    let mut data = Vec::new();
+    data.extend_from_slice(&0u32.to_be_bytes()); // version = 0
+    data.extend_from_slice(&1u32.to_be_bytes()); // record_count = 1
+    data.extend_from_slice(&0u32.to_be_bytes()); // total_field_count = 0
+    data.push(5); // record opcode 5
+    data.extend_from_slice(&[0x12, 0x22]); // name atom 1, exported atom 2
+    data.push(0x17); // z=1 field list
+    data.push(0x20); // list length 2 (one pair)
+    data.extend_from_slice(&[0x02, 0x00]); // nil-named field, no default
+    let Err(BeamError::RecsChunk(error)) = decode_recs_chunk(&data, &atoms, &[]) else {
+        panic!("expected a typed Recs error");
+    };
+    assert!(
+        error.detail.contains("field count"),
+        "expected the cumulative-count error, got {error:?}"
     );
 }

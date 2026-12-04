@@ -68,7 +68,7 @@ pub struct Local {
 /// array `[primary-source | Fnames]` (see `beam_disasm`'s
 /// `array:from_list([Source] ++ Fnames)`). Index 0 is the module's own
 /// source file. The `Line` chunk carries no name for it; consumers
-/// derive it from module metadata -- commonly the `CInf` chunk's
+/// derive it from module metadata, commonly the `CInf` chunk's
 /// `source` compile-info key, while OTP's loader falls back to a name
 /// built from the module atom (`<module>.erl`,
 /// `erts/emulator/beam/beam_file.c`). Indices 1.. name the extra files
@@ -305,15 +305,15 @@ const TAG_A: u8 = 2;
 
 /// Decode a BEAM tagged value from `data` starting at byte offset `pos`.
 ///
-/// Returns `(tag, value, next_pos)` on success, or `None` on:
-/// - Truncation (not enough bytes).
-/// - Values that don't fit in `u64` (huge-form requesting > 8 bytes).
-///
-/// Note: the general `encode/2` in `beam_asm.erl` supports negative integers
-/// (encoding them with a sign bit in the value bytes), but line tables use
-/// fname indices and line numbers, which are always non-negative. No sign-bit
-/// check is performed here; callers that need non-negative values validate
-/// after decoding (e.g. the `tag_a(0)` sentinel check in `decode_line`).
+/// Returns `(tag, value, payload_width, next_pos)` on success, or `None`
+/// on truncation and on huge-form values that cannot fit `u64`.
+/// `payload_width` is the declared byte width of the N-byte magnitude
+/// form (2..=8); the shorter forms always carry non-negative values and
+/// report width `0`. OTP sign-extends an N-byte `tag_i` payload to the
+/// declared width (`beam_file.c` `beamreader_read_tagged`), so a value
+/// at or above `2^(8 * payload_width - 1)` is a negative integer;
+/// callers read line values with that domain check while file indices
+/// stay unsigned.
 ///
 /// Encoding forms (from `encode/2` in `beam_asm.erl`):
 ///
@@ -324,23 +324,23 @@ const TAG_A: u8 = 2;
 ///                         second = N & 0xFF.
 /// N >= 0x800:    N-byte form (Num in [2, 8]):
 ///                first = ((Num-2) << 5) | tag | 0x18.  (bit3=1, bit4=1)
-///                then Num bytes of big-endian unsigned value.
+///                then Num bytes of big-endian two's-complement value.
 /// Huge (Num > 8): first = 0xF8 | tag.  Reject.
 /// ```
-fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
+fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize, usize)> {
     let b = *data.get(pos)?;
     let tag = b & 0x07;
 
     if b & 0x08 == 0 {
         // 1-byte form: N in bits 7-4.
         let value = (b >> 4) as u64;
-        Some((tag, value, pos + 1))
+        Some((tag, value, 0, pos + 1))
     } else if b & 0x10 == 0 {
         // 2-byte form: top 3 bits of N are in bits 7-5 of first byte.
         // N = ((b >> 5) << 8) | next_byte.
         let next = *data.get(pos + 1)? as u64;
         let value = (((b >> 5) as u64) << 8) | next;
-        Some((tag, value, pos + 2))
+        Some((tag, value, 0, pos + 2))
     } else if b & 0xF8 == 0xF8 {
         // Huge form: 0xF8 | tag. Values this large don't appear in line
         // tables; reject so callers get a clean error.
@@ -362,7 +362,7 @@ fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize)> {
         for &byte in &data[pos + 1..end] {
             value = value.checked_shl(8)?.checked_add(byte as u64)?;
         }
-        Some((tag, value, end))
+        Some((tag, value, num, end))
     }
 }
 
@@ -447,7 +447,7 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
 
     let mut items_read = 0usize;
     while items_read < num_lines {
-        let (tag, value, next_pos) =
+        let (tag, value, payload_width, next_pos) =
             decode_beam_tag_value(data, pos).ok_or_else(|| BeamError::UnexpectedTermShape {
                 chunk: *b"Line",
                 detail: format!(
@@ -485,6 +485,21 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
                 continue;
             }
             TAG_I => {
+                // OTP sign-extends a multi-byte tag_i payload to its
+                // declared width and rejects negative line values
+                // (`beam_file.c` parse_line_chunk); a two-byte payload
+                // of 0xFFFF is -1 there, not 65535.
+                if payload_width > 0 {
+                    let sign_bit = 1u64 << (payload_width * 8 - 1);
+                    if value >= sign_bit {
+                        return Err(BeamError::UnexpectedTermShape {
+                            chunk: *b"Line",
+                            detail: format!(
+                                "Line stream: {payload_width}-byte tag_i payload at offset {pos} is negative ({value})"
+                            ),
+                        });
+                    }
+                }
                 if value > u32::MAX as u64 {
                     return Err(BeamError::UnexpectedTermShape {
                         chunk: *b"Line",

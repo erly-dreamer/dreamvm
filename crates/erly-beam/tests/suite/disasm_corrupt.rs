@@ -468,8 +468,8 @@ fn funt_shorter_than_count_word_is_typed_error() {
 
 #[test]
 fn funt_body_length_not_multiple_of_24_is_typed_error() {
-    // FunT with count=1 but body of 23 bytes (not 1*24): the second
-    // guard in decode_funt (resolve.rs:51-54) catches this.
+    // FunT with a body that is not a multiple of the 24-byte entry
+    // stride (a partial trailing row): decode_funt rejects it.
     // Payload layout: 4-byte count word (=1) + 23 body bytes.
     let mut payload = Vec::new();
     payload.extend_from_slice(&1u32.to_be_bytes()); // Count = 1
@@ -478,7 +478,7 @@ fn funt_body_length_not_multiple_of_24_is_typed_error() {
     assert!(matches!(
         disasm_bytes(&bytes),
         Err(DisasmError::MalformedFunT {
-            what: "body length is not Count * 24 bytes"
+            what: "body length is not a multiple of the 24-byte entry stride"
         })
     ));
 }
@@ -781,7 +781,11 @@ fn executable_beam_with_funt(funt_payload: &[u8]) -> Vec<u8> {
     code.extend_from_slice(&0u32.to_be_bytes()); // InstructionSet
     code.extend_from_slice(&181u32.to_be_bytes()); // OpcodeMax
     code.extend_from_slice(&2u32.to_be_bytes()); // LabelCount
-    code.extend_from_slice(&0u32.to_be_bytes()); // FunctionCount
+    code.extend_from_slice(&1u32.to_be_bytes()); // FunctionCount
+    // Minimal body: {label,1}, {func_info,mymod,other,0}, {label,2}.
+    code.extend_from_slice(&[0x01, 0x10]);
+    code.extend_from_slice(&[0x02, 0x12, 0x22, 0x00]);
+    code.extend_from_slice(&[0x01, 0x20]);
     let mut empty_index = Vec::new();
     empty_index.extend_from_slice(&0u32.to_be_bytes());
 
@@ -801,31 +805,164 @@ fn executable_beam_with_funt(funt_payload: &[u8]) -> Vec<u8> {
     beam
 }
 
+/// One 24-byte lambda row: [NameIdx, Arity, Label, Index, NumFree, OldUniq].
+fn funt_row(name: u32) -> Vec<u8> {
+    let mut row = Vec::new();
+    for word in [name, 0, 1, 0, 0, 0] {
+        row.extend_from_slice(&word.to_be_bytes());
+    }
+    row
+}
+
 #[test]
-fn executable_funt_zero_name_index_is_rejected_structurally() {
+fn executable_funt_accepts_complete_rows_beyond_the_count() {
     use erly_beam::disasm::validate_executable_structure;
 
-    // One 24-byte lambda row: [NameIdx, Arity, Label, Index, NumFree, OldUniq].
-    // Name index 0 is the reserved nil slot; the resolve pass's atom
-    // lookup rejects it, so the structural gate must reject it too --
-    // not defer the failure to a later phase.
+    // The executable gate resolves the declared rows and rejects a
+    // partial tail, while complete unused rows are tolerated (ERTS
+    // accepts rows its reader never walks).
     let mut funt = Vec::new();
-    funt.extend_from_slice(&1u32.to_be_bytes());
-    for word in [0u32, 0, 1, 0, 0, 0] {
-        funt.extend_from_slice(&word.to_be_bytes());
-    }
+    funt.extend_from_slice(&1u32.to_be_bytes()); // declared count = 1
+    funt.extend_from_slice(&funt_row(1));
+    funt.extend_from_slice(&funt_row(2)); // complete unused row
+    let bytes = executable_beam_with_funt(&funt);
+    let beam = ParsedBeam::parse(&bytes).expect("parses");
+    validate_executable_structure(&beam, &[]).expect("complete extra rows validate");
+}
+
+#[test]
+fn executable_funt_partial_tail_is_rejected() {
+    use erly_beam::disasm::validate_executable_structure;
+
+    let mut funt = Vec::new();
+    funt.extend_from_slice(&1u32.to_be_bytes()); // declared count = 1
+    funt.extend_from_slice(&funt_row(1));
+    funt.extend_from_slice(&[0xDE, 0xAD, 0xBE]); // partial trailing row
     let bytes = executable_beam_with_funt(&funt);
     let beam = ParsedBeam::parse(&bytes).expect("parses");
     let error = validate_executable_structure(&beam, &[])
-        .expect_err("name index 0 must fail structural validation");
+        .expect_err("a partial trailing row must fail structural validation");
     assert!(
         matches!(error, DisasmError::MalformedFunT { .. }),
         "{error:?}"
     );
+}
 
-    // The same row naming atom 1 validates cleanly.
-    funt[4..8].copy_from_slice(&1u32.to_be_bytes());
-    let bytes = executable_beam_with_funt(&funt);
+#[test]
+fn tooling_funt_walks_every_complete_row() {
+    use erly_beam::disasm::disassemble;
+    use erly_beam::{Chunk, encode_chunks};
+
+    // Tooling resolution mirrors `beam_disasm_lambdas`: the declared
+    // count word is unread and every complete 24-byte row resolves, so
+    // two rows behind a count of one yield two lambdas.
+    let mut funt = Vec::new();
+    funt.extend_from_slice(&1u32.to_be_bytes()); // declared count = 1
+    funt.extend_from_slice(&funt_row(1));
+    funt.extend_from_slice(&funt_row(2));
+
+    let mut atu8 = Vec::new();
+    atu8.extend_from_slice(&2u32.to_be_bytes());
+    for name in ["mymod", "other"] {
+        atu8.push(name.len() as u8);
+        atu8.extend_from_slice(name.as_bytes());
+    }
+    // Minimal Code: 20-byte header, {label,1}, {func_info,...},
+    // {label,2}.
+    let mut code = Vec::new();
+    code.extend_from_slice(&16u32.to_be_bytes());
+    code.extend_from_slice(&0u32.to_be_bytes());
+    code.extend_from_slice(&181u32.to_be_bytes());
+    code.extend_from_slice(&2u32.to_be_bytes());
+    code.extend_from_slice(&1u32.to_be_bytes());
+    code.extend_from_slice(&[0x01, 0x10]); // {label,1}
+    code.extend_from_slice(&[0x02, 0x12, 0x22, 0x00]); // {func_info,a1,a2,0}
+    code.extend_from_slice(&[0x01, 0x20]); // {label,2}
+
+    let mut chunks = vec![
+        Chunk {
+            id: *b"AtU8",
+            data: atu8,
+        },
+        Chunk {
+            id: *b"Code",
+            data: code,
+        },
+        Chunk {
+            id: *b"ExpT",
+            data: vec![0, 0, 0, 0],
+        },
+        Chunk {
+            id: *b"ImpT",
+            data: vec![0, 0, 0, 0],
+        },
+        Chunk {
+            id: *b"StrT",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"FunT",
+            data: funt.clone(),
+        },
+    ];
+    let bytes = encode_chunks(&chunks).expect("tooling beam encodes");
     let beam = ParsedBeam::parse(&bytes).expect("parses");
-    validate_executable_structure(&beam, &[]).expect("name index 1 validates");
+    let disassembly = disassemble(&beam).expect("disassembles");
+    assert_eq!(disassembly.lambdas.len(), 2, "every complete row resolves");
+    assert_eq!(disassembly.lambdas[0].old_index, 0);
+    assert_eq!(disassembly.lambdas[1].old_index, 1);
+
+    // A partial trailing row is a malformed table for tooling too.
+    funt.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+    for chunk in chunks.iter_mut() {
+        if chunk.id == *b"FunT" {
+            chunk.data = funt.clone();
+        }
+    }
+    let bytes = encode_chunks(&chunks).expect("tooling beam encodes");
+    let beam = ParsedBeam::parse(&bytes).expect("parses");
+    let error = disassemble(&beam).expect_err("a partial tail is malformed for tooling");
+    assert!(
+        matches!(error, DisasmError::MalformedFunT { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn executable_funt_resolves_only_declared_rows() {
+    use erly_beam::disasm::{
+        ExecutableTables, disassemble_executable, validate_executable_structure,
+    };
+
+    // The executable structural gate validates the declared rows, and
+    // executable resolution must read only those rows too: a complete
+    // extra row naming an out-of-range atom stays unread, matching
+    // beam_file.c, which walks exactly the declared count. Resolving
+    // every complete row here would surface AtomIndexOutOfRange.
+    let mut funt = Vec::new();
+    funt.extend_from_slice(&1u32.to_be_bytes()); // declared count = 1
+    funt.extend_from_slice(&funt_row(1));
+    funt.extend_from_slice(&funt_row(3)); // extra row, atom 3 of 2
+    let bytes = executable_beam_with_funt(&funt);
+    let beam = ParsedBeam::parse_executable(&bytes).expect("executable index");
+    validate_executable_structure(&beam, &[]).expect("declared rows validate");
+
+    let imports = beam.imports().expect("selected imports");
+    let literals = beam
+        .literals()
+        .transpose()
+        .expect("selected literals")
+        .unwrap_or_default();
+    let lines = beam.lines().transpose().expect("selected lines");
+    let disassembly = disassemble_executable(
+        &beam,
+        ExecutableTables {
+            imports: &imports,
+            literals: &literals,
+            lines: lines.as_ref(),
+        },
+    )
+    .expect("unread rows cannot fail executable resolution");
+    assert_eq!(disassembly.lambdas.len(), 1);
+    assert_eq!(disassembly.lambdas[0].old_index, 0);
 }

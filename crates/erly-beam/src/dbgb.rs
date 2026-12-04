@@ -5,7 +5,7 @@
 //! - Three big-endian `u32` header words: `version` (`1`; other versions return
 //!   `Ok(None)` per OTP convention), `count` (number of frame-size records,
 //!   i.e. debug items), and `total_num_terms` (total extra operands across
-//!   the non-frame records -- each non-frame record's operand count is
+//!   the non-frame records: each non-frame record's operand count is
 //!   subtracted from it, while each frame record subtracts one from
 //!   `count`).
 //! - A stream of compact-encoded `call/2` (opcode `4`) entries:
@@ -529,9 +529,6 @@ impl<'a> Cursor<'a> {
         if (b & 0x18) == 0x18 && (b >> 5) == 7 {
             return Err(DebugInfoChunkError::IntegerOutOfRange(start + 12));
         }
-        if (b & 0x18) == 0x18 && (b >> 5) == 7 {
-            return Err(DebugInfoChunkError::IntegerOutOfRange(start + 12));
-        }
         self.decode_u_magnitude(b)
     }
 
@@ -645,7 +642,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Maximum register index OTP's loader admits (`MAX_REG`,
-    /// `erts/emulator/beam/beam_load.h`); the structural executable reader
+    /// `erts/emulator/beam/erl_vm.h`); the structural executable reader
     /// applies the same bound.
     const MAX_REG: u64 = 1024;
 
@@ -703,9 +700,12 @@ impl<'a> Cursor<'a> {
                     let inner_b = self.next_byte()?;
                     let inner_tag = inner_b & 0b111;
                     let reg = self.decode_u_magnitude(inner_b)?;
-                    if reg >= Self::MAX_REG {
-                        return Err(DebugInfoChunkError::Malformed(inner_start + 12));
-                    }
+                    // The structural reader and OTP's loader admit
+                    // typed-register values past the signed word; the
+                    // field carries `u32`, so only a wider magnitude is
+                    // rejected here.
+                    let reg = u32::try_from(reg)
+                        .map_err(|_| DebugInfoChunkError::Malformed(inner_start + 12))?;
                     // The type index names an entry in the module's `Type`
                     // chunk, which this standalone decoder does not receive
                     // (no `Type` table is passed in), so it is consumed and
@@ -713,8 +713,8 @@ impl<'a> Cursor<'a> {
                     // validates it against the table before materialization.
                     let _type_idx = self.decode_nested_u()?;
                     match inner_tag {
-                        3 => Ok(BeamVarValue::X(reg as u32)),
-                        4 => Ok(BeamVarValue::Y(reg as u32)),
+                        3 => Ok(BeamVarValue::X(reg)),
+                        4 => Ok(BeamVarValue::Y(reg)),
                         _ => Err(DebugInfoChunkError::UnexpectedTag {
                             tag: inner_tag,
                             offset: inner_start + 12,
@@ -829,11 +829,12 @@ impl<'a> Cursor<'a> {
     }
 
     /// Consume one operand of any tag without materializing it, walking
-    /// the same extents the structural debug reader does: `z=0` carries
-    /// an 8-byte float, `z=2` a nested unsigned register index, `z=3` a
-    /// count of kind/value pairs, `z=1` an argument list, `z=4` a nested
-    /// unsigned literal index, and `z=5` an inner register operand
-    /// followed by a nested unsigned type index.
+    /// the same extents the structural debug reader does: `z=2` a nested
+    /// unsigned register index, `z=3` a count of kind/value pairs, `z=1`
+    /// an argument list, `z=4` a nested unsigned literal index, and
+    /// `z=5` an inner register operand followed by a nested unsigned
+    /// type index. The legacy `z=0` float form is rejected, as OTP
+    /// rejects it outright.
     fn skip_operand(&mut self) -> Result<(), DebugInfoChunkError> {
         let mut pending: usize = 1;
         let mut trailing_nested_u: Vec<usize> = Vec::new();
@@ -847,9 +848,11 @@ impl<'a> Cursor<'a> {
                         let _ = self.read_magnitude(b)?;
                     }
                     7 => match b >> 4 {
+                        // z=0 (legacy IEEE-754 float) is superseded and
+                        // rejected by OTP's reader; there is no valid
+                        // extent to skip.
                         0 => {
-                            // z=0: legacy IEEE-754 float payload.
-                            let _ = self.take(8)?;
+                            return Err(DebugInfoChunkError::Malformed(self.pos + 12));
                         }
                         1 => {
                             let count = usize::try_from(self.decode_nested_u()?)
@@ -863,7 +866,7 @@ impl<'a> Cursor<'a> {
                             let _ = self.decode_nested_u()?;
                         }
                         3 => {
-                            // z=3: allocation list -- a nested-u pair count,
+                            // z=3: allocation list, a nested-u pair count,
                             // then that many (kind, count) nested-u pairs.
                             let count = usize::try_from(self.decode_nested_u()?)
                                 .map_err(|_| DebugInfoChunkError::Malformed(self.pos + 12))?;
@@ -876,7 +879,7 @@ impl<'a> Cursor<'a> {
                             let _ = self.decode_nested_u()?;
                         }
                         5 => {
-                            // z=5: type-annotated register -- the inner
+                            // z=5: type-annotated register, the inner
                             // register operand, then a nested-u type index
                             // consumed after the pending operand run.
                             trailing_nested_u.push(pending);

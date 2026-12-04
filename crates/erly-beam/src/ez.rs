@@ -65,12 +65,10 @@ impl std::error::Error for EzError {
 /// Split a code-path entry at its first `.ez` archive component.
 ///
 /// Returns `(archive_path, in_archive_prefix)`, where `in_archive_prefix` is
-/// empty when `path` names the `.ez` archive directly. Components that are
-/// not valid Unicode are converted with [`OsStr::to_string_lossy`], so the
-/// returned prefix cannot match an archive entry whose name carried the
-/// original bytes.
-///
-/// [`OsStr::to_string_lossy`]: std::ffi::OsStr::to_string_lossy
+/// empty when `path` names the `.ez` archive directly. Archive-internal
+/// names are UTF-8, so a path whose components after the archive are not
+/// valid Unicode has no in-archive name and the split fails (`None`)
+/// rather than aliasing lossy replacement characters onto a real entry.
 #[must_use]
 pub fn archive_split(path: &Path) -> Option<(PathBuf, String)> {
     let mut components = path.components();
@@ -82,10 +80,11 @@ pub fn archive_split(path: &Path) -> Option<(PathBuf, String)> {
         .collect();
     let mut suffix = String::new();
     for component in components {
+        let part = component.as_os_str().to_str()?;
         if !suffix.is_empty() {
             suffix.push('/');
         }
-        suffix.push_str(&component.as_os_str().to_string_lossy());
+        suffix.push_str(part);
     }
     Some((archive, suffix))
 }
@@ -117,10 +116,11 @@ pub fn read_archive_entry_bounded(
         });
     }
 
-    let initial_capacity = usize::try_from(declared_size).map_err(|_| EzError::EntryTooLarge {
-        size: declared_size,
-        limit,
-    })?;
+    // The limit guard above already rejected values past `limit`; a
+    // failed conversion here means the size cannot be buffered on this
+    // platform's `usize`, which is an allocation-representability
+    // condition, not evidence that the configured limit was exceeded.
+    let initial_capacity = usize::try_from(declared_size).map_err(|_| EzError::Allocation)?;
     let limit_usize = usize::try_from(limit).map_err(|_| EzError::Allocation)?;
     let mut bytes = Vec::new();
     bytes
@@ -330,6 +330,25 @@ mod tests {
             top_level_ebin_entry(&zip, "loose.beam"),
             None,
             "an entry with no top-level directory must not match"
+        );
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn archive_split_fails_on_non_unicode_inner_components() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // A path whose components after the archive carry invalid UTF-8
+        // has no in-archive name: the split must fail rather than alias
+        // a lossy replacement-character string onto a real ZIP entry.
+        let path = Path::new("/lib").join("app-1.0.ez");
+        let path = path.join(Path::new(OsStr::from_bytes(b"app-1.0/ebin/bad\xFFname")));
+        assert_eq!(archive_split(&path), None);
+        // The archive component itself may still split cleanly.
+        assert_eq!(
+            archive_split(Path::new("/lib/app-1.0.ez")),
+            Some((PathBuf::from("/lib/app-1.0.ez"), String::new()))
         );
     }
 

@@ -226,7 +226,9 @@ fn disassemble_inner(
         &owned_imports
     };
     let strt = beam.chunk(b"StrT").map(|c| c.data).unwrap_or(&[]);
-    let lambdas = resolve::decode_funt(beam, &module)?;
+    // Tooling resolution walks every complete FunT row; executable
+    // resolution reads only the declared row count (`beam_file.c`).
+    let lambdas = resolve::decode_funt(beam, &module, tables.is_some())?;
     let owned_lines;
     let lines = if let Some(tables) = &tables {
         tables.lines

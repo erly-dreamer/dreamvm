@@ -63,9 +63,8 @@ use std::sync::OnceLock;
 
 use crate::ParsedBeam;
 use erly_etf::Term;
-// `CompanionBeam::module` is an `Atom`, so a caller asserting against a
-// peer's `code:which/1` result can name it without a direct
-// `erly-symbols` dependency.
+// `CompanionBeam::module` is an `Atom`; re-exported so callers can
+// name and compare it without a direct `erly-symbols` dependency.
 pub use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -99,8 +98,7 @@ pub struct CompanionBeam {
     pub otp_major: u32,
     /// Module name encoded in the `.beam` (always `erly_companion`).
     /// Pass it as the module argument to `code:load_binary/3` when
-    /// installing the blob, and to `code:which/1` afterwards to verify
-    /// the load took (`non_existing` means the module is not loaded).
+    /// installing the blob; a `{module, Mod}` result verifies the load.
     pub module: Atom,
     /// The companion's protocol version, parsed from the `.beam`'s `vsn`
     /// attribute. Equal to [`COMPANION_PROTOCOL_VSN`] for every bundled

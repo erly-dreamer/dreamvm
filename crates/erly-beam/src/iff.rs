@@ -697,12 +697,12 @@ impl<'a> ParsedBeam<'a> {
     /// [`EncodeError::MandatoryChunkMissing`], or
     /// [`EncodeError::NonAsciiChunkId`] if the total form size or any
     /// individual chunk payload exceeds the 4 GiB `u32::MAX` IFF limit,
-    /// if any of the OTP-mandatory chunks (`Code`, `ExpT`, `ImpT`, `StrT`)
-    /// are absent, or if a chunk id is outside the printable ASCII range
-    /// the reader accepts. These conditions cannot arise for a
-    /// `ParsedBeam` obtained via `parse()` (which enforces them at parse
-    /// time), but may arise for `ParsedBeam` values constructed by other
-    /// means.
+    /// if any of the OTP-mandatory chunks (`Code`, `ExpT`, `ImpT`,
+    /// `StrT`) or an atom table (`AtU8` or `Atom`) is absent, or if a
+    /// chunk id is outside the printable ASCII range the reader
+    /// accepts. These conditions cannot arise for a `ParsedBeam`
+    /// obtained via `parse()` (which enforces them at parse time), but
+    /// may arise for `ParsedBeam` values constructed by other means.
     ///
     /// Round-trip property: `parse(bytes).encode()? == bytes` for any
     /// fixture whose original emitter zeroed the pad bytes (every
@@ -790,10 +790,11 @@ fn chunk_data_end(
 /// caller decodes and re-encodes ETF-bearing chunks through `erly-etf`), then
 /// re-emit with this function. Unchanged chunks round-trip verbatim.
 ///
-/// The same OTP-mandatory chunk gate (`Code`, `ExpT`, `ImpT`, `StrT`), the
-/// printable-ASCII chunk-id check, and the same 4 GiB overflow checks apply
-/// as [`ParsedBeam::encode`]; they surface as the same [`EncodeError`]
-/// variants. Modified files are not expected to byte-match the original.
+/// The same OTP-mandatory chunk gate (`Code`, `ExpT`, `ImpT`, `StrT` plus
+/// an `AtU8`/`Atom` atom table), the printable-ASCII chunk-id check, and
+/// the same 4 GiB overflow checks apply as [`ParsedBeam::encode`]; they
+/// surface as the same [`EncodeError`] variants. Modified files are not
+/// expected to byte-match the original.
 pub fn encode_chunks(chunks: &[Chunk]) -> Result<Vec<u8>, EncodeError> {
     encode_inner(chunks)
 }
@@ -820,13 +821,19 @@ fn encode_inner<C: BeamChunk>(chunks: &[C]) -> Result<Vec<u8>, EncodeError> {
     // Validate mandatory chunks before allocating anything. OTP
     // `beam_lib:mandatory_chunks/0` (`lib/stdlib/src/beam_lib.erl:1391-1392`)
     // names these four; a BEAM missing any of them is rejected on load.
-    // Note `beam_lib` does not list an atom chunk as mandatory, but every
-    // reader (including [`ParsedBeam::parse`]) requires an `AtU8`/`Atom`
-    // table, so an encoded image without one parses nowhere.
+    // An atom table is additionally mandatory: `beam_lib` fails with
+    // `missing_chunk "Atom"` (`lib/stdlib/src/beam_lib.erl:967-972`) and
+    // every reader, including [`ParsedBeam::parse`], requires one.
     for required in [b"Code", b"ExpT", b"ImpT", b"StrT"] {
         if !chunks.iter().any(|c| c.id() == *required) {
             return Err(EncodeError::MandatoryChunkMissing { id: *required });
         }
+    }
+    if !chunks
+        .iter()
+        .any(|c| c.id() == *b"AtU8" || c.id() == *b"Atom")
+    {
+        return Err(EncodeError::MandatoryChunkMissing { id: *b"AtU8" });
     }
 
     // Validate each chunk's payload fits in a u32 before doing any

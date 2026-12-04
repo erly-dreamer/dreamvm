@@ -1398,19 +1398,43 @@ fn cmp_bs_match(
     };
 
     let mut their_flat: Vec<Cmp> = Vec::new();
+    // Command shapes from `resolve_bs_match_commands`
+    // (beam_disasm.erl): each command is a tuple led by its tag atom
+    // with an exact arity. Checking both before flattening keeps two
+    // merged commands from comparing as one.
+    const COMMAND_ARITIES: &[(&str, usize)] = &[
+        ("ensure_at_least", 3),
+        ("ensure_exactly", 2),
+        ("integer", 6),
+        ("binary", 6),
+        ("=:=", 4),
+        ("skip", 2),
+        ("get_tail", 4),
+    ];
     for cmd in &cmds {
         let Term::Tuple(fields) = cmd else {
             return Err(format!("{where_}: bs_match command not a tuple: {cmd:?}"));
         };
-        // Each command is a nonempty tuple whose first field is the tag
-        // atom; validate that boundary before flattening so a malformed
-        // reference shape surfaces here rather than comparing as if it
-        // were operand bytes.
-        let Some(Term::Atom(_)) = fields.first() else {
+        let Some(Term::Atom(tag)) = fields.first() else {
             return Err(format!(
                 "{where_}: bs_match command without an atom tag: {cmd:?}"
             ));
         };
+        let Some(&arity) = COMMAND_ARITIES
+            .iter()
+            .find(|(name, _)| *name == tag.as_str())
+            .map(|(_, arity)| arity)
+        else {
+            return Err(format!(
+                "{where_}: unknown bs_match command tag {tag:?}: {cmd:?}"
+            ));
+        };
+        if fields.len() != arity {
+            return Err(format!(
+                "{where_}: bs_match command {tag:?} arity {} != {arity}: {cmd:?}",
+                fields.len()
+            ));
+        }
         for (i, field) in fields.iter().enumerate() {
             // field 0 is the command tag atom; the rest are operands.
             if i == 0 {

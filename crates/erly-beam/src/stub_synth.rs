@@ -338,30 +338,36 @@ pub fn stamp_spec_verified(
     verified: bool,
 ) -> Result<Vec<u8>, CompanionSynthError> {
     let parsed = ParsedBeam::parse(beam_bytes)?;
-    let mut pairs = match parsed.attributes() {
-        Some(res) => decode_attr_proplist(&res?)?,
-        None => Vec::new(),
-    };
-
-    pairs.retain(|entry| !is_attr_key(entry, "dreamvm_spec_verified"));
-    if verified {
-        pairs.push(make_attr_pair(
-            Atom::known("dreamvm_spec_verified"),
-            vec![Term::Atom(Atom::known("true"))],
-        ));
-    }
-
-    let encoded_attr = encode_with_prefix(&etf_proper_list(pairs));
     let mut chunks = parsed.to_chunks();
-    // Update every Attr occurrence: the tooling reader (first occurrence)
-    // and the executable index (final occurrence) then observe the same
-    // stamped value even on a malformed file that repeats the chunk.
+    // Update every Attr occurrence independently: each occurrence keeps
+    // its own attribute proplist (they may differ on a malformed file)
+    // with the marker applied, so both the tooling reader (first
+    // occurrence) and the executable index (final occurrence) observe
+    // their own attributes plus the stamped value.
     let mut saw_attr = false;
     for chunk in chunks.iter_mut().filter(|chunk| chunk.id == *b"Attr") {
-        chunk.data = encoded_attr.clone();
+        let term = erly_etf::decode_with_prefix(&chunk.data).map_err(|source| {
+            CompanionSynthError::InvalidBeam(BeamError::EtfDecode {
+                chunk: *b"Attr",
+                source,
+            })
+        })?;
+        let mut pairs = decode_attr_proplist(&term)?;
+        pairs.retain(|entry| !is_attr_key(entry, "dreamvm_spec_verified"));
+        if verified {
+            pairs.push(make_attr_pair(
+                Atom::known("dreamvm_spec_verified"),
+                vec![Term::Atom(Atom::known("true"))],
+            ));
+        }
+        chunk.data = encode_with_prefix(&etf_proper_list(pairs));
         saw_attr = true;
     }
     if !saw_attr && verified {
+        let encoded_attr = encode_with_prefix(&etf_proper_list(vec![make_attr_pair(
+            Atom::known("dreamvm_spec_verified"),
+            vec![Term::Atom(Atom::known("true"))],
+        )]));
         let insert_pos = chunks
             .iter()
             .position(|c| c.id == *b"CInf")
@@ -573,8 +579,14 @@ fn compute_deterministic_vsn(module: &Atom, exports: &[CompanionFnStub]) -> u128
     let mut hasher = Md5::new();
     hasher.update(module.as_str().as_bytes());
     hasher.update([0]);
+    // Frame each name with its byte length: raw concatenation is
+    // ambiguous because names may contain the `/` separator byte (e.g.
+    // `a`/65 followed by `b`/66 hashes like the single export `a/Ab`/66).
     for e in exports {
-        hasher.update(e.name.as_str().as_bytes());
+        let name = e.name.as_str().as_bytes();
+        let len = u64::try_from(name.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_be_bytes());
+        hasher.update(name);
         hasher.update([b'/', e.arity]);
     }
     let digest: [u8; 16] = hasher.finalize().into();

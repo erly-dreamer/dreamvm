@@ -1319,6 +1319,22 @@ mod tests {
     }
 
     #[test]
+    fn atom_index_above_u32_is_reported_in_full() {
+        // An ordinal past u32::MAX (2^32 + 5, five-byte magnitude) must
+        // reach the diagnostic untruncated; the old `index as u32` cast
+        // reported 5 instead.
+        let atoms = vec![Atom::from_str("only").unwrap()];
+        let bytes = [0x7A, 0x01, 0x00, 0x00, 0x00, 0x05]; // a-tag, 5-byte form
+        let mut c = cursor(&bytes, &atoms, &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::AtomIndexOutOfRange {
+                index: 4_294_967_301
+            })
+        ));
+    }
+
+    #[test]
     fn literal_index_out_of_range_is_typed_error() {
         let lits = vec![Term::Nil];
         let b0 = 0b0100_0_111; // z sub=4 literal

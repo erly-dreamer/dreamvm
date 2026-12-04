@@ -1759,8 +1759,8 @@ fn parse_line_leading_tag_i_is_source() {
 
 #[test]
 fn parse_line_value_exceeds_u32() {
-    // Hand-construct a 5-byte tag_i token whose value is 0xFFFFFFFFFF
-    // (exceeds u32::MAX). The decoder must reject rather than silently
+    // Hand-construct a 5-byte tag_i token whose value is 2^32 (positive,
+    // but past u32::MAX). The decoder must reject rather than silently
     // truncate via `as u32`.
     //
     // num_fnames=1 so tag_a(1) passes the bounds check and the test
@@ -1774,9 +1774,10 @@ fn parse_line_value_exceeds_u32() {
     // tag_a(1): wire fname index 1 is within range (1..=1).
     payload.extend(encode_tag_byte(2 /* tag_a */, 1));
     // Hand-built 5-byte tag_i token: first byte = ((5-2) << 5) | tag_i | 0x18
-    // = (3 << 5) | 1 | 0x18 = 0x60 | 0x19 = 0x79. Then 5 bytes of 0xFF.
+    // = (3 << 5) | 1 | 0x18 = 0x60 | 0x19 = 0x79. Payload 2^32: five
+    // bytes [0x01, 0, 0, 0, 0] (top bit clear, so it stays positive).
     payload.push(0x79);
-    payload.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
     // fname entry: "x.erl" (satisfies num_fnames=1; reached after stream).
     let name = b"x.erl";
     payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -1789,6 +1790,61 @@ fn parse_line_value_exceeds_u32() {
         matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
         "expected UnexpectedTermShape for tag_i value > u32::MAX, got {result:?}"
     );
+}
+
+#[test]
+fn parse_line_negative_long_tag_i_rejected() {
+    // OTP sign-extends a multi-byte tag_i payload to its declared width
+    // and rejects negative line values (beam_file.c parse_line_chunk):
+    // a two-byte payload [0xFF, 0xFF] is -1 there, not 65535, and
+    // [0x80, 0x00] is -32768, not 32768. An unsigned reader would admit
+    // both as ordinary line numbers.
+    let stream_with = |payload_bytes: &[u8]| -> Vec<u8> {
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+        payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+        payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+        payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+        payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+        // 2-byte payload tag_i: first byte = (0 << 5) | tag_i | 0x18.
+        payload.push(0x19);
+        payload.extend_from_slice(payload_bytes);
+        payload
+    };
+    for payload_bytes in [&[0xFF_u8, 0xFF][..], &[0x80, 0x00]] {
+        let beam = beam_with_line(&stream_with(payload_bytes));
+        let parsed = ParsedBeam::parse(&beam).expect("should parse");
+        let result = parsed.lines().expect("Line chunk should be present");
+        let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+            panic!("expected rejection of negative tag_i payload {payload_bytes:?}");
+        };
+        assert_eq!(&chunk, b"Line");
+        assert!(detail.contains("negative"), "got: {detail}");
+    }
+}
+
+#[test]
+fn parse_line_positive_long_tag_i_accepted() {
+    // A multi-byte payload with a clear sign bit stays a positive line
+    // number: two-byte payload [0x01, 0x86] is 390, and the existing
+    // three-byte form covers larger values.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    payload.push(0x19); // 2-byte payload tag_i
+    payload.extend_from_slice(&[0x01, 0x86]);
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let table = parsed
+        .lines()
+        .expect("Line chunk should be present")
+        .expect("Line chunk should decode");
+    assert_eq!(table.entries.len(), 1);
+    assert_eq!(table.entries[0].line, 390);
 }
 
 #[test]
@@ -2402,10 +2458,32 @@ fn dbgb_accessor_returns_none_for_empty_chunk() {
 
 #[test]
 fn stamp_spec_verified_updates_every_attr_occurrence() {
-    // The tooling reader (first Attr) and the executable index (final
-    // Attr) select different occurrences; stamping must update them all
-    // so both observe the same marker state.
-    let attr_payload = erly_etf::encode_with_prefix(&erly_etf::Term::Nil);
+    use erly_etf::{Term, decode_with_prefix};
+
+    // Each Attr occurrence keeps its own proplist: the tooling reader
+    // selects the first occurrence and the executable index the last,
+    // so stamping must apply the marker per occurrence instead of
+    // copying one chunk's attributes over the others. Every assertion
+    // compares the full decoded proplist, so a changed attribute value
+    // or a stale marker fails.
+    let atom = |name: &str| Term::Atom(erly_beam::Atom::known(name));
+    let one_value_list = |value: Term| Term::List {
+        elements: vec![value],
+        tail: Box::new(Term::Nil),
+    };
+    let pair = |key: &str, value: Term| Term::Tuple(vec![atom(key), one_value_list(value)]);
+    let attr = |pairs: &[(&str, i32)]| -> Vec<u8> {
+        let term = Term::List {
+            elements: pairs
+                .iter()
+                .map(|(key, value)| pair(key, Term::Integer(*value)))
+                .collect(),
+            tail: Box::new(Term::Nil),
+        };
+        erly_etf::encode_with_prefix(&term)
+    };
+    let attr_data = |data: &[u8]| decode_with_prefix(data).expect("Attr chunk decodes");
+
     let atu8 = build_atu8(&["mymod"]);
     let original = build_beam(&[
         (b"AtU8", &atu8),
@@ -2413,25 +2491,148 @@ fn stamp_spec_verified_updates_every_attr_occurrence() {
         (b"ExpT", &[]),
         (b"ImpT", &[]),
         (b"StrT", &[]),
-        (b"Attr", &attr_payload),
-        (b"Attr", &attr_payload),
+        (b"Attr", &attr(&[("keep_a", 1)])),
+        (
+            b"Attr",
+            &attr(&[("dreamvm_spec_verified", 7), ("keep_b", 2)]),
+        ),
     ]);
+
+    // Stamping: both occurrences gain the fresh true marker and keep
+    // their own attributes; the stale marker [7] in the last chunk is
+    // replaced, not kept or duplicated.
     let stamped = erly_beam::stamp_spec_verified(&original, true).expect("stamp succeeds");
     let parsed = ParsedBeam::parse(&stamped).expect("stamped image parses");
-    let attrs: Vec<_> = parsed
+    let attrs: Vec<Term> = parsed
         .chunks()
         .into_iter()
         .filter(|chunk| &chunk.id == b"Attr")
+        .map(|chunk| attr_data(chunk.data))
         .collect();
-    assert!(
-        attrs.len() >= 2,
-        "premise: the input carries duplicate Attr chunks"
+    assert_eq!(attrs.len(), 2, "premise: duplicate Attr chunks preserved");
+    let verified = || pair("dreamvm_spec_verified", atom("true"));
+    assert_eq!(
+        attrs[0],
+        Term::List {
+            elements: vec![pair("keep_a", Term::Integer(1)), verified()],
+            tail: Box::new(Term::Nil),
+        }
     );
-    for pair in attrs.windows(2) {
-        assert_eq!(
-            pair[0].data, pair[1].data,
-            "every Attr occurrence must carry the same stamped payload"
-        );
-    }
-    assert!(erly_beam::is_spec_verified(&stamped).expect("spec check"));
+    assert_eq!(
+        attrs[1],
+        Term::List {
+            elements: vec![pair("keep_b", Term::Integer(2)), verified()],
+            tail: Box::new(Term::Nil),
+        }
+    );
+
+    // Removal: the marker disappears from both occurrences while the
+    // distinct attributes and their exact values survive.
+    let unstamped = erly_beam::stamp_spec_verified(&stamped, false).expect("removal succeeds");
+    let parsed = ParsedBeam::parse(&unstamped).expect("unstamped image parses");
+    let attrs: Vec<Term> = parsed
+        .chunks()
+        .into_iter()
+        .filter(|chunk| &chunk.id == b"Attr")
+        .map(|chunk| attr_data(chunk.data))
+        .collect();
+    assert_eq!(attrs.len(), 2);
+    assert_eq!(
+        attrs[0],
+        Term::List {
+            elements: vec![pair("keep_a", Term::Integer(1))],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    assert_eq!(
+        attrs[1],
+        Term::List {
+            elements: vec![pair("keep_b", Term::Integer(2))],
+            tail: Box::new(Term::Nil),
+        }
+    );
+}
+
+#[test]
+fn encode_chunks_requires_an_atom_table() {
+    // beam_lib fails with missing_chunk "Atom" and every reader decodes
+    // an atom table, so the writer's gate rejects an image that has the
+    // four mandatory chunks but no AtU8/Atom table.
+    let chunks = vec![
+        Chunk {
+            id: *b"Code",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"ExpT",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"ImpT",
+            data: Vec::new(),
+        },
+        Chunk {
+            id: *b"StrT",
+            data: Vec::new(),
+        },
+    ];
+    let err = encode_chunks(&chunks).expect_err("an image without an atom table must be rejected");
+    assert!(
+        matches!(err, EncodeError::MandatoryChunkMissing { id } if &id == b"AtU8"),
+        "expected MandatoryChunkMissing {{ id: AtU8 }}, got: {err}"
+    );
+}
+
+#[test]
+fn deterministic_vsn_frames_export_names() {
+    use erly_etf::Term;
+
+    // Raw concatenation is ambiguous: exports `a/65` then `b/66` hash
+    // identically to the single export `a/Ab`/66 because `a` + '/' +
+    // 'A' reproduces the name `a/Ab`. Length-framing each name must
+    // separate them (both specs also carry the automatic module_info
+    // exports).
+    let spec_for = |exports: Vec<erly_beam::CompanionFnStub>| erly_beam::CompanionStubSpec {
+        module: erly_beam::Atom::known("vsn_collision_probe"),
+        exports,
+        vsn: None,
+        spec_verified: false,
+        extra_attributes: Vec::new(),
+    };
+    let stub = |name: &str, arity: u8| erly_beam::CompanionFnStub {
+        name: erly_beam::Atom::known(name),
+        arity,
+        drmt_spec: None,
+    };
+    let bytes_a =
+        erly_beam::synthesize_companion_stub(&spec_for(vec![stub("a", 65), stub("b", 66)]))
+            .expect("spec a synthesizes");
+    let bytes_b = erly_beam::synthesize_companion_stub(&spec_for(vec![stub("a/Ab", 66)]))
+        .expect("spec b synthesizes");
+    let vsn_for = |bytes: &[u8]| -> Term {
+        let parsed = ParsedBeam::parse(bytes).expect("stub parses");
+        let attrs = parsed
+            .attributes()
+            .expect("stub has an Attr chunk")
+            .expect("Attr decodes");
+        let Term::List { elements, tail } = &attrs else {
+            panic!("Attr is not a list: {attrs:?}");
+        };
+        assert!(matches!(**tail, Term::Nil));
+        elements
+            .iter()
+            .find_map(|entry| match entry {
+                Term::Tuple(fields) => match fields.as_slice() {
+                    [Term::Atom(key), value] if key.as_str() == "vsn" => Some(value.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("stub carries a vsn attribute")
+    };
+    assert_ne!(
+        vsn_for(&bytes_a),
+        vsn_for(&bytes_b),
+        "the collision pair must derive different versions"
+    );
 }

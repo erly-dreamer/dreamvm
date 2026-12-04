@@ -19,14 +19,22 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "erly_beam_stub_test_{prefix}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        // Create the directory exclusively: the derived name belongs to
+        // this process the moment create_dir succeeds, so a pre-existing
+        // directory (pid reuse debris) is never deleted, only skipped.
+        for _ in 0..100 {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "erly_beam_stub_test_{prefix}_{}_{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create temp dir {}: {err}", dir.display()),
+            }
+        }
+        panic!("could not create a unique temp dir for {prefix}");
     }
 }
 

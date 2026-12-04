@@ -20,16 +20,19 @@ pub enum BeamError {
     /// The leading `FOR1 / size / BEAM` IFF header was missing or
     /// did not match.
     InvalidMagic,
-    /// The form-size header named more bytes than the input
-    /// contained. The IFF form length is authoritative for this
-    /// parser: it bounds the form at the declared end and silently
-    /// ignores trailing bytes past it (some toolchains pad beyond the
-    /// declared form end). This variant is returned when the declared
-    /// size plus the 8-byte `FOR1`+size header exceeds `actual`, i.e.
-    /// the file is genuinely truncated. OTP `beam_lib` by contrast
-    /// binds the header size without using it and scans chunk
-    /// positions to end of file, so the declared-end bound is a local
-    /// admission policy, not a `beam_lib` behaviour.
+    /// The form-size header named a FORM length the input cannot
+    /// hold. The IFF form length is authoritative for this parser: it
+    /// bounds the form at the declared end and silently ignores
+    /// trailing bytes past it (some toolchains pad beyond the declared
+    /// form end). This variant is returned when the declared size plus
+    /// the 8-byte `FOR1`+size header exceeds `actual` (the file is
+    /// genuinely truncated), or when the declared size is not a valid
+    /// form length for the input at all (a complete 12-byte header
+    /// declaring zero bytes, or an executable FORM length outside the
+    /// representable range). OTP `beam_lib` by contrast binds the
+    /// header size without using it and scans chunk positions to end
+    /// of file, so the declared-end bound is a local admission policy,
+    /// not a `beam_lib` behaviour.
     BadFormSize {
         /// Bytes the form-size header named (excludes the FOR1+size
         /// pair itself per IFF convention).
@@ -97,10 +100,10 @@ pub enum BeamError {
         source: erly_etf::DecodeError,
     },
     /// `flate2` decompression of a compressed payload failed: the
-    /// `LitT` uncompressed-literal table (OTP <= 27, `chunk` is
+    /// zlib-compressed `LitT` literal table (OTP <= 27, `chunk` is
     /// `LitT`), or a gzip-wrapped full `.beam` stream (`0x1f 0x8b`;
     /// `chunk` is then `BEAM`). Both require the `deflate` feature;
-    /// without it the gzip path returns this variant with an
+    /// without it either compressed path returns this variant with an
     /// `Unsupported` error. The underlying `io::Error` from the
     /// decompressor is preserved as the error source via `Arc` so the
     /// enum remains `Clone` (`io::Error` is not `Clone`).
@@ -161,13 +164,18 @@ pub enum EncodeError {
         /// Payload length (in bytes) that overflowed `u32::MAX`.
         size: usize,
     },
-    /// A mandatory chunk (`Code`, `ExpT`, `ImpT`, or `StrT`) was not
-    /// present in the chunk list. `beam_lib:mandatory_chunks/0`
-    /// (OTP `lib/stdlib/src/beam_lib.erl:1391-1392`) names these four;
-    /// emitting a BEAM without one of them would produce a file that
-    /// `beam_lib` rejects on load.
+    /// A mandatory chunk (`Code`, `ExpT`, `ImpT`, `StrT`, or the atom
+    /// table `AtU8`/`Atom`) was not present in the chunk list. The four
+    /// named chunks come from `beam_lib:mandatory_chunks/0` (OTP
+    /// `lib/stdlib/src/beam_lib.erl:1391-1392`); the atom table is
+    /// additionally required by `beam_lib` itself (`missing_chunk
+    /// "Atom"`, `lib/stdlib/src/beam_lib.erl:967-972`) and by every
+    /// loader. Emitting a BEAM without one of them produces a file that
+    /// is rejected on load.
     MandatoryChunkMissing {
-        /// The 4-byte id of the missing mandatory chunk.
+        /// The 4-byte id of the missing mandatory chunk. For a missing
+        /// atom table this is `AtU8` (either atom-table chunk satisfies
+        /// the gate).
         id: crate::iff::ChunkId,
     },
     /// A chunk carried a 4-byte id outside the printable ASCII range
@@ -191,11 +199,18 @@ impl fmt::Display for BeamError {
             }
             Self::InvalidMagic => f.write_str("not a BEAM file (FOR1/BEAM magic missing)"),
             Self::BadFormSize { declared, actual } => {
-                write!(
-                    f,
-                    "form needs {} bytes (8-byte IFF header plus declared form size {declared}) but input has {actual} bytes",
-                    declared.saturating_add(8),
-                )
+                let needed = declared.saturating_add(8);
+                if needed > *actual {
+                    write!(
+                        f,
+                        "form needs {needed} bytes (8-byte IFF header plus declared form size {declared}) but input has {actual} bytes"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "declared form size {declared} is not a valid form length for {actual} bytes of input"
+                    )
+                }
             }
             Self::NonAsciiChunkId { offset } => {
                 write!(f, "non-ASCII chunk id at offset {offset}")

@@ -35,7 +35,18 @@ pub(crate) struct FunctionTable<'a> {
 /// `<<Count:32, [<<NameAtomIdx:32, Arity:32, Label:32, Index:32,
 /// NumFree:32, OldUniq:32>>]>>` big-endian. The module is the module
 /// being disassembled.
-pub(crate) fn decode_funt(beam: &ParsedBeam, module: &Atom) -> Result<Vec<Lambda>, DisasmError> {
+///
+/// Tooling resolution mirrors `beam_disasm_lambdas`: the declared count
+/// word is unread and every complete 24-byte row in the body resolves
+/// in order, with the row index supplying `old_index`. Executable
+/// resolution matches `beam_file.c`, which reads only the declared row
+/// count, so complete rows beyond it stay unresolved. A partial
+/// trailing row is a malformed table in both modes.
+pub(crate) fn decode_funt(
+    beam: &ParsedBeam,
+    module: &Atom,
+    executable: bool,
+) -> Result<Vec<Lambda>, DisasmError> {
     let data = match beam.chunk(b"FunT") {
         Some(c) => c.data,
         None => return Ok(Vec::new()),
@@ -45,36 +56,34 @@ pub(crate) fn decode_funt(beam: &ParsedBeam, module: &Atom) -> Result<Vec<Lambda
             what: "chunk shorter than the 4-byte count word",
         });
     }
-    let count = be_u32(data, 0);
     let body = &data[4..];
-    // Each entry is six 32-bit words = 24 bytes. The required body
-    // length is computed at the wire width so a narrow `usize` target
-    // cannot wrap the product; trailing complete rows beyond the count
-    // are unread, matching OTP's reader, which walks exactly `Count`
-    // rows.
+    // Each entry is six 32-bit words = 24 bytes.
     const ENTRY: usize = 24;
-    let Some(needed) = u64::from(count).checked_mul(ENTRY as u64) else {
+    if !body.len().is_multiple_of(ENTRY) {
         return Err(DisasmError::MalformedFunT {
-            what: "body length is not Count * 24 bytes",
-        });
-    };
-    if usize::try_from(needed).map_or(true, |needed| body.len() < needed) {
-        return Err(DisasmError::MalformedFunT {
-            what: "body length is not Count * 24 bytes",
+            what: "body length is not a multiple of the 24-byte entry stride",
         });
     }
-    let count = count as usize;
+    let complete_rows = body.len() / ENTRY;
+    let rows = if executable {
+        // The executable structural gate has already bounded the
+        // declared count by the complete-row total; resolve exactly the
+        // declared rows and leave unread rows behind.
+        let declared = be_u32(data, 0) as usize;
+        declared.min(complete_rows)
+    } else {
+        complete_rows
+    };
     let atoms = beam.atoms();
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let old_index = u32::try_from(i).expect("FunT count originates as u32");
-        let base = i * ENTRY;
-        let name_idx = be_u32(body, base);
-        let arity = be_u32(body, base + 4);
-        let label = be_u32(body, base + 8);
-        let index = be_u32(body, base + 12);
-        let num_free = be_u32(body, base + 16);
-        let old_uniq = be_u32(body, base + 20);
+    let mut out = Vec::with_capacity(rows);
+    for (i, row) in body.as_chunks::<ENTRY>().0.iter().take(rows).enumerate() {
+        let old_index = u32::try_from(i).expect("FunT row count originates as u32");
+        let name_idx = be_u32(row, 0);
+        let arity = be_u32(row, 4);
+        let label = be_u32(row, 8);
+        let index = be_u32(row, 12);
+        let num_free = be_u32(row, 16);
+        let old_uniq = be_u32(row, 20);
         // disasm_lambdas does `lookup(F, Atoms)`: 1-based atom index.
         let function = atom_at(atoms, name_idx)?;
         out.push(Lambda {
