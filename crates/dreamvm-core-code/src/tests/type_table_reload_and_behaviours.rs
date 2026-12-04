@@ -14,13 +14,14 @@
 //!    `ExportIC` invalidation vs `strict_reload_types = true` `CodeLoadError::IncompatibleSignature`
 //!    rejection leaving active v1 intact).
 //! 4. Load-time narrow `-callback` / `@callback` behaviour verification via
-//!    `erly_syntax::behaviours`, timed on one valid warmed fixture (budget
-//!    asserted at 50 µs in release builds, 500 µs with debug assertions).
+//!    `erly_syntax::behaviours`, timed as the minimum of 20 warm observations
+//!    on one valid fixture (budget asserted at 50 µs in release builds,
+//!    500 µs with debug assertions).
 
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::beam_loader::{
     beamfile_module_md5, load_beam_module, load_beam_module_with_gleam_cache,
@@ -65,14 +66,16 @@ fn compile_erl(dir: &Path, mod_name: &str, src: &str, extra_args: &[&str]) -> Ve
     std::fs::write(&erl_path, src).unwrap();
     let otp = OtpInstallation::discover().expect("pinned OTP installation");
     let erlc = otp.executable("erlc").expect("erlc");
-    let mut cmd = Command::new(erlc);
-    cmd.args(extra_args)
-        .arg("-o")
-        .arg(dir)
-        .arg(&erl_path)
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null());
-    let out = cmd.output().expect("run erlc");
+    let out = output_bounded(
+        Command::new(erlc)
+            .args(extra_args)
+            .arg("-o")
+            .arg(dir)
+            .arg(&erl_path)
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .stdin(std::process::Stdio::null()),
+        COMPILE_BOUND,
+    );
     assert!(
         out.status.success(),
         "erlc failed on {mod_name}: {}",
@@ -89,15 +92,16 @@ fn compile_elixir(dir: &Path, file_stem: &str, beam_mod_name: &str, src: &str) -
     // version pin comes from the surrounding mise bootstrap.
     let ex = ElixirInstallation::discover().expect("Elixir installation for compilation");
     let elixirc = ex.executable("elixirc").expect("elixirc executable");
-    let out = Command::new(elixirc)
-        .arg("--ignore-module-conflict")
-        .arg("-o")
-        .arg(dir)
-        .arg(&ex_path)
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("run elixirc");
+    let out = output_bounded(
+        Command::new(elixirc)
+            .arg("--ignore-module-conflict")
+            .arg("-o")
+            .arg(dir)
+            .arg(&ex_path)
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .stdin(std::process::Stdio::null()),
+        COMPILE_BOUND,
+    );
     assert!(
         out.status.success(),
         "elixirc failed on {file_stem}.ex: {}",
@@ -131,16 +135,17 @@ fn compile_gleam_pkg(
         std::fs::write(full, code).unwrap();
     }
     let gleam = dreamvm_test_toolchain::gleam_executable().expect("gleam executable");
-    let out = Command::new(gleam)
-        .args(["compile-package", "--target", "erlang", "--package"])
-        .arg(&pkg_dir)
-        .arg("--out")
-        .arg(&out_dir)
-        .arg("--lib")
-        .arg(lib_dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("run gleam compile-package");
+    let out = output_bounded(
+        Command::new(gleam)
+            .args(["compile-package", "--target", "erlang", "--package"])
+            .arg(&pkg_dir)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--lib")
+            .arg(lib_dir)
+            .stdin(std::process::Stdio::null()),
+        COMPILE_BOUND,
+    );
     assert!(
         out.status.success(),
         "gleam compile-package failed on {pkg_name}: {}",
