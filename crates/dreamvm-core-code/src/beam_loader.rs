@@ -236,9 +236,13 @@ pub fn load_beam_module_with(
     }
     let mod_atom = atoms.intern(disasm.module.as_str());
 
-    // Resolve effective load-time coverage mode (`BEAMFILE_FORCE_LINE_COUNTERS` overrides even
-    // `CoverageMode::None`; `Line | LineCounters` without `BEAMFILE_EXECUTABLE_LINE` or without
-    // any valid `loc_idx > 0` `executable_line` instruction falls back to `CoverageMode::None`).
+    // Resolve effective load-time coverage mode. `BEAMFILE_FORCE_LINE_COUNTERS` is a
+    // compiler-side instruction (`beam_asm.erl:line_bits/2`) that selects `LineCounters`
+    // for the module regardless of how many valid executable-line entries it carries,
+    // and overrides even `CoverageMode::None` (OTP admits such modules with empty line
+    // coverage; function coverage stays per-function). Unforced `Line | LineCounters`
+    // without `BEAMFILE_EXECUTABLE_LINE` or without any valid `loc_idx > 0`
+    // `executable_line` instruction falls back to `CoverageMode::None`.
     let line_flags = line_table.as_ref().map_or(0, |lt| lt.flags);
     let mut line_slots = HashMap::new();
     let mut cov_line_entries: Vec<(u32, u32)> = Vec::new();
@@ -282,7 +286,7 @@ pub fn load_beam_module_with(
                 }
             }
         }
-        if (line_flags & BEAMFILE_FORCE_LINE_COUNTERS) != 0 && !cov_line_entries.is_empty() {
+        if (line_flags & BEAMFILE_FORCE_LINE_COUNTERS) != 0 {
             CoverageMode::LineCounters
         } else {
             match options.coverage_mode {

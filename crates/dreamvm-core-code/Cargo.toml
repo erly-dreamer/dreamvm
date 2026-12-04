@@ -69,5 +69,9 @@ required-features = ["loader"]
 name = "malformed_beam_rejection"
 required-features = ["loader"]
 
+[[test]]
+name = "forced_line_counters"
+required-features = ["loader"]
+
 [lints]
 workspace = true
