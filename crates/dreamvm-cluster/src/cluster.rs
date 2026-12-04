@@ -632,7 +632,7 @@ impl LocalCluster {
             .map_err(|source| LocalClusterMemberError::Restart {
                 source: Box::new(source),
             })?;
-        let restarted_pair = (boot_name.clone(), runtime.node_arc(), base_config.visible);
+        let restarted_pair = (boot_name.clone(), runtime.node_arc());
 
         // Re-apply active partition blocklists to the restarted member before
         // dialing non-severed peers so it cannot reconnect across a partition.
@@ -647,7 +647,7 @@ impl LocalCluster {
             }
         }
 
-        for (peer_name, _, _) in &peers {
+        for (peer_name, _) in &peers {
             if should_connect_pair(&boot_name, peer_name, self.hub_tier.as_ref())
                 && !self.severed.contains(&link_key(&boot_name, peer_name))
                 && let Err(source) =
@@ -721,7 +721,7 @@ impl LocalCluster {
         node_a.block_peer(b);
         node_b.block_peer(a);
         if self.hub_tier.is_some() {
-            for (_, member_node, _) in self.running_nodes() {
+            for (_, member_node) in self.running_nodes() {
                 member_node.block_relay_pair(a, b);
             }
         }
@@ -779,7 +779,7 @@ impl LocalCluster {
                 nb.unblock_peer(&a);
             }
             if self.hub_tier.is_some() {
-                for (_, member_node, _) in self.running_nodes() {
+                for (_, member_node) in self.running_nodes() {
                     member_node.unblock_relay_pair(&a, &b);
                 }
             }
@@ -793,7 +793,7 @@ impl LocalCluster {
                     nb.block_peer(&a);
                 }
                 if self.hub_tier.is_some() {
-                    for (_, member_node, _) in self.running_nodes() {
+                    for (_, member_node) in self.running_nodes() {
                         member_node.block_relay_pair(&a, &b);
                     }
                 }
@@ -904,13 +904,10 @@ impl LocalCluster {
         release_owned_runtime(self.owned_runtime.take());
     }
 
-    fn running_nodes(&self) -> Vec<(NodeName, Arc<CoreDreamNode>, bool)> {
+    fn running_nodes(&self) -> Vec<(NodeName, Arc<CoreDreamNode>)> {
         self.members
             .iter()
-            .filter_map(|m| {
-                m.running()
-                    .map(|rt| (m.name.clone(), rt.node_arc(), m.base_config.visible))
-            })
+            .filter_map(|m| m.running().map(|rt| (m.name.clone(), rt.node_arc())))
             .collect()
     }
 
@@ -1071,11 +1068,11 @@ fn should_connect_pair(
 }
 
 async fn connect_cluster_topology(
-    members: &[(NodeName, Arc<CoreDreamNode>, bool)],
+    members: &[(NodeName, Arc<CoreDreamNode>)],
     hub_tier: Option<&(Vec<NodeName>, usize)>,
 ) -> Result<(), LocalClusterStartError> {
-    for (idx, (from_name, from_node, _)) in members.iter().enumerate() {
-        for (to_name, _, _) in &members[(idx + 1)..] {
+    for (idx, (from_name, from_node)) in members.iter().enumerate() {
+        for (to_name, _) in &members[(idx + 1)..] {
             if should_connect_pair(from_name, to_name, hub_tier) {
                 connect_edge(from_name, from_node, to_name).await?;
             }
@@ -1109,27 +1106,27 @@ async fn connect_edge(
 }
 
 async fn await_cluster_topology(
-    members: &[(NodeName, Arc<CoreDreamNode>, bool)],
+    members: &[(NodeName, Arc<CoreDreamNode>)],
     severed: &HashSet<(NodeName, NodeName)>,
     hub_tier: Option<&(Vec<NodeName>, usize)>,
 ) -> Result<(), LocalClusterStartError> {
     let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
-    let mut all_running: Vec<NodeName> = members.iter().map(|(n, _, _)| n.clone()).collect();
+    let mut all_running: Vec<NodeName> = members.iter().map(|(n, _)| n.clone()).collect();
     all_running.sort();
 
     // Membership, severed links, and hub policy are fixed for the whole wait,
     // so each member's expected peer view is computed once instead of per poll.
     let expected_peers: Vec<Vec<NodeName>> = members
         .iter()
-        .map(|(name, _, _)| {
+        .map(|(name, _)| {
             let mut expected: Vec<NodeName> = members
                 .iter()
-                .filter(|(peer, _, _)| {
+                .filter(|(peer, _)| {
                     peer != name
                         && should_connect_pair(name, peer, hub_tier)
                         && !severed.contains(&link_key(name, peer))
                 })
-                .map(|(peer, _, _)| peer.clone())
+                .map(|(peer, _)| peer.clone())
                 .collect();
             expected.sort();
             expected
@@ -1138,11 +1135,11 @@ async fn await_cluster_topology(
 
     loop {
         let mut incomplete = None;
-        for (idx, (name, node, _)) in members.iter().enumerate() {
+        for (idx, (name, node)) in members.iter().enumerate() {
             let expected = &expected_peers[idx];
 
             let mut observed = node.nodes(NodeVisibility::Connected);
-            observed.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
+            observed.retain(|peer| members.iter().any(|(m, _)| m == peer));
             observed.sort();
 
             if observed != *expected {
@@ -1152,7 +1149,7 @@ async fn await_cluster_topology(
 
             if hub_tier.is_some() && severed.is_empty() {
                 let mut observed_cluster = node.cluster_members();
-                observed_cluster.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
+                observed_cluster.retain(|peer| members.iter().any(|(m, _)| m == peer));
                 observed_cluster.sort();
                 if observed_cluster != all_running {
                     incomplete = Some((name.clone(), all_running.clone(), observed_cluster));
