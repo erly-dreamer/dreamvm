@@ -1139,7 +1139,7 @@ fn ets_all_parses_reference_ids() {
     let reply = make_list(vec![Term::Reference(r.clone())]);
     let result = parser.parse(reply).expect("parse ets all refs");
     assert_eq!(result.len(), 1);
-    assert!(matches!(result[0], EtsTableId::Reference(_)));
+    assert_eq!(result[0], EtsTableId::Reference(r));
 }
 
 #[test]
@@ -1158,13 +1158,17 @@ fn ets_all_rejects_pid_in_list() {
     let (_, _, parser) = erly_inspect::cluster::ets::all(&mut rpc).expect("ets:all");
     let reply = make_list(vec![Term::Pid(test_pid())]);
     let err = parser.parse(reply).expect_err("pid in ets:all should fail");
-    assert!(matches!(
-        err,
-        ReplyParseError::UnexpectedShape {
-            context: "ets:all item",
-            ..
+    match err {
+        ReplyParseError::UnexpectedShape { context, got } => {
+            assert_eq!(context, "ets:all item");
+            assert_eq!(
+                got,
+                TermDescription::Pid,
+                "the rejected pid must be described"
+            );
         }
-    ));
+        other => panic!("expected UnexpectedShape for ets:all item, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1184,10 +1188,12 @@ fn ets_all_parser_classifies_badrpc() {
 
 #[test]
 fn ets_info_parses_full_proplist() {
+    use erly_inspect::cluster::ets::{EtsProtection, EtsType, EtsWriteConcurrency};
     let mut rpc = test_rpc();
     let table = EtsTableId::Name(Atom::known("ac_tab"));
     let keys = EtsInfoKeys::all();
     let (_, _, parser) = erly_inspect::cluster::ets::info(&mut rpc, table, keys).expect("ets:info");
+    let owner = test_pid();
     let reply = make_list(vec![
         tuple2(
             Term::Atom(Atom::known("name")),
@@ -1199,7 +1205,7 @@ fn ets_info_parses_full_proplist() {
         ),
         tuple2(Term::Atom(Atom::known("size")), int(100)),
         tuple2(Term::Atom(Atom::known("memory")), int(2048)),
-        tuple2(Term::Atom(Atom::known("owner")), Term::Pid(test_pid())),
+        tuple2(Term::Atom(Atom::known("owner")), Term::Pid(owner.clone())),
         tuple2(
             Term::Atom(Atom::known("protection")),
             Term::Atom(Atom::known("public")),
@@ -1227,10 +1233,16 @@ fn ets_info_parses_full_proplist() {
         .expect("parse ets info")
         .expect("table exists");
     assert_eq!(result.name, Some(Atom::known("ac_tab")));
+    assert_eq!(result.table_type, Some(EtsType::Set));
     assert_eq!(result.size, Some(100));
     assert_eq!(result.memory, Some(2048));
+    assert_eq!(result.owner, Some(owner));
+    assert_eq!(result.protection, Some(EtsProtection::Public));
     assert_eq!(result.keypos, Some(1));
     assert_eq!(result.heir, None); // `none` maps to None
+    assert_eq!(result.read_concurrency, Some(false));
+    assert_eq!(result.write_concurrency, Some(EtsWriteConcurrency::Auto));
+    assert_eq!(result.compressed, Some(false));
 }
 
 #[test]
