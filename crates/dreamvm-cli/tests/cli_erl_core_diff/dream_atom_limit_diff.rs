@@ -218,10 +218,11 @@ fn atom_limit_flag_matches_pinned_otp() {
         return;
     };
     let dir = tempdir("atom-limit-flag");
+    // This readback only evaluates probe:limit/0, which touches no payload.
     support::erlc(
         &otp_root.join("bin").join("erlc"),
         &dir,
-        &[(PROBE, PROBE_SRC), (PAYLOAD, PAYLOAD_SRC)],
+        &[(PROBE, PROBE_SRC)],
     );
     let eval = format!("{PROBE}:limit().");
     for (requested, reported) in [

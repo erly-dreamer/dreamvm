@@ -182,11 +182,17 @@ transaction_abort() ->
     p("txn_abort_rollback", mnesia:transaction(fun() -> mnesia:read(at, 1) end)),
     %% reduce the exception abort to just its reason atom (stacktrace is
     %% module-name / file-path dependent and not portable across VMs).
-    Exc = case mnesia:transaction(fun() -> error(boom) end) of
+    %% The write before the raise and the read after the abort witness the
+    %% rollback, not just the abort shape.
+    Exc = case mnesia:transaction(fun() ->
+              mnesia:write(at, #rec{k=9,v=z,x=9}, write),
+              error(boom)
+          end) of
               {aborted, {Reason, _Stack}} -> Reason;
               Other -> Other
           end,
-    p("txn_exception_reason", Exc).
+    p("txn_exception_reason", Exc),
+    p("txn_exception_rollback", mnesia:transaction(fun() -> mnesia:read(at, 9) end)).
 
 nested_txn() ->
     {atomic, ok} = mnesia:create_table(nt, [{attributes,[k,v,x]},{record_name,rec}]),
@@ -274,7 +280,9 @@ table_mgmt() ->
     R1 = mnesia:add_table_index(ai, v),
     Read = mnesia:transaction(fun() -> lists:sort(mnesia:index_read(ai, p, v)) end),
     R2 = mnesia:del_table_index(ai, v),
-    p("add_del_index", {R1, Read, R2}),
+    %% Witness the removal itself: the index no longer resolves afterwards.
+    AfterDel = mnesia:transaction(fun() -> mnesia:index_read(ai, p, v) end),
+    p("add_del_index", {R1, Read, R2, AfterDel}),
     %% delete_table
     {atomic, ok} = mnesia:create_table(dl, [{attributes,[k,v]}]),
     In1 = lists:member(dl, mnesia:system_info(tables)),
@@ -288,7 +296,9 @@ transform_table() ->
     Res = mnesia:transform_table(tt, fun({tt, K, V}) -> {tt, K, V, 0} end, [k, v, z]),
     p("transform_res", Res),
     p("transform_attrs", mnesia:table_info(tt, attributes)),
-    p("transform_read1", mnesia:transaction(fun() -> mnesia:read(tt, 1) end)).
+    %% Both authored rows must carry the transformed shape, not just the first.
+    p("transform_read", mnesia:transaction(fun() ->
+        {mnesia:read(tt, 1), mnesia:read(tt, 2)} end)).
 
 activity_ctx() ->
     {atomic, ok} = mnesia:create_table(av, [{attributes,[k,v]},{type,set}]),
@@ -299,6 +309,8 @@ activity_ctx() ->
     mnesia:dirty_write({av, 2, y}),
     p("activity_ets", mnesia:activity(ets, fun() -> mnesia:read({av, 2}) end)),
     p("sync_txn", mnesia:sync_transaction(fun() -> mnesia:write({av, 3, z}), done end)),
+    %% The committed side effect must be visible through an ordinary read.
+    p("sync_txn_readback", mnesia:transaction(fun() -> mnesia:read({av, 3}) end)),
     p("activity4", mnesia:activity(transaction,
         fun(N) -> mnesia:write({av, N, val}), mnesia:read({av, N}) end, [99], mnesia)).
 

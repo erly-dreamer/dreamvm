@@ -11,7 +11,11 @@
 //! Both engines are driven against the **same running node**, so a difference
 //! is a difference in `erl_call` and not in the peer.
 //!
-//! The forms covered are the whole documented flag set:
+//! The forms covered are the whole documented flag set except the two switches
+//! DREAM's `erl_call` refuses outright rather than accepting and ignoring
+//! (`-R` -- DREAM's dist stack cannot request a dynamic client name -- and
+//! OTP's private `-__uh_test__`; see the `dreamvm-runner` `erl_call_cmd`
+//! module docs):
 //!
 //! * target selection: `-sname`, `-name`, `-n`, and `-address [HOST:]PORT`
 //! * `-c` (cookie) and the `~/.erlang.cookie` fallback when it is absent
@@ -343,7 +347,10 @@ fn probe_matrix(
         run(&["-sname", node, "-h", &c_home, "-a", "erlang node []"]),
     );
 
-    // --- long names -------------------------------------------------------
+    // --- long-form target spelling ----------------------------------------
+    // The peer is the short-name node started above; these cases pass the
+    // host-qualified `node@host` spelling through -n / -name / -sname against
+    // it, so they pin target spelling, not a long-name distribution session.
     let host = short_hostname(otp_root);
     let long_target = format!("{node}@{host}");
     let c_n = next_client();
