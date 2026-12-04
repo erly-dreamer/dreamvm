@@ -43,8 +43,13 @@ fn find_beam_chunk<'a>(beam: &'a [u8], id: &[u8; 4]) -> Option<&'a [u8]> {
     }
 
     let form_size = u32::from_be_bytes(beam[4..8].try_into().ok()?) as usize;
-    let form_end = 8 + form_size;
-    let form_end = form_end.min(beam.len());
+    // The declared form must fit inside the physical blob; a form extent
+    // past the bytes present is an incomplete (truncated) file, not a
+    // shorter one.
+    let form_end = 8usize.checked_add(form_size)?;
+    if form_end > beam.len() {
+        return None;
+    }
 
     let mut pos = 12usize;
     while pos + 8 <= form_end {
