@@ -188,8 +188,12 @@ where
     ///
     /// Applies to every subsequent call on this client. Initial default: 5s.
     pub fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout_ns
-            .store(timeout.as_nanos() as u64, Ordering::Relaxed);
+        // Saturate instead of truncating: a duration above u64 nanos
+        // (~584 years) stores as u64::MAX so the accessor reconstructs a
+        // value no shorter than requested rather than an arbitrarily
+        // wrapped one.
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        self.timeout_ns.store(nanos, Ordering::Relaxed);
     }
 
     /// Attempt to acquire the inner mutex without blocking.

@@ -592,27 +592,44 @@ proptest! {
             })
             .collect();
 
-        for node in &view.consensus_set {
-            prop_assert!(
-                normalised.values().all(|peers| peers.contains(node)),
-                "consensus node {node} must appear in every normalised view"
-            );
-        }
+        // consensus_set must be the exact intersection of all normalised
+        // views, not merely a subset of it: an empty or partial consensus
+        // would otherwise satisfy the membership checks while hiding a
+        // partitioned fleet behind a confident-looking result.
+        let expected_consensus: BTreeSet<&NodeName> = normalised
+            .values()
+            .flat_map(|peers| peers.iter())
+            .filter(|node| normalised.values().all(|peers| peers.contains(*node)))
+            .collect();
+        let returned_consensus: BTreeSet<&NodeName> = view.consensus_set.iter().collect();
+        prop_assert_eq!(
+            returned_consensus,
+            expected_consensus,
+            "consensus_set must equal the intersection of every normalised view"
+        );
 
-        for (missing, observer) in &view.disagreement {
-            prop_assert_ne!(
-                missing,
-                observer,
-                "self-pairs must not appear in disagreement"
-            );
-            let observer_view = normalised
-                .get(observer)
-                .expect("disagreement observer must be present");
-            prop_assert!(
-                !observer_view.contains(missing),
-                "disagreement pair must name a node missing from the observer view"
-            );
+        // disagreement must be exactly the sorted (missing, observer) pair
+        // list over the union of all normalised views: exact comparison
+        // rejects missing pairs, repeated pairs, and out-of-domain
+        // identities, and pins the documented sort order.
+        let union: BTreeSet<&NodeName> = normalised
+            .values()
+            .flat_map(|peers| peers.iter())
+            .collect();
+        let mut expected_disagreement: Vec<(NodeName, NodeName)> = Vec::new();
+        for (observer, peers) in &normalised {
+            for missing in &union {
+                if !peers.contains(*missing) {
+                    expected_disagreement.push(((*missing).clone(), observer.clone()));
+                }
+            }
         }
+        expected_disagreement.sort();
+        prop_assert_eq!(
+            view.disagreement,
+            expected_disagreement,
+            "disagreement must be exactly the sorted absent-pair list over the view union"
+        );
     }
 }
 

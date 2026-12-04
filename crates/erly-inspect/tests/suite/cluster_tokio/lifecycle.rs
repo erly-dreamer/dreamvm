@@ -423,55 +423,42 @@ fn session_bad_rpc_retains_call() {
 /// `close()` drains the `Rpc` outbound queue before the adapter is dropped.
 ///
 /// When `Rpc` has queued auto-replies (e.g. `MONITOR_P_EXIT` from a peer
-/// monitor), `close()` must send them before dropping the adapter.  This
-/// pins the behaviour: we inject a `MonitorP` event so `Rpc` queues a
-/// `MonitorPExit`, then call `close()` and assert it was sent.
+/// monitor), `close()` must send them before dropping the adapter. The
+/// monitor event is fed to the state machine BEFORE the client owns it, so
+/// no drive loop ever runs: the queued exit can only reach the wire through
+/// close()'s drain, and the adapter's send recorder must hold exactly that
+/// one message.
 #[tokio::test]
 async fn close_drains_outbound_before_dropping_adapter() {
-    let rpc = mock_rpc();
+    let mut rpc = mock_rpc();
     let self_pid = rpc.self_pid().clone();
 
     let monitorer = Pid::new(Atom::from_utf8(b"peer@host").expect("atom"), 200, 0, 1);
     let mref = Ref::new(Atom::from_utf8(b"peer@host").expect("atom"), 2, &[99, 0, 1])
         .expect("ref ids length 3");
 
-    // Inject a MonitorP event with no subsequent reply -- we are testing
-    // close(), not a method call.  Use inject_then_reply with an empty
-    // reply list so the adapter emits the injected event on the first
-    // poll() and then idles.
-    let monitor_event = DistEvent::Message(Box::new(DistMessage::MonitorP {
+    // The MonitorP handler unconditionally answers a monitor against our
+    // synthesised caller pid with a queued MONITOR_P_EXIT; no pending call
+    // or drive loop is required.
+    rpc.on_event(DistEvent::Message(Box::new(DistMessage::MonitorP {
         from: monitorer.clone(),
         to: MonitorTarget::Pid(self_pid.clone()),
         ref_: mref.clone(),
-    }));
-    // We need the adapter to process the MonitorP event through the Rpc
-    // state machine.  Feed it a probe reply too so the drive loop finishes
-    // (we need to drive at least one complete round trip first to get the
-    // rpc state machine's outbound queue populated, because Rpc only
-    // enqueues MonitorPExit when it observes the MonitorP event during a
-    // live drive loop).
-    let (adapter, sent) =
-        MockAsyncAdapter::inject_then_reply(vec![monitor_event], vec![probe_reply()]);
+    })));
+
+    let (adapter, sent) = MockAsyncAdapter::new(vec![]);
     let live = ClusterTokioClient::with_adapter(adapter, rpc, mock_peer_info());
 
-    // Drive a complete round trip so the MonitorP event is processed and
-    // the MonitorPExit auto-reply is queued in the Rpc outbound buffer.
-    let _probe = live.probe().await.expect("probe succeeds");
-
-    // Now close the client.  close() must drain the outbound queue and
-    // send the MonitorPExit.
+    // No drive loop has run, so nothing has been sent yet; only close()'s
+    // drain can put the exit on the wire.
     live.close().await;
 
     let sent = sent.lock().unwrap();
-    let saw_monitor_exit = sent.iter().any(|m| {
-        matches!(
-            m,
-            DistMessage::MonitorPExit { to, ref_, .. }
-                if *to == monitorer && *ref_ == mref
-        )
-    });
     assert!(
-        saw_monitor_exit,
+        matches!(
+            sent.as_slice(),
+            [DistMessage::MonitorPExit { to, ref_, .. }] if *to == monitorer && *ref_ == mref
+        ),
         "close() must drain take_outbound and send the MONITOR_P_EXIT; sent={sent:?}"
     );
 }
