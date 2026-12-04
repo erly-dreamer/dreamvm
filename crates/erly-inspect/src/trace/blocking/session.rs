@@ -69,14 +69,19 @@ impl TraceClient<DistConnection> {
 impl<A: Adapter> TraceClient<A> {
     /// Build a `TraceClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple
-    /// BIF families or wiring a non-default transport (TLS, bespoke).
+    /// Constructor for wiring a non-default transport (TLS, bespoke) for
+    /// the control connection (the `dbg` setup and teardown RPCs).
     /// Bypasses [`TraceClient::connect`] when the caller already
     /// holds an authenticated `(adapter, rpc, peer_info)` triple,
     /// letting several client constructors share a single connection
     /// without re-running EPMD lookup + dist handshake. Also the
     /// entry point tests use to drive the lifecycle through a
     /// recording `dreamvm_test_support::otp_harness::mock::MockAdapter`.
+    ///
+    /// The adapter covers the control connection only. The trace data
+    /// stream is separate: session setup always opens its own plain TCP
+    /// socket to the tracer listen port, so a bespoke control transport
+    /// needs its own data path too.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             adapter,
@@ -1295,7 +1300,13 @@ mod tests {
             cleanup_done: true,
         };
 
-        assert_eq!(session.poll_event().unwrap(), SessionPoll::Idle);
+        // A thread delayed past the whole idle window sees Stopped on this
+        // first poll instead of Idle; that is the same MaxDuration outcome
+        // the loop below waits for, not a failure of the idle machinery.
+        match session.poll_event().unwrap() {
+            SessionPoll::Idle | SessionPoll::Stopped => {}
+            SessionPoll::Event(event) => panic!("quiet peer sent an event: {event:?}"),
+        }
         loop {
             match session.poll_event().unwrap() {
                 SessionPoll::Idle => {}
@@ -1369,8 +1380,14 @@ mod tests {
         ]);
         let err = check_setup_reply("dbg:tp", &reply).unwrap_err();
         match err {
-            TraceClientError::TracePatternRefused { call, .. } => {
+            TraceClientError::TracePatternRefused {
+                call,
+                node,
+                rpc_error: returned,
+            } => {
                 assert_eq!(call, "dbg:tp");
+                assert_eq!(*node, Term::Atom(Atom::known("node@host")));
+                assert_eq!(*returned, rpc_error);
             }
             other => panic!("expected TracePatternRefused, got {other:?}"),
         }

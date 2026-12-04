@@ -593,7 +593,7 @@ fn p_envelope(dbg: Atom, selector: Term, flags: &Term) -> RpcEnvelope {
 ///
 /// We deliberately emit explicit match-spec lists rather than dbg's
 /// shorthand atoms (`c`, `x`, `cx`). dbg's atoms have surprising
-/// expansions: per `dbg.erl:2790-2811` (OTP 28),
+/// expansions: per `dbg.erl:2789-2811` (pinned OTP 29),
 ///
 /// - `c` -> `[{'_',[],[{message,{caller_line}}]}]` (caller_trace)
 /// - `x` -> `[{'_',[],[{exception_trace}]}]`
