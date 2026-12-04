@@ -808,7 +808,8 @@ pub struct GrainHostInfo {
     pub total_activations: u64,
     /// Total clean passivations since VM boot.
     pub total_passivations: u64,
-    /// Total zombie kills triggered by `StaleEpoch` or expired `Consistency` leases.
+    /// Total zombie kills triggered by a lost main copy: `StaleEpoch`,
+    /// `MinorityPartition` quorum refusal, or an expired `Consistency` lease.
     pub stale_epoch_kills: u64,
     /// Total active durable reminders tracked on the local timer wheel.
     pub active_reminders: usize,
@@ -3580,13 +3581,15 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     self.ctx.options.schema,
                     state_bytes,
                     dedup_entries,
-                    should_journal.then_some((
-                        JournalTurnKind::Call,
-                        request_id,
-                        payload.to_vec(),
-                        recorded_effects,
-                        reply_bytes.clone(),
-                    )),
+                    should_journal.then(|| {
+                        (
+                            JournalTurnKind::Call,
+                            request_id,
+                            payload.to_vec(),
+                            recorded_effects,
+                            reply_bytes.clone(),
+                        )
+                    }),
                     current_epoch_ms(),
                 )
                 .inspect_err(|_| {
@@ -3699,13 +3702,15 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     self.ctx.options.schema,
                     state_bytes,
                     dedup_entries,
-                    should_journal.then_some((
-                        JournalTurnKind::Cast,
-                        None,
-                        payload.to_vec(),
-                        recorded_effects,
-                        Vec::new(),
-                    )),
+                    should_journal.then(|| {
+                        (
+                            JournalTurnKind::Cast,
+                            None,
+                            payload.to_vec(),
+                            recorded_effects,
+                            Vec::new(),
+                        )
+                    }),
                     current_epoch_ms(),
                 )
                 .inspect_err(|_| {
@@ -3825,13 +3830,15 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     self.ctx.options.schema,
                     state_bytes,
                     dedup_entries,
-                    should_journal.then_some((
-                        JournalTurnKind::Reminder,
-                        Some(occ_id),
-                        rem_payload,
-                        recorded_effects,
-                        Vec::new(),
-                    )),
+                    should_journal.then(|| {
+                        (
+                            JournalTurnKind::Reminder,
+                            Some(occ_id),
+                            rem_payload,
+                            recorded_effects,
+                            Vec::new(),
+                        )
+                    }),
                     current_epoch_ms(),
                 )
                 .inspect_err(|_| {
@@ -5948,13 +5955,15 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             options.schema,
                             state_bytes,
                             dedup_entries,
-                            should_journal.then_some((
-                                kind,
-                                journal_req_id,
-                                turn_payload,
-                                recorded_effects,
-                                reply_bytes.to_vec(),
-                            )),
+                            should_journal.then(|| {
+                                (
+                                    kind,
+                                    journal_req_id,
+                                    turn_payload,
+                                    recorded_effects,
+                                    reply_bytes.to_vec(),
+                                )
+                            }),
                             current_epoch_ms(),
                         );
                         if committed.is_ok()
