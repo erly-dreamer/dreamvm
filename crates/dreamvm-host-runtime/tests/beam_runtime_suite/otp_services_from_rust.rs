@@ -26,6 +26,15 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
     .expect("VM boots kernel");
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("note.txt").to_string_lossy().into_owned();
+    // The object code must be the pinned stdlib's actual `lists.beam`.
+    let lists_beam = otp
+        .ebin_dirs()
+        .expect("OTP ebin dirs")
+        .into_iter()
+        .map(|dir| dir.join("lists.beam"))
+        .find(|path| path.is_file())
+        .expect("pinned stdlib lists.beam");
+    let expected_bytes = std::fs::read(&lists_beam).expect("read lists.beam");
     let (tx, rx) = mpsc::channel();
     vm.node()
         .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
@@ -36,8 +45,13 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
                 .apply("code", "get_object_code", &[term(&atom("lists"))])
                 .expect("code:get_object_code/1");
             let beam_bytes: dreamvm_nif::Bytes = beam.decode().expect("object code is a binary");
+            let beam_matches = beam_bytes.as_ref() == expected_bytes.as_slice();
             let file_codes: Vec<u32> = file.decode().expect("object code file is a charlist");
-            let file_name: String = file_codes.into_iter().filter_map(char::from_u32).collect();
+            let file_name: String = file_codes
+                .into_iter()
+                .map(char::from_u32)
+                .collect::<Option<_>>()
+                .expect("the filename charlist is entirely valid");
 
             // io:format/3 writes through a file device that file:open/2 starts.
             let (opened, device): (Atom, OwnedTerm) = ctx
@@ -74,7 +88,7 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
 
             let _ = tx.send((
                 module,
-                beam_bytes.len(),
+                beam_matches,
                 file_name,
                 opened,
                 formatted,
@@ -86,13 +100,14 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
             Ok(())
         }))
         .expect("Rust process starts");
-    let (module, beam_len, file_name, opened, formatted, closed, read, contents, abs) =
+    let (module, beam_matches, file_name, opened, formatted, closed, read, contents, abs) =
         rx.recv_timeout(TIMEOUT).expect("Rust process reports");
     assert_eq!(module, atom("lists"));
-    assert!(beam_len > 0, "code_server returns the module's bytes");
-    assert!(
-        file_name.ends_with("lists.beam"),
-        "object code names its source file: {file_name}"
+    assert!(beam_matches, "code_server returns stdlib's actual lists.beam bytes");
+    assert_eq!(
+        file_name,
+        lists_beam.to_string_lossy(),
+        "object code names the file it loaded"
     );
     assert_eq!(
         (opened, formatted, closed, read),
