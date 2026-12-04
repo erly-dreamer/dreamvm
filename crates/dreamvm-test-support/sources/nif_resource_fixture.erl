@@ -2,8 +2,8 @@
 %%
 %% `echo/1` round-trips any term -- used to pass a Rust-built `Resource<T>`
 %% term through real bytecode and back, proving a resource handle survives a
-%% VM round trip so the typed `FromTerm for Resource<T>` decode works on a
-%% VM-carried term (not just a Rust-local one).
+%% VM round trip so the typed `Resource<T>` decode of the host's eval result
+%% works on a VM-carried term (not just a Rust-local one).
 %%
 %% `resource_info/0,1` call the first-party `dreamvm_native:resource_info`
 %% observability BIFs from inside a loaded module, so the differential-free

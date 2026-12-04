@@ -11,8 +11,8 @@
 %% all route through apply). The higher-order maps:iterator/2 fun-comparator
 %% form was a latent-but-free gap on the same path.
 %%
-%% Each pair calls the SAME MFA via a direct call and via apply; a green
-%% differential proves apply now routes through the identical dispatch chain.
+%% Each pair calls the SAME MFA via a direct call and via apply, pinning
+%% identical results; the load_nif legs pin OTP's differing apply results.
 %%
 %% OTP 29.0.5 oracle (verified live, `erlc` + `erl -noshell`):
 %%   direct_iter/0       -> [3,2,1]   apply_iter/0       -> [3,2,1]

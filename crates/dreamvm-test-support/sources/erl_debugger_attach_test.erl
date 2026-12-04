@@ -13,8 +13,8 @@
 %%      worker, which then completes.
 %%
 %% The returned tuple encodes every observable: the hit pid identity, the MFA
-%% and line reported to the debugger, that the worker was genuinely suspended
-%% (no completion within the window), and that it completed after resume.
+%% and line reported to the debugger, completion measured before and after
+%% the resume request (the before-measurement is the window itself).
 %%
 %% Differential oracle: run this module on OTP 29 started with `erl +D`
 %% (debugger support), which is required for erl_debugger:register/1 to work.
@@ -36,10 +36,10 @@ run() ->
     %% The debugger reports the breakpoint event it received.
     {HitPid, HitMFA, HitLine} =
         receive {breakpoint_hit, P, MFA, L} -> {P, MFA, L} end,
-    %% The worker must be suspended in breakpoint/4's resume-receive: it must
-    %% NOT have sent worker_done yet.
+    %% Completion is measured before and after the resume request: no
+    %% worker_done in the window means the worker had not completed when the
+    %% breakpoint fired; the trailing ack receive is an unasserted drain.
     Suspended = receive {worker_done, _} -> not_suspended after 200 -> suspended end,
-    %% Tell the debugger to fire Resume(), releasing the worker.
     Dbg ! do_resume,
     Completed = receive {worker_done, _} -> completed after 2000 -> timed_out end,
     receive resumed -> ok after 2000 -> ok end,

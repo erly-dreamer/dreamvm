@@ -2,8 +2,8 @@
 %%
 %% In BEAM, a remote call (`Mod:Fun(...)` / `apply(Mod, Fun, Args)` /
 %% the `call_ext` family) can only reach an EXPORTED function. A private
-%% (non-exported) function is reachable only via an intra-module `call`
-%% (label-based, never an MFA lookup). DREAM previously resolved every
+%% (non-exported) function has no external MFA route (locals reach it by
+%% intra-module `call` or a captured fun). DREAM previously resolved every
 %% cross-module MFA against the module's FULL function table, so an
 %% external caller could reach a private function -- a silent BEAM-compat
 %% divergence. Real Elixir hits this: `Float.round/3` is a PRIVATE helper

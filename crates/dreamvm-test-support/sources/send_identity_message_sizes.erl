@@ -205,7 +205,13 @@ send_copy_self_alias() ->
     OnLiteral = send_copy_delta(Alias, copy_literal()),
     erase_copy_messages(),
     Alias ! Tuple,
-    OnSame = receive OnValue when is_tuple(OnValue) -> erts_debug:same(Tuple, OnValue) end,
+    %% The observation window is the exact sent value: a value-different
+    %% arrival or no arrival must fail loudly here, not silently record a
+    %% non-identity result. The identity check stays in the receiver.
+    OnSame = receive OnValue when OnValue =:= Tuple ->
+                 erts_debug:same(Tuple, OnValue)
+             after 5000 -> erlang:error(alias_value_mismatch)
+             end,
     process_flag(message_queue_data, off_heap),
     self() ! send_copy_barrier,
     receive send_copy_barrier -> ok end,
@@ -213,7 +219,10 @@ send_copy_self_alias() ->
     OffShared = send_copy_priority_delta(Alias, {Shared, Shared}),
     erase_copy_messages(),
     Alias ! Tuple,
-    OffSame = receive OffValue when is_tuple(OffValue) -> erts_debug:same(Tuple, OffValue) end,
+    OffSame = receive OffValue when OffValue =:= Tuple ->
+                  erts_debug:same(Tuple, OffValue)
+              after 5000 -> erlang:error(alias_value_mismatch)
+              end,
     true = unalias(Alias),
     [OnTuple, OnShared, OnLiteral, OffTuple, OffShared, OnSame, OffSame].
 

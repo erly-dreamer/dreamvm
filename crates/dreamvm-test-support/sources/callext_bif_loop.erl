@@ -9,8 +9,8 @@
 %% boundary, not per-call BIF-table lookup or list copying in that selected
 %% path. Other inputs and execution engines use the canonical BIF behavior.
 %%
-%% Used by `crates/dreamvm/benches/jit_call_paths.rs` (the `callext_bif`
-%% leg) and the `callext_bif` row in `scripts/perf-throughput.sh`.
+%% Used by the `callext_bif` workload rows in `scripts/perf-throughput.sh`
+%% and `scripts/perf-counters.sh`.
 -module(callext_bif_loop).
 -export([run/2, call_run/2, run_change/2, call_change/2]).
 

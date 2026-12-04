@@ -1,4 +1,4 @@
-%% cfg_reload_cb: minimal application callback for Task #96.
+%% cfg_reload_cb: minimal application callback for cfg_reload_driver.
 %%
 %% Exports start/2 and stop/1 as required by the 'application' behaviour.
 %% Does NOT export config_change/3 (it is an optional_callback per OTP

@@ -81,8 +81,8 @@ run() ->
         {cached_fun_retains_identity_state_and_capture, nested_fun_control()}
     }.
 
-%% Application-shaped work: enough reductions to be preempted at least once
-%% under any realistic budget, with a result that depends on every iteration.
+%% Application-shaped work: each round adds a fixed reduction batch, so enough
+%% rounds give preemption under any realistic budget and every iteration counts.
 work(Rounds) ->
     work(Rounds, 0).
 

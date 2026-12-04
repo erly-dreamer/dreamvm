@@ -45,7 +45,7 @@ probe() ->
     receive {S, inner_ready} -> ok end,
     %% `outer_start` is consumed and the mailbox is empty. Send the
     %% OUTER-matching late message FIRST, then the INNER message. FIFO from
-    %% this single driver puts {outer_late, _} BEHIND {inner, _} in S's
+    %% this single driver puts {outer_late, _} AHEAD of {inner, _} in S's
     %% mailbox, so the inner scan skips {outer_late, _} (advancing the save
     %% pointer past it) and matches {inner, _}. On a correct save-pointer
     %% reset the outer resume then finds the skipped {outer_late, _}.
@@ -82,8 +82,19 @@ outer_resume_multi(Driver, Acc) ->
                 [] ->
                     outer_resume_multi(Driver, [V]);
                 _ ->
+                    %% Conservation: the noise entries the inner scan skipped
+                    %% must still be queued, in send order, when the outer
+                    %% resume finishes. Drain and assert both before reporting.
+                    [noise_one, noise_two] = queued_noise(),
                     Driver ! {self(), {outer_order, lists:reverse([V | Acc])}}
             end
+    end.
+
+queued_noise() ->
+    receive
+        noise_one = Noise -> [Noise | queued_noise()];
+        noise_two = Noise -> [Noise | queued_noise()]
+    after 0 -> []
     end.
 
 probe_multi() ->
@@ -92,7 +103,7 @@ probe_multi() ->
     S ! outer_start,
     receive {S, inner_ready} -> ok end,
     %% Interleave outer-matching messages with non-matching noise, all landing
-    %% BEHIND the inner match. The inner scan skips every one of them (the noise
+    %% AHEAD of the inner match. The inner scan skips every one of them (the noise
     %% AND the outer_late tuples), advancing the save pointer, then matches
     %% {inner, _}. The two outer_late messages must survive in order.
     S ! {outer_late, a},

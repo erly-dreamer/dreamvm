@@ -26,7 +26,9 @@ run() ->
      DecodeCleanup}.
 
 %% Exercise native diagnostics through interpreted bytecode and actual owner
-%% snapshots. The Rust harness supplies a waiting native async process.
+%% snapshots. The Rust harness supplies a waiting native async process. The
+%% zero-argument info call returns the cohort list; a BEAM pid is not a
+%% native process, so the per-pid call reports undefined.
 native_info_contract(Pid) ->
     #{type := async,
       home := async,
@@ -74,6 +76,10 @@ native_graph_contract(Resource) ->
             true = Returned =:= Graph,
             #{callback := ReturnedCallback} = Returned,
             {Resource, Caller} = ReturnedCallback()
+    %% The reply has no local deadline of its own; 2s stays under the driving
+    %% test's 5s evaluation budget and turns a wedged service into a named
+    %% error instead of hanging the evaluator.
+    after 2000 -> erlang:error({graph_get_no_reply, Ref})
     end,
     FailureName = native_graph_failed,
     {error, {rejected, Rejected}} =

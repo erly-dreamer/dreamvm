@@ -11,7 +11,11 @@ init() ->
     F = fun() -> {on_load_fun, 1} end,
     Parent = self(),
     Child = spawn(fun() -> Parent ! {spawned_fun, self(), generation()} end),
-    Spawned = receive {spawned_fun, Child, G} -> G after 5000 -> timeout end,
+    %% A missing child completion must fail the load loudly: the recorded
+    %% pair is a published oracle row, not a best-effort diagnostic.
+    Spawned = receive {spawned_fun, Child, G} -> G
+              after 5000 -> erlang:error(on_load_child_missing)
+              end,
     persistent_term:put(fun_order_onload, {F(), Spawned}),
     ok.
 

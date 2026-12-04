@@ -106,7 +106,7 @@ caller_exit() ->
     ok=gen_tcp:send(A2,<<"accepted-before-exit">>),ok=gen_tcp:send(A1,<<"old-ready">>),
     %% Sending a following marker and receiving exactly the marker witnesses
     %% completion of the original caller-independent operation first.
-    Completed=wait_available(W,1000),
+    Completed=wait_recv_oct(W,1000),
     ok=gen_tcp:send(A2,<<"following">>),
     Read=prim_inet:recv(W,0,3000),
     NoReply=receive {inet_async,W,Ref,_} -> wrong_recipient after 0 -> true end,
@@ -114,10 +114,10 @@ caller_exit() ->
     io:format("CALLER_EXIT=~0p~n",[{StillPending,Completed,Read,NoReply}]),
     clean(L1,C1,A1),clean(L2,C2,A2).
 
-wait_available(_W,0) -> error(receive_slot_not_released);
-wait_available(W,N) ->
+wait_recv_oct(_W,0) -> error(recv_oct_stalled);
+wait_recv_oct(W,N) ->
     case prim_inet:getstat(W,[recv_oct]) of
-        {ok,[{recv_oct,0}]} -> receive after 1 -> wait_available(W,N-1) end;
+        {ok,[{recv_oct,0}]} -> receive after 1 -> wait_recv_oct(W,N-1) end;
         {ok,[{recv_oct,Count}]} when Count > 0 -> true
     end.
 

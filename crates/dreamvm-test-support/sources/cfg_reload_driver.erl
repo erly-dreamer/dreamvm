@@ -1,6 +1,6 @@
 %% application:config_change/3 live config-reload fixture.
 %%
-%% Tests the full config-reload sequence as called by OTP's release_handler:
+%% Simulates release_handler's application_controller reload sequence:
 %%   1. Load + start an application with initial env {greeting, hello}.
 %%   2. application_controller:prep_config_change/0 -- snapshots env for all
 %%      running apps; returns [{App, Env}].

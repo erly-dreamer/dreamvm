@@ -1,19 +1,19 @@
 %% OTP `base64` module differential fixture.
 %%
-%% Sweeps the full base64 API surface vs OTP 29.0.1 (stdlib-8.0).
-%% `base64` is pure Erlang with no BIF overrides; the committed `otp/base64.beam`
-%% is loaded by the interp oracle test (oracle.rs) before this fixture.
+%% Sweeps the base64 families through their arity-1 forms plus the urlsafe
+%% and padding arity-2 encode/decode variants; the option-bearing MIME and
+%% string arities (the /2 forms) are not exercised. `base64` is pure Erlang
+%% with no BIF overrides; the committed `otp/base64.beam` is loaded by
+%% interp_oracle_dual_engine_otp29.rs before this fixture.
 %%
-%% Surfaces covered:
-%%   encode/1, encode/2 (urlsafe + padding options)
-%%   decode/1, decode/2 (urlsafe + padding options)
-%%   mime_decode/1 (skips non-base64 chars / whitespace)
-%%   encode_to_string/1, decode_to_string/1, mime_decode_to_string/1
-%%   round-trip identity (standard + urlsafe + no-padding)
-%%   error shapes: bad input -> badarg, bad padding -> badarith
+%% Covered: encode/1, encode/2 and decode/1, decode/2 (urlsafe + padding
+%% options); mime_decode/1 (skips non-base64 chars / whitespace);
+%% encode_to_string/1, decode_to_string/1, mime_decode_to_string/1;
+%% round-trip identity (standard + urlsafe + no-padding); and the error
+%% shapes bad input -> badarg, bad padding -> badarith.
 %%
-%% All expected values verified against OTP 29.0.1 (mise exec -- erl -noshell)
-%% and recorded as `%% OTP 29.0.1:` comments below.
+%% All expected values verified live (mise exec -- erl -noshell) and recorded
+%% as `%% OTP:` comments below.
 %%
 %% OTP source: lib/stdlib/src/base64.erl
 %%   encode/1,2, decode/1,2, mime_decode/1,2,

@@ -71,9 +71,9 @@ run_reload(Gen1Path, Gen2Path) ->
         {self, erlang:check_process_code(self(), ?MOD)}
     },
 
-    %% (3) A soft purge is refused while ANY process lingers in old code, and
-    %% succeeds once they are gone -- even though two processes still hold
-    %% generation-1 funs on their heaps.
+    %% (3) A soft purge is refused while ANY process lingers in old code,
+    %% still refused with one lingerer left, even though two processes then
+    %% hold only dormant generation-1 funs on their heaps.
     SoftWhileLingering = code:soft_purge(?MOD),
     stop_lingerer(Politely),
     SoftWithOneLingerer = code:soft_purge(?MOD),

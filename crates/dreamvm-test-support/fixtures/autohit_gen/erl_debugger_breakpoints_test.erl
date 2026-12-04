@@ -25,8 +25,8 @@
 -define(BODY_LINE, 36).
 -define(BLANK_LINE, 37).
 
-%% Recursively replace every map with a sorted proplist so the printed form is
-%% independent of map iteration order in either runtime.
+%% Recursively normalise values, replacing every map with a sorted {Key, Value}
+%% proplist (keys kept as-is), so printed maps are iteration-order independent.
 norm(M) when is_map(M) -> lists:sort([{K, norm(V)} || {K, V} <- maps:to_list(M)]);
 norm(T) when is_tuple(T) -> list_to_tuple([norm(E) || E <- tuple_to_list(T)]);
 norm(L) when is_list(L) -> [norm(E) || E <- L];

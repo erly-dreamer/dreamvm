@@ -1,8 +1,8 @@
 %% Term order and identity of local funs (dream_fun_term_order_diff). ERTS
 %% orders funs by their entries' module name, index and old_uniq, then free
-%% variables, and two loads of the same code share one fun entry. The zeta
-%% module loads, and its name is interned, before alpha's, so neither load
-%% order nor atom index gives name order.
+%% variables, and two loads of the same code share one fun entry. The probe
+%% loads the zeta module before alpha's and observes the funs' term order:
+%% alpha sorts before zeta.
 -module(fun_order_probe).
 -export([run/2]).
 
@@ -85,4 +85,6 @@ order(X, Y) when X > Y -> gt;
 order(_, _) -> eq.
 
 row(Tag, Value) ->
-    io:format("~s|~p~n", [Tag, Value]).
+    %% ~0p keeps every result on one line: a wrapped continuation line would
+    %% be discarded by the consumer's row projection and hide changed data.
+    io:format("~s|~0p~n", [Tag, Value]).

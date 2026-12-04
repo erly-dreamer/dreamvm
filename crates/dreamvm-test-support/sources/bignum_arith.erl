@@ -2,25 +2,25 @@
 %%
 %% OTP source: erts/emulator/beam/emu/arith_instrs.tab (overflow check on the
 %% small-integer fast path), erts/emulator/beam/big.c:2573 (big_plus/big_minus/
-%% big_times limb-level paths). On the BEAM, an integer operation whose result
-%% exceeds the 60-bit small-integer range (value-based: MAX_SMALL = 2^59 - 1 on
-%% 64-bit) promotes to a heap bignum. DREAM stores integers in Repr::Int(i64)
-%% up to i64 range and Repr::BigInt beyond, so the observable result must match
-%% OTP's arbitrary-precision arithmetic exactly.
+%% big_times limb-level paths). An integer operation whose result exceeds
+%% the engine's small-integer range promotes to a heap bignum, beyond
+%% DREAM's signed 61-bit TAG_SMALL range as beyond OTP's, so the
+%% observable result must match OTP's arbitrary-precision arithmetic
+%% exactly.
 %%
 %% Every operand is a function ARGUMENT, never a literal. Two reasons:
 %%   1. A bignum-valued constant expression is constant-folded by the OTP
-%%      compiler into an inline wide-integer operand, and the loader's bytecode
-%%      disassembler rejects inline integers wider than 64 bits (the operand
-%%      encoding tops out at 64 bits; see bignum_literal.erl for the same
-%%      constraint on standalone bignum literals).
+%%      compiler into an inline wide-integer operand, which the
+%%      bignum_inline fixture already covers (the disassembler decodes wide
+%%      inline operands rather than rejecting them; see bignum_literal.erl
+%%      for standalone bignum literal coverage).
 %%   2. Driving via arguments forces every bignum to be produced at runtime by
 %%      the arithmetic opcodes -- which is exactly the path under test. The
 %%      bignum lives in a register, never in the literal pool.
 %%
 %% Two coverage classes:
 %%   - small-arg -> bignum-result (overflow promotion): both args fit i64 but
-%%     the product crosses i64 (mul/2, square/1).
+%%     the product crosses the small-integer boundary (mul/2, square/1).
 %%   - bignum-operand arithmetic (limb-level): an arg is first squared into a
 %%     bignum, then that bignum is an operand to a further op so big_plus/
 %%     big_minus/big_times run (big_plus_sq/2, big_minus_sq/2, big_times_sq/2).

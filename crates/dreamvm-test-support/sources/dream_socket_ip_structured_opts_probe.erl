@@ -197,7 +197,7 @@ msfilter_rejects() ->
 
 %% --- accessors OTP's table leaves out ----------------------------------------
 
-%% The five set-only options have a `NULL` getter and `pktoptions` a `NULL`
+%% The six set-only options have a `NULL` getter and `pktoptions` a `NULL`
 %% setter; both report the option without a value, unlike a rejected value.
 set_only_getters() ->
     S = udp(),

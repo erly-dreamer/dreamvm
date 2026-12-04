@@ -50,7 +50,11 @@ self_view(Items) -> process_info(self(), Items).
 %% waiting in a receive.
 spawn_neighbour() ->
     Neighbour = spawn_link(?MODULE, neighbour_wait, [self()]),
-    receive {neighbour_ready, Neighbour} -> ok end,
+    %% 1s keeps the readiness bound well under the caller's default 5s
+    %% gen_server:call budget (bound + status poll below together stay < 2s).
+    receive {neighbour_ready, Neighbour} -> ok
+    after 1000 -> erlang:error({neighbour_not_ready, Neighbour})
+    end,
     ok = await_status(Neighbour, waiting, 500),
     Neighbour.
 
