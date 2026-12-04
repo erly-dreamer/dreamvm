@@ -92,12 +92,24 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        // Graceful kill first, then hard-kill the launcher child.
-        let _ = otp_command("epmd")
+        // Graceful kill first, bounded so a wedged `epmd -kill` cannot hang
+        // the test binary in Drop; then hard-kill the launcher child.
+        if let Ok(mut kill) = otp_command("epmd")
             .arg("-port")
             .arg(self.port.to_string())
             .arg("-kill")
-            .output();
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if matches!(kill.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            let _ = kill.kill();
+            let _ = kill.wait();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -234,6 +246,9 @@ fn connect_and_rpc_call_returns_node_name() {
     // Start a dedicated EPMD daemon.
     let _epmd = match EpmdGuard::start(epmd_port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("could not start epmd on port {epmd_port} for a selected OTP row")
+        }
         None => {
             eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
             return;
@@ -246,6 +261,9 @@ fn connect_and_rpc_call_returns_node_name() {
 
     let erl_child = match start_otp_node(epmd_port, dist_port, node_name, cookie) {
         Some(c) => c,
+        None if matrix_row_required() => {
+            panic!("could not start OTP node {node_name} for a selected OTP row")
+        }
         None => return,
     };
 
@@ -382,6 +400,9 @@ fn connect_and_rpc_call_large_fragmented_arg() {
 
     let _epmd = match EpmdGuard::start(epmd_port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("could not start epmd on port {epmd_port} for a selected OTP row")
+        }
         None => {
             eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
             return;
@@ -393,6 +414,9 @@ fn connect_and_rpc_call_large_fragmented_arg() {
 
     let erl_child = match start_otp_node(epmd_port, dist_port, node_name, cookie) {
         Some(c) => c,
+        None if matrix_row_required() => {
+            panic!("could not start OTP node {node_name} for a selected OTP row")
+        }
         None => return,
     };
     let _node_guard = OtpNodeGuard { child: erl_child };
@@ -645,11 +669,14 @@ fn try_warm_atom_cache_reuse(
     let after_first = conn
         .atom_cache_stats()
         .expect("DFLAG_DIST_HDR_ATOM_CACHE negotiated by default");
-    if after_first.outbound_hits != 0 {
-        return Err(format!(
-            "first (cold) call should teach atoms with no outbound hits; got {after_first:?}"
-        ));
-    }
+    // The counter contract is deterministic on a fresh connection: once both
+    // replies have arrived, a wrong hit count is an encoder defect, not a
+    // transient race, so it panics instead of joining the retry loop (where a
+    // later attempt's success could supersede it).
+    assert_eq!(
+        after_first.outbound_hits, 0,
+        "first (cold) call should teach atoms with no outbound hits; got {after_first:?}"
+    );
 
     // Second call: identical atoms -> reused from the outbound cache and
     // emitted as ATOM_CACHE_REFs. If OTP could not decode those slot
@@ -664,11 +691,10 @@ fn try_warm_atom_cache_reuse(
     let after_second = conn
         .atom_cache_stats()
         .expect("DFLAG_DIST_HDR_ATOM_CACHE negotiated by default");
-    if after_second.outbound_hits == 0 {
-        return Err(format!(
-            "second call should reuse cached atoms (outbound_hits > 0); got {after_second:?}"
-        ));
-    }
+    assert!(
+        after_second.outbound_hits > 0,
+        "second call should reuse cached atoms (outbound_hits > 0); got {after_second:?}"
+    );
     Ok(())
 }
 
@@ -738,6 +764,9 @@ fn connect_with_dynamic_name_gets_acceptor_assigned_name() {
 
     let _epmd = match EpmdGuard::start(epmd_port) {
         Some(d) => d,
+        None if matrix_row_required() => {
+            panic!("could not start epmd on port {epmd_port} for a selected OTP row")
+        }
         None => {
             eprintln!("hint: could not start epmd on port {epmd_port}; skipping");
             return;
@@ -749,6 +778,9 @@ fn connect_with_dynamic_name_gets_acceptor_assigned_name() {
 
     let erl_child = match start_otp_node(epmd_port, dist_port, node_name, cookie) {
         Some(c) => c,
+        None if matrix_row_required() => {
+            panic!("could not start OTP node {node_name} for a selected OTP row")
+        }
         None => return,
     };
     let _node_guard = OtpNodeGuard { child: erl_child };

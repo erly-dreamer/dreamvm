@@ -19,7 +19,18 @@ use erly_symbols::NodeName;
 fn shared_readonly_otp_fixture() -> Option<&'static OtpFixture> {
     static FIXTURE: OnceLock<Option<OtpFixture>> = OnceLock::new();
     FIXTURE
-        .get_or_init(|| OtpFixture::start(&OtpNodeSpec::new("erldist_tokio_shared")))
+        .get_or_init(|| {
+            // The result is cached for the whole test process, so a transient
+            // startup failure would poison every later fixture user; retry a
+            // few times before caching the absence.
+            for _ in 0..3 {
+                if let Some(fixture) = OtpFixture::start(&OtpNodeSpec::new("erldist_tokio_shared"))
+                {
+                    return Some(fixture);
+                }
+            }
+            None
+        })
         .as_ref()
 }
 
@@ -199,16 +210,22 @@ async fn listener_accept_no_epmd() {
     let peer_name = NodeName::parse("erly_acceptor@127.0.0.1").expect("static valid");
     let connect_opts = ConnectOptions::default();
 
-    let (accepted, initiated) = tokio::join!(
-        listener.accept(),
-        connect_at(
-            connect_addr,
-            &local_initiator,
-            &peer_name,
-            "erly_testcookie",
-            &connect_opts,
-        ),
-    );
+    // Bound the joined pair so a regression cannot hang the test until the
+    // runner-wide timeout with the diagnostics already lost.
+    let (accepted, initiated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            listener.accept(),
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            ),
+        )
+    })
+    .await
+    .expect("loopback accept/connect must settle within 10 s");
 
     let (server_conn, client_conn) = match (accepted, initiated) {
         (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
@@ -270,6 +287,7 @@ async fn bind_adopts_epmd_assigned_creation() {
     // Retry the registration briefly: `EpmdGuard::start` does not block on the
     // daemon being ready to accept connections.
     let mut listener = None;
+    let mut last_bind_error = None;
     for _ in 0..50 {
         match bind(
             &local_acceptor,
@@ -283,12 +301,19 @@ async fn bind_adopts_epmd_assigned_creation() {
                 listener = Some(l);
                 break;
             }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(40)).await,
+            Err(e) => {
+                last_bind_error = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
         }
     }
     let mut listener = match listener {
         Some(l) => l,
-        None => return, // epmd never came up; skip rather than flake.
+        // EPMD is demonstrably up at this point, so exhausting the retries is
+        // a bind failure worth reporting, not an availability skip.
+        None => {
+            panic!("bind never succeeded against a running epmd; last error: {last_bind_error:?}")
+        }
     };
 
     let assigned = listener.creation();
@@ -314,16 +339,22 @@ async fn bind_adopts_epmd_assigned_creation() {
     let local_initiator = make_static_initiator_identity("erly_creation_peer@127.0.0.1", 7);
     let connect_opts = ConnectOptions::default();
 
-    let (accepted, initiated) = tokio::join!(
-        listener.accept(),
-        connect_at(
-            connect_addr,
-            &local_initiator,
-            &peer_name,
-            "erly_testcookie",
-            &connect_opts,
-        ),
-    );
+    // Bound the joined pair so a regression cannot hang the test until the
+    // runner-wide timeout with the diagnostics already lost.
+    let (accepted, initiated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            listener.accept(),
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            ),
+        )
+    })
+    .await
+    .expect("loopback accept/connect must settle within 10 s");
 
     let server_conn = match (accepted, initiated) {
         (Ok(server_conn), Ok(_client_conn)) => server_conn,
@@ -362,16 +393,22 @@ async fn listener_accept_allow_simultaneous_no_epmd() {
     let peer_name = NodeName::parse("erly_sim_acceptor@127.0.0.1").expect("static valid");
     let connect_opts = ConnectOptions::default();
 
-    let (accepted, initiated) = tokio::join!(
-        listener.accept(),
-        connect_at(
-            connect_addr,
-            &local_initiator,
-            &peer_name,
-            "erly_testcookie",
-            &connect_opts,
-        ),
-    );
+    // Bound the joined pair so a regression cannot hang the test until the
+    // runner-wide timeout with the diagnostics already lost.
+    let (accepted, initiated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            listener.accept(),
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            ),
+        )
+    })
+    .await
+    .expect("loopback accept/connect must settle within 10 s");
 
     let (server_conn, client_conn) = match (accepted, initiated) {
         (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
@@ -424,16 +461,22 @@ async fn listener_accept_up_pending_no_epmd() {
         ..ConnectOptions::default()
     };
 
-    let (accepted, initiated) = tokio::join!(
-        listener.accept(),
-        connect_at(
-            connect_addr,
-            &local_initiator,
-            &peer_name,
-            "erly_testcookie",
-            &connect_opts,
-        ),
-    );
+    // Bound the joined pair so a regression cannot hang the test until the
+    // runner-wide timeout with the diagnostics already lost.
+    let (accepted, initiated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            listener.accept(),
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            ),
+        )
+    })
+    .await
+    .expect("loopback accept/connect must settle within 10 s");
 
     let (server_conn, client_conn) = match (accepted, initiated) {
         (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
@@ -482,16 +525,22 @@ async fn listener_accept_dynamic_name_no_epmd() {
     let peer_name = NodeName::parse("erly_dyn_acceptor@127.0.0.1").expect("static valid");
     let connect_opts = ConnectOptions::default();
 
-    let (accepted, initiated) = tokio::join!(
-        listener.accept(),
-        connect_at(
-            connect_addr,
-            &local_initiator,
-            &peer_name,
-            "erly_testcookie",
-            &connect_opts,
-        ),
-    );
+    // Bound the joined pair so a regression cannot hang the test until the
+    // runner-wide timeout with the diagnostics already lost.
+    let (accepted, initiated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            listener.accept(),
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            ),
+        )
+    })
+    .await
+    .expect("loopback accept/connect must settle within 10 s");
 
     let (server_conn, client_conn) = match (accepted, initiated) {
         (Ok(server_conn), Ok(client_conn)) => (server_conn, client_conn),
@@ -545,16 +594,22 @@ async fn listener_applies_predicate_to_dynamic_name_no_epmd() {
     let peer_name = NodeName::parse("erly_dyn_reject_acceptor@127.0.0.1").expect("static valid");
     let connect_opts = ConnectOptions::default();
 
-    let (accepted, initiated) = tokio::join!(
-        listener.accept(),
-        connect_at(
-            connect_addr,
-            &local_initiator,
-            &peer_name,
-            "erly_testcookie",
-            &connect_opts,
-        ),
-    );
+    // Bound the joined pair so a regression cannot hang the test until the
+    // runner-wide timeout with the diagnostics already lost.
+    let (accepted, initiated) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            listener.accept(),
+            connect_at(
+                connect_addr,
+                &local_initiator,
+                &peer_name,
+                "erly_testcookie",
+                &connect_opts,
+            ),
+        )
+    })
+    .await
+    .expect("loopback accept/connect must settle within 10 s");
 
     match accepted {
         Err(DistTokioError::AcceptRefused {
@@ -619,9 +674,15 @@ async fn listener_pending_handshake_limit_is_enforced() {
         DistTokioError::TooManyPendingHandshakes { limit: 1 }
     ));
 
-    let server_conn = pending.complete().await.expect("first handshake completes");
-    let client_conn = initiated
+    // Bound the pending-handshake completion so a regression cannot hang
+    // here with no phase-local diagnostic.
+    let server_conn = tokio::time::timeout(std::time::Duration::from_secs(10), pending.complete())
         .await
+        .expect("first handshake must complete within 10 s")
+        .expect("first handshake completes");
+    let client_conn = tokio::time::timeout(std::time::Duration::from_secs(10), initiated)
+        .await
+        .expect("initiator task must join within 10 s")
         .expect("initiator task joins")
         .expect("initiator handshake completes");
     assert_eq!(server_conn.peer().name, local_initiator.node_name);
