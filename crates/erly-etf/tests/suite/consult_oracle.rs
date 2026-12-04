@@ -32,14 +32,39 @@
 // `gen-erl-term-oracle`; its header says how to refresh it.
 // See ADR 0008 for the oracle discipline. DO NOT hand-edit the oracle file.
 
-use std::collections::HashMap;
-
 use erly_etf::consult::parse_term;
 use erly_etf::{decode_with_prefix, encode_with_prefix};
+use serde::Deserialize;
 
 // ---------------------------------------------------------------------------
 // Oracle file loading
 // ---------------------------------------------------------------------------
+
+/// The typed oracle schema. Deserialization itself enforces per-row
+/// completeness: a missing required field, an empty `[[entry]]` table, or a
+/// repeated field fails the whole read instead of shrinking the corpus.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OracleDocument {
+    entry: Vec<EntryRow>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryRow {
+    description: String,
+    source: String,
+    outcome: String,
+    encoded_hex: Option<String>,
+    error_line: Option<u32>,
+    error_col: Option<u32>,
+    /// Which of `parse_term`'s failure paths OTP took. Recorded for the
+    /// reader; asserted present on every `error` row below.
+    otp_error: Option<String>,
+    /// OTP's message text. Recorded for the reader; asserted present on
+    /// every `error` row below (our own wording deliberately differs).
+    reason: Option<String>,
+}
 
 #[derive(Debug)]
 enum Expectation {
@@ -60,102 +85,41 @@ struct OracleEntry {
 }
 
 fn parse_oracle(text: &str) -> Vec<OracleEntry> {
-    let mut entries: Vec<OracleEntry> = Vec::new();
-    let mut current: Option<HashMap<String, String>> = None;
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == "[[entry]]" {
-            if let Some(fields) = current.take() {
-                entries.push(fields_to_entry(fields));
-            }
-            current = Some(HashMap::new());
-            continue;
-        }
-        if let Some(ref mut fields) = current
-            && let Some((key, rest)) = line.split_once(" = ")
-        {
-            fields.insert(key.trim().to_string(), toml_string_value(rest));
-        }
-    }
-    if let Some(fields) = current {
-        entries.push(fields_to_entry(fields));
-    }
-    entries
-}
-
-fn fields_to_entry(fields: HashMap<String, String>) -> OracleEntry {
-    let get = |key: &str| {
-        fields
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| panic!("oracle entry missing `{key}`: {fields:?}"))
-    };
-    let number = |key: &str| {
-        get(key)
-            .parse::<u32>()
-            .unwrap_or_else(|e| panic!("oracle `{key}` is not a number: {e}"))
-    };
-    let description = get("description");
-    let expectation = match get("outcome").as_str() {
-        "ok" => Expectation::Accepts {
-            encoded_hex: get("encoded_hex"),
-        },
-        "error" => Expectation::Refuses {
-            line: number("error_line"),
-            col: number("error_col"),
-        },
-        other => panic!("[{description}] oracle has unknown outcome {other:?}"),
-    };
-    OracleEntry {
-        description,
-        source: get("source"),
-        expectation,
-    }
-}
-
-fn toml_string_value(s: &str) -> String {
-    let s = s.trim();
-
-    // TOML multi-line literal string: '''...''' (triple single-quotes each side).
-    // Used by serde_toml for strings containing single-quotes.
-    if s.starts_with("'''") && s.ends_with("'''") && s.len() >= 6 {
-        return s[3..s.len() - 3].to_string();
-    }
-    // TOML literal string: '...' -- no escape processing.
-    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        return s[1..s.len() - 1].to_string();
-    }
-
-    // TOML basic (double-quoted) string: "..." -- unescape escape sequences.
-    let inner = s
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+    let doc: OracleDocument = toml::from_str(text).expect("oracle fixture parses as typed TOML");
+    doc.entry
+        .into_iter()
+        .map(|row| {
+            let expectation = match row.outcome.as_str() {
+                "ok" => Expectation::Accepts {
+                    encoded_hex: row.encoded_hex.unwrap_or_else(|| {
+                        panic!("[{}] `ok` row missing `encoded_hex`", row.description)
+                    }),
+                },
+                "error" => {
+                    let _ = row.otp_error.unwrap_or_else(|| {
+                        panic!("[{}] `error` row missing `otp_error`", row.description)
+                    });
+                    let _ = row.reason.unwrap_or_else(|| {
+                        panic!("[{}] `error` row missing `reason`", row.description)
+                    });
+                    Expectation::Refuses {
+                        line: row.error_line.unwrap_or_else(|| {
+                            panic!("[{}] `error` row missing `error_line`", row.description)
+                        }),
+                        col: row.error_col.unwrap_or_else(|| {
+                            panic!("[{}] `error` row missing `error_col`", row.description)
+                        }),
+                    }
                 }
-                None => out.push('\\'),
+                other => panic!("[{}] oracle has unknown outcome {other:?}", row.description),
+            };
+            OracleEntry {
+                description: row.description,
+                source: row.source,
+                expectation,
             }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 fn hex_decode(hex: &str) -> Vec<u8> {
@@ -177,35 +141,29 @@ fn hex_encode(bytes: &[u8]) -> String {
 // Map-aware structural equality helpers
 // ---------------------------------------------------------------------------
 
-/// Returns true if the entry's source contains a map literal.
-/// These entries use structural equality rather than byte equality because
-/// OTP's ETF encoder may emit map keys in a different order than ours.
-fn is_map_entry(source: &str) -> bool {
-    source.contains("#{")
-}
-
 use erly_etf::Term;
 
-/// Compare two terms for equality, treating maps as order-insensitive sets.
+/// Compare two terms for equality, treating maps as order-insensitive
+/// one-to-one pair matches: every left pair must match a distinct right
+/// pair, so repeated left pairs cannot all borrow one right pair.
 fn terms_equal_map_insensitive(a: &Term, b: &Term) -> bool {
     match (a, b) {
         (Term::Map(pa), Term::Map(pb)) => {
             if pa.len() != pb.len() {
                 return false;
             }
-            // Check every key in `pa` exists in `pb` with equal value.
-            for (ka, va) in pa {
-                match pb
-                    .iter()
-                    .find(|(kb, _)| terms_equal_map_insensitive(ka, kb))
-                {
-                    Some((_, vb)) => {
+            let mut matched = vec![false; pb.len()];
+            'each_left: for (ka, va) in pa {
+                for (index, (kb, vb)) in pb.iter().enumerate() {
+                    if !matched[index] && terms_equal_map_insensitive(ka, kb) {
                         if !terms_equal_map_insensitive(va, vb) {
                             return false;
                         }
+                        matched[index] = true;
+                        continue 'each_left;
                     }
-                    None => return false,
                 }
+                return false;
             }
             true
         }
@@ -279,11 +237,13 @@ fn erl_term_oracle() {
             }
         };
 
-        // Step 2: for non-map entries, encode and compare bytes; for map
-        // entries the comparison is structural on the parsed value, so
-        // the local codec's normalization cannot mask a parser
-        // difference by decoding both sides through it.
-        if is_map_entry(&entry.source) {
+        // Step 2: for non-map entries, encode and compare bytes; for
+        // map-valued parses the comparison is structural on the parsed
+        // value, so the local codec's normalization cannot mask a parser
+        // difference by decoding both sides through it. The choice reads
+        // the parsed shape, not the source text: a source like `# {a =>
+        // 1}` can spell a map without containing `#{`.
+        if matches!(term, Term::Map(_)) {
             let oracle_term = match decode_with_prefix(&oracle_bytes) {
                 Ok(oracle) => oracle,
                 Err(e) => {
@@ -374,4 +334,29 @@ fn erl_term_oracle_rejections() {
         failures, 0,
         "{failures} rejection entries failed (see output above)"
     );
+}
+
+#[test]
+fn map_insensitive_comparison_matches_pairs_one_to_one() {
+    // Structural map equality consumes each right-hand pair at most once:
+    // two copies of one left pair cannot both borrow a single right pair,
+    // and reordered pairs still match one-to-one.
+    use erly_symbols::Atom;
+
+    let atom = |s: &str| Term::Atom(Atom::known(s));
+    let one = || Term::SmallInteger(1);
+    let two = || Term::SmallInteger(2);
+    let map = |pairs: Vec<(Term, Term)>| Term::Map(pairs);
+
+    let repeated = map(vec![(atom("a"), one()), (atom("a"), one())]);
+    let distinct = map(vec![(atom("a"), one()), (atom("b"), two())]);
+    let reordered = map(vec![(atom("b"), two()), (atom("a"), one())]);
+    let both_repeated = map(vec![(atom("a"), one()), (atom("a"), one())]);
+
+    assert!(
+        !terms_equal_map_insensitive(&repeated, &distinct),
+        "repeated left pairs must not reuse one right pair"
+    );
+    assert!(terms_equal_map_insensitive(&distinct, &reordered));
+    assert!(terms_equal_map_insensitive(&repeated, &both_repeated));
 }

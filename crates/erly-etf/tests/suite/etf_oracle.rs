@@ -14,119 +14,32 @@
 // See ADR 0008 for the oracle discipline. DO NOT hand-edit the oracle file.
 
 use erly_etf::{decode_with_prefix, encode_with_prefix};
+use serde::Deserialize;
 
 // ---------------------------------------------------------------------------
-// Minimal inline TOML parser for the oracle file schema.
-//
-// Avoids adding a `toml` dev-dep to erly-etf. The oracle file format is
-// simple enough for a hand-rolled parser:
-//
-//   [[entry]]
-//   description  = "..."
-//   source       = "..."
-//   encoded_hex  = "..."
-//
-// We extract these three fields per block and return a Vec of OracleEntry.
+// Oracle loading
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+/// The typed oracle schema. Deserialization itself enforces per-row
+/// completeness: a missing field, an empty `[[entry]]` table, or a repeated
+/// field fails the whole read instead of silently shrinking the corpus.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OracleDocument {
+    entry: Vec<OracleEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OracleEntry {
     description: String,
-    #[allow(dead_code)]
     source: String,
     encoded_hex: String,
 }
 
 fn parse_oracle(text: &str) -> Vec<OracleEntry> {
-    fn flush(
-        entries: &mut Vec<OracleEntry>,
-        description: &mut Option<String>,
-        source: &mut Option<String>,
-        encoded_hex: &mut Option<String>,
-    ) {
-        match (description.take(), source.take(), encoded_hex.take()) {
-            (Some(d), Some(s), Some(e)) => entries.push(OracleEntry {
-                description: d,
-                source: s,
-                encoded_hex: e,
-            }),
-            // A partially-filled row would silently shrink the corpus;
-            // the committed fixture must parse completely.
-            (None, None, None) => {}
-            _ => panic!("incomplete [[entry]] row in the ETF oracle"),
-        }
-    }
-
-    let mut entries: Vec<OracleEntry> = Vec::new();
-    let mut description: Option<String> = None;
-    let mut source: Option<String> = None;
-    let mut encoded_hex: Option<String> = None;
-
-    for line in text.lines() {
-        let line = line.trim();
-        // Skip comment lines and blank lines.
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == "[[entry]]" {
-            // Flush the previous entry; all fields must be present.
-            flush(
-                &mut entries,
-                &mut description,
-                &mut source,
-                &mut encoded_hex,
-            );
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("description = ") {
-            description = Some(toml_string_value(rest));
-        } else if let Some(rest) = line.strip_prefix("source = ") {
-            source = Some(toml_string_value(rest));
-        } else if let Some(rest) = line.strip_prefix("encoded_hex = ") {
-            encoded_hex = Some(toml_string_value(rest));
-        }
-    }
-    // Flush the last entry.
-    flush(
-        &mut entries,
-        &mut description,
-        &mut source,
-        &mut encoded_hex,
-    );
-    entries
-}
-
-/// Extract the bare string value from a TOML `"..."` literal, handling basic
-/// escape sequences that appear in practice (`\\`, `\n`, `\t`, `\"`).
-fn toml_string_value(s: &str) -> String {
-    let s = s.trim();
-    // Strip surrounding quotes.
-    let inner = s
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s);
-    // Unescape.
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    let doc: OracleDocument = toml::from_str(text).expect("oracle fixture parses as typed TOML");
+    doc.entry
 }
 
 fn hex_decode(hex: &str) -> Vec<u8> {
@@ -167,8 +80,8 @@ fn etf_oracle_roundtrip() {
             Ok(t) => t,
             Err(e) => {
                 eprintln!(
-                    "FAIL [{}]: decode error: {e}\n  oracle hex: {}",
-                    entry.description, entry.encoded_hex
+                    "FAIL [{}]: decode error: {e}\n  source: {:?}\n  oracle hex: {}",
+                    entry.description, entry.source, entry.encoded_hex
                 );
                 failures += 1;
                 continue;

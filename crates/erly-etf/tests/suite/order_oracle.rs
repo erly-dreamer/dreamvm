@@ -16,14 +16,24 @@
 // skip would read as coverage.
 
 use std::cmp::Ordering;
-use std::path::Path;
 
-use erly_etf::{EtfFloat, Term, compare_terms};
+use erly_etf::{EtfFloat, Term, compare_terms, compare_terms_exact};
 use erly_symbols::Atom;
+use serde::Deserialize;
 
 const FIXTURE_REL: &str = "tests/fixtures/etf_term_order_oracle.toml";
 
-#[derive(Debug)]
+/// The typed oracle schema. Deserialization itself enforces per-row
+/// completeness: a missing field, an empty `[[entry]]` table, or a repeated
+/// field fails the whole read instead of silently shrinking the corpus.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OracleDocument {
+    entry: Vec<OracleEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OracleEntry {
     description: String,
     left: String,
@@ -32,95 +42,8 @@ struct OracleEntry {
 }
 
 fn parse_oracle(text: &str) -> Vec<OracleEntry> {
-    let mut entries = Vec::new();
-    let mut description = None;
-    let mut left = None;
-    let mut right = None;
-    let mut ordering = None;
-
-    let flush = |entries: &mut Vec<OracleEntry>,
-                 d: &mut Option<String>,
-                 l: &mut Option<String>,
-                 r: &mut Option<String>,
-                 o: &mut Option<String>| {
-        match (d.take(), l.take(), r.take(), o.take()) {
-            (Some(d), Some(l), Some(r), Some(o)) => entries.push(OracleEntry {
-                description: d,
-                left: l,
-                right: r,
-                ordering: o,
-            }),
-            // A partially-filled row would silently shrink the corpus;
-            // the committed fixture must parse completely.
-            (None, None, None, None) => {}
-            _ => panic!("incomplete [[entry]] row in the term-order oracle"),
-        }
-    };
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == "[[entry]]" {
-            flush(
-                &mut entries,
-                &mut description,
-                &mut left,
-                &mut right,
-                &mut ordering,
-            );
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("description = ") {
-            description = Some(toml_string_value(rest));
-        } else if let Some(rest) = line.strip_prefix("left = ") {
-            left = Some(toml_string_value(rest));
-        } else if let Some(rest) = line.strip_prefix("right = ") {
-            right = Some(toml_string_value(rest));
-        } else if let Some(rest) = line.strip_prefix("ordering = ") {
-            ordering = Some(toml_string_value(rest));
-        }
-    }
-    flush(
-        &mut entries,
-        &mut description,
-        &mut left,
-        &mut right,
-        &mut ordering,
-    );
-    entries
-}
-
-/// Extract the bare string value from a TOML `"..."` literal, handling
-/// the escape sequences that appear in the curated inputs.
-fn toml_string_value(s: &str) -> String {
-    let s = s.trim();
-    let inner = s
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(s);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    let doc: OracleDocument = toml::from_str(text).expect("oracle fixture parses as typed TOML");
+    doc.entry
 }
 
 // ---------------------------------------------------------------------------
@@ -315,9 +238,11 @@ impl<'a> Parser<'a> {
         // duplicate key in the source never yields a duplicate pair.
         // Duplicate associations are outside the curated grammar: reject
         // loudly rather than building a map value Erlang cannot produce.
+        // Keys compare in OTP's exact order, where integer `1` and float
+        // `1.0` stay distinct keys.
         for i in 0..pairs.len() {
             for later in &pairs[i + 1..] {
-                if compare_terms(&pairs[i].0, &later.0) == std::cmp::Ordering::Equal {
+                if compare_terms_exact(&pairs[i].0, &later.0) == std::cmp::Ordering::Equal {
                     return Err(format!(
                         "duplicate map association is not supported: {:?}",
                         pairs[i].0
@@ -346,12 +271,15 @@ impl<'a> Parser<'a> {
                     }
                     let text =
                         std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())?;
-                    // Erlang string escapes are outside the curated
-                    // grammar: reject loudly rather than copying the raw
-                    // bytes as segment values.
-                    if text.contains('\\') {
+                    // Erlang string escapes and non-ASCII characters are
+                    // outside the curated grammar: OTP would decode an
+                    // escape to its codepoint and build a UTF-8-backed
+                    // segment value, where copying the raw bytes would
+                    // silently produce different segment values. Reject
+                    // loudly instead.
+                    if text.chars().any(|c| c == '\\' || !c.is_ascii()) {
                         return Err(format!(
-                            "string-segment escapes are not supported: {text:?}"
+                            "string-segment escapes and non-ASCII characters are not supported: {text:?}"
                         ));
                     }
                     for byte in text.bytes() {
@@ -362,8 +290,13 @@ impl<'a> Parser<'a> {
                     let val = self.uint()?;
                     let size = if self.peek() == Some(b':') {
                         self.eat(b':')?;
-                        u32::try_from(self.uint()?)
-                            .map_err(|e| format!("segment size out of u32 range: {e}"))?
+                        let width = self.uint()?;
+                        // `push_bits` shifts a u128 by the width, so the
+                        // curated grammar bounds segment widths to 128.
+                        if width > 128 {
+                            return Err(format!("segment width {width} exceeds the supported 128"));
+                        }
+                        width as u32
                     } else {
                         8
                     };
@@ -493,19 +426,10 @@ fn build(source: &str) -> Term {
 
 #[test]
 fn term_order_matches_oracle() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_REL);
-    let text = std::fs::read_to_string(&fixture).unwrap_or_else(|e| {
-        panic!(
-            "cannot read the committed oracle {}: {e}; restore it from repository history",
-            fixture.display()
-        )
-    });
-
-    let entries = parse_oracle(&text);
+    let entries = parse_oracle(include_str!("../fixtures/etf_term_order_oracle.toml"));
     assert!(
         !entries.is_empty(),
-        "oracle fixture parsed to zero entries -- check the file at {}",
-        fixture.display()
+        "oracle fixture parsed to zero entries -- check the file at {FIXTURE_REL}"
     );
 
     let mut failures = 0usize;
