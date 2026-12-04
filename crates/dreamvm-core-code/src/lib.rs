@@ -5737,7 +5737,8 @@ impl CodeServer {
     }
 
     /// Installs the dynamic `erlang:load_nif/2` dev builder/loader callback.
-    /// While one is installed, `load_nif/2` calls route through
+    /// While one is installed and dev reload is enabled
+    /// ([`Self::set_dev_reload_enabled`]), `load_nif/2` calls route through
     /// [`Self::run_dev_nif_loader`], which passes the caller's heap and
     /// reports the hook's `Some` outcome as the call's result.
     pub fn set_dev_nif_loader(&self, loader: Option<DevNifLoadFn>) {
@@ -7998,6 +7999,26 @@ mod hook_replacement_locks {
         assert!(
             replaced_flag.load(Ordering::SeqCst),
             "the replaced writer must be dropped after the lock is released"
+        );
+    }
+
+    /// Invoking the installed writer must run it outside the read guard, so
+    /// the callback can itself take this server's locks.
+    #[test]
+    fn an_invoked_host_writer_runs_outside_the_read_guard() {
+        let server = Arc::new(CodeServer::new());
+        let lock_free = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&lock_free);
+        let callback_server = Arc::clone(&server);
+        let hook: HostWriteFn = Arc::new(move |_, _| {
+            observed.store(callback_server.host_writer.try_write().is_ok(), Ordering::SeqCst);
+            Ok(())
+        });
+        server.set_host_writer(hook);
+        server.write_host_output(true, b"probe").expect("host writer runs");
+        assert!(
+            lock_free.load(Ordering::SeqCst),
+            "the writer must be invoked with this server's lock released"
         );
     }
 
