@@ -122,45 +122,41 @@ fn is_multi_app(root: &Path, config: &[Term]) -> bool {
 /// no `.app.src` file in it declares an application; the caller then falls
 /// back to the directory name, as rebar3 does for the vast majority of
 /// projects.
-/// The application names declared by the `.app.src` files in `src_dir`.
+/// The application name declared by the single `.app.src` file in `src_dir`.
 ///
 /// Pinned rebar3 refuses a `src/` directory carrying more than one
-/// `.app.src` declaration (`rebar_app_discover.erl` throws
-/// `multiple_app_files`), so two files naming different applications
-/// surface as [`ProjectError::Rebar3AmbiguousAppName`] instead of
-/// silently selecting one. Files that do not parse as application
-/// declarations are skipped, as rebar3 skips them.
+/// `.app.src` file before it consults any of their contents
+/// (`rebar_app_discover.erl` throws `multiple_app_files`), so the file
+/// count is checked first and the conflict surfaces as
+/// [`ProjectError::Rebar3MultipleAppSrc`] with the descriptor paths in
+/// deterministic (sorted) order, whether or not the declarations agree.
 ///
-/// Returns `Ok(None)` when no eligible declaration exists (the caller
-/// falls back to the directory name, as rebar3 does for the vast
-/// majority of projects) or when `src_dir` does not exist or cannot be
-/// read.
+/// Returns `Ok(None)` when no descriptor exists (the caller falls back
+/// to the directory name, as rebar3 does for the vast majority of
+/// projects), when the single descriptor does not parse as an
+/// application declaration, or when `src_dir` does not exist or cannot
+/// be read.
 fn app_name_from_app_src(root: &Path, src_dir: &Path) -> Result<Option<String>, ProjectError> {
     let Ok(rd) = std::fs::read_dir(src_dir) else {
         return Ok(None);
     };
-    let mut names: Vec<String> = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        let is_app_src = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(".app.src"));
-        if !is_app_src {
-            continue;
-        }
-        if let Some(name) = std::fs::read(&path).ok().and_then(|c| app_src_name(&c)) {
-            names.push(name);
-        }
-    }
-    names.sort();
-    names.dedup();
-    match names.as_slice() {
+    let mut descriptors: Vec<String> = rd
+        .flatten()
+        .filter_map(|entry| entry.path().to_str().map(str::to_owned))
+        .filter(|path| path.ends_with(".app.src"))
+        .collect();
+    descriptors.sort();
+    match descriptors.as_slice() {
         [] => Ok(None),
-        [one] => Ok(Some(one.clone())),
-        _ => Err(ProjectError::Rebar3AmbiguousAppName {
+        [one] => {
+            let Some(content) = std::fs::read(one).ok() else {
+                return Ok(None);
+            };
+            Ok(app_src_name(&content))
+        }
+        _ => Err(ProjectError::Rebar3MultipleAppSrc {
             root: root.to_path_buf(),
-            names,
+            descriptors,
         }),
     }
 }
@@ -634,12 +630,13 @@ mod tests {
         assert_eq!(project.beam_dirs.len(), 2);
     }
 
-    /// Two `.app.src` declarations naming different applications make the
-    /// identity ambiguous; pinned rebar3 refuses such a directory
-    /// (`multiple_app_files`), so discovery fails loud with both names
-    /// instead of silently selecting one.
+    /// Two `.app.src` files in one application make the identity
+    /// ambiguous whether or not they agree; pinned rebar3 refuses the
+    /// directory before consulting any descriptor
+    /// (`multiple_app_files`), so discovery fails loud with the
+    /// conflicting descriptor paths in sorted order.
     #[test]
-    fn ambiguous_app_src_declarations_are_rejected() {
+    fn multiple_app_src_declarations_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("rebar.config"),
@@ -660,16 +657,22 @@ mod tests {
         .unwrap();
 
         let err = detect_rebar3(dir.path()).unwrap_err();
-        let ProjectError::Rebar3AmbiguousAppName { names, .. } = err else {
-            panic!("expected Rebar3AmbiguousAppName, got {err:?}");
+        let ProjectError::Rebar3MultipleAppSrc { descriptors, .. } = err else {
+            panic!("expected Rebar3MultipleAppSrc, got {err:?}");
         };
-        // Order-independent: the error carries both names, sorted.
-        assert_eq!(names, vec!["from_aaa".to_string(), "from_zzz".to_string()]);
+        // Order-independent: the error carries both descriptor paths, sorted.
+        let expected: Vec<String> = [src.join("aaa.app.src"), src.join("zzz.app.src")]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(descriptors, expected);
     }
 
-    /// Two `.app.src` declarations agreeing on the name are not ambiguous.
+    /// Two `.app.src` files agreeing on the name are still rejected: the
+    /// file count is checked before any descriptor is consulted, as the
+    /// pinned rebar3 does.
     #[test]
-    fn agreeing_app_src_declarations_resolve_to_one_name() {
+    fn agreeing_app_src_declarations_are_still_rejected() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("rebar.config"),
@@ -686,8 +689,11 @@ mod tests {
             .unwrap();
         }
 
-        let project = detect_rebar3(dir.path()).unwrap().unwrap();
-        assert_eq!(app_names(&project), ["same_app"]);
+        let err = detect_rebar3(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Rebar3MultipleAppSrc { .. }),
+            "expected Rebar3MultipleAppSrc, got {err:?}"
+        );
     }
 
     #[test]

@@ -54,16 +54,22 @@ pub enum ProjectError {
     #[error("could not determine rebar3 app name at `{root}`")]
     Rebar3AppNameUnknown { root: PathBuf },
 
-    /// More than one `.app.src` file in one application's `src/` directory
-    /// declares an application, and they disagree on the name. Pinned
-    /// rebar3 refuses such a directory too (`rebar_app_discover.erl`
-    /// throws `multiple_app_files`), so discovery fails loud instead of
-    /// silently selecting one declaration.
+    /// More than one `.app.src` file in one application's `src/`
+    /// directory. Pinned rebar3 refuses such a directory before
+    /// consulting any descriptor (`rebar_app_discover.erl` throws
+    /// `multiple_app_files`), so discovery fails loud with the
+    /// conflicting descriptor paths in sorted order instead of silently
+    /// selecting one.
     #[error(
-        "ambiguous rebar3 application name at `{root}`: multiple .app.src \
-         declarations name different applications: {names:?}"
+        "ambiguous rebar3 application at `{root}`: multiple .app.src \
+         descriptors: {descriptors:?}"
     )]
-    Rebar3AmbiguousAppName { root: PathBuf, names: Vec<String> },
+    Rebar3MultipleAppSrc {
+        /// The project root whose `src/` carries the conflict.
+        root: PathBuf,
+        /// The conflicting `.app.src` paths, sorted.
+        descriptors: Vec<String>,
+    },
 
     /// `rebar.config` sets `project_app_dirs` to a layout discovery does
     /// not follow: application roots are discovered from the conventional
