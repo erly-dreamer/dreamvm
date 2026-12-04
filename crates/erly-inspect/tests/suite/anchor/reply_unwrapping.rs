@@ -93,8 +93,8 @@ fn version_too_low_surfaces_version_mismatch_no_install_rpc() {
     );
 }
 
-/// Post-load re-probe still returns `{badrpc, undef}`: surfaces as
-/// `CompanionNotLoaded`.
+/// Post-load re-probe still returns `{badrpc, {'EXIT', {undef, _}}}`:
+/// surfaces as `CompanionNotLoaded`.
 ///
 /// Scenario: the initial version probe returns `{badrpc, {'EXIT',
 /// {undef, _}}}` (companion not loaded), the bundled companion .beam is
@@ -248,15 +248,16 @@ fn load_binary_error_surfaces_companion_load_failed() {
     let mut adapter = adapter;
 
     let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
-    assert!(
-        matches!(
-            result,
-            Err(AnchorError::Companion(
-                CompanionError::CompanionLoadFailed { .. }
-            ))
-        ),
-        "expected CompanionLoadFailed"
-    );
+    match result {
+        Err(AnchorError::Companion(CompanionError::CompanionLoadFailed { reason })) => {
+            assert!(
+                matches!(&reason, Term::Atom(a) if a.as_str() == "badfile"),
+                "CompanionLoadFailed must retain the peer's reason, got {reason:?}"
+            );
+        }
+        Err(other) => panic!("expected CompanionLoadFailed, got {other:?}"),
+        Ok(_) => panic!("expected Err, got Ok"),
+    }
 }
 
 /// install_anchor returns `{error, Reason}` -> CompanionError::PeerError.
@@ -274,13 +275,16 @@ fn install_with_peer_error_reply_surfaces_peer_error() {
     let mut adapter = adapter;
 
     let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
-    assert!(
-        matches!(
-            result,
-            Err(AnchorError::Companion(CompanionError::PeerError { .. }))
-        ),
-        "expected PeerError"
-    );
+    match result {
+        Err(AnchorError::Companion(CompanionError::PeerError { reason })) => {
+            assert!(
+                matches!(&reason, Term::Atom(a) if a.as_str() == "noproc"),
+                "PeerError must retain the peer's reason, got {reason:?}"
+            );
+        }
+        Err(other) => panic!("expected PeerError, got {other:?}"),
+        Ok(_) => panic!("expected Err, got Ok"),
+    }
 }
 
 /// Unexpected reply shape surfaces as AnchorError::UnexpectedReply.
@@ -297,10 +301,21 @@ fn unexpected_reply_from_install_anchor_surfaces_unexpected_reply() {
     let mut adapter = adapter;
 
     let result = Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT);
-    assert!(
-        matches!(result, Err(AnchorError::UnexpectedReply { .. })),
-        "expected UnexpectedReply"
-    );
+    match result {
+        Err(AnchorError::UnexpectedReply { context, term }) => {
+            assert_eq!(
+                context, "erly_companion:install_anchor",
+                "UnexpectedReply must carry the call context"
+            );
+            assert_eq!(
+                term,
+                erly_etf::TermDescription::Atom("wat".to_owned()),
+                "UnexpectedReply must describe the received term"
+            );
+        }
+        Err(other) => panic!("expected UnexpectedReply, got {other:?}"),
+        Ok(_) => panic!("expected Err, got Ok"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -310,9 +325,11 @@ fn unexpected_reply_from_install_anchor_surfaces_unexpected_reply() {
 /// `MockAdapter::replies_then_drop`: replies normally for the first 2
 /// install RPCs (system_info, version), then on the 3rd send
 /// (install_anchor) drops the reply and the next poll emits `Closed`.
-/// The peer is presumed to have spawned the anchor process before the
-/// channel died -- exactly the `OrphanedInstall::DisconnectFired`
-/// scenario the scope doc names.
+/// This fixture asserts the local classification only: the observed
+/// disconnect maps to `OrphanedInstall::DisconnectFired` and the mock
+/// recorded three envelopes (no transport write is observed). Whether
+/// the peer accepted the request, spawned the anchor process, or ran
+/// cleanup is not observed here.
 ///
 /// Uses the "companion already loaded" install branch so install fires
 /// only 3 RPCs.
@@ -342,7 +359,7 @@ fn mid_install_disconnect_surfaces_orphaned_install_disconnect_fired() {
     assert_eq!(
         count_sent(&sent),
         3,
-        "all three install RPCs should have been sent before the close"
+        "the mock must record all three install envelopes before the close"
     );
 }
 
@@ -437,13 +454,15 @@ fn ping_noproc_surfaces_peer_error() {
         Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
 
     let result = anchor.ping(TIMEOUT);
-    assert!(
-        matches!(
-            result,
-            Err(AnchorError::Companion(CompanionError::PeerError { .. }))
-        ),
-        "expected PeerError from ping noproc"
-    );
+    match result {
+        Err(AnchorError::Companion(CompanionError::PeerError { reason })) => {
+            assert!(
+                matches!(&reason, Term::Atom(a) if a.as_str() == "noproc"),
+                "PeerError must retain the peer's noproc cause, got {reason:?}"
+            );
+        }
+        other => panic!("expected PeerError from ping noproc, got {other:?}"),
+    }
 }
 
 /// update returns `{error, timeout}` -> CompanionError::PeerError.
@@ -468,13 +487,15 @@ fn update_timeout_surfaces_peer_error() {
         Anchor::install(&mut rpc, &mut adapter, local_node(), vec![], TIMEOUT).expect("install");
 
     let result = anchor.update(vec![], TIMEOUT);
-    assert!(
-        matches!(
-            result,
-            Err(AnchorError::Companion(CompanionError::PeerError { .. }))
-        ),
-        "expected PeerError from update timeout"
-    );
+    match result {
+        Err(AnchorError::Companion(CompanionError::PeerError { reason })) => {
+            assert!(
+                matches!(&reason, Term::Atom(a) if a.as_str() == "timeout"),
+                "PeerError must retain the peer's timeout cause, got {reason:?}"
+            );
+        }
+        other => panic!("expected PeerError from update timeout, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,8 +503,11 @@ fn update_timeout_surfaces_peer_error() {
 // ---------------------------------------------------------------------------
 
 /// `cleanup_now` when the companion replies `{error, timeout}` surfaces as
-/// `CompanionError::CleanupTimeoutStillRunning`. The peer may still be
-/// running cleanup actions; the caller should poll/retry, not escalate.
+/// `CompanionError::CleanupTimeoutStillRunning`. The timeout is terminal
+/// for the result: the cleanup is one-shot and the anchor exits when it
+/// finishes, so a retry would surface `noproc`. The anchor pid saved
+/// before the call plus `ping_anchor/1` over a usable connection is the
+/// liveness observation (see the error's recovery guidance).
 #[test]
 fn cleanup_now_timeout_surfaces_still_running() {
     let pid = make_pid();
@@ -539,7 +563,6 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
     let mut adapter = adapter;
 
     // Install with one action so action_count = 1.
-    let known_atom = |s: &str| erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap();
     let anchor = Anchor::install(
         &mut rpc,
         &mut adapter,
@@ -557,10 +580,14 @@ fn cleanup_now_action_failures_surfaces_cleanup_failed() {
                 matches!(&failures[0].action, Term::Atom(a) if a.as_str() == "stop_tracer"),
                 "expected stop_tracer as the failing action"
             );
+            assert!(
+                matches!(&failures[0].reason, Term::Atom(a) if a.as_str() == "notsup"),
+                "the failure entry must retain the peer's reason, got {:?}",
+                failures[0].reason
+            );
         }
         other => panic!("expected CleanupFailed, got {other:?}"),
     }
-    let _ = known_atom; // silence unused-import lint
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +631,14 @@ fn rpc_timeout_on_ping_surfaces_anchor_error_timeout() {
         }
         other => panic!("expected AnchorError::Timeout, got {other:?}"),
     }
+    // Rpc::cancel runs before the Timeout error returns: the pending
+    // entry and its alias-index entry are retired, not left awaiting.
+    drop(anchor);
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "timeout must retire the pending correlation"
+    );
 }
 
 /// Same discipline for `update`: a withheld reply must surface as

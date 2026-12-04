@@ -60,6 +60,36 @@ fn build_with_replies(replies: Vec<Term>) -> (MockAdapter, Arc<Mutex<Vec<DistMes
     MockAdapter::new(replies)
 }
 
+/// Extract the `rex` request's `(module, function, args)` from a
+/// recorded envelope.
+fn extract_call_args(msg: &DistMessage) -> (String, String, Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert!(request.len() >= 4);
+    let Term::Atom(m) = &request[1] else {
+        panic!("M is atom");
+    };
+    let Term::Atom(f) = &request[2] else {
+        panic!("F is atom");
+    };
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
+}
+
 fn extract_call_mf(msg: &DistMessage) -> (String, String) {
     let DistMessage::RegSend {
         to_name, message, ..
@@ -257,6 +287,63 @@ fn full_lifecycle_sends_correct_rpcs() {
     let (m5, f5) = extract_call_mf(&messages[5]);
     assert_eq!(m5, "erly_companion");
     assert_eq!(f5, "cleanup_anchor");
+
+    // The action lists and pid arguments travelled with the calls: the
+    // install registered StopTracer under the local node atom, the
+    // update replaced the list with [delete_ets, my_table] (so the
+    // cleanup count is one), and ping/update/cleanup addressed the
+    // anchor pid the install returned.
+    let (_, f, install_args) = extract_call_args(&messages[2]);
+    assert_eq!(f, "install_anchor");
+    assert_eq!(
+        install_args,
+        Term::List {
+            elements: vec![
+                Term::Atom(Atom::known("erly@127.0.0.1")),
+                Term::List {
+                    elements: vec![Term::Atom(Atom::known("stop_tracer"))],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    let (_, f, ping_args) = extract_call_args(&messages[3]);
+    assert_eq!(f, "ping_anchor");
+    assert_eq!(
+        ping_args,
+        Term::List {
+            elements: vec![Term::Pid(pid.clone())],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    let (_, f, update_args) = extract_call_args(&messages[4]);
+    assert_eq!(f, "update_anchor");
+    assert_eq!(
+        update_args,
+        Term::List {
+            elements: vec![
+                Term::Pid(pid.clone()),
+                Term::List {
+                    elements: vec![Term::Tuple(vec![
+                        Term::Atom(Atom::known("delete_ets")),
+                        Term::Atom(Atom::known("my_table")),
+                    ])],
+                    tail: Box::new(Term::Nil),
+                },
+            ],
+            tail: Box::new(Term::Nil),
+        }
+    );
+    let (_, f, cleanup_args) = extract_call_args(&messages[5]);
+    assert_eq!(f, "cleanup_anchor");
+    assert_eq!(
+        cleanup_args,
+        Term::List {
+            elements: vec![Term::Pid(pid), Term::Integer(1)],
+            tail: Box::new(Term::Nil),
+        }
+    );
 }
 
 /// Happy path: install -> dismiss sends the correct RPC and returns Ok.
@@ -304,6 +391,14 @@ fn dismiss_sends_correct_rpc_and_returns_ok() {
     let (m3, f3) = extract_call_mf(&messages[3]);
     assert_eq!(m3, "erly_companion");
     assert_eq!(f3, "dismiss_anchor");
+    let (_, _, dismiss_args) = extract_call_args(&messages[3]);
+    assert_eq!(
+        dismiss_args,
+        Term::List {
+            elements: vec![Term::Pid(pid)],
+            tail: Box::new(Term::Nil),
+        }
+    );
 }
 
 /// Drop without cleanup_now does NOT send any additional RPC envelope.
@@ -411,7 +506,9 @@ fn install_with_zero_actions_sends_nil_actions_arg() {
     );
 }
 
-/// A failing adapter surfaces as `AnchorError::Adapter`.
+/// A failing adapter surfaces as `AnchorError::Adapter`, carrying the
+/// adapter's error, with the pending correlation retired before the
+/// error surfaces.
 #[test]
 fn failing_adapter_surfaces_as_adapter_error() {
     let (adapter, _sent) = MockAdapter::failing();
@@ -419,9 +516,27 @@ fn failing_adapter_surfaces_as_adapter_error() {
     let mut adapter = adapter;
 
     let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
-    let result = Anchor::install(&mut rpc, &mut adapter, local_node, vec![], TIMEOUT);
-    assert!(
-        matches!(result, Err(AnchorError::Adapter(_))),
-        "expected Adapter error"
+    // Bind the error only, ending install's mutable borrow of `rpc` before
+    // the pending-count assertion below.
+    let err = match Anchor::install(&mut rpc, &mut adapter, local_node, vec![], TIMEOUT) {
+        Err(e) => e,
+        Ok(_) => panic!("expected install to fail on a failing adapter"),
+    };
+    match err {
+        AnchorError::Adapter(e) => {
+            assert_eq!(
+                e.to_string(),
+                "mock: send failure",
+                "the Adapter variant must retain the adapter's error"
+            );
+        }
+        other => panic!("expected Adapter error, got {other:?}"),
+    }
+    // The failed initial send must not leave the install correlation
+    // awaiting in the caller-owned Rpc.
+    assert_eq!(
+        rpc._test_pending_count(),
+        0,
+        "failed send must cancel the pending correlation"
     );
 }
