@@ -918,7 +918,7 @@ fn error_handshake_read_timeout() {
     // Harness accepts the connection, drains send_name, then sleeps without
     // sending status. The handshake-read stage derives its deadline from
     // `connect_timeout` here (see `run_handshake`), so the 100 ms budget
-    // surfaces as Timeout { stage: HandshakeRead } -- the test pins the
+    // surfaces as Timeout { stage: HandshakeRead }. The test pins the
     // typed outcome of that single stage, not a whole-handshake budget.
     let (addr, _handle) = spawn_harness(|mut stream| {
         let mut len_buf = [0u8; 2];

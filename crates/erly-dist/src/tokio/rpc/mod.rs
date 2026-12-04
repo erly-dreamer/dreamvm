@@ -5,7 +5,7 @@
 //! [`AsyncRpcDriver`] and [`drive_loop`] primitives for hosts that want to
 //! compose their own select loop. (The tokio pool's per-peer actor drives
 //! its adapter and `Rpc` directly instead, because its `with_peer` closures
-//! need `&mut` access to both -- see `crate::pool::tokio::actor`.)
+//! need `&mut` access to both; see `crate::pool::tokio::actor`.)
 //!
 //! ## Quick start
 //!

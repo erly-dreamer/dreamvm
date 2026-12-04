@@ -822,7 +822,7 @@ async fn wait_cancel_overflow(notify: Option<&Notify>) {
 /// [`AsyncClient`](crate::tokio::rpc::AsyncClient) runs this loop on its own
 /// task; defining it once prevents duplicated select logic. (The tokio pool's
 /// per-peer actor drives its adapter and `Rpc` directly instead, because its
-/// closures need `&mut` access to both -- see `crate::pool::tokio::actor`.)
+/// closures need `&mut` access to both; see `crate::pool::tokio::actor`.)
 ///
 /// The loop interleaves command intake (from `cmd_rx`) with one `step()` call
 /// per iteration. On shutdown (via [`DriverCmd::Shutdown`] or adapter close)

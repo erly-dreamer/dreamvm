@@ -206,7 +206,7 @@ impl DistConnection {
     ///
     /// Returns `Err(Closed)` immediately if the connection has already
     /// emitted a `DistEvent::Closed` (peer TCP FIN, dead-peer deadline, or
-    /// a terminal write failure -- the shared driver's terminal path covers
+    /// a terminal write failure; the shared driver's terminal path covers
     /// all three). The TCP socket may still be technically open in the
     /// half-close sense, but any data written after `Closed` is silently lost.
     pub fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
