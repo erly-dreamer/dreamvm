@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId, DedupAdmission,
-    DedupKey, DurabilityMode, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig,
-    FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions,
+    DedupKey,     DurabilityMode, FS_WAL_SHARDS, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer,
+    FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions,
     GrainResidence, GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore,
     JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy,
     PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord,
@@ -253,7 +253,7 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
             .expect("append turns");
 
         // Append partial/corrupt torn frame at tail of this shard's wal.log.
-        let shard_idx = key.shard_index(64);
+        let shard_idx = key.shard_index(FS_WAL_SHARDS);
         let wal_path = dir.0.join(format!("shard_{shard_idx:02}")).join("wal.log");
         let mut f = OpenOptions::new()
             .append(true)
@@ -408,8 +408,16 @@ fn deterministic_effect_completion_replay_resumes_at_step_k_plus_1() {
         dedup_ring.record(DedupKey::Call(req_id), Arc::from(&b"checkout_done"[..]));
     }
 
-    // Wake 3 sees turn 1 committed and RequestId(777) deduplicated!
+    // Wake 3 sees turn 1 committed, RequestId(777) deduplicated, and the live
+    // effect's completion record persisted with its exact payload.
     let loaded3 = store.fence_bump_and_load(&key, 0).expect("wake 3");
+    assert!(
+        loaded3.journal.iter().any(|r| matches!(r,
+            JournalRecord::EffectCompletion { turn_seq: 1, effect_idx: 2, result_bytes }
+            if result_bytes == b"shipped_label_9"
+        )),
+        "the resumed turn's live effect persisted its completion record"
+    );
     let (_, dedup3) = JournalReplayCursor::from_loaded(&loaded3, 64).expect("wake 3 cursor");
     assert_eq!(
         dedup3
@@ -613,10 +621,13 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     // Advance before due -> none.
     assert!(sched.poll_due(250).0.is_empty());
 
-    // Simulate arbiter failover before r_rep fires: fresh scheduler rehydrates shard!
+    // Rehydrate a fresh scheduler from the SAME store (no reopen, same epoch):
+    // the persisted reminders come back with their deadlines intact.
     let mut sched2 = ReminderScheduler::new();
     let rehydrated = sched2
-        .rehydrate_shard(&store, key.shard_index(64), 64, |_| epoch1)
+        .rehydrate_shard(&store, key.shard_index(FS_WAL_SHARDS), FS_WAL_SHARDS, |_| {
+            epoch1
+        })
         .expect("rehydrate");
     assert_eq!(rehydrated, 2);
     assert_eq!(sched2.peek_next_due_ms(), Some(300));
@@ -633,6 +644,11 @@ fn durable_reminders_oneshot_repeating_failover_and_stale_epoch() {
     let (due2, retries) = sched2.poll_due(550);
     assert!(retries.is_empty());
     assert_eq!(due2.len(), 2); // r_once (500) and r_rep (550)
+    assert_eq!(
+        due2.iter().map(|d| d.reminder.reminder_id).collect::<Vec<_>>(),
+        [r_once, r_rep],
+        "the second poll returns both reminders in deadline order"
+    );
 
     // Ack oneshot -> deleted from storage.
     sched2
@@ -683,7 +699,7 @@ fn schema_upcast_newer_schema_refusal_pagination_and_availability_branches() {
 
     let loaded2 = store.fence_bump_and_load(&key, 0).expect("reload");
 
-    // Older code (schema 1) refuses schema 1+ / newer snapshot:
+    // Older code (schema 0) refuses the newer schema-1 snapshot:
     let older_err = wake_with_schema_upcast(
         &loaded2,
         0,
@@ -743,9 +759,19 @@ fn schema_upcast_newer_schema_refusal_pagination_and_availability_branches() {
     let page1 = store.list_keys_by_type(&g_type, 0, 2).expect("p1");
     assert_eq!(page1.keys.len(), 2);
     assert_eq!(page1.next_cursor, Some(2));
+    assert_eq!(
+        page1
+            .keys
+            .iter()
+            .map(|k| k.grain_id.as_ref())
+            .collect::<Vec<_>>(),
+        [b"d-1".as_slice(), b"d-2"],
+        "the first page holds the two lowest keys in sorted order"
+    );
     let page2 = store.list_keys_by_type(&g_type, 2, 2).expect("p2");
     assert_eq!(page2.keys.len(), 1);
     assert_eq!(page2.next_cursor, None);
+    assert_eq!(page2.keys[0].grain_id.as_ref(), b"d-3");
 
     let b_id = BranchId(555);
     let branch = BranchRecord {
@@ -915,7 +941,8 @@ fn handoff_freeze_buffer_barrier_arbiter_quorum_and_stateless_pool() {
     assert!(!buf.is_expired_stub(2_999));
     assert!(buf.is_expired_stub(3_000));
 
-    // 3. Live handoff HandoffFlushed barrier guarantees zero-drop FIFO ordering across epochs.
+    // 3. The live handoff flush barrier drains the buffered pre-handoff mail in
+    //    FIFO order, then flips the target to flushed.
     let mut src = ForwardingBuffer::new();
     src.begin_freeze();
     src.route_incoming("pre_1").expect("buffer");
@@ -1080,11 +1107,11 @@ fn fs_wal_batched_journal_recovery_preserves_post_snapshot_turns() {
 fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
     let dir = TempDirGuard::new("neighbor_fence");
     let key_a = GrainKey::from_static("neighbor", b"a-0");
-    let target_shard = key_a.shard_index(64);
+    let target_shard = key_a.shard_index(FS_WAL_SHARDS);
     let mut n = 1u32;
     let key_b = loop {
         let candidate = GrainKey::from_static("neighbor", format!("b-{n}").as_bytes());
-        if candidate.shard_index(64) == target_shard {
+        if candidate.shard_index(FS_WAL_SHARDS) == target_shard {
             break candidate;
         }
         n += 1;
@@ -1181,7 +1208,7 @@ fn fs_wal_compaction_preserves_neighbor_grain_fence_epochs() {
                 schema: 1,
                 request_id: None,
                 kind: JournalTurnKind::Call,
-                payload: b"stale".to_vec(),
+                payload: b"post-reopen".to_vec(),
             }],
         ),
         Ok(())
