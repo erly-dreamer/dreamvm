@@ -144,15 +144,21 @@ fn mix_relative_path_dep_still_classified_as_path() {
 }
 
 #[test]
-fn mix_file_uri_source_tag_is_path_not_git() {
-    // Mix.SCM.Path.format/1 returns opts[:path] verbatim, and Mix git output
-    // uses only the git-capable URI schemes handled by redact_uri/1.
+fn mix_file_uri_source_tag_is_git_not_path() {
+    // Mix.SCM.Git accepts any `:git` URL (`accepts_options/2` puts the
+    // value straight into `opts[:git]`; git itself handles local
+    // `file://` clones) and `format/1` prints the URI verbatim, so a
+    // `file://` tag is a Git source, not a path. Mix.SCM.Path prints its
+    // `:path` option verbatim, and paths are not URIs.
     let input = "my_app\n|-- local (file:///tmp/local_dep)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
     let dep = &tree.roots[0].children[0];
     match &dep.source {
-        SourceTag::Path(p) => assert_eq!(p.to_str(), Some("file:///tmp/local_dep")),
-        other => panic!("expected Path, got {other:?}"),
+        SourceTag::Git { url, ref_ } => {
+            assert_eq!(url.as_deref(), Some("file:///tmp/local_dep"));
+            assert_eq!(ref_.as_deref(), None);
+        }
+        other => panic!("expected Git, got {other:?}"),
     }
 }
 

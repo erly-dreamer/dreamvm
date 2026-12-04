@@ -162,7 +162,16 @@ fn arb_start_phases() -> impl Strategy<Value = Option<Vec<StartPhase>>> {
 // ---------------------------------------------------------------------------
 
 fn arb_env() -> impl Strategy<Value = Vec<(Atom, Term)>> {
-    prop::collection::vec((arb_atom(), arb_simple_term()), 0..=3)
+    // The parser rejects duplicate environment parameter names, as OTP's
+    // application_controller does at load admission, so the generator
+    // must not produce them: dedupe by key, keeping first occurrences.
+    prop::collection::vec((arb_atom(), arb_simple_term()), 0..=3).prop_map(|pairs| {
+        let mut seen = std::collections::HashSet::new();
+        pairs
+            .into_iter()
+            .filter(|(key, _)| seen.insert(key.clone()))
+            .collect()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +267,6 @@ fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|e| panic!("could not read fixture {name}: {e}"))
 }
 
-#[test]
 /// The reserved directive heads cannot round-trip through a `VcsTagged`:
 /// the parser reads `{cmd, _}` / `{file, _}` as the typed string forms, so
 /// a generated `VcsTagged` carrying one would re-parse as a different
