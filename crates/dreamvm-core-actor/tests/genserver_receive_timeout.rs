@@ -158,8 +158,9 @@ fn take_timer_fires(stub: &mut StubSubstrate, advance_ms: u64) -> Vec<Term> {
         .collect()
 }
 
-/// Spawn a `Probed` on the stub and return its pid + initial state + the
-/// init-timeout `spawn_genserver` computed (armed by the caller if wanted).
+/// Spawn a `Probed` on the stub and return its pid and initial state.
+/// `Probed` overrides no `init_timeout`; the init-timeout case drives
+/// `spawn_genserver` itself further down.
 fn spawn_probed(stub: &mut StubSubstrate, name: &str) -> (Pid, Probe) {
     let mut captured = None;
     let pid = spawn_genserver::<Probed, StubSubstrate>(
@@ -381,9 +382,11 @@ fn stale_timer_fire_is_dropped() {
     assert!(timer.is_armed(), "and timeout #2 stays pending");
 }
 
-/// A `sys` message does NOT disarm a pending receive-timeout: OTP threads the
+/// A sys message does NOT disarm a pending receive-timeout: OTP threads the
 /// `Timer` through `sys:handle_system_msg` unchanged and resumes the loop with
-/// it (gen_server.erl:2374-2375, `system_continue`).
+/// it (gen_server.erl:2374-2375, `system_continue`). This fixture pins the
+/// observable half of that contract: the armed timeout survives the sys call
+/// and still fires at its original deadline.
 #[test]
 fn sys_message_leaves_the_timeout_armed() {
     let mut stub = StubSubstrate::new("host@stub");

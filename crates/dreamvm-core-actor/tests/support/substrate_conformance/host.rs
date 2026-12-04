@@ -2,8 +2,8 @@
 //! substrate.
 //!
 //! The host is the fixture for cross-substrate tests: the same code
-//! runs unchanged over a real node (`erly-node-blocking` or
-//! `erly-node-tokio`) and over [`StubSubstrate`](super::StubSubstrate).
+//! runs unchanged over any [`NodeSubstrate`] implementation and over
+//! [`StubSubstrate`](super::StubSubstrate).
 
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, NodeSubstrate, SpawnOptions, SpawnResponse, SubstrateEvent, SystemMessage,
@@ -85,8 +85,8 @@ pub enum EchoObservation {
 /// events in an observation log so cross-substrate tests can assert the
 /// same event shape lands regardless of which substrate drives the host.
 ///
-/// Generic over `S: NodeSubstrate`: the same code runs unchanged over a
-/// real node (`erly-node-blocking`, `erly-node-tokio`) and over
+/// Generic over `S: NodeSubstrate`: the same code runs unchanged over
+/// any substrate implementation and over
 /// [`StubSubstrate`](super::StubSubstrate).
 pub struct EchoHost<S: NodeSubstrate> {
     pid: Pid,

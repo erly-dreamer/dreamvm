@@ -2,14 +2,13 @@
 #[path = "support/substrate_conformance/mod.rs"]
 mod substrate_conformance;
 
-// The gen_server callback model runs on a FOREIGN substrate (ADR 0034).
+// The gen_server callback model runs on a foreign substrate.
 //
-// This is the real payoff of the seam: the same `dispatch_event` +
-// `apply_outcome` surface that `run_drive_loop` drives over a concrete
-// `erly-node-blocking` `Node` runs unchanged over the spike's in-memory
-// `StubSubstrate` -- the DREAM shape in miniature. No `Node`, no real I/O; the
-// stub records the reply op the gen_server callback produced, and the test
-// asserts it landed.
+// This is the payoff of the seam: the same `dispatch_event` +
+// `apply_outcome` surface the drive loop uses runs unchanged over the
+// in-memory `StubSubstrate` -- the DREAM shape in miniature. No real
+// node, no real I/O; the stub records the reply op the gen_server
+// callback produced, and the test asserts it landed.
 
 use dreamvm_core_actor::genserver::{
     ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, apply_outcome,

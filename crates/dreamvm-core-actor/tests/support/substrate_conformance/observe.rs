@@ -4,10 +4,9 @@
 //! The signal-conformance scenarios assert on what a watching, linked,
 //! or trapping process observes when another process exits. Those
 //! observations arrive through each substrate's own mailbox type with a
-//! different read API and a different in-band shape: a non-trapping
-//! kill surfaces as a slot-death error on `erly-node-blocking`
-//! (`Err(MailboxError::Killed { .. })`) but as an enqueued
-//! `MailboxEvent::Killed` event on `erly-node-tokio`. To compare
+//! different read API and a different in-band shape: for instance, a
+//! non-trapping kill may surface as a slot-death error on one
+//! substrate and as an enqueued kill event on another. To compare
 //! outcomes across substrates the battery normalizes every mailbox
 //! read into this vocabulary, stripping the substrate-specific
 //! identity (pids, refs, sender) that differs between implementations

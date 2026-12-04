@@ -2,7 +2,7 @@
 #[path = "support/substrate_conformance/mod.rs"]
 mod substrate_conformance;
 
-// `handle_continue/2` -- the OTP 21 init-returns-fast contract (C1 extension).
+// `handle_continue/2` -- the OTP 21 init-returns-fast contract.
 //
 // OTP's `gen_server` runs `handle_continue(Continue, State)` immediately after
 // a callback returns a `{..., {continue, Continue}}` shape, before the process
@@ -18,7 +18,7 @@ mod substrate_conformance;
 // - `handle_continue` can settle (`{noreply, State}`), arm a receive-timeout,
 //   chain another continue (`{noreply, State, {continue, C2}}`), or stop;
 // - a server that never returns a continue keeps the default stop-loud
-//   `handle_continue`, proving the additive change breaks no existing shape.
+//   `handle_continue`.
 
 use dreamvm_core_actor::genserver::{
     CallReply, CastReply, ContinueApply, ContinueReply, GenServer, InfoReply, dispatch_continue,
@@ -79,7 +79,7 @@ impl GenServer for WarmUp {
 
     fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
         CallReply::Reply {
-            reply_term: Term::SmallInteger(state as u8),
+            reply_term: atom("ok"),
             state,
         }
     }
@@ -125,10 +125,10 @@ fn init_continue_returns_the_warmup_instruction() {
 }
 
 #[test]
-fn continue_chain_runs_before_the_mailbox() {
-    // warmup -> (+41, chain finalize) -> (+1, settle). The whole chain runs to a
-    // settled state of 42 in one uninterrupted sub-loop, before any mailbox
-    // message is handled -- OTP's handle_continue ordering.
+fn continue_chain_settles_at_42() {
+    // warmup -> (+41, chain finalize) -> (+1, settle). The pure chain sub-loop
+    // runs to a settled state of 42 with no mailbox input; ordering against a
+    // competing message is the drive loop's contract, not this mapper's.
     let state = WarmUp::init(Term::Nil).expect("init ok");
     let cont = WarmUp::init_continue(&state).expect("has a continue");
     match run_continue_chain(state, cont) {
@@ -151,7 +151,9 @@ fn continue_can_arm_a_receive_timeout() {
 }
 
 #[test]
-fn continue_can_hibernate_before_returning_to_the_mailbox() {
+fn continue_can_request_hibernate() {
+    // A continue returning hibernate asks the drive loop to hibernate; this
+    // mapper-level test checks only the returned verdict.
     match dispatch_continue::<WarmUp>(7, atom("sleep")) {
         ContinueApply::Hibernate { state } => assert_eq!(state, 7),
         _ => panic!("expected a hibernate continue verdict"),
@@ -201,9 +203,9 @@ impl GenServer for NeverContinues {
 
 #[test]
 fn default_handle_continue_stops_loud() {
-    // The additive change leaves servers that never continue untouched: they get
-    // the default handle_continue (init_continue is None), and a stray continue
-    // fails loud with `{bad_continue, Msg}` instead of silently no-op'ing.
+    // A server with no continue overrides gets the defaults: `init_continue`
+    // is `None`, and a stray continue fails loud with `{bad_continue, Msg}`
+    // instead of silently no-op'ing.
     assert_eq!(
         NeverContinues::init_continue(&()),
         None,

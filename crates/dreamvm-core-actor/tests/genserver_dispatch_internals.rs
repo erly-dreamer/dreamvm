@@ -15,7 +15,7 @@ use dreamvm_core_actor::genserver::{
     outcome_from_sys_reply,
 };
 use dreamvm_core_actor::substrate::{
-    GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnOptions, SpawnRequest, SubstrateEvent,
+    GenCallEnvelope, GenCallTag, NodeSubstrate, SpawnRequest, SubstrateEvent,
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -347,9 +347,10 @@ fn classify_node_up_synthesizes_nodeup() {
 
 /// classify(NodeDown) synthesises `{nodedown, Node}`; reason is intentionally discarded.
 ///
-/// The canonical OTP `{nodedown, Node}` two-tuple shape matches all standard
-/// OTP receivers. Preserving `reason` would diverge from OTP's standard
-/// gen_server nodedown message shape.
+/// The default OTP notification (`net_kernel:monitor_nodes/1,2` with no options)
+/// is the `{nodedown, Node}` two-tuple; the three-field `{nodedown, Node, Info}`
+/// shape appears only when the monitor request asked for it. Keeping `reason`
+/// here would diverge from that default gen_server nodedown message shape.
 #[test]
 fn classify_node_down_synthesizes_nodedown_dropping_reason() {
     let node = NodeName::parse("peer@host").expect("valid node name");
@@ -404,14 +405,11 @@ fn classify_spawn_request_returns_ignore() {
 // apply_outcome tests for StopNoReply
 // ---------------------------------------------------------------------------
 
-/// apply_outcome(StopNoReply) returns ApplyResult::Stop with no reply sent.
+/// apply_outcome(StopNoReply) returns ApplyResult::Stop with no reply sent
+/// (and no process involved: the mapping touches nothing but the outcome).
 #[test]
 fn apply_outcome_stop_noreply_no_reply_sent() {
     let mut stub = StubSubstrate::new("host@stub");
-    let opts = SpawnOptions { trap_exit: true };
-    let (pid, _mb) = stub
-        .spawn_local_named(Atom::known("gs"), opts)
-        .expect("spawn");
 
     let outcome = Outcome::<u32>::StopNoReply {
         reason: normal(),
@@ -437,6 +435,4 @@ fn apply_outcome_stop_noreply_no_reply_sent() {
         }
         _ => panic!("expected ApplyResult::Stop"),
     }
-
-    stub.terminate_local(&pid);
 }

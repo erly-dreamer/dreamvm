@@ -4,12 +4,17 @@
 //! Each scenario drives a fixed op sequence through a
 //! [`ConformanceSubject`] and asserts the OTP-correct observable
 //! outcome. Running the same battery against every substrate guards
-//! the independently-implemented OTP process semantics against drift
-//! (`erly-node-blocking` and `erly-node-tokio` each hand-roll the
-//! rules; the rules cannot be shared). Because each scenario pins the
+//! independently-implemented OTP process semantics against drift:
+//! each implementation hand-rolls the rules at its runtime boundary,
+//! and the rules cannot be shared. Because each scenario pins the
 //! OTP-correct value (cited to OTP source) rather than merely
 //! asserting two substrates agree, a shared regression fails the
 //! battery too, not only a divergence.
+//!
+//! Scenarios assume a freshly constructed substrate: the fixed registry
+//! names (`conformance_*`, `collision_test`) are registered and kept,
+//! and spawned probes stay live, so a rerun needs a new substrate
+//! instance.
 //!
 //! The battery is split into three tiers:
 //!
@@ -19,11 +24,11 @@
 //! - the signal tier ([`run_signals`]): exit, link, monitor, and
 //!   terminate semantics, observed through mailbox delivery. Real
 //!   substrates only.
-//! - [`run_timers`]: the timer contract, observed through return
-//!   values like the identity tier. Every substrate runs it: the real
-//!   nodes report [`TimerError::Unsupported`], the timer-capable stub
-//!   proves the supported path. Delivery and cancel-timing semantics
-//!   live in `tests/timer_delivery.rs`.
+//! - [`run_timers`]: the timer contract, observed through
+//!   return values like the identity tier. Every substrate runs it: a
+//!   wheel-less substrate reports [`TimerError::Unsupported`], the
+//!   timer-capable stub proves the supported path. Delivery and
+//!   cancel-timing semantics live in `tests/substrate_timer_delivery.rs`.
 
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
@@ -186,18 +191,28 @@ pub fn register_dead_pid_fails<C: ConformanceSubject>(subject: &mut C) {
 }
 
 /// A pid that already holds a name cannot be re-registered under a second name.
-/// The first registration stays in force.
+/// The first registration stays in force and the second name stays absent.
 pub fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (one_pid, _one_mb) = s
         .spawn_local(SpawnOptions::default())
         .expect("spawn one-name pid");
-    s.register(Atom::known("conformance_first"), one_pid.clone())
+    let first = Atom::known("conformance_first");
+    s.register(first.clone(), one_pid.clone())
         .expect("first name");
     assert!(
-        s.register(Atom::known("conformance_second"), one_pid)
+        s.register(Atom::known("conformance_second"), one_pid.clone())
             .is_err(),
         "register(second, pid_that_already_has_first) must fail"
+    );
+    assert_eq!(
+        s.whereis(&first),
+        Some(one_pid),
+        "the refused second registration must leave the first in force"
+    );
+    assert!(
+        s.whereis(&Atom::known("conformance_second")).is_none(),
+        "the refused second name must not become registered"
     );
 }
 
@@ -280,13 +295,13 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
 
 /// Timer-contract conformance, observed through return values so every
 /// substrate runs it regardless of its delivery model (like
-/// [`run_identity`], and for the same reason: the one erly substrate
+/// [`run_identity`], and for the same reason: the in-tree substrate
 /// that hosts a timer engine is the
-/// [`StubSubstrate`](super::StubSubstrate), while the real nodes host
-/// no wheel and report [`TimerError::Unsupported`]). Full delivery,
+/// [`StubSubstrate`](super::StubSubstrate), while substrates without a
+/// wheel report [`TimerError::Unsupported`]). Full delivery,
 /// cancel, and cancel-after-fire semantics, which need to advance a
 /// clock and read a mailbox, are exercised against the stub reference
-/// directly in `tests/timer_delivery.rs`.
+/// directly in `tests/substrate_timer_delivery.rs`.
 pub fn run_timers<C: ConformanceSubject>(subject: &mut C) {
     timer_ops_report_support_consistently(subject);
 }
@@ -563,10 +578,11 @@ pub fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `link(Pid)` to a same-node pid the substrate never issued returns `noproc`
-/// rather than recording a dangling local link. The exact substrate error type
-/// is implementation-owned, so the battery pins only the observable contract:
-/// the call fails, the caller survives, and no signal is delivered.
+/// `link(Pid)` to a same-node pid the substrate never issued fails rather
+/// than recording a dangling local link. The exact substrate error variant
+/// is implementation-owned, so the battery pins only the observable
+/// contract: the call fails, the caller survives, and no signal is
+/// delivered.
 pub fn link_to_missing_pid_returns_error<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (linker, mut lb) = s

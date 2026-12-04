@@ -10,9 +10,9 @@
 //!
 //! Consumable by any `NodeSubstrate` implementor to prove its
 //! implementation conforms to the OTP-faithful process semantics the
-//! battery pins -- dreamvm, for instance, runs it against its own
-//! substrate. It is a published crate (`publish = true`, inherited from
-//! the workspace); depend on it as a `[dev-dependencies]` entry.
+//! battery pins: include this module via `#[path]` from a test target
+//! and drive it through a [`ConformanceSubject`]. dreamvm-core-actor's
+//! own suites run it against the [`StubSubstrate`] defined here.
 //!
 //! Run the same OTP process-semantics scenarios against every substrate
 //! implementation and the rules cannot drift silently. Each scenario
@@ -22,9 +22,9 @@
 //!
 //! [`StubSubstrate`] is the in-memory reference substrate: a
 //! `NodeSubstrate` impl with no real I/O, used as a test double by
-//! host-crate test suites. It records every outbound op in a queue so
-//! a test can assert the host called the right substrate method
-//! without spinning up a real node.
+//! these suites. It records every outbound op in a queue so a test can
+//! assert the host called the right substrate method without spinning
+//! up a real node.
 //!
 //! ## Quick start
 //!
@@ -33,11 +33,11 @@
 //! against it directly:
 //!
 //! ```ignore
-//! use erly_node_substrate_conformance::{StubSubstrate, run_identity};
+//! use substrate_conformance::{StubSubstrate, run_identity};
 //!
 //! let mut stub = StubSubstrate::new("conformance@stub");
 //! run_identity(&mut stub);
-//! ```ignore
+//! ```
 //!
 //! To validate your own substrate, implement [`ConformanceSubject`] on
 //! a local newtype around your node handle (the orphan rule blocks an
@@ -49,9 +49,8 @@
 //! [`NodeSubstrate`] lifts OTP
 //! process operations (spawn, send, monitor, link, register, reply)
 //! into a single trait so host logic can be generic over the runtime.
-//! The blocking and tokio node crates each implement it with their
-//! own hand-rolled OTP process semantics; a third runtime would do
-//! the same. The rules cannot be shared in one implementation because
+//! Every runtime implements it with its own hand-rolled OTP process
+//! semantics. The rules cannot be shared in one implementation because
 //! they live at the runtime boundary, so the guard against drift is
 //! an executable spec every implementation must satisfy. That spec is
 //! this battery.
@@ -74,25 +73,21 @@
 //!   - the battery entry points, one per tier plus the umbrella.
 //! - [`EchoHost`] - a minimal gen_server-style host, generic over the
 //!   substrate, used by the cross-substrate harness to prove one host
-//!   code path runs over both a real node and the stub.
+//!   code path runs over any substrate and the stub.
 //! - [`Observed`] / [`DownTarget`] - the identity-free vocabulary the
 //!   signal tier asserts on.
 //!
-//! ## Related crates
+//! ## Vocabulary sources
 //!
-//! - `erly-node-substrate` - the trait this crate exercises.
-//! - `erly-node-blocking`, `erly-node-tokio` - real substrate
-//!   implementations; their `tests/conformance.rs` invoke this battery.
-//! - Host crates (`erly-file-host-core`, `erly-genserver-core`,
-//!   and siblings) - depend on this crate as a dev-dependency to drive
-//!   their cross-substrate suites against [`StubSubstrate`].
-//! - `erly-symbols` - identity types (`Pid`, `Ref`, `Atom`, `NodeName`).
-//! - `erly-etf` - the `Term` type carried in messages and reasons.
+//! [`NodeSubstrate`] and the event/response types live in
+//! `dreamvm_core_actor::substrate`; the identity and term types come
+//! from `erly-symbols` and `erly-etf`, re-exported below so a caller
+//! writing a subject or asserting on the stub needs no extra
+//! dependencies.
 //!
 //! ## Runtime stance and limitations
 //!
-//! Test-only. Add this crate under `[dev-dependencies]`; it is not
-//! part of any shipped runtime surface. Sans-io throughout: the stub
+//! Test-only. Sans-io throughout: the stub
 //! performs no real I/O, and the battery drives the substrate through
 //! synchronous trait methods only.
 //!
@@ -100,8 +95,8 @@
 //! delivery, so it requires a substrate that actually delivers
 //! signals. The [`StubSubstrate`]'s exit, link, and monitor ops are
 //! recorded no-ops, so it runs only [`run_identity`] and
-//! [`run_timers`]; signal delivery is exercised by the real node
-//! crates' own test suites.
+//! [`run_timers`]; signal delivery is exercised by the delivering
+//! substrates' own suites.
 
 mod battery;
 mod host;
