@@ -483,9 +483,10 @@ where
         //   `Err(WriteBufferFull)` and discard the inbound events that call was
         //   about to deliver.
         //
-        // The TLS sibling can afford the check inside its own `enqueue_tick`
-        // only because its `should_send_tick` requires an empty write buffer
-        // and therefore never reaches it from the periodic path.
+        // The TLS sibling keeps its watermark out of `enqueue_tick` for the
+        // same reason: its periodic path reaches a non-empty buffer through
+        // the hidden-peer clause, so a watermark there would refuse inside
+        // `poll` exactly as described above.
         let pending_bytes = self.state.pending_write_bytes();
         if self.state.prepared_write.is_some()
             || pending_bytes >= self.state.max_pending_writes_bytes

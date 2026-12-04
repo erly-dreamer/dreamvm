@@ -315,16 +315,6 @@ async fn connect_and_accept_with_tick_intensity(
     })
     .await;
 
-    // Accept in a background task. The accept itself is bounded so the task
-    // settles even without a client, and the join below is bounded too: a
-    // dropped handle would detach the task and lose its outcome.
-    let server_handle = tokio::spawn(async move {
-        tokio::time::timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .expect("accept must settle within 10 s")
-            .expect("accept")
-    });
-
     // Initiator side.
     let local_id = local_identity("client@127.0.0.1");
     let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
@@ -343,19 +333,20 @@ async fn connect_and_accept_with_tick_intensity(
         dynamic_name_admission: None,
     };
 
-    // Bounded join of the two setup futures, so a client failure cannot
-    // detach the accept half and a wedge cannot hang the helper.
-    let (client_result, server_join) = tokio::time::timeout(Duration::from_secs(10), async {
+    // Join the accept and the connect directly under one bound: an owned
+    // join handle inside the timeout would detach the accept task if the
+    // outer deadline expired first.
+    let (accepted, initiated) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
+            listener.accept(),
             connect_at(addr, &local_id, &peer, COOKIE, &connect_opts),
-            server_handle
         )
     })
     .await
-    .unwrap_or_else(|_| panic!("TLS setup futures did not settle within 10 s"));
+    .expect("TLS setup futures must settle within 10 s");
 
-    let client_conn = client_result.expect("connect_at");
-    let server_conn = server_join.expect("server task panicked");
+    let server_conn = accepted.expect("accept");
+    let client_conn = initiated.expect("connect_at");
 
     (client_conn, server_conn)
 }
@@ -1214,15 +1205,15 @@ async fn health_check_does_not_lose_application_messages() {
         0,
         server_conn.local_creation(),
     );
-    // `msg` moves the sender into `send`; keep a copy for the
-    // delivered-frame comparison.
-    let sent_from = from_pid.clone();
-    let msg = DistMessage::RegSend {
+    // `msg` moves into `send`; keep a copy for the delivered-frame
+    // comparison, token included.
+    let expected = DistMessage::RegSend {
         from: from_pid,
         to_name: Atom::from_latin1(b"test_target").expect("valid atom"),
         message: Term::Atom(Atom::from_latin1(b"hello").expect("valid atom")),
         trace_token: None,
     };
+    let msg = expected.clone();
     server_conn.send(msg).await.expect("send");
 
     // Give the frame time to arrive at the client side.
@@ -1232,19 +1223,13 @@ async fn health_check_does_not_lose_application_messages() {
     // Must NOT read or discard the RegSend that is waiting.
     client_conn.health_check().await.expect("health_check");
 
-    // The RegSend must still surface from the next poll, complete:
-    // sender, destination, and payload exactly as the server sent them.
+    // The RegSend must still surface from the next poll, equal to the
+    // original message including its absent trace token.
     let events = client_conn.poll().await.expect("poll after health_check");
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            erly_dist::DistEvent::Message(delivered) if matches!(
-                delivered.as_ref(), DistMessage::RegSend { from, to_name, message, .. }
-                    if *from == sent_from
-                        && to_name.as_str() == "test_target"
-                        && *message == Term::Atom(Atom::from_latin1(b"hello").expect("valid atom"))
-            )
-        )),
+        events.iter().any(
+            |e| matches!(e, erly_dist::DistEvent::Message(delivered) if **delivered == expected)
+        ),
         "the original RegSend was lost or altered by health_check; events: {events:?}"
     );
 }

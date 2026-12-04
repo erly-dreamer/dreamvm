@@ -649,15 +649,15 @@ async fn health_check_does_not_lose_application_messages() {
         0,
         server_conn.local_creation(),
     );
-    // `msg` moves the sender into `send`; keep a copy for the
-    // delivered-frame comparison.
-    let sent_from = from_pid.clone();
-    let msg = DistMessage::RegSend {
+    // `msg` moves into `send`; keep a copy for the delivered-frame
+    // comparison, token included.
+    let expected = DistMessage::RegSend {
         from: from_pid,
         to_name: Atom::from_latin1(b"test_target").expect("valid atom"),
         message: Term::Atom(Atom::from_latin1(b"hello").expect("valid atom")),
         trace_token: None,
     };
+    let msg = expected.clone();
     server_conn.send(msg).await.expect("send");
 
     // Give the frame time to arrive at the client side.
@@ -667,19 +667,13 @@ async fn health_check_does_not_lose_application_messages() {
     // Must NOT read or discard the RegSend that is waiting in the TCP buffer.
     client_conn.health_check().await.expect("health_check");
 
-    // The RegSend must still surface from the next poll, complete:
-    // sender, destination, and payload exactly as the server sent them.
+    // The RegSend must still surface from the next poll, equal to the
+    // original message including its absent trace token.
     let events = client_conn.poll().await.expect("poll after health_check");
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            erly_dist::DistEvent::Message(delivered) if matches!(
-                delivered.as_ref(), DistMessage::RegSend { from, to_name, message, .. }
-                    if *from == sent_from
-                        && to_name.as_str() == "test_target"
-                        && *message == Term::Atom(Atom::from_latin1(b"hello").expect("valid atom"))
-            )
-        )),
+        events.iter().any(
+            |e| matches!(e, erly_dist::DistEvent::Message(delivered) if **delivered == expected)
+        ),
         "the original RegSend was lost or altered by health_check; events: {events:?}"
     );
 }

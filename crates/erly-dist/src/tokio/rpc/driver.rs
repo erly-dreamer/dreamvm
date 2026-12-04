@@ -146,7 +146,7 @@ pub enum DriverCmd {
     /// Encode and issue an `erpc:call` via the modern `spawn_request` path.
     ///
     /// The driver allocates a [`PendingId`] internally, registers `reply_tx`,
-    /// and puts the spawn request on the wire before returning. If the
+    /// and resolves the request's custody before returning. If the
     /// underlying [`Rpc`] was constructed with `spawn_negotiated = false`,
     /// no message is sent: the driver fires `reply_tx` with
     /// [`CallOutcome::SpawnNotNegotiated`] and `id_tx` with `None`.
@@ -171,8 +171,10 @@ pub enum DriverCmd {
     /// Encode and issue an `erpc:cast` (fire-and-forget).
     ///
     /// No [`PendingId`] is allocated and no reply is expected. The driver
-    /// fires `outcome_tx` once the cast message has been put on the wire
-    /// (or could not be sent).
+    /// fires `outcome_tx` with the issue outcome: `NotSent` on an adapter
+    /// failure, `SpawnNotNegotiated` when the state machine rejected the
+    /// verb, and success once the message is held (adapter queue or
+    /// deferred queue).
     IssueErpcCast {
         /// Remote module atom.
         module: Atom,
@@ -192,7 +194,7 @@ pub enum DriverCmd {
     Shutdown,
 }
 
-/// Why an `erpc_cast` command could not put its message on the wire.
+/// Why an `erpc_cast` command could not be issued.
 ///
 /// Delivered via [`DriverCmd::IssueErpcCast`]'s `outcome_tx`. The
 /// `SpawnNotNegotiated` case is recoverable: only this one cast is rejected;
@@ -424,18 +426,17 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         )
     }
 
-    /// Issue an `rpc:call`, register the waker, and offer the request to the
-    /// adapter **before** returning.
+    /// Issue an `rpc:call`, register the waker, and resolve the request's
+    /// custody **before** returning.
     ///
     /// Returns the allocated [`PendingId`] so the caller can later issue a
-    /// [`cancel`](Self::cancel) if the call times out. The request is offered
-    /// here rather than deferred to a later [`step`](Self::step): the
-    /// caller's per-call timeout starts the instant this returns, and the
-    /// message must already be in the driver's custody. On adapter admission
-    /// the encoded frame sits in the adapter's outbound queue; on backpressure
-    /// the driver keeps custody in its deferred queue and re-offers it on a
-    /// later step. Either way the message is held (driver or adapter), never
-    /// dropped, when the caller's timer starts.
+    /// [`cancel`](Self::cancel) if the call times out. The request is
+    /// resolved here rather than deferred to a later [`step`](Self::step):
+    /// the caller's per-call timeout starts the instant this returns, and a
+    /// successful issue always leaves the request held, either queued in the
+    /// adapter's outbound buffer or retained in the driver's deferred queue
+    /// behind earlier work. (An existing backlog goes straight to the
+    /// deferred queue; a flushed request may already be on the wire.)
     ///
     /// Queued, not drained, mirrors OTP's deadline start:
     /// `gen:call/4` (`do_call/4` in `lib/stdlib/src/gen.erl`) calls
@@ -487,16 +488,16 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         self.write_out(None, msg)
     }
 
-    /// Issue an `erpc:call` via the modern `spawn_request` path, register the
-    /// waker, and put the request in driver custody **before** returning.
+    /// Issue an `erpc:call` via the modern `spawn_request` path, register
+    /// the waker, and resolve the request's custody **before** returning.
     ///
     /// Mirrors [`issue_call`](Self::issue_call): the request is encoded and
-    /// offered to the adapter here (not deferred to the next `step()`), so
-    /// the caller's per-call timeout starts only after the message is held,
-    /// in the adapter's outbound queue on admission or in the driver's
-    /// deferred queue on backpressure. Like `issue_call`, `write_out`
-    /// enqueues and then flushes whatever the socket will take; a residual
-    /// the transport refuses drains on a later step.
+    /// resolved here (not deferred to the next `step()`), so the caller's
+    /// per-call timeout starts only after a successful issue leaves the
+    /// message held, either queued in the adapter's outbound buffer or
+    /// retained in the driver's deferred queue. Like `issue_call`,
+    /// `write_out` enqueues and then flushes whatever the socket will take;
+    /// a residual the transport refuses drains on a later step.
     ///
     /// If the underlying [`Rpc`] was constructed with `spawn_negotiated =
     /// false`, no message is sent: the method fires `reply_tx` with
@@ -505,9 +506,10 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// in that case; the caller never has a pending id to cancel.
     ///
     /// On a successful issue the allocated [`PendingId`] is returned (first
-    /// tuple element). The send outcome is the second element: `Ok(())` on a
-    /// successful adapter send, `Err(_)` on a send failure (the drive loop
-    /// then drains wakers and tears down, exactly like `issue_call`).
+    /// tuple element). The send outcome is the second element: `Ok(())`
+    /// once the request is held (adapter queue or deferred queue), `Err(_)`
+    /// on a fatal adapter failure (the drive loop then drains wakers and
+    /// tears down, exactly like `issue_call`).
     pub async fn issue_erpc_call(
         &mut self,
         module: Atom,
@@ -535,14 +537,16 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         Ok((pending_id, send_result))
     }
 
-    /// Issue an `erpc:cast` (fire-and-forget) by queueing its spawn request.
+    /// Issue an `erpc:cast` (fire-and-forget) by resolving its spawn
+    /// request's custody.
     ///
     /// No [`PendingId`] is allocated; the cast's worker process exit is
     /// ignored by the state machine (a late `SpawnReply` finds no
-    /// `spawn_index` entry and is silently dropped). The cast message is
-    /// offered to the adapter here so the caller knows the admission outcome
-    /// before the method returns; like every outbound send, the transport
-    /// transfer itself completes on the driver's later flush steps.
+    /// `spawn_index` entry and is silently dropped). A successful issue
+    /// leaves the cast message held, either queued in the adapter's outbound
+    /// buffer or retained in the driver's deferred queue; like every
+    /// outbound send, the transport transfer itself completes on the
+    /// driver's later flush steps.
     ///
     /// Returns `Ok(Ok(()))` on a successful send, `Ok(Err(_))` on an adapter
     /// send failure (the drive loop tears the connection down), and
@@ -901,11 +905,14 @@ pub(crate) async fn drive_loop_mut<A: AsyncAdapter>(
                             // but before the ack is tried.
                             continue;
                         }
-                        // Put the request on the wire before returning the id:
-                        // the caller starts its timeout the instant it has the
-                        // id, so the message must already be sent (OTP starts
-                        // the `gen:call` deadline only after the request is on
-                        // the wire). Hand the id back regardless of send
+                        // Resolve the request's custody before returning the
+                        // id: the caller starts its timeout the instant it has
+                        // the id, so a successful issue must already have
+                        // queued the request with the adapter or retained it
+                        // in the deferred queue (OTP starts the `gen:call`
+                        // deadline only after the request is in the
+                        // distribution buffer). Hand the id back regardless of
+                        // send
                         // outcome so the caller proceeds to await its reply
                         // oneshot; on a send failure the node-down drain below
                         // delivers `CallOutcome::Closed` on that same oneshot.

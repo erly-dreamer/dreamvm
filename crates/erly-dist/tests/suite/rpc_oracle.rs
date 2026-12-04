@@ -1175,7 +1175,7 @@ fn canon_node() -> Atom {
 /// integer widths, and term ordering.
 ///
 /// Two identity-shape divergences this deliberately masks (each pinned by an
-/// explicit assertion in the test, and recorded in the crate rustdoc):
+/// explicit assertion in the test, and explained at `IdentityCanon` below):
 ///
 ///  1. Alias reference word-count. OTP's `gen_server:call` reply-alias is a
 ///     5-word *pid-reference* (`gen.erl:252` creates it via
@@ -1412,7 +1412,7 @@ fn call_alias_ref(msg: &DistMessage) -> Ref {
 /// Pin the known alias-reference-shape divergence (recorded open question): OTP's
 /// `gen_server:call` reply-alias is a 5-word pid-reference; erly emits a
 /// 3-word ordinary reference. This is a documented, functionally-correct
-/// wire-fidelity gap (see `IdentityCanon` and the crate rustdoc). The
+/// wire-fidelity gap (see `IdentityCanon` above, which normalises it). The
 /// test guards it so a change on either side -- erly starting to emit
 /// pid-refs, or OTP changing the alias shape -- surfaces here rather than
 /// silently passing the masked byte-compare in

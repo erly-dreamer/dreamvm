@@ -14,7 +14,10 @@
 //! or driving an ad-hoc RPC by hand.
 //!
 //! [`AsyncClient::spawn`] takes a connected adapter and an [`Rpc`] state
-//! machine and runs the drive loop on its own tokio task. Each
+//! machine and runs the drive loop on its own tokio task. Build a connected
+//! adapter with [`connect`](crate::tokio::connect); the no-EPMD
+//! [`bind_without_epmd`](crate::tokio::bind_without_epmd) helper returns a
+//! listener whose accepted connections are the adapter. Each
 //! [`AsyncClient::run_rpc`] is one typed round trip:
 //!
 //! ```no_run
@@ -23,9 +26,7 @@
 //! use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
 //! use erly_dist::tokio::rpc::AsyncClient;
 //! use erly_symbols::{Atom, NodeName};
-//! // `adapter` is a connected tokio dist adapter, built by
-//! // [`connect`](erly_dist::tokio::connect) or
-//! // [`bind_without_epmd`](erly_dist::tokio::bind_without_epmd);
+//! // `adapter` is a connected tokio dist adapter.
 //! // `MyError` is your error type, converting from DriveError<A::Error>.
 //! # #[derive(Debug)]
 //! # struct MyError;

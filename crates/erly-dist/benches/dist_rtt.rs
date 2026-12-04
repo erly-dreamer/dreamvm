@@ -185,11 +185,10 @@ fn bench_pid(node: &str, creation: u32) -> Pid {
     )
 }
 
-/// A small application message: `DistMessage::Send` carrying a single atom.
-///
-/// The smallest post-handshake payload the dist path can carry, so each
-/// timed round trip is almost entirely frame encoding, decoding, and
-/// transport.
+/// A small application message: `DistMessage::Send` carrying one atom
+/// (`ping`). Not the smallest possible payload (`Term::Nil` encodes in one
+/// byte), but a realistic small-message shape; each timed round trip is
+/// dominated by frame encoding, decoding, and transport.
 fn small_message(to: &Pid, payload: &Atom) -> DistMessage {
     DistMessage::Send {
         to: to.clone(),

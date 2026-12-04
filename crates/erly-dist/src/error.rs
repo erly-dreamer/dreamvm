@@ -204,10 +204,11 @@ pub enum DistError {
     ///
     /// The direct frame builder returns this when the encoded body exceeds
     /// the prefix capacity. The fragment builder returns it when the
-    /// aggregate output arithmetic overflows `usize`: a fragment count of
-    /// `payload.len() / FRAGMENT_SIZE` times the per-frame overhead, plus
-    /// the payload itself, is checked rather than assumed to fit. The check
-    /// is a correctness bound, not a resource limit.
+    /// aggregate output arithmetic overflows `usize`: the rounded-up
+    /// fragment count (`payload.len().div_ceil(FRAGMENT_SIZE)`) times the
+    /// per-frame overhead, plus the payload itself, is checked rather than
+    /// assumed to fit. The check is a correctness bound, not a resource
+    /// limit.
     FrameTooLarge {
         /// The actual body length that could not be encoded.
         len: usize,
@@ -217,10 +218,9 @@ pub enum DistError {
     /// state machine is willing to buffer.
     ///
     /// The cap (`MAX_FRAME_LEN`) protects against runaway allocation on
-    /// malformed input. `feed_bytes` appends the bytes the caller supplies
-    /// to its buffer first; the cap fires there, as soon as a declared
-    /// length prefix becomes visible in that buffer and before any frame
-    /// body is buffered.
+    /// malformed input. `feed_bytes` first copies the bytes the caller
+    /// supplies into its buffer; the cap fires there, as soon as a declared
+    /// length prefix becomes visible in that buffer.
     FrameLengthExceedsCap {
         /// The length declared by the peer.
         declared: usize,

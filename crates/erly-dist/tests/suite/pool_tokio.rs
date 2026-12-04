@@ -2297,11 +2297,13 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
     let result = pool.shutdown().await;
 
     // Drain the broadcast stream to its end: shutdown consumes the pool and
-    // drops the senders, so the stream terminates on its own. Collect every
-    // disconnect rather than stopping after two, so an extra event for the
-    // same peer cannot hide behind the count.
+    // drops the senders, so the stream terminates on its own. A drain that
+    // never reaches EOF means the sender side leaked, so the bound is
+    // asserted rather than discarded. Collect every disconnect rather than
+    // stopping after two, so an extra event for the same peer cannot hide
+    // behind the count.
     let mut down_nodes = Vec::new();
-    let collect = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(ev) = events.next().await {
             if let PoolEvent::PeerDown {
                 reason: PeerDownReason::Disconnect,
@@ -2313,8 +2315,8 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
             }
         }
     })
-    .await;
-    let _ = collect;
+    .await
+    .expect("the event stream must reach EOF within 2 s of shutdown");
 
     assert!(
         result.abandoned.is_empty() && result.panicked.is_empty(),
@@ -2350,13 +2352,15 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
 /// `compute_next_state` (via `ReconnectPolicy::ExponentialBackoff`) must scale
 /// delays as `initial * multiplier^(attempt-1)`, capped at `max`. With
 /// `jitter_fraction: 0.0` results are deterministic; the formula is:
-/// attempt 1 -> initial * 2^0 = initial
-/// attempt 2 -> initial * 2^1 = 2 * initial
-/// attempt 3 -> initial * 2^2 = 4 * initial (if below max)
+/// retry after failure 1 -> initial * 2^0 = initial
+/// retry after failure 2 -> initial * 2^1 = 2 * initial
+/// retry after failure 3 -> initial * 2^2 = 4 * initial (if below max)
+///
+/// Completed dials are counted via `ReconnectFailed`; the exact schedule is
+/// also pinned against `compute_next_state` in `pool::tokio::pool` unit
+/// tests.
 #[tokio::test]
 async fn exponential_backoff_delay_follows_power_of_two_scaling() {
-    use std::time::Instant;
-
     let initial = Duration::from_millis(50);
     let pool = Pool::with_connector(
         PoolConfig {
@@ -2381,68 +2385,62 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
     let node = test_node("backoff-exp@localhost");
     pool.add_peer(node.clone()).await;
 
-    // Collect ReconnectAttempt events with their timestamps. Event
-    // timestamps publish at or after each scheduled delay expires, so the
-    // inter-attempt gaps lower-bound the scheduled delays; the assertion
-    // below checks those gaps against the geometric schedule.
-    let mut attempt_times: Vec<(u32, Instant)> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    // Collect ReconnectFailed events: each records a completed dial that
+    // the always-failing connector rejected. (ReconnectAttempt only
+    // publishes when a retry is scheduled, so counting it would pass even
+    // if a scheduled retry never dialed.) Failure timestamps publish at or
+    // after the preceding scheduled delay expires, so the inter-failure
+    // gaps lower-bound the scheduled delays; the assertions below check
+    // those gaps against the geometric schedule.
+    let mut failures: Vec<(u32, std::time::Instant)> = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_millis(800);
 
-    while tokio::time::Instant::now() < deadline && attempt_times.len() < 3 {
+    while std::time::Instant::now() < deadline && failures.len() < 3 {
         let events = pool.poll_events(Duration::from_millis(30)).await;
         for ev in &events {
-            if let PoolEvent::ReconnectAttempt { attempt, at, .. } = ev {
-                attempt_times.push((*attempt, *at));
+            if let PoolEvent::ReconnectFailed { attempt, at, .. } = ev {
+                failures.push((*attempt, *at));
             }
         }
-        if attempt_times.len() >= 3 {
+        if failures.len() >= 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // The deterministic schedule fires three attempts inside the window
+    // The deterministic schedule completes three dials inside the window
     // (delays 50ms + 100ms plus connector overhead); missing one is a bug,
     // not scheduler noise.
     assert_eq!(
-        attempt_times.len(),
+        failures.len(),
         3,
-        "expected 3 ReconnectAttempt events for backoff verification; got {attempt_times:?}"
+        "expected 3 completed reconnect attempts for backoff verification; got {failures:?}"
     );
 
-    // Verify attempt numbers are monotonically increasing.
-    for window in attempt_times.windows(2) {
-        assert!(
-            window[1].0 > window[0].0,
-            "attempt numbers must increase monotonically; got {:?}",
-            attempt_times
-        );
-    }
+    // The connector never succeeds, so the failed attempts must number
+    // exactly 1, 2, 3.
+    let attempts: Vec<u32> = failures.iter().map(|(attempt, _)| *attempt).collect();
+    assert_eq!(
+        attempts,
+        [1, 2, 3],
+        "attempts must number 1..=3; got {attempts:?}"
+    );
 
     // Verify the geometric lower bounds. With no jitter and multiplier=2 the
-    // scheduled delays are attempt 1 -> 50ms, attempt 2 -> 100ms, attempt 3
-    // -> 200ms; the attempt timestamps publish at or after each delay
-    // expires, so each inter-attempt gap is at least the scheduled delay
-    // (upper bounds are scheduling-dependent and not asserted).
-    if attempt_times.len() >= 2 {
-        let gap = attempt_times[1]
-            .1
-            .saturating_duration_since(attempt_times[0].1);
-        assert!(
-            gap >= initial,
-            "gap between attempts 1 and 2 ({gap:?}) must be >= initial delay ({initial:?})"
-        );
-    }
-    if attempt_times.len() >= 3 {
-        let gap = attempt_times[2]
-            .1
-            .saturating_duration_since(attempt_times[1].1);
-        assert!(
-            gap >= initial * 2,
-            "gap between attempts 2 and 3 ({gap:?}) must be >= 2x initial delay ({:?})",
-            initial * 2
-        );
-    }
+    // scheduled delays are 50ms then 100ms; each inter-failure gap is at
+    // least the delay that preceded the later failure (upper bounds are
+    // scheduling-dependent and not asserted).
+    let gap = failures[1].1.saturating_duration_since(failures[0].1);
+    assert!(
+        gap >= initial,
+        "gap between failures 1 and 2 ({gap:?}) must be >= initial delay ({initial:?})"
+    );
+    let gap = failures[2].1.saturating_duration_since(failures[1].1);
+    assert!(
+        gap >= initial * 2,
+        "gap between failures 2 and 3 ({gap:?}) must be >= 2x initial delay ({:?})",
+        initial * 2
+    );
 }
 
 // ---------------------------------------------------------------------------
