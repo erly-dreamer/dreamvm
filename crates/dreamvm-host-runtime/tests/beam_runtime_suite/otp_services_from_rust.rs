@@ -37,10 +37,7 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
                 .expect("code:get_object_code/1");
             let beam_bytes: dreamvm_nif::Bytes = beam.decode().expect("object code is a binary");
             let file_codes: Vec<u32> = file.decode().expect("object code file is a charlist");
-            let file_name: String = file_codes
-                .into_iter()
-                .filter_map(char::from_u32)
-                .collect();
+            let file_name: String = file_codes.into_iter().filter_map(char::from_u32).collect();
 
             // io:format/3 writes through a file device that file:open/2 starts.
             let (opened, device): (Atom, OwnedTerm) = ctx
@@ -85,7 +82,8 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
                 read,
                 contents,
                 abs,
-            ));            Ok(())
+            ));
+            Ok(())
         }))
         .expect("Rust process starts");
     let (module, beam_len, file_name, opened, formatted, closed, read, contents, abs) =

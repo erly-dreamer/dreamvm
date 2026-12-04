@@ -12977,6 +12977,58 @@ fn boot_failure(reason: OwnedTerm) -> crate::boot_error::BootExecError {
     ))))
 }
 
+#[cfg(all(test, feature = "beam-core"))]
+mod boot_failure_tests {
+    use super::*;
+    use crate::boot_error::BootExecError;
+
+    /// The kernel-process failure keeps the start MFA the embedded driver
+    /// reports, and its Display names the producing invocation.
+    #[test]
+    fn a_kernel_process_failure_keeps_its_start_mfa() {
+        let driver_reason = OwnedTerm::encode(&(
+            atom("kernel_process"),
+            atom("logger"),
+            atom("logger"),
+            atom("start"),
+            1_i64,
+            atom("badarg"),
+        ))
+        .expect("the driver reason encodes");
+        let error = boot_failure(driver_reason);
+        let BootExecError::KernelProcess {
+            name,
+            mfa,
+            reason: cause,
+        } = error
+        else {
+            panic!("expected a kernel_process failure");
+        };
+        assert_eq!(name, atom("logger"));
+        assert_eq!(
+            (mfa.module, mfa.function, mfa.arity),
+            (atom("logger"), atom("start"), 1)
+        );
+        assert_eq!(cause.as_atom(), Some(atom("badarg")));
+        let display = boot_failure(
+            OwnedTerm::encode(&(
+                atom("kernel_process"),
+                atom("logger"),
+                atom("logger"),
+                atom("start"),
+                1_i64,
+                atom("badarg"),
+            ))
+            .expect("the driver reason encodes"),
+        )
+        .to_string();
+        assert!(
+            display.contains("logger:start/1"),
+            "the Display names the start MFA: {display}"
+        );
+    }
+}
+
 /// Owned embedded DREAM virtual machine.
 pub struct Vm {
     core: Option<CoreVm>,

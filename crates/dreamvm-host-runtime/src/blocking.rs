@@ -96,9 +96,7 @@ mod tests {
         assert_eq!(runtime.block_on(async { 35 }), 35);
         release_tx.send(()).expect("release blocked worker");
         let joined = runtime
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), blocked).await
-            })
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), blocked).await })
             .expect("the blocked task finished within 5s")
             .expect("join blocked task");
         assert_eq!(joined, 7);
