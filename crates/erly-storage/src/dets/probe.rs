@@ -1,3 +1,5 @@
+use crate::dets::header::MAGIC;
+
 /// Returns `true` if `bytes` look like a DETS v9 file.
 ///
 /// The DETS file header opens with a 4-byte freelist pointer
@@ -22,8 +24,9 @@ pub fn probe(bytes: &[u8]) -> bool {
     if bytes.len() < 8 {
         return false;
     }
-    // The DETS magic value 0x00ab_cdef sits at byte offset 4 as a
-    // big-endian u32 (see dets.hrl and dets_v9:read_file_header/2).
+    // The DETS magic value sits at byte offset 4 as a big-endian u32
+    // (see dets.hrl and dets_v9:read_file_header/2); the constant is
+    // owned by the header parser.
     let cookie = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    cookie == 0x00ab_cdef
+    cookie == MAGIC
 }

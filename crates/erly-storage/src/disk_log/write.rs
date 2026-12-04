@@ -30,8 +30,13 @@
 //! OTP opens an internal log by writing `[?LOGMAGIC, ?OPENED]` and, on
 //! a clean close, overwrites the status word at offset 4 with `?CLOSED`.
 //! A whole-file writer has no crash window between those two states, so
-//! it writes the terminal `?CLOSED` status directly: the bytes are
-//! identical to what OTP leaves behind after a clean `disk_log:close/1`.
+//! it writes the terminal `?CLOSED` status directly: bytes returned by
+//! [`encode_halt_log`] are identical to what OTP leaves behind after a
+//! clean `disk_log:close/1`. That completion guarantee covers the
+//! in-memory buffer only -- [`write_halt_log`]'s single
+//! `std::fs::write` is not atomic, and an I/O failure mid-write can
+//! leave a truncated file at `path` (whose readers then see whatever
+//! prefix reached disk, per OTP's opened/truncated-file semantics).
 //!
 //! # Sans-io
 //!
@@ -44,19 +49,15 @@ use std::path::Path;
 
 use md5::{Digest as _, Md5};
 
-/// `?LOGMAGIC = <<1,2,3,4>>` (`disk_log.hrl`).
-const LOGMAGIC: [u8; 4] = [1, 2, 3, 4];
-/// `?CLOSED = <<99,88,77,11>>` (`disk_log.hrl`). Terminal status of a
-/// cleanly-closed log.
-const CLOSED: [u8; 4] = [99, 88, 77, 11];
-/// `?BIGMAGICHEAD = <<98,87,76,65>>` (`disk_log.hrl`). Current per-item
-/// frame magic.
-const BIGMAGICHEAD: [u8; 4] = [98, 87, 76, 65];
-/// `?MIN_MD5_TERM = 65528` (`disk_log.hrl`). Items whose payload is at
-/// or above this size carry the `md5(<<Size:32>>)` digest.
-const MIN_MD5_TERM: usize = 65_528;
+use crate::disk_log::segment::{BIGMAGIC, CLOSED, LOGMAGIC};
+
+/// The MD5 threshold in the writer's length domain. The on-disk
+/// value is owned by the segment parser's shared constants; `u32 ->
+/// usize` is lossless on every supported target.
+const MIN_MD5_TERM: usize = crate::disk_log::segment::MIN_MD5_TERM as usize;
+
 const FILE_HEADER_LEN: usize = LOGMAGIC.len() + CLOSED.len();
-const ITEM_FRAME_HEADER_LEN: usize = size_of::<u32>() + BIGMAGICHEAD.len();
+const ITEM_FRAME_HEADER_LEN: usize = size_of::<u32>() + BIGMAGIC.len();
 
 /// Append one item frame for `payload` to `out`, mirroring OTP's `logl/3`.
 ///
@@ -65,7 +66,7 @@ const ITEM_FRAME_HEADER_LEN: usize = size_of::<u32>() + BIGMAGICHEAD.len();
 fn append_item_frame(out: &mut Vec<u8>, payload: &[u8]) {
     let size = payload.len() as u32;
     out.extend_from_slice(&size.to_be_bytes());
-    out.extend_from_slice(&BIGMAGICHEAD);
+    out.extend_from_slice(&BIGMAGIC);
     if payload.len() >= MIN_MD5_TERM {
         // OTP: `MD5 = erlang:md5(BSz)` where `BSz = <<Sz:32>>`
         // (`disk_log_1.erl:102`). The digest covers the 4-byte size word

@@ -1,3 +1,5 @@
+use crate::disk_log::segment::LOGMAGIC;
+
 /// Returns `true` if `bytes` look like a `disk_log` internal-format segment
 /// file (halt-log or wrap-log segment).
 ///
@@ -13,12 +15,13 @@
 /// The probe checks bytes 0-3 against `?LOGMAGIC`. Minimum probe length:
 /// 4 bytes.
 ///
-/// Note: `erly-ets-snapshot` files are also disk_log segment files (the ETS
-/// snapshot format wraps disk_log for its outer framing). Both
-/// `erly-disk-log::probe` and `erly-ets-snapshot::probe` return `true` for
-/// ETS snapshot bytes. The disk_log magic is sufficient for the probe;
-/// distinguishing between raw disk_log and ETS snapshot is parse territory
-/// (the ETS header is the first disk_log entry).
+/// Note: ETS snapshot files (`crate::ets`, feature-gated) are also
+/// disk_log segment files (the snapshot format wraps disk_log for its
+/// outer framing). Both `crate::disk_log::probe` and `crate::ets::probe`
+/// return `true` for ETS snapshot bytes. The disk_log magic is
+/// sufficient for the probe; distinguishing between raw disk_log and
+/// ETS snapshot is parse territory (the ETS header is the first
+/// disk_log entry).
 ///
 /// # False positives and negatives
 ///
@@ -32,6 +35,7 @@ pub fn probe(bytes: &[u8]) -> bool {
     if bytes.len() < 4 {
         return false;
     }
-    // ?LOGMAGIC = <<1,2,3,4>> per disk_log.hrl:47.
-    bytes[0] == 0x01 && bytes[1] == 0x02 && bytes[2] == 0x03 && bytes[3] == 0x04
+    // ?LOGMAGIC = <<1,2,3,4>> per disk_log.hrl:47; the byte spelling
+    // is owned by the segment parser.
+    bytes[0..LOGMAGIC.len()] == LOGMAGIC
 }

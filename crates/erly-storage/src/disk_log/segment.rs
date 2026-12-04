@@ -9,24 +9,32 @@ use md5::{Digest as _, Md5};
 use crate::disk_log::entry::DiskLogEntry;
 use crate::disk_log::error::DiskLogError;
 
-/// `?LOGMAGIC = <<1,2,3,4>>` (`disk_log.hrl`).
-const LOGMAGIC: u32 = 0x0102_0304;
-/// `?CLOSED = <<99,88,77,11>>` (`disk_log.hrl`).
-const CLOSED: u32 = 0x6358_4d0b;
-/// `?OPENED = <<6,7,8,9>>` (`disk_log.hrl`).
-const OPENED: u32 = 0x0607_0809;
+/// Framing constants shared by the reader, the whole-file writer
+/// ([`crate::disk_log::write`]), and the probe. This module owns the
+/// on-disk spellings; each value is per `disk_log.hrl`.
+pub(crate) const LOGMAGIC: [u8; 4] = [1, 2, 3, 4];
+/// `?CLOSED = <<99,88,77,11>>`.
+pub(crate) const CLOSED: [u8; 4] = [99, 88, 77, 11];
+/// `?OPENED = <<6,7,8,9>>`.
+pub(crate) const OPENED: [u8; 4] = [6, 7, 8, 9];
+/// Current per-item frame magic, `?BIGMAGICINT`.
+pub(crate) const BIGMAGIC: [u8; 4] = [98, 87, 76, 65];
+/// Legacy per-item frame magic, `?MAGICINT`. Recognised on read for
+/// files written by pre-2a OTP.
+pub(crate) const LEGACY_MAGIC: [u8; 4] = [12, 33, 44, 55];
+/// `?MIN_MD5_TERM`. Entries with declared size at or above this
+/// threshold carry an additional 16-byte MD5 of the size word
+/// between the entry header and the payload.
+pub(crate) const MIN_MD5_TERM: u32 = 65_528;
 
-/// Current frame magic, `?BIGMAGICINT = 1649888321`
-/// (`disk_log.hrl`).
-const BIGMAGIC: u32 = 1_649_888_321;
-/// Legacy frame magic, `?MAGICINT = 203500599` (`disk_log.hrl`).
-/// Recognised on read for files written by pre-2a OTP.
-const LEGACY_MAGIC: u32 = 203_500_599;
-/// `?MIN_MD5_TERM = 65528` (`disk_log.hrl`). Entries with
-/// declared size at or above this threshold carry an additional
-/// 16-byte MD5 of the size word between the entry header and the
-/// payload.
-const MIN_MD5_TERM: u32 = 65_528;
+/// The same five values as big-endian words, for the word-at-a-time
+/// reads below. Derived from the byte arrays so the on-disk
+/// spellings stay the single source.
+const LOGMAGIC_WORD: u32 = u32::from_be_bytes(LOGMAGIC);
+const CLOSED_WORD: u32 = u32::from_be_bytes(CLOSED);
+const OPENED_WORD: u32 = u32::from_be_bytes(OPENED);
+const BIGMAGIC_WORD: u32 = u32::from_be_bytes(BIGMAGIC);
+const LEGACY_MAGIC_WORD: u32 = u32::from_be_bytes(LEGACY_MAGIC);
 
 /// Eight-byte file header, `?HEADSZ = 8` (`disk_log.hrl`).
 const HEADER_LEN: usize = 8;
@@ -96,13 +104,13 @@ pub fn parse_segment(bytes: &[u8]) -> Result<DiskLogSegment<'_>, DiskLogError> {
         return Err(DiskLogError::SegmentHeaderTruncated { len: bytes.len() });
     }
     let magic = read_u32(bytes, 0);
-    if magic != LOGMAGIC {
+    if magic != LOGMAGIC_WORD {
         return Err(DiskLogError::NotASegmentFile { magic });
     }
     let status_raw = read_u32(bytes, 4);
     let status = match status_raw {
-        CLOSED => SegmentStatus::Closed,
-        OPENED => SegmentStatus::Opened,
+        CLOSED_WORD => SegmentStatus::Closed,
+        OPENED_WORD => SegmentStatus::Opened,
         other => return Err(DiskLogError::InvalidStatus { status: other }),
     };
     Ok(DiskLogSegment {
@@ -133,13 +141,13 @@ impl Iterator for EntryIter<'_> {
         let size = read_u32(self.bytes, pos);
         let magic = read_u32(self.bytes, pos + 4);
 
-        if magic == BIGMAGIC {
+        if magic == BIGMAGIC_WORD {
             if size < MIN_MD5_TERM {
                 Some(self.consume_small(size))
             } else {
                 Some(self.consume_large(size))
             }
-        } else if magic == LEGACY_MAGIC {
+        } else if magic == LEGACY_MAGIC_WORD {
             // Legacy framing: same shape as small BIGMAGIC --
             // no MD5 regardless of size (pre-2a predates MD5).
             Some(self.consume_small(size))
