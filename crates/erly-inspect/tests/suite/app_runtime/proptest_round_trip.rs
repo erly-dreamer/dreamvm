@@ -1,20 +1,22 @@
-// Round-trip property tests for `erly-app-runtime` BIF codec.
+// Round-trip property tests for the `application` RPC codec in
+// `erly_inspect::app_runtime`.
 //
-// The BIF codec pattern is asymmetric: encoders produce RPC *request*
+// The codec pattern is asymmetric: encoders produce RPC *request*
 // envelopes; decoders consume RPC *replies*. Coverage falls into two shapes:
 //
 // Encoder structural assertions (request side):
 //   encode_*_call(input) -> RpcEnvelope
 //       module == "application"
 //       function == expected_atom
+//       label == expected diagnostic label
 //       args encodes input correctly
 //
 // Decoder round-trips (reply side, where a constructible Term exists):
 //   build_term(x) -> parse_*_reply(term) -> x
 //
 // Covered:
-//   - `encode_which_applications_call`      -- zero-arg; structural (mf only)
-//   - `encode_which_applications_with_timeout_call` -- AppTimeout (Millis/Infinity)
+//   - `encode_which_applications_call`      -- zero-arg; structural (mf + Nil args)
+//   - `encode_which_applications_with_timeout_call` -- AppTimeout::Millis(u32)
 //   - `encode_get_all_env_call`             -- arbitrary app atom
 //   - `encode_get_key_call`                 -- app atom x all ApplicationKey variants
 //   - `parse_which_applications_reply`      -- Vec<ApplicationEntry> round-trip
@@ -76,12 +78,16 @@ fn arb_leaf_term() -> impl Strategy<Value = Term> {
     prop_oneof![
         arb_atom().prop_map(Term::Atom),
         any::<u8>().prop_map(Term::SmallInteger),
-        (0i32..=i32::MAX).prop_map(Term::Integer),
+        any::<i32>().prop_map(Term::Integer),
         prop::collection::vec(any::<u8>(), 0..=8usize).prop_map(Term::Binary),
     ]
 }
 
 /// Build a `which_applications` / `loaded_applications` list term.
+///
+/// OTP sends `Description` and `Vsn` as either charlists or binaries;
+/// the description uses the charlist carrier here so the property
+/// exercises both decodes (version stays binary).
 fn build_which_applications_term(entries: &[ApplicationEntry]) -> Term {
     if entries.is_empty() {
         return Term::Nil;
@@ -91,13 +97,21 @@ fn build_which_applications_term(entries: &[ApplicationEntry]) -> Term {
         .map(|e| {
             Term::Tuple(vec![
                 Term::Atom(e.name.clone()),
-                Term::Binary(e.description.as_bytes().to_vec()),
+                charlist_term(&e.description),
                 Term::Binary(e.version.as_bytes().to_vec()),
             ])
         })
         .collect();
     Term::List {
         elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// An ASCII string as the charlist carrier (`string()`).
+fn charlist_term(s: &str) -> Term {
+    Term::List {
+        elements: s.bytes().map(Term::SmallInteger).collect(),
         tail: Box::new(Term::Nil),
     }
 }
@@ -150,7 +164,12 @@ fn arb_restart_type() -> impl Strategy<Value = RestartType> {
 // Structural assertion helpers
 // ---------------------------------------------------------------------------
 
-fn assert_mf(env: &erly_inspect::app_runtime::RpcEnvelope, module: &str, function: &str) {
+fn assert_mf(
+    env: &erly_inspect::app_runtime::RpcEnvelope,
+    module: &str,
+    function: &str,
+    label: &str,
+) {
     assert_eq!(
         env.module,
         Atom::known(module),
@@ -162,6 +181,11 @@ fn assert_mf(env: &erly_inspect::app_runtime::RpcEnvelope, module: &str, functio
         Atom::known(function),
         "function mismatch: expected {function:?}, got {:?}",
         env.function
+    );
+    assert_eq!(
+        env.label, label,
+        "label mismatch: expected {label:?}, got {:?}",
+        env.label
     );
 }
 
@@ -179,25 +203,32 @@ fn assert_single_atom_arg(env: &erly_inspect::app_runtime::RpcEnvelope, expected
 // Tests
 // ---------------------------------------------------------------------------
 
+/// `encode_which_applications_call` structural check: no args ->
+/// module=application, function=which_applications,
+/// label=application:which_applications, args=Nil. A deterministic
+/// invariant with no generated input, so a plain test.
+#[test]
+fn structural_which_applications_no_args() {
+    let env = encode_which_applications_call();
+    assert_mf(
+        &env,
+        "application",
+        "which_applications",
+        "application:which_applications",
+    );
+    assert_eq!(env.args, Term::Nil);
+}
+
 proptest! {
 
-    /// `encode_which_applications_call` structural check: no args ->
-    /// module=application, function=which_applications, args=Nil.
-    #[test]
-    fn structural_which_applications_no_args(_dummy in any::<u8>()) {
-        let env = encode_which_applications_call();
-        assert_mf(&env, "application", "which_applications");
-        assert_eq!(env.args, Term::Nil);
-    }
-
     /// `encode_which_applications_with_timeout_call` structural check:
-    /// AppTimeout::Millis(n) -> args=[Integer|BigInt(n)];
-    /// AppTimeout::Infinity -> args=[infinity].
+    /// AppTimeout::Millis(n) -> args=[Integer(n)|BigInt(n)]. The
+    /// deterministic `Infinity` case is covered in `encoding.rs`.
     #[test]
     fn structural_which_applications_with_timeout(millis in any::<u32>()) {
         // Finite timeout
         let env = encode_which_applications_with_timeout_call(AppTimeout::Millis(millis));
-        assert_mf(&env, "application", "which_applications");
+        assert_mf(&env, "application", "which_applications", "application:which_applications/1");
         let arg = match &env.args {
             Term::List { elements, tail } if elements.len() == 1 => {
                 assert!(matches!(tail.as_ref(), Term::Nil));
@@ -227,7 +258,7 @@ proptest! {
     #[test]
     fn structural_get_all_env(app in arb_atom()) {
         let env = encode_get_all_env_call(app.clone());
-        assert_mf(&env, "application", "get_all_env");
+        assert_mf(&env, "application", "get_all_env", "application:get_all_env");
         assert_single_atom_arg(&env, app.as_str());
     }
 
@@ -258,7 +289,7 @@ proptest! {
             ApplicationKey::StartPhases => "start_phases",
         };
         let env = encode_get_key_call(app.clone(), key);
-        assert_mf(&env, "application", "get_key");
+        assert_mf(&env, "application", "get_key", "application:get_key");
         match &env.args {
             Term::List { elements, tail } if elements.len() == 2 => {
                 assert!(matches!(tail.as_ref(), Term::Nil));
@@ -342,17 +373,15 @@ proptest! {
         prop_assert_eq!(decoded, app);
     }
 
-    /// `encode_get_all_env_call` structural check for Pid argument to
-    /// `get_application`: PidOrModule::Pid -> args=[Pid term].
-    ///
-    /// Exercises the Pid branch of encode_get_application_call indirectly
-    /// via the structural pattern: any Pid produces module=application,
-    /// function=get_application, args=[Pid].
+    /// `encode_get_application_call` structural check for Pid argument:
+    /// PidOrModule::Pid -> module=application, function=get_application,
+    /// args=[Pid term]. The Module branch is deterministic and covered
+    /// in `encoding.rs`; the Pid branch carries the generated pid.
     #[test]
     fn structural_get_application_pid(pid in arb_pid()) {
         use erly_inspect::app_runtime::{PidOrModule, encode_get_application_call};
         let env = encode_get_application_call(PidOrModule::Pid(pid.clone()));
-        assert_mf(&env, "application", "get_application");
+        assert_mf(&env, "application", "get_application", "application:get_application");
         match &env.args {
             Term::List { elements, tail } if elements.len() == 1 => {
                 assert!(matches!(tail.as_ref(), Term::Nil));
@@ -372,7 +401,7 @@ proptest! {
             RestartType::Permanent => "permanent",
         };
         let env = encode_start_with_type_call(app.clone(), restart_type);
-        assert_mf(&env, "application", "start");
+        assert_mf(&env, "application", "start", "application:start/2");
         match &env.args {
             Term::List { elements, tail } if elements.len() == 2 => {
                 assert!(matches!(tail.as_ref(), Term::Nil));
@@ -393,7 +422,7 @@ proptest! {
         ]
     ) {
         let env = encode_ensure_all_started_call(apps.clone());
-        assert_mf(&env, "application", "ensure_all_started");
+        assert_mf(&env, "application", "ensure_all_started", "application:ensure_all_started");
         match &env.args {
             Term::List { elements, tail } if elements.len() == 1 => {
                 assert!(matches!(tail.as_ref(), Term::Nil));

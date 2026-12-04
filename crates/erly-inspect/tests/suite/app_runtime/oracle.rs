@@ -29,7 +29,11 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Dispatch key of a captured row: the BIF, with the two load and unload
+fn atom_term(s: &str) -> Term {
+    Term::Atom(erly_symbols::Atom::known(s))
+}
+
+/// Dispatch key of a captured row: the called function, with the two load and unload
 /// outcomes told apart because they decode through different assertions.
 fn dispatch_key(entry: &Entry) -> &str {
     match entry.bif.as_str() {
@@ -148,15 +152,22 @@ fn assert_which_applications(entry: &Entry, reply: Term) {
         "{}: which_applications must be non-empty on a live peer",
         entry.description
     );
-    // Every entry must have a non-empty name, description, and version.
-    for app in &apps {
-        assert!(
-            !app.name.as_str().is_empty(),
-            "{}: application entry has empty name",
-            entry.description
-        );
-        // description and version are decoded strings (may be empty for some apps).
-    }
+    // The frozen capture carries exactly the stable core pair, each with
+    // its captured description and version (unordered).
+    let mut got: Vec<(&str, &str, &str)> = apps
+        .iter()
+        .map(|a| (a.name.as_str(), a.description.as_str(), a.version.as_str()))
+        .collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        [
+            ("kernel", "ERTS  CXC 138 10", "11.0.4"),
+            ("stdlib", "ERTS  CXC 138 10", "8.1.1"),
+        ],
+        "{}: which_applications must match the captured core pair; got {apps:?}",
+        entry.description
+    );
 }
 
 fn assert_loaded_applications(entry: &Entry, reply: Term) {
@@ -166,11 +177,21 @@ fn assert_loaded_applications(entry: &Entry, reply: Term) {
             entry.description
         )
     });
-    // The oracle_app was loaded before this scenario.
-    let found = apps.iter().any(|a| a.name.as_str() == "oracle_app");
-    assert!(
-        found,
-        "{}: loaded_applications must include oracle_app; got: {apps:?}",
+    // The oracle_app was loaded before this scenario; its entry must match
+    // the captured fixture fields (from the probe's own .app resource).
+    let found = apps
+        .iter()
+        .find(|a| a.name.as_str() == "oracle_app")
+        .unwrap_or_else(|| {
+            panic!(
+                "{}: loaded_applications must include oracle_app; got: {apps:?}",
+                entry.description
+            )
+        });
+    assert_eq!(
+        (found.description.as_str(), found.version.as_str()),
+        ("Oracle test application", "1.2.3"),
+        "{}: oracle_app entry must match the captured fixture fields",
         entry.description
     );
 }
@@ -192,13 +213,17 @@ fn assert_get_all_env_known(entry: &Entry, reply: Term) {
         pairs.len()
     );
     assert!(
-        pairs.iter().any(|(k, _)| k.as_str() == "key1"),
-        "{}: env must contain key1; got {pairs:?}",
+        pairs
+            .iter()
+            .any(|(k, v)| k.as_str() == "key1" && *v == atom_term("hello")),
+        "{}: env must contain {{key1, hello}}; got {pairs:?}",
         entry.description
     );
     assert!(
-        pairs.iter().any(|(k, _)| k.as_str() == "key2"),
-        "{}: env must contain key2; got {pairs:?}",
+        pairs
+            .iter()
+            .any(|(k, v)| k.as_str() == "key2" && *v == Term::SmallInteger(42)),
+        "{}: env must contain {{key2, 42}}; got {pairs:?}",
         entry.description
     );
 }
@@ -309,19 +334,30 @@ fn assert_get_all_key_known(entry: &Entry, reply: Term) {
         "{}: registered name mismatch",
         entry.description
     );
-    // applications: [kernel, stdlib]
+    // applications: exactly [kernel, stdlib] (unordered)
     let applications = keys
         .applications
         .as_ref()
         .unwrap_or_else(|| panic!("{}: applications key missing", entry.description));
-    assert!(
-        applications.iter().any(|a| a.as_str() == "kernel"),
-        "{}: applications must contain kernel",
+    let mut dependency_set: Vec<&str> = applications.iter().map(|a| a.as_str()).collect();
+    dependency_set.sort_unstable();
+    assert_eq!(
+        dependency_set,
+        ["kernel", "stdlib"],
+        "{}: applications must be exactly [kernel, stdlib]",
         entry.description
     );
-    assert!(
-        applications.iter().any(|a| a.as_str() == "stdlib"),
-        "{}: applications must contain stdlib",
+    // included_applications and optional_applications: empty lists in the fixture
+    assert_eq!(
+        keys.included_applications.as_deref(),
+        Some(&[][..]),
+        "{}: included_applications must be an empty list",
+        entry.description
+    );
+    assert_eq!(
+        keys.optional_applications.as_deref(),
+        Some(&[][..]),
+        "{}: optional_applications must be an empty list",
         entry.description
     );
     // env: [{key1, hello}, {key2, 42}]
@@ -330,6 +366,18 @@ fn assert_get_all_key_known(entry: &Entry, reply: Term) {
         .as_ref()
         .unwrap_or_else(|| panic!("{}: env key missing", entry.description));
     assert_eq!(env.len(), 2, "{}: expected 2 env pairs", entry.description);
+    assert!(
+        env.iter()
+            .any(|(k, v)| k.as_str() == "key1" && *v == atom_term("hello")),
+        "{}: env must contain {{key1, hello}}; got {env:?}",
+        entry.description
+    );
+    assert!(
+        env.iter()
+            .any(|(k, v)| k.as_str() == "key2" && *v == Term::SmallInteger(42)),
+        "{}: env must contain {{key2, 42}}; got {env:?}",
+        entry.description
+    );
     // mod: {oracle_mod_a, []}
     let mod_cb = keys
         .mod_callback
@@ -346,6 +394,12 @@ fn assert_get_all_key_known(entry: &Entry, reply: Term) {
         mod_cb.module.as_str(),
         "oracle_mod_a",
         "{}: mod module mismatch",
+        entry.description
+    );
+    assert_eq!(
+        mod_cb.args,
+        Term::Nil,
+        "{}: mod args must be the captured empty list",
         entry.description
     );
     // start_phases: [{init, []}, {go, []}]
@@ -378,9 +432,21 @@ fn assert_get_all_key_known(entry: &Entry, reply: Term) {
         entry.description
     );
     assert_eq!(
+        phases[0].args,
+        Term::Nil,
+        "{}: first phase args must be the captured empty list",
+        entry.description
+    );
+    assert_eq!(
         phases[1].phase.as_str(),
         "go",
         "{}: second phase name mismatch",
+        entry.description
+    );
+    assert_eq!(
+        phases[1].args,
+        Term::Nil,
+        "{}: second phase args must be the captured empty list",
         entry.description
     );
 }
@@ -486,14 +552,12 @@ fn assert_get_key(entry: &Entry, reply: Term, key: ApplicationKey) {
         },
         ApplicationKey::Applications => match &val {
             ApplicationKeyValue::AtomList(atoms) => {
-                assert!(
-                    atoms.iter().any(|a| a.as_str() == "kernel"),
-                    "{}: applications must contain kernel",
-                    entry.description
-                );
-                assert!(
-                    atoms.iter().any(|a| a.as_str() == "stdlib"),
-                    "{}: applications must contain stdlib",
+                let mut dependency_set: Vec<&str> = atoms.iter().map(|a| a.as_str()).collect();
+                dependency_set.sort_unstable();
+                assert_eq!(
+                    dependency_set,
+                    ["kernel", "stdlib"],
+                    "{}: applications must be exactly [kernel, stdlib]",
                     entry.description
                 );
             }
@@ -511,13 +575,17 @@ fn assert_get_key(entry: &Entry, reply: Term, key: ApplicationKey) {
                     entry.description
                 );
                 assert!(
-                    pairs.iter().any(|(k, _)| k.as_str() == "key1"),
-                    "{}: env must contain key1; got {pairs:?}",
+                    pairs
+                        .iter()
+                        .any(|(k, v)| k.as_str() == "key1" && *v == atom_term("hello")),
+                    "{}: env must contain {{key1, hello}}; got {pairs:?}",
                     entry.description
                 );
                 assert!(
-                    pairs.iter().any(|(k, _)| k.as_str() == "key2"),
-                    "{}: env must contain key2; got {pairs:?}",
+                    pairs
+                        .iter()
+                        .any(|(k, v)| k.as_str() == "key2" && *v == Term::SmallInteger(42)),
+                    "{}: env must contain {{key2, 42}}; got {pairs:?}",
                     entry.description
                 );
             }
@@ -532,6 +600,12 @@ fn assert_get_key(entry: &Entry, reply: Term, key: ApplicationKey) {
                     cb.module.as_str(),
                     "oracle_mod_a",
                     "{}: mod module mismatch",
+                    entry.description
+                );
+                assert_eq!(
+                    cb.args,
+                    Term::Nil,
+                    "{}: mod args must be the captured empty list",
                     entry.description
                 );
             }
@@ -568,7 +642,7 @@ fn assert_get_key_undefined(entry: &Entry, reply: Term) {
 }
 
 // ---------------------------------------------------------------------------
-// Mutation BIF assertions
+// Mutation function assertions
 // ---------------------------------------------------------------------------
 
 /// `parse_mutation_reply` must decode `Ok(())` -- the `load`/`unload`/
@@ -618,9 +692,10 @@ fn assert_ensure_all_started_ok(entry: &Entry, reply: Term) {
                 entry.description
             )
         });
-    assert!(
-        started.iter().any(|a| a.as_str() == "sasl"),
-        "{}: expected sasl in Started list, got {started:?}",
+    assert_eq!(
+        started.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+        ["sasl"],
+        "{}: the frozen reply started exactly [sasl], got {started:?}",
         entry.description
     );
 }
@@ -632,11 +707,28 @@ fn assert_ensure_all_started_failed(entry: &Entry, reply: Term) {
         &format!("{}: expected EnsureAllStartedFailed", entry.description),
     );
     match err {
-        AppRuntimeError::EnsureAllStartedFailed { app, .. } => {
+        AppRuntimeError::EnsureAllStartedFailed { call, app, reason } => {
+            assert_eq!(
+                call, "application:ensure_all_started",
+                "{}: call label mismatch",
+                entry.description
+            );
             assert_eq!(
                 app.as_str(),
                 "oracle_nonexistent_app",
                 "{}: failed-app mismatch",
+                entry.description
+            );
+            // The captured reason is the .app file lookup failure:
+            // {"no such file or directory", "oracle_nonexistent_app.app"},
+            // with the strings on the charlist carrier (STRING_EXT).
+            assert_eq!(
+                *reason,
+                Term::Tuple(vec![
+                    charlist("no such file or directory"),
+                    charlist("oracle_nonexistent_app.app"),
+                ]),
+                "{}: reason mismatch",
                 entry.description
             );
         }
@@ -644,6 +736,15 @@ fn assert_ensure_all_started_failed(entry: &Entry, reply: Term) {
             "{}: expected EnsureAllStartedFailed, got {other:?}",
             entry.description
         ),
+    }
+}
+
+/// The fixture stores ASCII strings as `STRING_EXT` terms, which decode
+/// as proper charlists.
+fn charlist(s: &str) -> Term {
+    Term::List {
+        elements: s.bytes().map(Term::SmallInteger).collect(),
+        tail: Box::new(Term::Nil),
     }
 }
 

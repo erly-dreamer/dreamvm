@@ -49,8 +49,9 @@ fn get_key_reply() -> Term {
     atom_term("undefined")
 }
 
-/// Extract the call target `(M, F)` from a RegSend envelope.
-fn extract_call_target(msg: &DistMessage) -> (String, String) {
+/// Extract the call target `(M, F, Args)` from a RegSend envelope and
+/// pin the full rex request shape: `{call, M, F, Args, Gleader}`.
+fn extract_call_target(msg: &DistMessage) -> (String, String, Term) {
     let DistMessage::RegSend {
         to_name, message, ..
     } = msg
@@ -65,14 +66,27 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert_eq!(
+        request.len(),
+        5,
+        "rex call request is {{call, M, F, Args, Gleader}}, got {request:?}"
+    );
+    assert!(
+        matches!(&request[0], Term::Atom(a) if a.as_str() == "call"),
+        "request discriminator must be the call atom, got {:?}",
+        request[0]
+    );
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -93,15 +107,39 @@ fn sequential_calls_send_five_envelopes_in_order() {
         get_application_reply(),
         get_key_reply(),
     ];
+    let pid = make_pid();
     let (mut live, sent) = build_live_with_replies(replies);
 
-    live.which_applications().expect("which_applications");
-    live.get_all_env(atom("kernel")).expect("get_all_env");
-    live.get_all_key(atom("kernel")).expect("get_all_key");
-    live.get_application(PidOrModule::Pid(make_pid()))
-        .expect("get_application");
-    live.get_key(atom("kernel"), ApplicationKey::Vsn)
-        .expect("get_key");
+    assert!(
+        live.which_applications()
+            .expect("which_applications")
+            .is_empty(),
+        "the empty-list reply decodes to an empty application list"
+    );
+    assert!(
+        live.get_all_env(atom("kernel"))
+            .expect("get_all_env")
+            .is_empty(),
+        "the empty-list reply decodes to an empty env list"
+    );
+    assert!(
+        live.get_all_key(atom("kernel"))
+            .expect("get_all_key")
+            .is_none(),
+        "the undefined reply decodes to None"
+    );
+    assert!(
+        live.get_application(PidOrModule::Pid(pid.clone()))
+            .expect("get_application")
+            .is_none(),
+        "the undefined reply decodes to None"
+    );
+    assert!(
+        live.get_key(atom("kernel"), ApplicationKey::Vsn)
+            .expect("get_key")
+            .is_none(),
+        "the undefined reply decodes to None"
+    );
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -111,25 +149,30 @@ fn sequential_calls_send_five_envelopes_in_order() {
         messages.len()
     );
 
-    let (m0, f0) = extract_call_target(&messages[0]);
-    assert_eq!(m0, "application");
-    assert_eq!(f0, "which_applications");
-
-    let (m1, f1) = extract_call_target(&messages[1]);
-    assert_eq!(m1, "application");
-    assert_eq!(f1, "get_all_env");
-
-    let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "application");
-    assert_eq!(f2, "get_all_key");
-
-    let (m3, f3) = extract_call_target(&messages[3]);
-    assert_eq!(m3, "application");
-    assert_eq!(f3, "get_application");
-
-    let (m4, f4) = extract_call_target(&messages[4]);
-    assert_eq!(m4, "application");
-    assert_eq!(f4, "get_key");
+    let expected = [
+        ("which_applications", None),
+        ("get_all_env", Some(vec![atom_term("kernel")])),
+        ("get_all_key", Some(vec![atom_term("kernel")])),
+        ("get_application", Some(vec![Term::Pid(pid)])),
+        ("get_key", Some(vec![atom_term("kernel"), atom_term("vsn")])),
+    ];
+    for (msg, (expected_function, expected_args)) in messages.iter().zip(expected) {
+        let (module, function, args) = extract_call_target(msg);
+        assert_eq!(module, "application");
+        assert_eq!(function, expected_function);
+        if let Some(expected_args) = expected_args {
+            assert_eq!(
+                args,
+                Term::List {
+                    elements: expected_args,
+                    tail: Box::new(Term::Nil),
+                },
+                "{function} must carry the supplied arguments"
+            );
+        } else {
+            assert_eq!(args, Term::Nil, "{function} takes no arguments");
+        }
+    }
 }
 
 /// Drop of a never-called client does not send any cleanup RPC.

@@ -4,8 +4,8 @@
 /// bytes `decode_with_prefix` expects.
 pub(crate) fn hex_decode(s: &str) -> Vec<u8> {
     assert!(
-        s.len().is_multiple_of(2),
-        "hex string has even length: {s:?}"
+        s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        "fixture hex must be even-length ASCII hex, got {s:?}"
     );
     (0..s.len())
         .step_by(2)

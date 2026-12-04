@@ -253,10 +253,10 @@ fn get_application_ok_returns_app_name() {
 
 #[test]
 fn get_application_bad_shape_is_unexpected_reply() {
-    // A tuple of wrong arity.
+    // {error, reason} -- a 2-tuple like the ok envelope, but the tag is
+    // not 'ok', so the reply is unexpected rather than decodable.
     let reply = tuple(vec![atom_term("error"), atom_term("reason")]);
     let err = parse_get_application_reply(reply, GET_APPLICATION).expect_err("should fail");
-    // {error, reason} is a 2-tuple but first element is not 'ok'.
     assert!(
         matches!(err, AppRuntimeError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
@@ -294,8 +294,8 @@ fn get_key_undefined_is_none() {
 
 /// `{ok, Value}` wrapper. The `key` argument is documentation-only:
 /// it names which key the reply belongs to at the call site for grep-
-/// ability; the wire shape itself does not carry the key (the BIF
-/// strips it before replying).
+/// ability; the wire shape itself does not carry the key (the
+/// function strips it before replying).
 fn get_key_reply(_key: ApplicationKey, value: Term) -> Term {
     ok_reply(value)
 }
@@ -486,7 +486,11 @@ fn get_key_registered_atom_list() {
     let result = parse_get_key_reply(reply, ApplicationKey::Registered, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::AtomList(atoms)) => {
-            assert!(atoms.iter().any(|a| a.as_str() == "kernel_sup"));
+            assert_eq!(
+                atoms.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+                ["kernel_sup", "code_server"],
+                "the decoded list must preserve both supplied names in order"
+            );
         }
         other => panic!("expected AtomList, got {other:?}"),
     }
@@ -539,7 +543,11 @@ fn get_key_optional_applications() {
         parse_get_key_reply(reply, ApplicationKey::OptionalApplications, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::AtomList(atoms)) => {
-            assert_eq!(atoms[0].as_str(), "some_opt_app");
+            assert_eq!(
+                atoms.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+                ["some_opt_app"],
+                "the single-element list must decode without extra entries"
+            );
         }
         other => panic!("expected AtomList, got {other:?}"),
     }
@@ -567,7 +575,11 @@ fn get_key_applications_atom_list() {
         parse_get_key_reply(reply, ApplicationKey::Applications, GET_KEY).expect("get_key");
     match result {
         Some(ApplicationKeyValue::AtomList(atoms)) => {
-            assert_eq!(atoms[0].as_str(), "erts");
+            assert_eq!(
+                atoms.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
+                ["erts"],
+                "the single-element list must decode without extra entries"
+            );
         }
         other => panic!("expected AtomList, got {other:?}"),
     }
@@ -672,7 +684,8 @@ fn get_key_mod_with_args() {
 
 #[test]
 fn get_key_mod_malformed() {
-    // A random atom -- not [] or {atom, list}.
+    // A random atom -- neither the library form [] nor a
+    // {Module, StartArgs} tuple (StartArgs itself may be any term).
     let reply = get_key_reply(ApplicationKey::Mod, atom_term("garbage"));
     let err = parse_get_key_reply(reply, ApplicationKey::Mod, GET_KEY).expect_err("should fail");
     assert!(matches!(
@@ -797,9 +810,9 @@ fn get_key_start_phases_non_tuple_element_fails_loud() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn get_key_bad_outer_tuple_is_unexpected_reply() {
-    // {badrpc, something} -- now correctly surfaces as BadRpc, not UnexpectedReply.
-    // The badrpc check fires before the shape check, so this is now BadRpc.
+fn get_key_badrpc_outer_tuple_surfaces_bad_rpc() {
+    // {badrpc, something} surfaces as BadRpc: the badrpc check fires
+    // before the shape check.
     let reply = tuple(vec![atom_term("badrpc"), atom_term("something")]);
     let err = parse_get_key_reply(reply, ApplicationKey::Vsn, GET_KEY).expect_err("should fail");
     assert!(
@@ -839,11 +852,10 @@ fn decode_string_bad_codepoint_shape_fails_loud() {
 }
 
 #[test]
-fn decode_string_out_of_range_codepoint_fails_loud() {
-    // A codepoint that overflows the Unicode scalar range (e.g. a surrogate
-    // half or a value above 0x10FFFF) cannot be a valid charlist element.
-    // Previously: `char::from_u32` returned `None` and the codepoint was
-    // silently dropped.
+fn decode_string_invalid_codepoint_fails_loud() {
+    // A surrogate half is a numeric Unicode value that is not a valid
+    // scalar, so `char::from_u32` returns None. Values above 0x10FFFF
+    // fail the same way. Previously such codepoints were silently dropped.
     let bad_charlist = proper_list(vec![Term::SmallInteger(65), Term::Integer(0xD800)]);
     let reply = ok_reply(bad_charlist);
     let err =
@@ -886,9 +898,11 @@ fn term_description_display_variants() {
 // BadRpc detection -- every parse_*_reply must surface AppRuntimeError::BadRpc
 // before attempting shape-level decoding.
 //
-// OTP's rpc:call/4 wraps remote crashes and nodedown in {badrpc, Reason}
-// (rpc.erl::execute_call/3 lines 306-323). Without first-check detection,
-// a {badrpc, nodedown} tuple would either decode as `Ok(...)` via fabrication
+// OTP's rpc:call/4 produces {badrpc, Reason} in two places: the remote
+// rex wraps a crash of the executed call (rpc.erl::execute_call/3, lines
+// 306-323), and the caller side wraps an unreachable peer (rpc_check/1,
+// lines 591-592, the nodedown atom). Without first-check detection, a
+// {badrpc, nodedown} tuple would either decode as `Ok(...)` via fabrication
 // or be swallowed as `UnexpectedReply` -- both discard the typed source.
 // ===========================================================================
 
@@ -908,16 +922,11 @@ fn exit_tuple(reason: Term) -> Term {
 fn which_applications_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
     let err = parse_which_applications_reply(reply, WHICH_APPLICATIONS).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            AppRuntimeError::BadRpc {
-                call: "application:which_applications",
-                ..
-            }
-        ),
-        "expected BadRpc, got {err:?}"
-    );
+    let AppRuntimeError::BadRpc { call, reason } = err else {
+        panic!("expected BadRpc, got {err:?}");
+    };
+    assert_eq!(call, "application:which_applications");
+    assert_eq!(*reason, atom_term("nodedown"));
 }
 
 #[test]
@@ -925,9 +934,10 @@ fn which_applications_badrpc_exit_preserves_reason() {
     let reason = exit_tuple(atom_term("system_limit"));
     let err =
         parse_which_applications_reply(badrpc(reason.clone()), WHICH_APPLICATIONS).unwrap_err();
-    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+    let AppRuntimeError::BadRpc { call, reason: got } = err else {
         panic!("expected BadRpc");
     };
+    assert_eq!(call, "application:which_applications");
     assert_eq!(*got, reason);
 }
 
@@ -1025,24 +1035,20 @@ fn get_all_key_badrpc_exit_preserves_reason() {
 fn get_application_badrpc_nodedown_surfaces_bad_rpc() {
     let reply = badrpc(atom_term("nodedown"));
     let err = parse_get_application_reply(reply, GET_APPLICATION).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            AppRuntimeError::BadRpc {
-                call: "application:get_application",
-                ..
-            }
-        ),
-        "expected BadRpc, got {err:?}"
-    );
+    let AppRuntimeError::BadRpc { call, reason } = err else {
+        panic!("expected BadRpc, got {err:?}");
+    };
+    assert_eq!(call, "application:get_application");
+    assert_eq!(*reason, atom_term("nodedown"));
 }
 
 #[test]
 fn get_application_badrpc_exit_preserves_reason() {
     let reason = exit_tuple(atom_term("system_limit"));
     let err = parse_get_application_reply(badrpc(reason.clone()), GET_APPLICATION).unwrap_err();
-    let AppRuntimeError::BadRpc { reason: got, .. } = err else {
+    let AppRuntimeError::BadRpc { call, reason: got } = err else {
         panic!("expected BadRpc");
     };
+    assert_eq!(call, "application:get_application");
     assert_eq!(*got, reason);
 }

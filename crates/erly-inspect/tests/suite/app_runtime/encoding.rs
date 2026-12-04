@@ -88,6 +88,20 @@ fn which_applications_with_timeout_millis_label() {
 }
 
 #[test]
+fn which_applications_with_timeout_bigint_args_contains_bigint() {
+    // Above i32::MAX the timeout switches to the unsigned BigInt carrier
+    // (see `AppTimeout::to_term`); the envelope must carry it verbatim.
+    let env = encode_which_applications_with_timeout_call(AppTimeout::Millis(u32::MAX));
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "expected one arg (the timeout)");
+    let Term::BigInt(b) = &elems[0] else {
+        panic!("expected BigInt for Millis(u32::MAX), got {:?}", elems[0])
+    };
+    assert_eq!(b.sign, erly_etf::Sign::Positive);
+    assert_eq!(b.digits, u32::MAX.to_le_bytes());
+}
+
+#[test]
 fn which_applications_with_timeout_infinity_args_contains_atom() {
     let env = encode_which_applications_with_timeout_call(AppTimeout::Infinity);
     let elems = extract_list_elements(&env.args);
@@ -573,7 +587,10 @@ fn set_env_with_opts_carries_opts() {
 #[test]
 fn set_env_with_opts_omits_unset_fields() {
     let env = encode_set_env_with_opts_call(vec![], SetEnvOpts::default());
+    assert_eq!(env.label, "application:set_env/2");
     let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 2, "Config + Opts");
+    assert!(matches!(args[0], Term::Nil), "empty Config -> Nil");
     assert!(
         matches!(args[1], Term::Nil),
         "no opts set -> empty proplist"
@@ -606,9 +623,20 @@ fn set_env_kv_with_opts_args() {
     );
     assert_eq!(env.label, "application:set_env/4");
     let args = extract_list_elements(&env.args);
-    assert_eq!(args.len(), 4);
+    assert_eq!(args.len(), 4, "app, key, value, opts");
+    assert_eq!(
+        args[..3],
+        [atom_term("kernel"), atom_term("k"), Term::Integer(1)],
+        "app, key, and value must encode verbatim"
+    );
     let opts = extract_list_elements(&args[3]);
     assert_eq!(opts.len(), 1, "only timeout was set");
+    let Term::Tuple(timeout_pair) = &opts[0] else {
+        panic!("expected {{timeout, _}} tuple");
+    };
+    assert_eq!(timeout_pair.len(), 2);
+    assert_eq!(timeout_pair[0], atom_term("timeout"));
+    assert_eq!(timeout_pair[1], atom_term("infinity"));
 }
 
 // ---------------------------------------------------------------------------
@@ -643,5 +671,7 @@ fn unset_env_with_opts_args() {
     let Term::Tuple(persistent_pair) = &opts[0] else {
         panic!("expected {{persistent, _}} tuple");
     };
+    assert_eq!(persistent_pair.len(), 2);
+    assert_eq!(persistent_pair[0], atom_term("persistent"));
     assert_eq!(persistent_pair[1], atom_term("false"));
 }
