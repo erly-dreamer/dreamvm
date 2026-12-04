@@ -145,6 +145,45 @@ fn duplicate_metadata_map_key_is_a_decode_error() {
 }
 
 #[test]
+fn duplicate_metadata_key_across_integer_carriers_is_a_decode_error() {
+    // The ETF exact key order reads SmallInteger(1) and Integer(1) as the
+    // same key even though derived Term equality distinguishes the wire
+    // carriers, so this spelling is a duplicate too.
+    let meta = Term::Map(vec![
+        (atom("module"), atom("Elixir.Test")),
+        (atom("definitions"), nil_term()),
+        (Term::SmallInteger(1), nil_term()),
+        (Term::Integer(1), nil_term()),
+        (atom("attributes"), nil_term()),
+        (atom("compile_opts"), nil_term()),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { reason, .. }) if reason == "duplicate map key"),
+        "carrier-spelled duplicate key must be rejected, got {result:?}"
+    );
+}
+
+#[test]
+fn distinct_metadata_keys_across_carriers_are_not_flagged() {
+    // The exact key order must not over-collapse: keys 1 and 2 (spelled
+    // across carriers) are distinct, and the module parses.
+    let meta = Term::Map(vec![
+        (atom("module"), atom("Elixir.Test")),
+        (atom("definitions"), nil_term()),
+        (Term::SmallInteger(1), nil_term()),
+        (Term::Integer(2), nil_term()),
+        (atom("attributes"), nil_term()),
+        (atom("compile_opts"), nil_term()),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        result.is_ok(),
+        "distinct keys spelled across carriers must parse: {result:?}"
+    );
+}
+
+#[test]
 fn all_four_definition_kinds_decode_correctly() {
     for kind in ["def", "defp", "defmacro", "defmacrop"] {
         let meta = minimal_metadata(

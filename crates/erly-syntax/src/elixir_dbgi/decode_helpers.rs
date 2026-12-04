@@ -92,9 +92,13 @@ pub(crate) fn expect_list(mut term: Term, context: &'static str) -> Result<Vec<T
 
 /// Consume a BEAM map term and return the key-value pairs.
 ///
-/// Keys must be unique, matching the ETF decoder's guarantee for maps
-/// decoded from bytes: a caller-owned `Term` handed straight to
-/// [`crate::elixir_dbgi::parse_module`] bypasses that decoder, so the
+/// Keys must be unique under the ETF decoder's exact key order
+/// ([`erly_etf::compare_terms_exact`], the comparison behind its
+/// `MAP_EXT` duplicate-key admission): that order reads
+/// `SmallInteger(1)` and `Integer(1)` as the same key even though
+/// derived `Term` equality distinguishes the wire carriers. A
+/// caller-owned `Term` handed straight to
+/// [`crate::elixir_dbgi::parse_module`] bypasses the decoder, so the
 /// admission boundary re-checks it here. A duplicate key surfaces as
 /// `UnexpectedShape` naming the duplicated key rather than silently
 /// letting first-match-wins reads hide the second entry.
@@ -105,11 +109,18 @@ pub(crate) fn expect_map(
     match &mut term {
         Term::Map(pairs) => {
             let pairs = std::mem::take(pairs);
-            for (index, (key, _)) in pairs.iter().enumerate() {
-                if pairs[..index].iter().any(|(seen, _)| seen == key) {
+            // Sorted duplicate check in ETF exact key order: sorting the
+            // keys by the total order puts equal keys adjacent, so one
+            // adjacent pass finds every duplicate. The returned pairs
+            // keep their input order; only the check sees the sorted
+            // copy.
+            let mut keys: Vec<&Term> = pairs.iter().map(|(key, _)| key).collect();
+            keys.sort_by(|a, b| erly_etf::compare_terms_exact(a, b));
+            for window in keys.windows(2) {
+                if erly_etf::compare_terms_exact(window[0], window[1]).is_eq() {
                     return Err(DbgiError::UnexpectedShape {
                         reason: "duplicate map key",
-                        payload: describe(key),
+                        payload: describe(window[1]),
                     });
                 }
             }

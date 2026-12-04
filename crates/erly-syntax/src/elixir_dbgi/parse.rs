@@ -22,7 +22,10 @@ use crate::elixir_dbgi::types::{
 /// `metadata` is the `Map` component of the `{:elixir_v1, Map, Specs}` tuple
 /// surfaced by `erly_beam::DebugInfo::Elixir`. `specs` is the `Specs`
 /// component (a list of Erlang absform `{attribute, Line, type|spec|callback,
-/// ...}` forms).
+/// ...}` forms). Because the metadata arrives as a caller-owned `Term`
+/// rather than ETF-decoded bytes, duplicate map keys are rejected here
+/// under the ETF decoder's exact key order, where the ETF byte path
+/// would have rejected them at decode time.
 ///
 /// Returns [`DbgiError::UnknownVersion`] if the version atom is not
 /// `:elixir_v1`; the raw metadata is preserved on that error so
