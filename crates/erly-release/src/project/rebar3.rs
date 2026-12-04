@@ -52,7 +52,7 @@
 use std::path::{Path, PathBuf};
 
 use erly_etf::Term;
-use erly_etf::consult::parse_terms;
+use erly_etf::consult::{parse_terms, print_term};
 
 use super::error::{ProjectError, io_err, metadata_or_none};
 use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot};
@@ -122,24 +122,47 @@ fn is_multi_app(root: &Path, config: &[Term]) -> bool {
 /// no `.app.src` file in it declares an application; the caller then falls
 /// back to the directory name, as rebar3 does for the vast majority of
 /// projects.
-fn app_name_from_app_src(src_dir: &Path) -> Option<String> {
-    let rd = std::fs::read_dir(src_dir).ok()?;
-    // Sort by file name so the first eligible declaration is deterministic;
-    // `read_dir` order is OS-dependent, and an ambiguous application
-    // identity must not depend on it.
-    let mut entries: Vec<_> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    entries.into_iter().find_map(|entry| {
+/// The application names declared by the `.app.src` files in `src_dir`.
+///
+/// Pinned rebar3 refuses a `src/` directory carrying more than one
+/// `.app.src` declaration (`rebar_app_discover.erl` throws
+/// `multiple_app_files`), so two files naming different applications
+/// surface as [`ProjectError::Rebar3AmbiguousAppName`] instead of
+/// silently selecting one. Files that do not parse as application
+/// declarations are skipped, as rebar3 skips them.
+///
+/// Returns `Ok(None)` when no eligible declaration exists (the caller
+/// falls back to the directory name, as rebar3 does for the vast
+/// majority of projects) or when `src_dir` does not exist or cannot be
+/// read.
+fn app_name_from_app_src(root: &Path, src_dir: &Path) -> Result<Option<String>, ProjectError> {
+    let Ok(rd) = std::fs::read_dir(src_dir) else {
+        return Ok(None);
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in rd.flatten() {
         let path = entry.path();
         let is_app_src = path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(".app.src"));
         if !is_app_src {
-            return None;
+            continue;
         }
-        app_src_name(&std::fs::read(&path).ok()?)
-    })
+        if let Some(name) = std::fs::read(&path).ok().and_then(|c| app_src_name(&c)) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.dedup();
+    match names.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        _ => Err(ProjectError::Rebar3AmbiguousAppName {
+            root: root.to_path_buf(),
+            names,
+        }),
+    }
 }
 
 /// The name in the `{application, Name, _}` term an `.app.src` file holds.
@@ -169,7 +192,7 @@ fn dir_name_str(path: &Path) -> Option<String> {
 /// Returns `Err(Rebar3AppNameUnknown)` only when both fail (non-UTF-8
 /// directory name).
 fn resolve_app_name(root: &Path) -> Result<String, ProjectError> {
-    if let Some(name) = app_name_from_app_src(&root.join("src")) {
+    if let Some(name) = app_name_from_app_src(root, &root.join("src"))? {
         return Ok(name);
     }
     dir_name_str(root).ok_or_else(|| ProjectError::Rebar3AppNameUnknown {
@@ -213,6 +236,25 @@ fn load_single_app(root: &Path, config: &[Term]) -> Result<Project, ProjectError
 }
 
 fn load_multi_app(root: &Path, config: &[Term]) -> Result<Project, ProjectError> {
+    // Honor or refuse the configured roots: discovery follows only the
+    // conventional `apps/` directory, so a `project_app_dirs` value naming
+    // anything else (including rebar3's default `lib/*` and `.` entries)
+    // must surface as a typed error rather than a silently empty inventory.
+    // A proper list whose entries are all exactly `apps/*` names the
+    // directory discovery already follows.
+    if let Some(value) = config_value(config, "project_app_dirs") {
+        let configured: Option<Vec<String>> = as_proper_list(value)
+            .and_then(|items| items.iter().map(as_string).collect::<Option<Vec<_>>>());
+        match configured {
+            Some(dirs) if !dirs.is_empty() && dirs.iter().all(|d| d == "apps/*") => {}
+            other => {
+                return Err(ProjectError::Rebar3UnsupportedAppDirs {
+                    configured: other.unwrap_or_else(|| vec![print_term(value)]),
+                });
+            }
+        }
+    }
+
     let apps_dir = root.join("apps");
 
     // Umbrella project name falls back to directory name of the root.
@@ -247,8 +289,8 @@ fn load_multi_app(root: &Path, config: &[Term]) -> Result<Project, ProjectError>
             // Resolve: app.src -> dir name. rebar3 derives app name from
             // .app.src exclusively; {app_name, _} in rebar.config is not
             // a recognised key.
-            let app_name: String =
-                app_name_from_app_src(&entry_path.join("src")).unwrap_or_else(|| dir_str.clone());
+            let app_name: String = app_name_from_app_src(&entry_path, &entry_path.join("src"))?
+                .unwrap_or_else(|| dir_str.clone());
 
             apps.push(App {
                 name: app_name.clone(),
@@ -413,7 +455,7 @@ fn as_string(term: &Term) -> Option<String> {
 // -- unit tests ---------------------------------------------------------------
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -592,11 +634,12 @@ mod tests {
         assert_eq!(project.beam_dirs.len(), 2);
     }
 
-    /// The single-app name scan must select the first eligible `.app.src`
-    /// declaration deterministically (by file name), not by the OS's
-    /// `read_dir` order.
+    /// Two `.app.src` declarations naming different applications make the
+    /// identity ambiguous; pinned rebar3 refuses such a directory
+    /// (`multiple_app_files`), so discovery fails loud with both names
+    /// instead of silently selecting one.
     #[test]
-    fn app_name_scan_is_deterministic_by_file_name() {
+    fn ambiguous_app_src_declarations_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("rebar.config"),
@@ -616,8 +659,35 @@ mod tests {
         )
         .unwrap();
 
+        let err = detect_rebar3(dir.path()).unwrap_err();
+        let ProjectError::Rebar3AmbiguousAppName { names, .. } = err else {
+            panic!("expected Rebar3AmbiguousAppName, got {err:?}");
+        };
+        // Order-independent: the error carries both names, sorted.
+        assert_eq!(names, vec!["from_aaa".to_string(), "from_zzz".to_string()]);
+    }
+
+    /// Two `.app.src` declarations agreeing on the name are not ambiguous.
+    #[test]
+    fn agreeing_app_src_declarations_resolve_to_one_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rebar.config"),
+            "{erl_opts, [debug_info]}.\n",
+        )
+        .unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for file in ["zzz.app.src", "aaa.app.src"] {
+            std::fs::write(
+                src.join(file),
+                "{application, same_app, [{vsn, \"0.1.0\"}]}.\n",
+            )
+            .unwrap();
+        }
+
         let project = detect_rebar3(dir.path()).unwrap().unwrap();
-        assert_eq!(app_names(&project), ["from_aaa"]);
+        assert_eq!(app_names(&project), ["same_app"]);
     }
 
     #[test]
@@ -632,6 +702,34 @@ mod tests {
 
         let project = detect_rebar3(dir.path()).unwrap().unwrap();
         assert!(project.apps.is_empty());
+    }
+
+    /// A `project_app_dirs` value naming roots discovery does not follow
+    /// must surface as the typed unsupported-layout error, not a
+    /// silently empty inventory for a project that has apps under the
+    /// configured root.
+    #[test]
+    fn unsupported_project_app_dirs_layout_is_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rebar.config"),
+            "{project_app_dirs, [\"components/*\"]}.\n",
+        )
+        .unwrap();
+        let app_dir = dir.path().join("components").join("myapp");
+        std::fs::create_dir_all(app_dir.join("src")).unwrap();
+        std::fs::write(
+            app_dir.join("src").join("myapp.app.src"),
+            "{application, myapp, [{vsn, \"0.1.0\"}]}.\n",
+        )
+        .unwrap();
+
+        let err = detect_rebar3(dir.path()).unwrap_err();
+        let ProjectError::Rebar3UnsupportedAppDirs { configured } = err else {
+            panic!("expected Rebar3UnsupportedAppDirs, got {err:?}");
+        };
+        // Order-independent: the error names the configured layout.
+        assert_eq!(configured, vec!["components/*".to_string()]);
     }
 
     #[test]

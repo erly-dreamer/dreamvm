@@ -54,6 +54,29 @@ pub enum ProjectError {
     #[error("could not determine rebar3 app name at `{root}`")]
     Rebar3AppNameUnknown { root: PathBuf },
 
+    /// More than one `.app.src` file in one application's `src/` directory
+    /// declares an application, and they disagree on the name. Pinned
+    /// rebar3 refuses such a directory too (`rebar_app_discover.erl`
+    /// throws `multiple_app_files`), so discovery fails loud instead of
+    /// silently selecting one declaration.
+    #[error(
+        "ambiguous rebar3 application name at `{root}`: multiple .app.src \
+         declarations name different applications: {names:?}"
+    )]
+    Rebar3AmbiguousAppName { root: PathBuf, names: Vec<String> },
+
+    /// `rebar.config` sets `project_app_dirs` to a layout discovery does
+    /// not follow: application roots are discovered from the conventional
+    /// `apps/` directory only, and rebar3's default `["apps/*", "lib/*",
+    /// "."]` contains roots outside it. Silently returning an empty
+    /// inventory for configured roots the discovery never reads would
+    /// misreport the project, so the layout surfaces as a typed error.
+    #[error(
+        "unsupported rebar3 project_app_dirs layout: {configured:?}; \
+         only the conventional `apps/*` directory is discovered"
+    )]
+    Rebar3UnsupportedAppDirs { configured: Vec<String> },
+
     /// `gleam.toml` has no `name` key AND the directory name is non-UTF-8
     /// (so neither the config nor the filesystem fallback can supply a name).
     #[error("could not determine Gleam package name at `{dir}`")]
