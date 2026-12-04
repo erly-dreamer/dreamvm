@@ -571,9 +571,9 @@ fn validate_action(action: &PatternAction) -> Result<(), TraceClientError> {
         && !is_valid_match_spec_arg(term)
     {
         return Err(TraceClientError::InvalidRecipe(
-            "Pattern::Raw must be a non-empty proper list \
+            "Pattern::Raw must be a proper list \
              or a dbg built-in alias (c, x, cx, caller_trace, exception_trace, \
-             caller_exception_trace); empty list [] matches nothing",
+             caller_exception_trace)",
         ));
     }
     Ok(())
@@ -629,26 +629,27 @@ fn match_spec_with_body(body: Vec<Term>) -> Term {
 }
 
 /// Return `true` if `t` is a valid `Pattern::Raw` argument: either an atom
-/// registered by `dbg.erl:new_pattern_table/0` or a non-empty proper list.
+/// registered by `dbg.erl:new_pattern_table/0` or a proper list, empty
+/// lists included.
 ///
 /// List members are forwarded verbatim; their match-spec semantics are
 /// validated by the peer (`dbg:tp/4` rejects malformed clauses with
 /// `{error, Reasons}`, which surfaces as `RemoteRefused`). Only the local
-/// carrier shape is checked here.
-///
-/// `Term::Nil` (the empty list `[]`) is explicitly rejected: an empty match
-/// spec matches nothing and silently traces nothing, which is almost never
-/// the caller's intent. The same rejection covers a `Term::List` with no
-/// elements and a `Nil` tail, which is the constructed form of the same
-/// empty list.
+/// carrier shape is checked here. The empty list is a valid match spec,
+/// not a no-op: `erlang:trace_pattern/3` treats `[]` as `true` (tracing
+/// enabled, any match specification removed; `lib/kernel/src/trace.erl`
+/// MatchSpec docs), and dbg's lint accepts it explicitly
+/// (`lib/runtime_tools/src/dbg.erl` `lint_tp([])`). `Term::Nil` and a
+/// constructed `Term::List` with no elements and a `Nil` tail encode to
+/// the same `NIL_EXT` wire form, so both representations are accepted.
 fn is_valid_match_spec_arg(t: &Term) -> bool {
     match t {
-        Term::Nil => false,
+        Term::Nil => true,
         Term::Atom(atom) => matches!(
             atom.as_str(),
             "c" | "x" | "cx" | "caller_trace" | "exception_trace" | "caller_exception_trace"
         ),
-        Term::List { elements, tail } => matches!(tail.as_ref(), Term::Nil) && !elements.is_empty(),
+        Term::List { tail, .. } => matches!(tail.as_ref(), Term::Nil),
         _ => false,
     }
 }

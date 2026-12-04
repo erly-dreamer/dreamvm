@@ -380,12 +380,13 @@ fn rejects_raw_action_with_non_list_body() {
     ));
 }
 
-/// `Pattern::Raw(Term::Nil)` is the empty match spec `[]`: a well-formed
-/// term that matches nothing -- a silent no-op. Validation must reject it
-/// so consumers get an explicit error instead of a session that traces
-/// nothing.
+/// `Pattern::Raw(Term::Nil)` is the empty match spec `[]`. OTP treats an
+/// empty match spec as `true` (tracing enabled, any match specification
+/// removed; lib/kernel/src/trace.erl MatchSpec docs) and dbg's lint
+/// accepts it (`lint_tp([])`), so validation must forward it verbatim
+/// instead of rejecting it.
 #[test]
-fn rejects_raw_action_with_empty_match_spec_list() {
+fn forwards_raw_action_nil_as_empty_match_spec() {
     let recipe = Recipe {
         patterns: vec![Pattern::Mfa {
             module: Atom::known("m"),
@@ -402,21 +403,19 @@ fn rejects_raw_action_with_empty_match_spec_list() {
             read_timeout: None,
         },
     };
-    let err = encode_recipe_envelopes(&recipe).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            erly_inspect::trace::blocking::TraceClientError::InvalidRecipe(_)
-        ),
-        "expected InvalidRecipe for empty match-spec list, got {err:?}"
-    );
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    let action = match &envs[0].args {
+        Term::List { elements, .. } => elements.last().cloned().unwrap(),
+        _ => panic!("expected list args"),
+    };
+    assert_eq!(action, Term::Nil);
 }
 
 /// A constructed `Term::List` with no elements and a `Nil` tail is the
-/// same empty match spec as `Term::Nil`; the non-empty predicate must
-/// reject that representation too.
+/// same empty match spec as `Term::Nil` (ETF encodes both as `NIL_EXT`),
+/// so both representations must be forwarded verbatim.
 #[test]
-fn rejects_raw_action_with_constructed_empty_list() {
+fn forwards_raw_action_constructed_empty_list() {
     let raw = Term::List {
         elements: vec![],
         tail: Box::new(Term::Nil),
@@ -426,7 +425,7 @@ fn rejects_raw_action_with_constructed_empty_list() {
             module: Atom::known("m"),
             function: Atom::known("f"),
             arity: 1,
-            action: PatternAction::Raw(raw),
+            action: PatternAction::Raw(raw.clone()),
             scope: PatternScope::Exported,
         }],
         processes: ProcessSelector::All,
@@ -437,14 +436,12 @@ fn rejects_raw_action_with_constructed_empty_list() {
             read_timeout: None,
         },
     };
-    let err = encode_recipe_envelopes(&recipe).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            erly_inspect::trace::blocking::TraceClientError::InvalidRecipe(_)
-        ),
-        "expected InvalidRecipe for constructed empty list, got {err:?}"
-    );
+    let envs = encode_recipe_envelopes(&recipe).unwrap();
+    let action = match &envs[0].args {
+        Term::List { elements, .. } => elements.last().cloned().unwrap(),
+        _ => panic!("expected list args"),
+    };
+    assert_eq!(action, raw);
 }
 
 #[test]
