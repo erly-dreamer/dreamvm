@@ -10,76 +10,16 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::OnceLock;
-use std::time::Duration;
-
 use dreamvm_core_actor::{ActorStatus, ExecutionHome};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::runtime::{SchedulerRuntime, SimDriver};
 use dreamvm_core_word::RawWord;
-use dreamvm_test_toolchain::output_bounded;
 
 const MODULE: &str = "coop_outbox_gc_custody";
-const CRATE_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
-const PROBE_SRC: &str = r#"-module(coop_outbox_gc_custody).
--export([run/1, echo/0]).
-
-%% The message dies after the send and the 128-word nursery forces repeated
-%% minor GCs inside the same turn, long before the drain at the turn boundary.
-%% The echo answers whether the drained payload still equals the original
-%% list, so relocated coordinates and garbage heads both fail the probe.
-run(Echo) ->
-    Msg = fill(40),
-    Echo ! Msg,
-    Junk = churn(6000),
-    6000 = erlang:length(Junk),
-    Echo ! {check, self()},
-    receive {check, Match} -> Match end.
-
-echo() ->
-    receive M -> echo_loop(M) end.
-
-echo_loop(M) ->
-    receive
-        {check, From} -> From ! {check, M =:= fill(40)}, echo_loop(M)
-    end.
-
-fill(0) -> [];
-fill(N) -> [N | fill(N - 1)].
-
-churn(0) -> [];
-churn(N) -> [N | churn(N - 1)].
-"#;
-
-fn scratch() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("dreamvm_coop_outbox_gc_{}", std::process::id()));
-    std::fs::create_dir_all(&path).unwrap();
-    path
-}
-
-fn probe() -> &'static [u8] {
-    static PROBE: OnceLock<Vec<u8>> = OnceLock::new();
-    PROBE.get_or_init(|| {
-        let dir = scratch();
-        let erl_path = dir.join(format!("{MODULE}.erl"));
-        std::fs::write(&erl_path, PROBE_SRC).unwrap();
-        let output = output_bounded(
-            Command::new("mise")
-                .current_dir(CRATE_DIR)
-                .args(["exec", "--", "erlc", "+deterministic"])
-                .arg("-o")
-                .arg(&dir)
-                .arg(&erl_path)
-                .env("ERL_CRASH_DUMP", "/dev/null"),
-            Duration::from_secs(3),
-        );
-        assert!(output.status.success(), "{output:?}");
-        std::fs::read(dir.join(format!("{MODULE}.beam"))).unwrap()
-    })
-}
+/// Committed fixture compiled from `sources/coop_outbox_gc_custody.erl` with
+/// the pinned OTP (regenerate via `cargo xtask gen-fixtures`).
+const PROBE_BEAM: &[u8] = include_bytes!("../fixtures/coop_outbox_gc_custody.beam");
 
 /// Registers the probe module and enters `name/arity` on a freshly spawned
 /// actor that already carries `arg0` in `X0`.
@@ -93,7 +33,7 @@ fn enter(
 ) -> RawWord {
     let module = runtime
         .code_server
-        .register_module(load_beam_module(probe(), &runtime.atoms).unwrap());
+        .register_module(load_beam_module(PROBE_BEAM, &runtime.atoms).unwrap());
     let pid = runtime.spawn_beam(module, arg0, young_cap, old_cap);
     let (module_id, pc) = runtime
         .code_server
@@ -119,7 +59,6 @@ fn pending_cooperative_send_survives_gc_inside_its_own_turn() {
     // The 128-word nursery forces repeated minor GCs inside the sending turn,
     // well before the outbox drain at the turn boundary.
     let sender_pid = enter(&mut runtime, echo_pid, "run", 1, 128, 4096);
-
     // One turn spans the send and every collection: the 1M budget keeps the
     // sender running through the churn instead of yielding and draining first.
     runtime.run_until_quiescent(1_000_000, 200_000);
