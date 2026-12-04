@@ -75,9 +75,10 @@ pub enum CallbackError {
     /// Raises `error:{host_error, OpAtom, DetailBin}` from a Rust host I/O failure.
     #[error("host error in {op}: {detail}")]
     Host {
-        /// Short operation tag. Interned as an atom when the error is raised into
-        /// the VM; a name the atom table rejects falls back to `host` there, while
-        /// the Rust display string always keeps the original tag.
+        /// Short operation tag. Interned as an atom when the error is raised
+        /// into the VM; OTP's 255-character atom limit makes a longer tag fall
+        /// back to `host` there, while the Rust display string always keeps
+        /// the original tag.
         op: &'static str,
         /// Human-readable error detail.
         detail: String,
@@ -278,8 +279,10 @@ impl<T: BeamEncode> IntoCallbackReturn<T> for Result<T, EvalError> {
 }
 
 /// Argument tuple grammar decoded directly from a BEAM turn. The built-in
-/// implementations are `()` through 8-tuples, plus dynamic `Vec<OwnedTerm>` for
-/// runtime arities `0..=255`; foreign crates may add their own.
+/// implementations are `()` through 8-tuples (each `STATIC_ARITY = Some(u8)`)
+/// and dynamic `Vec<OwnedTerm>` (`STATIC_ARITY = None`, runtime arities
+/// `0..=255`); foreign crates may add their own implementations, which choose
+/// their `STATIC_ARITY` under the same contract.
 pub trait FunArgs: Sized + Send + 'static {
     /// Compile-time arity (`Some(0..=8)`), or `None` for runtime-sized `Vec<OwnedTerm>`.
     const STATIC_ARITY: Option<u8>;
@@ -497,8 +500,8 @@ impl<Args, Out> Fun<Args, Out> {
     /// table id in the high 64 bits and a process-wide counter in the low
     /// bits, so it is unique within this VM process but not across runtimes.
     /// A copy encoded into another VM's table receives a fresh identifier
-    /// there, and ETF transport carries the callable handle alongside this
-    /// value rather than relying on it globally.
+    /// there, and the native ETF record writes a constant kind marker plus the
+    /// callable handle rather than relying on this value globally.
     #[must_use]
     pub fn uniq(&self) -> u128 {
         self.callable.uniq()
@@ -1919,17 +1922,18 @@ impl Node {
     /// Creates a shared stateless/immutable BEAM-callable Rust closure (`Fn + Send + Sync + 'static`).
     ///
     /// Reflection (`fun_info(F, pid)`) attributes this closure to a fixed
-    /// placeholder pid (`0.1.0`): host-created callbacks have no creating BEAM
-    /// process. The `AsyncCtx`/`ServiceContext` constructors attribute to their
-    /// owning process instead, and [`Self::fun_async`] runs on the invoking
-    /// actor's pid — creator attribution is separate from the actor that
-    /// executes a callback body.
+    /// placeholder pid that prints as `<0.0.1>`: host-created callbacks have no
+    /// creating BEAM process. The `AsyncCtx`/`ServiceContext` constructors
+    /// attribute to their owning process instead, and [`Self::fun_async`] runs
+    /// on the invoking actor's pid; creator attribution is separate from the
+    /// actor that executes a callback body.
     ///
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
     /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
-    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
+    /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
+    /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -1982,7 +1986,8 @@ impl Node {
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
     /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
-    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
+    /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
+    /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun_async<Args, Out, R, F, Fut>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2021,7 +2026,8 @@ impl Node {
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
     /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
-    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
+    /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
+    /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun_mut<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2047,16 +2053,17 @@ impl Node {
     }
 
     /// Creates a single-shot `FnOnce + Send + 'static` BEAM-callable Rust closure.
-    /// Wrong arity (`badarity`, rejected by the dispatcher before the callable is
-    /// reached) and argument decode failures (`badarg`) reject *before* claiming the
-    /// body; a later call whose arity and arguments are accepted finds the body spent
-    /// and raises `error:callback_consumed`.
+    /// Wrong arity raises `badarity` in the dispatcher before the callable is
+    /// reached, and argument decode failures raise `badarg` before claiming the
+    /// body; once the body is spent, a later call of the right arity raises
+    /// `error:callback_consumed` before its arguments are decoded.
     ///
     /// # Errors
     ///
     /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
     /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
-    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
+    /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
+    /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun_once<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2190,7 +2197,10 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
+    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
+    /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2208,7 +2218,10 @@ impl ServiceContext<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
+    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// (the built-in tuples carry one; the dynamic `Vec<OwnedTerm>` form and a
+    /// custom [`FunArgs`] that chooses `None` do not).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,

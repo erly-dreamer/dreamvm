@@ -339,8 +339,9 @@ arities `0..=255`):
   process; the caller never waits) and `error:callback_poisoned` after a
   panic;
 - `node.fun_once`: `FnOnce + Send + 'static`, validating arity (`badarity`) and
-  argument decoding (`badarg`) before claiming the body and raising
-  `error:callback_consumed` on subsequent calls;
+  argument decoding (`badarg`) before claiming the body; on later calls the
+  dispatcher still rejects a wrong arity with `badarity`, and a right-arity
+  call raises `error:callback_consumed` before its arguments are decoded;
 - `node.with_callback_scope`: safe `'scope`-borrowing closures that fence
   admission and drain in-flight calls before scope exit, raising
   `error:callback_closed` if escaped copies are called later. Each scoped
