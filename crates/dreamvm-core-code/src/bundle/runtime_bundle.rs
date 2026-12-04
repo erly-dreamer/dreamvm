@@ -50,7 +50,8 @@ pub struct RuntimeBundleProvenance {
 }
 
 impl RuntimeBundleProvenance {
-    /// Stable runtime-profile spelling.
+    /// The declared runtime profile. The `minimal` / `otp` / `elixir`
+    /// spellings are governed by [`RuntimeProfile::as_str`] and `FromStr`.
     pub const fn profile(&self) -> RuntimeProfile {
         self.profile
     }
@@ -103,10 +104,12 @@ pub enum RuntimeBundleError {
         /// Profile that excludes Elixir.
         profile: RuntimeProfile,
     },
-    /// The OTP archive is not a readable runtime ZIP with the canonical layout.
+    /// The OTP archive fails structural admission: it does not parse as a ZIP
+    /// or does not use the canonical layout.
     #[error("invalid OTP runtime archive: {0}")]
     InvalidOtpArchive(#[source] RuntimeArchiveError),
-    /// The Elixir archive is not a readable runtime ZIP with the canonical layout.
+    /// The Elixir archive fails structural admission: it does not parse as a
+    /// ZIP or does not use the canonical layout.
     #[error("invalid Elixir runtime archive: {0}")]
     InvalidElixirArchive(#[source] RuntimeArchiveError),
 }
@@ -157,13 +160,16 @@ impl RuntimeBundle {
     ///
     /// The ZIP must use DREAM's runtime layout, including at least one
     /// `lib/<application>/ebin/<file>` entry. Invalid containers and paths are
-    /// rejected before the bundle can be installed.
+    /// rejected before the bundle can be installed. Admission is structural:
+    /// container parse, path shape, regular-file entries, duplicate paths, and
+    /// the ebin requirement. Per-entry decompression, size limits, and content
+    /// integrity are observed when an entry is read, not here.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeBundleError::InvalidOtpArchive`] when `otp_zip` is not
-    /// a readable runtime ZIP with the canonical `lib/<application>/ebin`
-    /// layout.
+    /// a structurally valid runtime ZIP with the canonical
+    /// `lib/<application>/ebin` layout.
     pub fn otp(
         otp_zip: impl Into<Cow<'static, [u8]>>,
         applications: ApplicationBundle,
@@ -179,13 +185,14 @@ impl RuntimeBundle {
     /// Validate an Elixir runtime: OTP, Elixir, and optional application payloads.
     ///
     /// Both ZIPs must use DREAM's runtime layout, including at least one
-    /// `lib/<application>/ebin/<file>` entry each.
+    /// `lib/<application>/ebin/<file>` entry each. Admission is structural, as
+    /// for [`Self::otp`].
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeBundleError::InvalidOtpArchive`] or
     /// [`RuntimeBundleError::InvalidElixirArchive`] when the corresponding ZIP
-    /// is not a readable runtime archive with the canonical
+    /// is not a structurally valid runtime archive with the canonical
     /// `lib/<application>/ebin` layout.
     pub fn elixir(
         otp_zip: impl Into<Cow<'static, [u8]>>,
@@ -217,8 +224,8 @@ impl RuntimeBundle {
     /// disagree: a required archive is absent or rooted elsewhere
     /// (`MissingOtp`, `MissingElixir`), an archive is supplied to a profile
     /// that excludes it (`UnexpectedOtp`, `UnexpectedElixir`), or an archive
-    /// is not a readable runtime ZIP with the canonical layout
-    /// (`InvalidOtpArchive`, `InvalidElixirArchive`).
+    /// fails structural admission (`InvalidOtpArchive`,
+    /// `InvalidElixirArchive`).
     pub fn from_archives(
         profile: RuntimeProfile,
         otp: Option<EmbeddedArchive>,
@@ -290,6 +297,11 @@ impl RuntimeBundle {
     }
 
     /// Produce canonical code-affecting provenance from this exact bundle.
+    ///
+    /// Each runtime archive reports its recorded SHA-256: computed over the
+    /// compressed bytes by [`EmbeddedArchive::from_zip_bytes`], or trusted
+    /// from the caller-supplied value recorded by
+    /// [`EmbeddedArchive::from_zip_bytes_with_sha256`].
     pub fn provenance(&self) -> RuntimeBundleProvenance {
         let mut runtime_archives = BTreeMap::new();
         if let Some(otp) = &self.otp {
@@ -330,6 +342,11 @@ impl RuntimeBundle {
     }
 
     /// Install all selected code paths and archive handles behind existing paths.
+    ///
+    /// Installation is additive: it never removes or reorders prior entries,
+    /// so installing a different bundle over an already-installed one retains
+    /// the previous bundle's paths and archive handles. Compose a fresh
+    /// [`CodePath`] when a bundle replacement is intended.
     pub fn install(&self, path: &mut CodePath) {
         self.applications.append_code_paths(path);
         if let Some(otp) = &self.otp {
@@ -463,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn provenance_uses_exact_runtime_archives_and_excludes_other_payloads() {
+    fn provenance_digests_match_both_runtime_archives_across_clones() {
         let otp_zip = zip("lib/kernel-1/ebin/kernel.beam", b"OTP");
         let elixir_zip = zip("lib/elixir-1/ebin/Elixir.Enum.beam", b"ELIXIR");
         let bundle =

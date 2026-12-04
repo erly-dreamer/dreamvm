@@ -267,6 +267,7 @@ pub(crate) const ARCHIVE_EXTENSION: &str = ".ez";
 /// Returns `None` if:
 /// * `archive_path` cannot be read as a ZIP file.
 /// * `entry_path` does not exist in the archive.
+/// * the entry's payload cannot be read or decompressed.
 ///
 /// The returned bytes are fully decompressed (ready to pass to
 /// `dreamvm_core_code::beam_loader::load_beam_module`).
@@ -283,8 +284,9 @@ pub(crate) fn read_entry(
 }
 
 /// Read one named entry from an open container, or `None` when it is absent or
-/// unreadable. Used where the caller has no entry identity to report a typed
-/// error against.
+/// unreadable. Read failures are erased to `None`; callers that must report a
+/// typed error distinguishing I/O failure from absence use the typed resolver
+/// instead.
 fn read_named_entry(zip: &mut CachedContainer, entry_path: &str) -> Option<Vec<u8>> {
     let mut file = zip.by_name(entry_path).ok()?;
     let size = file.size();
@@ -322,6 +324,12 @@ pub(crate) fn resolve_module_from_archive_entry(
 /// Returns `None` when no component carries the archive extension. The split is
 /// syntactic: whether the container and entry exist is decided by the
 /// subsequent read, not by a metadata probe.
+///
+/// The returned suffix is the *virtual key* into the archive: components after
+/// the archive are converted lossily to UTF-8 and joined with `/`, matching
+/// ZIP entry naming. A component that is not valid UTF-8 cannot be addressed
+/// through the virtual key, while the container path keeps its native
+/// identity.
 pub(crate) fn archive_split(path: &Path) -> Option<(PathBuf, String)> {
     let mut components = path.components();
     let index = components
@@ -420,10 +428,12 @@ fn resolve_by_scanning_top_level(
         let Some(entry) = top_level_ebin_entry(zip, &format!("{module}.beam")) else {
             return Ok(None);
         };
+        // Record the selected member before reading so a failed read still
+        // reports which entry it happened on.
+        selected = Some(entry.clone());
         let mut file = zip.by_name(&entry).map_err(ContainerError::Zip)?;
         let size = file.size();
         let bytes = read_archive_entry(&mut file, size).map_err(ContainerError::Entry)?;
-        selected = Some(entry);
         Ok(Some(bytes))
     });
     match read {
@@ -440,16 +450,23 @@ fn resolve_by_scanning_top_level(
 /// directory, which is the layout OTP requires of a `.ez`
 /// (`lib/kernel/src/code.erl`: an archive of `mnesia-4.4.7` "must contain a top
 /// directory named `mnesia-4.4.7`").
+///
+/// ZIP enumeration order is unspecified, so when an archive outside that
+/// layout provides the same filename under several top-level directories the
+/// lexicographically smallest entry wins and selection stays deterministic.
 fn top_level_ebin_entry(zip: &CachedContainer, filename: &str) -> Option<String> {
     let target_suffix = format!("/ebin/{filename}");
-    zip.file_names()
-        .find(|name| {
+    let mut matches: Vec<&str> = zip
+        .file_names()
+        .filter(|name| {
             let Some(prefix) = name.strip_suffix(&target_suffix) else {
                 return false;
             };
             !prefix.contains('/')
         })
-        .map(str::to_owned)
+        .collect();
+    matches.sort_unstable();
+    matches.into_iter().next().map(str::to_owned)
 }
 
 /// Attempt to resolve an arbitrary verbatim filename from a code-path entry
@@ -488,8 +505,17 @@ pub(crate) fn where_is_file_in_archive(
 
     // Case 2: the dir reaches into the archive; the prefix is in-archive.
     let entry = format!("{prefix}/{filename}");
-    // Confirm the entry exists before reporting it.
-    read_entry(cache, &archive, &entry).is_some().then(|| {
+    // Confirm the entry by name before reporting it, matching the direct
+    // arm's metadata policy: `where_is_file` reports a path, not contents, so
+    // an unreadable payload must not turn an existing entry into a miss.
+    let exists = cache
+        .with_container(&archive, |zip| {
+            Ok(zip.file_names().any(|name| name == entry.as_str()))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    exists.then(|| {
         let mut virtual_path = archive;
         virtual_path.push(&entry);
         virtual_path
@@ -552,6 +578,108 @@ pub(crate) mod tests {
         let path = tmp.path().join(name);
         std::fs::write(&path, bytes).expect("write archive");
         (tmp, path)
+    }
+
+    /// Build a minimal `.ez` archive in memory from verbatim entries, stored
+    /// uncompressed. No directory entries are written.
+    fn make_ez_bytes_from_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let cursor = Cursor::new(&mut buf);
+            let mut zip = zip::ZipWriter::new(cursor);
+            let options = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, content) in entries {
+                zip.start_file(*name, options).expect("start_file");
+                zip.write_all(content).expect("write_all");
+            }
+            zip.finish().expect("finish");
+        }
+        buf
+    }
+
+    /// Corrupt the stored payload of `entry_name` so a read fails its
+    /// checksum while the central directory still names the entry.
+    fn corrupt_entry_payload(mut bytes: Vec<u8>, entry_name: &str) -> Vec<u8> {
+        let target = entry_name.as_bytes();
+        let mut cursor = 0;
+        while let Some(rel) = bytes[cursor..]
+            .windows(4)
+            .position(|window| window == [0x50, 0x4B, 0x03, 0x04])
+        {
+            let start = cursor + rel;
+            let name_len = u16::from_le_bytes([bytes[start + 26], bytes[start + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([bytes[start + 28], bytes[start + 29]]) as usize;
+            let name_start = start + 30;
+            let matched =
+                name_len == target.len() && bytes[name_start..name_start + name_len] == *target;
+            let data_start = name_start + name_len + extra_len;
+            cursor = data_start;
+            if matched {
+                for byte in &mut bytes[data_start..data_start + 8] {
+                    *byte ^= 0xFF;
+                }
+                return bytes;
+            }
+        }
+        panic!("no local header for {entry_name}");
+    }
+
+    #[test]
+    fn where_is_file_reports_a_prefixed_entry_whose_payload_is_unreadable() {
+        let entry = "pkg-0.1/ebin/pkg_module.beam";
+        let ez_bytes = corrupt_entry_payload(
+            make_ez_bytes_from_entries(&[(entry, b"BEAM-BYTES-HERE!")]),
+            entry,
+        );
+        let (_tmp, archive) = written_archive("pkg-0.1.ez", ez_bytes);
+        let cache = ArchiveCache::default();
+        // The payload read fails and erases to a miss...
+        assert!(read_entry(&cache, &archive, entry).is_none());
+        // ...but `where_is_file` reports the entry by name, matching the
+        // bare-archive arm and OTP's file-info policy.
+        let virtual_dir = archive.join("pkg-0.1/ebin");
+        assert_eq!(
+            where_is_file_in_archive(&cache, &virtual_dir, "pkg_module.beam"),
+            Some(archive.join(entry))
+        );
+    }
+
+    #[test]
+    fn a_failed_direct_scan_read_reports_the_selected_member() {
+        let entry = "pkg-0.1/ebin/pkg_module.beam";
+        let ez_bytes = corrupt_entry_payload(
+            make_ez_bytes_from_entries(&[(entry, b"BEAM-BYTES-HERE!")]),
+            entry,
+        );
+        let (_tmp, archive) = written_archive("pkg-0.1.ez", ez_bytes);
+        let error = match resolve_module_from_archive_entry(
+            &ArchiveCache::default(),
+            &archive,
+            "pkg_module",
+        ) {
+            Ok(_) => panic!("a corrupted payload must fail the read"),
+            Err(error) => error,
+        };
+        assert_eq!(error.entry.as_deref(), Some(entry));
+    }
+
+    #[test]
+    fn a_multi_top_dir_archive_selects_the_smallest_ebin_entry_deterministically() {
+        let ez_bytes = make_ez_bytes_from_entries(&[
+            ("zeta-app/ebin/dup.beam", b"ZETA"),
+            ("alpha-app/ebin/dup.beam", b"ALPHA"),
+        ]);
+        let (_tmp, archive) = written_archive("multi.ez", ez_bytes);
+        let cache = ArchiveCache::default();
+        let resolved = resolve_module_from_archive_entry(&cache, &archive, "dup")
+            .expect("typed resolution")
+            .expect("module present");
+        assert_eq!(resolved.filename, archive.join("alpha-app/ebin/dup.beam"));
+        assert_eq!(
+            where_is_file_in_archive(&cache, &archive, "dup.beam"),
+            Some(archive.join("alpha-app/ebin/dup.beam"))
+        );
     }
 
     #[test]

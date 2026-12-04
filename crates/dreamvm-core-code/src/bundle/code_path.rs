@@ -44,7 +44,7 @@ use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
 use crate::archive_entry::{ArchiveEntryReadError, read_archive_entry};
-use crate::ez_archive;
+use crate::bundle::ez_archive;
 
 /// The OTP object-file extension (`code:objfile_extension/0` -> `".beam"`).
 pub const OBJFILE_EXTENSION: &str = ".beam";
@@ -2340,7 +2340,7 @@ mod tests {
         let archive = tmp.path().join("demo.ez");
         fs::write(
             &archive,
-            crate::ez_archive::tests::make_ez_bytes("demo-1.0", "inside", b"archive beam"),
+            crate::bundle::ez_archive::tests::make_ez_bytes("demo-1.0", "inside", b"archive beam"),
         )
         .unwrap();
         let path = CodePath::from_dirs([archive.clone()]);

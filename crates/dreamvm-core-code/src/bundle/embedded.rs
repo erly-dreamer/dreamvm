@@ -1144,11 +1144,14 @@ impl EmbeddedArchive {
         self.blob.len()
     }
 
-    /// SHA-256 of the exact compressed archive bytes, as lowercase hex.
+    /// The archive's SHA-256 identity as lowercase hex.
     ///
-    /// This identifies the runtime payload itself rather than its expanded
-    /// file tree. Generated build provenance and `dreamvm doctor` use the same
-    /// digest so a copied executable can verify which archive it carries.
+    /// For [`Self::from_zip_bytes`] this is computed over the exact compressed
+    /// archive bytes. [`Self::from_zip_bytes_with_sha256`] records a digest
+    /// supplied by its caller instead of hashing; the identity promise
+    /// belongs to that constructor's contract. Generated build provenance and
+    /// `dreamvm doctor` use the same digest so a copied executable can verify
+    /// which archive it carries.
     pub fn sha256(&self) -> String {
         hex_lowercase(&self.sha256_bytes())
     }

@@ -10,5 +10,5 @@ pub mod boot;
 pub mod code_path;
 pub mod embedded;
 pub mod erts_bindir;
-pub mod ez_archive;
+pub(crate) mod ez_archive;
 pub mod runtime_bundle;

@@ -82,7 +82,7 @@ pub(crate) use bundle::archive_entry;
 #[cfg(feature = "loader")]
 pub use bundle::{
     app_descriptor, application_bundle, artifacts, boot, code_path, embedded, erts_bindir,
-    ez_archive, runtime_bundle,
+    runtime_bundle,
 };
 #[cfg(feature = "loader")]
 pub use code_path::{
