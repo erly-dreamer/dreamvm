@@ -33,9 +33,9 @@ pub struct ProcessInfoTokioClient<A: AsyncAdapter + Send + 'static>(
 impl ProcessInfoTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for process-info queries.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::tokio::connect`], then synthesises the local
-    /// caller identity for the RPC state machine. A zero creation is
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::tokio::connect`]. A zero creation is
     /// rejected before any network I/O.
     pub async fn connect(
         local: &HandshakeIdentity,

@@ -37,10 +37,10 @@ pub struct ClusterClient<A: Adapter = DistConnection> {
 impl ClusterClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for cluster queries.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::blocking::connect`], synthesises the local-caller
-    /// identity for the [`Rpc`] state machine, and sets the default per-call
-    /// timeout to [`DEFAULT_TIMEOUT`] (5s).
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::blocking::connect`] and
+    /// sets the default per-call timeout to [`DEFAULT_TIMEOUT`] (5s).
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,

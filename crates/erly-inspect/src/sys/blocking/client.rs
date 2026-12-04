@@ -36,9 +36,9 @@ pub struct SysClient<A: Adapter = DistConnection>(BlockingClient<A, SysClientErr
 impl SysClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for `sys` queries.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::blocking::connect`], then synthesises the local
-    /// caller identity for the [`Rpc`] state machine.
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::blocking::connect`].
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,

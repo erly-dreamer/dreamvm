@@ -135,11 +135,11 @@ static NEXT_CLIENT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 impl EprofClient<DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::blocking::connect`], synthesises the local
-    /// caller identity for the RPC state machine, and probes the
-    /// peer for its `user` group pid so subsequent calls inherit a
-    /// responsive group leader.
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::blocking::connect`] and
+    /// probes the peer for its `user` group pid so subsequent calls
+    /// inherit a responsive group leader.
     ///
     /// The group-leader bootstrap is required for eprof. Each `rpc:call`
     /// worker sets its group leader to the `Gleader` slot of the

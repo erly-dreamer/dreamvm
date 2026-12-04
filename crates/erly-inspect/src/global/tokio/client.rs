@@ -38,9 +38,9 @@ pub struct GlobalClient<A: AsyncAdapter + Send + 'static>(
 impl GlobalClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for `global` queries.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::tokio::connect`], then synthesises the local
-    /// caller identity for the RPC state machine. A local identity
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::tokio::connect`]. A local identity
     /// with a zero creation is rejected with
     /// [`GlobalClientError::ZeroCreation`] before any network I/O.
     pub async fn connect(

@@ -195,9 +195,10 @@ impl<A: AsyncAdapter + Send + 'static> SampleDriver<A> {
 impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::tokio::connect`], bootstraps the default group leader
-    /// (see struct-level doc), then synthesises the local caller identity.
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::tokio::connect`] and
+    /// bootstraps the default group leader (see struct-level doc).
     ///
     /// A local identity with a zero creation is rejected with
     /// [`EprofTokioClientError::ZeroCreation`] before any network I/O.

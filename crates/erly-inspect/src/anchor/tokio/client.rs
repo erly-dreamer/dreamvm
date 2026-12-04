@@ -91,10 +91,11 @@ pub struct AsyncAnchorClient<A: AsyncAdapter + Send + 'static> {
 impl AsyncAnchorClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for anchor management.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`erly_dist::tokio::connect`] then synthesises the local caller
-    /// identity. Call [`install`](Self::install) next to load the companion
-    /// and spawn the peer-side anchor process.
+    /// Validates the local caller identity first, rejecting a zero
+    /// creation before any network I/O, then performs the full EPMD
+    /// lookup + dist handshake via [`erly_dist::tokio::connect`]. Call
+    /// [`install`](Self::install) next to load the companion and spawn
+    /// the peer-side anchor process.
     pub async fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
