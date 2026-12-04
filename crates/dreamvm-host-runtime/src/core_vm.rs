@@ -2,8 +2,9 @@
 
 //! Assembled virtual machine over the generational `dreamvm-core-*` runtime.
 //!
-//! [`VmIsolate`] pairs a multi-scheduler [`SimCluster`] with the two-generation
-//! `dreamvm-core-code` [`CodeServer`], lazy `.beam`
+//! [`VmIsolate`] pairs an execution backend -- a [`SimCluster`], or with
+//! `multi_threaded` a [`MultiSchedulerPool`] of worker schedulers -- with the
+//! two-generation `dreamvm-core-code` [`CodeServer`], lazy `.beam`
 //! autoloading from [`CodePath`] (including embedded OTP and Elixir archives),
 //! non-interactive kernel I/O (`user`, `standard_error`, `init`, `user_drv`),
 //! and optional native compilation via [`CoreJitBackend`].
@@ -119,7 +120,8 @@ pub fn retain_core_bif_registrations() -> usize {
 
 /// Optional native execution backend injected by upper-layer consumers (such as `dreamvm-cli`).
 pub trait CoreJitBackend: Send + Sync {
-    /// Drives `cluster` until quiescence, `target_actor` completion, or VM halt.
+    /// Drives `cluster` until quiescence, completion of the target actor the
+    /// caller set on it ([`SimCluster::set_target_actor`]), or VM halt.
     ///
     /// # Errors
     ///
@@ -483,10 +485,11 @@ impl Default for VmIsolateConfig {
     }
 }
 
-/// Whether the host locale's character encoding is UTF-8, read from the first
-/// non-empty `LC_ALL`, `LC_CTYPE`, or `LANG` as `setlocale(LC_CTYPE, "")`
-/// resolves it. With none set the locale is `C`, whose encoding OTP reports as
-/// `latin1`.
+/// Whether the host locale's character encoding is UTF-8: the first non-empty
+/// of `LC_ALL`, `LC_CTYPE`, or `LANG` (the variables `setlocale(LC_CTYPE, "")`
+/// consults) contains a `UTF-8` or `UTF8` marker, case-insensitively. With
+/// none set, or a value without the marker -- including the `C`/`POSIX`
+/// locale, whose encoding OTP reports as `latin1` -- this returns `false`.
 #[must_use]
 pub fn host_locale_is_utf8() -> bool {
     for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
@@ -1290,7 +1293,6 @@ impl VmIsolate {
     #[doc(hidden)]
     #[must_use]
     pub fn with_config_and_memory_limit(config: VmIsolateConfig, max_memory: Option<u64>) -> Self {
-        let _ = retain_core_bif_registrations();
         let vm_quota =
             max_memory.map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
         let atoms = dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
@@ -1318,7 +1320,6 @@ impl VmIsolate {
         frozen_atoms: Arc<dreamvm_core_word::FrozenAtomBase>,
         max_memory: Option<u64>,
     ) -> Self {
-        let _ = retain_core_bif_registrations();
         let vm_quota =
             max_memory.map(dreamvm_core_heap::quota::IsolateQuotaAccount::with_max_total_bytes);
         let atoms = dreamvm_core_heap::quota::with_isolate_quota(vm_quota.as_ref(), || {
@@ -1409,27 +1410,14 @@ impl VmIsolate {
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
+        #[cfg(any(feature = "fs", feature = "net"))]
+        let live = wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
+        #[cfg(not(any(feature = "fs", feature = "net")))]
+        wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
         #[cfg(feature = "fs")]
-        let file_registry = {
-            let reg = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
-            install_file_virtual_fs_hooks(&reg, &code_path);
-            reg
-        };
-
+        let file_registry = live.file_registry;
         #[cfg(feature = "net")]
-        let socket_registry = {
-            let reg = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
-            install_socket_notification_sink(&reg, &dir, &atoms, &shared_lits);
-            #[cfg(feature = "fs")]
-            {
-                let files = Arc::clone(&file_registry);
-                reg.set_sendfile_source_lookup(Some(Arc::new(move |file| {
-                    files.duplicate_sendfile_source(file)
-                })));
-            }
-            reg
-        };
-        crate::core_host::homes::install_tty_select_sink(&dir, &atoms, res_key);
+        let socket_registry = live.socket_registry;
 
         let owners = Arc::new(dreamvm_resources::core_resource::CoreResourceOwnerRegistry::new());
         let local_id = shared_cs.local_vm_identity();
@@ -1645,27 +1633,14 @@ impl VmIsolate {
         #[cfg(feature = "ets")]
         install_ets_host_hooks(&ets_registry, &dir, &atoms, &shared_lits, sched_count);
 
+        #[cfg(any(feature = "fs", feature = "net"))]
+        let live = wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
+        #[cfg(not(any(feature = "fs", feature = "net")))]
+        wire_live_io_registries(&code_path, &dir, &atoms, &shared_lits, res_key);
         #[cfg(feature = "fs")]
-        let file_registry = {
-            let reg = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
-            install_file_virtual_fs_hooks(&reg, &code_path);
-            reg
-        };
-
+        let file_registry = live.file_registry;
         #[cfg(feature = "net")]
-        let socket_registry = {
-            let reg = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
-            install_socket_notification_sink(&reg, &dir, &atoms, &shared_lits);
-            #[cfg(feature = "fs")]
-            {
-                let files = Arc::clone(&file_registry);
-                reg.set_sendfile_source_lookup(Some(Arc::new(move |file| {
-                    files.duplicate_sendfile_source(file)
-                })));
-            }
-            reg
-        };
-        crate::core_host::homes::install_tty_select_sink(&dir, &atoms, res_key);
+        let socket_registry = live.socket_registry;
 
         let owners = Arc::new(dreamvm_resources::core_resource::CoreResourceOwnerRegistry::new());
         let local_id = shared_cs.local_vm_identity();
@@ -4288,6 +4263,51 @@ fn install_ets_host_hooks(
         })),
         scheduler_count,
     });
+}
+
+/// The live per-VM registries both fresh and restored assembly install over
+/// their own code path and process directory. Fields follow the `fs` / `net`
+/// features; the tty select sink is installed unconditionally.
+fn wire_live_io_registries(
+    code_path: &Arc<RwLock<CodePath>>,
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
+    atoms: &Arc<AtomTable>,
+    shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
+    res_key: usize,
+) -> LiveIoRegistries {
+    #[cfg(feature = "fs")]
+    let file_registry = {
+        let reg = Arc::new(dreamvm_bif_io::core_file::CoreFileRegistry::new());
+        install_file_virtual_fs_hooks(&reg, code_path);
+        reg
+    };
+    #[cfg(feature = "net")]
+    let socket_registry = {
+        let reg = Arc::new(dreamvm_bif_io::core_inet::CoreSocketRegistry::new());
+        install_socket_notification_sink(&reg, dir, atoms, shared_lits);
+        #[cfg(feature = "fs")]
+        {
+            let files = Arc::clone(&file_registry);
+            reg.set_sendfile_source_lookup(Some(Arc::new(move |file| {
+                files.duplicate_sendfile_source(file)
+            })));
+        }
+        reg
+    };
+    crate::core_host::homes::install_tty_select_sink(dir, atoms, res_key);
+    LiveIoRegistries {
+        #[cfg(feature = "fs")]
+        file_registry,
+        #[cfg(feature = "net")]
+        socket_registry,
+    }
+}
+
+struct LiveIoRegistries {
+    #[cfg(feature = "fs")]
+    file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
+    #[cfg(feature = "net")]
+    socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
 }
 
 #[cfg(feature = "fs")]
