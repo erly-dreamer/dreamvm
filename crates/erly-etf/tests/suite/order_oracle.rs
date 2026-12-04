@@ -272,11 +272,9 @@ impl<'a> Parser<'a> {
                     let text =
                         std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())?;
                     // Erlang string escapes and non-ASCII characters are
-                    // outside the curated grammar: OTP would decode an
-                    // escape to its codepoint and build a UTF-8-backed
-                    // segment value, where copying the raw bytes would
-                    // silently produce different segment values. Reject
-                    // loudly instead.
+                    // outside the curated grammar, and copying the raw
+                    // bytes would silently build segment values OTP does
+                    // not (`<<"é">>` is `<<233>>`). Reject loudly instead.
                     if text.chars().any(|c| c == '\\' || !c.is_ascii()) {
                         return Err(format!(
                             "string-segment escapes and non-ASCII characters are not supported: {text:?}"
