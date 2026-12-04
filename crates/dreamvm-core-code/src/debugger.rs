@@ -73,20 +73,39 @@ impl DebuggerSupport {
     /// The caller owns the inputs' provenance: `pid` is an untyped
     /// local-process word and `session` a plain caller-chosen number, so the
     /// Erlang wrapper checks the PID shape and supplies a fresh session token
-    /// per registration. `is_alive` runs while the registration lock is held
-    /// and must not re-enter this type.
+    /// per registration. `is_alive` runs without this type's registration
+    /// lock held, so it may take caller locks freely; the sampled
+    /// holder/session pair is rechecked under the lock before a dead holder's
+    /// registration is replaced.
     pub fn register(
         &self,
         pid: RawWord,
         session: u32,
         is_alive: impl Fn(RawWord) -> bool,
     ) -> Result<u32, AlreadyRegistered> {
+        let sampled = *self.lock();
+        let Some((holder, holder_session)) = sampled else {
+            let mut registered = self.lock();
+            if registered.is_some() {
+                return Err(AlreadyRegistered);
+            }
+            *registered = Some((pid, session));
+            return Ok(session);
+        };
+        // Liveness runs without the registration lock held, so it may take
+        // caller locks freely.
+        let holder_live = is_alive(holder);
         let mut registered = self.lock();
-        if registered.is_some_and(|(holder, _)| is_alive(holder)) {
-            return Err(AlreadyRegistered);
+        match *registered {
+            // Replace only the exact dead pair that was sampled.
+            Some((current, current_session))
+                if !holder_live && current == holder && current_session == holder_session =>
+            {
+                *registered = Some((pid, session));
+                Ok(session)
+            }
+            _ => Err(AlreadyRegistered),
         }
-        *registered = Some((pid, session));
-        Ok(session)
     }
 
     /// Unregisters `pid` if it is the registered debugger and `session` is its
@@ -111,5 +130,59 @@ impl DebuggerSupport {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<(RawWord, u32)>> {
         self.registered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_dead_holder_is_replaced_and_a_live_holder_refuses() {
+        let support = DebuggerSupport::default();
+        let dead = RawWord::small(41);
+        let live = RawWord::small(42);
+
+        // No registration yet: the pid takes it.
+        assert_eq!(support.register(dead, 7, |_| false), Ok(7));
+        assert_eq!(support.registered(), Some((dead, 7)));
+
+        // A live holder refuses, and the registration is untouched.
+        assert_eq!(
+            support.register(live, 8, |holder| holder == dead),
+            Err(AlreadyRegistered)
+        );
+        assert_eq!(support.registered(), Some((dead, 7)));
+
+        // A dead holder's exact sampled pair is replaced.
+        assert_eq!(support.register(live, 9, |_| false), Ok(9));
+        assert_eq!(support.registered(), Some((live, 9)));
+    }
+
+    #[test]
+    fn liveness_sampling_runs_without_the_registration_lock() {
+        let support = DebuggerSupport::default();
+        let holder = RawWord::small(41);
+        support
+            .register(holder, 7, |_| false)
+            .expect("first registration");
+        let lock_free = AtomicBool::new(false);
+        let observed = &lock_free;
+        assert_eq!(
+            support.register(RawWord::small(42), 8, |sampled| {
+                observed.store(
+                    sampled == holder && support.registered.try_lock().is_ok(),
+                    Ordering::SeqCst,
+                );
+                false
+            }),
+            Ok(8)
+        );
+        assert!(
+            lock_free.load(Ordering::SeqCst),
+            "is_alive must sample the holder while the registration lock is free"
+        );
+        assert_eq!(support.registered(), Some((RawWord::small(42), 8)));
     }
 }

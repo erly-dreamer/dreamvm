@@ -4477,11 +4477,15 @@ impl CodeServer {
 
     /// Installs a runtime code-load policy hook (`FrozenBootOnly` or `Ed25519Signed`).
     pub fn set_code_load_policy(&self, hook: Option<CodeLoadPolicyHook>) {
-        *self
-            .shared
-            .code_load_policy
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
+        let previous = core::mem::replace(
+            &mut *self
+                .shared
+                .code_load_policy
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
+            hook,
+        );
+        drop(previous);
     }
 
     /// Evaluates the configured code-load policy for `mod_name` (`mod_atom`).
@@ -5340,7 +5344,12 @@ impl CodeServer {
     }
 
     pub fn set_host_writer(&self, writer: HostWriteFn) {
-        *self.host_writer.write().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        let previous = self
+            .host_writer
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(writer);
+        drop(previous);
     }
 
     #[inline(always)]
@@ -5349,8 +5358,10 @@ impl CodeServer {
     }
 
     /// Publishes this VM's local distribution identity: the node-identity
-    /// table first, then the wire-identity view. Observers read the two views
-    /// independently; configure before distribution starts.
+    /// table first, then the wire-identity view. The two owners publish
+    /// independently, so during a live distribution transition (peer naming,
+    /// or a shutdown that adopts the final identity) observers can read them
+    /// at different points; configure before distribution starts.
     pub fn set_local_vm_identity(&self, vm_id: dreamvm_core_heap::etf_wire::VmIdentity) {
         self.nodes.set_local(&vm_id.node_name, vm_id.creation);
         *self.local_vm_id.write().unwrap_or_else(|e| e.into_inner()) = vm_id;
@@ -5364,7 +5375,12 @@ impl CodeServer {
     }
 
     pub fn set_nif_on_load(&self, hook: NifOnLoadFn) {
-        *self.nif_on_load.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        let previous = self
+            .nif_on_load
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(hook);
+        drop(previous);
     }
 
     pub fn run_nif_on_load(
@@ -5725,10 +5741,14 @@ impl CodeServer {
     /// [`Self::run_dev_nif_loader`], which passes the caller's heap and
     /// reports the hook's `Some` outcome as the call's result.
     pub fn set_dev_nif_loader(&self, loader: Option<DevNifLoadFn>) {
-        *self
-            .dev_nif_loader
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = loader;
+        let previous = core::mem::replace(
+            &mut *self
+                .dev_nif_loader
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
+            loader,
+        );
+        drop(previous);
     }
 
     /// Runs the installed dynamic dev NIF loader if present.
@@ -5812,11 +5832,16 @@ impl CodeServer {
     /// Configure before boot: guest code and the autoloader read through them.
     /// Calls run outside this type's internal locks.
     pub fn set_virtual_fs(&self, reader: VirtualReadFn, stat: VirtualStatFn) {
-        *self
-            .virtual_reader
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(reader);
-        *self.virtual_stat.write().unwrap_or_else(|e| e.into_inner()) = Some(stat);
+        let (previous_reader, previous_stat) = {
+            let mut readers = self
+                .virtual_reader
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut stats = self.virtual_stat.write().unwrap_or_else(|e| e.into_inner());
+            (readers.replace(reader), stats.replace(stat))
+        };
+        drop(previous_reader);
+        drop(previous_stat);
     }
 
     pub fn read_virtual_file(&self, path: &str) -> Option<Vec<u8>> {
@@ -5956,25 +5981,17 @@ impl CodeServer {
     }
 
     /// `(mfa, exported)` of each function of a loaded `curr` module matching
-    /// `(mod_pat, fun_pat, arity_pat)`. A `Some` module pattern looks up that
-    /// one slot instead of scanning the whole table.
+    /// `(mod_pat, fun_pat, arity_pat)`.
     fn matching_functions(
         &self,
         mod_pat: Option<u32>,
         fun_pat: Option<u32>,
         arity_pat: Option<u8>,
     ) -> impl Iterator<Item = (breakpoints::Mfa, bool)> + '_ {
-        let modules: Box<dyn Iterator<Item = (u32, &ModuleGenerationSlot)> + '_> = match mod_pat {
-            Some(mod_atom) => Box::new(
-                self.slots
-                    .get(&mod_atom)
-                    .map(|slot| (mod_atom, slot))
-                    .into_iter(),
-            ),
-            None => Box::new(self.slots.iter().map(|(&atom, slot)| (atom, slot))),
-        };
-        modules
-            .filter_map(|(m_atom, slot)| Some((m_atom, slot.curr.as_ref()?)))
+        self.slots
+            .iter()
+            .filter(move |&(&m_atom, _)| mod_pat.is_none_or(|mp| mp == m_atom))
+            .filter_map(|(&m_atom, slot)| Some((m_atom, slot.curr.as_ref()?)))
             .flat_map(move |(m_atom, (_, curr_mod))| {
                 curr_mod
                     .functions
@@ -6137,9 +6154,9 @@ impl CodeServer {
             .and_then(|(id, arc)| (*id == mod_id).then(|| Arc::clone(arc)))
     }
 
-    /// Borrowed `&CodeModule` variant for `DEBUG_BREAK` actors entering `mod_id` (`O(1)` after
-    /// first weave, `0 B` in non-debugged VMs). Returns `None` immediately when no CoW line
-    /// breakpoints remain armed on `mod_id`'s module.
+    /// Borrowed `&CodeModule` variant for `DEBUG_BREAK` actors entering `mod_id` (`0 B` in
+    /// non-debugged VMs; the armed-line membership check still scans the armed set). Returns
+    /// `None` immediately when no CoW line breakpoints remain armed on `mod_id`'s module.
     #[inline]
     #[must_use]
     pub fn instrumented_ref_for_mod_id(&self, mod_id: u32) -> Option<&CodeModule> {
@@ -6233,6 +6250,9 @@ impl CodeServer {
         options: beam_loader::LoadOptions,
         modules: impl IntoIterator<Item = CodeModule>,
     ) {
+        // Consume the iterator before locking: a lazy producer may itself
+        // query this cache.
+        let modules: Vec<CodeModule> = modules.into_iter().collect();
         let mut guard = self
             .prelowered_modules
             .lock()
@@ -7935,6 +7955,78 @@ mod code_server_tests;
 #[cfg(all(test, feature = "loader"))]
 #[path = "tests/loader_source_names.rs"]
 mod loader_source_names;
+
+#[cfg(test)]
+mod hook_replacement_locks {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    /// A replaced host hook's final capture runs after the setter released
+    /// its lock, so it may call back into this server without deadlocking.
+    #[test]
+    fn a_replaced_host_writer_is_dropped_outside_the_lock() {
+        let server = Arc::new(CodeServer::new());
+        struct FinalCapture {
+            lock_free: Arc<AtomicBool>,
+            server: Arc<CodeServer>,
+        }
+        impl Drop for FinalCapture {
+            fn drop(&mut self) {
+                self.lock_free.store(
+                    self.server.host_writer.try_write().is_ok(),
+                    Ordering::SeqCst,
+                );
+            }
+        }
+        let install_with_capture = |server: &Arc<CodeServer>, lock_free: Arc<AtomicBool>| {
+            let capture = FinalCapture {
+                lock_free,
+                server: Arc::clone(server),
+            };
+            let hook: HostWriteFn = Arc::new(move |_, _| {
+                let _ = &capture;
+                Ok(())
+            });
+            server.set_host_writer(hook);
+        };
+
+        let replaced_flag = Arc::new(AtomicBool::new(false));
+        install_with_capture(&server, Arc::clone(&replaced_flag));
+        // Replacing the stored writer drops it; its final capture must
+        // observe the setter's lock already released.
+        install_with_capture(&server, Arc::new(AtomicBool::new(false)));
+        assert!(
+            replaced_flag.load(Ordering::SeqCst),
+            "the replaced writer must be dropped after the lock is released"
+        );
+    }
+
+    /// A prelowered iterator that queries the cache while being consumed
+    /// cannot re-lock it: the iterator is consumed before the mutex is taken.
+    #[cfg(feature = "loader")]
+    #[test]
+    fn a_self_querying_prelowered_iterator_consumes_before_locking() {
+        let server = Arc::new(CodeServer::new());
+        let options = beam_loader::LoadOptions::default();
+        let cache_free = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&cache_free);
+        let module = CodeModule::new(1, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0);
+        let cache_server = Arc::clone(&server);
+        let iterator = [module].into_iter().inspect(move |m| {
+            let _ = m;
+            observed.store(
+                cache_server.prelowered_modules.try_lock().is_ok(),
+                Ordering::SeqCst,
+            );
+        });
+        server.insert_prelowered_modules(options, iterator);
+        assert!(
+            cache_free.load(Ordering::SeqCst),
+            "the cache must not be locked while the iterator is consumed"
+        );
+        assert_eq!(server.prelowered_module_count(), 1);
+    }
+}
 
 #[cfg(test)]
 mod tests {
