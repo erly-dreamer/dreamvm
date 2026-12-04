@@ -19,7 +19,8 @@ test_unaligned_bitstrings() ->
     BLeft = id(<<Prefix/binary, 3>>),
     BRight = id(<<Prefix/binary, 4>>),
 
-    %% >128-bit unaligned slices (1-bit, 8-bit, 63-bit offsets, <8-bit trailing)
+    %% Unaligned slices of the 139-bit base: 1-, 8-, and 63-bit offsets,
+    %% plus a <8-bit trailing slice
     Base = id(<<16#0123456789ABCDEF:64, 16#FEDCBA9876543210:64, 16#A5:8, 2#101:3>>),
     <<_:1, Slice1:127/bitstring, _/bitstring>> = Base,
     <<_:8, Slice8:120/bitstring, _/bitstring>> = Base,

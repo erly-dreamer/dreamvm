@@ -46,7 +46,7 @@ test_dead_pid_link_trapping() ->
     after 1000 ->
         timeout
     end,
-    receive {'DOWN', Ref, process, Pid, normal} -> ok after 1000 -> ok end,
+    receive {'DOWN', Ref, process, Pid, normal} -> ok after 1000 -> error(worker_down_timeout) end,
     Res.
 
 test_dead_pid_link_untrapped() ->
@@ -91,6 +91,6 @@ test_relink_cancels_unlink() ->
     after 1000 ->
         timeout
     end,
-    receive {'DOWN', PeerRef, process, Peer, relink_boom} -> ok after 1000 -> ok end,
-    receive {'DOWN', WatcherRef, process, Watcher, normal} -> ok after 1000 -> ok end,
+    receive {'DOWN', PeerRef, process, Peer, relink_boom} -> ok after 1000 -> error(peer_down_timeout) end,
+    receive {'DOWN', WatcherRef, process, Watcher, normal} -> ok after 1000 -> error(watcher_down_timeout) end,
     WatcherExit.

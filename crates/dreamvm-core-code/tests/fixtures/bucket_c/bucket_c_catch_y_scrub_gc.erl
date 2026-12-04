@@ -20,7 +20,7 @@ run_all() ->
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
     after 2000 ->
-        timeout
+        error(worker_down_timeout)
     end,
     Res.
 

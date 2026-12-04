@@ -71,7 +71,7 @@ test_bin_vheap_churn() ->
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
     after 2000 ->
-        timeout
+        error(worker_down_timeout)
     end,
     Res.
 
@@ -96,7 +96,7 @@ test_hibernate_compaction() ->
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
     after 2000 ->
-        timeout
+        error(worker_down_timeout)
     end,
     {CurFn, HeapWhileHib < 500, WokeVal}.
 

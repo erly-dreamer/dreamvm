@@ -26,6 +26,7 @@ struct BucketCManifest {
 #[derive(Deserialize)]
 struct BucketCManifestModule {
     module: String,
+    beam_file: String,
     beam_sha256: String,
 }
 
@@ -66,6 +67,11 @@ fn all_eight_bucket_c_otp29_beam_fixtures_load_cleanly_and_drop_to_zero_code_byt
                 .iter()
                 .find(|entry| entry.module == mod_name)
                 .unwrap_or_else(|| panic!("manifest missing entry for {mod_name}"));
+            assert_eq!(
+                entry.beam_file,
+                format!("{mod_name}.beam"),
+                "the manifest digest must name the file the JIT oracle opens"
+            );
             let digest: String = Sha256::digest(&bytes)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
