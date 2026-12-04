@@ -51,9 +51,9 @@ main(_) ->
     %% Reply B -> A to prove bidirectional peer addressing.
     p("send_b_to_a", fun() -> gen_udp:send(SB, AA, <<"reply-dgram">>) end),
     p("recv_a", fun() -> gen_udp:recv(SA, 0, 2000) end),
-    gen_udp:close(SA),
-    gen_udp:close(SB),
-    true = file:delete(PA), true = file:delete(PB),
+    ok = gen_udp:close(SA),
+    ok = gen_udp:close(SB),
+    ok = file:delete(PA), ok = file:delete(PB),
     halt(0).
 
 p(Tag, F) ->
@@ -67,7 +67,9 @@ fn write_driver() -> TempFile {
 }
 
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
-/// return the `tag|term` result lines, in driver order.
+/// return the `tag|term` result lines, in driver order. The child must exit
+/// successfully: a transcript from a crashed run (for example a cleanup
+/// badmatch after the verdicts) is a failure, not a comparison input.
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
     let out = Command::new(bin)
         .args(prefix_args)
@@ -77,6 +79,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("LANG", "C.UTF-8")
         .output()
         .expect("spawn uds datagram driver");
+    assert!(
+        out.status.success(),
+        "uds datagram driver exited {:?}:\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     result_lines(&String::from_utf8_lossy(&out.stdout))
 }
 

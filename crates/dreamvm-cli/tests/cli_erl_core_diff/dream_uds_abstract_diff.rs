@@ -55,7 +55,7 @@ main(_) ->
     p("accepted_peername", fun() -> inet:peername(S) end),
     p("send", fun() -> gen_tcp:send(C, <<"abstract-stream">>) end),
     p("recv", fun() -> gen_tcp:recv(S, 0, 1000) end),
-    p("listen_dup", fun() -> gen_tcp:listen(0, [{ifaddr, A}]) end),
+    p("listen_dup", fun() -> admit(fun gen_tcp:close/1, gen_tcp:listen(0, [{ifaddr, A}])) end),
     gen_tcp:close(C), gen_tcp:close(S), gen_tcp:close(L),
 
     UA = {local, <<0, "dream-abstract-dgram-a">>},
@@ -75,27 +75,35 @@ main(_) ->
     Name107 = list_to_binary(lists:duplicate(107, $n)),
     Name108 = list_to_binary(lists:duplicate(108, $n)),
     p("abstract_107", fun() ->
-        admit(gen_tcp:listen(0, [{ifaddr, {local, <<0, Name107/binary>>}}])) end),
+        admit(fun gen_tcp:close/1,
+              gen_tcp:listen(0, [{ifaddr, {local, <<0, Name107/binary>>}}])) end),
     p("abstract_108", fun() ->
-        admit(gen_tcp:listen(0, [{ifaddr, {local, <<0, Name108/binary>>}}])) end),
+        admit(fun gen_tcp:close/1,
+              gen_tcp:listen(0, [{ifaddr, {local, <<0, Name108/binary>>}}])) end),
     p("path_toolong", fun() ->
         Long = list_to_binary(lists:duplicate(200, $p)),
-        admit(gen_tcp:listen(0, [{ifaddr, {local, Long}}])) end),
+        admit(fun gen_tcp:close/1, gen_tcp:listen(0, [{ifaddr, {local, Long}}])) end),
     p("udp_open_toolong", fun() ->
         Long = list_to_binary(lists:duplicate(200, $p)),
-        admit(gen_udp:open(0, [{ifaddr, {local, Long}}])) end),
+        admit(fun gen_udp:close/1, gen_udp:open(0, [{ifaddr, {local, Long}}])) end),
     p("connect_missing_dir",
-      fun() -> admit(gen_tcp:connect({local, <<"/no/such/dir/dream.sock">>}, 0, [], 500)) end),
+      fun() ->
+          admit(fun gen_tcp:close/1,
+                gen_tcp:connect({local, <<"/no/such/dir/dream.sock">>}, 0, [], 500))
+      end),
     p("connect_missing_abstract",
-      fun() -> admit(gen_tcp:connect({local, <<0, "dream-abstract-nobody">>}, 0, [], 500)) end),
+      fun() ->
+          admit(fun gen_tcp:close/1,
+                gen_tcp:connect({local, <<0, "dream-abstract-nobody">>}, 0, [], 500))
+      end),
     halt(0).
 
 %% The error-oriented cases expect a failure. If an engine ever admits the
-%% socket, close it and report a plain `ok` -- an admitted handle is neither
-%% printable (a port renders with a node-unique id) nor leakable into the
-%% probes that follow.
-admit({ok, S}) -> _ = gen_tcp:close(S), ok;
-admit(Other) -> Other.
+%% socket, close it with the module-appropriate closer and report a plain
+%% `ok`: an admitted handle is neither printable (a port renders with a
+%% node-unique id) nor leakable into the probes that follow.
+admit(Close, {ok, S}) -> _ = Close(S), ok;
+admit(_Close, Other) -> Other.
 
 p(Tag, F) ->
     R = try F() catch Cl:E -> {caught, Cl, E} end,
@@ -108,7 +116,9 @@ fn write_driver() -> TempFile {
 }
 
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
-/// return the `tag|term` result lines, in driver order.
+/// return the `tag|term` result lines, in driver order. The child must exit
+/// successfully: a transcript from a crashed run is a failure, not a
+/// comparison input.
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
     let out = Command::new(bin)
         .args(prefix_args)
@@ -118,6 +128,13 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("LANG", "C.UTF-8")
         .output()
         .expect("spawn uds abstract driver");
+    assert!(
+        out.status.success(),
+        "uds abstract driver exited {:?}:\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     result_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
