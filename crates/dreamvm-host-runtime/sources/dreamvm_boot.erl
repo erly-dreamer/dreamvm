@@ -423,8 +423,9 @@ is_safe_eval_ast(_Other) ->
 %%
 %% The "Runtime terminating during boot" formatting below covers only the
 %% start instructions (`run_erl_instructions/1`).  A failure in the preceding
-%% proxy/stdin setup crashes the boot process without that formatting; the
-%% launcher observes the crashed background MFA.
+%% proxy/stdin setup crashes the boot process without that formatting, and
+%% nothing observes that exit: the launcher discards the background MFA's PID
+%% and only waits for the VM's halt or stop afterwards.
 run_cached_erl(RawFlags, PlainBins, Instructions) ->
     ok = set_proxy_init_args(RawFlags, PlainBins),
     ok = ensure_noshell_stdin(RawFlags),

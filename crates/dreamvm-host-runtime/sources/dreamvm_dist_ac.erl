@@ -77,13 +77,18 @@
 %%
 %%   Three places take a lock, mirroring OTP's own discipline:
 %%
-%%   1. `sync_dacs` at start-up runs inside the CLUSTER-WIDE
-%%      `global:trans({dist_ac, sync_dacs}, Fun)` (OTP `dist_ac.erl:203-206`),
-%%      so two dist_acs joining at once cannot both conclude they are the
-%%      primary.  Inside the transaction this node introduces itself to every
-%%      peer (`{dist_ac_new_node, ...}`) and merges the peers' already-started
-%%      sets, so a node joining a RUNNING system learns what is already running
-%%      instead of guessing positionally.
+%%   1. `sync_dacs` at start-up runs inside `global:trans({dist_ac, sync_dacs},
+%%      Fun)` (OTP `dist_ac.erl:203-206`).  That shared requester identity is
+%%      the same on every node, and `global` grants a lock immediately when the
+%%      requester identity matches an existing holder, so the lock does not
+%%      serialise two nodes' syncs against each other (OTP uses the same
+%%      identity).  What resolves placement is the exchange the transaction
+%%      performs: this node introduces itself to every peer
+%%      (`{dist_ac_new_node, ...}`) and merges the peers' already-started sets,
+%%      so a node joining a RUNNING system learns what is already running
+%%      instead of guessing positionally.  The lock still serialises against
+%%      differently-identified holders of the `dist_ac` resource, namely a
+%%      takeover in flight (item 3 below) and item 2's local start lock.
 %%
 %%   2. `{ac_start_application_req, AppName}` takes only the LOCAL, non-blocking
 %%      `global:set_lock({dist_ac, self()}, [node()], 0)` and re-sends itself
@@ -180,12 +185,12 @@
 %%   undefined         -- not yet started anywhere
 %%   {distributed, N}  -- running on node N, we are standby
 %%   local             -- running locally
-%%   {failover, N}     -- failover pending after node N died; the start
-%%                        decision (this node / another survivor / still
-%%                        pending) is re-elected by `internal_restart_appl`
-%%   {takeover, N}     -- `application:takeover/2` from N is in flight; the
-%%                        deferred caller is answered by our AC's
-%%                        `{ac_application_run, ...}` ack
+%%   {failover, N}     failover pending after node N died; the start decision
+%%                     (this node, another survivor, or still pending) is
+%%                     re-elected by `internal_restart_appl`
+%%   {takeover, N}     `application:takeover/2` from N is in flight; the
+%%                     deferred caller is answered by our AC's
+%%                     `{ac_application_run, ...}` ack
 %%
 %% `restart_time` is the delay (ms) before triggering failover after nodedown;
 %% 0 is the default (immediate).  Pulled from the three-element config tuple
