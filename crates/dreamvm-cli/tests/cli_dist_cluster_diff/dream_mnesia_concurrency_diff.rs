@@ -11,13 +11,13 @@
 //! `transaction/2` retry-budget arity.
 //!
 //! mnesia runs as real OTP stdlib bytecode on DREAM, layered over DREAM's own
-//! ETS registry, the term/match-spec machinery, and -- critically for this
-//! sweep -- the DREAM scheduler's inter-process message delivery (the locker
-//! protocol is pure message passing between the transaction process and the
-//! `mnesia_locker` server). A divergence here therefore routes into the DREAM
-//! ETS / BIF / scheduler layer, never into `mnesia.beam`.
+//! ETS registry, the term/match-spec machinery, and critically for this sweep
+//! the DREAM scheduler's inter-process message delivery (the locker protocol
+//! is pure message passing between the transaction process and the
+//! `mnesia_locker` server). The sweep compares projected outcomes; where a
+//! diverging row's cause lives is what the investigation then establishes.
 //!
-//! ## Surface covered (byte-identical to the pinned OTP)
+//! ## Surface covered (rows identical to the pinned OTP)
 //!
 //! - **Read-your-writes:** a transaction observes its own uncommitted `write`
 //!   and a same-transaction `delete` hides the prior write.

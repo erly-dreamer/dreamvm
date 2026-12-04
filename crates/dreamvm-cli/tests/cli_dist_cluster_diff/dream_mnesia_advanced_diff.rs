@@ -2,9 +2,8 @@
 //! vs the pinned OTP.
 //!
 //! mnesia runs as real OTP stdlib bytecode on DREAM, layered over DREAM's own
-//! ETS registry + the term/select/match-spec machinery. Any divergence in the
-//! advanced surface therefore routes into the DREAM BIF / ETS / interp layer --
-//! never into `mnesia.beam`. This test drives the whole stack end-to-end through
+//! ETS registry + the term/select/match-spec machinery. This test drives the
+//! whole stack end-to-end through
 //! `dreamvm escript` (the real bytecode path: `mnesia:start()` over RAM schema,
 //! its supervisor tree, transactions, dirty ops, indexes, select/match-spec,
 //! qlc) and asserts DREAM's printed result for each probe is byte-identical to

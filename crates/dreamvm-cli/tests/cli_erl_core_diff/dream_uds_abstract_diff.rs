@@ -25,13 +25,14 @@
 //!   into a missing directory (`enoent`), a `gen_udp:send` to an unbound
 //!   abstract name (`econnrefused`).
 //!
-//! The abstract names are fixed rather than PID-derived so the printed terms
-//! are byte-identical across the two sequential runs; an abstract name is
-//! released the moment its socket closes, so the runs cannot collide.
+//! The abstract names are fixed rather than PID-derived so the selected
+//! verdict rows are identical across the two sequential runs; an abstract name
+//! is released the moment its socket closes, so the runs cannot collide.
 //!
 //! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
-//! kernel, so a byte difference is a real divergence and a baseline drift fails
-//! loudly.
+//! kernel. The comparison covers the selected `tag|term` rows, decoded from
+//! each engine's stdout, so a differing row is a real divergence and a
+//! baseline drift fails loudly.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -163,13 +164,13 @@ const OTP_ROWS: [&str; PROBE_LINES] = [
     "connect_missing_abstract|{error,econnrefused}",
 ];
 
-/// Classic Unix-domain sockets over Linux abstract addresses, and the reasons
-/// the Unix-domain address paths report, are byte-identical on DREAM
-/// (`dreamvm escript`) and the pinned OTP (`escript`). A divergence means DREAM
-/// either cannot express the abstract address (the original defect:
-/// `{error, closed}` on every line), reports a different send, receive or
-/// duplicate-bind outcome, or names a failure differently from
-/// `erl_errno_id`.
+/// The selected verdict rows for Unix-domain sockets over Linux abstract
+/// addresses, and the reasons the Unix-domain address paths report, compare
+/// equal on DREAM (`dreamvm escript`) and the pinned OTP (`escript`). A
+/// divergence means DREAM either cannot express the abstract address (the
+/// original defect: `{error, closed}` on every line), reports a different
+/// send, receive or duplicate-bind outcome, or names a failure differently
+/// from `erl_errno_id`.
 #[test]
 fn dream_uds_abstract_addresses_match_otp() {
     let Some(otp_root) = otp_root() else {

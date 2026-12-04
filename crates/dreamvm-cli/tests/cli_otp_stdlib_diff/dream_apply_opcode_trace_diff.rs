@@ -27,14 +27,10 @@
 //! folding it back.
 //!
 //! **Cold and warmed workloads are both measured.** Three calls are the
-//! un-warmed workload; twenty thousand warm the driver first (enough calls
-//! that a JIT would have compiled it) and then count. The probe prints call
-//! counters and trace messages only -- it reports no engine receipt -- so the
-//! rows pin workload shapes, not an engine attribution. (A parity-register row
-//! previously attributed the warm shape to the JIT's callee-entry hooks; it
-//! reproduced cold, at three calls, with no JIT involvement at all, so that
-//! row's diagnosis was wrong. The warm workload stays to keep the JIT honest
-//! as it grows.)
+//! un-warmed workload; the warm workload counts only after twenty thousand
+//! warm-up calls through the same driver. The probe measures call counters and
+//! trace messages; it does not report which engine executed the counted calls,
+//! so the rows pin workload shapes, not an engine attribution.
 //!
 //! **Both surfaces are compared.** `call_count` and the `call` MESSAGE are
 //! separate breakpoint classes in OTP and separate registry surfaces in DREAM.
@@ -91,7 +87,7 @@ collect(Acc) ->
     end.
 
 main() ->
-    %% Cold: the interpreter's apply arm, three calls, nothing warmed.
+    %% Cold: three calls, nothing warmed.
     _ = arm(),
     _ = drive_dyn(work, 3),
     line("a_cold_dynamic_count", ci()),
@@ -101,7 +97,7 @@ main() ->
     _ = drive_lit(3),
     line("b_cold_static_count", ci()),
 
-    %% Warm: enough calls for the JIT to compile the driver first.
+    %% Warm: the same counted workload after twenty thousand warm-up calls.
     _ = drive_dyn(work, 20000),
     _ = arm(),
     _ = drive_dyn(work, 20000),
