@@ -88,7 +88,8 @@ pub fn print_spec_db(db: &SpecDb) -> String {
 /// declaration (for example when rendering an entire [`SpecDb`])
 /// should use [`print_spec_in_module`] so a spec for a function in
 /// another module renders as the module-qualified `-spec M:F(...) ->
-/// ...` form.
+/// ...` form. See that function's documentation for its non-Erlang
+/// qualifier limitation.
 pub fn print_spec(spec: &Spec) -> String {
     print_spec_attribute(None, spec.function.name(), &spec.clauses)
 }
@@ -101,10 +102,14 @@ pub fn print_spec(spec: &Spec) -> String {
 /// remote form (`-spec Module:Name(...) -> ...`). Output ends in `.\n`.
 ///
 /// `home` is expected to be a `ModuleRef::Erlang(_)`; erly_syntax::spec only
-/// renders Erlang source. Non-Erlang variants fall through to the local
-/// form (no qualifier prefix); the surrounding `SpecDb` invariant
-/// (`SpecDb::module` is `ModuleRef::Erlang`) keeps that branch unreached
-/// in practice.
+/// renders Erlang source. A spec whose function carries a non-Erlang
+/// module reference (`ModuleRef::Elixir` / `ModuleRef::Gleam`) is an
+/// input this renderer does not qualify: it renders unqualified (no
+/// module prefix), not as a remote declaration. The `SpecDb` built from
+/// an Erlang module keeps every function module `ModuleRef::Erlang`, so
+/// the branch is unreached there; a hand-built `Spec` targeting e.g.
+/// `Elixir.Foo.f/0` with an Erlang `home` prints the unqualified
+/// declaration.
 pub fn print_spec_in_module(spec: &Spec, home: &ModuleRef) -> String {
     let module = if spec.function.module() == home {
         None
