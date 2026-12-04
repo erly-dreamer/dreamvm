@@ -685,19 +685,16 @@ impl<'a> EtfSink<'a> {
     /// Write a `BIT_BINARY_EXT` (tag 77), emitting an empty `BINARY_EXT`
     /// when `bytes` is empty.
     ///
-    /// For non-empty `bytes`, `bits_in_last_byte` must be `1..=8`: the
-    /// count of significant bits in the final byte, high bits first --
-    /// the same domain [`BitBinary`](crate::BitBinary) validates.
-    ///
     /// # Panics
     ///
-    /// Panics when non-empty `bytes` exceeds the 4 GiB u32 wire field;
-    /// such a payload has no ETF encoding.
+    /// Panics before any byte is appended when non-empty `bytes` exceeds
+    /// the 4 GiB u32 wire field, or when `bits_in_last_byte` for
+    /// non-empty `bytes` is outside `1..=8` (the count of significant
+    /// bits in the final byte, high bits first, the same domain
+    /// [`BitBinary`](crate::BitBinary) validates). Either value has no
+    /// ETF encoding, and emitting a wrapped or out-of-range field would
+    /// silently corrupt the output.
     pub fn write_bit_binary(&mut self, bytes: &[u8], bits_in_last_byte: u8) {
-        debug_assert!(
-            bytes.is_empty() || (1..=8).contains(&bits_in_last_byte),
-            "bits_in_last_byte must be 1..=8 for a non-empty bit binary"
-        );
         if bytes.is_empty() {
             self.enc.push_u8(TAG_BINARY_EXT);
             self.enc.push_u32_be(0);
@@ -961,6 +958,22 @@ mod tests {
     use super::*;
     use crate::{decode_with_prefix, encode_with_prefix};
     use alloc::vec;
+
+    // An out-of-range bit count panics before any header byte is
+    // appended, in every build profile, and the caller's buffer stays
+    // untouched.
+    #[test]
+    fn bit_binary_out_of_range_count_panics_without_output() {
+        let mut out = alloc::vec::Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            EtfSink::new(&mut out).write_bit_binary(&alloc::vec![0], 9);
+        }));
+        assert!(result.is_err(), "bits_in_last_byte 9 must be rejected");
+        assert!(
+            out.is_empty(),
+            "the rejected write must leave the output untouched, got {out:?}"
+        );
+    }
 
     struct CountVisitor {
         leaves: usize,

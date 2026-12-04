@@ -349,8 +349,10 @@ impl Encoder<'_> {
             self.push_u8(TAG_SMALL_ATOM_UTF8_EXT);
             self.push_u8(len as u8);
         } else {
+            let len16 =
+                u16::try_from(len).expect("ATOM_UTF8_EXT payload exceeds the u16 wire field");
             self.push_u8(TAG_ATOM_UTF8_EXT);
-            self.push_u16_be(len as u16);
+            self.push_u16_be(len16);
         }
         self.push_bytes(bytes);
     }
@@ -487,8 +489,10 @@ impl Encoder<'_> {
             }
             Term::List { elements, tail } => self.begin_list(elements, tail.as_ref()),
             Term::Map(pairs) => {
+                let count = u32::try_from(pairs.len())
+                    .expect("MAP_EXT pair count exceeds the u32 wire field");
                 self.push_u8(TAG_MAP_EXT);
-                self.push_u32_be(pairs.len() as u32);
+                self.push_u32_be(count);
                 if pairs
                     .iter()
                     .all(|(key, value)| is_leaf(key) && is_leaf(value))
@@ -601,8 +605,10 @@ impl Encoder<'_> {
             self.push_u8(TAG_SMALL_BIG_EXT);
             self.push_u8(n as u8);
         } else {
+            let len =
+                u32::try_from(n).expect("LARGE_BIG_EXT digit count exceeds the u32 wire field");
             self.push_u8(TAG_LARGE_BIG_EXT);
-            self.push_u32_be(n as u32);
+            self.push_u32_be(len);
         }
         self.push_u8(sign_byte);
         self.push_bytes(digits);
@@ -617,8 +623,10 @@ impl Encoder<'_> {
             self.push_u8(TAG_SMALL_TUPLE_EXT);
             self.push_u8(arity as u8);
         } else {
+            let arity =
+                u32::try_from(arity).expect("LARGE_TUPLE_EXT arity exceeds the u32 wire field");
             self.push_u8(TAG_LARGE_TUPLE_EXT);
-            self.push_u32_be(arity as u32);
+            self.push_u32_be(arity);
         }
     }
 
@@ -641,13 +649,13 @@ impl Encoder<'_> {
     ///
     /// # Panics
     ///
-    /// Panics when `bytes` exceeds the 4 GiB u32 wire field; such a
-    /// payload has no ETF encoding, so writing a wrapped length would
-    /// silently corrupt the output.
+    /// Panics when `bits_in_last_byte` is outside `1..=8`, or when
+    /// `bytes` exceeds the 4 GiB u32 wire field; either value has no ETF
+    /// encoding, so writing it would silently corrupt the output.
     pub(crate) fn write_bit_binary_parts(&mut self, bytes: &[u8], bits_in_last_byte: u8) {
-        debug_assert!(
+        assert!(
             (1..=8).contains(&bits_in_last_byte),
-            "bits_in_last_byte must be 1..=8"
+            "bits_in_last_byte must be 1..=8 for a non-empty bit binary"
         );
         let len = u32::try_from(bytes.len())
             .expect("BIT_BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
@@ -685,8 +693,10 @@ impl Encoder<'_> {
             None
         } else {
             // LIST_EXT: tag + u32 element count + elements + tail
+            let count = u32::try_from(elements.len())
+                .expect("LIST_EXT element count exceeds the u32 wire field");
             self.push_u8(TAG_LIST_EXT);
-            self.push_u32_be(elements.len() as u32);
+            self.push_u32_be(count);
             if elements.iter().all(is_leaf) && is_leaf(tail) {
                 for element in elements {
                     self.write_known_leaf(element);
