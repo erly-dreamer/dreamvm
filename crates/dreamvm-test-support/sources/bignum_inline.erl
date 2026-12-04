@@ -15,7 +15,7 @@
 %% OTP source: the `i` tag is arbitrary precision -- `beam_asm:encode/2` emits
 %% any integer inline via `to_bytes`/`negative_to_bytes`, and
 %% `beam_disasm:decode_int` reconstructs it via `build_arg`/`decode_negative`.
-%% Verified on the mise-pinned OTP 28.3: `pos/0` disassembles to
+%% Disassembly observed on an earlier mise pin, OTP 28.3: `pos/0` decoded to
 %% `{move,{integer,1267650600228229401496703205376},{x,0}}` and `add_wide/1`
 %% to `{gc_bif,'+',...,[{x,0},{integer,18446744073709551616}],{x,0}}`.
 -module(bignum_inline).

@@ -11,7 +11,7 @@
 %% Compound literal -> lands in LitT as a tuple of two bignums.
 %%
 %% A standalone `1 bsl 100` return would instead be emitted as an inline
-%% wide-integer operand, which erly-beam-disasm rejects as IntegerTooWide --
+%% wide-integer operand, which erly-beam-disasm decodes as Operand::BigInteger --
 %% a separate decode concern from the LitT ETF-literal path under test here.
 pair() -> {1 bsl 100, -(1 bsl 200)}.
 

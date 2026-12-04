@@ -9,7 +9,7 @@
 %% needs an application master pid, not a real supervision tree).
 %%
 %% OTP citation:
-%%   ~/github/erlang/otp/lib/kernel/src/application.erl:202
+%%   lib/kernel/src/application.erl:202
 %%     -optional_callbacks([config_change/3, prep_stop/1, start_phase/3]).
 -module(cfg_reload_cb).
 -behaviour(application).

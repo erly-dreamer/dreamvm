@@ -1,7 +1,12 @@
 -module(dream_prim_tty_init_probe).
 -export([main/0]).
 
-wait_ack(Name, 0) -> erlang:error({ack_timeout, Name});
+wait_ack(Name, 0) ->
+    Last = file:read_file(filename:join(os:getenv("TTY_ACK_DIR"), Name)),
+    case Last of
+        {ok, <<"ok">>} -> ok;
+        _ -> erlang:error({ack_timeout, Name, Last})
+    end;
 wait_ack(Name, Left) ->
     File = filename:join(os:getenv("TTY_ACK_DIR"), Name),
     case file:read_file(File) of

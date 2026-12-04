@@ -82,7 +82,7 @@ tc_comment(_Config) ->
     ok.
 
 tc_config(Config) ->
-    %% get_config on a required key set via the config file.
+    %% get_config on a key set via the config file.
     grpval = ct:get_config(deep_key),
     grp = proplists:get_value(group_marker, Config, grp),
     ok.

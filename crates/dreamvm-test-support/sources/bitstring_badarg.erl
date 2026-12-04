@@ -8,9 +8,9 @@
 %% the loader handles without BIT_BINARY_EXT) and extracting a bitstring tail.
 %% The tail crosses a function boundary so the compiler cannot constant-fold the
 %% downstream BIF calls. Results are returned as atoms / integers / byte-aligned
-%% binaries so the oracle's term-notation can express them (the term-notation
-%% parser does not yet carry sub-byte literals; a sub-byte VALUE is verified by
-%% its bit_size, not by direct comparison).
+%% binaries so the oracle's term-notation can express them directly; a sub-byte
+%% VALUE is additionally verified by its bit_size rather than a raw bitstring
+%% comparison.
 %%
 %% OTP source citations:
 %%   binary_to_list/1 badarg on sub-byte: erts .../binary.c (TAIL_BITS != 0)
@@ -187,7 +187,7 @@ ownership_thresholds() ->
 %% Append a 4-bit nibble to an accumulator binary, exactly as OTP's
 %% binary:decode_hex2/2 does. The intermediate `<<Acc/binary-unit:4, N:4>>` is a
 %% sub-byte build (chunk 3); two nibbles land a byte-aligned result (the demote
-%% invariant -- the value comes back as a plain Repr::Binary).
+%% invariant: the value comes back as a plain byte-aligned binary).
 nibble(Acc, N) -> <<Acc/binary-unit:4, N:4>>.
 
 %% Build a byte from two hex nibbles: (6,6) -> $f = <<"f">>.

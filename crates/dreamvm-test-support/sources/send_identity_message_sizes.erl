@@ -1,10 +1,10 @@
-%% A message holding pids, references, floats, bignums, binaries and maps arrives at the size and placement OTP
-%% gives it. The empty map is the one literal shape: OTP has no run-time empty map. Pids are immediates in OTP and refs are boxed, so the flat size a
-%% sender counts and the heap a receiver ends up with are the observable
-%% record of how each identity occurrence was copied. Each shape is sent to a
-%% receiver in both queue modes. The receiver reports flat_size, heap_size and
-%% total_heap_size after taking the first copy, and a second copy sent after
-%% that report must compare equal to the first.
+%% Across engines the CLI compares each row's shape, queue mode, and copy
+%% equality; the receiver's flat_size, heap_size and total_heap_size columns
+%% are per-engine observations (positive heap, total >= heap, and a large
+%% copied message costing more than a scalar one). The empty map is the one
+%% literal shape: OTP has no run-time empty map. Each shape is sent to a
+%% receiver in both queue modes, and a second copy sent after the receiver's
+%% first report (flat, heap, and total sizes) must compare equal to the first.
 -module(send_identity_message_sizes).
 -export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_scaling/0, send_copy_destinations/0, send_copy_self_alias/0, send_copy_traced_self/0, send_copy_self_gates/0, send_copy_self_gates_unconstrained/0, send_copy_global_fun_two_hops/0, fiber_alias_copy/1, fiber_alias_copy_oracle/0, send_copy_seq_boundaries/0]).
 
@@ -57,12 +57,12 @@ probe(Index, Mode, Shape) ->
     receive
         {first, Pid, Flat, Heap, Total} ->
             Pid ! {msg2, Shape},
-            receive
-                {second, Pid, Equal} ->
-                    {Index, Mode, Flat, Heap, Total, Equal}
-            after 5000 ->
-                {Index, Mode, timeout}
-            end
+        receive
+            {second, Pid, Equal} ->
+                {Index, Mode, Flat, Heap, Total, Equal}
+        after 5000 ->
+            {Index, Mode, timeout}
+        end
     after 5000 ->
         {Index, Mode, timeout}
     end.

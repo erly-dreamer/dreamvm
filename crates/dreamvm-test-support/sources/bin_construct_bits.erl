@@ -1,8 +1,8 @@
 %% Differential fixture for bit-level binary construction.
 %%
 %% Each function constructs a partial-byte value and re-matches it into
-%% ordinary integers or tuples. This lets the oracle compare exact bits without
-%% needing partial-byte literal support in its term parser.
+%% ordinary integers or tuples, so the oracle compares exact bits through
+%% terms both engines print identically.
 %%
 %% This drives, on the CONSTRUCT side only:
 %%   * `bs_create_bin` with sub-byte integer segments summing to a non-byte
@@ -15,15 +15,15 @@
 %%   * the whole-byte control: a construction whose length is divisible by
 %%     eight must satisfy is_binary/1 (pad_to_byte + pad_is_binary).
 %%
-%% OTP source for the builder bit semantics this fixture exercises:
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1019 (erts_bs_put_integer;
+%% OTP source (paths relative to the OTP source root) for the builder bit semantics:
+%%   erts/emulator/beam/erl_bits.c:1019 (erts_bs_put_integer;
 %%     masks to num_bits, lays out MSB-first / byte-reversed for little)
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1271 (erts_bs_put_binary;
+%%   erts/emulator/beam/erl_bits.c:1271 (erts_bs_put_binary;
 %%     accepts any is_bitstring source, copies num_bits from its bit offset)
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1297
+%%   erts/emulator/beam/erl_bits.c:1297
 %%     (erts_bs_put_binary_all; `size % unit != 0` -> badarg, i.e. a sub-byte
 %%     source in a `/binary` (unit 8) segment)
-%%   ~/github/erlang/otp/erts/emulator/beam/emu/bs_instrs.tab (bs_create_bin)
+%%   erts/emulator/beam/emu/bs_instrs.tab (bs_create_bin)
 %%
 %% Each OTP comment records the result captured from the pinned toolchain.
 -module(bin_construct_bits).

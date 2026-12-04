@@ -69,7 +69,7 @@ run() ->
     Self = self(),
     Mod = ?MODULE,
     {
-        %% A static remote call stays in the calling process.
+        %% A static local call stays in the calling process.
         {static_call, target_self() =:= Self},
 
         %% apply/3 with run-time atoms is the dynamic-MFA shape a native

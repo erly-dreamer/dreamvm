@@ -11,12 +11,12 @@
 %% `erlc -S`); the legacy bs_init/bs_put family does not appear, so this
 %% fixture drives the single modern opcode end to end.
 %%
-%% OTP source citation for the opcode + segment semantics:
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1019
+%% OTP source citation (paths relative to the OTP source root):
+%%   erts/emulator/beam/erl_bits.c:1019
 %%     (erts_bs_put_integer -- sign/endianness/size/truncation)
-%%   ~/github/erlang/otp/lib/compiler/src/beam_ssa_codegen.erl:1908
+%%   lib/compiler/src/beam_ssa_codegen.erl:1908
 %%     (bs_args -- segment-list shape)
-%%   ~/github/erlang/otp/lib/compiler/src/beam_disasm.erl:1444
+%%   lib/compiler/src/beam_disasm.erl:1444
 %%     (resolve_bs_create_bin_list -- segment decode)
 %%
 %% Each exported function returns a binary the differential oracle compares

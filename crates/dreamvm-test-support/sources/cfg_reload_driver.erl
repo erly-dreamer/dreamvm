@@ -20,12 +20,12 @@
 %% Returns 'pass' when every step matches, or {fail, Step, Got}.
 %%
 %% OTP source citations:
-%%   ~/github/erlang/otp/lib/kernel/src/application_controller.erl
+%%   lib/kernel/src/application_controller.erl
 %%     handle_call(prep_config_change, ...) -> do_prep_config_change
 %%     handle_call({config_change, EnvBefore}, ...) -> do_config_change
 %%     do_config_diff/2 (lines 1860-1880)
 %%     do_config_change: {'EXIT',{undef,_}} -> ok  (line 1829)
-%%   ~/github/erlang/otp/lib/sasl/src/release_handler.erl:1166
+%%   lib/sasl/src/release_handler.erl:1166
 %%     eval_appup_script/4 -- canonical caller sequence:
 %%       EnvBefore = application_controller:prep_config_change(),
 %%       ... (update env) ...

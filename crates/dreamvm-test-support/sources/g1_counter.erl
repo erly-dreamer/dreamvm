@@ -5,7 +5,7 @@
 %%   - Criteria 1: gen_server starts, handles calls, terminates cleanly.
 %%
 %% OTP source citation:
-%%   ~/github/erlang/otp/lib/stdlib/src/gen_server.erl
+%%   lib/stdlib/src/gen_server.erl
 %%   Interface: init/1, handle_call/3, handle_cast/2, terminate/2.
 %%
 %% The callback module is intentionally minimal: no handle_info, no code_change.

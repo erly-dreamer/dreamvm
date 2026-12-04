@@ -4,7 +4,7 @@
 %% committed `otp/json.beam` C BEAM runs, then asserts byte/structural
 %% equality with the OTP 29.0.1 oracle.  The motivating surface (this lane):
 %%
-%%   * encode key ORDERING (small-map term order must match C BEAM),
+%%   * encode key ORDERING (fixture-row snapshots; map order is unspecified),
 %%   * float formatting (shortest-round-trip == ~p),
 %%   * string ESCAPING (quote/backslash/control/unicode),
 %%   * decode int-vs-float, surrogate pairs, whitespace tolerance,
@@ -74,14 +74,14 @@
 enc_map_order() ->
     iolist_to_binary(json:encode(#{c => 3, a => 1, b => 2})).
 
-%% Small-map BINARY-key ordering: flatmap binary keys sort by true TERM order,
-%% which is portable.  DREAM must match byte-for-byte.
+%% Small-map BINARY-key ordering: flatmap binary keys sorted by true term
+%% order in the snapshot on both engines; ordering itself is unspecified.
 %% OTP 29.0.1: <<"{\"a\":1,\"b\":2,\"c\":3}">>
 enc_map_order_bin() ->
     iolist_to_binary(json:encode(#{<<"c">> => 3, <<"a">> => 1, <<"b">> => 2})).
 
-%% Small-map INTEGER-key ordering: flatmap integer keys sort numerically (term
-%% order), portable.  json stringifies the keys.  DREAM must match.
+%% Small-map INTEGER-key ordering: both snapshots sort numerically (term
+%% order).  json stringifies the keys; ordering itself is unspecified.
 %% OTP 29.0.1: <<"{\"1\":10,\"2\":20,\"3\":30}">>
 enc_map_order_int() ->
     iolist_to_binary(json:encode(#{3 => 30, 1 => 10, 2 => 20})).
@@ -155,13 +155,13 @@ dec_obj_nested_val() ->
     M = json:decode(<<"{\"a\":1,\"b\":[2,3]}">>),
     maps:get(<<"b">>, M).
 
-%% 1.5e3 decodes to the float 1500.0 (is_float true).  OTP 29.0.1: true
+%% 1.5e3 decodes to the float 1500.0 exactly.  OTP 29.0.1: true
 dec_float() ->
-    is_float(json:decode(<<"1.5e3">>)).
+    1500.0 =:= json:decode(<<"1.5e3">>).
 
-%% 42 decodes to the integer 42 (is_integer true).  OTP 29.0.1: true
+%% 42 decodes to the integer 42 exactly.  OTP 29.0.1: true
 dec_int() ->
-    is_integer(json:decode(<<"42">>)).
+    42 =:= json:decode(<<"42">>).
 
 %% "-0.0" decodes to the FLOAT -0.0, not integer 0.  OTP 29.0.1: true
 dec_neg_zero_is_float() ->

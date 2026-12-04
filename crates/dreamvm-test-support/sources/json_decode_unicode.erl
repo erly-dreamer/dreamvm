@@ -22,8 +22,8 @@
 %%   lib/stdlib/src/json.erl  decode_value/3, escape_string/3,
 %%   hex_to_int/4, utf8t/utf8s lookup tables
 %%
-%% This fixture is the committed proof that closes the bit-binary arc's
-%% sole residual (backlog: "json:decode non-ASCII differential").
+%% Coverage: escape-sequence decode (hex_to_int/4 + /utf8 construct), raw
+%% multi-byte UTF-8 input, 2/3/4-byte round trips, and a map-valued decode row.
 
 -module(json_decode_unicode).
 

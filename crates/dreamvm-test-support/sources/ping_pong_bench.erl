@@ -9,7 +9,7 @@
 %% `FinalCount` equals N on success (one increment per round-trip).
 %%
 %% OTP citation:
-%%   gen_server:call/2 in ~/github/erlang/otp/lib/stdlib/src/gen_server.erl
+%%   gen_server:call/2 in lib/stdlib/src/gen_server.erl
 -module(ping_pong_bench).
 -export([run/1]).
 

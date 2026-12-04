@@ -10,10 +10,10 @@
 %%
 %% `is_bitstring` on a known-bitstring value is constant-folded to `true` by
 %% OTP 29 erlc (the compiler's type system knows the tail is a bitstring), so
-%% we drive it on the byte-aligned input Bin via a {bif, is_bitstring, ...}
-%% opcode -- the opcode path that DREAM's guard dispatcher must handle. The BIF
-%% path (when called via `apply/3` or with a statically-unknown type) is the
-%% `erlang:is_bitstring/1` BIF itself, which this fixture does not drive.
+%% the byte-aligned controls below admit their argument through an is_binary
+%% guard test and return constant `true`; the opaque tail_is_bitstring_3
+%% drives the runtime `erlang:is_bitstring/1` BIF through apply/3, whose
+%% results the pinned-oracle rows for this module pin.
 %%
 %% OTP source citations:
 %%   bit_size_1:  erts/emulator/beam/erl_bif_guard.c:354
@@ -110,13 +110,13 @@ whole_bit_size(Bin) when is_binary(Bin) -> erlang:bit_size(Bin).
 %% OTP 29.0.1: whole_byte_size(<<255>>) = 1
 whole_byte_size(Bin) when is_binary(Bin) -> erlang:byte_size(Bin).
 
-%% is_binary of a byte-aligned binary: true.
+%% is_binary of a byte-aligned binary: true (guard test + constant-`true` body).
 %% OTP 29.0.1: whole_is_binary(<<255>>) = true
 whole_is_binary(Bin) when is_binary(Bin) -> erlang:is_binary(Bin).
 
-%% is_bitstring of a byte-aligned binary: true.
-%% This drives the {bif, is_bitstring, ...} opcode path (the compiler emits
-%% it here because Bin's static type is plain binary, not a narrower
-%% bitstring type). Guards the DREAM dispatch/guards.rs is_bitstring arm.
+%% is_bitstring of a byte-aligned binary: true. The compiler admits Bin
+%% through an is_binary guard test and folds the body to constant `true`
+%% (Bin's static type is plain binary, so no runtime is_bitstring call
+%% survives); the runtime BIF path is driven by tail_is_bitstring_3 above.
 %% OTP 29.0.1: whole_is_bitstring(<<255>>) = true
 whole_is_bitstring(Bin) when is_binary(Bin) -> erlang:is_bitstring(Bin).

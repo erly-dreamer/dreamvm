@@ -12,13 +12,13 @@
 %%     ALSO binds a sub-byte tail: `bs_get_integer2` (unaligned), `bs_get_utf8`,
 %%     `bs_get_utf16`, `bs_get_float2`.
 %%
-%% OTP source for the match-buffer bit semantics this fixture exercises:
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.h:60  (struct erl_sub_bits;
+%% OTP source (paths relative to the OTP source root) for the match-buffer bit semantics:
+%%   erts/emulator/beam/erl_bits.h:60  (struct erl_sub_bits;
 %%     start/end bit offsets over a base)
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:81  (erts_bs_start_match_3)
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:401 (erts_bs_get_binary_2;
+%%   erts/emulator/beam/erl_bits.c:81  (erts_bs_start_match_3)
+%%   erts/emulator/beam/erl_bits.c:401 (erts_bs_get_binary_2;
 %%     builds a sub-bitstring referencing the same base)
-%%   ~/github/erlang/otp/erts/emulator/beam/emu/ops.tab:1102 (bs_match)
+%%   erts/emulator/beam/emu/ops.tab:1102 (bs_match)
 %%
 %% Each OTP comment records the result captured from the pinned toolchain.
 -module(bin_match_bits).

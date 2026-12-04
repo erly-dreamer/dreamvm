@@ -5,10 +5,10 @@
 %% byte-aligned binaries, which is the shape HTTP/header/proc_lib/logger
 %% parsing hits.
 %%
-%% OTP source citation for the opcode set this fixture drives:
-%%   ~/github/erlang/otp/erts/emulator/beam/emu/ops.tab:1102 (bs_match)
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:170 (get_integer_2)
-%%   ~/github/erlang/otp/lib/compiler/src/beam_disasm.erl:1462
+%% OTP source citation (paths relative to the OTP source root):
+%%   erts/emulator/beam/emu/ops.tab:1102 (bs_match)
+%%   erts/emulator/beam/erl_bits.c:170 (get_integer_2)
+%%   lib/compiler/src/beam_disasm.erl:1462
 %%     (resolve_bs_match_commands)
 %%
 %% Each exported function returns a term the differential oracle can compare

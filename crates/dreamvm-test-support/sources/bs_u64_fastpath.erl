@@ -1,13 +1,13 @@
-%% Integer bit-field fixture: bs_get_integer2 / bs_put_integer swept across the
-%% whole 1..64-bit fast-path range plus representative arbitrary-precision
+%% Integer bit-field fixture: bs_get_integer2 / bs_put_integer over 24 sampled
+%% widths spanning the 1..64-bit fast-path range plus arbitrary-precision
 %% widths, at aligned and byte-straddling offsets, signed and unsigned, big-
-%% and little-endian.
+%% and little-endian; the shifted ordinary set omits signed LE (extract_wide has it).
 %%
 %% DREAM's <=64-bit integer field extract/construct takes a u64-register fast
 %% path (`dreamvm-core-heap` bit-syntax matching and construction) instead of
 %% the arbitrary-precision BigInt accumulator. This
 %% fixture drives that path through the interpreter and returns integer-valued
-%% results the differential oracle pins against live OTP 29.0.1 -- the existing
+%% results the differential oracle pins against the pinned OTP. The existing
 %% bin_match / bin_construct fixtures only reach 16-bit widths, so this covers
 %% the 24/32/48/56/63/64-bit widths and the unsigned-64 bignum boundary the
 %% fast path adds.
@@ -16,9 +16,9 @@
 %% no sub-byte bitstring escapes to the oracle (construction results are proven
 %% by re-extraction and bit_size, not by returning a raw bitstring).
 %%
-%% OTP source for the opcodes this drives:
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:170  (get_integer_2)
-%%   ~/github/erlang/otp/erts/emulator/beam/erl_bits.c:1019 (bs_put_integer)
+%% OTP source (paths relative to the OTP source root) for the opcodes this drives:
+%%   erts/emulator/beam/erl_bits.c:170  (get_integer_2)
+%%   erts/emulator/beam/erl_bits.c:1019 (bs_put_integer)
 -module(bs_u64_fastpath).
 
 -export([extract/0, extract_wide/0, construct/0]).
@@ -36,8 +36,8 @@ subject() ->
 widths() ->
     [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 48, 56, 63, 64].
 
-%% For each width, extract unsigned/signed x big/little at bit offset 0
-%% (aligned) and after a 3-bit leading field (byte-straddling).
+%% For each width, extract unsigned/signed x big/little aligned and after a
+%% 3-bit leading field; the shifted set omits signed little-endian.
 extract() ->
     Subj = subject(),
     [extract_one(W, Subj) || W <- widths()].

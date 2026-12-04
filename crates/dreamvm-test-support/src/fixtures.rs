@@ -197,8 +197,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // native coverage: `executable_line` opcode markers). Regenerate it with
     // `fixtures/cover_gen/gen_cover_fixtures.escript`, not plain `erlc`.
     "cover_compiled",
-    // Same module compiled with `+beam_debug_info` (`debug_line` opcode markers
-    // for the line-level debugger). Companion to cover_compiled; same generator.
+    // The debug-info sibling compiled with `+beam_debug_info` (`debug_line`
+    // opcode markers for the line-level debugger). Equivalent authored bodies
+    // to cover_compiled but a distinct module identity (`debug_line_target`),
+    // same generator (see fixtures/cover_gen/gen_cover_fixtures.escript).
     "debug_line_compiled",
     // `erl_debugger` attach / breakpoint-hit / suspend / resume differential
     // fixture (OTP 28+ process debugger). Source: sources/erl_debugger_attach_test.erl.
@@ -383,7 +385,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // on_load execution fixtures.
     "on_load_ok",
     "on_load_fail",
-    // BigInt ETF-literal loader coverage.
+    // Byte-aligned binary match consumers.
     "bin_match",
     // Sub-byte BitBinary match tails.
     "bin_match_bits",
@@ -391,9 +393,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "binary_match_admission",
     // Bit-syntax sweep: float-segment match rejects NaN / +/-inf.
     "bs_float_match",
-    // Dynamic standalone match-side field-size classification.
-    // Standalone match-side field-size classification.
-    // The hand-assembled fixture retains bs_get_binary2, bs_get_integer2,
+    // Match-side field-size classification. The hand-assembled fixture retains
+    // bs_get_binary2, bs_get_integer2,
     // bs_get_float2, and bs_skip_bits2 so the pinned OTP oracle reaches
     // BS_GET_FIELD_SIZE for dynamic runtime operands.
     "bs_match_field_size",
@@ -420,6 +421,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "maps_iterator_fun",
     // bs_init_writable + private_append fast path.
     "writable_binary",
+    // BigInt loader coverage: bignum_literal forces compound LitT ETF
+    // entries; bignum_inline exercises inlined wide-integer operands.
     "bignum_literal",
     "bignum_inline",
     // Arithmetic coverage: bignum promotion + bignum-to-bignum, floats.
