@@ -17,7 +17,7 @@
 %%   4. Applies the entry function with the parsed args.
 %%   5. Emits one output line:
 %%
-%%        <description>\t<result_string>
+%%        <description>\tok:<result term, printed with ~w on one line>
 %%
 %%      or
 %%
@@ -121,7 +121,13 @@ handle_block(TmpDir, Desc, FunSpec, ArgsStr, Lines) ->
                                 {module, ModName} ->
                                     try
                                         Result = apply(ModName, FunName, Args),
-                                        io:format("~s\t~p~n", [Desc, Result])
+                                        %% ~w renders any term on ONE line, so
+                                        %% a consumer that reads one line per
+                                        %% block always sees the whole value
+                                        %% (~p would wrap long lists and let
+                                        %% two different values share a first
+                                        %% line).
+                                        io:format("~s\tok:~w~n", [Desc, Result])
                                     catch
                                         Class:Reason ->
                                             io:format("~s\terror:~p:~p~n", [Desc, Class, Reason])

@@ -8,9 +8,9 @@
 //
 // The probe is at `crates/xtask/oracles/erl-rewrite/probe.erl`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use erly_beam::{DebugInfo, ParsedBeam};
 use erly_symbols::Atom;
@@ -234,27 +234,36 @@ fn run_realfixture_with(
     let original_result = probe_call(original_source, entry_fn, arity, args, "original");
     let rewritten_result = probe_call(&rewritten_source, entry_fn, arity, args, "rewritten");
 
-    // The fixtures all call total functions with valid arguments, so both
-    // legs must produce actual return values. A payload the probe labels
-    // as an error (compile failure, load failure, call exception, or
-    // arg-parse failure) must fail the leg outright: matching error
-    // strings are not return parity, or two identically-broken legs
-    // would pass.
-    for (label, payload) in [
-        ("original", &original_result),
-        ("rewritten", &rewritten_result),
-    ] {
-        assert!(
-            !payload.starts_with("error:") && !payload.starts_with("load_error:"),
-            "{label} leg of {entry_fn}/{arity} failed instead of returning: {payload}"
-        );
-    }
+    let original_value = require_return_row(&original_result, "original", entry_fn, arity);
+    let rewritten_value = require_return_row(&rewritten_result, "rewritten", entry_fn, arity);
 
     assert_eq!(
-        original_result, rewritten_result,
-        "return values must match:\n  original:  {original_result}\n  rewritten: {rewritten_result}"
+        original_value, rewritten_value,
+        "return values must match:\n  original:  {original_value}\n  rewritten: {rewritten_value}"
     );
 }
+
+/// Require a probe row that reports an actual return (`ok:<term>`).
+///
+/// The fixtures all call total functions with valid arguments, so both
+/// legs must produce return rows. An `error:` row (compile failure, load
+/// failure, or call exception), a `load_error:` row, or any other
+/// non-return payload fails the leg outright: matching error strings are
+/// not return parity, or two identically-broken legs would pass. Returns
+/// the carried term text.
+fn require_return_row<'a>(payload: &'a str, label: &str, entry_fn: &str, arity: u32) -> &'a str {
+    assert!(
+        payload.starts_with("ok:"),
+        "{label} leg of {entry_fn}/{arity} did not return a value: {payload}"
+    );
+    &payload["ok:".len()..]
+}
+
+/// Wall-clock bound for one escript probe run. A healthy run compiles and
+/// calls the fixture in well under a second; the bound exists so a wedged
+/// probe is killed with a leg-specific diagnostic instead of running to
+/// nextest's process-group termination.
+const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// A fresh scratch directory to hand the probe as `TMPDIR`; the probe must
 /// leave it empty on exit.
@@ -266,23 +275,20 @@ fn scratch_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// Run the probe over raw stdin text with its scratch root under `tmp`.
-fn run_probe(input: &str, tmp: &Path) -> std::process::Output {
-    let mut child = otp_command("escript")
+/// Run the probe over raw stdin text with its scratch root under `tmp`,
+/// bounded by the workspace process-group waiter.
+fn run_probe(input: &str, tmp: &Path) -> dreamvm_test_toolchain::Run {
+    let mut command = otp_command("escript");
+    command
         .arg(probe_path())
         .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn escript (is it on PATH?)");
-    child
-        .stdin
-        .take()
-        .expect("probe stdin")
-        .write_all(input.as_bytes())
-        .expect("write probe stdin");
-    child.wait_with_output().expect("probe did not finish")
+        .stderr(Stdio::piped());
+    let mut child =
+        dreamvm_test_toolchain::spawn_bounded_with_input(&mut command, input.as_bytes());
+    child.close_stdin();
+    child.wait(PROBE_DEADLINE)
 }
 
 fn assert_scratch_empty(tmp: &Path, label: &str) {
@@ -310,20 +316,15 @@ fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) 
     );
     assert_scratch_empty(&tmp, "probe_call");
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        panic!("probe exited non-zero: {stderr}");
+        panic!("probe exited non-zero: {}", output.stderr);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Output line: "<desc>\t<result>"
+    let stdout = &output.stdout;
+    // Output line: "<desc>\tok:<term with ~w>"
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix(desc)
             && let Some(result) = rest.strip_prefix('\t')
         {
-            assert!(
-                !result.starts_with("load_error:"),
-                "`{desc}` did not load: {result}"
-            );
             return result.to_owned();
         }
     }
@@ -354,7 +355,7 @@ fn probe_rejects_malformed_streams() {
     ] {
         let tmp = scratch_dir("malformed");
         let output = run_probe(&input, &tmp);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = &output.stderr;
         assert!(!output.status.success(), "{label}: probe accepted it");
         assert!(stderr.contains("probe framing error"), "{label}: {stderr}");
         assert!(stderr.contains(expected), "{label}: {stderr}");
@@ -377,13 +378,80 @@ fn probe_rows_survive_bad_blocks() {
     );
     let tmp = scratch_dir("rows");
     let output = run_probe(&input, &tmp);
-    assert!(output.status.success(), "{:?}", output);
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", output.stderr);
+    let stdout = &output.stdout;
     // OTP also logs the failed on_load callback to stdout; result rows have a tab.
     let rows: Vec<&str> = stdout.lines().filter(|line| line.contains('\t')).collect();
     assert_eq!(rows.len(), 3, "{stdout}");
     assert_eq!(rows[0], "empty\terror:parse_args:empty args term");
     assert!(rows[1].starts_with("unloadable\tload_error:"), "{stdout}");
-    assert_eq!(rows[2], "valid\t1");
+    assert_eq!(rows[2], "valid\tok:1");
     assert_scratch_empty(&tmp, "normal exit");
+}
+
+/// Two different long returns must produce distinct rows: `~w` renders a
+/// term on one line, so a consumer that reads one line per block compares
+/// the whole value. The pre-`~w` probe printed with `~p`, whose wrapped
+/// first line is identical for `lists:seq(1, 80) ++ [81]` and the same
+/// list ending in `99`.
+#[test]
+fn probe_rows_distinguish_long_returns() {
+    if !escript_available() {
+        return;
+    }
+    let long_list =
+        |last: u32| format!("-module(m).\n-export([f/0]).\nf() -> lists:seq(1, 80) ++ [{last}].\n");
+    let first = probe_call(&long_list(81), "f", 0, "[]", "original");
+    let second = probe_call(&long_list(99), "f", 0, "[]", "rewritten");
+    assert!(
+        first.starts_with("ok:") && second.starts_with("ok:"),
+        "both legs must return: {first} | {second}"
+    );
+    assert_ne!(
+        first, second,
+        "two different 81-element returns must not share one row"
+    );
+    // The full values are present on the row, not just their first
+    // wrapped fragment.
+    assert!(
+        first.ends_with(",81]"),
+        "row must carry the whole value: {first}"
+    );
+    assert!(
+        second.ends_with(",99]"),
+        "row must carry the whole value: {second}"
+    );
+}
+
+/// An error row names its class and reason and is not shaped like a
+/// return row, so the parity check's `ok:` requirement rejects it even
+/// when both legs fail identically.
+#[test]
+fn probe_error_rows_are_not_return_parity() {
+    if !escript_available() {
+        return;
+    }
+    let boom = "-module(m).\n-export([f/0]).\nf() -> erlang:error(intentional).\n";
+    let original = probe_call(boom, "f", 0, "[]", "original");
+    let rewritten = probe_call(boom, "f", 0, "[]", "rewritten");
+    // Identical failing legs produce identical error rows; the rows must
+    // still be rejected as non-returns.
+    assert_eq!(original, rewritten, "identical failures produce equal rows");
+    for payload in [&original, &rewritten] {
+        assert!(
+            !payload.starts_with("ok:"),
+            "an exception is not a return row: {payload}"
+        );
+        assert!(
+            payload.starts_with("error:error:intentional"),
+            "the row must name the raised exception: {payload}"
+        );
+        let rejected = std::panic::catch_unwind(|| {
+            require_return_row(payload, "original", "f", 0);
+        });
+        assert!(
+            rejected.is_err(),
+            "require_return_row must reject an error row: {payload}"
+        );
+    }
 }

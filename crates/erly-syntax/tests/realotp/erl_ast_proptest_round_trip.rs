@@ -44,10 +44,9 @@
 //     controlled sub-strategy to avoid generating Terms that OTP's
 //     compiler rejects as type errors.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::common;
 
@@ -523,75 +522,39 @@ fn probe_path() -> PathBuf {
 /// running to nextest's process-group termination.
 const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Wait for `child` with a local deadline, killing it and panicking with
-/// the bound when it expires.
-///
-/// stdout/stderr drain on background threads so a chatty probe cannot
-/// wedge on pipe backpressure while the deadline polls for exit.
-fn wait_bounded(mut child: std::process::Child, deadline: Duration) -> std::process::Output {
-    let started = Instant::now();
-    fn drain<R: std::io::Read + Send + 'static>(
-        pipe: Option<R>,
-    ) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            }
-            buf
-        })
-    }
-    let stdout_buf = drain(child.stdout.take());
-    let stderr_buf = drain(child.stderr.take());
-
-    loop {
-        match child.try_wait().expect("probe waitstate failed") {
-            Some(status) => {
-                let stdout = stdout_buf.join().unwrap_or_default();
-                let stderr = stderr_buf.join().unwrap_or_default();
-                return std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                };
-            }
-            None if started.elapsed() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("escript probe did not finish within {deadline:?}; killed it");
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
 // Send a batch of (description, source) pairs to one escript run.
 // Returns a Vec<(description, Result<etf_bytes, error_message>)>.
 fn probe_batch(pairs: &[(String, String)]) -> Vec<(String, Result<Vec<u8>, String>)> {
     let probe = probe_path();
-    let mut child = common::otp_command("escript")
+    let mut input = String::new();
+    for (desc, source) in pairs {
+        input.push_str(desc);
+        input.push('\n');
+        input.push_str(source);
+        input.push('\n');
+        input.push_str("===END===\n");
+    }
+
+    let mut command = common::otp_command("escript");
+    command
         .arg(&probe)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to spawn escript");
-
-    {
-        let stdin = child.stdin.as_mut().expect("failed to open probe stdin");
-        for (desc, source) in pairs {
-            write!(stdin, "{desc}\n{source}\n===END===\n").expect("write to probe stdin");
-        }
-    }
-    drop(child.stdin.take());
-
-    let output = wait_bounded(child, PROBE_DEADLINE);
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        panic!("escript probe exited non-zero: {stderr}");
+        .stderr(Stdio::piped());
+    let mut child =
+        dreamvm_test_toolchain::spawn_bounded_with_input(&mut command, input.as_bytes());
+    child.close_stdin();
+    let run = child.wait(PROBE_DEADLINE);
+    assert!(
+        !run.timed_out,
+        "escript probe outlived {PROBE_DEADLINE:?} and was killed:\n{}",
+        run.stderr
+    );
+    if !run.status.success() {
+        panic!("escript probe exited non-zero: {}", run.stderr);
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = &run.stdout;
     let mut results = Vec::with_capacity(pairs.len());
 
     for (desc, _) in pairs {
