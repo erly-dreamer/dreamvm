@@ -321,14 +321,48 @@ fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) 
 
     let stdout = &output.stdout;
     // Output line: "<desc>\tok:<term with ~w>"
-    for line in stdout.lines() {
+    find_row(stdout, desc)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            panic!("probe output did not contain a complete row for `{desc}`:\n{stdout}")
+        })
+}
+
+/// Scan newline-terminated rows for `<desc>\t<payload>`.
+///
+/// A row must be newline-terminated: the bounded runner retains at most
+/// 16 MiB per stream, and an over-long row loses its tail and its
+/// terminator together, so an unterminated matching fragment is a
+/// truncated row that must not be compared as a value.
+fn find_row<'a>(stdout: &'a str, desc: &str) -> Option<&'a str> {
+    for terminated in stdout.split_inclusive('\n') {
+        let Some(line) = terminated.strip_suffix('\n') else {
+            continue;
+        };
         if let Some(rest) = line.strip_prefix(desc)
-            && let Some(result) = rest.strip_prefix('\t')
+            && let Some(payload) = rest.strip_prefix('\t')
         {
-            return result.to_owned();
+            return Some(payload);
         }
     }
-    panic!("probe output did not contain expected description `{desc}`:\n{stdout}");
+    None
+}
+
+#[cfg(test)]
+mod find_row_tests {
+    use super::find_row;
+
+    #[test]
+    fn complete_rows_are_matched_and_truncated_rows_are_rejected() {
+        let complete = "noise\noriginal\tok:[1,2,3]\nrewritten\tok:[1,2,3]\n";
+        assert_eq!(find_row(complete, "original"), Some("ok:[1,2,3]"));
+        assert_eq!(find_row(complete, "rewritten"), Some("ok:[1,2,3]"));
+        assert_eq!(find_row(complete, "absent"), None);
+        // An over-long row loses its terminator with its tail; the scan
+        // must not hand the fragment back as a comparable row.
+        let truncated = "original\tok:[1,2,3";
+        assert_eq!(find_row(truncated, "original"), None);
+    }
 }
 
 const VALID_SOURCE: &str = "-module(m).\n-export([f/0]).\nf() -> 1.\n";

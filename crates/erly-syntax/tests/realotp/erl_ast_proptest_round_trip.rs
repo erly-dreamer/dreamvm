@@ -558,9 +558,16 @@ fn probe_batch(pairs: &[(String, String)]) -> Vec<(String, Result<Vec<u8>, Strin
     let mut results = Vec::with_capacity(pairs.len());
 
     for (desc, _) in pairs {
-        // Find the line starting with this description.
+        // Find the newline-terminated line starting with this description.
+        // A row must be newline-terminated: the bounded runner retains at
+        // most 16 MiB per stream, and an over-long row loses its tail and
+        // its terminator together, so an unterminated matching fragment is
+        // a truncated row, not a result.
         let mut found = false;
-        for line in stdout.lines() {
+        for terminated in stdout.split_inclusive('\n') {
+            let Some(line) = terminated.strip_suffix('\n') else {
+                continue;
+            };
             if let Some(rest) = line.strip_prefix(desc.as_str())
                 && let Some(tab_rest) = rest.strip_prefix('\t')
             {
@@ -575,7 +582,7 @@ fn probe_batch(pairs: &[(String, String)]) -> Vec<(String, Result<Vec<u8>, Strin
             }
         }
         if !found {
-            panic!("probe output missing entry for description `{desc}`:\n{stdout}");
+            panic!("probe output missing a complete row for description `{desc}`:\n{stdout}");
         }
     }
 
