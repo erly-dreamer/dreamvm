@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -55,8 +55,7 @@ churn(N) -> [N | churn(N - 1)].
 "#;
 
 fn scratch() -> PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("dreamvm_coop_outbox_gc_{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("dreamvm_coop_outbox_gc_{}", std::process::id()));
     std::fs::create_dir_all(&path).unwrap();
     path
 }
@@ -137,5 +136,3 @@ fn pending_cooperative_send_survives_gc_inside_its_own_turn() {
         "the drained payload must still equal the 40-cell list the sender sent"
     );
 }
-
-
