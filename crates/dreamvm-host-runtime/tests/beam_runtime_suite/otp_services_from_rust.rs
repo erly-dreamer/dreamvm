@@ -103,7 +103,10 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
     let (module, beam_matches, file_name, opened, formatted, closed, read, contents, abs) =
         rx.recv_timeout(TIMEOUT).expect("Rust process reports");
     assert_eq!(module, atom("lists"));
-    assert!(beam_matches, "code_server returns stdlib's actual lists.beam bytes");
+    assert!(
+        beam_matches,
+        "code_server returns stdlib's actual lists.beam bytes"
+    );
     assert_eq!(
         file_name,
         lists_beam.to_string_lossy(),

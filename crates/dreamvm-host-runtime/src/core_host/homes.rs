@@ -10172,9 +10172,12 @@ mod stopped_eval_tests {
         let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("native VM boots");
         let node = vm.node().clone();
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-        let result = node
-            .core()
-            .eval_beam_blocking::<OwnedTerm, OwnedTerm>("erlang", "node", &[], Duration::from_secs(1));
+        let result = node.core().eval_beam_blocking::<OwnedTerm, OwnedTerm>(
+            "erlang",
+            "node",
+            &[],
+            Duration::from_secs(1),
+        );
         assert!(
             matches!(result, Err(EvalError::VmStopped)),
             "a stopped VM must answer VmStopped, got {result:?}"

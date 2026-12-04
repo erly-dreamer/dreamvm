@@ -32,9 +32,7 @@ use dreamvm_host_runtime::grain_host::{
 };
 use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandboxBuilder};
 use dreamvm_nif::core_codec::OwnedTerm;
-use dreamvm_test_toolchain::{
-    ElixirInstallation, OtpInstallation, output_bounded,
-};
+use dreamvm_test_toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -80,12 +78,7 @@ fn compile_erl_batch(dir: &Path, sources: &[(&str, &str)]) -> PathBuf {
     ebin
 }
 
-fn compile_elixir_file(
-    dir: &Path,
-    ebin: &Path,
-    name: &str,
-    src: &str,
-) -> ElixirInstallation {
+fn compile_elixir_file(dir: &Path, ebin: &Path, name: &str, src: &str) -> ElixirInstallation {
     let elixir = match ElixirInstallation::discover() {
         Ok(inst) => inst,
         Err(err) => panic!("pinned Elixir installation required: {err}"),
@@ -372,7 +365,6 @@ run_base() ->
             ("core_grain_driver", driver_erl),
         ],
     );
-
 
     // 1. Verify `ScriptSandbox` (`SandboxSurface::PureScript`) strictly rejects `dreamvm_grain`!
     let probe_beam = fs::read(ebin.join("sandbox_grain_probe.beam")).expect("read probe beam");
