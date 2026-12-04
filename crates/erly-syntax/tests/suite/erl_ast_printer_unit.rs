@@ -391,6 +391,42 @@ fn print_type_alias_no_params() {
 }
 
 #[test]
+fn print_union_annotated_member_is_grouped() {
+    // `'::'` binds tighter than `|` on re-parse, so an annotated union
+    // member must carry its own parentheses: `1 | (V :: 2) | 3` re-parses
+    // as three union members, while the flat `1 | V :: 2 | 3` re-parses
+    // as two with `2 | 3` inside the annotation.
+    let form = Form::Type {
+        kind: TypeKind::Type,
+        name: a("u"),
+        params: vec![],
+        body: TypeExpr::Union {
+            variants: vec![
+                TypeExpr::Integer {
+                    value: 1,
+                    anno: anno(),
+                },
+                TypeExpr::Annotated {
+                    name: a("V"),
+                    body: Box::new(TypeExpr::Integer {
+                        value: 2,
+                        anno: anno(),
+                    }),
+                    anno: anno(),
+                },
+                TypeExpr::Integer {
+                    value: 3,
+                    anno: anno(),
+                },
+            ],
+            anno: anno(),
+        },
+        anno: anno(),
+    };
+    assert_eq!(print_form(&form), "-type u() :: 1 | (V :: 2) | 3.\n");
+}
+
+#[test]
 fn print_type_alias_with_params() {
     let form = Form::Type {
         kind: TypeKind::Type,

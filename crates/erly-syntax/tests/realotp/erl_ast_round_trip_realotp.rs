@@ -36,12 +36,13 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::str::FromStr;
 
 use super::common;
 
 use erly_beam::{DebugInfo, ParsedBeam};
 use erly_etf::decode_with_prefix;
-use erly_syntax::erl_ast::{Module, for_equivalence, parse_forms, print_module};
+use erly_syntax::erl_ast::{Form, Module, for_equivalence, parse_forms, print_module};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -134,6 +135,113 @@ fn long_list_round_trips() {
         .expect("spawn round-trip thread")
         .join()
         .expect("long_list round trip");
+}
+
+/// An annotated member inside a union must keep its own grouping in the
+/// printed text: `'::'` binds tighter than `|`, so the flat
+/// `1 | V :: 2 | 3` re-parses as two members with `2 | 3` inside the
+/// annotation, while the grouped `1 | (V :: 2) | 3` re-parses as the
+/// three members the AST carried.
+#[test]
+fn union_annotated_member_round_trips_as_its_own_member() {
+    use erly_symbols::Atom;
+    use erly_syntax::erl_ast::{Anno, TypeExpr, TypeKind};
+
+    if !escript_available() {
+        return;
+    }
+
+    let mod_name: Atom = "union_ann_round_trip".parse().expect("valid atom");
+    let annotated = TypeExpr::Annotated {
+        name: Atom::from_str("V").expect("valid atom"),
+        body: Box::new(TypeExpr::Integer {
+            value: 2,
+            anno: Anno::default(),
+        }),
+        anno: Anno::default(),
+    };
+    let module = Module {
+        name: mod_name.clone(),
+        forms: vec![
+            Form::Module {
+                name: mod_name,
+                anno: Anno::default(),
+            },
+            Form::Type {
+                kind: TypeKind::Type,
+                name: Atom::from_str("u").expect("valid atom"),
+                params: vec![],
+                body: TypeExpr::Union {
+                    variants: vec![
+                        TypeExpr::Integer {
+                            value: 1,
+                            anno: Anno::default(),
+                        },
+                        annotated,
+                        TypeExpr::Integer {
+                            value: 3,
+                            anno: Anno::default(),
+                        },
+                    ],
+                    anno: Anno::default(),
+                },
+                anno: Anno::default(),
+            },
+        ],
+    };
+
+    let source = print_module(&module);
+    assert!(
+        source.contains("1 | (V :: 2) | 3"),
+        "annotated union member must be grouped; printed:\n{source}"
+    );
+
+    let (status, etf_hex) = probe_round_trip(&source, "union_ann_round_trip");
+    assert_eq!(
+        status, "ok",
+        "round-trip compilation failed:\n{status}\n\nPrinted source:\n{source}"
+    );
+
+    let forms_term =
+        decode_with_prefix(&hex_decode(&etf_hex)).expect("probe ETF decodes as a term");
+    let recompiled = parse_forms(forms_term).expect("recompiled abstract_code parses");
+
+    let recompiled_body = recompiled
+        .forms
+        .iter()
+        .find_map(|form| match form {
+            Form::Type { name, body, .. } if name.as_str() == "u" => Some(body),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("-type u absent from recompiled module:\n{source}"));
+
+    let TypeExpr::Union { variants, .. } = recompiled_body else {
+        panic!("expected a union body after the round trip, got {recompiled_body:?}");
+    };
+    assert_eq!(
+        variants.len(),
+        3,
+        "the three union members must survive the round trip; got {variants:?}"
+    );
+    assert!(
+        matches!(&variants[0], TypeExpr::Integer { value: 1, .. }),
+        "first member must stay the bare integer 1; got {:?}",
+        variants[0]
+    );
+    assert!(
+        matches!(
+            &variants[1],
+            TypeExpr::Annotated { body, .. }
+                if matches!(body.as_ref(), TypeExpr::Integer { value: 2, .. })
+        ),
+        "second member must stay the annotation `V :: 2`, not a union; got {:?}",
+        variants[1]
+    );
+    assert!(
+        matches!(&variants[2], TypeExpr::Integer { value: 3, .. }),
+        "third member must stay the bare integer 3; got {:?}",
+        variants[2]
+    );
 }
 
 /// Float literals the printer has to render so `erl_scan` reads them

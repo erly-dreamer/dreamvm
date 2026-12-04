@@ -1301,10 +1301,11 @@ impl Printer {
                 print_bigint(self, value);
             }
             TypeExpr::Char { value, .. } => {
-                // Print as the decimal integer value -- DREAM's own printer
-                // policy (not `erl_pp`, which prints `$A`-style literals);
-                // the equivalence relation equates Char{97} to Integer{97}
-                // because this print -> re-parse cycle yields Integer.
+                // Print as the decimal integer value. That is DREAM's own
+                // printer policy (not `erl_pp`, which prints `$A`-style
+                // literals); the equivalence relation equates Char{97} to
+                // Integer{97} because this print -> re-parse cycle yields
+                // Integer.
                 self.push_display(value);
             }
             TypeExpr::Range { low, high, .. } => {
@@ -1326,7 +1327,20 @@ impl Printer {
                     if i > 0 {
                         self.push(" | ");
                     }
-                    self.print_type_expr(v);
+                    // An annotated member needs its own grouping: `'::'`
+                    // binds tighter than `|` on re-parse (erl_parse.yrl
+                    // precedence), so a bare `V :: T` member would absorb
+                    // the neighbouring members into its annotated body.
+                    // `1 | (V :: 2) | 3` re-parses as three union members;
+                    // `1 | V :: 2 | 3` re-parses as two, with `2 | 3`
+                    // inside the annotation.
+                    if matches!(v, TypeExpr::Annotated { .. }) {
+                        self.push_char('(');
+                        self.print_type_expr(v);
+                        self.push_char(')');
+                    } else {
+                        self.print_type_expr(v);
+                    }
                 }
             }
             TypeExpr::Annotated { name, body, .. } => {
