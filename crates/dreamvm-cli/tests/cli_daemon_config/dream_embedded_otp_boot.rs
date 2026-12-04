@@ -21,10 +21,13 @@
 //! ## `#[ignore]`
 //!
 //! Like the sibling `dream_erl_smoke` acceptance tests, this spawns the real
-//! daemon binary and is gated behind `--ignored` / `just acceptance` so it does
-//! not flake under parallel `cargo test` load. It additionally requires the
-//! binary to have been built with the `embedded-otp` feature; when that feature
-//! is off the test skips cleanly (the embed is absent by design).
+//! daemon binary and is gated behind `--ignored` so it does not flake under
+//! parallel `cargo test` load. Unlike `dream_erl_smoke` it is not part of the
+//! `just acceptance` suite; run it with
+//! `cargo test -p dreamvm-cli --test cli_daemon_config -- --ignored`. It
+//! additionally requires the binary to have been built with the
+//! `embedded-otp` feature; when that feature is off the test skips cleanly
+//! (the embed is absent by design).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -69,7 +72,7 @@ fn binary_has_embedded_otp(combined: &str, status: &std::process::ExitStatus) ->
 }
 
 #[test]
-#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -p dreamvm-cli --test cli_daemon_config -- --ignored`"]
 fn embedded_otp_boots_with_no_disk_otp() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
@@ -136,7 +139,7 @@ fn loaded_modules(log: &std::path::Path) -> Vec<String> {
 /// The stock executable's production raw-archive path boots cleanly and records
 /// each module it prepares under `dreamvm_code_server::load`.
 #[test]
-#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -p dreamvm-cli --test cli_daemon_config -- --ignored`"]
 fn embedded_raw_archive_boot_records_module_loads() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
@@ -189,7 +192,7 @@ fn skip_if_no_embedded_otp(bin: &std::path::Path) -> bool {
 /// served from the in-memory blob. RED before include/ was packed (the record
 /// was undefined); GREEN after.
 #[test]
-#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -p dreamvm-cli --test cli_daemon_config -- --ignored`"]
 fn embedded_erlc_resolves_include_lib() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
@@ -238,7 +241,7 @@ fn embedded_erlc_resolves_include_lib() {
 /// it reads back -- proving `priv/` data is served from the embedded set. RED
 /// before priv/ was packed (enoent); GREEN after.
 #[test]
-#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -p dreamvm-cli --test cli_daemon_config -- --ignored`"]
 fn embedded_priv_dir_file_reads_back() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
@@ -286,7 +289,7 @@ fn embedded_priv_dir_file_reads_back() {
 /// observable cost was that `ct:run_test/1` could not run at all on a
 /// self-contained executable.
 #[test]
-#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "daemon-spawn; requires the embedded-otp feature; run via `cargo test -p dreamvm-cli --test cli_daemon_config -- --ignored`"]
 fn embedded_priv_file_copies_out_by_filename() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.is_file(), "missing test binary: {}", bin.display());
