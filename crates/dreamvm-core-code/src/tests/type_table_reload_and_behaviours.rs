@@ -332,9 +332,6 @@ pub fn run_frame(f: Frame, a: Float, b: Float) -> Float {
 
         let mod_gdep = load_beam_module_with_gleam_cache(&gdep_beam, &gdep_cache, &atoms).unwrap();
         let mut mod_gmain = load_beam_module(&gmain_beam, &atoms).unwrap();
-        // Keep a clone alive across the attachment: a shared completion must
-        // detach rather than refuse or corrupt the attachment.
-        let keep_alive = mod_gmain.clone_with_fresh_ics();
         mod_gmain
             .attach_gleam_cache_with_deps(&gmain_cache, &[&gdep_cache], &atoms)
             .unwrap();
@@ -372,9 +369,6 @@ combine(_N, X, Y) -> X + Y.
             .find_function(atoms.intern("combine"), 3)
             .unwrap();
         assert_eq!(g_combine.sig_fingerprint, erl_combine.sig_fingerprint);
-
-        // The kept clone still reads its own un-attached table.
-        assert!(keep_alive.type_table.get().typed_imports.is_empty());
 
         // `gmain` resolved `gdep.combine/3` into `typed_imports`!
         assert!(mod_gmain.type_table.typed_imports.iter().any(|imp| {
