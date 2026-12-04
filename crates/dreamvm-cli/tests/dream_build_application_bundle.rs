@@ -36,12 +36,15 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     )
     .expect("write build manifest");
 
+    let eject = project.join("ejected");
     let mut build = assert_cmd::Command::new(dream_bin());
     build
         .args(["build", "--manifest"])
         .arg(&manifest)
         .args(["--output"])
         .arg(&output)
+        .args(["--eject"])
+        .arg(&eject)
         .timeout(Duration::from_secs(1800));
     let built = build.output().expect("run dreamvm build");
     assert!(
@@ -108,41 +111,25 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
         .lines()
         .find_map(|line| line.strip_prefix("APPS="))
         .expect("build info must report per-application provenance");
-    let entries: Vec<Vec<&str>> = apps_line
-        .split(',')
-        .map(|entry| entry.split(':').collect())
-        .collect();
-    assert_eq!(
-        entries.len(),
-        2,
-        "exactly two provenance entries: {apps_line}"
-    );
-    let expected_apps = [("bundle_probe", "1.0.0"), ("dependency_probe", "2.0.0")];
-    let mut digests = Vec::new();
-    for (entry, (name, version)) in entries.iter().zip(expected_apps) {
-        assert_eq!(entry.first(), Some(&name), "application order: {apps_line}");
-        assert_eq!(
-            entry.get(1),
-            Some(&version),
-            "application version: {apps_line}"
-        );
-        let digest = entry.get(2).copied().unwrap_or("");
-        assert_eq!(
-            digest.len(),
-            64,
-            "{name} digest must be SHA-256 hex: {apps_line}"
-        );
-        assert!(
-            digest
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-            "{name} digest must be lowercase hex: {apps_line}"
-        );
-        digests.push(digest);
+    // The provenance digest of each application is the SHA-256 of its packed
+    // archive; the build kept the crate with --eject, so hash those archives
+    // and require the exact row.
+    fn archive_digest(eject: &Path, name: &str, version: &str) -> String {
+        use sha2::Digest as _;
+        let bytes =
+            std::fs::read(eject.join(format!(".dreamvm/applications/{name}-{version}.zip")))
+                .unwrap_or_else(|e| panic!("read kept archive for {name}: {e}"));
+        let digest = sha2::Sha256::digest(&bytes);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
-    assert_ne!(
-        digests[0], digests[1],
-        "distinct applications must carry distinct digests: {apps_line}"
+    let expected_apps_row = format!(
+        "bundle_probe:1.0.0:{},dependency_probe:2.0.0:{}",
+        archive_digest(&eject, "bundle_probe", "1.0.0"),
+        archive_digest(&eject, "dependency_probe", "2.0.0"),
+    );
+    assert_eq!(
+        apps_line, expected_apps_row,
+        "application provenance (order, name, version, archive digest) diverged"
     );
     assert_eq!(
         std::fs::read_dir(&clean)
