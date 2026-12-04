@@ -840,8 +840,8 @@ fn test_print_float_round_trips_bit_exactly() {
 }
 
 /// A `BigInt` wider than a `u128` (more than 16 base-256 digits) prints
-/// as its full decimal literal -- the consult printer reconstructs the
-/// value without a fixed-width accumulator -- and re-parses to an equal
+/// as its full decimal literal (the consult printer reconstructs the
+/// value without a fixed-width accumulator) and re-parses to an equal
 /// `BigInt`. An earlier writer accumulated the digits into a `u128` and
 /// silently truncated at 16 digits in release builds; the exact round
 /// trip below fails if any high-order digit is lost.
@@ -854,7 +854,7 @@ fn test_print_wide_bignum_does_not_silently_truncate() {
 
     let mod_a = Atom::from_utf8(b"mod_a").unwrap();
 
-    // 17 digits -- beyond any fixed-width integer.
+    // 17 digits: beyond any fixed-width integer.
     let big = Term::BigInt(BigInt {
         sign: Sign::Positive,
         digits: vec![0xFF; 17],

@@ -522,7 +522,7 @@ fn test_duplicate_boot_paths_carries_both() {
 }
 
 // ---------------------------------------------------------------------------
-// ReleaseError::Tar -- GNU sparse entries and colliding extras
+// ReleaseError::Tar: GNU sparse entries and colliding extras
 // ---------------------------------------------------------------------------
 
 /// A GNU sparse entry stores its logical content as chunked archive data

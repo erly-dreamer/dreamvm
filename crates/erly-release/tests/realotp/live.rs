@@ -74,7 +74,7 @@ fn probe_available(cmd: &mut Command, deadline: Duration) -> bool {
     let run = child.wait(deadline);
     if run.timed_out {
         eprintln!(
-            "availability probe did not exit within {deadline:?} -- \
+            "availability probe did not exit within {deadline:?}; \
              treating as unavailable"
         );
     }
