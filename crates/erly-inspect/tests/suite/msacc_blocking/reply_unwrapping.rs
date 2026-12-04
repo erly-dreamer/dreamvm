@@ -232,6 +232,38 @@ fn stats_list_with_malformed_thread_map_yields_decode() {
     );
 }
 
+/// OTP's msacc:stats/0 emits one row per thread with an `id`
+/// (msacc.erl strips ids only for type-merged stats/2 output); the
+/// offline parser admits id-less rows, but the live boundary must
+/// reject one rather than publish a row of unknown thread identity.
+#[test]
+fn stats_row_without_id_yields_decode() {
+    let thread = Term::Map(vec![
+        (atom_term("$type"), atom_term("msacc_data")),
+        (atom_term("type"), atom_term("scheduler")),
+        (
+            atom_term("counters"),
+            Term::Map(vec![(atom_term("sleep"), Term::SmallInteger(0))]),
+        ),
+    ]);
+    let list = Term::List {
+        elements: vec![thread],
+        tail: Box::new(Term::Nil),
+    };
+    let (mut live, _sent) = build_live(vec![list]);
+    let err = live.stats().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            MsaccClientError::Decode {
+                call: "msacc:stats",
+                ..
+            }
+        ),
+        "expected Decode for an id-less row, got {err:?}"
+    );
+}
+
 /// The shared offline parser admits the wider msacc result domain
 /// (including `msacc_stats` percentage rows with a `system` field).
 /// The live `msacc:stats/0` contract promises the Data family, so a

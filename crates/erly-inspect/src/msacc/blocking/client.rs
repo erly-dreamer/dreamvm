@@ -215,6 +215,36 @@ fn decode_stats_reply(mut reply: Term) -> Result<MsaccData, MsaccClientError> {
             },
         });
     }
+    // OTP's msacc:stats/0 emits one row per thread, each carrying its
+    // `id` (msacc.erl strips ids only for type-merged stats/2 output).
+    // The shared offline parser intentionally admits id-less rows, so the
+    // live boundary rejects them here rather than publishing a row whose
+    // thread identity is unknown.
+    if data.threads().iter().any(|thread| thread.id.is_none()) {
+        return Err(MsaccClientError::Decode {
+            call,
+            source: MsaccError::InvalidShape {
+                detail: "live msacc:stats/0 reply carries rows without thread ids; \
+                         expected one per-thread row"
+                    .to_owned(),
+            },
+        });
+    }
+    // OTP's msacc:stats/0 emits one row per thread, each carrying its
+    // `id` (msacc.erl strips ids only for type-merged stats/2 output).
+    // The shared offline parser intentionally admits id-less rows, so the
+    // live boundary rejects them here rather than publishing a row whose
+    // thread identity is unknown.
+    if data.threads().iter().any(|thread| thread.id.is_none()) {
+        return Err(MsaccClientError::Decode {
+            call,
+            source: MsaccError::InvalidShape {
+                detail: "live msacc:stats/0 reply carries rows without thread ids; \
+                         expected one per-thread row"
+                    .to_owned(),
+            },
+        });
+    }
     Ok(data)
 }
 
