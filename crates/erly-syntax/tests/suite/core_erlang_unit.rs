@@ -270,11 +270,16 @@ fn error_not_literal_atom_wrong_name_type() {
         nil(), // attrs
         nil(), // defs
     ]);
+    let err = from_term(&term).expect_err("a non-atom module name must be rejected");
     assert_eq!(
-        from_term(&term),
-        Err(CoreErlangError::NotLiteralAtom {
-            got: erly_etf::TermDescription::Tuple(3),
-        })
+        err,
+        CoreErlangError::NotLiteralAtom {
+            got: erly_etf::TermDescription::Integer(42),
+        }
+    );
+    assert!(
+        err.to_string().contains("integer 42"),
+        "the diagnostic must name the rejected integer, got: {err}"
     );
 }
 

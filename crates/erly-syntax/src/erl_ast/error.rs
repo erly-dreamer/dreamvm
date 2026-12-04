@@ -67,6 +67,19 @@ pub enum ParseError {
         /// The unrecognised tag.
         tag: Atom,
     },
+    /// A name position that accepts a bare atom or the wildcard
+    /// variable `_` (record field names, record field initialiser
+    /// targets) saw a variable with a concrete name instead.
+    ExpectedWildcard {
+        /// The variable name that appeared.
+        got: Atom,
+    },
+    /// A record-name position (`#Name{}`, `#Module:Name{}`, or `[]`
+    /// for the wildcard) saw a term of another shape.
+    ExpectedRecordName {
+        /// Description of what was actually seen.
+        got: TermDescription,
+    },
     /// A tagged tuple whose tag is not in the absform vocabulary at
     /// an expression / pattern position.
     UnknownExpressionTag {
@@ -270,6 +283,18 @@ impl fmt::Display for ParseError {
                 None => write!(f, "{form}: expected arity {expected}, got {got}"),
             },
             ParseError::UnknownFormTag { tag } => write!(f, "unknown form tag `{tag}`"),
+            ParseError::ExpectedWildcard { got } => {
+                write!(
+                    f,
+                    "expected the wildcard variable `_` in this name position, got variable `{got}`"
+                )
+            }
+            ParseError::ExpectedRecordName { got } => {
+                write!(
+                    f,
+                    "expected a record name (an atom, {{Module, Name}}, or []), got {got}"
+                )
+            }
             ParseError::UnknownExpressionTag { tag } => {
                 write!(f, "unknown expression tag `{tag}`")
             }

@@ -78,7 +78,9 @@ fn decode_module_name(term: &Term) -> Result<Atom> {
     decode_anno(&tuple[1], "c_literal")?;
     match &tuple[2] {
         Term::Atom(a) => Ok(a.clone()),
-        _ => Err(not_literal_atom(term)),
+        // Describe the rejected value slot, not the wrapper tuple: the
+        // interesting term is the name position's content.
+        _ => Err(not_literal_atom(&tuple[2])),
     }
 }
 

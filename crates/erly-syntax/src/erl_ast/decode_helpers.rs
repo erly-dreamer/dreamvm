@@ -277,10 +277,8 @@ pub(crate) fn expect_list_proper(mut term: Term) -> Result<Vec<Term>, ParseError
 /// [`parse_record_field_init_name`] instead; this helper maps the var
 /// shape onto the `_` atom unchanged for the atom-only positions.
 ///
-/// Diagnostic note: a `{var, ANNO, Name}` whose `Name` is not `_` is
-/// reported as [`ParseError::UnknownFormTag`] carrying the *variable
-/// name*, not a form tag — there is no dedicated "expected the
-/// wildcard variable" variant.
+/// A `{var, ANNO, Name}` whose `Name` is not `_` reports
+/// [`ParseError::ExpectedWildcard`] naming the variable.
 pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
     let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
     let tag = expect_atom(elems.next_field())?;
@@ -294,7 +292,7 @@ pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
             let name = expect_atom(elems.next_field())?;
             if name.as_str() != "_" {
                 // Only the wildcard var is valid in a name position.
-                return Err(ParseError::UnknownFormTag { tag: name });
+                return Err(ParseError::ExpectedWildcard { got: name });
             }
             Ok(name)
         }
@@ -311,6 +309,9 @@ pub(crate) fn parse_atom_name_term(term: Term) -> Result<Atom, ParseError> {
 /// fields while a field named `'_'` is an ordinary declared field. The
 /// AST keeps the distinction so printing a wildcard does not turn it
 /// into a quoted atom field.
+///
+/// A `{var, ANNO, Name}` whose `Name` is not `_` reports
+/// [`ParseError::ExpectedWildcard`] naming the variable.
 pub(crate) fn parse_record_field_init_name(term: Term) -> Result<RecordFieldInitName, ParseError> {
     let mut elems = expect_tuple_arity(term, 3, "atom or var")?;
     let tag = expect_atom(elems.next_field())?;
@@ -324,7 +325,7 @@ pub(crate) fn parse_record_field_init_name(term: Term) -> Result<RecordFieldInit
             let name = expect_atom(elems.next_field())?;
             if name.as_str() != "_" {
                 // Only the wildcard var is valid in a name position.
-                return Err(ParseError::UnknownFormTag { tag: name });
+                return Err(ParseError::ExpectedWildcard { got: name });
             }
             Ok(RecordFieldInitName::Wildcard)
         }
@@ -339,9 +340,9 @@ pub(crate) fn parse_record_field_init_name(term: Term) -> Result<RecordFieldInit
 /// - `{Module, Name}`
 /// - `[]`
 ///
-/// Any other shape reports `ParseError::ExpectedAtom` naming the
-/// rejected term's top-level shape; tuples of the wrong arity report
-/// `ParseError::WrongArity` with form `record_name`.
+/// Any other shape reports [`ParseError::ExpectedRecordName`] naming
+/// the rejected term's top-level shape; tuples of the wrong arity
+/// report `ParseError::WrongArity` with form `record_name`.
 pub(crate) fn parse_record_name_term(mut term: Term) -> Result<RecordName, ParseError> {
     // Matched by reference with a clone: `Term` has a custom `Drop`
     // impl, so the name atom cannot be moved out of the matched enum.
@@ -362,7 +363,7 @@ pub(crate) fn parse_record_name_term(mut term: Term) -> Result<RecordName, Parse
             Ok(RecordName::Remote { module, name })
         }
         Term::Nil => Ok(RecordName::Wildcard),
-        other => Err(ParseError::ExpectedAtom {
+        other => Err(ParseError::ExpectedRecordName {
             got: describe(other),
         }),
     }
