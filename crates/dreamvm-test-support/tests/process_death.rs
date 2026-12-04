@@ -55,6 +55,9 @@ fn helper(name: &str) -> (Child, Vec<u16>) {
 }
 
 fn kill_and_expect_closed(mut child: Child, ports: &[u16], timeout: Duration) {
+    // The helper process is killed and reaped here. The observation is its
+    // reported listener ports refusing connections, not a handle on the
+    // processes that own them.
     child.kill().unwrap();
     child.wait().unwrap();
     let deadline = Instant::now() + timeout;
@@ -74,7 +77,7 @@ fn kill_and_expect_closed(mut child: Child, ports: &[u16], timeout: Duration) {
 }
 
 #[test]
-fn epmd_dies_with_a_killed_test_process() {
+fn epmd_listener_closes_once_its_helper_process_is_killed() {
     if !dreamvm_test_support::otp_harness::epmd_available() {
         return;
     }
@@ -83,7 +86,7 @@ fn epmd_dies_with_a_killed_test_process() {
 }
 
 #[test]
-fn fixture_children_die_with_a_killed_test_process() {
+fn fixture_listeners_close_once_their_helper_process_is_killed() {
     if !dreamvm_test_support::otp_harness::epmd_available()
         || !dreamvm_test_support::otp_harness::erl_available()
     {

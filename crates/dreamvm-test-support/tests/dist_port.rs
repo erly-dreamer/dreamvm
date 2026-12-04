@@ -51,6 +51,10 @@ fn a_node_pinned_to_a_port_another_process_holds_does_not_start() {
     let output = child.wait_with_output().unwrap();
     assert!(exited, "pinned node did not exit within 10 s");
     assert!(
+        !output.status.success(),
+        "pinned node exited successfully; a failed dist bind must fail the VM"
+    );
+    assert!(
         String::from_utf8_lossy(&output.stdout).contains("eaddrinuse")
             || String::from_utf8_lossy(&output.stderr).contains("eaddrinuse")
     );

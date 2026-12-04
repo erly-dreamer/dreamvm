@@ -4,9 +4,10 @@
 //! `epmd` / `erl` are absent. Run directly:
 //!   cargo test -p dreamvm-test-support --features otp-harness --test companion_library
 //!
-//! The assertion is `code:which(erly_companion)` returning
-//! `{file, _}` (loaded from the tempdir `-pa` path) rather than
-//! the atom `non_existing`. That proves the companion `.beam`
+//! The assertion is `code:which(erly_companion)` returning the staged
+//! `.beam` path (a charlist naming the tempdir `-pa` entry, compared
+//! against the fixture's `companion_dir()`) rather than the atom
+//! `non_existing`. That proves the companion `.beam`
 //! landed on the peer's code path at boot time without any runtime
 //! `code:load_binary/3` step.
 
@@ -75,8 +76,9 @@ fn companion_loaded_on_code_path_at_boot() {
         return;
     };
 
-    // code:which(erly_companion) -> {file, Path} when loaded,
-    // or the atom `non_existing` when absent.
+    // code:which/1 returns the staged `.beam` path as a charlist when the
+    // module resolves on the code path, or the atom `non_existing` when
+    // absent.
     let reply = rpc_call(
         &fixture,
         "companion_probe",

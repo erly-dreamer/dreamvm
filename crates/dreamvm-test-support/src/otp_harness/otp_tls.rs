@@ -220,10 +220,16 @@ mod tests {
             "should end with closing bracket and period: {rendered}"
         );
 
-        // CA cert appears in both sections.
-        assert!(
-            rendered.contains("{cacertfile, \"/fixtures/tls/ca.pem\"}"),
-            "should contain cacertfile entry: {rendered}"
+        // CA cert appears exactly once in each section: two occurrences
+        // anywhere do not prove both roles are covered.
+        let server_pos = rendered.find("{server,").expect("server section present");
+        let ca_entry = "{cacertfile, \"/fixtures/tls/ca.pem\"}";
+        let client_ca = rendered[..server_pos].matches(ca_entry).count();
+        let server_ca = rendered[server_pos..].matches(ca_entry).count();
+        assert_eq!(
+            (client_ca, server_ca),
+            (1, 1),
+            "expected one client and one server cacertfile entry: {rendered}"
         );
 
         // verify_peer appears in both sections.
@@ -323,8 +329,9 @@ mod tests {
 
     /// Round-trip the rendered conf through `erly_etf::consult::parse_terms` to
     /// catch malformed bracket / comma issues that structural string-match
-    /// assertions miss. `file:consult/1` expects exactly one top-level term
-    /// per call; our renderer produces exactly one term (the outer list).
+    /// assertions miss. The OTP TLS option reader expects exactly one
+    /// top-level term in `ssl_dist.conf`; our renderer produces exactly one
+    /// term (the outer list), and this test enforces that here too.
     #[test]
     fn render_parses_as_erlang_term() {
         use erly_etf::Term;
@@ -344,13 +351,17 @@ mod tests {
             terms.len()
         );
 
-        // The top-level term must be a 2-element list.
-        let Term::List { elements, .. } = &terms[0] else {
+        // The top-level term must be a proper 2-element list.
+        let Term::List { elements, tail } = &terms[0] else {
             panic!(
                 "top-level term is not a list: {:?}\nRendered:\n{rendered}",
                 terms[0]
             );
         };
+        assert!(
+            matches!(**tail, Term::Nil),
+            "top-level list must be proper: {rendered}"
+        );
         assert_eq!(
             elements.len(),
             2,
@@ -358,25 +369,96 @@ mod tests {
             elements.len()
         );
 
-        // Each element must be a tuple whose first element is an atom.
-        for (i, elem) in elements.iter().enumerate() {
+        // Zip the sections with the expected tags: one `client` then one
+        // `server`, each a 2-tuple carrying a proper, nonempty list of
+        // `{Key, Value}` options, with exactly one matching cacertfile.
+        for (elem, expected_tag) in elements.iter().zip(["client", "server"]) {
             let Term::Tuple(tuple_elems) = elem else {
-                panic!("element {i} is not a tuple: {elem:?}\nRendered:\n{rendered}");
+                panic!("section is not a tuple: {elem:?}\nRendered:\n{rendered}");
             };
-            assert!(
-                !tuple_elems.is_empty(),
-                "element {i} is an empty tuple: {rendered}"
+            assert_eq!(
+                tuple_elems.len(),
+                2,
+                "section must be a tag + options 2-tuple: {rendered}"
             );
             let Term::Atom(tag) = &tuple_elems[0] else {
                 panic!(
-                    "element {i} tag is not an atom: {:?}\nRendered:\n{rendered}",
+                    "section tag is not an atom: {:?}\nRendered:\n{rendered}",
                     tuple_elems[0]
                 );
             };
             let tag_str = std::str::from_utf8(tag.as_bytes()).unwrap_or("<invalid utf8>");
+            assert_eq!(
+                tag_str, expected_tag,
+                "sections must appear as client then server: {rendered}"
+            );
+            let Term::List {
+                elements: options,
+                tail: options_tail,
+            } = &tuple_elems[1]
+            else {
+                panic!(
+                    "section options are not a list: {:?}\nRendered:\n{rendered}",
+                    tuple_elems[1]
+                );
+            };
             assert!(
-                tag_str == "client" || tag_str == "server",
-                "element {i} tag is neither 'client' nor 'server': {tag_str:?}\nRendered:\n{rendered}"
+                matches!(**options_tail, Term::Nil),
+                "option list must be proper: {rendered}"
+            );
+            assert!(
+                !options.is_empty(),
+                "section must carry at least one option: {rendered}"
+            );
+            let mut ca_entries = 0;
+            for option in options.iter() {
+                let Term::Tuple(pair) = option else {
+                    panic!("option is not a tuple: {option:?}\nRendered:\n{rendered}");
+                };
+                assert_eq!(
+                    pair.len(),
+                    2,
+                    "option must be an {{Atom, Value}} pair: {rendered}"
+                );
+                let Term::Atom(key) = &pair[0] else {
+                    panic!(
+                        "option key is not an atom: {:?}\nRendered:\n{rendered}",
+                        pair[0]
+                    );
+                };
+                if std::str::from_utf8(key.as_bytes()) != Ok("cacertfile") {
+                    continue;
+                }
+                ca_entries += 1;
+                let Term::List {
+                    elements: chars,
+                    tail: chars_tail,
+                } = &pair[1]
+                else {
+                    panic!(
+                        "cacertfile value must be a charlist path: {:?}\nRendered:\n{rendered}",
+                        pair[1]
+                    );
+                };
+                assert!(
+                    matches!(**chars_tail, Term::Nil),
+                    "cacertfile path charlist must be proper: {rendered}"
+                );
+                let path = chars
+                    .iter()
+                    .map(|c| match c {
+                        Term::SmallInteger(b) => *b as char,
+                        other => panic!("non-byte in cacertfile path: {other:?}"),
+                    })
+                    .collect::<String>();
+                assert_eq!(
+                    path, "/fixtures/tls/ca.pem",
+                    "cacertfile must name the staged CA: {rendered}"
+                );
+            }
+            assert_eq!(
+                ca_entries, 1,
+                "exactly one cacertfile option per role: {rendered}"
             );
         }
     }

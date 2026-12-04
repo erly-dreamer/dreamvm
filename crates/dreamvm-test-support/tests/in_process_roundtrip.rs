@@ -2,10 +2,13 @@
 //! OTP `epmd` binary.
 //!
 //! These tests prove that a node registered against [`EpmdGuard`]'s in-process
-//! daemon (via the same `erly_epmd::tokio::EpmdClient` path DREAM nodes use) is
-//! resolvable through both `NAMES_REQ` and `PORT_PLEASE2_REQ`, exactly as
-//! against C `epmd`. The registration handle holds its TCP socket open; dropping
-//! it triggers the daemon's unregister-on-close, matching `epmd_srv.c:615-635`.
+//! daemon (via the same `erly_epmd::tokio::EpmdClient` path DREAM nodes use)
+//! resolves through both `NAMES_REQ` and `PORT_PLEASE2_REQ` with the fields C
+//! `epmd` defines (name, port, and the header's daemon listen port). C `epmd`
+//! is the reference contract (`epmd_srv.c:615-635` for unregister-on-close);
+//! a live C `epmd` comparator is not part of this file. Dropping the
+//! registration handle closes its TCP socket and triggers the daemon's
+//! unregister-on-close.
 
 #![cfg(feature = "epmd")]
 
@@ -70,17 +73,23 @@ async fn names_and_port_please_resolve_a_registered_node() {
     // node (epmd_srv.c:615-635), so a fresh PORT_PLEASE2_REQ now misses.
     drop(registration);
     // The unregister happens on the daemon's connection-closed path; give the
-    // accept loop a moment to observe the EOF.
+    // accept loop a moment to observe the EOF. Keep the last lookup outcome so
+    // the timeout diagnostic distinguishes a still-registered node from a
+    // failing lookup.
+    let mut last_lookup = None;
     for _ in 0..50 {
-        if matches!(
-            client.port_please("inproc_node").await,
-            Ok(PortResponse::NotFound { .. })
-        ) {
+        let outcome = client.port_please("inproc_node").await;
+        if matches!(outcome, Ok(PortResponse::NotFound { .. })) {
             return;
         }
+        last_lookup = Some(outcome);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    panic!("node was not unregistered after its registration socket closed");
+    panic!(
+        "node was not unregistered after its registration socket closed; \
+         last lookup: {:?}",
+        last_lookup
+    );
 }
 
 #[tokio::test]
