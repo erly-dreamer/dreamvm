@@ -116,7 +116,11 @@ pub enum RelupError {
 
     /// The input term had a different shape than expected at some
     /// structural position (e.g. expected a tuple, found an integer).
-    #[error("ETF shape mismatch: expected {expected}, found {found}")]
+    ///
+    /// This is a term-shape error, independent of how the term arrived:
+    /// it fires the same way whether the input was decoded from ETF bytes
+    /// or parsed from `.relup` source text.
+    #[error("term shape mismatch: expected {expected}, found {found}")]
     EtfShapeMismatch {
         /// Description of the expected shape.
         expected: &'static str,

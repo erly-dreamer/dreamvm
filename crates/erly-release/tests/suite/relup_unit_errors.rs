@@ -619,6 +619,12 @@ fn test_etf_shape_mismatch_non_atom_tag() {
         matches!(err, RelupError::EtfShapeMismatch { .. }),
         "expected EtfShapeMismatch, got {err:?}"
     );
+    // The diagnostic describes the term shape without framing it as an
+    // ETF-decoding problem: the same error fires for consult-parsed source.
+    assert!(
+        err.to_string().starts_with("term shape mismatch:"),
+        "expected 'term shape mismatch' diagnostic, got: {err}"
+    );
 }
 
 #[test]
