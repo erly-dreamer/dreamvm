@@ -1,9 +1,11 @@
 //! Committed BEAM bytecode fixtures and their loader API.
 //!
 //! Load compiled `.beam` modules produced by the pinned OTP toolchain without
-//! running an Erlang compiler at test time. Each fixture keeps its source and
-//! provenance under `fixtures/`; the bytes are embedded with `include_bytes!`,
-//! so a lookup is a pointer return with no filesystem read at runtime.
+//! running an Erlang compiler at test time. Authored sources live under
+//! `sources/` and in the `fixtures/` recipe directories; compiled output and
+//! provenance live under `fixtures/`. The bytes are embedded with
+//! `include_bytes!`, so a lookup is a pointer return with no filesystem read
+//! at runtime.
 //!
 //! The registry spans instruction probes, full OTP behaviour scenarios,
 //! compatibility oracles, scheduler and GC stress cases, release artifacts, and
@@ -82,9 +84,12 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "os_cmd_trap_parity",
     // Original map argument generation and direct large-map ETF decoding.
     "maps_yielding",
-    // Structural allocator query and private error-frame differential.
-    // The actual supervised auth initializer retains native cookie callers.
+    // Supervised auth-initializer init-frame witness; once the original
+    // child is suspended and observed, its native cookie caller is tested
+    // for queued admission.
     "auth_initialization_order",
+    // Real-BEAM structural differential for erlang:memory/0,1: exact
+    // category/order, same-snapshot relationships, and OTP error terminals.
     "memory_query_parity",
     // Minimal module named `crypto` with the four streaming private-NIF markers.
     // It isolates selected scheduler error-terminal composition from the unrelated
@@ -101,8 +106,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "exc_sweep",
     "exceptions",
     // Cross-module dispatch must honour the export table: a remote call /
-    // apply can reach only EXPORTED functions; a private function is reachable
-    // only via an intra-module `call`. Drives a private target via apply/3 and
+    // apply can reach only EXPORTED functions, so a private target has no
+    // external MFA route (locals reach it via an intra-module `call` or a
+    // captured local fun). Drives a private target via apply/3 and
     // the `?MODULE:fn` (call_ext) form (both must raise undef) plus an exported
     // target via apply (must return its value). Source: sources/export_table_gate.erl.
     "export_table_gate",
@@ -251,7 +257,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "xrec_user",
     // JIT mutual-recursion validation fixture.
     "rec_mutual",
-    // JIT call-path benchmark fixtures (crates/dreamvm/benches/jit_call_paths.rs):
+    // JIT call-path benchmark fixtures (the perf-throughput.sh and
+    // perf-counters.sh workload rows plus the perf-rigs slot rig):
     // a non-self tail-call chain, a cross-module CallExt loop, and an acyclic
     // native CallExt caller. See each source for the workload details.
     "jit_tailchain",
@@ -274,9 +281,9 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // `t_atom` double-wrap miscompile). Source: sources/jit_heap_exit_call_args.erl.
     "jit_heap_exit_call_args",
     "callext_bif_loop",
-    // Real CallExt effects whose old process-dictionary values expose callback
-    // replay and caller-suffix replay. The target is a separate BEAM module so the
-    // caller exercises a canonical cross-module handoff.
+    // gen_server ping-pong round-trip driver over the g1_counter callback
+    // module, and the many-to-one mailbox flood with FIFO plus
+    // selective-receive invariants. See each source for the workloads.
     "ping_pong_bench",
     "soak_mailbox",
     // User-written OTP callback modules.
@@ -326,18 +333,18 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // erlang:send(Alias, Msg, [priority]) and the two negative controls.
     "eep76_priority_msg_test",
     // Dynamic-apply intercept-dispatch consolidation: direct vs apply differential
-    // for the previously-diverging intercept families (erlang:hibernate/3,
-    // code:soft_purge/1 + code:purge/1, maps:iterator/2 fun-comparator HO form).
+    // for the previously-diverging intercept families exercised by the artifact
+    // (erlang:hibernate/3, maps:iterator/2 fun-comparator HO form, load_nif).
     "apply_intercept_dispatch_test",
     // Foreign process-info preserves target messages but its caller-side
     // helper resets the receive save pointer before the outer removal.
     "recv_marker_test",
     "init_get_argument_probe",
     "map_ops_test",
-    // Map term-ordering differential: size, then keys in ascending term order,
-    // then values in ascending key order, driven through `<`, `lists:sort/1`,
-    // `ordsets`, `gb_trees`, `gb_sets`, and ETS `ordered_set`. `check/0` compares
-    // `run/0` against the pinned OTP result the module carries.
+    // maps:fold/3 with a throwing Fun, isolated from the supervisor
+    // find_child_by_pid callers whose intercept-drop wedge this reproduces.
+    // `run/0` throws the found child out of the fold. Source:
+    // sources/maps_fold_throw_probe.erl.
     "maps_fold_throw_probe",
     // Public prim_tty init/reinit PTY mode differential with compound options.
     "dream_prim_tty_init_probe",
@@ -357,9 +364,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // pure-Erlang callback call (the `dialyzer_codeserver:ets_dict_to_dict/1`
     // shape). The callback GCs mid-fold; the accumulator must survive.
     "ets_foldl_deep_acc_test",
-    // ets:foldl reached via a tail call (call_ext_only), threading a
-    // dict accumulator -- the dialyzer_codeserver:ets_dict_to_dict/1 shape.
-    // `ets:foldl/3` reached through a tail call (`call_ext_only`), threading an
+    // ets:foldl/3 reached through a tail call (`call_ext_only`), threading an
     // accumulator through `dict:store/3` -- the `dialyzer_codeserver:
     // ets_dict_to_dict/1` shape that gates the dialyzer PLT build. The tail
     // dispatch arm popped the closure-entry sentinel and resumed at the closure
@@ -393,8 +398,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "binary_match_admission",
     // Bit-syntax sweep: float-segment match rejects NaN / +/-inf.
     "bs_float_match",
-    // Match-side field-size classification. The hand-assembled fixture retains
-    // bs_get_binary2, bs_get_integer2,
+    // Dynamic standalone match-side field-size classification. The hand-assembled
+    // fixture retains bs_get_binary2, bs_get_integer2,
     // bs_get_float2, and bs_skip_bits2 so the pinned OTP oracle reaches
     // BS_GET_FIELD_SIZE for dynamic runtime operands.
     "bs_match_field_size",
@@ -511,7 +516,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // instance of a module across a hot reload must keep `code:soft_purge/1` from
     // succeeding (`false`); once the worker exits, soft_purge succeeds (`true`).
     // This models a Phoenix rolling reload. Driven by
-    // `dreamvm-cli/tests/dream_purge_module_kill_phase_diff.rs`, which stages the
+    // `dreamvm-cli/tests/cli_erl_core_diff/dream_purge_module_kill_phase_diff.rs`,
+    // which stages the
     // two generations.
     "purge_live_frame",
     "raise_reraise_test",
@@ -707,8 +713,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "otp/lists",
     "otp/erl_tracer",
     "otp/maps",
-    // Ordered containers built on BEAM term order; the map term-ordering
-    // differential drives them to prove one comparator backs them all.
+    // Ordered stdlib containers over BEAM term order (committed
+    // ordsets, gb_trees, and gb_sets modules).
     "otp/ordsets",
     "otp/gb_trees",
     "otp/gb_sets",
@@ -907,8 +913,8 @@ pub fn r4_releases_oracle_bytes(step: R4ReleasesStep) -> &'static [u8] {
 /// across `cargo` invocations. Useful for tests that load via the filesystem
 /// rather than embedded bytes.
 ///
-/// O(1): constructs a `PathBuf` from a compile-time string; no filesystem
-/// access occurs.
+/// The name is validated against the embedded table first (same panic
+/// discipline as `fixture_bytes`); no filesystem access occurs.
 ///
 /// # Panics
 ///
@@ -1050,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn fixture_bytes_all_fixtures_are_non_empty_and_valid_beam() {
+    fn list_fixtures_entries_are_non_empty_with_beam_or_gzip_prefix() {
         for &name in list_fixtures() {
             let bytes = fixture_bytes(name);
             assert!(!bytes.is_empty(), "{name}.beam must be non-empty");

@@ -43,14 +43,16 @@ use crate::otp_harness::{
 pub struct OtpClusterSpec {
     /// Per-node specs. Length defines the cluster size.
     pub node_specs: Vec<OtpNodeSpec>,
-    /// Cluster-wide cookie. Used as the dist-connection cookie for
-    /// driving `net_kernel:connect_node/1` RPCs. In a uniform
-    /// cluster every node spec shares this cookie; in a
-    /// heterogeneous cluster, [`from_specs`](Self::from_specs)
-    /// surfaces the per-node cookie via `node_specs[i].cookie`.
-    /// The hub-and-spoke connect path uses each `node[0]`'s cookie,
-    /// which must match the joiner's cookie for the connect to
-    /// succeed.
+    /// Cluster-wide cookie. The mesh-setup `net_kernel:connect_node/1`
+    /// calls and the mesh-verification polls run with this single cookie.
+    /// Startup readiness polling connects with each node's own spec
+    /// cookie. Node boot cookies come from the per-node specs:
+    /// [`new`](Self::new) and [`cookie`](Self::cookie) keep every spec
+    /// equal to this field, and [`from_specs`](Self::from_specs) defaults
+    /// this field to the first spec's cookie. Peers mesh only when their
+    /// boot cookies match (the dist-protocol invariant), so a
+    /// heterogeneous cluster must share one cookie across the nodes it
+    /// wants connected.
     pub cookie: String,
     /// Readiness timeout for cluster-level orchestration steps
     /// (EPMD poll + application readiness + mesh-connect poll).
@@ -105,10 +107,10 @@ impl OtpClusterSpec {
     /// Each node uses its `OtpNodeSpec` verbatim -- per-node cookie,
     /// eval script, extra `-pa` paths, OTP version, and TLS config
     /// flow through unchanged. The cluster's `cookie` field defaults
-    /// to the first spec's cookie; the connect path uses each
-    /// originating node's own cookie, so heterogeneous-cookie tests
-    /// still work (subject to the dist-protocol invariant that
-    /// connecting peers must share a cookie).
+    /// to the first spec's cookie, and the mesh-setup and verification
+    /// calls run with that single cookie, so nodes can only mesh when
+    /// their boot cookies match (subject to the dist-protocol invariant
+    /// that connecting peers must share a cookie).
     ///
     /// Panics on an empty `specs` vector and when `specs.len()`
     /// exceeds [`MAX_CLUSTER_SIZE`].

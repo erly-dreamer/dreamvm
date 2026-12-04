@@ -1,4 +1,5 @@
-//! Internal workspace test fixtures, private EPMD guard, and OTP node harness.
+//! Internal workspace test fixtures, private EPMD guard (the `epmd` feature),
+//! and OTP node harness (the `otp-harness` feature).
 //!
 //! Test-only (`publish = false`); depend on this crate only in
 //! `[dev-dependencies]` (or workspace-internal `xtask`).
