@@ -645,8 +645,6 @@ fn rpc_timeout_on_update_surfaces_anchor_error_timeout() {
 /// fourth send.
 #[test]
 fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
-    use erly_inspect::anchor::min_cleanup_timeout;
-
     let pid = make_pid();
     // Only install replies (companion already loaded path) -- no reply
     // scripted for cleanup, since the RPC must not be sent.
@@ -675,7 +673,13 @@ fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
         } => {
             assert_eq!(got_count, action_count);
             assert_eq!(got_provided, provided);
-            assert_eq!(minimum, min_cleanup_timeout(action_count));
+            // Independent of the helper the client validates against: the
+            // companion's floor for 2 actions is 2 * 5s + 1s.
+            assert_eq!(
+                minimum,
+                Duration::from_secs(11),
+                "the reported minimum must be the companion-derived floor"
+            );
         }
         other => panic!("expected CleanupTimeoutTooShort, got {other:?}"),
     }
@@ -687,6 +691,36 @@ fn cleanup_now_with_too_short_timeout_rejects_without_adapter_call() {
         3,
         "cleanup_now must short-circuit on too-short timeout"
     );
+}
+
+/// A timeout exactly at the companion's floor sits on the acceptance
+/// boundary: only `timeout < minimum` rejects, so `cleanup_now` at
+/// exactly `min_cleanup_timeout(action_count)` must dispatch the RPC
+/// and complete on the scripted `ok` reply. The expected floor is
+/// stated inline (1 action -> 1 * 5s + 1s) rather than taken from the
+/// helper, so this test independently pins the boundary.
+#[test]
+fn cleanup_now_at_the_exact_minimum_is_accepted() {
+    let pid = make_pid();
+    let replies = vec![
+        charlist("27"),
+        Term::SmallInteger(COMPANION_PROTOCOL_VSN as u8),
+        ok_reply(Term::Pid(pid)),
+        atom_term("ok"), // cleanup_anchor reply
+    ];
+    let (adapter, sent) = MockAdapter::new(replies);
+    let mut rpc = mock_rpc();
+    let mut adapter = adapter;
+
+    let actions = vec![CleanupAction::StopTracer];
+    let anchor =
+        Anchor::install(&mut rpc, &mut adapter, local_node(), actions, TIMEOUT).expect("install");
+
+    let minimum = Duration::from_secs(6); // 1 * 5s + 1s
+    anchor
+        .cleanup_now(minimum)
+        .expect("a timeout exactly at the minimum is accepted");
+    assert_eq!(count_sent(&sent), 4, "the cleanup RPC must be dispatched");
 }
 
 // ---------------------------------------------------------------------------
@@ -967,8 +1001,10 @@ fn alias_reply_event(alias: Ref, from: Pid, reply: Term) -> DistEvent {
 ///
 /// throwing away the anchor pid. OTP's `gen:call` selects the reply arm
 /// in the same `receive` that observes the timeout (`gen.erl` do_call),
-/// so a reply the remote already computed is never lost to a coincident
-/// deadline. `finalize_install_on_deadline` does one non-blocking
+/// so a reply that has already reached the caller's mailbox is not lost
+/// to a coincident deadline. (A reply the remote is still computing is a
+/// different case: the deadline genuinely fires.)
+/// `finalize_install_on_deadline` does one non-blocking
 /// `poll(ZERO)` before declaring the timeout, closing the race. Mirrors
 /// `erly-rpc-blocking`'s `reply_wins_over_deadline_after_outbound_drain`.
 ///
@@ -1042,9 +1078,14 @@ fn install_reply_wins_over_coincident_deadline() {
                 _ => {
                     // The auto-MONITOR_P_EXIT send (4th): the peer's
                     // install_anchor reply arrives in the OS buffer
-                    // "during" this send. Model the buffer by queueing
-                    // the reply for the next poll, then sleep past the
+                    // "during" this send. Assert the trigger is really
+                    // the auto-reply, then model the buffer by queueing
+                    // the reply for the next poll and sleep past the
                     // deadline so the in-Pending-arm check fires.
+                    assert!(
+                        matches!(msg, DistMessage::MonitorPExit { .. }),
+                        "the deadline-burning trigger must be the auto-MONITOR_P_EXIT send, got {msg:?}"
+                    );
                     std::thread::sleep(self.burn_on_send);
                     self.install_reply_pending = true;
                 }

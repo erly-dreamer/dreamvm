@@ -374,25 +374,39 @@ fn install_with_zero_actions_sends_nil_actions_arg() {
     let Term::Tuple(request) = &envelope[2] else {
         panic!("expected request tuple");
     };
-    // request: {call, Module, Function, Args, GroupLeader} (or similar)
-    // Find Args -- it's the proper list of [NodeAtom, ActionsList].
-    let args = request
-        .iter()
-        .find_map(|t| match t {
-            Term::List { elements, tail }
-                if elements.len() == 2
-                    && matches!(**tail, Term::Nil)
-                    && matches!(&elements[0], Term::Atom(_))
-                    && matches!(&elements[1], Term::Nil) =>
-            {
-                Some(elements.clone())
-            }
-            _ => None,
-        })
-        .expect("install_anchor args list [NodeAtom, Nil-actions]");
+    // Rex request shape: {call, Module, Function, Args, GroupLeader}.
+    // Check every field by position: the zero-action install must target
+    // erly_companion:install_anchor with the 2-list [NodeAtom, Nil].
     assert!(
-        matches!(args[1], Term::Nil),
-        "Actions arg must be Term::Nil"
+        matches!(&request[0], Term::Atom(tag) if tag.as_str() == "call"),
+        "expected a rex call request, got {request:?}"
+    );
+    assert!(
+        matches!(&request[1], Term::Atom(m) if m.as_str() == "erly_companion"),
+        "expected module erly_companion, got {request:?}"
+    );
+    assert!(
+        matches!(&request[2], Term::Atom(f) if f.as_str() == "install_anchor"),
+        "expected function install_anchor, got {request:?}"
+    );
+    let Term::List {
+        elements: args,
+        tail,
+    } = &request[3]
+    else {
+        panic!("expected a proper args list, got {request:?}");
+    };
+    assert!(matches!(tail.as_ref(), Term::Nil));
+    assert_eq!(args.len(), 2, "install_anchor takes 2 args, got {args:?}");
+    assert!(
+        matches!(&args[0], Term::Atom(_)),
+        "the first arg must be the local node atom, got {:?}",
+        args[0]
+    );
+    assert!(
+        matches!(&args[1], Term::Nil),
+        "Actions arg must be Term::Nil for a zero-action install, got {:?}",
+        args[1]
     );
 }
 

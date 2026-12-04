@@ -142,8 +142,9 @@ async fn install_post_load_reprobe_undef_surfaces_companion_not_loaded() {
         badrpc_undef(), // initial version probe
         Term::Tuple(vec![atom_term("module"), atom_term("erly_companion")]), // load_binary
         badrpc_undef(), // post-load re-probe
-        // install_anchor reply is intentionally absent: the re-probe should
-        // short-circuit before install_anchor is sent.
+        // A fifth reply is queued but intentionally left unconsumed: the
+        // re-probe short-circuits before install_anchor is sent, so the
+        // mock's reply queue never advances past the four entries above.
         ok_reply(Term::Pid(pid)),
     ];
     let (mut client, sent) = build_with_replies(replies);
@@ -154,14 +155,20 @@ async fn install_post_load_reprobe_undef_surfaces_companion_not_loaded() {
         .await
         .expect_err("expected CompanionNotLoaded");
 
+    let AnchorTokioClientError::Companion(
+        erly_inspect::anchor::tokio::CompanionError::CompanionNotLoaded { our_vsn },
+    ) = err
+    else {
+        panic!("expected CompanionNotLoaded");
+    };
+    assert_eq!(
+        our_vsn, COMPANION_PROTOCOL_VSN,
+        "the error must carry this build's expected companion version"
+    );
+    // A failed install leaves the client without a tracked anchor.
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(
-                erly_inspect::anchor::tokio::CompanionError::CompanionNotLoaded { .. }
-            )
-        ),
-        "expected CompanionNotLoaded, got {err:?}"
+        client.anchor_pid().is_none(),
+        "a failed install must not record an anchor pid"
     );
 
     // Only 4 RPCs: system_info + version probe + load_binary + re-probe.
@@ -223,14 +230,16 @@ async fn install_version_mismatch_surfaces_companion_error() {
         .await
         .expect_err("expected mismatch error");
 
-    assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(
-                erly_inspect::anchor::tokio::CompanionError::CompanionVsnMismatch { .. }
-            )
-        ),
-        "expected CompanionVsnMismatch, got {err:?}"
+    let AnchorTokioClientError::Companion(
+        erly_inspect::anchor::tokio::CompanionError::CompanionVsnMismatch { peer_vsn, our_vsn },
+    ) = err
+    else {
+        panic!("expected CompanionVsnMismatch");
+    };
+    assert_eq!(peer_vsn, 0, "the error must report the peer's version");
+    assert_eq!(
+        our_vsn, COMPANION_PROTOCOL_VSN,
+        "the error must report this build's expected version"
     );
     // Only 2 RPCs: system_info + version probe. No load_binary.
     let messages = sent.lock().unwrap();
@@ -317,10 +326,19 @@ async fn cleanup_now_short_timeout_is_rejected() {
         .cleanup_now(Duration::from_secs(1))
         .await
         .expect_err("expected CleanupTimeoutTooShort");
-    assert!(
-        matches!(err, AnchorTokioClientError::CleanupTimeoutTooShort { .. }),
-        "expected CleanupTimeoutTooShort, got {err:?}"
-    );
+    let AnchorTokioClientError::CleanupTimeoutTooShort {
+        action_count,
+        provided,
+        minimum,
+    } = err
+    else {
+        panic!("expected CleanupTimeoutTooShort");
+    };
+    // The rejection must report the tracked count, the supplied budget,
+    // and the companion-derived floor: 3 actions -> 3 * 5s + 1s = 16s.
+    assert_eq!(action_count, 3);
+    assert_eq!(provided, Duration::from_secs(1));
+    assert_eq!(minimum, Duration::from_secs(16));
     // No additional RPCs were sent.
     assert_eq!(sent.lock().unwrap().len(), sent_before);
 }
@@ -565,24 +583,15 @@ async fn install_driver_panic_mid_install_surfaces_driver_gone() {
 // Anchor pid
 // ---------------------------------------------------------------------------
 
-/// `anchor_pid()` is `None` before install, `Some` after.
+/// `anchor_pid()` is `None` before install, `Some` after. The `Some`
+/// equality check lives in `install_skips_load_when_companion_already_loaded`,
+/// which drives the same already-loaded fixture, action list, and timeout.
 #[tokio::test]
 async fn anchor_pid_is_none_before_install() {
     let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
     let client: AsyncAnchorClient<MockAsyncAdapter> =
         AsyncAnchorClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert!(client.anchor_pid().is_none());
-}
-
-/// `anchor_pid()` returns the pid stored after a successful install.
-#[tokio::test]
-async fn anchor_pid_matches_install_reply() {
-    let pid = make_pid();
-    let (mut client, _sent) = build_with_replies(install_already_loaded_replies(pid.clone()));
-    let local_node = NodeName::parse("erly@127.0.0.1").unwrap();
-
-    client.install(local_node, vec![], TIMEOUT).await.unwrap();
-    assert_eq!(client.anchor_pid().expect("some after install"), &pid);
 }
 
 // ---------------------------------------------------------------------------

@@ -65,16 +65,14 @@ fn which_applications_malformed_entry_not_tuple() {
     // A list containing a non-tuple element.
     let reply = proper_list(vec![atom_term("bad")]);
     let err = parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect_err("should fail");
-    assert!(
-        matches!(
-            err,
-            AppRuntimeError::DecodeKey {
-                key: ErrorKey::WhichApplications,
-                ..
-            }
-        ),
-        "expected DecodeKey(WhichApplications), got {err:?}"
-    );
+    match err {
+        AppRuntimeError::DecodeKey { call, key, got } => {
+            assert_eq!(call, WHICH_APPLICATIONS);
+            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(got, TermDescription::Atom("bad".to_owned()));
+        }
+        other => panic!("expected DecodeKey(WhichApplications), got {other:?}"),
+    }
 }
 
 #[test]
@@ -82,13 +80,14 @@ fn which_applications_malformed_entry_wrong_arity() {
     // A tuple with wrong arity (2 instead of 3).
     let reply = proper_list(vec![tuple(vec![atom_term("kernel"), charlist("desc")])]);
     let err = parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect_err("should fail");
-    assert!(matches!(
-        err,
-        AppRuntimeError::DecodeKey {
-            key: ErrorKey::WhichApplications,
-            ..
+    match err {
+        AppRuntimeError::DecodeKey { call, key, got } => {
+            assert_eq!(call, WHICH_APPLICATIONS);
+            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(got, TermDescription::Tuple(2));
         }
-    ));
+        other => panic!("expected DecodeKey(WhichApplications), got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +105,37 @@ fn get_all_env_returns_proplist() {
     assert_eq!(pairs[0].0.as_str(), "inet_dist_listen_min");
     assert!(matches!(pairs[0].1, Term::Integer(9100)));
     assert_eq!(pairs[1].0.as_str(), "error_logger");
+    assert!(
+        matches!(&pairs[1].1, Term::Atom(a) if a.as_str() == "tty"),
+        "the second env pair must retain its value, got {:?}",
+        pairs[1].1
+    );
+}
+
+/// One reply carrying several rows must retain every entry in order.
+#[test]
+fn which_applications_multiple_rows_preserve_order() {
+    let reply = proper_list(vec![
+        tuple(vec![
+            atom_term("kernel"),
+            charlist("ERTS  CXC 138 10"),
+            charlist("9.2"),
+        ]),
+        tuple(vec![
+            atom_term("stdlib"),
+            binary_str("ERTS  stdlib"),
+            binary_str("5.2"),
+        ]),
+    ]);
+    let entries =
+        parse_which_applications_reply(reply, WHICH_APPLICATIONS).expect("which_applications");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name.as_str(), "kernel");
+    assert_eq!(entries[0].description, "ERTS  CXC 138 10");
+    assert_eq!(entries[0].version, "9.2");
+    assert_eq!(entries[1].name.as_str(), "stdlib");
+    assert_eq!(entries[1].description, "ERTS  stdlib");
+    assert_eq!(entries[1].version, "5.2");
 }
 
 #[test]
@@ -168,6 +198,11 @@ fn get_all_key_unknown_keys_go_to_other() {
     assert_eq!(keys.vsn.as_deref(), Some("9.2"));
     assert_eq!(keys.other.len(), 1);
     assert_eq!(keys.other[0].0.as_str(), "runtime_dependencies");
+    assert_eq!(
+        keys.other[0].1,
+        proper_list(vec![binary_str("erts-13.0")]),
+        "the unknown property must retain its value verbatim"
+    );
 }
 
 #[test]
@@ -178,7 +213,9 @@ fn get_all_key_modules_is_atom_list() {
     let result = parse_get_all_key_reply(reply, GET_ALL_KEY).expect("get_all_key");
     let keys = result.expect("should be Some");
     let modules = keys.modules.expect("modules should be Some");
-    assert!(modules.iter().any(|a| a.as_str() == "kernel"));
+    assert_eq!(modules.len(), 2);
+    assert_eq!(modules[0].as_str(), "kernel");
+    assert_eq!(modules[1].as_str(), "application");
 }
 
 #[test]
@@ -348,6 +385,7 @@ fn get_key_modules_atom_list() {
         ApplicationKeyValue::AtomList(atoms) => {
             assert_eq!(atoms.len(), 2);
             assert_eq!(atoms[0].as_str(), "kernel");
+            assert_eq!(atoms[1].as_str(), "code");
         }
         _ => panic!("expected AtomList, got {val:?}"),
     }
@@ -558,6 +596,11 @@ fn get_key_env_proplist() {
         Some(ApplicationKeyValue::Env(kvs)) => {
             assert_eq!(kvs.len(), 1);
             assert_eq!(kvs[0].0.as_str(), "port");
+            assert!(
+                matches!(&kvs[0].1, Term::Integer(8080)),
+                "the env pair must retain its value, got {:?}",
+                kvs[0].1
+            );
         }
         other => panic!("expected Env, got {other:?}"),
     }

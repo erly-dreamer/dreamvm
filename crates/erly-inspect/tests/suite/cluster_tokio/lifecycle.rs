@@ -483,10 +483,20 @@ async fn drive_loop_deadline_fires_rpc_timeout() {
     let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     // 1 ns is guaranteed to expire before the drive loop gets to check it.
     live.set_timeout(std::time::Duration::from_nanos(1));
+    let started = std::time::Instant::now();
     let err = live.probe().await.unwrap_err();
     assert!(
         matches!(err, ClusterTokioClientError::RpcTimeout { call: "probe" }),
         "expected RpcTimeout {{ call: \"probe\" }}, got {err:?}"
+    );
+    // The error label alone cannot distinguish the selected 1 ns budget
+    // from the client's 5 s default (an empty reply queue ends either
+    // wait the same way). A return far below the default proves the
+    // configured deadline, not the default one, ended the wait.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the selected 1 ns budget must end the wait, not the 5 s default; took {:?}",
+        started.elapsed()
     );
 }
 
@@ -510,6 +520,7 @@ async fn drive_codec_deadline_fires_rpc_timeout() {
     let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
     let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     live.set_timeout(std::time::Duration::from_nanos(1));
+    let started = std::time::Instant::now();
     let err = live.net_kernel_state().await.unwrap_err();
     assert!(
         matches!(
@@ -519,6 +530,15 @@ async fn drive_codec_deadline_fires_rpc_timeout() {
             }
         ),
         "expected RpcTimeout {{ call: \"net_kernel_state\" }}, got {err:?}"
+    );
+    // The labeled timeout alone cannot distinguish the selected 1 ns
+    // budget from the client's 5 s default through the yielding mock.
+    // A return far below the default proves the codec path applied the
+    // configured deadline.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the selected 1 ns budget must end the codec wait, not the 5 s default; took {:?}",
+        started.elapsed()
     );
 }
 

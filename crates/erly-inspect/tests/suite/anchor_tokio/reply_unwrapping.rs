@@ -3,7 +3,7 @@ use std::time::Duration;
 use dreamvm_test_support::otp_harness::mock::{atom_term, charlist, mock_rpc, ok_reply};
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_beam::companion::COMPANION_PROTOCOL_VSN;
-use erly_etf::Term;
+use erly_etf::{Term, TermDescription};
 use erly_inspect::anchor::tokio::{AnchorTokioClientError, AsyncAnchorClient, CompanionError};
 use erly_symbols::{Atom, NodeName, Pid};
 
@@ -202,7 +202,7 @@ async fn dismiss_noproc_surfaces_companion_peer_error() {
 /// not scale with action count; `{error, timeout}` from the companion
 /// surfaces as the generic `PeerError`, not `CleanupTimeoutStillRunning`.
 /// Mirrors the blocking sibling at
-/// `crates/erly-anchor/tests/reply_unwrapping.rs::update_timeout_surfaces_peer_error`.
+/// `crates/erly-inspect/tests/suite/anchor/reply_unwrapping.rs::update_timeout_surfaces_peer_error`.
 #[tokio::test]
 async fn update_timeout_surfaces_peer_error() {
     let mut client = installed_client(vec![error_tuple(atom_term("timeout"))]).await;
@@ -210,12 +210,12 @@ async fn update_timeout_surfaces_peer_error() {
         .update(vec![], TIMEOUT)
         .await
         .expect_err("expected PeerError");
+    let AnchorTokioClientError::Companion(CompanionError::PeerError { reason }) = err else {
+        panic!("expected PeerError for update");
+    };
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(CompanionError::PeerError { .. })
-        ),
-        "expected PeerError for update, got {err:?}"
+        matches!(reason, Term::Atom(ref a) if a.as_str() == "timeout"),
+        "the PeerError must retain the companion's timeout reason, got {reason:?}"
     );
 }
 
@@ -226,12 +226,16 @@ async fn cleanup_now_timeout_still_running() {
         .cleanup_now(CLEANUP_TIMEOUT)
         .await
         .expect_err("expected CleanupTimeoutStillRunning");
+    let AnchorTokioClientError::Companion(CompanionError::CleanupTimeoutStillRunning { elapsed }) =
+        err
+    else {
+        panic!("expected CleanupTimeoutStillRunning");
+    };
+    // The reply arrives from the mock immediately, so the measured
+    // elapsed time is round-trip overhead, nowhere near the budget.
     assert!(
-        matches!(
-            err,
-            AnchorTokioClientError::Companion(CompanionError::CleanupTimeoutStillRunning { .. })
-        ),
-        "expected CleanupTimeoutStillRunning, got {err:?}"
+        elapsed < CLEANUP_TIMEOUT,
+        "the retained elapsed time must reflect the local round trip, got {elapsed:?}"
     );
 }
 
@@ -267,9 +271,14 @@ async fn ping_unexpected_reply() {
         .ping(TIMEOUT)
         .await
         .expect_err("expected UnexpectedReply");
-    assert!(
-        matches!(err, AnchorTokioClientError::UnexpectedReply { context, .. } if context == "erly_companion:ping_anchor"),
-        "expected UnexpectedReply for ping, got {err:?}"
+    let AnchorTokioClientError::UnexpectedReply { context, term } = err else {
+        panic!("expected UnexpectedReply for ping");
+    };
+    assert_eq!(context, "erly_companion:ping_anchor");
+    assert_eq!(
+        term,
+        TermDescription::Atom("wat".to_owned()),
+        "the error must retain the received term"
     );
 }
 
@@ -301,7 +310,3 @@ async fn install_node_down_pre_install_surfaces_error() {
         "expected NodeDown (drive loop converts adapter send errors to Closed), got {err:?}"
     );
 }
-
-// ---------------------------------------------------------------------------
-// OrphanedInstall -- Unknown (RpcTimeout-derived via replies_then_drop)
-// ---------------------------------------------------------------------------
