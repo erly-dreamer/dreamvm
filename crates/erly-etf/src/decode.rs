@@ -598,10 +598,20 @@ impl<'a, 'b> Decoder<'a, 'b> {
         if inflated.len() != uncompressed_size {
             // A mismatch between the declared and actual inflated sizes is
             // a corrupt compressed wrapper, not a truncated term body.
-            return Err(DecodeError::Decompress(format!(
-                "declared uncompressed size {uncompressed_size} does not match {} decompressed bytes",
-                inflated.len()
-            )));
+            // Reading stops at one byte past the declared size, so a full
+            // buffer means the stream exceeded its declaration, not that
+            // the reported count is the stream's true length.
+            let detail = if inflated.len() == uncompressed_size + 1 {
+                format!(
+                    "compressed stream exceeds its declared uncompressed size of {uncompressed_size} bytes"
+                )
+            } else {
+                format!(
+                    "compressed stream ended after {} bytes, below its declared uncompressed size of {uncompressed_size}",
+                    inflated.len()
+                )
+            };
+            return Err(DecodeError::Decompress(detail));
         }
         Ok(inflated)
     }
