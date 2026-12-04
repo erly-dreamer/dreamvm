@@ -162,7 +162,8 @@ fn dream_uds_abstract_addresses_match_otp() {
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(
-        otp_lines, OTP_ROWS,
+        otp_lines,
+        OTP_ROWS,
         "sanity: pinned OTP uds-abstract driver emitted {} of {} expected rows; \
          the driver likely failed before completing or the pinned OTP shifted -- \
          output:\n{}",
