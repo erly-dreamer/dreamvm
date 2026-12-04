@@ -20,8 +20,9 @@
 //! across the two sequential runs (both delete the paths first).
 //!
 //! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
-//! kernel, so a byte difference is a real divergence and a baseline drift fails
-//! loudly.
+//! kernel. The comparison covers the selected `tag|term` rows, decoded from
+//! each engine's stdout, so a differing row is a real divergence and a
+//! baseline drift fails loudly.
 
 #[allow(unused_imports)]
 use crate::support;
