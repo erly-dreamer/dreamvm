@@ -32,14 +32,22 @@ pub(crate) fn fmt_mfa(f: &mut fmt::Formatter<'_>, dialect: Dialect, mfa: &Mfa) -
             // Gleam module rendering mirrors `function_fmt`:
             // - Gleam modules: `mod/sub.function/arity`
             // - Non-Gleam modules: Erlang-form fallback `module:function/arity`
-            if mfa.module.as_str().contains('@') {
-                fmt_gleam_module_atom(f, mfa.module.as_str())?;
+            // Classification mirrors `ModuleRef::from_atom` precedence:
+            // an `Elixir.`-prefixed atom (or bare `Elixir`) is Elixir even
+            // when it also contains `@`, so it takes the Erlang-form
+            // fallback rather than the Gleam split.
+            let module_str = mfa.module.as_str();
+            let is_gleam_atom = module_str != "Elixir"
+                && !module_str.starts_with("Elixir.")
+                && module_str.contains('@');
+            if is_gleam_atom {
+                fmt_gleam_module_atom(f, module_str)?;
                 write!(f, ".")?;
                 fmt_function_name(f, &mfa.function)?;
                 write!(f, "/{}", mfa.arity)
             } else {
                 // Erlang-form fallback.
-                write_atom_name(f, mfa.module.as_str())?;
+                write_atom_name(f, module_str)?;
                 write!(f, ":")?;
                 fmt_function_name(f, &mfa.function)?;
                 write!(f, "/{}", mfa.arity)

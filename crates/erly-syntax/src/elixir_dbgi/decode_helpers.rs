@@ -91,12 +91,30 @@ pub(crate) fn expect_list(mut term: Term, context: &'static str) -> Result<Vec<T
 }
 
 /// Consume a BEAM map term and return the key-value pairs.
+///
+/// Keys must be unique, matching the ETF decoder's guarantee for maps
+/// decoded from bytes: a caller-owned `Term` handed straight to
+/// [`crate::elixir_dbgi::parse_module`] bypasses that decoder, so the
+/// admission boundary re-checks it here. A duplicate key surfaces as
+/// `UnexpectedShape` naming the duplicated key rather than silently
+/// letting first-match-wins reads hide the second entry.
 pub(crate) fn expect_map(
     mut term: Term,
     context: &'static str,
 ) -> Result<Vec<(Term, Term)>, DbgiError> {
     match &mut term {
-        Term::Map(pairs) => Ok(std::mem::take(pairs)),
+        Term::Map(pairs) => {
+            let pairs = std::mem::take(pairs);
+            for (index, (key, _)) in pairs.iter().enumerate() {
+                if pairs[..index].iter().any(|(seen, _)| seen == key) {
+                    return Err(DbgiError::UnexpectedShape {
+                        reason: "duplicate map key",
+                        payload: describe(key),
+                    });
+                }
+            }
+            Ok(pairs)
+        }
         other => Err(DbgiError::UnexpectedShape {
             reason: context,
             payload: describe(other),

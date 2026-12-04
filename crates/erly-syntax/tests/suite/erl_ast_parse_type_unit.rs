@@ -731,6 +731,79 @@ fn type_list_nonempty() {
 }
 
 #[test]
+fn type_list_nonempty_zero_arity_builtin() {
+    // nonempty_list() with an empty argument list is a builtin
+    // (`erl_internal:is_type(nonempty_list, 0)`); `erl_parse` emits `[]`
+    // args for it, and the element decodes as the unconstrained `any()`
+    // like the zero-arity `list()` shape.
+    let term = type_call(1, "nonempty_list", vec![]);
+    let got = parse_type_expr(&term).unwrap();
+    match got {
+        TypeExpr::List {
+            element,
+            list_kind,
+            anno,
+        } => {
+            assert_eq!(list_kind, ListKind::Nonempty);
+            assert_eq!(anno, Anno::new(1));
+            assert_eq!(
+                element,
+                Box::new(TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("any"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                }),
+                "zero-arity nonempty_list element must be any()"
+            );
+        }
+        other => panic!("expected List(Nonempty), got {other:?}"),
+    }
+}
+
+#[test]
+fn type_constraint_rejects_non_subtype_name() {
+    // OTP's builder emits only `is_subtype`; another constraint name is
+    // outside the constraint grammar.
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("constraint"),
+        list(vec![
+            atom_type(1, "is_instance"),
+            list(vec![var_type(1, "V"), type_any(1)]),
+        ]),
+    ]);
+    match parse_type_constraint(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("is_instance"));
+        }
+        other => panic!("expected UnknownTypeTag(is_instance), got {other:?}"),
+    }
+}
+
+#[test]
+fn type_constraint_rejects_non_var_left_operand() {
+    // OTP's builder rejects a left operand that is not a `{var, _, Name}`
+    // node ("bad type variable").
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("constraint"),
+        list(vec![
+            atom_type(1, "is_subtype"),
+            list(vec![atom_type(1, "not_a_var"), type_any(1)]),
+        ]),
+    ]);
+    match parse_type_constraint(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("atom"));
+        }
+        other => panic!("expected UnknownTypeTag(atom), got {other:?}"),
+    }
+}
+
+#[test]
 fn type_list_maybe_improper() {
     // maybe_improper_list(integer(), atom()) -- a two-parameter type that
     // we surface as TypeExpr::Call so both args are preserved (the earlier

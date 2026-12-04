@@ -28,7 +28,7 @@ use erly_symbols::Atom;
 
 use crate::erl_rewrite::error::RewriteError;
 use crate::erl_rewrite::pass::Pass;
-use crate::erl_rewrite::walk::walk_form_bodies_no_guards;
+use crate::erl_rewrite::walk::walk_form_bodies_and_record_defaults;
 
 /// Renames the module `from` to `to`, updating the `-module` attribute
 /// and every same-module reference in a module position.
@@ -59,12 +59,16 @@ impl Pass for RenameModule {
         };
 
         // Fuse form-level renaming with the expression walk so the module's
-        // form vector is collected once.
+        // form vector is collected once. Record field defaults are walked
+        // too: a `from:f()` self-call there is a module-position reference
+        // the same way a body call is.
         let mut rename_expr = |expr| Ok(self.rename_expr(expr));
         let forms = module
             .forms
             .into_iter()
-            .map(|form| walk_form_bodies_no_guards(self.rename_form(form), &mut rename_expr))
+            .map(|form| {
+                walk_form_bodies_and_record_defaults(self.rename_form(form), &mut rename_expr)
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Module { name, forms })

@@ -125,6 +125,26 @@ fn unknown_definition_kind_returns_error() {
 }
 
 #[test]
+fn duplicate_metadata_map_key_is_a_decode_error() {
+    // A caller-owned Term reaches parse_module without the ETF decoder's
+    // duplicate-key guard, so the admission boundary re-checks it: a
+    // repeated key is a typed error rather than a silently-winning first
+    // entry.
+    let meta = Term::Map(vec![
+        (atom("module"), atom("Elixir.Test")),
+        (atom("definitions"), nil_term()),
+        (atom("definitions"), nil_term()),
+        (atom("attributes"), nil_term()),
+        (atom("compile_opts"), nil_term()),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    assert!(
+        matches!(result, Err(DbgiError::UnexpectedShape { reason, .. }) if reason == "duplicate map key"),
+        "expected duplicate-key UnexpectedShape, got {result:?}"
+    );
+}
+
+#[test]
 fn all_four_definition_kinds_decode_correctly() {
     for kind in ["def", "defp", "defmacro", "defmacrop"] {
         let meta = minimal_metadata(

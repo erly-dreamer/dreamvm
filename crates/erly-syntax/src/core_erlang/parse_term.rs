@@ -65,20 +65,27 @@ pub(crate) fn from_term(term: &Term) -> Result<Module> {
 
 /// The module name is encoded as a `c_literal` whose `val` is an atom.
 fn decode_module_name(term: &Term) -> Result<Atom> {
-    let tuple = as_tuple(term).ok_or(CoreErlangError::NotLiteralAtom)?;
+    let tuple = as_tuple(term).ok_or_else(|| not_literal_atom(term))?;
     if tuple.len() != 3 {
-        return Err(CoreErlangError::NotLiteralAtom);
+        return Err(not_literal_atom(term));
     }
     match &tuple[0] {
         Term::Atom(a) if a.as_str() == "c_literal" => {}
-        _ => return Err(CoreErlangError::NotLiteralAtom),
+        _ => return Err(not_literal_atom(term)),
     }
     // c_literal: {c_literal, Anno, Val}. The annotation is checked and
     // dropped: the typed tree keeps only the name atom.
     decode_anno(&tuple[1], "c_literal")?;
     match &tuple[2] {
         Term::Atom(a) => Ok(a.clone()),
-        _ => Err(CoreErlangError::NotLiteralAtom),
+        _ => Err(not_literal_atom(term)),
+    }
+}
+
+/// A `NotLiteralAtom` carrying the rejected term's top-level shape.
+fn not_literal_atom(term: &Term) -> CoreErlangError {
+    CoreErlangError::NotLiteralAtom {
+        got: erly_etf::describe_term(term),
     }
 }
 

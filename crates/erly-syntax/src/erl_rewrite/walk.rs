@@ -117,15 +117,19 @@ pub(crate) fn walk_module_bodies_and_record_defaults(
     })
 }
 
-/// Walk the expression positions in one form while preserving guard contexts.
+/// Walk the expression positions in one form plus field default
+/// expressions in `Form::Record` / `Form::NativeRecord`, skipping guard
+/// contexts ([`FilterMode::SkipGuardTests`]).
 ///
 /// This lets passes combine their form-level transformation with the body
-/// walk in one module-form collection.
-pub(crate) fn walk_form_bodies_no_guards(
+/// walk in one module-form collection. Record defaults are visited because
+/// they are expressions evaluated wherever the record is built, so
+/// reference rewrites must reach them too.
+pub(crate) fn walk_form_bodies_and_record_defaults(
     form: Form,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
 ) -> Result<Form, RewriteError> {
-    walk_form(form, f, FilterMode::SkipGuardTests, false)
+    walk_form(form, f, FilterMode::SkipGuardTests, true)
 }
 
 // ---------------------------------------------------------------------------

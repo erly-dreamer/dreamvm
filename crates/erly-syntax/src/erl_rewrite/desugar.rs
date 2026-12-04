@@ -38,9 +38,12 @@ use crate::erl_rewrite::walk::walk_module_bodies_no_guards;
 /// boolean-operand contract via a third badarg arm.
 ///
 /// Set `error_on_non_boolean = false` to emit a two-clause rewrite (without
-/// the badarg arm). Use this only when the operands are already known to be
-/// boolean; the default (`true`) matches OTP semantics and raises
-/// `{badarg, X}` on a non-boolean operand.
+/// the badarg arm). Use this only when the left operand (the `case`
+/// subject) is already known to be boolean: the case tests only that
+/// operand, and the selected right operand is returned unchanged. The
+/// default (`true`) matches OTP semantics and raises `{badarg, X}` on a
+/// non-boolean left operand; the right operand needs no such constraint
+/// (`true andalso B` returns `B` whatever it is).
 pub struct DesugarBooleanOps {
     /// Whether to emit the third `X -> erlang:error({badarg, X})` clause.
     pub error_on_non_boolean: bool,
@@ -87,16 +90,14 @@ impl DesugarBooleanOps {
                 // the annotation for the whole generated switch from the LEFT
                 // operand (`Anno = element(2, E)`, sys_coverage.erl:198).
                 anno: _,
-            } => {
-                let var_atom = fresh_var(all_vars, counter);
-                Ok(desugar_bool_op(
-                    op,
-                    *left,
-                    *right,
-                    var_atom,
-                    self.error_on_non_boolean,
-                ))
-            }
+            } => Ok(desugar_bool_op(
+                op,
+                *left,
+                *right,
+                all_vars,
+                counter,
+                self.error_on_non_boolean,
+            )),
             other => Ok(other),
         }
     }
@@ -110,7 +111,8 @@ fn desugar_bool_op(
     op: BinOpKind,
     left: Expr,
     right: Expr,
-    var: Atom,
+    all_vars: &HashSet<Atom>,
+    counter: &mut u32,
     error_on_non_boolean: bool,
 ) -> Expr {
     // OTP's bool_switch uses `Anno = element(2, E)` -- the LEFT operand's
@@ -127,18 +129,21 @@ fn desugar_bool_op(
         anno: a.clone(),
     };
     // The aux variable node itself is not generated; only the clause anno
-    // carries generated=true (per sys_coverage.erl:207).
-    let var_expr = || Expr::Var {
-        name: var.clone(),
+    // carries generated=true (per sys_coverage.erl:207). The synthetic
+    // name is allocated lazily, below, only when the badarg arm is
+    // actually emitted.
+    let var_expr = |name: &Atom| Expr::Var {
+        name: name.clone(),
         anno: a.clone(),
     };
 
     // True-arm and false-arm bodies depend on the operator.
     //   andalso: true -> B,  false -> false
     //   orelse:  true -> true, false -> B
+    // The owned right operand moves into exactly the selected arm.
     let (true_body, false_body) = match op {
-        BinOpKind::AndAlso => (vec![right.clone()], vec![false_atom()]),
-        BinOpKind::OrElse => (vec![true_atom()], vec![right.clone()]),
+        BinOpKind::AndAlso => (vec![right], vec![false_atom()]),
+        BinOpKind::OrElse => (vec![true_atom()], vec![right]),
         _ => unreachable!("only called for AndAlso/OrElse"),
     };
 
@@ -169,13 +174,14 @@ fn desugar_bool_op(
         // individual sub-expressions as compiler-synthesised.
         let clause_anno = a.clone().with_generated(true);
 
+        let aux_var = fresh_var(all_vars, counter);
         let badarg_tuple = Expr::Tuple {
             elements: vec![
                 Expr::Atom {
                     value: "badarg".parse().expect("static atom"),
                     anno: a.clone(),
                 },
-                var_expr(),
+                var_expr(&aux_var),
             ],
             anno: a.clone(),
         };
@@ -196,7 +202,7 @@ fn desugar_bool_op(
         };
 
         clauses.push(Clause {
-            patterns: vec![var_expr()],
+            patterns: vec![var_expr(&aux_var)],
             guards: vec![],
             body: vec![erlang_error_call],
             anno: clause_anno,

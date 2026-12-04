@@ -270,7 +270,12 @@ fn error_not_literal_atom_wrong_name_type() {
         nil(), // attrs
         nil(), // defs
     ]);
-    assert_eq!(from_term(&term), Err(CoreErlangError::NotLiteralAtom));
+    assert_eq!(
+        from_term(&term),
+        Err(CoreErlangError::NotLiteralAtom {
+            got: erly_etf::TermDescription::Tuple(3),
+        })
+    );
 }
 
 #[test]

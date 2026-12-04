@@ -157,10 +157,23 @@ pub fn parse_type_constraint(term: &Term) -> Result<TypeConstraint, ParseError> 
             form: "is_subtype_args",
         });
     }
-    let type_args = parse_type_expr_list(var_type_list)?;
+    // Left operand: OTP's builder emits a `{var, _, Name}` node here and
+    // rejects every other node kind as a bad type variable, so a non-var
+    // tag has no vocabulary at this position. (The wildcard name `_`,
+    // which OTP's builder also rejects, is not re-checked here.)
+    let lhs = parse_type_expr(&var_type_list[0])?;
+    if !matches!(lhs, TypeExpr::Var { .. }) {
+        let tag = tuple_tag(&var_type_list[0])
+            .cloned()
+            .ok_or(ParseError::ExpectedTuple {
+                got: describe(&var_type_list[0]),
+            })?;
+        return Err(ParseError::UnknownTypeTag { tag });
+    }
+    let rhs = parse_type_expr(&var_type_list[1])?;
     Ok(TypeConstraint {
         name: constraint_name,
-        args: type_args,
+        args: vec![lhs, rhs],
         anno,
     })
 }
@@ -976,19 +989,34 @@ fn parse_type_nil(term: &Term) -> Result<TypeExpr, ParseError> {
 }
 
 fn parse_type_nonempty_list(term: &Term) -> Result<TypeExpr, ParseError> {
-    // {type, ANNO, nonempty_list, [Element]}
+    // {type, ANNO, nonempty_list, [Element]}  or  {type, ANNO, nonempty_list, []}
+    // `erl_internal:is_type(nonempty_list, 0)` admits the zero-argument
+    // builtin, and `erl_parse` emits an empty argument list for it, so
+    // `nonempty_list()` decodes like `list()`: the unconstrained element
+    // becomes `any()`.
     let elems = tuple_elements(term, 4, "nonempty_list")?;
     let anno = decode_anno(elems[1].clone())?;
     let args = list_elements(&elems[3])?;
-    if args.len() != 1 {
+    let element = if args.is_empty() {
+        let any_name: Atom = "any"
+            .parse()
+            .map_err(|source| ParseError::BadAtomInForm { source })?;
+        Box::new(TypeExpr::Call {
+            module: None,
+            name: any_name,
+            args: vec![],
+            anno: anno.clone(),
+        })
+    } else if args.len() == 1 {
+        Box::new(parse_type_expr(&args[0])?)
+    } else {
         return Err(ParseError::WrongArity {
             expected: 1,
             expected_alt: None,
             got: args.len(),
             form: "nonempty_list",
         });
-    }
-    let element = Box::new(parse_type_expr(&args[0])?);
+    };
     Ok(TypeExpr::List {
         element,
         list_kind: ListKind::Nonempty,
@@ -1151,10 +1179,24 @@ fn parse_fixed_fun_term(
     Ok((args, result, Some(anno)))
 }
 
-/// Parse the constraint name atom from `{atom, _, is_subtype}`.
+/// Parse the constraint name from `{atom, ANNO, is_subtype}`.
+///
+/// OTP's builder (`erl_parse.yrl` `build_constraint`/`build_compat_constraint`)
+/// emits `is_subtype` from an `atom` node and rejects every other
+/// constraint name ("unsupported constraint") and every non-variable left
+/// operand ("bad type variable"), so no valid absform carries another tag
+/// or name here.
 fn parse_constraint_name(term: &Term) -> Result<Atom, ParseError> {
-    let elems = untagged(term, 3, "atom")?;
-    expect_atom(elems[1].clone())
+    let elems = tuple_elements(term, 3, "atom")?;
+    let tag = expect_atom(elems[0].clone())?;
+    if tag.as_str() != "atom" {
+        return Err(ParseError::UnknownTypeTag { tag });
+    }
+    let name = expect_atom(elems[2].clone())?;
+    if name.as_str() != "is_subtype" {
+        return Err(ParseError::UnknownTypeTag { tag: name });
+    }
+    Ok(name)
 }
 
 // ---------------------------------------------------------------------------

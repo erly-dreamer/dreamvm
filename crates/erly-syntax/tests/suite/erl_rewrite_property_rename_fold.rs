@@ -217,6 +217,59 @@ fn rename_module_rewrites_attribute_and_module_positions() {
 }
 
 #[test]
+fn rename_module_rewrites_self_call_in_record_field_default() {
+    // A `from:f()` self-call inside a `-record` field default is a
+    // module-position reference the same way a body call is; the rename
+    // must reach it.
+    let m = Module {
+        name: atom("old"),
+        forms: vec![
+            Form::Module {
+                name: atom("old"),
+                anno: Anno::new(1),
+            },
+            Form::Record {
+                name: atom("r"),
+                fields: vec![RecordFieldDecl {
+                    name: atom("f"),
+                    default: Some(RecordFieldInit {
+                        name: RecordFieldInitName::Named(atom("f")),
+                        value: remote_call("old", "helper", vec![]),
+                        anno: Anno::new(2),
+                    }),
+                    field_type: None,
+                    anno: Anno::new(2),
+                }],
+                anno: Anno::new(2),
+            },
+        ],
+    };
+    let out = RenameModule {
+        from: atom("old"),
+        to: atom("new"),
+    }
+    .run(m)
+    .unwrap();
+
+    let Form::Record { fields, .. } = &out.forms[1] else {
+        panic!("expected record form");
+    };
+    let default = fields[0].default.as_ref().expect("default present");
+    match &default.value {
+        Expr::Call { callee, .. } => match callee.as_ref() {
+            Expr::Remote { module, .. } => {
+                assert!(
+                    matches!(module.as_ref(), Expr::Atom { value, .. } if *value == atom("new")),
+                    "record-default self-call module renamed; got {module:?}"
+                );
+            }
+            _ => panic!("expected remote callee"),
+        },
+        other => panic!("expected call in record default, got {other:?}"),
+    }
+}
+
+#[test]
 fn rename_module_round_trips() {
     let m = rename_module_fixture();
     let forward = RenameModule {

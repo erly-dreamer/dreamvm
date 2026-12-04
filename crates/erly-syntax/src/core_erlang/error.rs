@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use erly_etf::TermDescription;
+
 /// Errors returned by [`crate::core_erlang::from_term`] and
 /// [`crate::core_erlang::render`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -21,10 +23,13 @@ pub enum CoreErlangError {
         detail: String,
     },
 
-    /// A literal-term slot expected to carry an atom (e.g. module name)
-    /// carried a different term type.
-    #[error("expected a literal atom in this position")]
-    NotLiteralAtom,
+    /// A literal-term slot expected to carry an atom (e.g. the module
+    /// name) carried a different term type.
+    #[error("expected a literal atom in this position, got {got}")]
+    NotLiteralAtom {
+        /// Description of the term that was seen instead.
+        got: TermDescription,
+    },
 
     /// The input nests cerl nodes deeper than
     /// [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH).
