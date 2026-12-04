@@ -29,7 +29,10 @@ use super::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 /// before calling.
 ///
 /// All recognised property keys are decoded into typed fields on [`App`];
-/// unrecognised keys flow into [`App::other`] in source order.
+/// unrecognised keys flow into [`App::other`] in source order. An `env`
+/// property naming the same parameter twice is rejected, as OTP's
+/// application_controller rejects duplicate environment parameters when
+/// the application is loaded.
 pub fn from_term(term: Term) -> Result<App, AppResourceError> {
     // Validate the outer shape through a borrow first: `NotApplicationTuple`
     // describes the whole input term, which is no longer describable once

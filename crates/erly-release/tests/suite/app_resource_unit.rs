@@ -187,12 +187,15 @@ fn err_property_not_key_value_triple() {
 
 #[test]
 fn err_property_not_key_value_key_not_atom() {
-    // Key is an integer, not an atom.
+    // Key is an integer, not an atom. The diagnostic must name the actual
+    // problem (a non-atom key), not the tuple shape: reverting the wording
+    // fix makes this assertion fail.
     let term = app_tuple("foo", vec![tuple(vec![Term::SmallInteger(1), nil()])]);
-    assert!(matches!(
-        from_term(term),
-        Err(AppResourceError::PropertyNotKeyValue { .. })
-    ));
+    let err = from_term(term).unwrap_err();
+    assert!(
+        err.to_string().contains("atom key"),
+        "diagnostic must name the non-atom key problem: {err}"
+    );
 }
 
 /// OTP's application_controller rejects a duplicate environment parameter
@@ -924,6 +927,31 @@ fn render_reserved_key_in_other_is_dropped() {
     assert_eq!(
         n_apps_entries, 1,
         "rendered output must carry exactly one `applications` entry; got:\n{rendered}"
+    );
+    // Count the raw consult properties by key atom, before any typed
+    // parse deduplicates repeated keys: an extra `{'applications', ...}`
+    // entry after the canonical one would still type-parse to the right
+    // field, so only the raw count witnesses render-level uniqueness.
+    let raw = erly_etf::consult::parse_term(rendered.as_bytes())
+        .expect("rendered output must be a single consult term");
+    let Term::Tuple(top) = &raw else {
+        panic!("rendered output is not a 3-tuple: {rendered}");
+    };
+    let Term::List { elements, tail: _ } = &top[2] else {
+        panic!("properties slot is not a list: {rendered}");
+    };
+    let raw_apps = elements
+        .iter()
+        .filter(|p| {
+            matches!(
+                p,
+                Term::Tuple(kv) if matches!(&kv[0], Term::Atom(a) if a.as_str() == "applications")
+            )
+        })
+        .count();
+    assert_eq!(
+        raw_apps, 1,
+        "raw rendered properties must carry exactly one applications entry; got:\n{rendered}"
     );
     let reparsed =
         from_source_bytes(rendered.as_bytes()).expect("rendered output must re-parse cleanly");
