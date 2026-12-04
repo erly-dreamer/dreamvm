@@ -238,15 +238,17 @@ where
         // Skipped peers are not retried (they weren't Up).
 
         // Retry loop: absorb transient first-contact Closed races. Each
-        // attempt is capped at the remaining whole-begin allowance.
+        // attempt is capped at the remaining whole-begin allowance, and
+        // the backoff never sleeps past it.
         for _ in 0..4 {
             if pending_nodes.is_empty() {
                 break;
             }
-            if Instant::now() >= overall {
+            let remaining = overall.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(remaining.min(Duration::from_millis(100)));
             // Workers self-drive reconnects, so a `peers()` snapshot paces
             // the wait (and keeps panic processing current) without draining
             // the caller-facing event queue: this session only borrows the
@@ -254,6 +256,9 @@ where
             let _ = pool.peers();
 
             let remaining = overall.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let (new_ok, still_failed) =
                 retry_begin_peers(pool, pending_nodes, &local_caller, &config, remaining);
             for (node, cs) in new_ok {
@@ -475,9 +480,17 @@ where
     A::Error: fmt::Display,
 {
     let _ = local; // Rpc is now managed by the worker thread
+    // One allowance for the whole peer pass: each peer's stage is capped
+    // at what remains, so N pending peers cannot multiply the budget.
+    let overall = deadline_after(timeout);
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     for node in pending {
+        let remaining = overall.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            failures.push(node);
+            continue;
+        }
         let cfg = config.clone();
         let result = pool.with_peer(&node, move |adapter, rpc| {
             let mut cs = PeerCoverState {
@@ -491,7 +504,7 @@ where
                 mode: cfg.mode,
                 form_patch_states: Vec::new(),
             };
-            begin_peer(rpc, adapter, &mut cs, &cfg, timeout).map(|()| cs)
+            begin_peer(rpc, adapter, &mut cs, &cfg, remaining).map(|()| cs)
         });
         match result {
             Ok(Ok(cs)) => successes.push((node, cs)),

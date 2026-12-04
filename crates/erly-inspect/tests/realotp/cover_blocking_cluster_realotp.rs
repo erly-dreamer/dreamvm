@@ -219,12 +219,19 @@ fn make_pool(
 /// Uses the same connection path as the single-peer realotp tests: builds a
 /// `HandshakeIdentity` via `fixture.local_identity` and calls
 /// `erly_dist::blocking::connect` directly.
-fn aux_connect(fixture: &OtpFixture, local_short: &str) -> Result<(DistConnection, Rpc), String> {
+fn aux_connect(
+    fixture: &OtpFixture,
+    local_short: &str,
+    budget: Duration,
+) -> Result<(DistConnection, Rpc), String> {
     let local = fixture.local_identity(local_short);
     let peer = fixture.peer_node_name();
-    let conn =
-        erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
-            .map_err(|e| format!("aux_connect {peer}: {e}"))?;
+    // The connect must not outlive the caller's allowance: cap the
+    // fixture's default connect timeout at what remains.
+    let mut opts = fixture.connect_options();
+    opts.connect_timeout = opts.connect_timeout.min(budget);
+    let conn = erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts)
+        .map_err(|e| format!("aux_connect {peer}: {e}"))?;
     let lc = LocalCaller::try_from(&local).map_err(|e| format!("local_caller: {e}"))?;
     let rpc = Rpc::new(lc, false);
     Ok((conn, rpc))
@@ -244,8 +251,9 @@ fn recv_reply_or_closed(
         if Instant::now() >= deadline {
             return Err("recv_reply timeout".to_owned());
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let events = conn
-            .poll(Duration::from_millis(200))
+            .poll(remaining.min(Duration::from_millis(200)))
             .map_err(|e| format!("poll: {e}"))?;
         for ev in events {
             rpc.on_event(ev);
@@ -311,7 +319,8 @@ fn reload_covworker_retry(
         );
 
         let short = format!("{attempt_short_prefix}_{attempt}");
-        let (mut conn, mut rpc) = match aux_connect(fixture, &short) {
+        let connect_budget = deadline.saturating_duration_since(Instant::now());
+        let (mut conn, mut rpc) = match aux_connect(fixture, &short, connect_budget) {
             Ok(v) => v,
             Err(e) => {
                 last_failure = e;
@@ -338,7 +347,7 @@ fn reload_covworker_retry(
         match recv_reply_or_closed(&mut rpc, &mut conn, pending_id, deadline) {
             Err(e) => panic!("reload_covworker_retry: {e}"),
             Ok(None) => {
-                // Observed disconnect before reply -- retry with a fresh
+                // Observed disconnect before reply; retry with a fresh
                 // connection.
                 last_failure = "connection closed before reply".to_owned();
                 thread::sleep(Duration::from_millis(50));
@@ -363,7 +372,7 @@ fn reload_covworker_retry(
     }
 }
 
-/// Drive `covworker:go/0` exactly `n` times on `fixture`.
+/// Drive `covworker:go/0` until `n` replies are acknowledged on `fixture`.
 ///
 /// Retries with a fresh connection if the connection closes transiently.
 /// On a successful connection, all `n` calls are driven before returning.
@@ -393,7 +402,8 @@ fn drive_covworker_retry(
         );
 
         let short = format!("{attempt_short_prefix}_{attempt}");
-        let (mut conn, mut rpc) = match aux_connect(fixture, &short) {
+        let connect_budget = deadline.saturating_duration_since(Instant::now());
+        let (mut conn, mut rpc) = match aux_connect(fixture, &short, connect_budget) {
             Ok(v) => v,
             Err(e) => {
                 last_failure = e;
@@ -499,7 +509,8 @@ fn wait_covworker_loaded(fixture: &OtpFixture, budget: Duration) {
             "covworker preload not observed on the peer within the remaining budget"
         );
         let attempt_short = crate::unique_client_name("covwait");
-        if let Ok((mut conn, mut rpc)) = aux_connect(fixture, &attempt_short) {
+        let connect_budget = deadline.saturating_duration_since(Instant::now());
+        if let Ok((mut conn, mut rpc)) = aux_connect(fixture, &attempt_short, connect_budget) {
             let args = Term::List {
                 elements: vec![Term::Atom(a("covworker"))],
                 tail: Box::new(Term::Nil),
@@ -676,7 +687,7 @@ fn three_node_survey_all_succeed() {
     // fallback, so `end` owns the reset.)
     for (idx, f) in [&f1, &f2, &f3].iter().enumerate() {
         let short = format!("covcluster1_mode_probe_{idx}");
-        let (mut conn, mut rpc) = aux_connect(f, &short).expect("mode probe connect");
+        let (mut conn, mut rpc) = aux_connect(f, &short, remaining()).expect("mode probe connect");
         let (pending_id, msg) = rpc.call(a("code"), a("get_coverage_mode"), Term::Nil);
         conn.send(msg).expect("send mode probe");
         let reply = recv_reply_or_closed(
