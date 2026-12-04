@@ -1,7 +1,7 @@
 # erly-project-probe oracle: gleam::deps tree
 # Tool: gleam 1.15.0
 # Captured against fixtures/projects/gleam_demo/
-# Regenerate via: cargo xtask gen-project-probe-oracle
+# Committed static capture; no regeneration command exists in this tree.
 #
 # Body below is verbatim stdout (real UTF-8 box-drawing characters).
 probe_demo v1.0.0

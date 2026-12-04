@@ -1,12 +1,10 @@
 # vm_args_oracle.toml -- committed differential oracle for
 # erly-config's vm.args parser (`parse_vm_args`).
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-vm-args-oracle
-#
-# OTP (mise-pinned canonical): 29.1.2
-# Probe:   crates/xtask/oracles/vm-args/probe.erl
-# Inputs:  crates/xtask/oracles/vm-args/inputs.toml
+# Committed static capture against the mise-pinned OTP (29.1.2). No
+# regeneration command exists in this tree; a re-capture means booting
+# a child `erl -args_file <fixture>` and recording
+# `term_to_binary(init:get_arguments())`.
 #
 # Each entry's reply_hex is term_to_binary(init:get_arguments())
 # captured from a child `erl -args_file <fixture>` boot -- OTP's

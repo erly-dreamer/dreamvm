@@ -4,8 +4,9 @@
 //! `from_source_bytes`, and asserts expected shape properties (name, module
 //! count, dependency list, presence/absence of `mod_callback` / `start_phases`).
 //!
-//! Regenerate the OTP-sourced fixtures with:
-//!   cargo xtask gen-app-resource-fixtures
+//! The `.app.src` fixtures are committed files captured from the pinned
+//! OTP source tree; there is no regeneration command for them in this
+//! tree.
 //!
 //! Per ADR 0010: view-crate oracle-inheritance criterion; no dedicated
 //! oracle file. Real-fixture corpus + property round-trip + per-error

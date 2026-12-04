@@ -2,8 +2,8 @@
 //!
 //! Decodes each committed fixture from `tests/fixtures/relup_fixtures.toml`,
 //! calls `from_term`, pretty-prints, and asserts structural correctness.
-//! Regenerate the fixtures with:
-//!   cargo xtask gen-relup-fixtures
+//! The fixtures are a committed static capture; the module header of
+//! `tests/fixtures/relup_README.md` describes their provenance.
 //!
 //! Per ADR 0008: the oracle discipline for format and protocol crates.
 
@@ -38,7 +38,7 @@ fn load_fixtures() -> Vec<FixtureEntry> {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/relup_fixtures.toml"
     ))
-    .expect("fixtures/relup_fixtures.toml must exist; run `cargo xtask gen-relup-fixtures`");
+    .expect("fixtures/relup_fixtures.toml must exist (a committed static capture)");
 
     let file: FixtureFile = toml::from_str(&text).expect("valid TOML");
     file.entry
@@ -49,7 +49,7 @@ fn test_all_fixtures_parse_and_print() {
     let entries = load_fixtures();
     assert!(
         !entries.is_empty(),
-        "fixture file is empty; run `cargo xtask gen-relup-fixtures`"
+        "fixture file is empty"
     );
 
     for entry in &entries {

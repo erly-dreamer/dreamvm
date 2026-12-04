@@ -4,17 +4,11 @@ ETF-encoded `.relup` terms for the real-fixture round-trip tests.
 
 ## Contents
 
-- `relup_fixtures.toml` -- the fixture corpus, committed and regenerated
-  via `cargo xtask gen-relup-fixtures`.
-
-## Regenerating
-
-```
-cargo xtask gen-relup-fixtures
-```
-
-Requires OTP (`escript`) on `PATH`, pinned via `mise.toml` at the workspace
-root. Run `mise install` once to fetch the pinned versions.
+- `relup_fixtures.toml` -- the fixture corpus, a committed static
+  capture of the source `.relup` files below against the mise-pinned
+  OTP. No regeneration command exists in this tree; a re-capture
+  means consulting `term_to_binary` of each source file's consult
+  term against the pinned toolchain.
 
 ## Fixture sources
 
