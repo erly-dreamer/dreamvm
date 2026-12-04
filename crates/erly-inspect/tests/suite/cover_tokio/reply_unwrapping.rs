@@ -334,11 +334,11 @@ async fn begin_explicit_native_no_support_returns_cover_not_available() {
 
 #[tokio::test]
 async fn begin_native_success_function_mode() {
-    // begin sequence: coverage_support -> set_coverage_mode -> erlang:loaded
+    // begin sequence: coverage_support -> erlang:loaded -> set_coverage_mode
     let replies = vec![
         atom_term("true"),      // coverage_support
+        atom_list(&["my_mod"]), // erlang:loaded (roster query precedes the mode write)
         atom_term("function"),  // set_coverage_mode returns previous mode atom
-        atom_list(&["my_mod"]), // erlang:loaded
     ];
     let mut client = build_client(replies);
     let config = native_config_include("my_mod");
@@ -349,15 +349,17 @@ async fn begin_native_success_function_mode() {
 #[tokio::test]
 async fn begin_loaded_badrpc_lifts_to_bad_rpc() {
     // begin sequence with ModuleFilter::All queries erlang:loaded/0 after
-    // coverage_support + set_coverage_mode. A badrpc on loaded/0 (e.g. the
-    // node going down mid-call) must surface as the top-level BadRpc variant
-    // with the reason term preserved, not flattened into UnexpectedReply.
+    // coverage_support and BEFORE set_coverage_mode, so a failed roster
+    // query cannot strand the peer's future-load default. A badrpc on
+    // loaded/0 (e.g. the node going down mid-call) must surface as the
+    // top-level BadRpc variant with the reason term preserved, not
+    // flattened into UnexpectedReply.
     let replies = vec![
         atom_term("true"),             // coverage_support
-        atom_term("function"),         // set_coverage_mode
-        badrpc(atom_term("nodedown")), // erlang:loaded/0
+        badrpc(atom_term("nodedown")), // erlang:loaded/0 (before the mode write)
     ];
-    let mut client = build_client(replies);
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    let mut client = CoverTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let config = CoverConfig {
         path: CoverPath::Native,
         mode: CoverageMode::Function,
@@ -375,6 +377,14 @@ async fn begin_loaded_badrpc_lifts_to_bad_rpc() {
         }
         other => panic!("expected BadRpc, got {other:?}"),
     }
+    // The roster query failed before the mode write: the only sends are
+    // the coverage_support probe and the loaded/0 request itself; no
+    // set_coverage_mode RPC may have been sent.
+    let sent_count = sent.lock().unwrap().len();
+    assert_eq!(
+        sent_count, 2,
+        "a failed roster query must not reach set_coverage_mode, sent {sent_count}"
+    );
 }
 
 #[tokio::test]
@@ -422,8 +432,8 @@ async fn snapshot_function_mode_returns_snapshot() {
     let fn_entry = fn_coverage_entry("go", 0, true);
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         proper_list(vec![fn_entry]),
     ];
     let mut client = build_client(replies);
@@ -441,8 +451,8 @@ async fn snapshot_function_mode_returns_snapshot() {
 async fn snapshot_pipelines_module_rpcs() {
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["mod_a", "mod_b"]),
+        atom_term("function"),
         proper_list(vec![fn_coverage_entry("run_a", 0, true)]),
         proper_list(vec![fn_coverage_entry("run_b", 0, false)]),
     ];
@@ -479,8 +489,8 @@ async fn snapshot_not_covered_module_skipped() {
     let not_covered_reply = badrpc(exit_badarg);
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         not_covered_reply,
     ];
     // Keep the send record: the expected empty snapshot is only meaningful
@@ -528,8 +538,8 @@ async fn snapshot_and_reset_skips_reset_for_not_covered_module() {
     ]);
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         badrpc(exit_badarg),
         // Deliberately no reset reply: a reset request for the skipped
         // module would have nothing to consume.
@@ -582,8 +592,8 @@ async fn reset_not_begun_returns_session_not_begun() {
 async fn reset_ok_reply_succeeds() {
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         atom_term("ok"), // reset_coverage returns ok
     ];
     let mut client = build_client(replies);
@@ -597,8 +607,8 @@ async fn reset_ok_reply_succeeds() {
 async fn reset_pipelines_module_rpcs() {
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["mod_a", "mod_b"]),
+        atom_term("function"),
         atom_term("ok"),
         atom_term("ok"),
     ];
@@ -630,8 +640,8 @@ async fn reset_unexpected_reply_surfaces_unexpected_reply() {
     let error_reply = error_tuple(atom_term("not_supported"));
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         error_reply,
     ];
     let mut client = build_client(replies);
@@ -663,8 +673,8 @@ async fn snapshot_and_reset_returns_snapshot_and_zeroes() {
     let fn_entry = fn_coverage_entry("go", 0, true);
     let replies = vec![
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         proper_list(vec![fn_entry]), // snapshot get_coverage
         atom_term("ok"),             // reset reset_coverage
     ];
@@ -696,8 +706,8 @@ async fn end_returns_final_snapshot() {
     let fn_entry = fn_coverage_entry("run", 1, false);
     let replies = vec![
         atom_term("true"),           // coverage_support
-        atom_term("function"),       // set_coverage_mode (begin)
         atom_list(&["my_mod"]),      // erlang:loaded
+        atom_term("function"),       // set_coverage_mode (begin)
         proper_list(vec![fn_entry]), // get_coverage (snapshot in end)
         atom_term("none"),           // set_coverage_mode(none) in end
     ];
@@ -718,15 +728,15 @@ async fn end_then_begin_again_is_allowed() {
     let replies = vec![
         // first begin
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
         // first end: snapshot + set_coverage_mode(none)
         proper_list(vec![fn_entry.clone()]),
         atom_term("none"), // set_coverage_mode(none) reply
         // second begin
         atom_term("true"),
-        atom_term("function"),
         atom_list(&["my_mod"]),
+        atom_term("function"),
     ];
     let mut client = build_client(replies);
     let config = native_config_include("my_mod");
@@ -744,8 +754,8 @@ async fn between_runs_operation_and_returns_final_snapshot() {
     let fn_entry = fn_coverage_entry("run", 0, true);
     let replies = vec![
         atom_term("true"),           // coverage_support
-        atom_term("function"),       // set_coverage_mode (begin)
         atom_list(&["my_mod"]),      // erlang:loaded
+        atom_term("function"),       // set_coverage_mode (begin)
         proper_list(vec![fn_entry]), // get_coverage (snapshot in end)
         atom_term("none"),           // set_coverage_mode(none) in end
     ];
@@ -772,8 +782,8 @@ async fn snapshot_line_mode_returns_line_entries() {
     let line2 = line_coverage_entry(7, false);
     let replies = vec![
         atom_term("true"),
-        atom_term("line"),
         atom_list(&["my_mod"]),
+        atom_term("line"),
         proper_list(vec![line1, line2]),
     ];
     let mut client = build_client(replies);
@@ -853,8 +863,8 @@ async fn begin_native_success_function_counters_mode() {
     let item = Term::Tuple(vec![key, Term::Integer(5)]); // count=5
     let replies = vec![
         atom_term("true"),              // coverage_support
-        atom_term("function_counters"), // set_coverage_mode returns previous mode
         atom_list(&["my_mod"]),         // erlang:loaded
+        atom_term("function_counters"), // set_coverage_mode returns previous mode
         proper_list(vec![item]),        // get_coverage (in end)
         atom_term("none"),              // set_coverage_mode(none) in end
     ];
@@ -888,8 +898,8 @@ async fn begin_native_success_line_counters_mode() {
     let item2 = Term::Tuple(vec![Term::Integer(15), Term::Integer(0)]);
     let replies = vec![
         atom_term("true"),               // coverage_support
-        atom_term("line_counters"),      // set_coverage_mode returns previous mode
         atom_list(&["my_mod"]),          // erlang:loaded
+        atom_term("line_counters"),      // set_coverage_mode returns previous mode
         proper_list(vec![item1, item2]), // get_coverage (in end)
         atom_term("none"),               // set_coverage_mode(none) in end
     ];
@@ -928,8 +938,8 @@ async fn begin_with_module_filter_all() {
     let fn_entry = fn_coverage_entry("go", 0, true);
     let replies = vec![
         atom_term("true"),                // coverage_support
-        atom_term("function"),            // set_coverage_mode
         atom_list(&["my_mod", "kernel"]), // erlang:loaded (includes stdlib)
+        atom_term("function"),            // set_coverage_mode
         proper_list(vec![fn_entry]),      // get_coverage for my_mod
         atom_term("none"),                // set_coverage_mode(none) in end
     ];
@@ -962,8 +972,8 @@ async fn begin_with_module_filter_exclude() {
     let fn_entry = fn_coverage_entry("go", 0, true);
     let replies = vec![
         atom_term("true"),                                      // coverage_support
-        atom_term("function"),                                  // set_coverage_mode
         atom_list(&["my_mod", "my_other_mod", "cover_server"]), // erlang:loaded
+        atom_term("function"),                                  // set_coverage_mode
         proper_list(vec![fn_entry]),                            // get_coverage my_mod
         atom_term("none"),                                      // set_coverage_mode(none)
     ];
@@ -993,8 +1003,8 @@ async fn begin_auto_path_resolves_to_native() {
     let fn_entry = fn_coverage_entry("go", 0, true);
     let replies = vec![
         atom_term("true"),           // coverage_support -> true
-        atom_term("function"),       // set_coverage_mode
         atom_list(&["my_mod"]),      // erlang:loaded
+        atom_term("function"),       // set_coverage_mode
         proper_list(vec![fn_entry]), // get_coverage in end
         atom_term("none"),           // set_coverage_mode(none) in end
     ];

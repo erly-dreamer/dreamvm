@@ -42,8 +42,8 @@ const MAX_IN_FLIGHT_MODULE_RPCS: usize = 64;
 /// ## Lifecycle
 ///
 /// The typical session sequence:
-/// 1. [`begin`] -- probe `coverage_support`, resolve the path, call
-///    `set_coverage_mode`, record the instrumented module set.
+/// 1. [`begin`] -- probe `coverage_support`, resolve the path, record the
+///    filtered loaded-module roster, call `set_coverage_mode`.
 /// 2. [`snapshot`] (repeat as needed) -- read counters without resetting.
 /// 3. [`reset`] (optional) -- zero counters for a "next N seconds" window.
 /// 4. [`end`] -- final snapshot + stop coverage mode.
@@ -195,16 +195,30 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
     /// explicit [`CoverPath::Native`]. Returns
     /// [`CoverTokioClientError::FormPatchDeferred`] when the resolved path
     /// would be [`CoverPath::FormPatch`] (this crate drives the native path
-    /// only; use `erly_inspect::cover::blocking` for form-patch coverage). On success,
-    /// calls `set_coverage_mode` on the peer and records the filtered loaded
-    /// inventory as the query roster. That roster is the set of modules
-    /// later snapshots and resets are driven against; it is not a verified
-    /// instrumented set. `code:set_coverage_mode/1` only sets the peer's
-    /// future-load default, so a member loaded before the mode was set
-    /// becomes instrumented when it is reloaded. The peer reports coverage
-    /// for a member only when its loaded code supports the requested level
-    /// (`erl_bif_coverage.c` raises badarg otherwise); the snapshot reports
-    /// per-module reality and skips such modules.
+    /// only; use `erly_inspect::cover::blocking` for form-patch coverage).
+    /// The filtered loaded inventory is queried via `erlang:loaded/0`
+    /// *before* the mode write: that query is fallible, and failing it
+    /// after `code:set_coverage_mode/1` had already changed the peer's
+    /// future-load default would strand the setting with no recorded
+    /// session to clean up. On success, `set_coverage_mode` runs on the
+    /// peer and the filtered inventory is recorded as the query roster.
+    /// That roster is the set of modules later snapshots and resets are
+    /// driven against; it is not a verified instrumented set.
+    /// `code:set_coverage_mode/1` only sets the peer's future-load
+    /// default, so a member loaded before the mode was set becomes
+    /// instrumented when it is reloaded. The peer reports coverage for a
+    /// member only when its loaded code supports the requested level
+    /// (`erl_bif_coverage.c` raises badarg otherwise); the snapshot
+    /// reports per-module reality and skips such modules.
+    ///
+    /// Calling `begin` while a session is active replaces the recorded
+    /// mode and roster without collecting the earlier session's final
+    /// snapshot, and leaves the peer's mode at the new session's value.
+    /// Call [`end`](Self::end) first to close a session cleanly. A `begin`
+    /// whose roster query fails after a successful mode write (retry
+    /// paths aside) leaves the peer default set while local state stays
+    /// `SessionNotBegun`; recover by calling `begin` again and `end`ing
+    /// the replacement session, or by restarting the peer.
     ///
     /// The `config.module_filter` is applied against the peer's loaded module
     /// list (queried via `erlang:loaded/0`). `AnchorPolicy` is accepted in
@@ -231,6 +245,14 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
             });
         }
 
+        // Query the loaded-module roster and apply the filter before the
+        // mode write: this query is fallible, and failing it after
+        // `set_coverage_mode` changed the peer's default would strand the
+        // setting with no recorded session to clean up (the same
+        // roster-first order the blocking sibling uses).
+        let loaded = self.query_loaded_modules().await?;
+        let instrumented = resolve_module_filter(&config.module_filter, &loaded);
+
         // Call code:set_coverage_mode(Mode).
         let env = RpcEnvelope {
             module: Atom::known("code"),
@@ -240,10 +262,6 @@ impl<A: AsyncAdapter + Send + 'static> CoverTokioClient<A> {
         };
         let reply = self.inner.run_rpc(env).await?;
         parse_set_coverage_mode(reply).map_err(blocking_to_tokio_err)?;
-
-        // Query loaded modules, apply the filter.
-        let loaded = self.query_loaded_modules().await?;
-        let instrumented = resolve_module_filter(&config.module_filter, &loaded);
 
         self.resolved_path = Some(resolved_path);
         self.mode = Some(config.mode);
