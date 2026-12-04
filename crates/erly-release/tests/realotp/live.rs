@@ -9,8 +9,12 @@
 //! Requirements when tools are available:
 //!
 //! - `mise install` has been run (fetches pinned mix/rebar3/gleam).
-//! - Fixture dependency caches have been primed once via
-//!   `just test-deps`.
+//! - Each fixture's dependency cache has been primed once by running the
+//!   tool's own fetch step inside the fixture project under
+//!   `tests/fixtures/project_probe/projects/`: `mix deps.get` in
+//!   `mix_demo`, `rebar3 get-deps` in `rebar3_demo`, and
+//!   `gleam deps download` in `gleam_demo`. No repository recipe wraps
+//!   these; they need network access.
 //!
 //! The tests self-skip when the tool is missing, the corresponding fixture
 //! cache has not been primed yet, or the tool is present but cannot run to a
@@ -22,6 +26,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use erly_release::project_probe::{
     ProbeError, SourceTag, VersionSpec, gleam_deps_list, gleam_deps_tree, mix_deps_tree,
@@ -38,17 +43,41 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// How long the `--version` availability probe may run before the tool
+/// counts as unavailable: a hung child must not hang the suite.
+const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Returns true if `name` is available on PATH.  Used to self-skip live tests
 /// when the required build tool has not been installed (e.g. `mise install` not
 /// yet run in a fresh checkout).
 fn tool_available(name: &str) -> bool {
-    Command::new(name)
+    let Ok(mut child) = Command::new(name)
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + TOOL_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!(
+                        "{name} --version did not exit within {TOOL_PROBE_TIMEOUT:?} -- \
+                         treating as unavailable"
+                    );
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 fn fixture_cache_ready(root: &std::path::Path, relative: &str, hint: &str) -> bool {
@@ -81,7 +110,8 @@ fn skip_unless_parse_regression(test: &str, err: ProbeError) {
     }
     eprintln!(
         "{test}: build tool could not produce a usable result ({err}) -- skipping \
-         (ensure `just test-deps` ran and the toolchain, including Hex, is installed)"
+         (ensure the fixture cache is primed per the module header and the \
+         toolchain, including Hex, is installed)"
     );
 }
 
@@ -96,7 +126,7 @@ fn live_mix() {
         return;
     }
     let root = fixture_path("mix_demo");
-    if !fixture_cache_ready(&root, "deps/plug", "run `just test-deps`") {
+    if !fixture_cache_ready(&root, "deps/plug", "prime the fixture cache (module header has the fetch steps)") {
         return;
     }
     let tree = match mix_deps_tree(&root) {
@@ -137,7 +167,7 @@ fn live_rebar3() {
         return;
     }
     let root = fixture_path("rebar3_demo");
-    if !fixture_cache_ready(&root, "_build/default/lib/cowboy", "run `just test-deps`") {
+    if !fixture_cache_ready(&root, "_build/default/lib/cowboy", "prime the fixture cache (module header has the fetch steps)") {
         return;
     }
     let tree = match rebar3_tree(&root) {
@@ -172,7 +202,7 @@ fn live_gleam_tree() {
         return;
     }
     let root = fixture_path("gleam_demo");
-    if !fixture_cache_ready(&root, "build/packages/wisp", "run `just test-deps`") {
+    if !fixture_cache_ready(&root, "build/packages/wisp", "prime the fixture cache (module header has the fetch steps)") {
         return;
     }
     let tree = match gleam_deps_tree(&root) {
@@ -197,7 +227,7 @@ fn live_gleam_list() {
         return;
     }
     let root = fixture_path("gleam_demo");
-    if !fixture_cache_ready(&root, "build/packages/wisp", "run `just test-deps`") {
+    if !fixture_cache_ready(&root, "build/packages/wisp", "prime the fixture cache (module header has the fetch steps)") {
         return;
     }
     let deps = match gleam_deps_list(&root) {

@@ -66,10 +66,18 @@ fn arb_vsn() -> impl Strategy<Value = Vsn> {
         arb_atom().prop_map(Vsn::Vcs),
         "[a-zA-Z0-9 _.-]{1,20}".prop_map(Vsn::Cmd),
         "[a-zA-Z0-9_./-]{1,20}".prop_map(Vsn::File),
-        (arb_atom(), arb_atom()).prop_map(|(vcs, args_atom)| Vsn::VcsTagged {
-            vcs,
-            args: Term::Atom(args_atom),
-        }),
+        // `cmd` and `file` are the reserved directive heads: the parser
+        // reads `{cmd, _}` / `{file, _}` as the typed string forms, so a
+        // generated VcsTagged carrying one would not round-trip. Types
+        // doc for Vsn::VcsTagged states the same exclusion.
+        (arb_atom(), arb_atom())
+            .prop_filter("reserved vcs directive head", |(vcs, _)| {
+                vcs.as_str() != "cmd" && vcs.as_str() != "file"
+            })
+            .prop_map(|(vcs, args_atom)| Vsn::VcsTagged {
+                vcs,
+                args: Term::Atom(args_atom),
+            }),
     ]
 }
 
@@ -248,6 +256,45 @@ fn fixture(name: &str) -> Vec<u8> {
         .join("tests/fixtures")
         .join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("could not read fixture {name}: {e}"))
+}
+
+#[test]
+/// The reserved directive heads cannot round-trip through a `VcsTagged`:
+/// the parser reads `{cmd, _}` / `{file, _}` as the typed string forms, so
+/// a generated `VcsTagged` carrying one would re-parse as a different
+/// variant (or fail outright on a non-charlist arg). The `arb_vsn`
+/// generator filters them for exactly this reason; this test pins the
+/// hazard itself.
+#[test]
+fn reserved_vcs_head_does_not_round_trip_through_vcs_tagged() {
+    for head in ["cmd", "file"] {
+        let app = App {
+            name: Atom::from_utf8(b"foo").unwrap(),
+            description: None,
+            id: None,
+            vsn: Some(Vsn::VcsTagged {
+                vcs: Atom::from_utf8(head.as_bytes()).unwrap(),
+                args: Term::Atom(Atom::from_utf8(b"short").unwrap()),
+            }),
+            modules: vec![],
+            registered: vec![],
+            applications: vec![],
+            optional_applications: vec![],
+            env: vec![],
+            mod_callback: None,
+            start_phases: None,
+            included_applications: vec![],
+            max_p: None,
+            max_t: None,
+            runtime_dependencies: vec![],
+            other: vec![],
+        };
+        let rendered = render(&app);
+        assert!(
+            from_source_bytes(rendered.as_bytes()).is_err(),
+            "VcsTagged with reserved head {head:?} must not round-trip; got:\n{rendered}"
+        );
+    }
 }
 
 #[test]
