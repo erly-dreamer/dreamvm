@@ -185,6 +185,20 @@ fn unknown_trace_shape_unknown_tag() {
     );
 }
 
+#[test]
+fn unknown_trace_shape_display_carries_term_shape() {
+    // The retained shape description must surface in the Display form
+    // too, so a printed error says what was rejected, not just that
+    // something was.
+    let err = parse_event(atom("hello")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "term did not match any known trace-message shape (term shape: atom `hello`)"
+    );
+    let err = parse_event(tuple(vec![atom("a"), atom("b")])).unwrap_err();
+    assert!(err.to_string().contains("term shape: tuple/2"), "got {err}");
+}
+
 // ---------------------------------------------------------------------------
 // UnknownTraceTag: {trace, Pid, future_tag, ...} -- outer shape is `trace`
 // but the inner tag is not in the known set.
@@ -2101,6 +2115,29 @@ fn seq_trace_send_with_registered_name_endpoint() {
             other => panic!("expected SeqTraceInfo::Send, got {other:?}"),
         },
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn spawn_with_non_pid_child_names_the_event_tag() {
+    // {trace, Pid, spawn, not_a_pid, {m, f, 0}}: the nested pid
+    // conversion error must name the enclosing event tag, not a
+    // generic "pid" label that loses the event context.
+    let mfa = tuple(vec![atom("m"), atom("f"), Term::SmallInteger(0)]);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("spawn"),
+        atom("not_a_pid"),
+        mfa,
+    ]);
+    let err = parse_event(t).unwrap_err();
+    match err {
+        TraceError::InvalidTagPayload { tag, detail } => {
+            assert_eq!(tag, "spawn", "the enclosing event tag: {detail}");
+            assert_eq!(detail, "expected a pid term");
+        }
+        other => panic!("expected InvalidTagPayload, got {other:?}"),
     }
 }
 

@@ -114,12 +114,14 @@ pub enum Tracee {
 /// A timestamp as it appeared on the wire.
 ///
 /// The three variants correspond to the three timestamp flags of
-/// `erlang:trace/3`. Cross-variant comparison is not defined (the
-/// units and epochs differ), so `PartialOrd`/`Ord` order same-variant
-/// values only; the derived impl orders enum variants by declaration
-/// order (NowStyle < Monotonic < StrictMonotonic) for collections
-/// that need a total order, but mixing variants in a single sorted set
-/// is generally a caller bug.
+/// `erlang:trace/3`. Different variants are not physically comparable
+/// (their units and epochs differ): the derived `PartialOrd`/`Ord`
+/// compares same-variant values field by field and falls back to
+/// declaration order (NowStyle < Monotonic < StrictMonotonic) across
+/// variants so collections can hold a total order, but that
+/// cross-variant ordering is an artifact of the derivation, not a
+/// time comparison; mixing variants in a single sorted set is
+/// generally a caller bug.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Timestamp {
@@ -156,11 +158,13 @@ impl Timestamp {
     ///   `mega_seconds * 1_000_000_000_000 + seconds * 1_000_000 +
     ///   micro_seconds`, cast to `i64`; see note on overflow below).
     /// - `Monotonic`: native time units as returned by
-    ///   `erlang:system_info(time_unit)` on the originating VM. On
-    ///   Linux this is typically nanoseconds but is **not guaranteed**:
-    ///   the caller must resolve the unit via
+    ///   `erlang:monotonic_time/0` on the originating VM. On Linux
+    ///   this is typically nanoseconds but is **not guaranteed**: the
+    ///   caller must resolve the unit via
     ///   `TimestampUnit::NativeMonotonic` and a recording-time
-    ///   annotation.
+    ///   annotation (the native scale can be approximated on the
+    ///   originating VM with `erlang:convert_time_unit(1, second,
+    ///   native)`, which OTP documents as an approximation).
     /// - `StrictMonotonic`: same native time units as `Monotonic`; the
     ///   `unique` suffix is ignored for delta purposes.
     ///
@@ -240,14 +244,18 @@ impl Timestamp {
 ///   convention; `erlang:now()` returns `{MegaSec, Sec, MicroSec}`).
 /// - `Nanosecond`: uncommon but possible for custom recording setups.
 /// - `NativeMonotonic`: the unit for `Timestamp::Monotonic` and
-///   `Timestamp::StrictMonotonic` deltas. The native unit is returned
-///   by `erlang:system_info(time_unit)` on the originating VM; on
-///   Linux it is typically nanoseconds but is **not guaranteed by
-///   OTP**: the VM may choose a different resolution on other
-///   platforms. Conversion to a portable unit requires a runtime
-///   query or recording-time annotation. `delta_to_microseconds` and
-///   `delta_to_nanoseconds` both return `None` for `NativeMonotonic`;
-///   the tool must resolve the unit itself.
+///   `Timestamp::StrictMonotonic` deltas. The native unit is the one
+///   `erlang:monotonic_time/0` uses on the originating VM; on Linux
+///   it is typically nanoseconds but is **not guaranteed by OTP**:
+///   the VM may choose a different resolution on other platforms.
+///   Approximate the scale at recording time with
+///   `erlang:convert_time_unit(1, second, native)` on the originating
+///   VM, which OTP documents as an approximation
+///   (`erlang:system_info(time_unit)` is not a valid query).
+///   Conversion to a portable unit requires that annotation.
+///   `delta_to_microseconds` and `delta_to_nanoseconds` both return
+///   `None` for `NativeMonotonic`; the tool must resolve the unit
+///   itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimestampUnit {
@@ -255,8 +263,9 @@ pub enum TimestampUnit {
     Microsecond,
     /// Nanoseconds. Uncommon; may be used by custom recording setups.
     Nanosecond,
-    /// Native VM monotonic time unit (`erlang:system_info(time_unit)`).
-    /// Platform-specific and not resolvable from the trace file alone.
+    /// Native VM monotonic time unit (what `erlang:monotonic_time/0`
+    /// uses on the originating VM). Platform-specific and not
+    /// resolvable from the trace file alone.
     NativeMonotonic,
 }
 
@@ -556,29 +565,40 @@ pub enum TraceEventKind {
     },
 
     // -- running_ports group --
-    /// `{trace, Port, in, AtomOrPort}`.
+    /// `{trace, Port, in, Where}` where `Where` is a driver-callback
+    /// atom or the integer 0 (`PortRunningWhat`); OTP never passes a
+    /// port term here.
     PortIn {
-        /// The driver callback or port that was scheduled in.
+        /// The driver callback that was scheduled in, or
+        /// [`PortRunningWhat::Idle`] for plain scheduling.
         what: PortRunningWhat,
     },
-    /// `{trace, Port, out, AtomOrPort}`.
+    /// `{trace, Port, out, Where}` (same `Where` grammar as
+    /// [`TraceEventKind::PortIn`]).
     PortOut {
-        /// The driver callback or port that was scheduled out.
+        /// The driver callback that was scheduled out, or
+        /// [`PortRunningWhat::Idle`] for plain scheduling.
         what: PortRunningWhat,
     },
-    /// `{trace, Port, in_exiting, AtomOrPort}`.
+    /// `{trace, Port, in_exiting, Where}` (same `Where` grammar as
+    /// [`TraceEventKind::PortIn`]).
     PortInExiting {
-        /// The driver callback or port during exit scheduling-in.
+        /// The driver callback scheduled in during exit, or
+        /// [`PortRunningWhat::Idle`].
         what: PortRunningWhat,
     },
-    /// `{trace, Port, out_exiting, AtomOrPort}`.
+    /// `{trace, Port, out_exiting, Where}` (same `Where` grammar as
+    /// [`TraceEventKind::PortIn`]).
     PortOutExiting {
-        /// The driver callback or port during exit scheduling-out.
+        /// The driver callback scheduled out during exit, or
+        /// [`PortRunningWhat::Idle`].
         what: PortRunningWhat,
     },
-    /// `{trace, Port, out_exited, AtomOrPort}`.
+    /// `{trace, Port, out_exited, Where}` (same `Where` grammar as
+    /// [`TraceEventKind::PortIn`]).
     PortOutExited {
-        /// The driver callback or port after exit scheduling-out.
+        /// The driver callback scheduled out after exit, or
+        /// [`PortRunningWhat::Idle`].
         what: PortRunningWhat,
     },
 
@@ -683,7 +703,9 @@ pub enum ReceiveMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SendTarget {
-    /// A live process.
+    /// A process, identified by pid. Liveness is not encoded here:
+    /// the same target shape appears in `send_to_non_existing_process`
+    /// events, where the target no longer exists.
     Pid(Pid),
     /// A port.
     Port(Port),
@@ -883,6 +905,13 @@ pub enum SeqEndpoint {
 
 // -- Display impls --
 
+/// Writes a label per variant. The process and port contexts of the
+/// shared `link`/`unlink`/`getting_linked`/`getting_unlinked` wire
+/// tags get context-qualified labels here (`port_link`, `link_port`,
+/// ...): OTP's tracer emits the same tag for both contexts
+/// (`erts/preloaded/src/erl_tracer.erl`), and the typed variants are
+/// the discriminator, so Display keeps the two contexts distinguishable
+/// rather than collapsing them onto the wire tag.
 impl fmt::Display for TraceEventKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

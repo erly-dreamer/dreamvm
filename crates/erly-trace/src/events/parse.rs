@@ -233,18 +233,6 @@ fn decode_scheduler_id(
 
 fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
     match term {
-        Term::SmallInteger(n) => Ok(Timestamp::Monotonic(*n as i64)),
-        Term::Integer(n) => Ok(Timestamp::Monotonic(*n as i64)),
-        Term::BigInt(_) => {
-            // Convert BigInt to i64 for Monotonic. Reasonable for monotonic
-            // timestamps in practice (unlikely to exceed i64 range); fail
-            // loud if a value ever does rather than silently truncate.
-            let val = erly_etf::term_to_i64(term).ok_or_else(|| TraceError::IntegerOverflow {
-                context: "timestamp monotonic component",
-                term: describe_term(term),
-            })?;
-            Ok(Timestamp::Monotonic(val))
-        }
         Term::Tuple(els) if els.len() == 3 => {
             // {MegaSec, Sec, MicroSec} -- NowStyle
             let mega = term_to_u32_with_context(
@@ -293,10 +281,23 @@ fn parse_timestamp(term: &Term) -> Result<Timestamp, TraceError> {
                 unique,
             })
         }
-        _ => Err(TraceError::InvalidTagPayload {
-            tag: "timestamp",
-            detail: "unrecognised timestamp shape",
-        }),
+        _ => {
+            // Any integer-bearing term is a native `Monotonic` stamp;
+            // anything else does not match a known timestamp shape. A
+            // BigInt that does not fit i64 surfaces as `IntegerOverflow`
+            // rather than silently truncating.
+            match term_to_i64_strict(term) {
+                Ok(v) => Ok(Timestamp::Monotonic(v)),
+                Err(TermConvertError::NotInteger) => Err(TraceError::InvalidTagPayload {
+                    tag: "timestamp",
+                    detail: "unrecognised timestamp shape",
+                }),
+                Err(TermConvertError::Overflow(desc)) => Err(TraceError::IntegerOverflow {
+                    context: "timestamp monotonic component",
+                    term: desc,
+                }),
+            }
+        }
     }
 }
 
@@ -496,7 +497,7 @@ fn parse_tag_payload(
                     }),
                 },
                 Tracee::Port(_) => {
-                    let to = term_to_pid(el!(3).unwrap())?;
+                    let to = term_to_pid(el!(3).unwrap(), "link")?;
                     Ok(TraceEventKind::PortLink { to })
                 }
             }
@@ -519,7 +520,7 @@ fn parse_tag_payload(
                     }),
                 },
                 Tracee::Port(_) => {
-                    let to = term_to_pid(el!(3).unwrap())?;
+                    let to = term_to_pid(el!(3).unwrap(), "unlink")?;
                     Ok(TraceEventKind::PortUnlink { to })
                 }
             }
@@ -542,7 +543,7 @@ fn parse_tag_payload(
                     }),
                 },
                 Tracee::Port(_) => {
-                    let from = term_to_pid(el!(3).unwrap())?;
+                    let from = term_to_pid(el!(3).unwrap(), "getting_linked")?;
                     Ok(TraceEventKind::PortGettingLinked { from })
                 }
             }
@@ -565,7 +566,7 @@ fn parse_tag_payload(
                     }),
                 },
                 Tracee::Port(_) => {
-                    let from = term_to_pid(el!(3).unwrap())?;
+                    let from = term_to_pid(el!(3).unwrap(), "getting_unlinked")?;
                     Ok(TraceEventKind::PortGettingUnlinked { from })
                 }
             }
@@ -579,7 +580,7 @@ fn parse_tag_payload(
                     detail: "expected at least 2 payload elements",
                 });
             }
-            let child = term_to_pid(el!(3).unwrap())?;
+            let child = term_to_pid(el!(3).unwrap(), "spawn")?;
             let (mfa, args) = parse_mfa_with_args(&mut tuple[4], "spawn")?;
             Ok(TraceEventKind::Spawn { child, mfa, args })
         }
@@ -591,7 +592,7 @@ fn parse_tag_payload(
                     detail: "expected at least 2 payload elements",
                 });
             }
-            let parent = term_to_pid(el!(3).unwrap())?;
+            let parent = term_to_pid(el!(3).unwrap(), "spawned")?;
             let (mfa, args) = parse_mfa_with_args(&mut tuple[4], "spawned")?;
             Ok(TraceEventKind::Spawned { parent, mfa, args })
         }
@@ -643,7 +644,7 @@ fn parse_tag_payload(
                     detail: "expected at least 2 payload elements",
                 });
             }
-            let connected_pid = term_to_pid(el!(3).unwrap())?;
+            let connected_pid = term_to_pid(el!(3).unwrap(), "open")?;
             let driver = term_to_atom(el!(4).unwrap()).ok_or(TraceError::InvalidTagPayload {
                 tag: "open",
                 detail: "driver element is not an atom",
@@ -1037,11 +1038,12 @@ fn term_to_tracee(term: &Term) -> Result<Tracee, TraceError> {
     }
 }
 
-fn term_to_pid(term: &Term) -> Result<Pid, TraceError> {
+/// Decode a pid-typed field of the event named by `tag`.
+fn term_to_pid(term: &Term, tag: &'static str) -> Result<Pid, TraceError> {
     match term {
         Term::Pid(p) => Ok(p.clone()),
         _ => Err(TraceError::InvalidTagPayload {
-            tag: "pid",
+            tag,
             detail: "expected a pid term",
         }),
     }
@@ -1126,6 +1128,20 @@ fn term_to_u64_strict(term: &Term) -> Result<u64, TermConvertError> {
     }
 }
 
+/// Signed conversion shared by the timestamp paths: distinguishes a
+/// non-integer term (`NotInteger`) from a BigInt that overflows i64
+/// range (`Overflow`), so each caller can attach its own typed error
+/// while converting through one ladder.
+fn term_to_i64_strict(term: &Term) -> Result<i64, TermConvertError> {
+    match term {
+        Term::SmallInteger(n) => Ok(i64::from(*n)),
+        Term::Integer(n) => Ok(i64::from(*n)),
+        Term::BigInt(_) => erly_etf::term_to_i64(term)
+            .ok_or_else(|| TermConvertError::Overflow(describe_term(term))),
+        _ => Err(TermConvertError::NotInteger),
+    }
+}
+
 /// Decode an i64 component of the StrictMonotonic timestamp tuple,
 /// distinguishing "not an integer" from "BigInt does not fit i64".
 ///
@@ -1136,20 +1152,15 @@ fn parse_strict_monotonic_i64(
     not_integer_detail: &'static str,
     overflow_context: &'static str,
 ) -> Result<i64, TraceError> {
-    match term {
-        Term::SmallInteger(n) => Ok(*n as i64),
-        Term::Integer(n) => Ok(*n as i64),
-        Term::BigInt(_) => {
-            let as_i64 =
-                erly_etf::term_to_i64(term).ok_or_else(|| TraceError::IntegerOverflow {
-                    context: overflow_context,
-                    term: describe_term(term),
-                })?;
-            Ok(as_i64)
-        }
-        _ => Err(TraceError::InvalidTagPayload {
+    match term_to_i64_strict(term) {
+        Ok(v) => Ok(v),
+        Err(TermConvertError::NotInteger) => Err(TraceError::InvalidTagPayload {
             tag: "timestamp",
             detail: not_integer_detail,
+        }),
+        Err(TermConvertError::Overflow(desc)) => Err(TraceError::IntegerOverflow {
+            context: overflow_context,
+            term: desc,
         }),
     }
 }

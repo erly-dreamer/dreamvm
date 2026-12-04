@@ -53,8 +53,8 @@ pub enum TraceError {
         tag: String,
     },
 
-    /// The tracee element of a `{trace, ...}` tuple was neither a pid nor a
-    /// port.
+    /// The tracee element of a `{trace, ...}` or `{trace_ts, ...}`
+    /// tuple was neither a pid nor a port.
     InvalidTracee,
 
     /// An integer term could not be represented in the target numeric
@@ -97,9 +97,10 @@ impl fmt::Display for TraceError {
                 write!(f, "unknown frame op byte {op} (expected 0 or 1)")
             }
             Self::Etf(e) => write!(f, "ETF decode error: {e}"),
-            Self::UnknownTraceShape { .. } => {
-                f.write_str("term did not match any known trace-message shape")
-            }
+            Self::UnknownTraceShape { term } => write!(
+                f,
+                "term did not match any known trace-message shape (term shape: {term})"
+            ),
             Self::InvalidTagPayload { tag, detail } => {
                 write!(f, "invalid payload for tag `{tag}`: {detail}")
             }

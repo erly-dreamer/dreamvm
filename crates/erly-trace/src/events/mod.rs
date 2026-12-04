@@ -50,13 +50,13 @@
 //!
 //! Erlang's `erlang:trace/3` switches tracing on for one or more
 //! processes or ports, and the tracer writes its events somewhere.
-//! The file trace port (`dbg:trace_port(file, Filename)`) writes
-//! events as a stream of Op-framed ETF blobs: each frame starts with
-//! a one-byte Op (0 for a term, 1 for a dropped-message count)
-//! followed by a big-endian `u32` size and `Size` bytes of ETF. This
-//! crate lifts that stream into typed events; the per-tag tuple
-//! shapes are matched once here so callers do not redo the sifting
-//! work.
+//! The file trace port (`dbg:trace_port(file, Filename)`) writes a
+//! stream of Op-framed records: each frame starts with a one-byte Op
+//! followed by a big-endian `u32`. An Op==0 frame carries `Size`
+//! bytes of ETF; an Op==1 frame has no body, and its `u32` is a
+//! dropped-message count. This crate lifts that stream into typed
+//! events; the per-tag tuple shapes are matched once here so callers
+//! do not redo the sifting work.
 //!
 //! If you are coming from Rust and have not worked with Erlang tracing
 //! before: think of this crate as the typed reader for a binary format
@@ -382,7 +382,7 @@ impl<'a> Iterator for Events<'a> {
 
 /// The fail-fast contract is that the first error is terminal: `done`
 /// latches, and the underlying [`Frames`] also parks at end-of-input on
-/// its own errors. `unit_tests.rs` pins the behaviour; this makes it
-/// part of the type, so adaptors that rely on fusing (`.flatten()`,
-/// `.zip()`, `Iterator::fuse` as a no-op) can do so soundly.
+/// its own errors. Stating it on the type makes it part of the type,
+/// so adaptors that need fusing (`.flatten()`, `.zip()`,
+/// `Iterator::fuse` as a no-op) can do so soundly.
 impl std::iter::FusedIterator for Events<'_> {}
