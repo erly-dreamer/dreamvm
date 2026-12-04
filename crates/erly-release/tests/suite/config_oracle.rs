@@ -36,10 +36,10 @@
 //! directions are covered, with each flag's name AND argument list
 //! matching exactly.
 //!
-//! The test also asserts, per fixture, that our parser *does* recover
-//! the excluded flags (`+`-flags, `-env`) it parses from the fixture
-//! content itself, so the exclusion is a boundary property of `init`,
-//! not a hole in our parse.
+//! The test also asserts, per fixture, that the excluded flags (`+`-flags,
+//! `-env`) the parse recovers equal hand-written expectations taken from
+//! the fixture content, so the exclusion is a boundary property of
+//! `init`, not a hole in our parse.
 //!
 //! Test runs by default -- committed bytes need no live OTP at test time.
 //!
@@ -311,58 +311,74 @@ fn vm_args_parse_matches_otp_get_arguments() {
 }
 
 /// The `+`-flags and `-env` excluded from the differential are not a
-/// hole in our parser: for every fixture, each excluded flag the parse
-/// recovers must come from that fixture's own content (its name and
-/// every argument appear in the raw bytes), and each `-env` must carry
-/// exactly a variable and a value. This keeps the exclusion a property
-/// of `init`'s boundary, not of `parse_vm_args`, and pins it per
-/// fixture rather than corpus-wide.
+/// hole in our parser: for every fixture, the excluded rows the parse
+/// recovers must equal this table exactly -- same flags, same order,
+/// same arguments. The expectations are hand-written from the committed
+/// fixture content, independent of `parse_vm_args`, so a dropped row
+/// (e.g. `+W warn` lost from the emulator fixture) fails even though
+/// the parse-then-inspect shape alone would tolerate it. This keeps
+/// the exclusion a property of `init`'s boundary, not of the parser.
+/// A fixture's excluded row: flag name and its arguments, as parsed.
+type ExcludedRow = (String, Vec<String>);
+
 #[test]
 fn excluded_flags_are_still_parsed() {
+    /// Fixture description -> its expected excluded rows in source order.
+    /// A data table; the nested slice shape is the row grammar itself.
+    #[allow(clippy::type_complexity)]
+    const EXPECTED_EXCLUDED: &[(&str, &[(&str, &[&str])])] = &[
+        ("name and setcookie", &[]),
+        ("sname short-name node", &[]),
+        ("multi-value user flag", &[]),
+        ("repeated -pa code-path flags", &[]),
+        ("argument-less boot flags", &[]),
+        ("proto_dist and kernel config flags", &[]),
+        ("comments and blank lines elided", &[]),
+        (
+            "emulator + flags alongside -flags",
+            &[("+K", &["true"]), ("+P", &["1048576"]), ("+W", &["warn"])],
+        ),
+        (
+            "env flag consumed by erlexec",
+            &[("-env", &["DISPLAY", ":0"])],
+        ),
+        (
+            "representative mixed vm.args",
+            &[("+K", &["true"]), ("+P", &["1048576"])],
+        ),
+    ];
+
     let entries = load_oracle();
-    let mut saw_plus = false;
-    let mut saw_env = false;
-    for entry in &entries {
+    for (description, expected) in EXPECTED_EXCLUDED {
+        let entry = entries
+            .iter()
+            .find(|e| &e.description == description)
+            .unwrap_or_else(|| panic!("oracle entry {description:?} must exist"));
         let parsed = parse_vm_args(entry.content.as_bytes())
-            .unwrap_or_else(|e| panic!("{}: parse_vm_args failed: {e:?}", entry.description));
-        for flag in &parsed.flags {
-            let excluded = flag.name.starts_with('+') || flag.name == "-env";
-            if !excluded {
-                continue;
-            }
-            assert!(
-                entry.content.contains(flag.name.as_str()),
-                "{}: parsed excluded flag {} is not in the fixture content",
-                entry.description,
-                flag.name
-            );
-            for arg in &flag.args {
-                assert!(
-                    entry.content.contains(arg.as_str()),
-                    "{}: excluded flag argument {arg:?} is not in the fixture content",
-                    entry.description
-                );
-            }
-            if flag.name.starts_with('+') {
-                saw_plus = true;
-            } else {
-                // `-env DISPLAY :0` -> name "-env", args ["DISPLAY", ":0"].
-                assert_eq!(
-                    flag.args.len(),
-                    2,
-                    "{}: -env carries two args (var + value)",
-                    entry.description
-                );
-                saw_env = true;
-            }
-        }
+            .unwrap_or_else(|e| panic!("{description}: parse_vm_args failed: {e:?}"));
+
+        let excluded: Vec<ExcludedRow> = parsed
+            .flags
+            .iter()
+            .filter(|f| init_invisible(f))
+            .map(|f| (f.name.clone(), f.args.clone()))
+            .collect();
+        let expected: Vec<ExcludedRow> = expected
+            .iter()
+            .map(|(name, args)| {
+                (
+                    name.to_string(),
+                    args.iter().map(|a| a.to_string()).collect(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            excluded, expected,
+            "{description}: excluded-flag recovery must match the independent \
+             expectation exactly (same flags, same order, same arguments); \
+             content:\n{}",
+            entry.content
+        );
     }
-    assert!(
-        saw_plus,
-        "the oracle corpus must include at least one +-prefixed flag"
-    );
-    assert!(
-        saw_env,
-        "the oracle corpus must include at least one -env flag"
-    );
 }
