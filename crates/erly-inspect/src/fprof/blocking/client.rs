@@ -543,12 +543,22 @@ fn expect_ok(mut reply: Term, call: &'static str) -> Result<(), FprofClientError
                     reason: Box::new(reason.clone()),
                 })
             }
-            [Term::Atom(tag), Term::Atom(server_atom), reason]
-                if tag.as_str() == "EXIT" && server_atom.as_str() == "fprof_server" =>
+            // OTP's only atom-marked EXIT shape is `{'EXIT', fprof_server,
+            // noproc}` (the not-started short-circuit in
+            // `fprof.erl::just_call/1`); a server exit mid-call carries the
+            // real pid instead. Any other reason paired with the atom
+            // marker is not a shape OTP produces and stays UnexpectedReply.
+            [
+                Term::Atom(tag),
+                Term::Atom(server_atom),
+                Term::Atom(reason_atom),
+            ] if tag.as_str() == "EXIT"
+                && server_atom.as_str() == "fprof_server"
+                && reason_atom.as_str() == "noproc" =>
             {
                 Err(FprofClientError::ServerDown {
                     server: FprofServerIdentity::NotRegistered,
-                    reason: Box::new(reason.clone()),
+                    reason: Box::new(Term::Atom(reason_atom.clone())),
                 })
             }
             _ => Err(FprofClientError::UnexpectedReply {
@@ -774,6 +784,26 @@ mod tests {
         assert!(
             matches!(err, FprofClientError::UnexpectedReply { .. }),
             "expected UnexpectedReply for non-fprof_server atom, got {err:?}"
+        );
+    }
+
+    /// OTP's only atom-marked EXIT shape is `{'EXIT', fprof_server,
+    /// noproc}` (`fprof.erl::just_call/1`, the not-started
+    /// short-circuit). The atom marker paired with any other reason is a
+    /// shape OTP does not produce, so it stays `UnexpectedReply` rather
+    /// than adopting the `NotRegistered` identity.
+    #[test]
+    fn exit_tuple_with_fprof_server_atom_and_other_reason_surfaces_as_unexpected_reply() {
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("EXIT")),
+            Term::Atom(Atom::known("fprof_server")),
+            Term::Atom(Atom::known("killed")),
+        ]);
+        let err = expect_ok(reply, "fprof:profile/1")
+            .expect_err("expected Err from EXIT atom tuple with non-noproc reason");
+        assert!(
+            matches!(err, FprofClientError::UnexpectedReply { .. }),
+            "expected UnexpectedReply for non-noproc reason, got {err:?}"
         );
     }
 
