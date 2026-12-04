@@ -67,8 +67,11 @@ fn pid() -> Term {
 
 #[test]
 fn positive_op1_drop_notification() {
-    // An Op==1 frame is an unambiguous plain-trace-events frame: fprof always
-    // starts with an Op==0 call record, so Op==1 is definitively not fprof.
+    // An Op==1 frame with a non-magic continuation is a trace-events
+    // frame within this format family: fprof records are Op==0 ETF
+    // frames, so Op==1 is definitively not fprof. (Op==1 is not
+    // unambiguous in general: disk_log segments share the lead byte,
+    // and the probe excludes them via the magic check below.)
     let bytes = op1_frame(5);
     assert!(
         probe(&bytes),
@@ -79,7 +82,10 @@ fn positive_op1_drop_notification() {
 #[test]
 fn positive_op0_small_tuple_arity_3() {
     // Op==0 with SMALL_TUPLE_EXT (104) and arity 3: too short for any
-    // fprof call record. trace-events accepts it; fprof rejects it.
+    // fprof call record, so the probe accepts it on the framing prefix
+    // alone (probe is a framing-level check; it decodes only when the
+    // arity is shared with fprof). trace-events accepts it; fprof
+    // rejects it.
     let bytes = op0_frame(104 /* SMALL_TUPLE_EXT */, &[0x03 /* arity=3 */]);
     assert!(
         probe(&bytes),
@@ -280,7 +286,11 @@ fn negative_empty() {
 
 #[test]
 fn negative_all_zero() {
-    // All-zero looks like Op==0 with size=0, which is rejected (size must be nonzero).
+    // All-zero bytes fail several structural conditions at once (size 0
+    // in the header, and no valid ETF version or tuple shape behind it),
+    // so this is a junk-input control, not a single-guard isolation.
+    // negative_size_zero below isolates the size rule with a valid
+    // version byte.
     assert!(!probe(&[0u8; 16]), "all-zero should probe false");
 }
 
@@ -299,18 +309,24 @@ fn negative_text_bytes() {
 
 #[test]
 fn negative_size_zero() {
-    // Op==0 with size=0 is invalid (empty ETF body).
+    // Rejection control for a zero declared size. The `size < 2` prefix
+    // rule (an Op==0 body must cover the inspected version and tag
+    // bytes) also rejects this input, so it pins the rejection rather
+    // than a single guard; the cap test isolates the upper bound.
     let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x00, 0x83, 0x70];
     assert!(!probe(&bytes), "Op==0 with size=0 should probe false");
 }
 
 #[test]
 fn negative_size_exceeds_cap() {
-    // Op==0 with size > 16 MiB should probe false.
+    // An arity-3 tuple prefix is accepted on framing alone (no body
+    // decode), so patching only its declared size past the 16 MiB cap
+    // isolates the size guard: with the cap removed the same bytes
+    // would still probe true.
+    let mut bytes = op0_frame(104 /* SMALL_TUPLE_EXT */, &[0x03 /* arity=3 */]);
+    assert!(probe(&bytes), "arity-3 prefix should probe true before patching");
     let over: u32 = 16 * 1024 * 1024 + 1;
-    let mut bytes = vec![0x00u8];
-    bytes.extend_from_slice(&over.to_be_bytes());
-    bytes.extend_from_slice(&[0x83, 0x68, 0x05]); // valid ETF header
+    bytes[1..5].copy_from_slice(&over.to_be_bytes());
     assert!(!probe(&bytes), "size over 16 MiB should probe false");
 }
 
@@ -353,9 +369,14 @@ fn negative_truncated_to_4_bytes() {
 
 #[test]
 fn negative_wrong_etf_version() {
-    // Op==0 with a non-0x83 byte at offset 5.
-    let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x10, 0x84, 0x68];
+    // Op==0 with a non-0x83 byte at offset 5. The frame is otherwise
+    // complete (SMALL_TUPLE_EXT arity 3 behind the version byte probes
+    // true), so the version check alone decides the result.
+    let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x10, 0x84, 0x68, 0x03];
     assert!(!probe(&bytes), "wrong ETF version byte should probe false");
+    // The identical frame with the correct version byte is the control.
+    let bytes = [0x00u8, 0x00, 0x00, 0x00, 0x10, 0x83, 0x68, 0x03];
+    assert!(probe(&bytes), "same frame with 0x83 should probe true");
 }
 
 #[test]

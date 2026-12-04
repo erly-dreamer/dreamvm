@@ -1080,6 +1080,18 @@ fn timestamp_ord_strict_monotonic() {
         unique: 1,
     };
     assert!(a < b);
+    // The derived field ordering also breaks a monotonic tie on the
+    // unique component.
+    let tie_lo = Timestamp::StrictMonotonic {
+        monotonic: 200,
+        unique: 1,
+    };
+    let tie_hi = Timestamp::StrictMonotonic {
+        monotonic: 200,
+        unique: 2,
+    };
+    assert!(tie_lo < tie_hi);
+    assert!(b == tie_lo);
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,7 +1506,8 @@ fn events_halts_after_projection_error() {
     // Frame 0: Op=0 carrying well-formed ETF that is not a trace term
     // (the bare atom `nonsense`), so framing and ETF decode both
     // succeed and only `parse_event` fails. That is the third error
-    // path, distinct from framing and from ETF decode.
+    // path, distinct from framing and from ETF decode; pin the exact
+    // projection error, matching the direct control above.
     let body: &[u8] = &[
         0x83, 0x77, 0x08, b'n', b'o', b'n', b's', b'e', b'n', b's', b'e',
     ];
@@ -1502,9 +1515,11 @@ fn events_halts_after_projection_error() {
     bad_frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
     bad_frame.extend_from_slice(body);
     let err = assert_halts_then_stays_done(&[&bad_frame[..], GOOD_DROP_FRAME].concat());
-    assert!(
-        !matches!(err, TraceError::Etf(_)),
-        "expected a projection error, not an ETF decode error: {err:?}"
+    assert_eq!(
+        err,
+        TraceError::UnknownTraceShape {
+            term: TermDescription::Atom("nonsense".to_owned()),
+        }
     );
 }
 
@@ -1795,7 +1810,8 @@ fn seq_trace_too_short() {
 #[test]
 fn seq_trace_malformed_serial() {
     // {seq_trace, 1, {send, not_a_serial_pair, from, to, msg}}
-    // serial must be {PrevSerial, ThisSerial}.
+    // serial must be {PrevSerial, ThisSerial}; the diagnostic names the
+    // serial field specifically.
     let info = tuple(vec![
         atom("send"),
         atom("not_a_pair"),
@@ -1805,10 +1821,13 @@ fn seq_trace_malformed_serial() {
     ]);
     let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
     let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(err, TraceError::InvalidTagPayload { .. }),
-        "expected InvalidTagPayload for malformed serial, got {err:?}"
-    );
+    match err {
+        TraceError::InvalidTagPayload { tag, detail } => {
+            assert_eq!(tag, "seq_serial", "got {detail}");
+            assert_eq!(detail, "serial is not a 2-tuple");
+        }
+        other => panic!("expected InvalidTagPayload for malformed serial, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1909,7 +1928,10 @@ fn port_term() -> Term {
 
 #[test]
 fn port_tracee_gc_minor_start() {
-    // Port as tracee: exercises the Tracee::Port path and port-group tag routing.
+    // Port as tracee with a GC tag: this pins the outer-tracee
+    // acceptance path (Tracee::Port). The GC payload projection is
+    // shared with pid tracees and covered by the pid gc tests; the
+    // tracee/tag admission question is not what this test establishes.
     let proplist = proper_list(vec![tuple(vec![
         atom("heap_size"),
         Term::SmallInteger(100),
@@ -2054,13 +2076,16 @@ fn port_in_port_term_is_invalid() {
 
 #[test]
 fn seq_trace_send_with_pid_endpoints() {
-    // {seq_trace, 1, {send, {0, 1}, From, To, Msg}} -- Pid endpoints.
+    // {seq_trace, 1, {send, {0, 1}, From, To, Msg}} with distinct Pid
+    // endpoints, so swapping `from` and `to` cannot pass.
     let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
+    let from_pid = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 1, 0, 1);
+    let to_pid = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 2, 0, 1);
     let info = tuple(vec![
         atom("send"),
         serial,
-        pid_term(),
-        pid_term(),
+        Term::Pid(from_pid.clone()),
+        Term::Pid(to_pid.clone()),
         atom("hello"),
     ]);
     let t = tuple(vec![atom("seq_trace"), Term::SmallInteger(1), info]);
@@ -2070,15 +2095,21 @@ fn seq_trace_send_with_pid_endpoints() {
         "expected SeqTrace, got {ev:?}"
     );
     match ev {
-        TraceEvent::SeqTrace(ref msg) => match &msg.info {
-            erly_trace::events::SeqTraceInfo::Send { from, to, .. } => {
-                assert!(
-                    matches!(from, erly_trace::events::SeqEndpoint::Pid(_)),
-                    "expected Pid from, got {from:?}"
-                );
-                assert!(
-                    matches!(to, erly_trace::events::SeqEndpoint::Pid(_)),
-                    "expected Pid to, got {to:?}"
+        TraceEvent::SeqTrace(msg) => match msg.info {
+            erly_trace::events::SeqTraceInfo::Send {
+                serial,
+                from,
+                to,
+                message,
+            } => {
+                assert_eq!(from, erly_trace::events::SeqEndpoint::Pid(from_pid));
+                assert_eq!(to, erly_trace::events::SeqEndpoint::Pid(to_pid));
+                assert_eq!(serial.previous, 0);
+                assert_eq!(serial.current, 1);
+                assert_eq!(message, atom("hello"));
+                assert_eq!(
+                    msg.label,
+                    erly_trace::events::SeqLabel(Term::SmallInteger(1))
                 );
             }
             other => panic!("expected SeqTraceInfo::Send, got {other:?}"),
@@ -2088,8 +2119,10 @@ fn seq_trace_send_with_pid_endpoints() {
 }
 
 #[test]
-fn seq_trace_send_with_registered_name_endpoint() {
-    // {seq_trace, 1, {send, {0, 1}, my_server, my_client, msg}} -- atom endpoints.
+fn seq_trace_send_with_node_atom_endpoints() {
+    // Bare atoms in the endpoint grammar decode as node names
+    // (SeqEndpoint::Node), not registered names: {seq_trace, 1,
+    // {send, {0, 1}, my_server, my_client, msg}}.
     let serial = tuple(vec![Term::SmallInteger(0), Term::SmallInteger(1)]);
     let info = tuple(vec![
         atom("send"),
@@ -2105,11 +2138,15 @@ fn seq_trace_send_with_registered_name_endpoint() {
         "expected SeqTrace, got {ev:?}"
     );
     match ev {
-        TraceEvent::SeqTrace(ref msg) => match &msg.info {
-            erly_trace::events::SeqTraceInfo::Send { from, .. } => {
-                assert!(
-                    matches!(from, erly_trace::events::SeqEndpoint::Node(_)),
-                    "expected RegisteredName from, got {from:?}"
+        TraceEvent::SeqTrace(msg) => match msg.info {
+            erly_trace::events::SeqTraceInfo::Send { from, to, .. } => {
+                assert_eq!(
+                    from,
+                    erly_trace::events::SeqEndpoint::Node(Atom::from_str("my_server").unwrap())
+                );
+                assert_eq!(
+                    to,
+                    erly_trace::events::SeqEndpoint::Node(Atom::from_str("my_client").unwrap())
                 );
             }
             other => panic!("expected SeqTraceInfo::Send, got {other:?}"),

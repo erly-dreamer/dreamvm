@@ -81,7 +81,7 @@ fn check_entry(entry: &OracleEntry) {
     // `drop_frame_count` for historical reasons; it is total dropped messages,
     // not a count of drop frames.
     let mut total_dropped_messages = 0u64;
-    let mut event_tags: Vec<String> = Vec::new();
+    let mut event_tags: Vec<&'static str> = Vec::new();
     let mut has_timestamp = false;
 
     for frame_result in erly_trace::events::frames(&bytes) {
@@ -115,7 +115,7 @@ fn check_entry(entry: &OracleEntry) {
                         if m.timestamp.is_some() {
                             has_timestamp = true;
                         }
-                        event_tags.push(tag_name(&m.event).to_string());
+                        event_tags.push(tag_name(&m.event));
                     }
                     erly_trace::events::TraceEvent::Drop(n) => {
                         total_dropped_messages += *n as u64;
@@ -124,7 +124,7 @@ fn check_entry(entry: &OracleEntry) {
                         if m.timestamp.is_some() {
                             has_timestamp = true;
                         }
-                        event_tags.push("seq_trace".to_string());
+                        event_tags.push("seq_trace");
                     }
                 }
             }
@@ -161,11 +161,11 @@ fn check_entry(entry: &OracleEntry) {
     assert_event_tag_set(&entry.fixture, &event_tags, &entry.event_tags);
 }
 
-fn assert_event_tag_set(fixture: &str, actual: &[String], expected: &[String]) {
+fn assert_event_tag_set(fixture: &str, actual: &[&str], expected: &[String]) {
     // Frames that fail ETF/symbol decode are skipped (see module-level
     // comment). Every successfully decoded tag must still match the OTP
     // oracle in both directions.
-    let actual: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
+    let actual: BTreeSet<&str> = actual.iter().copied().collect();
     let expected: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
     assert_eq!(
         actual, expected,
@@ -173,6 +173,10 @@ fn assert_event_tag_set(fixture: &str, actual: &[String], expected: &[String]) {
     );
 }
 
+/// Project each typed variant onto the wire tag OTP's tracer emitted
+/// for it. Context-distinct variants (e.g. process-link and port-link)
+/// share one wire tag on purpose (`erts/preloaded/src/erl_tracer.erl`);
+/// this mapper only reconstructs the wire tag set.
 fn tag_name(kind: &erly_trace::events::TraceEventKind) -> &'static str {
     use erly_trace::events::TraceEventKind::*;
     match kind {
@@ -222,11 +226,7 @@ fn tag_name(kind: &erly_trace::events::TraceEventKind) -> &'static str {
 
 #[test]
 fn event_tag_set_accepts_repeated_events() {
-    let actual = vec![
-        "call".to_owned(),
-        "return_from".to_owned(),
-        "call".to_owned(),
-    ];
+    let actual = vec!["call", "return_from", "call"];
     let expected = vec!["call".to_owned(), "return_from".to_owned()];
 
     assert_event_tag_set("repeated-events.trc", &actual, &expected);
@@ -235,7 +235,7 @@ fn event_tag_set_accepts_repeated_events() {
 #[test]
 #[should_panic(expected = "decoded event tag set does not match OTP oracle")]
 fn event_tag_set_rejects_unexpected_events() {
-    let actual = vec!["call".to_owned(), "unexpected".to_owned()];
+    let actual = vec!["call", "unexpected"];
     let expected = vec!["call".to_owned()];
 
     assert_event_tag_set("unexpected-event.trc", &actual, &expected);

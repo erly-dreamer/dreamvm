@@ -52,8 +52,11 @@ proptest! {
     }
 
     /// `parse_event` on any ETF-decodable term never panics.
-    /// We build valid ETF bytes from small-integer terms and run them
-    /// through both the decoder and parse_event.
+    /// Samples arbitrary bytes; when they happen to decode as ETF, the
+    /// decoded term runs through `parse_event`. This is sampled
+    /// no-panic coverage only: it does not require successful typed
+    /// projection, and accepted structured terms are pinned by the
+    /// fixture and unit tests.
     #[test]
     fn parse_event_never_panics(
         data in prop::collection::vec(any::<u8>(), 0..=256)
