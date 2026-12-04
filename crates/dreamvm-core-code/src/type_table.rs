@@ -3,13 +3,12 @@
 //! Compact, `OriginAlloc<Code>`-accounted 4-language [`ModuleTypeTable`] distilled at load/build
 //! time from:
 //! 1. OTP 29 `.beam` `"Type"` chunks (`beam_ssa_type` parameter/register bounds),
-//! 2. Erlang `Dbgi` `abstract_code` (`erly-erl-ast` + `erly-spec` + `erly-spec-lower` + `erly-types`
-//!    + `erly-syntax`),
-//! 3. Elixir `1.20.5+` `:elixir_v1` `Dbgi` (`erly-elixir-dbgi` + `erly-elixir-spec` `@spec`,
-//!    `%Struct{}` closed `ALL_ATOM_KEYS` shapes, and `@behaviour` / `@callback`),
-//! 4. Gleam `1.19.2+` `.cache` `ModuleInterface` (`erly-gleam-cache` custom-type ADT variant
-//!    arities, `Int`/`Float` function signatures, and cross-module value references) plus optional
-//!    ancillary `.beam` `"DrmT"` (`DreamType`) IFF chunks (`type-directed-jit-and-languages.md` §3.4).
+//! 2. Erlang `Dbgi` `abstract_code` `-spec` / `-type` declarations (lowered by `erly-types`),
+//! 3. Elixir `1.20.5+` `:elixir_v1` `Dbgi` `@spec`, `%Struct{}` closed key shapes, and
+//!    `@behaviour` / `@callback` attributes (decoded through `erly-syntax`),
+//! 4. Gleam `1.19.2+` `.cache` `ModuleInterface` custom-type ADT variant arities, `Int`/`Float`
+//!    function signatures, and cross-module value references, plus an optional ancillary `.beam`
+//!    `"DrmT"` (`DreamType`) IFF chunk of untrusted hints.
 
 #[cfg(feature = "loader")]
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,7 +57,8 @@ pub const NO_ROOT_LIT_IDX: u32 = u32::MAX;
 /// Fingerprint value for dynamically typed functions with no static signature.
 pub const UNTYPED_SIG_FINGERPRINT: u64 = 0;
 
-/// 4-byte IFF chunk tag for ancillary `DreamType` hints (`type-directed-jit-and-languages.md` §3.4).
+/// 4-byte IFF chunk tag for the ancillary `DreamType` (`DrmT`) IFF chunk of
+/// untrusted hints.
 pub const DRMT_CHUNK_ID: &[u8; 4] = b"DrmT";
 
 /// Compact `Copy` bitmask of runtime `RawWord` tag/shape families a value may inhabit.
@@ -183,8 +183,10 @@ impl TypeTagBits {
         self.0 != 0 && (self.0 & !Self::LIST.0) == 0
     }
 
-    /// Expands sub-tags (`BOOLEAN -> ATOM`, `FLAT_MAP -> MAP`, `BINARY -> BITSTRING`) before
-    /// testing set disjointness so subtypes never register as disjoint.
+    /// Widens supertype tags to the leaf variants they cover (`ATOM` also
+    /// covers `BOOLEAN`, `MAP` also covers `FLAT_MAP`, `BITSTRING` also covers
+    /// `BINARY`) before testing set disjointness so subtypes never register as
+    /// disjoint.
     #[inline]
     #[must_use]
     pub const fn semantic_disjoint(self, other: Self) -> bool {
@@ -259,16 +261,6 @@ impl TypeSourceFlags {
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
-    }
-
-    /// Whether open-world JIT lowering MUST guard this fact with a runtime pre-header check.
-    /// In open-world mode, ONLY `OTP_TYPE_CHUNK` (without unverified overrides) was proven over
-    /// all dynamic callers by `beam_ssa_type`; user `-spec`, `@spec`, Gleam `.cache` (which can be
-    /// called dynamically from untyped Erlang), and `DrmT` are ALWAYS guarded at entry!
-    #[inline(always)]
-    #[must_use]
-    pub const fn requires_open_world_guard(self) -> bool {
-        self.0 != Self::OTP_TYPE_CHUNK.0
     }
 }
 
@@ -1022,6 +1014,13 @@ pub struct LazyTypeTable {
     /// whose `"Attr"` list lives in the literal pool.
     pub(super) module_spec_verified: Option<bool>,
     eager_base: ModuleTypeTable,
+    /// Distillation state shared with every clone, so a clone never observes
+    /// the seed taken but the distilled table not yet published.
+    distillation: std::sync::Arc<LazyDistillation>,
+}
+
+/// The published table and the raw seed that produces it.
+struct LazyDistillation {
     cell: std::sync::OnceLock<ModuleTypeTable>,
     #[cfg(feature = "loader")]
     seed: std::sync::Mutex<Option<Box<LazyDbgiSeed, OriginAlloc<Code>>>>,
@@ -1031,7 +1030,7 @@ impl core::fmt::Debug for LazyTypeTable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LazyTypeTable")
             .field("module_name", &self.module_name_fast())
-            .field("ready", &self.cell.get().is_some())
+            .field("ready", &self.distillation.cell.get().is_some())
             .finish()
     }
 }
@@ -1044,28 +1043,13 @@ impl Default for LazyTypeTable {
 
 impl Clone for LazyTypeTable {
     fn clone(&self) -> Self {
-        if let Some(tbl) = self.cell.get() {
-            return Self {
-                module_spec_verified: self.module_spec_verified,
-                ..Self::ready(tbl.clone())
-            };
-        }
-        #[cfg(feature = "loader")]
-        let cloned_seed = self
-            .seed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|b| Box::new_in((**b).clone(), OriginAlloc::new()));
         Self {
             module_name: alloc_code_slice(&self.module_name),
             has_declared_behaviours: self.has_declared_behaviours,
             has_explicit_import_specs: self.has_explicit_import_specs,
             module_spec_verified: self.module_spec_verified,
             eager_base: self.eager_base.clone(),
-            cell: std::sync::OnceLock::new(),
-            #[cfg(feature = "loader")]
-            seed: std::sync::Mutex::new(cloned_seed),
+            distillation: std::sync::Arc::clone(&self.distillation),
         }
     }
 }
@@ -1089,13 +1073,15 @@ impl LazyTypeTable {
             has_explicit_import_specs: false,
             module_spec_verified: None,
             eager_base: ModuleTypeTable::empty(),
-            cell: {
-                let c = std::sync::OnceLock::new();
-                let _ = c.set(empty_tbl);
-                c
-            },
-            #[cfg(feature = "loader")]
-            seed: std::sync::Mutex::new(None),
+            distillation: std::sync::Arc::new(LazyDistillation {
+                cell: {
+                    let c = std::sync::OnceLock::new();
+                    let _ = c.set(empty_tbl);
+                    c
+                },
+                #[cfg(feature = "loader")]
+                seed: std::sync::Mutex::new(None),
+            }),
         }
     }
 
@@ -1112,9 +1098,11 @@ impl LazyTypeTable {
             has_explicit_import_specs,
             module_spec_verified: None,
             eager_base: ModuleTypeTable::empty(),
-            cell,
-            #[cfg(feature = "loader")]
-            seed: std::sync::Mutex::new(None),
+            distillation: std::sync::Arc::new(LazyDistillation {
+                cell,
+                #[cfg(feature = "loader")]
+                seed: std::sync::Mutex::new(None),
+            }),
         }
     }
 
@@ -1147,7 +1135,7 @@ impl LazyTypeTable {
     #[inline]
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.cell.get().is_some()
+        self.distillation.cell.get().is_some()
     }
 
     /// `O(1)` non-forcing access to the eager load-time [`ModuleTypeTable`] (returning the full
@@ -1157,7 +1145,7 @@ impl LazyTypeTable {
     #[inline]
     #[must_use]
     pub fn eager_table(&self) -> &ModuleTypeTable {
-        match self.cell.get() {
+        match self.distillation.cell.get() {
             Some(distilled) => distilled,
             None => &self.eager_base,
         }
@@ -1175,7 +1163,7 @@ impl LazyTypeTable {
     #[inline]
     #[must_use]
     pub fn get(&self) -> &ModuleTypeTable {
-        if let Some(tbl) = self.cell.get() {
+        if let Some(tbl) = self.distillation.cell.get() {
             return tbl;
         }
         self.init_slow(None)
@@ -1184,7 +1172,7 @@ impl LazyTypeTable {
     #[inline]
     #[must_use]
     pub fn get_with_atoms(&self, atoms: &AtomTable) -> &ModuleTypeTable {
-        if let Some(tbl) = self.cell.get() {
+        if let Some(tbl) = self.distillation.cell.get() {
             return tbl;
         }
         self.init_slow(Some(atoms))
@@ -1194,8 +1182,13 @@ impl LazyTypeTable {
     fn init_slow(&self, live_atoms: Option<&AtomTable>) -> &ModuleTypeTable {
         #[cfg(feature = "loader")]
         {
-            self.cell.get_or_init(|| {
-                let taken = self.seed.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.distillation.cell.get_or_init(|| {
+                let taken = self
+                    .distillation
+                    .seed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 match taken {
                     Some(seed) => distill_from_lazy_seed(
                         *seed,
@@ -1210,7 +1203,9 @@ impl LazyTypeTable {
         #[cfg(not(feature = "loader"))]
         {
             let _ = live_atoms;
-            self.cell.get_or_init(|| self.eager_base.clone())
+            self.distillation
+                .cell
+                .get_or_init(|| self.eager_base.clone())
         }
     }
 
@@ -1224,11 +1219,46 @@ impl LazyTypeTable {
         atoms: &AtomTable,
     ) {
         let _ = self.get_with_atoms(atoms);
-        if let Some(tbl_mut) = self.cell.get_mut() {
+        // Attachment happens at load time, before the module (and any clone of
+        // its table) is shared; a shared completion must not be mutated.
+        let distillation = std::sync::Arc::get_mut(&mut self.distillation)
+            .expect("type table attached after a clone shared its completion");
+        if let Some(tbl_mut) = distillation.cell.get_mut() {
             tbl_mut.attach_gleam_interface(iface, dep_interfaces, exports_map, atoms);
             self.has_declared_behaviours = !tbl_mut.declared_behaviours.is_empty();
             self.has_explicit_import_specs = !tbl_mut.typed_imports.is_empty();
         }
+    }
+}
+
+#[cfg(all(test, feature = "loader"))]
+mod tests {
+    use super::*;
+
+    /// Clones share one distillation completion: initializing the original
+    /// publishes the distilled table for every clone, including a clone taken
+    /// while only the seed existed. A per-clone seed and cell would leave such
+    /// a clone without a seed and without the distilled result.
+    #[test]
+    fn a_clone_shares_one_distillation_completion() {
+        let atoms = AtomTable::new();
+        let table = loader_distill::build_lazy_beam_type_table(
+            1,
+            "clone_completion",
+            &atoms,
+            &[],
+            Some(b"not-real-dbgi"),
+            None,
+            None,
+            &[],
+            &[],
+            &mut |_| None,
+        );
+        assert!(!table.is_ready());
+        let clone = table.clone();
+        let _distilled = table.get();
+        assert!(clone.is_ready());
+        assert!(core::ptr::eq(table.get(), clone.get()));
     }
 }
 
@@ -2143,8 +2173,10 @@ mod loader_distill {
             has_explicit_import_specs,
             module_spec_verified: Some(module_spec_verified),
             eager_base: base_table,
-            cell: std::sync::OnceLock::new(),
-            seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
+            distillation: std::sync::Arc::new(LazyDistillation {
+                cell: std::sync::OnceLock::new(),
+                seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),
+            }),
         }
     }
 
