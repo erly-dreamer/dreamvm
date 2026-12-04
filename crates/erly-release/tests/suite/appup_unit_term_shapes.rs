@@ -111,7 +111,7 @@ fn test_reboot() {
 }
 
 // ---------------------------------------------------------------------------
-// update -- all eight wire forms (six tuple arities)
+// update: all eight wire forms (six tuple arities)
 // ---------------------------------------------------------------------------
 
 #[test]

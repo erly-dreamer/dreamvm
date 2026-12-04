@@ -588,12 +588,47 @@ fn test_malformed_instruction_list_up_side() {
             detail,
         } => {
             assert!(
+                detail.contains("entry 1"),
+                "detail must name the entry position, got: {detail:?}"
+            );
+            assert!(
                 detail.contains("0.9"),
                 "detail must name the entry selector, got: {detail:?}"
             );
             assert!(
                 detail.contains("proper list"),
                 "detail must state the proper-list requirement, got: {detail:?}"
+            );
+        }
+        other => panic!("expected MalformedInstructionList Up, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_malformed_instruction_list_duplicate_selector_names_position() {
+    // Two entries share the selector "1"; the diagnostic must name the
+    // failing entry's one-based position, which the selector alone cannot.
+    let err = from_term(tuple(vec![
+        charlist("1.0"),
+        proper_list(vec![
+            tuple(vec![charlist("1"), proper_list(vec![atom("restart")])]),
+            tuple(vec![charlist("1"), atom("not_a_list")]),
+        ]),
+        Term::Nil,
+    ]))
+    .unwrap_err();
+    match &err {
+        AppupError::MalformedInstructionList {
+            side: VersionSide::Up,
+            detail,
+        } => {
+            assert!(
+                detail.contains("entry 2"),
+                "detail must name the second entry, got: {detail:?}"
+            );
+            assert!(
+                detail.contains("(1)"),
+                "detail must name the shared selector, got: {detail:?}"
             );
         }
         other => panic!("expected MalformedInstructionList Up, got {other:?}"),

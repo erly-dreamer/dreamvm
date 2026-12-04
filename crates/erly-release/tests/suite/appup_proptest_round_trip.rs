@@ -11,8 +11,8 @@
 //!
 //! `print_instruction` emits source-level Erlang; the term the tests hand to
 //! `from_term` is built directly with the ETF constructors, which is exactly
-//! what the printed output represents -- this keeps the parse leg independent
-//! of the print leg.
+//! what the printed output represents, which keeps the parse leg
+//! independent of the print leg.
 
 use erly_etf::Term;
 use erly_release::appup::{
@@ -546,7 +546,7 @@ fn arb_instruction() -> impl Strategy<Value = Instruction> {
                 args: arg_atoms.into_iter().map(Term::Atom).collect(),
             },
         }),
-        // apply -- arguments of length 0..=3 atoms (previously always empty)
+        // apply: arguments of length 0..=3 atoms (previously always empty)
         (arb_atom(), arb_atom(), arb_atom_vec()).prop_map(|(module, function, arg_atoms)| {
             let args: Vec<Term> = arg_atoms.into_iter().map(Term::Atom).collect();
             Instruction::Apply {
@@ -1060,7 +1060,9 @@ proptest! {
                 prop_assert_eq!(&dm2, &dm2_expected, "delete_module 2-tuple mismatch");
 
                 // code_change 2-tuple (defaults to CodeChangeMode::Up);
-                // empty and populated target lists both pin the default mode.
+                // empty and populated target lists both pin the default
+                // mode, and the populated extra is a tuple payload to keep
+                // a composite term in the witness.
                 let cc2 = parse_single(code_change_2tuple(&[]));
                 let cc2_expected = Instruction::CodeChange {
                     mode: CodeChangeMode::Up,
@@ -1068,11 +1070,12 @@ proptest! {
                 };
                 prop_assert_eq!(&cc2, &cc2_expected, "code_change 2-tuple mismatch");
 
-                let cc2_targets = [(module.clone(), Term::Nil)];
+                let extra = Term::Tuple(vec![atom_term("state"), Term::SmallInteger(2)]);
+                let cc2_targets = [(module.clone(), extra.clone())];
                 let cc2p = parse_single(code_change_2tuple(&cc2_targets));
                 let cc2p_expected = Instruction::CodeChange {
                     mode: CodeChangeMode::Up,
-                    targets: vec![(module.clone(), Term::Nil)],
+                    targets: vec![(module.clone(), extra)],
                 };
                 prop_assert_eq!(&cc2p, &cc2p_expected, "code_change 2-tuple targets mismatch");
             }
