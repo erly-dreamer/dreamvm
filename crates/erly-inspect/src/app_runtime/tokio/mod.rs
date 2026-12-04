@@ -37,8 +37,8 @@
 //!
 //! ## Background
 //!
-//! This crate mirrors `erly-app-runtime-blocking` method-for-method.
-//! The difference is runtime: the blocking client owns a thread and
+//! This module mirrors `crate::app_runtime::blocking` method-for-method
+//! (feature `blocking`). The difference is runtime: the blocking client
 //! blocks on each call; this client drives the same codec over a tokio
 //! task and awaits each call. Use this when your application is already
 //! tokio-based and you want non-blocking application introspection and
@@ -69,10 +69,11 @@
 //! The codec types are re-exported from [`crate::app_runtime`] so you do
 //! not need a separate dependency for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-app-runtime-blocking` - blocking sibling with the same API.
-//! - `erly-app-runtime` - the sans-io codec shared by both clients.
+//! - `crate::app_runtime::blocking` - blocking sibling with the same API
+//!   (feature `blocking`).
+//! - [`crate::app_runtime`] - the sans-io codec shared by both clients.
 //!
 //! ## Runtime stance
 //!

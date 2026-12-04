@@ -1,4 +1,4 @@
-//! Key enum for the application BIF family.
+//! Key enum for the `application` module's RPC surface.
 //!
 //! `ApplicationKey` is the closed set of well-known application-spec keys.
 //! Vendor and long-tail keys land in `AppKeys::other` from `get_all_key`,
@@ -35,8 +35,9 @@ pub enum ApplicationKey {
     Id,
     /// `modules`: `[atom()]`.
     Modules,
-    /// `maxP`: `integer() | infinity`. Maximum processes (deprecated;
-    /// the BIF still accepts the key but the value is ignored).
+    /// `maxP`: `integer() | infinity`. Maximum processes. Deprecated in
+    /// OTP: the spec still accepts it and `get_key` still reports it, but
+    /// nothing in `kernel` enforces the value.
     MaxP,
     /// `maxT`: `integer() | infinity`. Maximum time, in milliseconds, that
     /// the application is allowed to run. After the specified time, the

@@ -1,9 +1,11 @@
-//! Typed request and reply shapes for the OTP `application` BIF family.
+//! Typed request and reply shapes for the OTP `application` module's
+//! RPC surface.
 //!
 //! Encodes `application` module calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no connection
-//! management. If you want to query a live node from Rust, use
-//! `erly-app-runtime-blocking` or `erly-app-runtime-tokio` instead,
+//! management. If you want to query a live node from Rust, use the
+//! `crate::app_runtime::blocking` (feature `blocking`) or
+//! `crate::app_runtime::tokio` (feature `tokio`) clients instead,
 //! which drive this codec over a dist connection.
 //!
 //! ## Quick start
@@ -40,7 +42,7 @@
 //! - `get_key/2` returns one spec key for an app.
 //!
 //! Alongside the queries, this codec also covers the application-lifecycle
-//! mutation BIFs: `load/1`, `unload/1`, `start/1,2`, `stop/1`,
+//! mutation functions: `load/1`, `unload/1`, `start/1,2`, `stop/1`,
 //! `ensure_started/1,2`, `ensure_all_started/1,2,3`, `permit/2`,
 //! `set_env/1,2,3,4`, and `unset_env/2,3`.
 //!
@@ -89,15 +91,15 @@
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
 //! (the reply did not match the expected shape), `DecodeKey` for a
 //! specific key value that did not decode, `MutationFailed` for a
-//! mutation BIF's `{error, Reason}` reply, and `EnsureAllStartedFailed`
+//! mutation function's `{error, Reason}` reply, and `EnsureAllStartedFailed`
 //! for `ensure_all_started`'s `{error, {AppName, Reason}}` reply.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-app-runtime-blocking` - blocking client that owns the dist
+//! - `crate::app_runtime::blocking` - blocking client that owns the dist
 //!   connection and drives this codec. Start here if you want to query a
-//!   live node.
-//! - `erly-app-runtime-tokio` - async tokio sibling.
+//!   live node (feature `blocking`).
+//! - `crate::app_runtime::tokio` - async tokio sibling (feature `tokio`).
 //!
 //! ## Runtime stance
 //!

@@ -87,6 +87,15 @@ impl RpcCall for GetAllKey {
 }
 
 /// Typed `application:get_key(Application, Key)` call.
+///
+/// Two decode forms share this descriptor. The generic [`RpcCall`]
+/// surface decodes the envelope only: `Ok(None)` for `undefined`,
+/// `Ok(Some(term))` for the `{ok, Value}` payload verbatim. The
+/// key-aware projection, [`GetKey::decode_with_key`], additionally
+/// decodes the payload per [`ApplicationKey`] into
+/// [`ApplicationKeyValue`] (atoms, strings, env pairs, callback
+/// modules, start phases). The blocking and tokio clients expose the
+/// key-aware form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetKey {
     /// Target application atom.
@@ -113,30 +122,8 @@ impl RpcCall for GetKey {
         from_wire_envelope(encode_get_key_call(self.application.clone(), self.key))
     }
 
-    fn decode(mut reply: Term) -> Result<Self::Output, Self::Error> {
-        match &mut reply {
-            Term::Tuple(elems)
-                if elems.len() == 2
-                    && matches!(elems.first(), Some(Term::Atom(tag)) if tag.as_str() == "badrpc") =>
-            {
-                let reason = elems.pop().unwrap_or(Term::Nil);
-                Err(AppRuntimeError::BadRpc {
-                    call: "application:get_key",
-                    reason: Box::new(reason),
-                })
-            }
-            Term::Atom(a) if a.as_str() == "undefined" => Ok(None),
-            Term::Tuple(elems)
-                if elems.len() == 2
-                    && matches!(elems.first(), Some(Term::Atom(tag)) if tag.as_str() == "ok") =>
-            {
-                Ok(Some(elems.pop().unwrap_or(Term::Nil)))
-            }
-            _ => Err(AppRuntimeError::UnexpectedReply {
-                call: "application:get_key",
-                term: Box::new(reply),
-            }),
-        }
+    fn decode(reply: Term) -> Result<Self::Output, Self::Error> {
+        super::decoding::parse_ok_undefined_envelope(reply, "application:get_key")
     }
 }
 

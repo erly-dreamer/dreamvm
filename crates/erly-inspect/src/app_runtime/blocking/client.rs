@@ -1,4 +1,4 @@
-//! `AppRuntimeClient` connection type and BIF wrappers.
+//! `AppRuntimeClient` connection type and typed `application` wrappers.
 
 use std::time::Duration;
 
@@ -14,7 +14,8 @@ use crate::app_runtime::{
     encode_unset_env_call, encode_unset_env_with_opts_call, encode_which_applications_call,
     encode_which_applications_with_timeout_call, parse_ensure_all_started_reply,
     parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
-    parse_get_key_reply, parse_mutation_reply, parse_ok_reply, parse_which_applications_reply,
+    parse_get_key_reply, parse_loaded_applications_reply, parse_mutation_reply, parse_ok_reply,
+    parse_which_applications_reply,
 };
 use crate::deps::erly_erldist::{HandshakeIdentity, PeerInfo};
 use crate::deps::erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
@@ -48,6 +49,8 @@ impl AppRuntimeClient<DistConnection> {
     /// Validates the local caller identity first, rejecting a zero
     /// creation before any network I/O, then performs the full EPMD
     /// lookup + dist handshake via [`erly_dist::blocking::connect`].
+    /// Failures surface as [`AppRuntimeClientError::Connect`], or
+    /// [`AppRuntimeClientError::ZeroCreation`] for the rejected identity.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,
@@ -84,21 +87,25 @@ impl<A: Adapter> AppRuntimeClient<A> {
         self
     }
 
-    /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`AppRuntimeClientError::RpcTimeout`]).
-    /// Defaults to 5s.
+    /// The per-call RPC timeout: the reply-wait budget each call waits
+    /// for a reply before returning [`AppRuntimeClientError::RpcTimeout`].
+    /// It does not cap the initial send. Defaults to 5s.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
     /// deployment: a short timeout for interactive use, a longer one for
-    /// slow operations. Applies to every subsequent query on this client.
+    /// slow operations. Applies to every subsequent call on this client,
+    /// queries and lifecycle mutations alike.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.0.set_rpc_timeout(timeout);
     }
 
-    /// The validated identity of the remote peer.
+    /// The remote peer identity stored on this client. Handshake-derived
+    /// for [`AppRuntimeClient::connect`]; stored verbatim as supplied for
+    /// [`AppRuntimeClient::with_adapter`], whose `(adapter, rpc, peer_info)`
+    /// triple is caller-assembled.
     pub fn peer(&self) -> &PeerInfo {
         self.0.peer()
     }
@@ -133,6 +140,13 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// use this form to extend the deadline (`AppTimeout::Millis(n)`) or remove it
     /// entirely (`AppTimeout::Infinity`).
     ///
+    /// The wire-level deadline is governed separately; set it with
+    /// [`AppRuntimeClient::set_rpc_timeout`]. It bounds the wait for the
+    /// reply once the request is on the wire, not the initial send, which
+    /// can take longer. A reply that arrives wrapped in `{badrpc, _}`
+    /// surfaces as [`AppRuntimeClientError::BadRpc`]; exceeding the
+    /// reply-wait budget surfaces as [`AppRuntimeClientError::RpcTimeout`].
+    ///
     /// The reply shape is identical to `which_applications/0`:
     /// a list of typed [`ApplicationEntry`] values.
     ///
@@ -162,16 +176,19 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// lines 746-752.
     pub fn loaded_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_loaded_applications_call())?;
-        parse_which_applications_reply(reply, "application:loaded_applications").map_err(Into::into)
+        parse_loaded_applications_reply(reply).map_err(Into::into)
     }
 
     // ----- get_all_env -----
 
     /// Query `application:get_all_env(App)`.
     ///
-    /// Returns the full environment proplist for the given application.
-    /// Returns `[]` when the application is not loaded; the BIF does not
-    /// distinguish "not loaded" from "no env" at this surface.
+    /// Returns the full environment proplist for the given application:
+    /// every `{Key, Val}` entry the controller has stored, `[]` when
+    /// there are none. Loading state is not part of the answer:
+    /// `set_env/3,4` inserts entries without a loaded check and the
+    /// projection reads the table verbatim
+    /// (`application_controller.erl:369-371,926-933`).
     ///
     /// Reference: `lib/kernel/src/application.erl::get_all_env/1` spec,
     /// lines 948-953.
@@ -304,7 +321,8 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// Call `application:ensure_started(Application)`.
     ///
     /// Like [`start`](Self::start) except an already-running application
-    /// returns `Ok(())` instead of a `MutationFailed { already_started, _ }`.
+    /// returns `Ok(())` instead of a `MutationFailed` carrying the
+    /// `already_started` reason.
     ///
     /// Reference: `lib/kernel/src/application.erl::ensure_started/1` spec,
     /// lines 566-568.

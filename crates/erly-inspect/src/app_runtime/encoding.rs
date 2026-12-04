@@ -1,6 +1,6 @@
-//! ETF encoding for application BIF RPC envelopes.
+//! ETF encoding for `application` RPC request envelopes.
 //!
-//! One public encoder per covered `application` BIF:
+//! One public encoder per covered `application` module function:
 //!
 //! - [`encode_which_applications_call`] for `application:which_applications()`
 //! - [`encode_which_applications_with_timeout_call`] for `application:which_applications(Timeout)`
@@ -80,8 +80,9 @@ pub fn encode_loaded_applications_call() -> RpcEnvelope {
 /// Encode an `application:get_all_env(App)` envelope.
 ///
 /// Reply is a list of `{atom(), term()}` 2-tuples (the full env proplist).
-/// Returns `[]` when the application is not loaded; the BIF does not
-/// distinguish "not loaded" from "no env".
+/// `[]` when the controller has no stored entries for the application;
+/// entries are not tied to loaded state (`set_env/3,4` inserts without
+/// a loaded check).
 ///
 /// Reference: `lib/kernel/src/application.erl::get_all_env/1` spec,
 /// lines 948-953.
@@ -155,7 +156,7 @@ pub fn encode_get_key_call(app: Atom, key: ApplicationKey) -> RpcEnvelope {
 // Mutation encoders: load / unload / start / stop / ensure_started / permit
 // ---------------------------------------------------------------------------
 //
-// These BIFs share the `'ok' | {'error', Reason}` reply shape decoded by
+// These functions share the `'ok' | {'error', Reason}` reply shape decoded by
 // `parse_mutation_reply`. `load/1` only covers the `Application :: atom()`
 // form of `AppDescr`; the raw `application_spec()` tuple form and the
 // `load/2` distributed-nodes variant are deferred (see the scope doc's

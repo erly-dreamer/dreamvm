@@ -1,4 +1,4 @@
-//! Typed value shapes for the application BIF family.
+//! Typed value shapes for the `application` module's RPC surface.
 //!
 //! All public types derive `Debug + Clone`. `AppKeys` also derives `Default`
 //! (all fields are `Option` or `Vec`, so the default is a fully absent key
@@ -28,7 +28,7 @@ pub enum AppTimeout {
 }
 
 impl AppTimeout {
-    /// Convert to the ETF `Term` expected by the BIF argument list.
+    /// Convert to the ETF `Term` expected by the call argument list.
     ///
     /// Values that fit in `i32` encode as `Term::Integer`; values above
     /// `i32::MAX` (i.e. > ~24.9 days in milliseconds) encode as
@@ -165,7 +165,7 @@ pub struct StartPhase {
 
 /// A typed application-spec key value.
 ///
-/// Each `ApplicationKey` yields one variant when decoded from the BIF reply.
+/// Each `ApplicationKey` yields one variant when decoded from the reply.
 /// Callers pattern-match on the arm matching their key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplicationKeyValue {

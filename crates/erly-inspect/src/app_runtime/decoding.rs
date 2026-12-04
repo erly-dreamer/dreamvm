@@ -1,4 +1,4 @@
-//! Decoding of application BIF RPC replies.
+//! Decoding of `application` RPC replies.
 //!
 //! Entry points:
 //! - [`parse_which_applications_reply`]: decodes `which_applications()` list.
@@ -23,7 +23,13 @@ use crate::app_runtime::types::{
     AppKeys, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback, StartPhase,
 };
 
-fn reject_badrpc(mut term: Term, call: &'static str) -> Result<Term, AppRuntimeError> {
+/// Reject a `{badrpc, Reason}` envelope, returning the inner term otherwise.
+///
+/// Shared by every `parse_*_reply` and by
+/// [`parse_ok_undefined_envelope`]: OTP surfaces both remote crashes
+/// (rex wraps them via `execute_call/3`) and caller-side nodedown as
+/// `{badrpc, _}`, so every decoder must check before shape-matching.
+pub(super) fn reject_badrpc(mut term: Term, call: &'static str) -> Result<Term, AppRuntimeError> {
     if let Some(reason) = take_badrpc_reason(&mut term) {
         return Err(AppRuntimeError::BadRpc {
             call,
@@ -104,8 +110,10 @@ pub fn parse_loaded_applications_reply(
 
 /// Parse the reply from `application:get_all_env(App)`.
 ///
-/// Reply is a list of `{atom(), term()}` 2-tuples. Returns `[]` for
-/// unknown / unloaded applications; the BIF does not distinguish.
+/// Reply is a list of `{atom(), term()}` 2-tuples: every entry the
+/// controller has stored for the application, `[]` when there are none.
+/// Entries are not tied to loaded state, so an unloaded application with
+/// previously set environment decodes like any other list.
 ///
 /// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
 /// Returns `Err(AppRuntimeError::DecodeKey)` for a malformed proplist pair
@@ -314,23 +322,9 @@ pub fn parse_get_application_reply(
     term: Term,
     call: &'static str,
 ) -> Result<Option<Atom>, AppRuntimeError> {
-    let term = reject_badrpc(term, call)?;
-    if matches!(&term, Term::Atom(a) if a.as_str() == "undefined") {
+    let Some(value) = parse_ok_undefined_envelope(term, call)? else {
         return Ok(None);
-    }
-    if !matches!(
-        &term,
-        Term::Tuple(fields)
-            if fields.len() == 2
-                && matches!(&fields[0], Term::Atom(a) if a.as_str() == "ok")
-    ) {
-        return Err(AppRuntimeError::UnexpectedReply {
-            call,
-            term: Box::new(term),
-        });
-    }
-    let mut fields = into_tuple(term, 2).expect("validated {ok, _} envelope");
-    let value = fields.pop().expect("validated tuple/2 has a value");
+    };
     match expect_atom(&value) {
         Ok(atom) => Ok(Some(atom)),
         Err(got) => Err(AppRuntimeError::DecodeKey {
@@ -362,11 +356,27 @@ pub fn parse_get_key_reply(
     key: ApplicationKey,
     call: &'static str,
 ) -> Result<Option<ApplicationKeyValue>, AppRuntimeError> {
+    let Some(inner) = parse_ok_undefined_envelope(term, call)? else {
+        return Ok(None);
+    };
+    let val = decode_key_value(inner, key, call)?;
+    Ok(Some(val))
+}
+
+/// Decode the common `{ok, Value} | undefined` reply envelope shared by
+/// the `get_application`, `get_all_key`, and `get_key` query parsers and
+/// by [`super::calls::GetKey`]'s generic decode: `undefined` decodes to
+/// `None`, the `{ok, Value}` payload to `Some(Value)` verbatim, and any
+/// other non-badrpc shape is `Err(UnexpectedReply)` carrying the
+/// supplied call label.
+pub(super) fn parse_ok_undefined_envelope(
+    term: Term,
+    call: &'static str,
+) -> Result<Option<Term>, AppRuntimeError> {
     let term = reject_badrpc(term, call)?;
     if matches!(&term, Term::Atom(a) if a.as_str() == "undefined") {
         return Ok(None);
     }
-    // Expect {ok, Value}
     if !matches!(
         &term,
         Term::Tuple(fields)
@@ -379,17 +389,15 @@ pub fn parse_get_key_reply(
         });
     }
     let mut fields = into_tuple(term, 2).expect("validated {ok, _} envelope");
-    let inner = fields.pop().expect("validated tuple/2 has a value");
-    let val = decode_key_value(inner, key, call)?;
-    Ok(Some(val))
+    Ok(Some(fields.pop().expect("validated tuple/2 has a value")))
 }
 
 // ---------------------------------------------------------------------------
 // Mutation replies: load / unload / start / stop / ensure_started / permit
 // ---------------------------------------------------------------------------
 
-/// Parse the reply from a mutation BIF whose OTP spec is
-/// `'ok' | {'error', Reason}`.
+/// Parse the reply from an `application` mutation function whose OTP
+/// spec is `'ok' | {'error', Reason}`.
 ///
 /// `ok` -> `Ok(())`.
 /// `{error, Reason}` -> `Err(AppRuntimeError::MutationFailed)`, `Reason`
@@ -424,8 +432,8 @@ pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), AppRun
     })
 }
 
-/// Parse the reply from a mutation BIF whose OTP spec is a bare `'ok'`
-/// with no `{error, _}` arm.
+/// Parse the reply from an `application` mutation function whose OTP
+/// spec is a bare `'ok'` with no `{error, _}` arm.
 ///
 /// `ok` -> `Ok(())`. Any other non-badrpc shape -> `Err(UnexpectedReply)`,
 /// since the spec makes no provision for it (a validation failure raises

@@ -45,7 +45,8 @@ pub enum ErrorKey {
 // AppRuntimeError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by the sans-io codec for the application BIF family.
+/// Errors returned by the sans-io codec for the `application` module's
+/// RPC surface.
 ///
 /// Covers the failure modes that surface without I/O:
 /// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`, `BadRpc`).
@@ -56,9 +57,14 @@ pub enum ErrorKey {
 pub enum AppRuntimeError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
     ///
-    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
-    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 540-563). The `reason` field preserves the
+    /// OTP's public `rpc:call/4` delegates to `erpc:call/5`
+    /// (`rpc.erl::call/5`, lines 492-493) and maps the failure through
+    /// `rpcify_exception/2`: an unreachable peer becomes the `nodedown`
+    /// atom (lines 554-555), remote exits become `{'EXIT', ...}` terms.
+    /// The classic `rex` server path wraps a crash of the executed call
+    /// the same way (`rpc.erl::execute_call/3`, lines 306-323); that is
+    /// the path a `{call, ...}` request over the distribution takes. The
+    /// `reason` field preserves the
     /// full reason term so callers can distinguish `nodedown` from
     /// `{'EXIT', system_limit}` and other crash shapes.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
@@ -91,8 +97,8 @@ pub enum AppRuntimeError {
         got: TermDescription,
     },
 
-    /// A mutation BIF returned `{error, Reason}` -- a real (non-badrpc)
-    /// failure reported by `application_controller`.
+    /// An `application` mutation function returned `{error, Reason}` --
+    /// a real (non-badrpc) failure reported by `application_controller`.
     ///
     /// `Reason` is `term()` in every covered mutation's OTP spec (not a
     /// small closed set: `{already_loaded, Name}`, `{not_started, App}`,

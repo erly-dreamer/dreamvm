@@ -3,9 +3,10 @@
 //! Wraps `erly_inspect::app_runtime::AppRuntimeError` (the sans-io codec
 //! error) and adds the five live-drive-loop failure modes:
 //! `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`.
-//! `From<AppRuntimeError>` flattens decoder errors into the matching
-//! variants (`BadRpc`, `UnexpectedReply`, `DecodeKey`) so call sites
-//! can `?`-propagate without explicit conversion.
+//! `From<AppRuntimeError>` flattens the codec errors into the matching
+//! variants (`BadRpc`, `UnexpectedReply`, `DecodeKey`, `MutationFailed`,
+//! `EnsureAllStartedFailed`) so call sites can `?`-propagate without
+//! explicit conversion.
 
 use std::error::Error as StdError;
 
@@ -35,9 +36,16 @@ pub enum AppRuntimeClientError {
 
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
     ///
-    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
-    /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
-    /// `erly_inspect::app_runtime::AppRuntimeError::BadRpc`.
+    /// OTP's public `rpc:call/4` delegates to `erpc:call/5`
+    /// (`rpc.erl::call/5`, lines 492-493) and maps the failure through
+    /// `rpcify_exception/2`: an unreachable peer becomes the `nodedown`
+    /// atom (lines 554-555), remote exits become `{'EXIT', ...}` terms.
+    /// The classic `rex` server path wraps a crash of the executed call
+    /// the same way (`rpc.erl::execute_call/3`, lines 306-323); that is
+    /// the path the `{call, ...}` requests sent by these clients take.
+    /// A transport-level channel failure inside DREAM surfaces as
+    /// [`AppRuntimeClientError::NodeDown`] instead, not here. Propagated
+    /// from `erly_inspect::app_runtime::AppRuntimeError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
         /// The remote call that returned the badrpc envelope.
@@ -68,7 +76,8 @@ pub enum AppRuntimeClientError {
         got: TermDescription,
     },
 
-    /// A mutation BIF returned `{error, Reason}`. Propagated from
+    /// An `application` mutation function returned `{error, Reason}`.
+    /// Propagated from
     /// `erly_inspect::app_runtime::AppRuntimeError::MutationFailed`.
     #[error("{call} failed: {{error, {reason:?}}}")]
     MutationFailed {
@@ -81,7 +90,7 @@ pub enum AppRuntimeClientError {
     /// `ensure_all_started` failed partway through with
     /// `{error, {AppName, Reason}}`. Propagated from
     /// `erly_inspect::app_runtime::AppRuntimeError::EnsureAllStartedFailed`.
-    #[error("ensure_all_started failed starting {app}: {reason:?}")]
+    #[error("{call} failed starting {app}: {reason:?}")]
     EnsureAllStartedFailed {
         /// The remote call that returned the error tuple.
         call: &'static str,
@@ -109,7 +118,7 @@ pub enum AppRuntimeClientError {
     ///
     /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(crate::deps::erly_rpc::ZeroCreation),
+    ZeroCreation(#[source] crate::deps::erly_rpc::ZeroCreation),
 }
 
 impl crate::deps::erly_rpc_blocking::BlockingError for AppRuntimeClientError {
@@ -185,6 +194,23 @@ mod tests {
 
         let err = AppRuntimeClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
+        let source = err
+            .source()
+            .expect("Adapter must expose the boxed error as its source");
+        assert!(
+            source.downcast_ref::<MockErr>().is_some(),
+            "the source must be the preserved typed cause, got {source:?}"
+        );
+    }
+
+    #[test]
+    fn zero_creation_exposes_source() {
+        let source = crate::deps::erly_rpc::ZeroCreation;
+        let err = AppRuntimeClientError::ZeroCreation(source);
+        assert!(
+            err.source().is_some(),
+            "ZeroCreation must expose the underlying ZeroCreation as its source"
+        );
     }
 
     #[test]
@@ -195,8 +221,9 @@ mod tests {
         };
         let live_err: AppRuntimeClientError = codec_err.into();
         match live_err {
-            AppRuntimeClientError::BadRpc { call, .. } => {
+            AppRuntimeClientError::BadRpc { call, reason } => {
                 assert_eq!(call, "application:which_applications");
+                assert_eq!(*reason, atom_term("nodedown"));
             }
             other => panic!("expected BadRpc, got {other:?}"),
         }
@@ -211,8 +238,10 @@ mod tests {
         };
         let live_err: AppRuntimeClientError = codec_err.into();
         match live_err {
-            AppRuntimeClientError::DecodeKey { call, .. } => {
+            AppRuntimeClientError::DecodeKey { call, key, got } => {
                 assert_eq!(call, "application:get_all_key");
+                assert_eq!(key, ErrorKey::GetAllKey(ApplicationKey::Vsn));
+                assert_eq!(got, TermDescription::Integer(42));
             }
             other => panic!("expected DecodeKey, got {other:?}"),
         }
@@ -226,8 +255,9 @@ mod tests {
         };
         let live_err: AppRuntimeClientError = codec_err.into();
         match live_err {
-            AppRuntimeClientError::MutationFailed { call, .. } => {
+            AppRuntimeClientError::MutationFailed { call, reason } => {
                 assert_eq!(call, "application:start");
+                assert_eq!(*reason, atom_term("not_started"));
             }
             other => panic!("expected MutationFailed, got {other:?}"),
         }
@@ -242,12 +272,18 @@ mod tests {
             reason: Box::new(atom_term("bad_application")),
         };
         let live_err: AppRuntimeClientError = codec_err.into();
-        match live_err {
-            AppRuntimeClientError::EnsureAllStartedFailed { call, app, .. } => {
-                assert_eq!(call, "application:ensure_all_started");
+        match &live_err {
+            AppRuntimeClientError::EnsureAllStartedFailed { call, app, reason } => {
+                assert_eq!(*call, "application:ensure_all_started");
                 assert_eq!(app.as_str(), "crypto");
+                assert_eq!(**reason, atom_term("bad_application"));
             }
             other => panic!("expected EnsureAllStartedFailed, got {other:?}"),
         }
+        let msg = live_err.to_string();
+        assert!(
+            msg.contains("application:ensure_all_started"),
+            "Display must include the stored call label, got {msg}"
+        );
     }
 }

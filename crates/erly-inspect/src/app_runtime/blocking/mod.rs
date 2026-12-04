@@ -1,16 +1,17 @@
 //! Blocking client for OTP application queries and lifecycle mutations.
 //!
-//! Connects to a BEAM node over the Erlang distribution protocol and
-//! calls `application` module functions with typed results. Owns the
-//! dist connection; each method is a synchronous round-trip.
+//! Requires the `blocking` feature. Connects to a BEAM node over the
+//! Erlang distribution protocol and calls `application` module functions
+//! with typed results. Owns the dist connection; each method is a
+//! synchronous round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
 //! use erly_inspect::app_runtime::blocking::{
-//!     AppRuntimeClient, ApplicationKey, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     AppRuntimeClient, ApplicationKey, Atom, ConnectOptions, DFlags, HandshakeIdentity,
+//!     HandshakeRole, NodeName,
 //! };
-//! use erly_symbols::{Atom, NodeName};
 //!
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
@@ -47,13 +48,13 @@
 //! If you are coming from the BEAM side: this is the Rust equivalent of
 //! calling `rpc:call(Node, application, which_applications, [])` from
 //! an Erlang shell, except the reply is typed (`Vec<ApplicationEntry>`
-//! rather than a raw proplist of `{Name, Desc, Vsn}` tuples whose
+//! rather than a raw list of `{Name, Desc, Vsn}` tuples whose
 //! strings arrive as charlists).
 //!
-//! If you need async rather than blocking, use
-//! `erly-app-runtime-tokio`. If you need full protocol control (custom
-//! transport, pooling, etc.), use the [`crate::app_runtime`] codec
-//! directly.
+//! If you need async rather than blocking, use the tokio sibling
+//! `crate::app_runtime::tokio` (feature `tokio`). If you need full
+//! protocol control (custom transport, pooling, etc.), use the
+//! [`crate::app_runtime`] codec directly.
 //!
 //! ## Main entry points
 //!
@@ -79,22 +80,29 @@
 //!
 //! The codec types ([`crate::app_runtime::ApplicationEntry`],
 //! [`ApplicationKey`], [`ApplicationKeyValue`], etc.) are re-exported
-//! so you do not need a separate `erly-app-runtime` dependency for the
-//! common cases.
+//! so you do not need to reach into the codec module for the common
+//! cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-app-runtime` - the sans-io codec. Use directly if you drive
+//! - [`crate::app_runtime`] - the sans-io codec. Use directly if you drive
 //!   your own transport.
-//! - `erly-app-runtime-tokio` - async tokio sibling with the same API
-//!   shape.
+//! - `crate::app_runtime::tokio` - async tokio sibling with the same API
+//!   shape (feature `tokio`).
 //!
 //! ## Runtime stance
 //!
-//! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`AppRuntimeClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
-//! multiple callers need access.
+//! Blocking. The default [`DistConnection`] transport spawns no internal
+//! thread; each method call drives the connection until the reply
+//! arrives, the configured reply-wait budget expires
+//! ([`AppRuntimeClientError::RpcTimeout`]), or the transport fails
+//! ([`AppRuntimeClientError::NodeDown`] or an adapter error). A reply
+//! that arrives wrapped in `{badrpc, _}` surfaces as
+//! [`AppRuntimeClientError::BadRpc`]. [`AppRuntimeClient`] is not
+//! `Clone`; share it via `Arc<Mutex<>>` if multiple callers need access.
+//! Constructor failures (zero creation, EPMD lookup, dist handshake)
+//! surface as `Connect` or `ZeroCreation` from
+//! [`AppRuntimeClient::connect`].
 mod client;
 mod error;
 
@@ -102,10 +110,9 @@ pub use crate::deps::erly_erldist_blocking::Adapter;
 pub use client::AppRuntimeClient;
 pub use error::AppRuntimeClientError;
 
-// Re-export the sans-io sibling's typed shapes so blocking-client callers
-// do not need a second dep just to name `ApplicationEntry` etc. Per
-// ADR 0017's API-stability commitment, the type set surfaced from this
-// crate matches what the pre-split `erly-app-runtime` exposed.
+// Re-export the codec module's typed shapes so blocking-client callers
+// can name `ApplicationEntry` etc. from this module without reaching
+// into `crate::app_runtime`.
 pub use crate::app_runtime::{
     AppEnv, AppKeys, AppRuntimeError, AppTimeout, ApplicationEntry, ApplicationKey,
     ApplicationKeyValue, AppsArg, ErrorKey, IntegerOrInfinity, ModCallback, PidOrModule,
