@@ -76,7 +76,11 @@ pub enum IntBound {
     PosInf,
 }
 
-/// Closed or half-open integer interval `[low, high]`.
+/// Integer interval with inclusive finite endpoints.
+///
+/// When the interval is nonempty (finite `low` not greater than finite
+/// `high`), both endpoints are members; the `NegInf` / `PosInf` bounds
+/// represent the open (unbounded) ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntRange {
     /// Lower range endpoint.
@@ -119,6 +123,55 @@ impl IntRange {
             (self.low, self.high),
             (IntBound::Value(low), IntBound::Value(high)) if low > high
         )
+    }
+}
+
+/// Interval algebra shared by the BDD apply and leaf walks, kept next to
+/// the range types so the two walkers cannot drift apart.
+pub(crate) fn int_range_contains(outer: IntRange, inner: IntRange) -> bool {
+    bound_le(outer.low, inner.low) && bound_le(inner.high, outer.high)
+}
+
+pub(crate) fn int_range_disjoint(a: IntRange, b: IntRange) -> bool {
+    bound_lt(a.high, b.low) || bound_lt(b.high, a.low)
+}
+
+pub(crate) fn bound_le(a: IntBound, b: IntBound) -> bool {
+    use IntBound::*;
+    match (a, b) {
+        (NegInf, _) => true,
+        (_, PosInf) => true,
+        (PosInf, _) | (_, NegInf) => false,
+        (Value(x), Value(y)) => x <= y,
+    }
+}
+
+pub(crate) fn bound_lt(a: IntBound, b: IntBound) -> bool {
+    use IntBound::*;
+    match (a, b) {
+        (NegInf, NegInf) => false,
+        (NegInf, _) => true,
+        (PosInf, _) | (_, NegInf) => false,
+        (_, PosInf) => true,
+        (Value(x), Value(y)) => x < y,
+    }
+}
+
+pub(crate) fn max_bound(a: IntBound, b: IntBound) -> IntBound {
+    use IntBound::*;
+    match (a, b) {
+        (PosInf, _) | (_, PosInf) => PosInf,
+        (NegInf, x) | (x, NegInf) => x,
+        (Value(x), Value(y)) => Value(x.max(y)),
+    }
+}
+
+pub(crate) fn min_bound(a: IntBound, b: IntBound) -> IntBound {
+    use IntBound::*;
+    match (a, b) {
+        (NegInf, _) | (_, NegInf) => NegInf,
+        (PosInf, x) | (x, PosInf) => x,
+        (Value(x), Value(y)) => Value(x.min(y)),
     }
 }
 
@@ -287,10 +340,17 @@ pub enum AtomKind {
     /// crate-private so the structural invariant is enforced by
     /// construction.
     ///
-    /// Semantically: `mu X. term | Cons(head, X)`, i.e. OTP's
+    /// Semantically the raw fixpoint `mu X. term | Cons(head, X)`: a
+    /// value is either a terminator drawn from `term` or another cons
+    /// cell of `head` whose tail recurses. The bare terminator is a
+    /// member and need not be a list (e.g. `term = []` admits the bare
+    /// empty list). OTP's
     /// `?nonempty_list(Contents, Termination)` / `?list(
-    /// Contents, Termination, ?nonempty_qual)` (`erl_types.erl`): a spine of
-    /// one-or-more `head` elements ending in a value from `term`.
+    /// Contents, Termination, ?nonempty_qual)` (`erl_types.erl`) is the
+    /// list-shaped wrapper `Cons(head, ImproperList(head, term))` built
+    /// by [`TypeCtx::improper_list`](crate::ctx::TypeCtx::improper_list):
+    /// a spine of one-or-more `head` elements ending in a value from
+    /// `term`.
     ///
     /// Distinct from [`AtomKind::ProperList`], which fixes the
     /// termination at `nil`. `ProperList(H)` is semantically
@@ -339,24 +399,27 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    // NaN must equal NaN so the unique-table's HashMap invariants hold.
+    // NaN must equal NaN across different bit payloads so the
+    // unique-table's HashMap invariants hold.
     #[test]
     fn float_lit_nan_equals_nan() {
         let a = FloatLit(f64::NAN);
-        let b = FloatLit(f64::NAN);
-        assert_eq!(a, b, "NaN must equal NaN in FloatLit");
+        // A different NaN representation: payload bit and sign bit set.
+        let b = FloatLit(f64::from_bits(0xfff8_0000_0000_0001));
+        assert_eq!(a, b, "any NaN must equal any other NaN in FloatLit");
     }
 
-    // A HashSet lookup relies on Eq agreeing with Hash.
+    // A HashSet lookup relies on Eq agreeing with Hash across distinct
+    // NaN bit patterns.
     #[test]
     fn float_lit_nan_hashset_contains() {
         let a = FloatLit(f64::NAN);
-        let b = FloatLit(f64::NAN);
+        let b = FloatLit(f64::from_bits(0xfff8_0000_0000_0001));
         let mut set = HashSet::new();
         set.insert(a);
         assert!(
             set.contains(&b),
-            "HashSet must find a second NaN after inserting one"
+            "HashSet must find a differently-payloaded NaN after inserting one"
         );
     }
 

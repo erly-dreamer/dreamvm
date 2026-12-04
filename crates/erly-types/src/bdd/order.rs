@@ -1,11 +1,13 @@
 //! Total order on `AtomKind`.
 //!
 //! Bryant canonical form requires every Branch in a BDD to be labelled by
-//! an atom strictly greater (in this order) than every atom that appears
+//! an atom strictly less (in this order) than every atom that appears
 //! in either of its children. The order is lexicographic over a
 //! discriminant rank followed by structural comparison within the rank.
-//! The choice is arbitrary as long as it is total and stable; the same
-//! input always produces the same BDD.
+//! The choice is arbitrary as long as it is total and stable: compound
+//! atoms compare embedded `Type` handles, which are arena indices local
+//! to one [`TypeCtx`](crate::ctx::TypeCtx), so the order and the BDD
+//! shape it produces are defined relative to that one ctx.
 
 use std::cmp::Ordering;
 

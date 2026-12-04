@@ -22,7 +22,8 @@ use crate::ctx::{SnapshotMap, Type};
 /// - `opaque_bodies`: what [`get_opaque`](TypeBodyTable::get_opaque)
 ///   returns: the underlying body of an opaque type, used by
 ///   `substitute_in_module_opaques` to expand opaque references inside
-///   the defining module (in-module opaque transparency).
+///   the defining module (in-module opaque transparency). Opaque lookup
+///   prefers this map and falls back to `bodies` under the same key.
 #[derive(Debug, Default)]
 pub struct TypeBodyTable {
     bodies: SnapshotMap<TypeBodyKey, Type>,

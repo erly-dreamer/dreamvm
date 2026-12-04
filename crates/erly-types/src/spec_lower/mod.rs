@@ -1,10 +1,12 @@
 //! Lower parsed Erlang type *syntax* into the `erly-types` *lattice*.
 //!
-//! `erly-erl-ast` parses Erlang `-type` / `-opaque` / `-spec` / `-callback`
-//! forms into a typed AST ([`erly_syntax::erl_ast::TypeExpr`]); `erly-spec`
-//! collects a module's forms into a [`erly_syntax::spec::SpecDb`]. This crate is
-//! the next step: it walks those shapes into [`Type`] values in a
-//! caller-supplied [`TypeCtx`], where you can subtype, intersect, and
+//! Available under the `spec-lower` feature of `erly-types`.
+//!
+//! `erly-syntax` parses Erlang `-type` / `-opaque` / `-spec` / `-callback`
+//! forms into a typed AST ([`erly_syntax::erl_ast::TypeExpr`]) and
+//! collects a module's forms into a [`erly_syntax::spec::SpecDb`]. This
+//! module is the next step: it walks those shapes into [`Type`] values in
+//! a caller-supplied [`TypeCtx`], where you can subtype, intersect, and
 //! reason about them programmatically.
 //!
 //! ## Quick start
@@ -35,7 +37,7 @@
 //! Erlang modules declare types (`-type name(...) :: ...`, `-opaque`) and
 //! function contracts (`-spec f(...) -> ...`, `-callback`) in a type-
 //! expression grammar: unions, ranges, tuples, maps, lists, function
-//! types, and calls to built-in or user-defined types. `erly-erl-ast`
+//! types, and calls to built-in or user-defined types. `erly-syntax`
 //! parses that grammar into a [`TypeExpr`] tree;
 //! this crate walks the tree one variant at a time and produces the
 //! corresponding lattice node in the [`TypeCtx`].
@@ -74,19 +76,22 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-erl-ast` - the parsed type-expression grammar this crate walks.
-//! - `erly-spec` - the per-module [`SpecDb`] that
-//!   [`lower_spec_db`] consumes.
-//! - `erly-types` - the lattice and [`TypeCtx`] this crate produces.
+//! - `erly-syntax` - the parsed type-expression grammar
+//!   ([`erly_syntax::erl_ast::TypeExpr`]) and the per-module [`SpecDb`]
+//!   that [`lower_spec_db`] consumes.
+//! - `erly-types` (this crate) - the lattice and [`TypeCtx`] this module
+//!   produces.
 //! - `erly-symbols` - identity types ([`erly_symbols::Atom`],
 //!   [`erly_symbols::TypeRef`]) used on the public surface.
 //!
 //! ## Runtime stance
 //!
 //! Sans-io and runtime-neutral: a pure transformation from parsed AST to
-//! lattice types, with no socket, no threads, no logging. Unknown or
-//! forward-compatible shapes lower to `any()` rather than panicking, so
-//! a newer OTP grammar addition degrades gracefully.
+//! lattice types, with no socket, no threads, no logging. Unknown
+//! built-in shapes lower to `any()` rather than panicking, so a newer
+//! OTP grammar addition degrades gracefully. Under
+//! [`lower_type_expr_in_module`], an unknown *local* named call instead
+//! stays nominal (a `user_type` ref), preserving name identity.
 
 mod lower;
 mod scope;

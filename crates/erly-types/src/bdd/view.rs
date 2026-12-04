@@ -8,8 +8,10 @@
 //! - `True` -> `TypeKind::Any`
 //! - `False` -> `TypeKind::None`
 //! - A single positive single-atom branch -> `TypeKind::Atom(_)`
-//! - A union of single-atom branches -> `TypeKind::Union(_)`
-//! - Anything else -> `TypeKind::Intersection(_)` / `TypeKind::Negation(_)`
+//! - A pure negation branch -> `TypeKind::Negation(_)`
+//! - Union- and intersection-shaped branches -> `TypeKind::Union(_)` /
+//!   `TypeKind::Intersection(_)`, whose members may themselves be any
+//!   conjunctive shape found along each polarity chain
 
 use crate::bdd::node::BddNode;
 use crate::ctx::{Type, TypeCtx};
@@ -82,7 +84,8 @@ fn derive_kind(ctx: &TypeCtx, atom: &AtomKind, if_in: Type, if_out: Type) -> Typ
     }
 
     // General BDD: render as the union of "atom AND if_in" and
-    // "~atom AND if_out". Both sides strictly reduce the BDD size.
+    // "~atom AND if_out" (the Shannon expansion of the node; each side
+    // resolves the branch atom's polarity).
     let pos_atom = ctx.positive_atom(atom.clone());
     let neg_atom = ctx.intern(BddNode::Branch {
         atom: atom.clone(),
@@ -115,11 +118,12 @@ fn push_union_members(ctx: &TypeCtx, t: Type, out: &mut Vec<Type>) {
     match ctx.node(t) {
         BddNode::False => {}
         BddNode::True => out.push(t),
-        BddNode::Branch { if_in, if_out, .. } => {
+        BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } => {
             if ctx.is_true(if_in) && !ctx.is_false(if_out) {
-                let BddNode::Branch { atom, .. } = ctx.node(t) else {
-                    unreachable!("matched Branch above")
-                };
                 let pos = ctx.positive_atom(atom);
                 out.push(pos);
                 push_union_members(ctx, if_out, out);
@@ -151,11 +155,12 @@ fn push_intersection_members(ctx: &TypeCtx, t: Type, out: &mut Vec<Type>) {
     match ctx.node(t) {
         BddNode::True => {}
         BddNode::False => out.push(t),
-        BddNode::Branch { if_in, if_out, .. } => {
+        BddNode::Branch {
+            atom,
+            if_in,
+            if_out,
+        } => {
             if ctx.is_false(if_out) && !ctx.is_true(if_in) {
-                let BddNode::Branch { atom, .. } = ctx.node(t) else {
-                    unreachable!("matched Branch above")
-                };
                 let pos = ctx.positive_atom(atom);
                 out.push(pos);
                 push_intersection_members(ctx, if_in, out);

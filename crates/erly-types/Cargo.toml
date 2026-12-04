@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
-description = "Set-theoretic BEAM type lattice (arena BDD manager, salsa-free, with optional spec lowering)."
+description = "Set-theoretic BEAM type lattice over an arena BDD manager, with optional spec lowering."
 
 # Layer 2: analysis-substrate foundation crate.
 

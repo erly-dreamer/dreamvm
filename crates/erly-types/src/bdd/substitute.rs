@@ -8,7 +8,9 @@
 //! [`substitute_in_module_opaques`] is the companion: it walks a BDD and
 //! replaces every `Opaque(M, T)` atom whose module is `current_module`
 //! with the resolved body from the ctx body table. Out-of-module opaques
-//! (and nested opaques whose module differs) pass through unchanged.
+//! (and nested opaques whose module differs) keep their nominal
+//! reference, but their type arguments are still traversed, so nested
+//! in-module opaques inside those arguments expand.
 //! Structural walks are memoised within each body expansion. Active
 //! applications and a shared expansion budget bound recursion.
 
@@ -217,7 +219,8 @@ const OPAQUE_EXPANSION_LIMIT: u32 = 32;
 /// This is the in-module opaque transparency primitive: a caller
 /// analysing module `M` sees `Opaque(M, ...)` as its body directly, so the
 /// emptiness machinery operates on the concrete shape rather than the
-/// nominal opaque atom. Out-of-module opaques pass through. Once the
+/// nominal opaque atom. Out-of-module opaques keep their nominal
+/// reference while their arguments are still traversed. Once the
 /// shared body-expansion budget runs out, remaining opaques stay nominal.
 pub fn substitute_in_module_opaques(ctx: &TypeCtx, t: Type, current_module: &ModuleRef) -> Type {
     if ctx.no_active_body() {

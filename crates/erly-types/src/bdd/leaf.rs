@@ -16,7 +16,8 @@ use crate::bdd::node::BddNode;
 use crate::bdd::order::{cmp_atom, cmp_int_bound};
 use crate::ctx::{Type, TypeCtx};
 use crate::kind::{
-    AtomKind, FloatLit, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs,
+    AtomKind, FloatLit, ImproperListAtom, IntBound, IntRange, MapShape, NamedTypeArgs, bound_le,
+    int_range_contains, max_bound, min_bound,
 };
 
 /// Decide emptiness for a BDD-encoded type.
@@ -224,31 +225,29 @@ fn positives_disjoint_in_kind(
 // ---------------------------------------------------------------------
 
 fn check_atom_lit_kind(line: &Line) -> bool {
-    let mut positive_lits: Vec<&str> = Vec::new();
+    let mut first_lit: Option<&str> = None;
     let mut has_atom_any = false;
     for p in &line.positive {
         match p {
-            AtomKind::AtomLit(s) => positive_lits.push(s.as_str()),
+            AtomKind::AtomLit(s) => match first_lit {
+                None => first_lit = Some(s.as_str()),
+                Some(first) if first != s.as_str() => return true,
+                Some(_) => {}
+            },
             AtomKind::AtomAny => has_atom_any = true,
             _ => {}
         }
     }
-    if positive_lits.len() >= 2 {
-        let first = positive_lits[0];
-        if positive_lits.iter().any(|s| *s != first) {
-            return true;
-        }
-    }
-    if (has_atom_any || !positive_lits.is_empty())
+    if (has_atom_any || first_lit.is_some())
         && line.negative.iter().any(|n| matches!(n, AtomKind::AtomAny))
     {
         return true;
     }
-    if let Some(lit) = positive_lits.first()
+    if let Some(lit) = first_lit
         && line
             .negative
             .iter()
-            .any(|n| matches!(n, AtomKind::AtomLit(s) if s.as_str() == *lit))
+            .any(|n| matches!(n, AtomKind::AtomLit(s) if s.as_str() == lit))
     {
         return true;
     }
@@ -336,31 +335,29 @@ fn check_float_lit_kind(line: &Line) -> bool {
     // +0.0 from -0.0 as separate literals, so a line claiming both is a
     // contradiction, and a line claiming +0.0 while excluding -0.0 is
     // satisfiable by +0.0.
-    let mut positive_floats: Vec<FloatLit> = Vec::new();
+    let mut first_float: Option<FloatLit> = None;
     let mut has_float = false;
     for p in &line.positive {
         match p {
-            AtomKind::FloatLit(f) => positive_floats.push(*f),
+            AtomKind::FloatLit(f) => match first_float {
+                None => first_float = Some(*f),
+                Some(first) if first != *f => return true,
+                Some(_) => {}
+            },
             AtomKind::Float => has_float = true,
             _ => {}
         }
     }
-    if positive_floats.len() >= 2 {
-        let first = positive_floats[0];
-        if positive_floats.iter().any(|f| *f != first) {
-            return true;
-        }
-    }
-    if (has_float || !positive_floats.is_empty())
+    if (has_float || first_float.is_some())
         && line.negative.iter().any(|n| matches!(n, AtomKind::Float))
     {
         return true;
     }
-    if let Some(lit) = positive_floats.first()
+    if let Some(lit) = first_float
         && line
             .negative
             .iter()
-            .any(|n| matches!(n, AtomKind::FloatLit(f) if f == lit))
+            .any(|n| matches!(n, AtomKind::FloatLit(f) if *f == lit))
     {
         return true;
     }
@@ -485,10 +482,9 @@ fn check_function_kind(
     // `FunctionAnyArity(R)` whose range is semantically top is exactly
     // `FunctionAny` (every function has its range in `any`). The
     // `function_any_arity` constructor collapses the literal `ctx.any()`
-    // case, but a range that is semantically top yet interned as a
-    // distinct `Type` -- e.g. `¬empty_tuple`, which BDD-reduces to `any`
-    // but is not the same arena index -- slips past that identity check.
-    // Recognise top semantically here so `FunctionAnyArity(¬empty)`
+    // case by identity, but a range that is semantically top yet minted
+    // as a distinct arena index slips past that check. Recognise top
+    // semantically here (complement empty) so `FunctionAnyArity(top)`
     // decides emptiness identically to `FunctionAny`; otherwise two equal
     // types give different subtype answers and transitivity breaks.
     let range_is_top = |r: Type| -> bool {
@@ -580,11 +576,9 @@ fn check_function_kind(
     // ones. The ceiling narrowing stays: it is sound, cheap, and prunes
     // ranges before Frisch runs.
 
-    // Per-arity sweep on the concrete-arrow buckets. Returns immediately
-    // with "non-empty" the moment any bucket admits a witness. If every
-    // bucket empties, fall through to the FunctionAny / FunctionAnyArity
-    // residue check.
-    let mut all_buckets_empty = true;
+    // Per-arity sweep on the concrete-arrow buckets. Returns "non-empty"
+    // the moment any bucket admits a witness. If every bucket empties,
+    // fall through to the FunctionAny / FunctionAnyArity residue check.
     for (arity, pos_arrows) in &pos_by_arity {
         let neg_arrows: Vec<(&Vec<Type>, Type)> =
             neg_by_arity.get(arity).cloned().unwrap_or_default();
@@ -624,13 +618,8 @@ fn check_function_kind(
         let neg_refs: Vec<(&Vec<Type>, Type)> = neg_owned.iter().map(|(d, r)| (d, *r)).collect();
 
         if !frisch_arrows_empty(ctx, &pos_refs, &neg_refs, assumptions, current_module) {
-            all_buckets_empty = false;
-            // Continue checking other buckets so the loop body's borrow
-            // pattern stays simple; the final return uses this flag.
+            return false;
         }
-    }
-    if !all_buckets_empty {
-        return false;
     }
 
     // Per-arity buckets are all empty (or absent). If pos has concrete
@@ -971,23 +960,27 @@ fn retain_frisch_witnesses(
         possible,
     );
 
-    // Current arrow belongs to P \\ I'.
-    let (_, range) = pos[live[index]];
-    retain_frisch_witnesses(
-        ctx,
-        pos,
-        neg,
-        live,
-        input_tuples,
-        neg_inputs,
-        assumptions,
-        current_module,
-        index + 1,
-        included,
-        domain_union,
-        bdd_and(ctx, complement_range, range),
-        possible,
-    );
+    // Current arrow belongs to P \\ I'. The callee returns immediately
+    // when no candidates remain, so skip building the exclusion-side
+    // range intersection for that case.
+    if possible.iter().any(|candidate| *candidate) {
+        let (_, range) = pos[live[index]];
+        retain_frisch_witnesses(
+            ctx,
+            pos,
+            neg,
+            live,
+            input_tuples,
+            neg_inputs,
+            assumptions,
+            current_module,
+            index + 1,
+            included,
+            domain_union,
+            bdd_and(ctx, complement_range, range),
+            possible,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1257,8 +1250,12 @@ fn check_list_kind(
 
 /// Per-line emptiness when one or more `ImproperList(H, T)` atoms (of
 /// either polarity) are present. `ImproperList(H, T)` is the recursive
-/// type `mu X. T | Cons(H, X)` (OTP's `?nonempty_list(H, T)`): a
-/// non-empty spine of `H` elements terminated by a value drawn from `T`.
+/// type `mu X. T | Cons(H, X)`: a value is either a terminator drawn
+/// from `T` or a cons of `H` onto the same fixpoint (so the atom itself
+/// admits bare `T` terminators). The list-shaped wrapper
+/// `Cons(H, ImproperList(H, T))` ([`crate::ctx::TypeCtx::improper_list`])
+/// is what mirrors OTP's `?nonempty_list(H, T)`: a non-empty spine of
+/// `H` elements terminated by a value drawn from `T`.
 ///
 /// Decision: rebuild the line as a BDD, replacing every `ImproperList`
 /// atom with one level of its unfold `T | Cons(H, ImproperList(H, T))`,
@@ -1365,11 +1362,11 @@ fn check_bitstring_kind(line: &Line) -> bool {
             match bitstring_intersection(acc.0, acc.1, *u, *b) {
                 BitstringInter::NonEmpty(uu, bb) => acc = (uu, bb),
                 BitstringInter::Empty => return true,
-                // LCM overflowed u32: intersection is non-empty (the GCD
-                // base-alignment check passed) but we cannot represent it
-                // as a (u32, u32) progression. Be conservative: do not
-                // claim emptiness here, and skip the negative-subset
-                // check (which needs a concrete acc to be sound).
+                // The intersection is non-empty (the GCD base-alignment
+                // check passed) but cannot be represented as a (u32, u32)
+                // progression. Be conservative: do not claim emptiness
+                // here, and skip the negative-subset check (which needs a
+                // concrete acc to be sound).
                 BitstringInter::Unknown => return false,
             }
         }
@@ -1386,9 +1383,10 @@ fn check_bitstring_kind(line: &Line) -> bool {
 
 /// Result of intersecting two bitstring progressions.
 ///
-/// `Unknown` means the intersection is non-empty but the resulting LCM
-/// exceeds `u32::MAX`, so the (unit, base) representation cannot hold
-/// it. Callers must treat `Unknown` as "not provably empty" (the
+/// `Unknown` means the intersection is non-empty but the result cannot
+/// be represented as a `(unit, base)` progression with `u32` parts:
+/// either the LCM unit or the smallest common offset exceeds
+/// `u32::MAX`. Callers must treat `Unknown` as "not provably empty" (the
 /// conservative bias of the lattice) rather than collapse it to
 /// `Empty`; that would be unsound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1408,11 +1406,11 @@ enum BitstringInter {
 /// Returns `Empty` when the two progressions provably share no element
 /// (the GCD-base-alignment check fails), `NonEmpty(u, b)` with a concrete
 /// witness when the result fits the `(u32, u32)` shape, and `Unknown`
-/// when the intersection is non-empty but `lcm` exceeds `u32::MAX` so the
-/// witness cannot be represented. The lattice's emptiness checks must
-/// treat `Unknown` as "not provably empty"; collapsing it to `Empty` is
-/// unsound (the integer-valued intersection still exists beyond u32
-/// range).
+/// when the intersection is non-empty but the result cannot be
+/// represented as a `(u32, u32)` progression (see [`BitstringInter`]).
+/// The lattice's emptiness checks must treat `Unknown` as "not provably
+/// empty"; collapsing it to `Empty` is unsound (the integer-valued
+/// intersection still exists beyond u32 range).
 fn bitstring_intersection(u1: u32, b1: u32, u2: u32, b2: u32) -> BitstringInter {
     if u1 == 0 && u2 == 0 {
         return if b1 == b2 {
@@ -1735,38 +1733,6 @@ fn atom_subset(a: &AtomKind, b: &AtomKind) -> bool {
         }
 
         _ => false,
-    }
-}
-
-fn int_range_contains(outer: IntRange, inner: IntRange) -> bool {
-    bound_le(outer.low, inner.low) && bound_le(inner.high, outer.high)
-}
-
-fn max_bound(a: IntBound, b: IntBound) -> IntBound {
-    use IntBound::*;
-    match (a, b) {
-        (PosInf, _) | (_, PosInf) => PosInf,
-        (NegInf, x) | (x, NegInf) => x,
-        (Value(x), Value(y)) => Value(x.max(y)),
-    }
-}
-
-fn min_bound(a: IntBound, b: IntBound) -> IntBound {
-    use IntBound::*;
-    match (a, b) {
-        (NegInf, _) | (_, NegInf) => NegInf,
-        (PosInf, x) | (x, PosInf) => x,
-        (Value(x), Value(y)) => Value(x.min(y)),
-    }
-}
-
-fn bound_le(a: IntBound, b: IntBound) -> bool {
-    use IntBound::*;
-    match (a, b) {
-        (NegInf, _) => true,
-        (_, PosInf) => true,
-        (PosInf, _) | (_, NegInf) => false,
-        (Value(x), Value(y)) => x <= y,
     }
 }
 
@@ -2123,7 +2089,7 @@ mod tests {
     }
 
     #[test]
-    fn frisch_arrows_at_cap_do_not_materialise_the_subset_table() {
+    fn frisch_arrows_at_cap_with_disjoint_domains_report_non_empty() {
         let ctx = TypeCtx::new();
         let any = ctx.any();
         let domains: Vec<Vec<Type>> = (0..24)
@@ -2140,8 +2106,8 @@ mod tests {
         let pos: Vec<(&Vec<Type>, Type)> = domains.iter().map(|domain| (domain, any)).collect();
 
         // Every pairwise domain intersection is empty, so the depth-first
-        // search prunes after the singleton subsets. The table implementation
-        // allocated 2 * 2^24 Type entries before observing that fact.
+        // search prunes after the singleton subsets; the line is still
+        // (correctly) reported non-empty.
         assert!(!frisch_arrows_empty(&ctx, &pos, &[], &HashMap::new(), None));
     }
 
@@ -2376,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn frisch_multi_neg_split_domain_joint_coverage_is_empty() {
+    fn frisch_single_neg_split_domain_joint_coverage_is_empty() {
         let ctx = TypeCtx::new();
         let int = ctx.integer();
         let bool_t = ctx.boolean();
@@ -2394,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn frisch_multi_neg_positive_excess_range_is_non_empty() {
+    fn frisch_single_neg_positive_excess_range_is_non_empty() {
         let ctx = TypeCtx::new();
         let int = ctx.integer();
         let atom = ctx.atom_any();
@@ -2411,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn frisch_multi_neg_uncovered_negative_is_non_empty() {
+    fn frisch_single_neg_uncovered_negative_is_non_empty() {
         let ctx = TypeCtx::new();
         let int = ctx.integer();
         let atom = ctx.atom_any();
@@ -2427,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn frisch_multi_neg_empty_domain_negative_is_empty() {
+    fn frisch_single_neg_empty_domain_negative_is_empty() {
         let ctx = TypeCtx::new();
         let any = ctx.any();
         let none = ctx.none();

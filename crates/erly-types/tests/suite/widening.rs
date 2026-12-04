@@ -1,6 +1,8 @@
 //! Tests for the widening knobs the ctx is constructed with.
 //!
-//! Mirrors the design points in the scope doc's Widening section:
+//! The knobs are defined on `WideningParams` in
+//! `crates/erly-types/src/widening.rs`; this suite pins each knob's
+//! observable behaviour:
 //!
 //! - `set_size_limit`: a union of more atom-literal singletons than the
 //!   limit collapses to `atom()`.
@@ -15,9 +17,8 @@
 //! is built with ([`TypeCtx::with_widening`]); a knob of `0` means
 //! "uncapped" (so to isolate one path, set the other knobs to `0`, not to a
 //! large sentinel). The default ctx (`TypeCtx::new`) carries the
-//! `WideningPreset::Default` params, so widening is always active -- there
-//! is no separate "no widening guard" mode the way the salsa-era
-//! thread-local API had.
+//! `WideningPreset::Default` params, so widening is always active and
+//! isolating one knob needs the all-zero `WideningParams` below.
 
 use erly_symbols::{Atom, ModuleRef, TypeRef};
 use erly_types::{TypeCtx, WideningParams, WideningPreset, ops};

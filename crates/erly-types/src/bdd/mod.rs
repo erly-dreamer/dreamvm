@@ -2,8 +2,10 @@
 //!
 //! Each [`Type`](crate::ctx::Type) indexes one [`BddNode`](node::BddNode)
 //! in the ctx arena; identical nodes share an index via the unique-table.
-//! Hash-consing, cheap equality, recursive-type back-edges, and shared
-//! sub-graphs all fall out of the encoding.
+//! Hash-consing, cheap equality, and shared sub-graphs fall out of the
+//! encoding; named-type recursion is not an arena edge: `UserType` /
+//! `Opaque` bodies resolve through the body table (`body`) at
+//! emptiness time.
 //!
 //! Modules:
 //!

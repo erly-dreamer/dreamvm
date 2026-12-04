@@ -65,7 +65,9 @@ pub struct LoweredSpecs {
     pub specs: BTreeMap<FunctionRef, LoweredSpec>,
     /// Lowered `-callback` declarations, keyed by the callback function.
     pub callbacks: BTreeMap<FunctionRef, LoweredSpec>,
-    /// Lowered local `-type` / `-opaque` bodies, in declaration order.
+    /// Lowered local `-type` / `-opaque` bodies, in `TypeRef` key order
+    /// (the source [`SpecDb`] stores declarations in a keyed map, so
+    /// this is not source declaration order).
     ///
     /// A caller that lowers and uses types in the same ctx can ignore
     /// this: the lattice resolves references through the ctx body table

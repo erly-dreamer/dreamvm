@@ -44,7 +44,9 @@ use crate::bdd::TopKind;
 use crate::bdd::node::BddNode;
 use crate::bdd::order::cmp_atom;
 use crate::ctx::{Type, TypeCtx};
-use crate::kind::{AtomKind, IntBound, IntRange, MapShape};
+use crate::kind::{
+    AtomKind, IntRange, bound_le, int_range_contains, int_range_disjoint, max_bound, min_bound,
+};
 
 type ApplyCacheBin = HashMap<(Type, Type), Type>;
 type ApplyCacheUn = HashMap<Type, Type>;
@@ -288,15 +290,16 @@ fn atom_implies_pos(outer: &AtomKind, inner: &AtomKind) -> Option<bool> {
         }
 
         // FunctionAnyArity is the union over all arities of arrows with
-        // that range. This `apply_quick_decide` returns:
+        // that range. This `atom_implies_pos` decision returns:
         //   - `Some(true)`: outer is a subset of inner (subtype proven).
         //   - `Some(false)`: outer is DISJOINT from inner (subset of
         //     complement). Used by `positive_chain_disjoint_from_atom`
         //     for branch-reduction simplification. NOT "outer is not a
         //     subset"; that distinction is critical (Function([any], int)
-        //     is not a subtype of FunctionAnyArity(other), but the two
-        //     types are NOT disjoint because they share the empty
-        //     set as a member).
+        //     is not a subtype of FunctionAnyArity(other) in general, but
+        //     the two are not disjoint either: whenever `int` and `other`
+        //     overlap, an arity-1 arrow whose range lands in `int &
+        //     other` inhabits both).
         //   - `None`: undecided; defer to the leaf algorithm.
         //
         // For all FunctionAnyArity cross-cases below: the function
@@ -378,35 +381,6 @@ pub(crate) fn atom_top_kind(a: &AtomKind) -> Option<TopKind> {
         A::UserType(_, _) => TopKind::User,
         A::Opaque(_, _) => TopKind::Opaque,
     })
-}
-
-fn int_range_contains(outer: IntRange, inner: IntRange) -> bool {
-    bound_le(outer.low, inner.low) && bound_le(inner.high, outer.high)
-}
-
-fn int_range_disjoint(a: IntRange, b: IntRange) -> bool {
-    bound_lt(a.high, b.low) || bound_lt(b.high, a.low)
-}
-
-fn bound_le(a: IntBound, b: IntBound) -> bool {
-    use IntBound::*;
-    match (a, b) {
-        (NegInf, _) => true,
-        (_, PosInf) => true,
-        (PosInf, _) | (_, NegInf) => false,
-        (Value(x), Value(y)) => x <= y,
-    }
-}
-
-fn bound_lt(a: IntBound, b: IntBound) -> bool {
-    use IntBound::*;
-    match (a, b) {
-        (NegInf, NegInf) => false,
-        (NegInf, _) => true,
-        (PosInf, _) | (_, NegInf) => false,
-        (_, PosInf) => true,
-        (Value(x), Value(y)) => x < y,
-    }
 }
 
 // ---------------------------------------------------------------------
@@ -522,7 +496,8 @@ fn bdd_and_inner(
                 && ctx.is_false(out_a)
                 && ctx.is_true(in_b)
                 && ctx.is_false(out_b)
-                && let Some(merged) = merge_same_kind_atoms(ctx, &atom_a, &atom_b)
+                && let Some(merged) =
+                    merge_same_kind_atoms(ctx, &atom_a, &atom_b, cache, branch_reducer)
             {
                 let merged = match merged {
                     AtomMerge::Left => a,
@@ -599,9 +574,10 @@ fn order_pair(a: Type, b: Type) -> (Type, Type) {
 /// A same-kind intersection result relative to the two positive-atom
 /// operands that `bdd_and_inner` already validated.
 ///
-/// Selecting an operand here, then resolving it in the caller, makes it
-/// impossible for the atom-level merge logic to return an unrelated branch
-/// handle. Independently resolved results carry their canonical type.
+/// `Left` / `Right` select one of the two validated operand handles for
+/// the caller to reuse; `Resolved` carries a freshly constructed handle
+/// by convention (the merge arms only return ctx-built results), but the
+/// variant itself does not enforce which ctx minted it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AtomMerge {
     Left,
@@ -610,19 +586,31 @@ enum AtomMerge {
 }
 
 /// Per-kind merge for two same-kind positive single-atom branches.
-fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<AtomMerge> {
+///
+/// Child merges share the caller's apply cache and branch reducer, so a
+/// compound intersection with repeated child pairs (tuple elements, cons
+/// cells) reuses one scratch set for the whole outer operation instead of
+/// building fresh tables per component.
+fn merge_same_kind_atoms(
+    ctx: &TypeCtx,
+    a: &AtomKind,
+    b: &AtomKind,
+    cache: &mut ApplyCacheBin,
+    branch_reducer: &mut BranchReducer,
+) -> Option<AtomMerge> {
     use AtomKind as A;
     use AtomMerge::{Left, Resolved, Right};
     match (a, b) {
+        // Comparator-equal operands (including structurally equal maps,
+        // whose `cmp_atom` order compares every field `MapShape` equality
+        // does) reuse the left operand here; every arm below only sees
+        // distinct operands.
         (x, y) if atoms_equal(x, y) => Some(Left),
 
-        (A::AtomLit(x), A::AtomLit(y)) => {
-            if x == y {
-                Some(Left)
-            } else {
-                Some(Resolved(ctx.none()))
-            }
-        }
+        // Distinct atom literals are disjoint; distinct float bit
+        // patterns too (`cmp_atom` canonicalises NaN the same way
+        // `FloatLit` equality does).
+        (A::AtomLit(_), A::AtomLit(_)) => Some(Resolved(ctx.none())),
         (A::AtomAny, A::AtomLit(_)) => Some(Right),
         (A::AtomLit(_), A::AtomAny) => Some(Left),
 
@@ -640,14 +628,7 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
             }
         }
 
-        (A::Float, A::Float) => Some(Left),
-        (A::FloatLit(x), A::FloatLit(y)) => {
-            if x == y {
-                Some(Left)
-            } else {
-                Some(Resolved(ctx.none()))
-            }
-        }
+        (A::FloatLit(_), A::FloatLit(_)) => Some(Resolved(ctx.none())),
         (A::Float, A::FloatLit(_)) => Some(Right),
         (A::FloatLit(_), A::Float) => Some(Left),
 
@@ -657,7 +638,7 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
             } else {
                 let mut merged: Vec<Type> = Vec::with_capacity(xs.len());
                 for (x, y) in xs.iter().zip(ys.iter()) {
-                    let m = bdd_and(ctx, *x, *y);
+                    let m = bdd_and_inner(ctx, *x, *y, cache, branch_reducer);
                     if ctx.is_false(m) {
                         return Some(Resolved(ctx.none()));
                     }
@@ -668,13 +649,10 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
         }
         (A::TupleAny, A::Tuple(_)) => Some(Right),
         (A::Tuple(_), A::TupleAny) => Some(Left),
-        (A::TupleAny, A::TupleAny) => Some(Left),
-
-        (A::EmptyList, A::EmptyList) => Some(Left),
 
         (A::Cons(h1, t1), A::Cons(h2, t2)) => {
-            let h = bdd_and(ctx, *h1, *h2);
-            let t = bdd_and(ctx, *t1, *t2);
+            let h = bdd_and_inner(ctx, *h1, *h2, cache, branch_reducer);
+            let t = bdd_and_inner(ctx, *t1, *t2, cache, branch_reducer);
             if ctx.is_false(h) || ctx.is_false(t) {
                 Some(Resolved(ctx.none()))
             } else {
@@ -683,7 +661,7 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
         }
 
         (A::ProperList(e1), A::ProperList(e2)) => {
-            let merged = bdd_and(ctx, *e1, *e2);
+            let merged = bdd_and_inner(ctx, *e1, *e2, cache, branch_reducer);
             Some(Resolved(ctx.proper_list(merged)))
         }
 
@@ -702,9 +680,9 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
 
         // Cons(H, T) ∩ ProperList(E) = Cons(H ∩ E, T ∩ ProperList(E)).
         (A::Cons(h, t), A::ProperList(e)) | (A::ProperList(e), A::Cons(h, t)) => {
-            let new_h = bdd_and(ctx, *h, *e);
+            let new_h = bdd_and_inner(ctx, *h, *e, cache, branch_reducer);
             let pl_e = ctx.proper_list(*e);
-            let new_t = bdd_and(ctx, *t, pl_e);
+            let new_t = bdd_and_inner(ctx, *t, pl_e, cache, branch_reducer);
             if ctx.is_false(new_h) || ctx.is_false(new_t) {
                 Some(Resolved(ctx.none()))
             } else {
@@ -729,14 +707,9 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
         | (A::ImproperList(_), A::ProperList(_))
         | (A::ProperList(_), A::ImproperList(_)) => None,
 
-        (A::Pid, A::Pid) => Some(Left),
-        (A::Port, A::Port) => Some(Left),
-        (A::Reference, A::Reference) => Some(Left),
-
-        (A::Param(p1), A::Param(p2)) if p1 == p2 => Some(Left),
         (A::Param(_), A::Param(_)) => None,
 
-        (A::Map(m1), A::Map(m2)) => merge_maps(m1, m2),
+        (A::Map(_), A::Map(_)) => None,
 
         (A::Function(d1, _), A::Function(d2, _)) => {
             // Distinct arities are disjoint; equal arities are left as a
@@ -748,7 +721,6 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
                 None
             }
         }
-        (A::FunctionAny, A::FunctionAny) => Some(Left),
         (A::FunctionAny, A::Function(_, _)) => Some(Right),
         (A::Function(_, _), A::FunctionAny) => Some(Left),
         // FunctionAnyArity ∩ FunctionAny = FunctionAnyArity (more specific).
@@ -765,7 +737,7 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
         // which has the assumptions/current-module context needed by
         // the emptiness walk.
         (A::FunctionAnyArity(r1), A::FunctionAnyArity(r2)) => {
-            let r = bdd_and(ctx, *r1, *r2);
+            let r = bdd_and_inner(ctx, *r1, *r2, cache, branch_reducer);
             if ctx.is_false(r) {
                 Some(Resolved(ctx.none()))
             } else {
@@ -788,38 +760,13 @@ fn merge_same_kind_atoms(ctx: &TypeCtx, a: &AtomKind, b: &AtomKind) -> Option<At
     }
 }
 
-fn merge_maps(a: &MapShape, b: &MapShape) -> Option<AtomMerge> {
-    // Conservative merge: only collapse when both shapes are
-    // structurally identical. Anything more complex falls back to the
-    // recursive BDD intersection, which preserves correctness.
-    if a == b { Some(AtomMerge::Left) } else { None }
-}
-
-fn max_bound(a: IntBound, b: IntBound) -> IntBound {
-    use IntBound::*;
-    match (a, b) {
-        (PosInf, _) | (_, PosInf) => PosInf,
-        (NegInf, x) | (x, NegInf) => x,
-        (Value(x), Value(y)) => Value(x.max(y)),
-    }
-}
-
-fn min_bound(a: IntBound, b: IntBound) -> IntBound {
-    use IntBound::*;
-    match (a, b) {
-        (NegInf, _) | (_, NegInf) => NegInf,
-        (PosInf, x) | (x, PosInf) => x,
-        (Value(x), Value(y)) => Value(x.min(y)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use erly_symbols::Atom;
     use proptest::prelude::*;
 
     use super::*;
-    use crate::kind::FloatLit;
+    use crate::kind::{FloatLit, IntBound, MapShape};
 
     #[test]
     fn apply_and_substitution_keep_tuple_decisions_ordered() {
@@ -915,9 +862,17 @@ mod tests {
             let expected =
                 merge_existing_operand_reference(&ctx, &left_atom, &right_atom)
                     .expect("representative pair must merge");
+            let mut cache = ApplyCacheBin::new();
+            let mut reducer = BranchReducer::default();
             let actual = resolve_atom_merge(
-                merge_same_kind_atoms(&ctx, &left_atom, &right_atom)
-                    .expect("representative pair must merge"),
+                merge_same_kind_atoms(
+                    &ctx,
+                    &left_atom,
+                    &right_atom,
+                    &mut cache,
+                    &mut reducer,
+                )
+                .expect("representative pair must merge"),
                 left,
                 right,
             );
@@ -941,21 +896,60 @@ mod tests {
     #[test]
     fn branch_reductions_reuse_restriction_scratch_capacity() {
         let ctx = TypeCtx::new();
-        let child = ctx.intern(BddNode::Branch {
+        // Both children give the AtomAny constraint real restriction
+        // work regardless of child equality: the tuple child is decided
+        // false by the outer atom (its true-branch restricts to none())
+        // and the pid child survives restriction untouched. The reduced
+        // branch then collapses to the pid child (pid is disjoint from
+        // atom_any), but only after both children were walked and cached.
+        let tuple_child = ctx.intern(BddNode::Branch {
             atom: AtomKind::TupleAny,
+            if_in: ctx.any(),
+            if_out: ctx.none(),
+        });
+        let pid_child = ctx.intern(BddNode::Branch {
+            atom: AtomKind::Pid,
             if_in: ctx.any(),
             if_out: ctx.none(),
         });
         let mut reducer = BranchReducer::default();
 
-        reducer.mk_branch(&ctx, AtomKind::AtomAny, child, child);
+        reducer.mk_branch(&ctx, AtomKind::AtomAny, tuple_child, pid_child);
         let initial_capacity = reducer.restrict_cache.capacity();
         assert!(initial_capacity > 0);
 
         for _ in 0..128 {
-            reducer.mk_branch(&ctx, AtomKind::AtomAny, child, child);
+            reducer.mk_branch(&ctx, AtomKind::AtomAny, tuple_child, pid_child);
             assert_eq!(reducer.restrict_cache.capacity(), initial_capacity);
         }
+    }
+
+    #[test]
+    fn distinct_atom_and_float_literals_merge_to_none() {
+        let ctx = TypeCtx::new();
+        let ok = ctx.atom_lit(Atom::known("ok"));
+        let err = ctx.atom_lit(Atom::known("error"));
+        assert_eq!(bdd_and(&ctx, ok, err), ctx.none());
+        assert_eq!(bdd_and(&ctx, err, ok), ctx.none());
+
+        let f1 = ctx.positive_atom(AtomKind::FloatLit(FloatLit(1.25)));
+        let f2 = ctx.positive_atom(AtomKind::FloatLit(FloatLit(2.5)));
+        assert_eq!(bdd_and(&ctx, f1, f2), ctx.none());
+        assert_eq!(bdd_and(&ctx, f2, f1), ctx.none());
+    }
+
+    #[test]
+    fn all_nan_payloads_are_one_float_literal_operand() {
+        let ctx = TypeCtx::new();
+        let a = ctx.positive_atom(AtomKind::FloatLit(FloatLit(f64::NAN)));
+        // A differently-payloaded NaN interns to the same canonical
+        // handle, so the intersection reuses the operand instead of
+        // collapsing to none().
+        let b = ctx.positive_atom(AtomKind::FloatLit(FloatLit(f64::from_bits(
+            0xfff8_0000_0000_0001,
+        ))));
+        assert_eq!(b, a);
+        assert_eq!(bdd_and(&ctx, a, b), a);
     }
 
     #[test]

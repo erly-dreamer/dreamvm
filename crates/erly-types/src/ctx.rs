@@ -228,7 +228,8 @@ pub struct TypeCtx {
     /// Current `expand_limit` BDD-node-count counter for the in-flight
     /// top-level lattice op.
     pub(crate) bdd_node_count: Cell<u32>,
-    /// `true` while a top-level `sup` / `inf` invocation is in flight.
+    /// `true` while a top-level bounded lattice op (`sup` / `inf` /
+    /// `is_subtype_in` / `is_empty_in`) is in flight.
     pub(crate) bdd_op_toplevel: Cell<bool>,
 }
 
@@ -273,12 +274,12 @@ impl TypeCtx {
     /// zero. Widening is inherited.
     ///
     /// Use this to amortise expensive ctx population (e.g.
-    /// `erly_types_stdlib::register_stdlib_types`, which costs ~2ms
-    /// per call as 403 lattice constructions) across many short-lived
-    /// per-SCC or per-module ctxs. Build the template once, fork per
-    /// caller. Forking freezes each local store into an immutable snapshot
-    /// layer shared by the source and child; no arena nodes or map entries
-    /// are cloned. Each ctx then grows through independent local overlays.
+    /// `erly_types_stdlib::register_stdlib_types`) across many
+    /// short-lived per-SCC or per-module ctxs. Build the template once,
+    /// fork per caller. Forking freezes each local store into an
+    /// immutable snapshot layer shared by the source and child; no arena
+    /// nodes or map entries are cloned. Each ctx then grows through
+    /// independent local overlays.
     ///
     /// `Type` indices minted in the template remain valid in the
     /// fork: both ctxs see the same arena layout. Indices minted in
@@ -392,6 +393,10 @@ impl TypeCtx {
     /// the given arity. The body is visible to subtype and emptiness
     /// checks that name `r`'s defining module, so an opaque is treated as
     /// transparent inside its own module and opaque elsewhere.
+    ///
+    /// Opaque resolution prefers the dedicated opaque table and falls
+    /// back to a regular `-type` body registered under the same key
+    /// (see `TypeBodyTable::get_opaque`).
     pub fn define_opaque_body(&self, r: &TypeRef, arity: usize, body: Type) {
         self.body
             .borrow_mut()
@@ -600,7 +605,7 @@ impl TypeCtx {
     /// round-trip, atom-equality test). The wrappers add the outer cons
     /// (or empty list) that gives the result proper list shape; a bare
     /// `term` value reached through `improper_list_tail` is the spine
-    /// terminator, not a list.
+    /// terminator, and need not be a list itself.
     pub fn improper_list_tail(&self, head: Type, term: Type) -> Type {
         self.positive_atom(AtomKind::ImproperList(ImproperListAtom::new(head, term)))
     }
@@ -741,22 +746,18 @@ impl TypeCtx {
     // Lattice operations (thin methods over the free ops in `ops`)
     // -----------------------------------------------------------------
 
-    /// Union of types via `balanced_reduce` (pairs inputs in a tree).
-    /// The reduction tree depth is O(log N) instead of O(N) for a
-    /// left-fold, which keeps stack-recursion bounded for large N. The
-    /// resulting BDD depth depends on the atom ordering and the specific
-    /// types being unioned, not on N. Two unions of the same N types
-    /// can produce BDDs of very different depths.
+    /// Union of types via `balanced_reduce`, which combines the inputs
+    /// pairwise in place over O(log N) iterative rounds (a left-fold
+    /// would build O(N) intermediate results). The BDD depth of each
+    /// intermediate depends on the atom ordering and the specific types
+    /// being unioned, not on N; two unions of the same N types can
+    /// produce BDDs of very different depths.
     ///
     /// `ctx.union(vec![])` is `none()`. Pre-reduces under the ctx's
-    /// [`WideningParams`] when convergence knobs are non-zero.
-    ///
-    /// When `WideningParams` convergence knobs are non-zero, the result
-    /// may be a strict superset of `set-union(types)`. For example, a
-    /// union of more than `union_atom_set_max` distinct atom literals
-    /// collapses to `atom()`, and tuple unions over
-    /// `union_tuple_arity_max` arities collapse to `tuple_any()`. See
-    /// the crate-level `Widening` section for details.
+    /// [`WideningParams`] when the convergence knobs are non-zero:
+    /// `set_size_limit` collapses a union of more distinct atom literals
+    /// to `atom()`, and `tuple_arity_widen` collapses a tuple union
+    /// spanning more arities to `tuple_any()`.
     pub fn union(&self, types: Vec<Type>) -> Type {
         let mut widened = crate::widening::widen_union_inputs(self, types);
         let none = self.none();

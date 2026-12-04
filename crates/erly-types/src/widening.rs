@@ -146,7 +146,10 @@ pub(crate) fn bump_node_count(ctx: &TypeCtx) {
     ctx.bdd_node_count.set(prev.saturating_add(1));
 }
 
-/// Top-level scope guard for a binary BDD operation (`sup` / `inf`).
+/// Top-level scope guard for a bounded lattice operation. The
+/// type-valued ops (`sup` / `inf`) and the boolean queries
+/// (`is_subtype_in` / `is_empty_in`) all enter here; the former fall
+/// back to `any()` over the limit, the latter to `false`.
 /// Exactly one guard is "owning" per top-level call; it resets the node
 /// counter on entry and clears the toplevel flag on drop.
 pub(crate) struct BddOpScope<'ctx> {
@@ -155,10 +158,10 @@ pub(crate) struct BddOpScope<'ctx> {
 }
 
 impl<'ctx> BddOpScope<'ctx> {
-    /// Mark the entry of a `sup` / `inf` invocation. The first call
-    /// captures the toplevel role and resets the counter; nested entries
-    /// return a non-owning guard. A cap of `0` makes the scope a cheap
-    /// no-op.
+    /// Mark the entry of a bounded lattice operation (`sup`, `inf`,
+    /// `is_subtype_in`, or `is_empty_in`). The first call captures the
+    /// toplevel role and resets the counter; nested entries return a
+    /// non-owning guard. A cap of `0` makes the scope a cheap no-op.
     pub(crate) fn enter(ctx: &'ctx TypeCtx) -> Self {
         if ctx.widening().expand_limit == 0 {
             return BddOpScope {

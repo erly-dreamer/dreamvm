@@ -2,9 +2,9 @@
 //! substitution.
 //!
 //! Inputs are drawn from patterns that appear in real OTP typespecs and
-//! Gleam library signatures -- not random adversarial data. The goal is to
-//! catch regressions in the hot inner loop of the lattice (the reason for
-//! the salsa-free arena design, ADR 0027), not to find worst-case inputs.
+//! Gleam library signatures -- not random adversarial data. The goal is
+//! to catch regressions in the hot inner loop of the lattice, not to
+//! find worst-case inputs.
 //!
 //! Measured:
 //! - `bdd_union`: repeated pairwise `sup` over atom-literal types (a large
@@ -12,13 +12,18 @@
 //! - `ctx_union`: the public balanced n-ary reducer over the same
 //!   30-atom workload, with computed BDD pairs warm so reduction overhead
 //!   remains visible.
-//! - `bdd_intersection`: pairwise `inf` over atom-literal unions (guard
-//!   narrowing), plus a cold tuple-specificity intersection that should
-//!   return the existing concrete operand.
+//! - `bdd_intersection`: an identity control (both handles are the same
+//!   interned union, so the equal-handle fast path answers) and distinct
+//!   same-size atom-literal unions whose apply walk merges branch by
+//!   branch. Each call prepares a fresh context and operands so no
+//!   cross-call memo table answers after the first `inf`; plus a cold
+//!   tuple-specificity intersection that should return the existing
+//!   concrete operand.
 //! - `bdd_negation`: `negate` on a union (a subtype-check intermediate).
-//! - `emptiness_check`: `is_empty` on cross-kind-disjoint and self-negation
-//!   intersections (always empty; exercises the emptiness walker), plus a
-//!   many-map intersection that folds required/optional shape indexes.
+//! - `emptiness_check`: `is_empty` on pre-reduced terminal controls (a
+//!   cross-kind-disjoint intersection and a self-negation, both collapsed
+//!   into terminal shapes before the timed call), plus a many-map
+//!   intersection whose walk folds required/optional shape indexes.
 //! - `substitution`: `substitute_params` on a parametric type body (a
 //!   UserType expansion inside a solver).
 //! - `substitution_sparse_compound`: one changed parameter among many
@@ -34,10 +39,10 @@ use erly_types::{IntRange, MapShape, ParamId, Type, TypeCtx, ops, substitute_par
 use std::collections::HashMap;
 use std::hint::black_box;
 
-/// Build a union of N distinct atom literals.
-fn atom_union(ctx: &TypeCtx, n: usize) -> Type {
+/// Build a union of N distinct atom literals sharing a name prefix.
+fn atom_union(ctx: &TypeCtx, prefix: &str, n: usize) -> Type {
     let atoms: Vec<Type> = (0..n)
-        .map(|i| ctx.atom_lit(format!("atom_{i}").parse().unwrap()))
+        .map(|i| ctx.atom_lit(format!("{prefix}_atom_{i}").parse().unwrap()))
         .collect();
     atoms
         .into_iter()
@@ -84,16 +89,51 @@ fn bench_ctx_balanced_union_atoms(c: &mut Criterion) {
 }
 
 fn bench_bdd_intersection(c: &mut Criterion) {
-    let ctx = TypeCtx::new();
-    let lhs = atom_union(&ctx, 20);
-    let rhs = atom_union(&ctx, 20);
+    // Both cases prepare a fresh context and operands per timed call, so
+    // no cross-call memo table answers the query after the first `inf`.
+    //
+    // Identity control: the setup interns the same literals twice, so
+    // the two handles are equal and the apply fast path answers without
+    // branch work.
+    c.bench_function("bdd_intersection_identical_atom_unions", |b| {
+        b.iter_batched_ref(
+            || {
+                let ctx = TypeCtx::new();
+                let t = atom_union(&ctx, "same", 20);
+                (ctx, t)
+            },
+            |(ctx, t)| {
+                let merged = ops::inf(ctx, *t, *t);
+                black_box(merged)
+            },
+            BatchSize::SmallInput,
+        );
+    });
 
-    c.bench_function("bdd_intersection_atom_unions", |b| {
-        b.iter(|| ops::inf(&ctx, lhs, rhs));
+    // Distinct atom-literal unions of the same size: the apply walk must
+    // compare and merge branch by branch.
+    c.bench_function("bdd_intersection_distinct_atom_unions", |b| {
+        b.iter_batched_ref(
+            || {
+                let ctx = TypeCtx::new();
+                let left = atom_union(&ctx, "left", 20);
+                let right = atom_union(&ctx, "right", 20);
+                (ctx, left, right)
+            },
+            |(ctx, left, right)| {
+                let merged = ops::inf(ctx, *left, *right);
+                black_box(merged)
+            },
+            BatchSize::SmallInput,
+        );
     });
 }
 
-fn bench_bdd_intersection_reuses_compound_operand(c: &mut Criterion) {
+fn bench_bdd_intersection_compound_specificity(c: &mut Criterion) {
+    // Times the cold tuple-specificity merge path. Whether the result
+    // reuses the concrete operand handle is asserted separately by
+    // `compound_specificity_intersections_reuse_operand_handles` in
+    // `src/bdd/apply.rs`; this benchmark only measures the timing.
     c.bench_function("bdd_intersection_tuple_any_with_128_tuple", |b| {
         b.iter_batched_ref(
             || {
@@ -113,7 +153,7 @@ fn bench_bdd_intersection_reuses_compound_operand(c: &mut Criterion) {
 
 fn bench_bdd_negation(c: &mut Criterion) {
     let ctx = TypeCtx::new();
-    let t = atom_union(&ctx, 20);
+    let t = atom_union(&ctx, "neg", 20);
 
     c.bench_function("bdd_negation_atom_union", |b| {
         b.iter(|| ops::negate(&ctx, t));
@@ -123,7 +163,7 @@ fn bench_bdd_negation(c: &mut Criterion) {
 fn bench_emptiness_check_always_empty(c: &mut Criterion) {
     let ctx = TypeCtx::new();
     // atom_union(20) & integer() -- always empty by cross-kind disjointness.
-    let atom_t = atom_union(&ctx, 20);
+    let atom_t = atom_union(&ctx, "empty", 20);
     let int_t = ctx.integer();
     let t = ops::inf(&ctx, atom_t, int_t);
 
@@ -201,7 +241,7 @@ fn bench_substitution(c: &mut Criterion) {
 
     // Substitution map: each Param(i) -> a distinct 10-element atom union.
     let subst: HashMap<ParamId, Type> = (0..5u32)
-        .map(|i| (ParamId(i), atom_union(&ctx, 10)))
+        .map(|i| (ParamId(i), atom_union(&ctx, "subst", 10)))
         .collect();
 
     c.bench_function("substitution_5_params_into_10_atom_unions", |b| {
@@ -314,7 +354,7 @@ criterion_group!(
     bench_bdd_union_atoms,
     bench_ctx_balanced_union_atoms,
     bench_bdd_intersection,
-    bench_bdd_intersection_reuses_compound_operand,
+    bench_bdd_intersection_compound_specificity,
     bench_bdd_negation,
     bench_emptiness_check_always_empty,
     bench_emptiness_check_self_negation,

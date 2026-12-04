@@ -3,11 +3,11 @@
 //! Drives the full integration path the per-form unit tests don't:
 //!
 //!   committed OTP `.beam`
-//!     -> erly-beam-format `ParsedBeam::parse` / `.dbgi()`
+//!     -> `erly_beam` `ParsedBeam::parse` / `.dbgi()`
 //!     -> `DebugInfo::Erlang { abstract_code }`
-//!     -> erly-erl-ast `parse_forms`
-//!     -> erly-spec `from_forms` (SpecDb)
-//!     -> erly-spec-lower `lower_spec_db`
+//!     -> `erly_syntax::erl_ast::parse_forms`
+//!     -> `erly_syntax::spec::from_forms` (SpecDb)
+//!     -> `erly_types::spec_lower::lower_spec_db`
 //!
 //! and asserts a handful of lowered signatures by subtyping against the
 //! lattice. The forms come from the real Erlang compiler, so this proves
@@ -15,7 +15,8 @@
 //! hand-constructed `TypeExpr`s the unit tests build.
 //!
 //! Fixture provenance:
-//!   crates/erly-behaviours/tests/fixtures/gen_server.beam
+//!   dreamvm-test-support/fixtures/otp/gen_server.beam (the file
+//!   `include_bytes!` loads below)
 //!   The OTP stdlib `gen_server` module, compiled with `+debug_info`.
 //!   Chosen because it carries a rich, stable set of `-spec` / `-type`
 //!   forms (35+ specs, 14 types) whose signatures are pinned by OTP

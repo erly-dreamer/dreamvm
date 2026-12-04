@@ -1,9 +1,10 @@
 //! Erlang-canonical rendering of a lattice type.
 //!
 //! Produces Erlang typespec syntax (`integer()`, `[T]`, `{A, B}`,
-//! `fun((A) -> B)`, `#{k := V}`, ...). The Erlang form is the default;
-//! dialect-aware rendering (Elixir / Gleam spellings) is `erly-dialect`'s
-//! job, not this crate's.
+//! `fun((A) -> B)`, `#{k := V}`, ...). This is the one form the crate
+//! renders; Elixir / Gleam source spellings for type expressions are out
+//! of scope. (`erly-syntax::dialect` renders identity types such as
+//! atoms, modules, and pids per dialect, not type expressions.)
 //!
 //! Negation renders as `not T` (Erlang typespec syntax has no native
 //! negation form; `not T` is the conventional readable spelling used in

@@ -32,9 +32,10 @@
 //!
 //! ## Background
 //!
-//! Erlang, Elixir, and Gleam typespecs describe types with a fixed
-//! vocabulary: `integer()`, `atom()`, `[T]`, `{A, B}`,
-//! `fun((A) -> B)`, and so on. A type checker or analyser needs to decide
+//! Erlang typespecs describe types with a fixed vocabulary: `integer()`,
+//! `atom()`, `[T]`, `{A, B}`, `fun((A) -> B)`, and so on (Elixir specs
+//! lower to the same Erlang forms; Gleam's surface annotations differ).
+//! A type checker or analyser needs to decide
 //! relationships between these: is `1..10` a subtype of `integer()`? Is
 //! `ok` disjoint from `1..10`? Set-theoretic types answer these questions
 //! by treating every type as the set of values it admits, and reducing

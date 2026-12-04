@@ -665,9 +665,6 @@ fn erlang_type_ref(name: &str, arity: u8) -> TypeRef {
     )
 }
 
-/// Build an `Atom` from a known-good static `&str`. The names passed here
-/// are compile-time constants well within OTP's atom-length cap, so the
-/// construction cannot fail.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +841,12 @@ mod tests {
         assert!(is_subtype(&ctx, byte_t, char_t));
         assert!(is_subtype(&ctx, char_t, ctx.non_neg_integer()));
         assert!(!is_subtype(&ctx, char_t, byte_t));
+
+        // arity() is OTP's 0..255: the same interval as byte() here and
+        // within non_neg_integer().
+        let arity_t = lower_type_expr(&ctx, &builtin("arity"), &s);
+        assert!(same(&ctx, arity_t, byte_t));
+        assert!(is_subtype(&ctx, arity_t, ctx.non_neg_integer()));
     }
 
     #[test]

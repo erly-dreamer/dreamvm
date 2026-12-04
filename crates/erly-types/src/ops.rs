@@ -19,7 +19,7 @@
 //! # In-module opaque transparency
 //!
 //! [`is_empty_in`] and [`is_subtype_in`] take an extra
-//! `current_module: Option<ModuleRef>`. When the caller is analysing
+//! `current_module: Option<&ModuleRef>`. When the caller is analysing
 //! module `M` and a line in the BDD contains a positive `Opaque(M, ...)`,
 //! the lattice expands the opaque body via the ctx body table so the
 //! defining module sees its own opaque values transparently. `None` (or
@@ -88,7 +88,11 @@ pub fn negate(ctx: &TypeCtx, t: Type) -> Type {
 /// When `current_module == Some(M)` and `a` or `b` mentions
 /// `Opaque(M, ...)`, the lattice substitutes the opaque atom with its
 /// resolved body before the intersection / negation are constructed.
-/// Decided as `is_empty(a & ~b)`.
+/// Decided as `is_empty(a & ~b)`. The BDD budget is checked on entry and
+/// again after constructing `~b` and `a & ~b`; past the limit the check
+/// returns the conservative `false` (subtype not proven) without
+/// caching. The delegated emptiness walk charges its own constructions
+/// against the same counter and returns its decided answer directly.
 pub fn is_subtype_in(ctx: &TypeCtx, a: Type, b: Type, current_module: Option<&ModuleRef>) -> bool {
     let (a, b) = if let Some(cm) = current_module {
         (
@@ -147,7 +151,12 @@ pub fn is_subtype(ctx: &TypeCtx, a: Type, b: Type) -> bool {
 /// Emptiness check parameterised on the calling context's module.
 ///
 /// In-module opaques are substituted with their bodies up front before
-/// the emptiness walk; out-of-module opaques pass through unchanged.
+/// the emptiness walk; out-of-module opaques keep their nominal reference
+/// while their arguments are still traversed. The BDD budget is checked
+/// on entry and again after the substitution; past the limit the check
+/// returns the conservative `false` (not provably empty) without
+/// caching. The walk itself charges its constructions against the same
+/// counter and returns its decided answer directly.
 pub fn is_empty_in(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -> bool {
     // The emptiness walk merges map shapes and resolves bodies, both of
     // which construct BDDs (`bdd_and`). Establish a top-level `BddOpScope`
@@ -276,4 +285,24 @@ fn nested_budget_fallback_does_not_poison_binary_cache() {
         drop(scope);
         assert_eq!(operation(&ctx, a, b), expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_child_merges_charge_one_budget_visit_per_distinct_pair() {
+    use crate::widening::WideningParams;
+    use erly_symbols::Atom;
+
+    let ctx = TypeCtx::with_widening(WideningParams {
+        expand_limit: 2,
+        ..WideningParams::default()
+    });
+    let a = ctx.tuple(vec![ctx.atom_any(); 3]);
+    let b = ctx.tuple(vec![ctx.atom_lit(Atom::known("ok")); 3]);
+
+    // The outer visit and one distinct child pair exhaust the budget of
+    // two; the two repeated child pairs hit the shared apply cache and
+    // are charged nothing, so the specific tuple is returned instead of
+    // the conservative any().
+    assert_eq!(inf(&ctx, a, b), b);
 }
