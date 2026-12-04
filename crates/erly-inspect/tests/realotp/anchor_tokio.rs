@@ -12,7 +12,9 @@ use erly_inspect::anchor::tokio::{AsyncAnchorClient, CleanupAction};
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(16); // 1 action * 5s + 1s
+/// One registered action gives `cleanup_now` a 6 s floor (5 s per action
+/// + 1 s dispatch margin); 16 s leaves headroom for fixture load latency.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(16);
 
 /// Serialise real-OTP tests to prevent EPMD port collisions when all three
 /// run in the same tokio runtime concurrently.
@@ -58,7 +60,9 @@ fn proper_list(elems: Vec<Term>) -> Term {
     }
 }
 
-/// Connect to the fixture and return a warmed `AsyncAnchorClient`.
+/// Connect to the fixture, retrying up to five times while the peer's
+/// distribution listener settles. The returned client has completed the
+/// dist handshake only; no application-level readiness probe runs here.
 async fn connect_async_client(
     fixture: &OtpFixture,
     short_name: &str,
@@ -75,16 +79,24 @@ async fn connect_async_client(
     let peer = fixture.peer_node_name();
     let cookie = fixture.cookie().to_owned();
 
-    for _ in 0..5u32 {
+    let mut last_error = None;
+    for attempt in 1..=5u32 {
         match AsyncAnchorClient::connect(&local_identity, &peer, &cookie, &tokio_opts).await {
             Ok(client) => return client,
             Err(e) => {
-                let _ = e;
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                last_error = Some(e);
+                // No wait after the final attempt: the panic below carries
+                // the failure context.
+                if attempt < 5 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
             }
         }
     }
-    panic!("connect_async_client: failed to connect to fixture after 5 attempts");
+    panic!(
+        "connect_async_client: failed to connect to fixture after 5 attempts; \
+         last error: {last_error:?}"
+    );
 }
 
 fn rand_nanos() -> u32 {

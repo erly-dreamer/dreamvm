@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep, try_with_retry};
+use dreamvm_test_support::otp_harness::{
+    OtpFixture, OtpNodeSpec, SentinelStep, erl_available, try_with_retry,
+};
 use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_etf::Term;
 use erly_inspect::trace::blocking::{
@@ -85,9 +87,15 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         Ok(lc) => lc,
         Err(_) => return false,
     };
+    // Distinguish "observed a still-registered dbg server" from "never got
+    // a usable observation": the deadline diagnostic prints the last
+    // observation outcome so a probe-infrastructure failure is not read
+    // as evidence that dbg is still up.
+    let mut last_detail = String::from("no observation completed");
     let deadline = Instant::now() + budget;
     loop {
         if Instant::now() >= deadline {
+            eprintln!("wait_for_dbg_clear: budget expired; last detail: {last_detail}");
             return false;
         }
         // Tighten the distribution connect timeout to the remaining budget.
@@ -99,9 +107,11 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         // Open a fresh connection for each poll -- see doc comment above.
         let mut conn = match erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts) {
             Ok(c) => c,
-            Err(_) => {
+            Err(e) => {
                 // Connect failed (peer cleaning up); retry after a brief wait.
+                last_detail = format!("dist connect failed: {e}");
                 if Instant::now() >= deadline {
+                    eprintln!("wait_for_dbg_clear: budget expired; last detail: {last_detail}");
                     return false;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -116,7 +126,9 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         let (pending_id, msg) = rpc.call(Atom::known("erlang"), Atom::known("whereis"), args);
         if DistConnection::send(&mut conn, msg).is_err() {
             // Send failed; drop the connection and retry.
+            last_detail = "whereis send failed".to_owned();
             if Instant::now() >= deadline {
+                eprintln!("wait_for_dbg_clear: budget expired; last detail: {last_detail}");
                 return false;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -128,13 +140,17 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         let result = loop {
             let now = Instant::now();
             if now >= poll_deadline {
+                last_detail = format!("reply poll timed out at {now:?}");
                 break false; // timeout on this poll; will retry.
             }
             let remaining = poll_deadline - now;
             let events =
                 match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
                     Ok(v) => v,
-                    Err(_) => break false, // transport error; retry.
+                    Err(e) => {
+                        last_detail = format!("transport poll failed: {e}");
+                        break false; // transport error; retry.
+                    }
                 };
             for ev in events {
                 rpc.on_event(ev);
@@ -143,10 +159,22 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
                 Status::Ready(reply) => {
                     // `erlang:whereis/1` returns `undefined` when the dbg
                     // server is gone, or a `Pid` when still alive.
-                    break matches!(reply, Term::Atom(ref a) if a.as_str() == "undefined");
+                    let cleared = matches!(reply, Term::Atom(ref a) if a.as_str() == "undefined");
+                    last_detail = format!(
+                        "whereis(dbg) observed {}",
+                        if cleared {
+                            "undefined".to_owned()
+                        } else {
+                            format!("still registered: {reply:?}")
+                        }
+                    );
+                    break cleared;
                 }
                 Status::Pending => continue,
-                Status::Unknown => break false, // connection disrupted.
+                Status::Unknown => {
+                    last_detail = "connection disrupted (Status::Unknown)".to_owned();
+                    break false; // connection disrupted.
+                }
             }
         };
 
@@ -157,6 +185,7 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
             return true;
         }
         if Instant::now() >= deadline {
+            eprintln!("wait_for_dbg_clear: budget expired; last detail: {last_detail}");
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -177,15 +206,21 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
 /// signature as erly-node-blocking's wrapped siblings.
 #[test]
 fn iterate_to_completion_clears_trace_state() {
+    // The toolchain-absence skip happens once, up front. A fixture start
+    // that fails inside the retry loop is a failed attempt and must stay
+    // one: treating it as a skip would let a real regression turn into a
+    // green run on a later attempt.
+    if !erl_available() {
+        return;
+    }
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_millis(500),
         |_e: &String| true,
         || {
-            let fixture = match start_trace_node() {
-                Some(f) => f,
-                None => return Ok(()), // toolchain unavailable; skip
-            };
+            let fixture = start_trace_node().ok_or_else(|| {
+                "trace fixture failed to start (not a toolchain-absence skip)".to_string()
+            })?;
 
             {
                 let mut trace_live = try_connect_to_fixture(&fixture)?;
@@ -217,7 +252,12 @@ fn iterate_to_completion_clears_trace_state() {
                     return Err("expected at least one event for lists:seq/2".to_string());
                 }
                 let saw_seq_call = events.iter().any(|e| match e {
-                    Ok(TraceEvent::Trace(msg)) => format!("{:?}", msg.event).contains("Call"),
+                    Ok(TraceEvent::Trace(msg)) => matches!(
+                        &msg.event,
+                        erly_trace::events::TraceEventKind::Call { mfa, .. }
+                            if mfa.module.as_str() == "lists"
+                                && mfa.function.as_str() == "seq"
+                    ),
                     _ => false,
                 });
                 if !saw_seq_call {
@@ -315,15 +355,21 @@ fn trace_returns_remote_refused_when_tracer_already_running() {
 /// `iterate_to_completion_clears_trace_state`.
 #[test]
 fn explicit_stop_clears_trace_state() {
+    // The toolchain-absence skip happens once, up front. A fixture start
+    // that fails inside the retry loop is a failed attempt and must stay
+    // one: treating it as a skip would let a real regression turn into a
+    // green run on a later attempt.
+    if !erl_available() {
+        return;
+    }
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_millis(500),
         |_e: &String| true,
         || {
-            let fixture = match start_trace_node() {
-                Some(f) => f,
-                None => return Ok(()), // toolchain unavailable; skip
-            };
+            let fixture = start_trace_node().ok_or_else(|| {
+                "trace fixture failed to start (not a toolchain-absence skip)".to_string()
+            })?;
 
             let mut trace_live = try_connect_to_fixture(&fixture)?;
             let recipe = Recipe {
@@ -399,15 +445,21 @@ fn explicit_stop_clears_trace_state() {
 fn receive_events_carry_the_peer_node_discriminator() {
     use erly_trace::events::TraceEventKind;
 
+    // The toolchain-absence skip happens once, up front. A fixture start
+    // that fails inside the retry loop is a failed attempt and must stay
+    // one: treating it as a skip would let a real regression turn into a
+    // green run on a later attempt.
+    if !erl_available() {
+        return;
+    }
     let result: Result<(), String> = try_with_retry(
         3,
         Duration::from_millis(500),
         |_e: &String| true,
         || {
-            let fixture = match start_trace_node() {
-                Some(f) => f,
-                None => return Ok(()), // toolchain unavailable; skip
-            };
+            let fixture = start_trace_node().ok_or_else(|| {
+                "trace fixture failed to start (not a toolchain-absence skip)".to_string()
+            })?;
 
             let mut trace_live = try_connect_to_fixture(&fixture)?;
             let peer_node = trace_live.peer().name.as_str().to_owned();

@@ -163,23 +163,6 @@ fn cluster_verbs_against_real_otp() {
     let mut session = Session::new(&mut rpc, &mut conn);
 
     // -----------------------------------------------------------------------
-    // process::list -- the OTP node always has processes.
-    // -----------------------------------------------------------------------
-    let pids = session.process_list(timeout).expect("process_list");
-    assert!(!pids.is_empty(), "process list should be non-empty");
-    let self_pid = pids[0].clone();
-
-    // -----------------------------------------------------------------------
-    // process::info -- structural shape on first pid.
-    // -----------------------------------------------------------------------
-    let info = session
-        .process_info(self_pid.clone(), ProcessInfoKeys::default_set(), timeout)
-        .expect("process_info");
-    // The process should be alive (the BIF returns `Some(info)` for live
-    // processes; `None` only when the pid has exited).
-    assert!(info.is_some(), "first pid should be alive");
-
-    // -----------------------------------------------------------------------
     // process::registered -- `init` and `kernel_sup` are always registered.
     // -----------------------------------------------------------------------
     let reg = session.registered(timeout).expect("registered");
@@ -194,20 +177,46 @@ fn cluster_verbs_against_real_otp() {
     );
 
     // -----------------------------------------------------------------------
-    // process::whereis -- `init` is always registered.
+    // process::whereis -- `init` is always registered. Its pid anchors the
+    // lifetime-dependent assertions below: an arbitrary pid from a
+    // process listing may exit between listing and the follow-up query,
+    // while `init` lives for the node's lifetime.
     // -----------------------------------------------------------------------
     let init_target = session
         .whereis(Atom::known("init"), timeout)
         .expect("whereis init");
-    assert!(init_target.is_some(), "init should be a registered process");
+    let Some(erly_inspect::cluster::process::WhereisTarget::Pid(init_pid)) = init_target else {
+        panic!("init should resolve to a process pid");
+    };
 
     // -----------------------------------------------------------------------
-    // process::is_alive -- the first pid should be alive.
+    // process::list -- the OTP node always has processes, and the
+    // established `init` pid is among them.
+    // -----------------------------------------------------------------------
+    let pids = session.process_list(timeout).expect("process_list");
+    assert!(!pids.is_empty(), "process list should be non-empty");
+    assert!(
+        pids.contains(&init_pid),
+        "the enumerated process list should contain init"
+    );
+
+    // -----------------------------------------------------------------------
+    // process::info -- structural shape on the established `init` process.
+    // -----------------------------------------------------------------------
+    let info = session
+        .process_info(init_pid.clone(), ProcessInfoKeys::default_set(), timeout)
+        .expect("process_info");
+    // The process should be alive (the BIF returns `Some(info)` for live
+    // processes; `None` only when the pid has exited).
+    assert!(info.is_some(), "init should be alive");
+
+    // -----------------------------------------------------------------------
+    // process::is_alive -- the established `init` process should be alive.
     // -----------------------------------------------------------------------
     let alive = session
-        .is_alive(self_pid.clone(), timeout)
+        .is_alive(init_pid.clone(), timeout)
         .expect("is_alive");
-    assert!(alive, "first process should be alive");
+    assert!(alive, "init should be alive");
 
     // -----------------------------------------------------------------------
     // app::which_applications -- `kernel` and `stdlib` are always running.
@@ -238,7 +247,8 @@ fn cluster_verbs_against_real_otp() {
     );
 
     // -----------------------------------------------------------------------
-    // ets::all -- an OTP node always has ETS tables.
+    // ets::all -- an OTP node always has ETS tables, including kernel's
+    // named `ac_tab`.
     // -----------------------------------------------------------------------
     let tables = session.ets_all(timeout).expect("ets:all");
     assert!(
@@ -247,13 +257,19 @@ fn cluster_verbs_against_real_otp() {
     );
 
     // -----------------------------------------------------------------------
-    // ets::info -- use the first table.
+    // ets::info -- on `ac_tab`, whose owner (the application controller)
+    // lives for the node's lifetime; an arbitrary enumerated table may be
+    // owned by a short-lived process and vanish between the two calls.
     // -----------------------------------------------------------------------
-    let first_table: EtsTableId = tables[0].clone();
+    let ac_tab = EtsTableId::Name(Atom::known("ac_tab"));
+    assert!(
+        tables.contains(&ac_tab),
+        "ets:all should include the node-lifetime ac_tab table, got: {tables:?}"
+    );
     let ets_info = session
-        .ets_info(first_table, EtsInfoKeys::all(), timeout)
+        .ets_info(ac_tab, EtsInfoKeys::all(), timeout)
         .expect("ets:info")
-        .expect("table returned by ets:all must still exist");
+        .expect("ac_tab must still exist");
     // At minimum memory should be available.
     assert!(ets_info.memory.is_some(), "ets:info should return memory");
 

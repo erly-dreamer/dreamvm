@@ -67,17 +67,6 @@ fn cluster_live_verbs_against_real_otp() {
         "probe() should return the peer node name"
     );
 
-    eprintln!("--- process_list ---");
-    let pids = live.process_list().expect("process_list");
-    assert!(!pids.is_empty(), "process_list should be non-empty");
-    let self_pid = pids[0].clone();
-
-    eprintln!("--- process_info ---");
-    let info = live
-        .process_info(self_pid.clone(), ProcessInfoKeys::default_set())
-        .expect("process_info");
-    assert!(info.is_some(), "first pid should be alive");
-
     eprintln!("--- registered ---");
     let reg = live.registered().expect("registered");
     let names: Vec<&str> = reg.iter().map(|e| e.name.as_str()).collect();
@@ -91,12 +80,31 @@ fn cluster_live_verbs_against_real_otp() {
     );
 
     eprintln!("--- whereis ---");
+    // `init` anchors the lifetime-dependent assertions below: an
+    // arbitrary pid from a process listing may exit between listing and
+    // the follow-up query, while `init` lives for the node's lifetime.
     let init_target = live.whereis(Atom::known("init")).expect("whereis init");
-    assert!(init_target.is_some(), "init should be a registered process");
+    let Some(erly_inspect::cluster::process::WhereisTarget::Pid(init_pid)) = init_target else {
+        panic!("init should resolve to a process pid");
+    };
+
+    eprintln!("--- process_list ---");
+    let pids = live.process_list().expect("process_list");
+    assert!(!pids.is_empty(), "process_list should be non-empty");
+    assert!(
+        pids.contains(&init_pid),
+        "the enumerated process list should contain init"
+    );
+
+    eprintln!("--- process_info ---");
+    let info = live
+        .process_info(init_pid.clone(), ProcessInfoKeys::default_set())
+        .expect("process_info");
+    assert!(info.is_some(), "init should be alive");
 
     eprintln!("--- is_alive ---");
-    let alive = live.is_alive(self_pid.clone()).expect("is_alive");
-    assert!(alive, "first process should be alive");
+    let alive = live.is_alive(init_pid.clone()).expect("is_alive");
+    assert!(alive, "init should be alive");
 
     eprintln!("--- which_applications ---");
     let apps = live.which_applications().expect("which_applications");
@@ -155,15 +163,21 @@ fn cluster_live_verbs_against_real_otp() {
     );
 
     eprintln!("--- ets_info ---");
-    let first_table = tables[0].clone();
+    // `ac_tab` is kernel's application-controller table: its owner lives
+    // for the node's lifetime. An arbitrary enumerated table may be owned
+    // by a short-lived process and vanish between the two calls.
+    let ac_tab = EtsTableId::Name(Atom::known("ac_tab"));
+    assert!(
+        tables.contains(&ac_tab),
+        "ets:all should include the node-lifetime ac_tab table, got: {tables:?}"
+    );
     let ets_info = live
-        .ets_info(first_table.clone(), EtsInfoKeys::all())
+        .ets_info(ac_tab.clone(), EtsInfoKeys::all())
         .expect("ets_info")
-        .expect("table returned by ets_all must still exist");
+        .expect("ac_tab must still exist");
     assert!(ets_info.memory.is_some(), "ets:info should return memory");
 
     eprintln!("--- ets_fixed ---");
-    let ac_tab = EtsTableId::Name(Atom::known("ac_tab"));
     let fixed = live.ets_fixed(ac_tab.clone()).expect("ets_fixed");
     assert_eq!(fixed, Some(false), "ac_tab should not be fixed");
 

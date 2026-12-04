@@ -32,11 +32,16 @@ fn live_tcp_listener_pipes_basic_procs() {
         // Closing the stream signals EOF to the reader.
     });
 
-    // Client: connect and collect events.
+    // Client: connect and collect events, joining the server on every path
+    // before any expect on the collected results can unwind.
     let client = connect(addr).expect("connect failed");
-    let got: Vec<TraceEvent> = client.map(|r| r.expect("TracerClient failed")).collect();
-
+    let collected: Vec<Result<TraceEvent, _>> = client.collect();
     server.join().expect("server thread panicked");
+
+    let got: Vec<TraceEvent> = collected
+        .into_iter()
+        .map(|r| r.expect("TracerClient failed"))
+        .collect();
 
     assert_eq!(
         expected.len(),

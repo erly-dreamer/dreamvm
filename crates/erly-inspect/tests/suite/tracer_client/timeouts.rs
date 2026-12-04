@@ -86,14 +86,15 @@ fn read_timeout_fires_on_silent_server() {
     let addr = listener.local_addr().expect("local_addr failed");
 
     // Server thread: accept the connection and then do absolutely nothing.
-    // The thread holds the stream alive (no close) for the duration of the
-    // test; dropping it at thread exit is fine since the client will have
-    // already seen the timeout error by then.
+    // The thread holds the stream alive (no close) until the release
+    // signal or its own 5 s bound, so the client blocks on read rather
+    // than seeing an immediate EOF.
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (_stream, _peer) = listener.accept().expect("accept failed");
-        // Intentionally write nothing; keep the connection open so the client
-        // blocks on read rather than seeing an immediate EOF.
-        thread::sleep(Duration::from_secs(5));
+        // Intentionally write nothing; keep the connection open until the
+        // client finishes or the bound expires.
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
     });
 
     let mut client = TracerClient::builder()
@@ -101,23 +102,27 @@ fn read_timeout_fires_on_silent_server() {
         .connect(addr)
         .expect("connect to in-process listener should succeed");
 
-    let result = client.next();
-
-    // The server thread will outlive this block; detach it.
-    drop(server);
-
-    match result {
+    // Classify without asserting, so the worker join below runs on every
+    // path (including the early connect-expect unwind's absence).
+    let classified = match client.next() {
         Some(Err(TracerError::Io(e))) => {
             let kind = e.kind();
             assert!(
                 kind == ErrorKind::WouldBlock || kind == ErrorKind::TimedOut,
                 "expected WouldBlock or TimedOut from read timeout, got {kind:?}"
             );
+            true
         }
         Some(Ok(_)) => panic!("expected Err from silent server, got Ok(event)"),
         None => panic!("expected Err from silent server, got None (EOF)"),
         Some(Err(e)) => panic!("unexpected error variant: {e:?}"),
-    }
+    };
+
+    // Release and join the worker before the fixture returns, so no
+    // sleeping worker or open socket outlives the observation.
+    let _ = release_tx.send(());
+    server.join().expect("server thread panicked");
+    assert!(classified);
 }
 
 /// The connect timeout is one shared budget across every resolved address:
