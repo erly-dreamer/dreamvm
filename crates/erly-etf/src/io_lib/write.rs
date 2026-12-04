@@ -1242,7 +1242,8 @@ mod tests {
     }
 
     // A zero-magnitude BigInt with a negative sign prints without the
-    // sign: OTP has no `-0` bignum, and `-0` would mislead.
+    // sign: OTP has no `-0` bignum, and `-0` would mislead. The shape of
+    // the digit storage does not matter.
     #[test]
     fn negative_zero_bigint_prints_without_sign() {
         let t = Term::BigInt(crate::BigInt {
@@ -1250,6 +1251,11 @@ mod tests {
             digits: vec![0, 0],
         });
         assert_eq!(write(&t), "0");
+        let padded = Term::BigInt(crate::BigInt {
+            sign: crate::Sign::Negative,
+            digits: vec![0; 17],
+        });
+        assert_eq!(write(&padded), "0");
     }
 
     // A byte-aligned bit binary IS a binary in OTP (`<<1,2:8>>` is

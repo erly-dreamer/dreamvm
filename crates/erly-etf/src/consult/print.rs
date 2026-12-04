@@ -192,10 +192,10 @@ fn write_bigint(b: &BigInt, out: &mut String) {
         }
         shift += 8;
     }
-    // Zero magnitude carries no sign: `-0` would parse back as an
-    // untyped zero with a misleading leading minus. All-zero digits never
-    // overflow, so a negative zero never reaches the hex fallback.
-    if matches!(b.sign, Sign::Negative) && !overflowed && mag == 0 {
+    // Zero magnitude carries no sign, whatever the digit storage looks
+    // like: `-0` would parse back as an untyped zero with a misleading
+    // leading minus.
+    if b.digits.iter().all(|&d| d == 0) {
         out.push('0');
         return;
     }
@@ -206,10 +206,14 @@ fn write_bigint(b: &BigInt, out: &mut String) {
         // Fallback: emit hex-encoded digits for bignums beyond u128 range.
         // These cannot round-trip through the decimal parser, but they are
         // outside the i128 value space this crate models, so the fallback
-        // is acceptable (the BigInt was constructed externally). All-zero
-        // digits never overflow, so a negative zero never reaches here.
+        // is acceptable (the BigInt was constructed externally). Zero
+        // magnitudes returned above, so the hex form is nonzero.
+        let significant = match b.digits.iter().rposition(|&d| d != 0) {
+            Some(last) => &b.digits[..=last],
+            None => unreachable!("all-zero digits returned above"),
+        };
         out.push_str("16#");
-        for d in b.digits.iter().rev() {
+        for d in significant.iter().rev() {
             let _ = write!(out, "{d:02X}");
         }
     } else {
