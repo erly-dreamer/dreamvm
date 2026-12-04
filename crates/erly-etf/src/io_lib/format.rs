@@ -1852,8 +1852,14 @@ mod tests {
             digits: vec![200],
         });
         let nested = list(vec![byte_value.clone()], Term::Nil);
-        assert_eq!(format("~s", &[nested.clone()]).unwrap(), "\u{c8}");
-        assert_eq!(format("~ts", &[nested]).unwrap(), "\u{c8}");
+        assert_eq!(
+            format("~s", std::slice::from_ref(&nested)).unwrap(),
+            "\u{c8}"
+        );
+        assert_eq!(
+            format("~ts", std::slice::from_ref(&nested)).unwrap(),
+            "\u{c8}"
+        );
         assert!(format("~s", std::slice::from_ref(&byte_value)).is_err());
         // Values above the latin1 byte range stay rejected in `~s`.
         let above = list(
