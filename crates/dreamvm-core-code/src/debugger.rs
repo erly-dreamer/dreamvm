@@ -202,7 +202,9 @@ mod tests {
     fn a_callback_that_unregisters_the_dead_holder_still_installs() {
         let support = DebuggerSupport::default();
         let holder = RawWord::small(41);
-        support.register(holder, 7, |_| false).expect("first registration");
+        support
+            .register(holder, 7, |_| false)
+            .expect("first registration");
 
         // The liveness callback unregisters the sampled pair itself and
         // answers false: the rechecked slot is empty, so the registration

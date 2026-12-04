@@ -340,7 +340,11 @@ fn funt_rows_name_labels_in_range_and_duplicates_fold_as_otp() {
         &AtomTable::with_bootstrap(),
     )
     .expect("duplicate FunT rows load");
-    assert_eq!(loaded.lambdas.len(), 2, "both FunT rows must survive the fold");
+    assert_eq!(
+        loaded.lambdas.len(),
+        2,
+        "both FunT rows must survive the fold"
+    );
     for lambda in &loaded.lambdas {
         assert_eq!((lambda.old_index, lambda.old_uniq), (0, 11));
         assert_eq!(lambda.entry_pc, direct);

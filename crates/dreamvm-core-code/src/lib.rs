@@ -8011,11 +8011,16 @@ mod hook_replacement_locks {
         let observed = Arc::clone(&lock_free);
         let callback_server = Arc::clone(&server);
         let hook: HostWriteFn = Arc::new(move |_, _| {
-            observed.store(callback_server.host_writer.try_write().is_ok(), Ordering::SeqCst);
+            observed.store(
+                callback_server.host_writer.try_write().is_ok(),
+                Ordering::SeqCst,
+            );
             Ok(())
         });
         server.set_host_writer(hook);
-        server.write_host_output(true, b"probe").expect("host writer runs");
+        server
+            .write_host_output(true, b"probe")
+            .expect("host writer runs");
         assert!(
             lock_free.load(Ordering::SeqCst),
             "the writer must be invoked with this server's lock released"

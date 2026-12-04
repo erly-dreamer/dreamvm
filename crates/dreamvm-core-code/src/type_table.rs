@@ -627,8 +627,7 @@ impl ParamTypeSummary {
                 (true, self.min_tuple_arity)
             } else {
                 // An exact arity that satisfies the other minimum is retained.
-                let exact = (self.exact_tuple_arity
-                    && self.min_tuple_arity >= merged_min)
+                let exact = (self.exact_tuple_arity && self.min_tuple_arity >= merged_min)
                     || (spec.exact_tuple_arity && spec.min_tuple_arity >= merged_min);
                 (exact, merged_min)
             };
@@ -1277,8 +1276,7 @@ mod type_summary_refinement {
     /// membership instead of losing it to the raw-bit intersection.
     #[test]
     fn refinement_keeps_a_leaf_membership_inside_a_compound_summary() {
-        let compound =
-            ParamTypeSummary::from_tags(TypeTagBits::ATOM | TypeTagBits::PID);
+        let compound = ParamTypeSummary::from_tags(TypeTagBits::ATOM | TypeTagBits::PID);
         let leaf_named = ParamTypeSummary::from_tags(TypeTagBits::BOOLEAN | TypeTagBits::PID);
         let refined = compound.refine_with(leaf_named);
         assert_eq!(refined.tags, TypeTagBits::BOOLEAN | TypeTagBits::PID);
@@ -1291,9 +1289,8 @@ mod type_summary_refinement {
         let refined = ParamTypeSummary::from_tags(TypeTagBits::BOOLEAN)
             .refine_with(ParamTypeSummary::from_tags(TypeTagBits::ATOM));
         assert_eq!(refined.tags, TypeTagBits::BOOLEAN);
-        let refined =
-            ParamTypeSummary::from_tags(TypeTagBits::MAP)
-                .refine_with(ParamTypeSummary::from_tags(TypeTagBits::FLAT_MAP));
+        let refined = ParamTypeSummary::from_tags(TypeTagBits::MAP)
+            .refine_with(ParamTypeSummary::from_tags(TypeTagBits::FLAT_MAP));
         assert_eq!(refined.tags, TypeTagBits::FLAT_MAP);
     }
 
@@ -1312,10 +1309,7 @@ mod type_summary_refinement {
     /// reversed interval.
     #[test]
     fn refinement_discards_contradictory_bounds() {
-        let trusted = ParamTypeSummary::with_bounds(
-            TypeTagBits::INTEGER,
-            IntBounds::bounded(0, 2),
-        );
+        let trusted = ParamTypeSummary::with_bounds(TypeTagBits::INTEGER, IntBounds::bounded(0, 2));
         let contradictory =
             ParamTypeSummary::with_bounds(TypeTagBits::INTEGER, IntBounds::bounded(4, 6));
         let refined = trusted.refine_with(contradictory);
@@ -1325,7 +1319,8 @@ mod type_summary_refinement {
         let reversed =
             ParamTypeSummary::with_bounds(TypeTagBits::INTEGER, IntBounds::bounded(4, 2));
         assert_eq!(
-            reversed.tags, TypeTagBits::INTEGER,
+            reversed.tags,
+            TypeTagBits::INTEGER,
             "a reversed interval must not claim the small representation"
         );
     }
