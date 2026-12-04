@@ -18,11 +18,15 @@ const TEST_NAME: &str = "my_global_name";
 const BOOT_EVAL: &str =
     "Pid = spawn(fun() -> receive _ -> ok end end), global:register_name(my_global_name, Pid).";
 
-/// `true` when `reason` matches `{'EXIT', {badarg, _}}`, the inner shape
-/// OTP produces for the boot race this fixture retries: `global:registered_names/0`
-/// reads the `global_names` ETS table (`global.erl:530-535`) and raises
-/// `badarg` before the global name server creates it, and `rex` wraps the
-/// exit as `{badrpc, {'EXIT', {badarg, _}}}` (`rpc.erl::rpcify_exception/1`).
+/// `true` when `reason` matches `{'EXIT', {badarg, Stack}}` whose head
+/// frame is the `ets:select/2` call on the `global_names` table: the
+/// identified missing-table boot error. `global:registered_names/0`
+/// reads that table (`global.erl:530-535`) before the global name server
+/// creates it, the BIF raises `badarg` with the `ets:select` frame
+/// carrying `[global_names, _]`, and `rex` wraps the exit as
+/// `{badrpc, _}`. Any other stack (for example `{badarg, []}` or a
+/// `badarg` raised elsewhere) has no missing-table evidence and must
+/// surface.
 fn is_missing_global_table_exit(reason: &Term) -> bool {
     let Term::Tuple(outer) = reason else {
         return false;
@@ -39,7 +43,45 @@ fn is_missing_global_table_exit(reason: &Term) -> bool {
     let Term::Tuple(inner) = &outer[1] else {
         return false;
     };
-    inner.len() == 2 && matches!(&inner[0], Term::Atom(a) if a.as_str() == "badarg")
+    if inner.len() != 2 {
+        return false;
+    }
+    if !matches!(&inner[0], Term::Atom(a) if a.as_str() == "badarg") {
+        return false;
+    }
+    let Term::List { elements, tail } = &inner[1] else {
+        return false;
+    };
+    if !matches!(tail.as_ref(), Term::Nil) {
+        return false;
+    }
+    let Some(head) = elements.first() else {
+        return false;
+    };
+    let Term::Tuple(frame) = head else {
+        return false;
+    };
+    if frame.len() != 4 {
+        return false;
+    }
+    if !matches!(&frame[0], Term::Atom(m) if m.as_str() == "ets") {
+        return false;
+    }
+    if !matches!(&frame[1], Term::Atom(f) if f.as_str() == "select") {
+        return false;
+    }
+    // The MFA argument list: [global_names, MatchSpec].
+    let Term::List {
+        elements: args,
+        tail: proper,
+    } = &frame[2]
+    else {
+        return false;
+    };
+    matches!(proper.as_ref(), Term::Nil)
+        && args
+            .iter()
+            .any(|a| matches!(a, Term::Atom(t) if t.as_str() == "global_names"))
 }
 
 fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
@@ -75,7 +117,8 @@ fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
 ///
 /// - `Ok(vec![])` -- global module running but the spawned process hasn't
 ///   registered yet.
-/// - `Err(BadRpc { {'EXIT', {badarg, _}}, .. })` -- `global:registered_names/0`
+/// - `Err(BadRpc { {'EXIT', {badarg, Stack}}, .. })` with Stack headed by
+///   the `ets:select(global_names, _)` frame: `global:registered_names/0`
 ///   reads the `global_names` ETS table (`global.erl:530-535`); before the
 ///   global name server has created it the call raises and `rex` wraps the
 ///   exit as `{badrpc, _}`. This one identified shape is treated as "not
@@ -245,10 +288,12 @@ fn global_live_against_real_otp() {
     );
 
     // set_lock / del_lock: an uncontested lock is acquired immediately
-    // (true). The del_lock `true` reply acknowledges call completion on
-    // the same peer owner that acquired the lock -- it does not
-    // establish anything about a lock held by a different holder (OTP
-    // replies true unconditionally and removes only the calling worker's
+    // (true). set_lock and del_lock travel as separate `rex` calls (OTP
+    // spawns a fresh worker per rpc:call, `rpc.erl:173-200`), so this
+    // fixture only checks the acquisition and deletion acknowledgements:
+    // the del_lock `true` reply acknowledges call completion and says
+    // nothing about a lock held by a different holder (OTP replies true
+    // unconditionally and removes only the calling worker's
     // participation).
     let lock_id = LockId::new(
         Term::Atom(Atom::known("erly_global_realotp_lock")),
@@ -281,4 +326,77 @@ fn global_live_against_real_otp() {
         .expect("del_lock_nodes(bounded_lock_id)");
 
     live.close();
+}
+
+/// The retry predicate matches only the identified `ets:select(global_names, _)`
+/// badarg stack. A bare `{'EXIT', {badarg, []}}` (no frame evidence), an
+/// `undef` exit, or a badarg raised from any other function must not
+/// retry.
+#[test]
+fn missing_table_predicate_matches_only_the_identified_boot_error() {
+    use erly_symbols::Atom;
+
+    let atom_term = |s: &str| Term::Atom(Atom::known(s));
+    let stack_frame = |module: &str, function: &str, args: Vec<Term>| {
+        Term::Tuple(vec![
+            atom_term(module),
+            atom_term(function),
+            Term::List {
+                elements: args,
+                tail: Box::new(Term::Nil),
+            },
+            Term::List {
+                elements: vec![],
+                tail: Box::new(Term::Nil),
+            },
+        ])
+    };
+    let exit = |reason: Term| Term::Tuple(vec![atom_term("EXIT"), reason]);
+
+    // The identified missing-table boot error retries.
+    let match_spec = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    let missing_table = exit(Term::Tuple(vec![
+        atom_term("badarg"),
+        Term::List {
+            elements: vec![
+                stack_frame("ets", "select", vec![atom_term("global_names"), match_spec]),
+                stack_frame("global", "registered_names", vec![]),
+            ],
+            tail: Box::new(Term::Nil),
+        },
+    ]));
+    assert!(is_missing_global_table_exit(&missing_table));
+
+    // No stack: no missing-table evidence, must surface.
+    let bare_badarg = exit(Term::Tuple(vec![
+        atom_term("badarg"),
+        Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Nil),
+        },
+    ]));
+    assert!(!is_missing_global_table_exit(&bare_badarg));
+
+    // A badarg from a different function: must surface.
+    let other_function = exit(Term::Tuple(vec![
+        atom_term("badarg"),
+        Term::List {
+            elements: vec![stack_frame("ets", "lookup", vec![atom_term("other")])],
+            tail: Box::new(Term::Nil),
+        },
+    ]));
+    assert!(!is_missing_global_table_exit(&other_function));
+
+    // An undef exit: must surface.
+    let undef = exit(Term::Tuple(vec![
+        atom_term("undef"),
+        Term::List {
+            elements: vec![stack_frame("global", "missing_verb", vec![])],
+            tail: Box::new(Term::Nil),
+        },
+    ]));
+    assert!(!is_missing_global_table_exit(&undef));
 }
