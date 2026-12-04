@@ -40,6 +40,11 @@ impl GrainKey {
     }
 
     /// Construct a [`GrainKey`] by validating and parsing `grain_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`AtomError`] from [`Atom::from_utf8`]: invalid UTF-8, or a
+    /// type name over OTP's 255-Unicode-codepoint atom cap.
     pub fn from_type_str(grain_type: &str, grain_id: impl AsRef<[u8]>) -> Result<Self, AtomError> {
         Ok(Self {
             grain_type: Atom::from_utf8(grain_type.as_bytes())?,
@@ -48,6 +53,11 @@ impl GrainKey {
     }
 
     /// Construct a [`GrainKey`] from a static compile-time-known grain type name.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `grain_type` exceeds OTP's 255-Unicode-codepoint atom cap (the
+    /// check runs at compile time in `const` context), via [`Atom::from_static`].
     #[must_use]
     pub fn from_static(grain_type: &'static str, grain_id: impl AsRef<[u8]>) -> Self {
         Self {
@@ -75,7 +85,9 @@ impl GrainKey {
         h
     }
 
-    /// Map this key deterministically onto `[0, shard_count)`.
+    /// Map this key deterministically onto `[0, shard_count)`. A `shard_count` of
+    /// `0` or `1` maps every key to `0`; larger counts take the hash's low bits on
+    /// the platform's `usize` width.
     #[must_use]
     pub fn shard_index(&self, shard_count: usize) -> usize {
         if shard_count <= 1 {
@@ -99,7 +111,8 @@ impl GrainEpoch {
     /// Epoch `0`, strictly below every minted incarnation epoch (`>= 1`).
     pub const ZERO: Self = Self(0);
 
-    /// Pack `(ring_view_epoch, arbiter_seq)` into a monotonic 64-bit volatile epoch.
+    /// Pack `(ring_view_epoch, arbiter_seq)` into a 64-bit volatile epoch. The
+    /// packed value is monotonic only while callers pass non-decreasing halves.
     #[must_use]
     pub const fn volatile(ring_view_epoch: u32, arbiter_seq: u32) -> Self {
         Self(((ring_view_epoch as u64) << 32) | (arbiter_seq as u64))
@@ -147,7 +160,11 @@ impl From<u128> for ChainId {
     }
 }
 
-/// 128-bit idempotency token for at-most-once delivery and in-flight coalescing.
+/// 128-bit idempotency token for in-flight coalescing and dedup of retried
+/// calls. At-most-once delivery holds while a token stays inside the grain's
+/// retained dedup ring (`GrainOptions::dedup_capacity`,
+/// [`DEFAULT_DEDUP_CAPACITY`] entries by default); a token evicted from that
+/// finite ring can be re-executed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestId(pub u128);
 
@@ -503,7 +520,14 @@ impl fmt::Display for StorageError {
     }
 }
 
-impl core::error::Error for StorageError {}
+impl core::error::Error for StorageError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::StaleEpoch(s) => Some(s),
+            _ => None,
+        }
+    }
+}
 
 impl From<StaleEpoch> for StorageError {
     fn from(value: StaleEpoch) -> Self {
@@ -629,7 +653,15 @@ impl fmt::Display for GrainError {
     }
 }
 
-impl core::error::Error for GrainError {}
+impl core::error::Error for GrainError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::StaleEpoch(s) => Some(s),
+            Self::Storage(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<StaleEpoch> for GrainError {
     fn from(value: StaleEpoch) -> Self {

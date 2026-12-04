@@ -138,7 +138,10 @@ impl GrainDirectory {
         removed
     }
 
-    /// Total cached residence entries across all stripes.
+    /// Total cached residence entries across all stripes. Each stripe is sampled
+    /// under its own lock, so concurrent inserts can land in a stripe after an
+    /// earlier one was read: a bulk walk is a per-stripe observation, not an
+    /// atomic snapshot.
     #[must_use]
     pub fn len(&self) -> usize {
         self.shards
@@ -147,7 +150,7 @@ impl GrainDirectory {
             .sum()
     }
 
-    /// Returns `true` when no residences are cached.
+    /// Returns `true` when no residences are cached; reads every stripe.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0

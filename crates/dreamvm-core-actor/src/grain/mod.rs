@@ -1,5 +1,18 @@
 //! Runtime- and transport-agnostic Virtual Actor ("Grain") core substrate.
 //!
+//! The modules here are the runtime-neutral state machines and contracts an
+//! application composes grains from: identity, options and errors
+//! ([`types`]), admission and activation ([`arbiter`], [`reentrancy`]), the
+//! residence directory cache ([`directory`]), durable effects with replay and
+//! idempotency ([`replay`], [`dedup`]), reminders ([`reminders`]), passivation
+//! and handoff ([`handoff`]), the storage contract ([`storage`]), and the two
+//! selected store adapters ([`store_mem`], [`store_fs_wal`]). Applications do
+//! not drive these directly: the `dreamvm` SDK's `GrainHost` (`dreamvm::grain`)
+//! owns scheduling and transport and calls into this core, whose entry is
+//! feature-gated by `native-processes`. Only the filesystem adapter touches
+//! the host's directory and file APIs, and only in its ordinary open and
+//! compaction paths.
+//!
 //! Operates strictly under `#![forbid(unsafe_code)]` with zero `tokio`, zero `.beam`,
 //! and zero C dependencies.
 
