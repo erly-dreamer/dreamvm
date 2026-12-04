@@ -276,7 +276,7 @@ fn decode_multi_arg_mfa() {
 
 #[test]
 fn decode_unicode_name() {
-    // Build "cafe\u{0301}" -- the DECOMPOSED form of café: 'c','a','f','e'
+    // Build "cafe\u{0301}", the DECOMPOSED form of café: 'c','a','f','e'
     // followed by U+0301 (combining acute). This is a codepoint-sequence
     // preservation check; the decoder must not normalize it to the
     // precomposed U+00E9 scalar.
