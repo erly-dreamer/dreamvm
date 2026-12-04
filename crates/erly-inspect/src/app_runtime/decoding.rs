@@ -61,7 +61,7 @@ pub fn parse_which_applications_reply(
     let term = reject_badrpc(term, call)?;
     let map_err = |got| AppRuntimeError::DecodeKey {
         call,
-        key: ErrorKey::WhichApplications,
+        key: ErrorKey::ApplicationList,
         got,
     };
     let elems = into_list(term).map_err(map_err)?;
@@ -94,7 +94,9 @@ pub fn parse_which_applications_reply(
 /// descriptors, `which_applications` the running ones -- but both produce
 /// the same triple shape, so the shared tuple decoder serves both. This
 /// wrapper exists so callers get the correct call label in error messages
-/// without having to pass the right string by hand.
+/// without having to pass the right string by hand; the
+/// [`ErrorKey::ApplicationList`] shape key names the shared row decoder,
+/// not the queried operation.
 ///
 /// Reference: `lib/kernel/src/application.erl::loaded_applications/0`,
 /// delegating to `application_controller:loaded_applications/0`.
@@ -1076,9 +1078,17 @@ mod tests {
     #[test]
     fn loaded_applications_error_label_is_loaded_applications() {
         // A decode error must carry the loaded_applications call label, not
-        // which_applications -- mislabelling makes debugging harder.
+        // which_applications: mislabelling makes debugging harder. The
+        // shape key names the shared application-list decoder.
         let bad = Term::Atom(Atom::known("not_a_list"));
         let err = parse_loaded_applications_reply(bad).unwrap_err();
+        match &err {
+            AppRuntimeError::DecodeKey { call, key, .. } => {
+                assert_eq!(*call, "application:loaded_applications");
+                assert_eq!(*key, ErrorKey::ApplicationList);
+            }
+            other => panic!("expected DecodeKey, got {other:?}"),
+        }
         let msg = err.to_string();
         assert!(
             msg.contains("loaded_applications"),

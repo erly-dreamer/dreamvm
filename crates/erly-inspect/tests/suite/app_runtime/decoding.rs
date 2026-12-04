@@ -68,10 +68,10 @@ fn which_applications_malformed_entry_not_tuple() {
     match err {
         AppRuntimeError::DecodeKey { call, key, got } => {
             assert_eq!(call, WHICH_APPLICATIONS);
-            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(key, ErrorKey::ApplicationList);
             assert_eq!(got, TermDescription::Atom("bad".to_owned()));
         }
-        other => panic!("expected DecodeKey(WhichApplications), got {other:?}"),
+        other => panic!("expected DecodeKey(ApplicationList), got {other:?}"),
     }
 }
 
@@ -83,10 +83,10 @@ fn which_applications_malformed_entry_wrong_arity() {
     match err {
         AppRuntimeError::DecodeKey { call, key, got } => {
             assert_eq!(call, WHICH_APPLICATIONS);
-            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(key, ErrorKey::ApplicationList);
             assert_eq!(got, TermDescription::Tuple(2));
         }
-        other => panic!("expected DecodeKey(WhichApplications), got {other:?}"),
+        other => panic!("expected DecodeKey(ApplicationList), got {other:?}"),
     }
 }
 

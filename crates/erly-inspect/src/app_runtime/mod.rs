@@ -34,10 +34,13 @@
 //! application is roughly an OS-level service or library, started and
 //! stopped as a unit. The six queries this codec covers:
 //!
-//! - `which_applications/0` lists currently running applications.
+//! - `which_applications/0` lists currently running applications; a `/1`
+//!   form takes an [`AppTimeout`] (see
+//!   [`encode_which_applications_with_timeout_call`]).
 //! - `loaded_applications/0` lists all loaded applications.
 //! - `get_all_env/1` returns the full environment proplist for an app.
-//! - `get_all_key/1` returns the full spec key set for an app.
+//! - `get_all_key/1` returns the controller's fixed spec key row for an
+//!   app.
 //! - `get_application/1` finds the application a pid or module belongs to.
 //! - `get_key/2` returns one spec key for an app.
 //!
@@ -76,7 +79,8 @@
 //! `ensure_started`/`permit`), [`parse_ok_reply`] (the shared bare-`ok`
 //! decoder for `set_env`/`unset_env`), [`parse_ensure_all_started_reply`].
 //!
-//! **Types**: [`ApplicationEntry`] (one running-app row), [`AppKeys`] (the
+//! **Types**: [`ApplicationEntry`] (one `{Name, Description, Vsn}` row, as
+//! produced by both the running and the loaded listing), [`AppKeys`] (the
 //! full spec key set), [`ApplicationKeyValue`] (one key's value),
 //! [`ApplicationKey`] (the closed key enum), [`AppTimeout`] (the
 //! `which_applications/1` timeout argument), [`PidOrModule`] (the

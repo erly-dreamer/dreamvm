@@ -202,7 +202,7 @@ async fn decode_error_connection_remains_usable() {
     match first {
         Err(AppRuntimeClientError::DecodeKey { call, key, got }) => {
             assert_eq!(call, "application:which_applications");
-            assert_eq!(key, ErrorKey::WhichApplications);
+            assert_eq!(key, ErrorKey::ApplicationList);
             assert_eq!(got, TermDescription::Integer(999));
         }
         other => panic!("first call should fail with DecodeKey, got {other:?}"),

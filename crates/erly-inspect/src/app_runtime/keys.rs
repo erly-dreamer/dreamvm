@@ -1,8 +1,8 @@
 //! Key enum for the `application` module's RPC surface.
 //!
 //! `ApplicationKey` is the closed set of well-known application-spec keys.
-//! Vendor and long-tail keys land in `AppKeys::other` from `get_all_key`,
-//! not in this enum.
+//! Long-tail keys a controller does report land in `AppKeys::other` from
+//! `get_all_key`, not in this enum.
 
 // ---------------------------------------------------------------------------
 // ApplicationKey
@@ -22,8 +22,12 @@
 /// `lib/kernel/doc/references/app.md:51-52`). Variant names CamelCase
 /// the wire form regardless.
 ///
-/// Long-tail and vendor keys (`runtime_dependencies` and other
-/// non-catalogue keys) are not in this enum. They land in
+/// Long-tail keys are not in this enum. The `.app` resource file accepts
+/// arbitrary vendor keys (`runtime_dependencies` and friends), but those
+/// are resource metadata the controller does not track: `get_key/2`
+/// answers `undefined` for them and `get_all_key/1` returns only the
+/// controller's own fixed key set. Any non-catalogue key a controller
+/// *does* return (OTP version drift, vendor controller patches) lands in
 /// `AppKeys::other` from `get_all_key`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplicationKey {
@@ -35,20 +39,21 @@ pub enum ApplicationKey {
     Id,
     /// `modules`: `[atom()]`.
     Modules,
-    /// `maxP`: `integer() | infinity`. Maximum processes. Deprecated in
-    /// OTP: the spec still accepts it and `get_key` still reports it, but
-    /// nothing in `kernel` enforces the value.
+    /// `maxP`: `pos_integer() | infinity`. Maximum processes. Deprecated in
+    /// OTP: the spec still accepts it and `get_key` still reports the
+    /// configured value, but nothing in `kernel` enforces it.
     MaxP,
-    /// `maxT`: `integer() | infinity`. Maximum time, in milliseconds, that
-    /// the application is allowed to run. After the specified time, the
-    /// application terminates automatically.
+    /// `maxT`: `timeout()` (a non-negative integer or `infinity`), in
+    /// milliseconds. Maximum time the application is allowed to run; after
+    /// it elapses the application terminates automatically.
     MaxT,
     /// `registered`: `[atom()]`. Registered names.
     Registered,
     /// `included_applications`: `[atom()]`.
     IncludedApplications,
-    /// `optional_applications`: `[atom()]`. OTP-26+; absent on older peers
-    /// surfaces as a missing key, not an error.
+    /// `optional_applications`: `[atom()]`. Present in OTP 24+ controllers
+    /// (absent in 23.x); an older peer surfaces it as a missing key, not
+    /// an error.
     OptionalApplications,
     /// `applications`: `[atom()]`. Applications this one depends on.
     Applications,

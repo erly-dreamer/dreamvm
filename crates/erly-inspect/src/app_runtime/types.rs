@@ -85,13 +85,15 @@ pub enum PidOrModule {
 // ApplicationEntry
 // ---------------------------------------------------------------------------
 
-/// One entry from `application:which_applications/0`.
+/// One entry from `application:which_applications/0` or
+/// `application:loaded_applications/0` (the two queries share the wire
+/// shape, but select different controller state: running vs loaded).
 ///
 /// Wire shape: `{Name, Description, Vsn}` where `Description` and `Vsn`
 /// arrive as charlists (list of integers) or binaries.
 ///
 /// Reference: `lib/kernel/src/application.erl::which_applications/0` spec,
-/// lines 710-716.
+/// lines 710-716; `loaded_applications/0` spec, lines 746-752.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplicationEntry {
     /// Application name atom.
@@ -189,15 +191,17 @@ pub enum ApplicationKeyValue {
 // AppKeys
 // ---------------------------------------------------------------------------
 
-/// The full application-spec key set from `application:get_all_key/1`.
+/// The controller's fixed spec key row from `application:get_all_key/1`.
 ///
-/// Every well-known key surfaces as a typed `Option`; the long tail goes into
-/// `other`. All fields are `Option` or `Vec` so `Default` is derivable.
+/// Every key in the controller's row surfaces as a typed `Option`; keys
+/// outside the typed set that a peer nevertheless returns go into `other`.
+/// All fields are `Option` or `Vec` so `Default` is derivable.
 ///
-/// OTP's controller returns one row per named key
-/// (`application_controller.erl:426-442`). If a peer repeats a known key,
-/// the last accepted value wins; extension entries are never deduplicated
-/// and keep every occurrence in `other`.
+/// OTP's controller returns one row per named key from its own fixed list
+/// (`application_controller.erl:426-442`); the `.app` resource file's other
+/// keys are metadata the controller never reports. If a peer repeats a
+/// known key, the last accepted value wins; extension entries are never
+/// deduplicated and keep every occurrence in `other`.
 ///
 /// `mod_callback` and `start_phases` carry `Option<Option<...>>`: the outer
 /// `Option` distinguishes "key not present in the reply" from the inner
@@ -214,16 +218,19 @@ pub struct AppKeys {
     pub id: Option<String>,
     /// `modules`: `[atom()]`.
     pub modules: Option<Vec<Atom>>,
-    /// `max_p`: `integer() | infinity`.
+    /// `max_p`: `pos_integer() | infinity`. Configured value; OTP reports
+    /// it but enforces nothing.
     pub max_p: Option<IntegerOrInfinity>,
-    /// `max_t`: `integer() | infinity`.
+    /// `max_t`: `timeout()` (a non-negative integer or `infinity`), in
+    /// milliseconds.
     pub max_t: Option<IntegerOrInfinity>,
     /// `registered`: `[atom()]`.
     pub registered: Option<Vec<Atom>>,
     /// `included_applications`: `[atom()]`.
     pub included_applications: Option<Vec<Atom>>,
-    /// `optional_applications`: `[atom()]` (OTP-26+; absent on older peers
-    /// surfaces as a missing key, not an error).
+    /// `optional_applications`: `[atom()]`. Present in OTP 24+ controllers
+    /// (absent in 23.x); an older peer surfaces it as a missing key, not
+    /// an error.
     pub optional_applications: Option<Vec<Atom>>,
     /// `applications`: `[atom()]`.
     pub applications: Option<Vec<Atom>>,
@@ -233,8 +240,11 @@ pub struct AppKeys {
     pub mod_callback: Option<Option<ModCallback>>,
     /// `start_phases`. `Some(None)` = atom `undefined`; `Some(Some(_))` = list.
     pub start_phases: Option<Option<Vec<StartPhase>>>,
-    /// Keys not in the typed set (vendor-specific, OTP-version drift,
-    /// `runtime_dependencies`, etc.). Order preserved.
+    /// Keys outside the typed set that the controller nevertheless
+    /// returned (OTP-version drift, vendor controller patches). The
+    /// `.app` resource file's other keys (`runtime_dependencies` and
+    /// friends) are resource metadata the controller never reports.
+    /// Order preserved.
     pub other: Vec<(Atom, Term)>,
 }
 
@@ -366,7 +376,7 @@ mod tests {
     use super::*;
     use erly_etf::{BigInt, Sign};
 
-    // ---- AppTimeout::to_term large-value encoding (F-0001) ----
+    // ---- AppTimeout::to_term large-value encoding ----
 
     #[test]
     fn app_timeout_millis_large_value_is_positive_bigint() {

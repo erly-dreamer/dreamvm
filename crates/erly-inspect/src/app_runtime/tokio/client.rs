@@ -109,9 +109,11 @@ impl<A: AsyncAdapter + Send + 'static> AppRuntimeClient<A> {
 
     /// Graceful shutdown of the async driver task.
     ///
-    /// Returns [`ShutdownResult`] so callers can observe whether the driver
-    /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
-    /// Callers who do not care can use `let _ = client.close().await`.
+    /// Returns [`ShutdownResult`] so callers can observe whether the
+    /// driver task joined successfully (`clean: true`) or not
+    /// (`clean: false`: the task panicked or was cancelled before the
+    /// shutdown completed). Callers who do not care can use
+    /// `let _ = client.close().await`.
     pub async fn close(self) -> ShutdownResult {
         self.0.shutdown().await
     }

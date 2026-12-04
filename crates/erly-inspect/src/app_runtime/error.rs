@@ -1,10 +1,12 @@
 //! Error type for the sans-io application-runtime codec.
 //!
-//! The sans-io error captures the codec-side failure modes (decoder shape
-//! mismatches, encode-side RPC failures). The blocking drive loop's
-//! failure modes (Connect, Adapter, RpcTimeout, NodeDown) live in
-//! `erly_inspect::app_runtime::blocking::AppRuntimeClientError`, which wraps this
-//! type via `From<AppRuntimeError>`.
+//! The sans-io error captures reply-interpretation failures: decoder shape
+//! mismatches and the peer's `{badrpc, _}` envelope. The request encoders
+//! are infallible. The live drive loops' transport failures (Connect,
+//! Adapter, RpcTimeout, NodeDown) live in the feature-gated clients
+//! `erly_inspect::app_runtime::blocking::AppRuntimeClientError` (feature
+//! `blocking`) and `erly_inspect::app_runtime::tokio::AppRuntimeClientError`
+//! (feature `tokio`), each of which wraps this type.
 
 use erly_etf::Term;
 
@@ -19,12 +21,14 @@ pub use erly_etf::TermDescription;
 /// Identifies which key family produced a decode error.
 ///
 /// Cheap to clone; carried inside `AppRuntimeError::DecodeKey`
-/// (and the live wrapping `AppRuntimeClientError::DecodeKey`
-/// downstream in `erly-app-runtime-blocking`).
+/// (and the live wrapping clients' `DecodeKey` variants in
+/// `crate::app_runtime::blocking` and `crate::app_runtime::tokio`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorKey {
-    /// Error decoding a `which_applications` reply entry.
-    WhichApplications,
+    /// Error decoding an application-list reply entry. `which_applications`
+    /// and `loaded_applications` share one wire shape, so the row decoder
+    /// is the same function.
+    ApplicationList,
     /// Error decoding a `get_all_env` reply entry.
     GetAllEnv,
     /// Error decoding the value for a specific `get_all_key` spec-key.
@@ -48,11 +52,10 @@ pub enum ErrorKey {
 /// Errors returned by the sans-io codec for the `application` module's
 /// RPC surface.
 ///
-/// Covers the failure modes that surface without I/O:
-/// decoder-shape mismatches (`UnexpectedReply`, `DecodeKey`, `BadRpc`).
-/// The blocking-drive-loop failures (Connect, Adapter, RpcTimeout, NodeDown)
-/// live in `erly_inspect::app_runtime::blocking::AppRuntimeClientError`, which wraps
-/// this type.
+/// Covers the failure modes that surface without I/O: decoder-shape
+/// mismatches (`UnexpectedReply`, `DecodeKey`) and the peer's
+/// `{badrpc, _}` envelope (`BadRpc`). The feature-gated live clients wrap
+/// these; see the module overview.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppRuntimeError {
     /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
@@ -85,8 +88,9 @@ pub enum AppRuntimeError {
         term: Box<Term>,
     },
 
-    /// Per-key decoder rejected the value: the reply arrived, but a specific
-    /// key's value did not match its declared shape.
+    /// Reply decoder rejected the reply: the reply arrived, but its outer
+    /// shape (the entry list or an envelope) or a specific key's value did
+    /// not match the declared shape.
     #[error("decode failed for key {key:?} in {call}: {got}")]
     DecodeKey {
         /// The remote call whose reply contained the bad value.
@@ -117,8 +121,9 @@ pub enum AppRuntimeError {
     },
 
     /// `ensure_all_started/1,2,3` failed partway through with
-    /// `{error, {AppName, Reason}}` -- `AppName` identifies which
-    /// dependency failed to start.
+    /// `{error, {AppName, Reason}}`: `AppName` identifies the
+    /// application that failed to load or start, a requested application
+    /// or one of its dependencies.
     ///
     /// Reference: `lib/kernel/src/application.erl::ensure_all_started/2`
     /// spec, lines 310-314 (`AppReason :: {atom(), term()}`).
@@ -156,12 +161,13 @@ mod tests {
     fn decode_key_which_applications_displays() {
         let err = AppRuntimeError::DecodeKey {
             call: "application:which_applications",
-            key: ErrorKey::WhichApplications,
+            key: ErrorKey::ApplicationList,
             got: TermDescription::Atom("garbage".to_owned()),
         };
         let msg = err.to_string();
         assert!(msg.contains("application:which_applications"), "{msg}");
-        assert!(msg.contains("WhichApplications"), "{msg}");
+        assert!(msg.contains("ApplicationList"), "{msg}");
+        assert!(msg.contains("garbage"), "{msg}");
     }
 
     #[test]
@@ -220,7 +226,7 @@ mod tests {
 
         let c = AppRuntimeError::DecodeKey {
             call: "application:which_applications",
-            key: ErrorKey::WhichApplications,
+            key: ErrorKey::ApplicationList,
             got: TermDescription::Atom("garbage".to_owned()),
         };
         assert_ne!(a, c);
