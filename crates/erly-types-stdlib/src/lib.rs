@@ -69,32 +69,44 @@
 //!
 //! ## Parametric polymorphism
 //!
-//! Specs that declare type variables keep that polymorphism. A
-//! variable bound to the top type (`A :: term()`) stays a free
-//! [`ParamId`](erly_types::ParamId) rather than flattening to `any()`.
-//! So `lists:map/2` is `(fun((A) -> B), [A]) -> [B]` and
+//! Specs that declare type variables keep that polymorphism where the
+//! lowering preserves them. Top-bound variables often stay free
+//! [`ParamId`](erly_types::ParamId)s rather than flattening to
+//! `any()`: `lists:map/2` is `(fun((A) -> B), [A]) -> [B]` and
 //! `lists:reverse/1` is `([T]) -> [T]`; the element and return links
 //! are real. Callers instantiate these `Param`s at the call site
 //! via [`erly_types::substitute_params`]. An uninstantiated `Param`
 //! is an opaque "some type" placeholder, not a wildcard, so
 //! `integer()` is not a subtype of a bare `param(N)`.
 //!
-//! Linkage is exactly what the spec declares. `lists:foldl/3` lowers
-//! to `(fun((T, AccIn) -> AccOut), Acc0, [T]) -> Acc1` with `T`
-//! linking the element positions but the four accumulator variables
-//! independent, because OTP declares them as separate `:: term()`
-//! variables. Threading a single accumulator type is a property of
-//! real usage and of inferred success typings, not of the declared
-//! contract.
+//! Declared links are not preserved everywhere. `erlang:send/2`
+//! declares `send(Dest, Msg) -> Msg when Msg :: term()` but lowers to
+//! an independent `term()` argument and return rather than one shared
+//! `Param`, and `gen_server:call/2` flattens its `term()`-bound
+//! `Reply` to `any()`. A consumer must not assume every declared
+//! argument/result link survives the lowering; the materialized
+//! builder shape is the contract. `lists:foldl/3` keeps its declared
+//! variables as independent `Param`s: `(fun((T, AccIn) -> AccOut),
+//! Acc0, [T]) -> Acc1` with `T` linking the element positions and the
+//! four accumulator variables independent, because OTP declares them
+//! as separate `:: term()` variables. Threading a single accumulator
+//! type is a property of real usage and of inferred success typings,
+//! not of the declared contract.
 //!
 //! ## Type references
 //!
-//! A signature may reference a named `-type` (transparent alias) or
-//! `-opaque` declaration. Opaque references stay nominal: their body
-//! is hidden outside the defining module. Transparent aliases resolve
-//! to their body only after the caller calls
-//! [`register_stdlib_types`] once on its `TypeCtx`; until then they
-//! remain unresolved nominal references.
+//! A signature may reference a named `-type` (transparent alias),
+//! `-opaque`, or `-nominal` declaration. Opaque references stay
+//! nominal: their body is hidden outside the defining module.
+//! [`register_stdlib_types`] fills the caller's `TypeCtx` with the
+//! bodies the corpus carries: the non-opaque named types declared by
+//! the covered modules, including flattened `-nominal` declarations
+//! such as `code:debug_line/0`. Until a reference's body is present,
+//! it behaves as an unresolved nominal reference. References to types
+//! from modules outside the corpus (for example `io` referencing
+//! `erl_scan:options/0`) stay that way after registration; the caller
+//! can supply such bodies itself through
+//! [`erly_types::TypeCtx::define_body`].
 //!
 //! ## Main entry points
 //!

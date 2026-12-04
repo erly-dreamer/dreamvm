@@ -1,14 +1,16 @@
 //! Per-thread stdlib-populated [`TypeCtx`] template + fork helpers.
 //!
-//! [`register_stdlib_types`](crate::register_stdlib_types) costs ~2ms
-//! per call (403 lattice constructions), which adds up on workloads
+//! [`register_stdlib_types`](crate::register_stdlib_types) runs the
+//! whole generated body registry (hundreds of lattice constructions),
+//! which adds up on workloads
 //! that spin up many short-lived per-SCC or per-module ctxs.
 //!
 //! [`fresh_ctx`] amortises that cost: it builds the stdlib-registered
-//! ctx lazily once per thread and clones it (via
-//! [`TypeCtx::fork`](erly_types::TypeCtx::fork)) on each call. A
-//! fork is a few `RefCell` copies, an order of magnitude cheaper than
-//! re-running the builder corpus.
+//! ctx lazily once per thread and forks it (via
+//! [`TypeCtx::fork`](erly_types::TypeCtx::fork)) on each call. A fork
+//! freezes the populated stores into immutable snapshot layers shared
+//! with the child, copying no arena nodes or map entries, and each
+//! side grows independently through local overlays afterwards.
 //!
 //! Per-thread (not global) because [`TypeCtx`] uses interior
 //! mutability and is `!Sync`. Threads that need the stdlib base
@@ -40,7 +42,7 @@ fn with_template<R>(f: impl FnOnce(&TypeCtx) -> R) -> R {
 /// Build a fresh [`TypeCtx`] pre-populated with the OTP stdlib type
 /// bodies (transparent `-type` resolutions).
 ///
-/// The first call on a given thread pays the ~2ms stdlib-registration
+/// The first call on a given thread pays the full stdlib-registration
 /// cost; subsequent calls fork the cached template at a fraction of
 /// that. Use this in place of `TypeCtx::new()` followed by an explicit
 /// [`register_stdlib_types`](crate::register_stdlib_types) call when
