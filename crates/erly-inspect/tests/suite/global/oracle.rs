@@ -4,8 +4,32 @@ use erly_inspect::global::{
     parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
     parse_whereis_name_reply,
 };
+use erly_symbols::Atom;
+
+fn atom_term(s: &str) -> Term {
+    Term::Atom(Atom::known(s))
+}
 
 const ORACLE_TOML: &str = include_str!("../../fixtures/global_oracle.toml");
+
+/// Every scenario the probe recorded, one row each: a truncated or
+/// duplicated table must fail loudly instead of silently narrowing the
+/// decoder evidence.
+const EXPECTED_TAGS: [&str; 13] = [
+    "registered_names",
+    "whereis_name_present",
+    "whereis_name_beta",
+    "whereis_name_tuple",
+    "whereis_name_integer",
+    "whereis_name_absent",
+    "register_name_new",
+    "register_name_taken",
+    "unregister_name",
+    "re_register_name",
+    "set_lock",
+    "set_lock_retries_zero",
+    "del_lock",
+];
 
 // ---------------------------------------------------------------------------
 // Oracle TOML schema
@@ -33,6 +57,14 @@ struct Entry {
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let mut tags: Vec<&str> = parsed.entry.iter().map(|e| e.bif.as_str()).collect();
+    tags.sort_unstable();
+    let mut expected: Vec<&str> = EXPECTED_TAGS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        tags, expected,
+        "oracle table must carry each recognized scenario exactly once"
+    );
     parsed.entry
 }
 
@@ -92,39 +124,31 @@ fn assert_registered_names(entry: &Entry, reply: Term) {
             entry.description
         )
     });
-    // The probe registers four names; all must appear.
-    assert!(
-        names.len() >= 4,
-        "{}: registered_names must have at least 4 entries (got {}): {names:?}",
+    // The probe registers exactly four names (probe.erl: the atoms
+    // oracle_alpha and oracle_beta, the tuple {oracle_tuple, 1}, and the
+    // integer 42), and the committed ETF row carries exactly those four
+    // terms. OTP's ETS scan order is unspecified, so compare as a set:
+    // exactly four entries, each expected name present, no extras.
+    let expected: Vec<Term> = vec![
+        atom_term("oracle_alpha"),
+        atom_term("oracle_beta"),
+        Term::Tuple(vec![atom_term("oracle_tuple"), Term::SmallInteger(1)]),
+        Term::SmallInteger(42),
+    ];
+    assert_eq!(
+        names.len(),
+        expected.len(),
+        "{}: registered_names must return exactly {} entries (got {names:?})",
         entry.description,
-        names.len()
+        expected.len()
     );
-    // At least two atom names are registered: oracle_alpha and oracle_beta.
-    let has_alpha = names
-        .iter()
-        .any(|n| matches!(n, Term::Atom(a) if a.as_str() == "oracle_alpha"));
-    let has_beta = names
-        .iter()
-        .any(|n| matches!(n, Term::Atom(a) if a.as_str() == "oracle_beta"));
-    assert!(
-        has_alpha,
-        "{}: registered_names must contain oracle_alpha; got: {names:?}",
-        entry.description
-    );
-    assert!(
-        has_beta,
-        "{}: registered_names must contain oracle_beta; got: {names:?}",
-        entry.description
-    );
-    // The integer name 42 must appear.
-    let has_int = names
-        .iter()
-        .any(|n| matches!(n, Term::SmallInteger(42) | Term::Integer(42)));
-    assert!(
-        has_int,
-        "{}: registered_names must contain integer name 42; got: {names:?}",
-        entry.description
-    );
+    for exp in &expected {
+        assert!(
+            names.contains(exp),
+            "{}: registered_names must contain {exp:?}; got {names:?}",
+            entry.description
+        );
+    }
 }
 
 /// Verify a `whereis_name` reply that should return `Some(Pid)`.

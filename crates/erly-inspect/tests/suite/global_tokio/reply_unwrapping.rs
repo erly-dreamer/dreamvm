@@ -1,10 +1,33 @@
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_symbols::{NodeName, Pid};
 
 use erly_inspect::global::tokio::{
     ClosedReason, GlobalClient, GlobalClientError, LockId, LockRetries,
 };
+
+/// Extract the single argument from a recorded `global:*` RegSend call
+/// (`{'$gen_call', From, {call, M, F, Args, Gleader}}`).
+fn extract_single_arg(msg: &DistMessage) -> Term {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    match &request[3] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil), "args must be proper");
+            assert!(elements.len() == 1, "expected a single argument");
+            elements[0].clone()
+        }
+        other => panic!("expected args list, got {other:?}"),
+    }
+}
 
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
@@ -99,13 +122,28 @@ async fn whereis_name_undefined_reply_returns_none() {
 }
 
 /// `whereis_name` with a tuple name argument encodes correctly.
+///
+/// The facade must forward the caller's tuple term to the request
+/// builder verbatim: assert the recorded outgoing argument, not just
+/// the canned-reply mapping.
 #[tokio::test]
 async fn whereis_name_with_tuple_name_argument() {
     let reply = atom_term("undefined");
-    let live = build_live(vec![reply]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![reply]);
+    let live = GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let tuple_name = Term::Tuple(vec![atom_term("shard"), Term::SmallInteger(17)]);
-    let result = live.whereis_name(tuple_name).await.expect("whereis_name");
+    let result = live
+        .whereis_name(tuple_name.clone())
+        .await
+        .expect("whereis_name");
     assert!(result.is_none());
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1, "whereis_name issues exactly one call");
+    assert_eq!(
+        extract_single_arg(&msgs[0]),
+        tuple_name,
+        "the outgoing whereis_name request must carry the caller's tuple name"
+    );
 }
 
 /// `register_name` with `yes` decodes to `Ok(true)`.
@@ -175,9 +213,17 @@ async fn set_lock_nodes_false_reply_returns_false() {
     assert!(!result);
 }
 
-/// `set_lock_retries` with zero retries can return `Ok(false)`.
+/// `set_lock_retries` with `LockRetries::Finite(0)` decodes a canned
+/// `false` reply to `Ok(false)`.
+///
+/// Local decoder check: the `false` wire atom is synthetic for these
+/// operands. OTP's `set_lock/3` with an empty node list returns `true`
+/// immediately without attempting a lock, so a real peer never pairs an
+/// empty node vector with `false`; this test only pins the arity-3
+/// client path's `false` projection. Contention is owned by the
+/// recorded oracle row and the archived generator's confirmed holder.
 #[tokio::test]
-async fn set_lock_retries_zero_returns_false_when_contested() {
+async fn set_lock_retries_zero_false_reply_returns_false() {
     let live = build_live(vec![atom_term("false")]);
     let id = LockId::new(atom_term("my_resource"), atom_term("me"));
     let result = live
@@ -188,8 +234,14 @@ async fn set_lock_retries_zero_returns_false_when_contested() {
 }
 
 /// `set_lock_retries` accepts the explicit infinite policy.
+///
+/// Local decoder check: with an empty node vector OTP returns `true`
+/// without invoking a lock attempt for either admitted retry policy, so
+/// this pins the arity-3 client path's mapping of the `infinity` retry
+/// term to a `true` reply -- not an actual acquisition, which the
+/// archived contention controls own.
 #[tokio::test]
-async fn set_lock_retries_infinity_returns_true_when_acquired() {
+async fn set_lock_retries_infinity_true_reply_returns_true() {
     let live = build_live(vec![atom_term("true")]);
     let id = LockId::new(atom_term("my_resource"), atom_term("me"));
     let result = live

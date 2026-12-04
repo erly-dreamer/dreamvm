@@ -18,10 +18,24 @@ fn list(elements: Vec<Term>) -> Term {
 
 fn extract_map(args: &Term) -> &Vec<(Term, Term)> {
     match args {
-        Term::List { elements, .. } => match &elements[0] {
-            Term::Map(pairs) => pairs,
-            other => panic!("expected map in args[0], got {other:?}"),
-        },
+        // OTP's selected arity is one map argument carried by a proper
+        // list: exactly one element, no tail. A longer list or improper
+        // tail means the encoder emitted a shape OTP would reject.
+        Term::List { elements, tail } => {
+            assert!(
+                matches!(tail.as_ref(), Term::Nil),
+                "options args must be a proper list, got tail {tail:?}"
+            );
+            assert_eq!(
+                elements.len(),
+                1,
+                "options calls must carry exactly one argument, got {elements:?}"
+            );
+            match &elements[0] {
+                Term::Map(pairs) => pairs,
+                other => panic!("expected map in args[0], got {other:?}"),
+            }
+        }
         other => panic!("expected list args, got {other:?}"),
     }
 }
