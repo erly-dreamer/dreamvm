@@ -1,8 +1,9 @@
 //! Unit tests for `erly_trace::eprof::parse`.
 //!
-//! Per-error-variant coverage using hand-built strings; per-row-shape
-//! edge cases (single-quoted atoms, Unicode function names, multi-process
-//! Procs, Total mode, empty file, filtered-empty).
+//! Error-path coverage using hand-built strings (representative
+//! diagnostics carry their line and detail), plus row-shape edge cases
+//! (single-quoted atoms, Unicode function names, multi-process Procs,
+//! Total mode, empty file, filtered-empty).
 
 use erly_trace::eprof::{EprofError, EprofMode, parse};
 
@@ -144,6 +145,15 @@ fn procs_multi_process() {
     assert_eq!(p1.pid().unwrap().id, 85);
     assert_eq!(p0.rows().len(), 1);
     assert_eq!(p1.rows().len(), 1);
+    // Each block keeps its own row: the pid must be associated with the
+    // data that followed its header, not the neighbouring block's.
+    assert_eq!(p0.rows()[0].mfa.module.as_str(), "lists");
+    assert_eq!(p0.rows()[0].mfa.function.as_str(), "sum");
+    assert_eq!(p0.rows()[0].calls, 5001);
+    assert_eq!(p1.rows()[0].mfa.function.as_str(), "seq_loop");
+    assert_eq!(p1.rows()[0].calls, 751);
+    assert_eq!(p0.total().calls, 5001);
+    assert_eq!(p1.total().calls, 751);
     let (calls, time) = analysis.totals();
     assert_eq!(calls, 5001 + 751);
     assert_eq!(time, 257 + 98);
@@ -163,6 +173,15 @@ fn total_mode_no_process_header() {
     assert!(proc.pid().is_none());
     assert!(proc.pct_of_total().is_none());
     assert_eq!(proc.rows().len(), 1);
+    // The synthetic aggregate block carries the real row and footer.
+    let row = &proc.rows()[0];
+    assert_eq!(row.mfa.module.as_str(), "lists");
+    assert_eq!(row.mfa.function.as_str(), "sum");
+    assert_eq!(row.calls, 10001);
+    assert_eq!(row.time_us, 486);
+    assert_eq!(proc.total().calls, 10001);
+    assert_eq!(proc.total().time_us, 486);
+    assert_eq!(proc.total().us_per_call, 0.05);
 }
 
 // ---------------------------------------------------------------------------
@@ -173,7 +192,8 @@ fn total_mode_no_process_header() {
 fn backslash_escaped_single_quote_in_atom() {
     // An atom whose name contains a literal single-quote character is
     // formatted by OTP's ~w / ~tw as 'foo\'bar' (backslash-escape, per
-    // io_lib:write_string/2 line 1167: string_char(_,Q,Q,Tail)->[$\\,Q|Tail]).
+    // io_lib:write_string/2's string_char/4 delimiter arm,
+    // lib/stdlib/src/io_lib.erl:1170: string_char(_,Q,Q,Tail)->[$\\,Q|Tail]).
     // The parser must unescape \' -> ' after stripping the outer quotes.
     let text = make_procs_block(
         "<0.84.0>",
@@ -264,8 +284,11 @@ fn long_internal_function_name() {
 #[test]
 fn unicode_function_name_roundtrips() {
     // Cyrillic function name: привет/0 (privet = hello in Russian).
-    // In eprof output this would appear as 'привет' (single-quoted
-    // because it starts with a non-ASCII uppercase letter).
+    // In eprof output this appears as 'привет' (single-quoted because
+    // its first character U+043F is above the Latin-1 range, outside
+    // both initial ranges io_lib's quote_atom/2 accepts unquoted:
+    // `a`-`z` and the Latin-1 `ß`-`ÿ` set, lib/stdlib/src/io_lib.erl
+    // :979-990).
     let text = make_procs_block(
         "<0.84.0>",
         "100.00",
@@ -288,7 +311,7 @@ fn unicode_module_atom_hex_escaped_roundtrips() {
     // Module atoms in eprof's `~w:~tw/~w` format string (lib/tools/src/
     // eprof.erl:779) route the module through `~w`, not `~tw`. For
     // codepoints >= 256, `~w`'s `unicode_as_latin1` emitter
-    // (lib/stdlib/src/io_lib.erl:1175-1178) writes `\x{HEX}` escapes
+    // (lib/stdlib/src/io_lib.erl:1180-1181) writes `\x{HEX}` escapes
     // rather than the raw UTF-8 bytes that `~tw` would emit. The parser
     // must decode `\x{HEX}` back to the original codepoint.
     //
@@ -315,8 +338,12 @@ fn unicode_module_atom_hex_escaped_roundtrips() {
 
 #[test]
 fn supplementary_plane_hex_escape_roundtrips() {
-    // High codepoint above U+FFFF (4-byte UTF-8) to confirm `\x{HEX}`
-    // decoding is hex-length agnostic. U+1F600 is GRINNING FACE.
+    // A codepoint above U+FFFF (five hex digits, four UTF-8 bytes):
+    // U+1F600 is GRINNING FACE, and its `\x{1F600}` spelling decodes
+    // back to the original scalar. Leading-zero-padded and short
+    // spellings are covered by zero_padded_hex_escape_roundtrips and
+    // the two-digit form below; this case pins the supplementary-plane
+    // value itself.
     let text = make_procs_block(
         "<0.84.0>",
         "100.00",
@@ -355,11 +382,15 @@ fn zero_padded_hex_escape_roundtrips() {
 #[test]
 fn two_digit_hex_escape_roundtrips() {
     // The `\xHH` two-hex-digit form (lib/stdlib/src/erl_scan.erl:1740-1743)
-    // decodes to a single byte 0-255. io_lib's `unicode_as_latin1` emitter
-    // does not produce this shape for `~w` atoms (it uses `\x{HEX}` for
-    // C >= $\377 and octal `\NNN` for $\177 < C < $\377), but it is part
-    // of the canonical Erlang escape set the scanner accepts, so the
-    // unescape routine handles it for completeness.
+    // decodes to a single byte 0-255. io_lib's `unicode_as_latin1`
+    // emitter never produces this shape for `~w` atoms: it passes the
+    // Latin-1 range (160-255) through verbatim, writes `\x{HEX}` only
+    // for codepoints >= 256, gives named control characters letter
+    // escapes, and uses octal `\NNN` only for the remaining control
+    // characters below 160 (lib/stdlib/src/io_lib.erl:1170-1194). The
+    // two-digit form is part of the canonical Erlang escape set the
+    // scanner accepts, so the unescape routine handles it for
+    // completeness.
     //
     // `\x41` is `A`.
     let text = make_procs_block(
@@ -504,52 +535,85 @@ fn block_after_process_header_without_column_header_reports_header_line() {
 
 #[test]
 fn malformed_missing_column_header() {
-    // Procs block with no column header (goes straight to separator).
+    // Procs block with no column header (goes straight to separator at
+    // line 3). The diagnostic names the stage and the offending line.
     let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
                 --------  -----  -------  ----  [----------]\n";
     let err = parse(text).expect_err("expected Malformed");
-    assert!(
-        matches!(err, EprofError::Malformed { .. }),
-        "expected Malformed, got {err:?}"
-    );
+    match err {
+        EprofError::Malformed { line, detail } => {
+            assert_eq!(line, 3, "the separator occupies line 3: {detail}");
+            assert!(detail.contains("column header"), "got {detail}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
 }
 
 #[test]
 fn malformed_missing_total_row() {
-    // Valid up to the bottom separator but no Total row.
+    // Valid up to the bottom separator (line 5) but no Total row: the
+    // diagnostic points at the bottom separator as the preceding
+    // context.
     let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
                 FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
                 --------  -----  -------  ----  [----------]\n\
                 --------  -----  -------  ----  [----------]\n";
     let err = parse(text).expect_err("expected Malformed");
-    assert!(
-        matches!(err, EprofError::Malformed { .. }),
-        "expected Malformed, got {err:?}"
-    );
+    match err {
+        EprofError::Malformed { line, detail } => {
+            assert_eq!(line, 5, "the bottom separator is the context line: {detail}");
+            assert!(detail.contains("Total row"), "got {detail}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
 }
 
 #[test]
 fn malformed_missing_bottom_separator() {
-    // Valid header and data but no bottom separator and no Total row.
+    // Valid header and data (through line 5) but no bottom separator
+    // and no Total row.
     let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
                 FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
                 --------  -----  -------  ----  [----------]\n\
                 lists:sum/2  10001  12.98  486  [0.05]\n";
     let err = parse(text).expect_err("expected Malformed");
-    assert!(
-        matches!(err, EprofError::Malformed { .. }),
-        "expected Malformed, got {err:?}"
-    );
+    match err {
+        EprofError::Malformed { line, detail } => {
+            assert_eq!(line, 5, "the last consumed data row is the context: {detail}");
+            assert!(detail.contains("bottom separator"), "got {detail}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
 }
 
 #[test]
 fn malformed_total_row_missing_pct_marker() {
-    // Total row with a pct slot that is not the literal `100.00%`.
+    // Total row whose pct slot holds the right number but is missing
+    // the literal `100.00%` marker.
     let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
                 FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
                 --------  -----  -------  ----  [----------]\n\
                 --------  -----  -------  ----  [----------]\n\
-                Total:  185  99.00  18  [0.10]\n";
+                Total:  185  100.00  18  [0.10]\n";
+    let err = parse(text).expect_err("expected Malformed");
+    match err {
+        EprofError::Malformed { line, detail } => {
+            assert_eq!(line, 6, "the Total row occupies line 6: {detail}");
+            assert!(detail.contains("pct slot"), "got {detail}");
+        }
+        other => panic!("expected Malformed, got {other:?}"),
+    }
+}
+
+#[test]
+fn malformed_total_row_wrong_pct_value() {
+    // Marker present but the pct slot is not the literal `100.00%`
+    // eprof always writes (eprof.erl format/2).
+    let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
+                FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
+                --------  -----  -------  ----  [----------]\n\
+                --------  -----  -------  ----  [----------]\n\
+                Total:  185  99.00%  18  [0.10]\n";
     let err = parse(text).expect_err("expected Malformed");
     assert!(
         matches!(err, EprofError::Malformed { .. }),
@@ -585,16 +649,14 @@ fn invalid_mfa_no_slash() {
 
 #[test]
 fn invalid_pid_format() {
+    // A recognizable process header routes its pid token to the pid
+    // parser, so a non-`<N.N.N>` pid is specifically InvalidPid.
     let text = "\n****** Process notapid    -- 100.00 % of profiled time *** \n";
-    let err = parse(text).expect_err("expected error");
-    // Either InvalidPid or Malformed (header can't be parsed).
-    assert!(
-        matches!(
-            err,
-            EprofError::InvalidPid { .. } | EprofError::Malformed { .. }
-        ),
-        "expected InvalidPid or Malformed, got {err:?}"
-    );
+    let err = parse(text).expect_err("expected InvalidPid");
+    match err {
+        EprofError::InvalidPid { value, .. } => assert_eq!(value, "notapid"),
+        other => panic!("expected InvalidPid, got {other:?}"),
+    }
 }
 
 #[test]
@@ -923,6 +985,24 @@ fn wide_columns_with_padded_labels_parse() {
         "f x"
     );
     assert_eq!(analysis.totals(), (100, 486));
+}
+
+#[test]
+fn footer_average_is_read_from_the_total_row_independently() {
+    // The row's `[...]` column and the Total row's `[...]` column are
+    // separate parses (eprof.erl format/2 writes both); a footer value
+    // that differs from the row value must surface in `total()`, not
+    // leak from the data row.
+    let text = "\n****** Process <0.84.0>    -- 100.00 % of profiled time *** \n\
+                FUNCTION  CALLS        %  TIME  [uS / CALLS]\n\
+                --------  -----  -------  ----  [----------]\n\
+                lists:sum/2  10001  12.98  486  [0.05]\n\
+                --------  -----  -------  ----  [----------]\n\
+                Total:  10001  100.00%  486  [0.09]\n";
+    let analysis = parse(text).unwrap();
+    let proc = &analysis.processes()[0];
+    assert_eq!(proc.rows()[0].us_per_call, 0.05);
+    assert_eq!(proc.total().us_per_call, 0.09);
 }
 
 // ---------------------------------------------------------------------------

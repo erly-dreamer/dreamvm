@@ -87,8 +87,12 @@ fn probe_returns_false_for_blank_lines_only() {
 
 #[test]
 fn probe_returns_false_for_invalid_utf8() {
-    // 0xFF is not valid UTF-8.
-    assert!(!erly_trace::eprof::probe(&[0xFF, 0xFE]));
+    // The first line is a valid eprof process header, so only the
+    // whole-slice UTF-8 condition can reject these bytes: 0xFF is not
+    // valid UTF-8.
+    let mut bytes = b"****** Process <0.84.0>    -- 100.00 % of profiled time ***\n".to_vec();
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    assert!(!erly_trace::eprof::probe(&bytes));
 }
 
 #[test]

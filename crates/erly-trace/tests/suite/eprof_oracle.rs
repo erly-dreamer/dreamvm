@@ -1,4 +1,4 @@
-//! Differential oracle (ADR 0008) for erly-eprof.
+//! Differential oracle (ADR 0008) for `erly_trace::eprof`.
 //!
 //! The probe drives `eprof:analyze` against each fixture workload and
 //! writes a structured oracle TOML capturing: mode, per-process pid
@@ -88,10 +88,15 @@ fn oracle_matches_every_fixture() {
             // Find our process by pid string (or use first for Total mode).
             let our_proc = if oracle_proc.pid == "total" {
                 // Total mode: single synthetic process with no pid.
-                analysis
+                let our_proc = analysis
                     .processes()
                     .first()
-                    .expect("total mode needs a process")
+                    .expect("total mode needs a process");
+                assert!(
+                    our_proc.pid().is_none(),
+                    "total mode: the synthetic aggregate process must carry no pid"
+                );
+                our_proc
             } else {
                 analysis
                     .processes()
@@ -99,7 +104,8 @@ fn oracle_matches_every_fixture() {
                     .find(|p| {
                         p.pid()
                             .map(|pid| format!("<{}.{}.{}>", pid.node_index, pid.id, pid.serial))
-                            == Some(oracle_proc.pid.clone())
+                            .as_deref()
+                            == Some(oracle_proc.pid.as_str())
                     })
                     .unwrap_or_else(|| {
                         panic!(
