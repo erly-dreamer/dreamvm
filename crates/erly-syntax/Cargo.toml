@@ -36,6 +36,11 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 imbl = { version = "7", default-features = false, features = ["serde"] }
 bimap = { version = "0.6.3", features = ["serde"] }
+
+# The realotp probes wait through this crate's process-group runner,
+# which is Unix-only (std::os::unix); the two suites that use it are
+# gated to match in tests/realotp/main.rs.
+[target.'cfg(unix)'.dev-dependencies]
 dreamvm-test-toolchain = { workspace = true }
 
 [lints]
