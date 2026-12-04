@@ -79,9 +79,15 @@ main(_) ->
 
     %% --- step 2: kill N1, observe failover to N2 --------------------------
     catch peer:call(P1, erlang, halt, [0]),
-    %% Retirement must succeed before `down` is recorded: a peer that
-    %% refuses to stop is a generation error, not an observed state.
-    ok = peer:stop(P1),
+    %% Retirement must succeed before `down` is recorded. A successful halt
+    %% can retire the standard-I/O peer controller itself, so stop answers
+    %% ok or exits noproc; anything else is a generation error, not an
+    %% observed state.
+    ok = case catch peer:stop(P1) of
+             ok -> ok;
+             {'EXIT', noproc} -> ok;
+             Other -> erlang:error({peer_stop_failed, P1, Other})
+         end,
     ok = await(fun() -> status(P2) =:= running end, 160),
     Failover = [{n1, down}, {n2, status(P2)}, {n3, status(P3)}],
     io:format("R7 step2 failover: ~p~n", [Failover]),

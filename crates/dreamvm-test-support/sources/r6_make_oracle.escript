@@ -98,9 +98,15 @@ main(_) ->
             %% Hard-kill N1 (abrupt, like kill -9): erlang:halt aborts the node
             %% so N2 receives {nodedown, N1} via net_kernel monitoring.
             catch peer:call(Peer1, erlang, halt, [0]),
-            %% Retirement must succeed before `down` is recorded: a peer that
-            %% refuses to stop is a generation error, not an observed state.
-            ok = peer:stop(Peer1),
+            %% Retirement must succeed before `down` is recorded. A successful
+            %% halt can retire the standard-I/O peer controller itself, so
+            %% stop answers ok or exits noproc; anything else is a generation
+            %% error, not an observed state.
+            ok = case catch peer:stop(Peer1) of
+                     ok -> ok;
+                     {'EXIT', noproc} -> ok;
+                     Other -> erlang:error({peer_stop_failed, Peer1, Other})
+                 end,
             %% N2's dist_ac re-elects: it is the sole survivor -> failover.
             ok = await(fun() -> app_status(Peer2) =:= running end, 80),
             [{n1, down}, {n2, app_status(Peer2)}]
@@ -218,7 +224,10 @@ await(Pred, N) ->
 %% exactly the gated pair.
 await_placement(P1, P2) -> await_placement(P1, P2, 60).
 
-await_placement(_P1, _P2, 0) -> {error, placement_never_settled};
+await_placement(_P1, _P2, 0) ->
+    %% Exhaustion raises: the caller binds the gated pair, so an {error, _}
+    %% return would silently bind as oracle rows.
+    erlang:error(placement_never_settled);
 await_placement(P1, P2, N) ->
     case Pair = {app_status(P1), app_status(P2)} of
         {running, loaded} -> Pair;

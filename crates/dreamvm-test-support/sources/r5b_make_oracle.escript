@@ -160,7 +160,9 @@ await_app(Peer1, Peer2) ->
     await_app(Peer1, Peer2, 60).
 
 await_app(_P1, _P2, 0) ->
-    {error, placement_never_settled};
+    %% Exhaustion raises: the caller binds the gated pair, so an {error, _}
+    %% return would silently bind as oracle rows.
+    erlang:error(placement_never_settled);
 await_app(P1, P2, N) ->
     %% Gate on the committed disposition (primary running, standby loaded)
     %% and return the observation that passed, so the published rows are the
