@@ -677,21 +677,12 @@ pub fn apply_system_info_value(
         | SystemInfoKey::SchedulerBindings
         // Parameterized wordsize variants are per-call; not projected into SystemInfo.
         | SystemInfoKey::WordsizeInternal
-        | SystemInfoKey::WordsizeExternal => false,
-        _ => {
-            apply_projected_system_info_value(info, key, val);
-            true
+        | SystemInfoKey::WordsizeExternal => {
+            // The decoded value stays available from parse_system_info_reply
+            // directly; there is no aggregate field to apply it to.
+            return false;
         }
-    }
-}
 
-/// Apply a decoded value for a key known to project into the aggregate.
-fn apply_projected_system_info_value(
-    info: &mut SystemInfo,
-    key: &SystemInfoKey,
-    val: SystemInfoValue,
-) {
-    match key {
         SystemInfoKey::SystemVersion => {
             if let SystemInfoValue::String(s) = val {
                 info.system_version = Some(s);
@@ -1014,45 +1005,8 @@ fn apply_projected_system_info_value(
                 info.update_cpu_info = Some(b);
             }
         }
-
-        // OpaqueTerm keys: no typed field in SystemInfo; value is available
-        // from the per-key parse_system_info_reply result directly.
-        SystemInfoKey::AllocatedAreas
-        | SystemInfoKey::Allocator
-        | SystemInfoKey::AllocatorInfo(_)
-        | SystemInfoKey::AllocatorSizes(_)
-        | SystemInfoKey::AllocUtilAllocators
-        | SystemInfoKey::CCompilerUsed
-        | SystemInfoKey::CheckIo
-        | SystemInfoKey::CpuTopology
-        | SystemInfoKey::CpuTopologyVariant(_)
-        | SystemInfoKey::Dist
-        | SystemInfoKey::DistCtrl
-        | SystemInfoKey::Embedded3pps
-        | SystemInfoKey::FullsweepAfter
-        | SystemInfoKey::GarbageCollection
-        | SystemInfoKey::HeapType
-        | SystemInfoKey::Info
-        | SystemInfoKey::Loaded
-        | SystemInfoKey::MaxHeapSize
-        | SystemInfoKey::MessageQueueData
-        | SystemInfoKey::MinHeapSize
-        | SystemInfoKey::MinBinVheapSize
-        | SystemInfoKey::ModifiedTimingLevel
-        | SystemInfoKey::MultiSchedulingBlockers
-        | SystemInfoKey::NormalMultiSchedulingBlockers
-        | SystemInfoKey::OsMonotonicTimeSource
-        | SystemInfoKey::OsSystemTimeSource
-        | SystemInfoKey::Procs
-        | SystemInfoKey::SchedulerBindType
-        | SystemInfoKey::SchedulerBindings
-        | SystemInfoKey::WordsizeInternal
-        | SystemInfoKey::WordsizeExternal => {
-            // Unreachable through `apply_system_info_value`, which routes
-            // these keys to its unprojected arm; retained so this match
-            // stays exhaustive over the key enum.
-        }
     }
+    true
 }
 
 // ---------------------------------------------------------------------------
