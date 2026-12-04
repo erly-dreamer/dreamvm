@@ -1890,6 +1890,20 @@ impl CoreNodeInner {
         self.raised_with_stacktrace(class, reason, None)
     }
 
+    /// Projects a finished runner record into its [`EvalError`]: the record has
+    /// no normal return here, so an absent exception is an ordinary exit.
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn raise_completed(
+        &self,
+        done: dreamvm_core_exec::CompletedActorRecord,
+    ) -> EvalError {
+        let (class, reason) = match done.uncaught_exception {
+            Some((class, reason)) => (Some(class), reason),
+            None => (Some(dreamvm_core_word::ATOM_EXIT), done.exit_reason),
+        };
+        self.raised(class, &reason)
+    }
+
     /// A raised BEAM exception of `class` (an atom id) with `reason` and optional `stacktrace`.
     pub(crate) fn raised_with_stacktrace(
         &self,
@@ -5344,6 +5358,9 @@ impl CoreProcessSpec {
     /// Attaches a teardown finalizer to a `CoreProcessSpec::thread` spec.
     /// The finalizer executes synchronously before `DrainThreadIdle` releases
     /// the `ThreadTierPool` permit!
+    ///
+    /// Best effort: a finalizer panic is caught and discarded, and cannot
+    /// alter the body result the thread publishes.
     #[must_use]
     pub fn with_finalizer<Fin>(mut self, finalizer: Fin) -> Self
     where
@@ -7009,9 +7026,13 @@ impl CoreNode {
         }
     }
 
-    /// Non-generic async OTP `$gen_call` backed by `tokio::sync::oneshot` on the VM's
-    /// background Tokio runtime: zero `spawn_blocking`, zero blocked OS threads, and
-    /// instant cancellation cleanup if the caller's future is dropped.
+    /// Non-generic async OTP `$gen_call` awaiting the reply through the crate's
+    /// cancellable oneshot. With the `tokio` feature the worker runs on the VM's
+    /// background Tokio runtime: zero `spawn_blocking`, zero blocked OS threads,
+    /// and instant cancellation cleanup when the caller's future is dropped.
+    /// Without `tokio`, the call runs on a short-lived `dream-blocking` OS
+    /// thread that parks between polls; dropping the caller's future signals
+    /// that worker to wake and exit promptly instead.
     pub(crate) async fn call_raw_async_until(
         &self,
         dst: ProcessDest,
@@ -7257,11 +7278,7 @@ impl CoreNode {
                         arity: det_args.len() as u32,
                     });
                 }
-                let (class, reason) = match done.uncaught_exception {
-                    Some((class, reason)) => (Some(class), reason),
-                    None => (Some(dreamvm_core_word::ATOM_EXIT), done.exit_reason),
-                };
-                return Err(self.inner.raised(class, &reason));
+                return Err(self.inner.raise_completed(done));
             }
             if self.inner.stopped.load(Ordering::Acquire) {
                 self.reap_killed_eval_runner(runner_pid);
@@ -7277,6 +7294,10 @@ impl CoreNode {
     }
 
     #[cfg(feature = "beam-core")]
+    /// Waits up to 50 ms for a killed eval runner actor to stop, then discards
+    /// its completion record so a late result is never published. Termination
+    /// is not confirmed: the bound can elapse or the VM can stop first, and the
+    /// record is discarded either way.
     fn reap_killed_eval_runner(&self, runner_pid: RawWord) {
         let reap_deadline = Instant::now() + Duration::from_millis(50);
         while self.inner.dir.is_alive(runner_pid)
@@ -7441,11 +7462,7 @@ impl CoreNode {
                 arity: args.len() as u32,
             }));
         }
-        let (class, reason) = match done.uncaught_exception {
-            Some((class, reason)) => (Some(class), reason),
-            None => (Some(dreamvm_core_word::ATOM_EXIT), done.exit_reason),
-        };
-        Err(BoundedEvalError::Eval(self.inner.raised(class, &reason)))
+        Err(BoundedEvalError::Eval(self.inner.raise_completed(done)))
     }
 
     /// Evaluates a loaded `.beam` `M:F(Args)` on an isolated runner actor (`feature = "beam-core"`).
@@ -7461,12 +7478,11 @@ impl CoreNode {
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        let mut slabs = Vec::with_capacity(args.len());
+        let mut det_args = Vec::with_capacity(args.len());
         for a in args {
-            let det = self.inner.encode_detached(a).map_err(EvalError::Encode)?;
-            slabs.push(detached_term_to_slab(&det).ok_or(EvalError::VmStopped)?);
+            det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
-        let reply = self.eval_slab_blocking(module, function, &slabs, timeout)?;
+        let reply = self.eval_detached_args_blocking(module, function, &det_args, timeout)?;
         let reply = slab_to_detached_term(&reply).ok_or(EvalError::VmStopped)?;
         self.inner.decode_reply(&reply)
     }
@@ -8796,6 +8812,45 @@ fn vm_tokio(
     Ok((runtime.handle().clone(), Some(runtime)))
 }
 
+/// Constructs the [`NativeActorPool`] for `config` and applies the configured
+/// process and scheduler limits, shared by both native startup routes.
+fn build_native_pool(
+    config: &CoreVmConfig,
+    atoms: &Arc<AtomTable>,
+    owners: &Arc<CoreResourceOwnerRegistry>,
+    node_atom: &Atom,
+) -> NativeActorPool {
+    let sched_count = config.num_schedulers.max(1);
+    let pool = NativeActorPool::new(
+        sched_count,
+        Arc::clone(atoms),
+        Arc::clone(owners),
+        node_atom.as_str(),
+    );
+    pool.dir.set_process_limit(config.process_limit);
+    if let Some(online) = config.online_schedulers {
+        pool.dir.set_online_schedulers(online);
+    }
+    if let Some(dcpu) = config.dirty_cpu_schedulers {
+        let d_tot = dcpu.clamp(1, 1024);
+        let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
+        pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
+    }
+    if let Some(dio) = config.dirty_io_schedulers {
+        pool.dir.set_dirty_io_schedulers(dio);
+    }
+    if let Some(async_t) = config.async_threads {
+        pool.dir.set_async_threads(async_t);
+    }
+    if let Some(ets_lim) = config.ets_limit {
+        pool.dir.set_ets_limit(ets_lim as usize);
+    }
+    if let Some(p_lim) = config.port_limit {
+        pool.dir.set_port_limit(p_lim);
+    }
+    pool
+}
+
 impl CoreVm {
     /// Creates a [`CoreVmBuilder`].
     #[must_use]
@@ -8823,7 +8878,9 @@ impl CoreVm {
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
 
         let atoms = Arc::new(match config.frozen_atoms {
-            Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
+            Some(ref base) => {
+                AtomTable::with_frozen_base_and_limit(Arc::clone(base), config.atom_limit)
+            }
             None => AtomTable::with_limit(config.atom_limit),
         });
         #[cfg(feature = "tokio")]
@@ -8837,6 +8894,8 @@ impl CoreVm {
         let nodes = Arc::new(NodeIdentityTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         owners.set_node_identity(node_atom.clone(), config.creation);
+        #[cfg(not(feature = "beam-core"))]
+        let native_pool = build_native_pool(&config, &atoms, &owners, &node_atom);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
         let creation_cell = Arc::new(AtomicU32::new(config.creation));
@@ -8981,6 +9040,19 @@ impl CoreVm {
             // ETS host hooks (`give_away` / `heir` transfer messages).
             #[cfg(feature = "ets")]
             {
+                /// Detaches a message a builder made in a fresh temporary owner,
+                /// collecting scratch overflow first; `None` when allocation refused.
+                fn detach_built_message(
+                    mut owner: RegionOwner,
+                    build: impl FnOnce(&mut dreamvm_core_heap::HeapMut<'_>) -> RawWord,
+                ) -> Option<DetachedTerm> {
+                    let (mut msg_w, ov) = owner.with_heap_mut(build)?;
+                    if ov.is_some() {
+                        owner.collect_minor(core::slice::from_mut(&mut msg_w), ov.as_ref());
+                    }
+                    Some(DetachedTerm::from_owner(&mut owner, msg_w))
+                }
+
                 let dir_alive = Arc::clone(&dir);
                 let dir_transfer = Arc::clone(&dir);
                 let atoms_transfer = Arc::clone(&atoms);
@@ -8990,16 +9062,12 @@ impl CoreVm {
                 ets_registry.set_host_hooks(dreamvm_ets::registry::CoreEtsHostHooks {
                     is_alive: Some(Arc::new(move |pid| dir_alive.is_alive(pid))),
                     on_transfer: Some(Arc::new(move |transfer| {
-                        let mut owner = RegionOwner::with_literals(256, 64, lits_transfer.clone());
-                        let Some((mut msg_w, ov)) = owner.with_heap_mut(|heap| {
-                            transfer.build_transfer_message_in_heap(heap, &atoms_transfer)
-                        }) else {
+                        let Some(payload) = detach_built_message(
+                            RegionOwner::with_literals(256, 64, lits_transfer.clone()),
+                            |heap| transfer.build_transfer_message_in_heap(heap, &atoms_transfer),
+                        ) else {
                             return;
                         };
-                        if ov.is_some() {
-                            owner.collect_minor(core::slice::from_mut(&mut msg_w), ov.as_ref());
-                        }
-                        let payload = DetachedTerm::from_owner(&mut owner, msg_w);
                         let _ = dir_transfer.send_signal(
                             transfer.recipient,
                             dreamvm_core_actor::SignalEnvelope::Message {
@@ -9009,16 +9077,12 @@ impl CoreVm {
                         );
                     })),
                     on_self_message: Some(Arc::new(move |target_pid, row| {
-                        let mut owner = RegionOwner::with_literals(256, 64, lits_self.clone());
-                        let Some((mut msg_w, ov)) =
-                            owner.with_heap_mut(|heap| row.copy_to_heap(heap, row.root))
-                        else {
+                        let Some(payload) = detach_built_message(
+                            RegionOwner::with_literals(256, 64, lits_self.clone()),
+                            |heap| row.copy_to_heap(heap, row.root),
+                        ) else {
                             return;
                         };
-                        if ov.is_some() {
-                            owner.collect_minor(core::slice::from_mut(&mut msg_w), ov.as_ref());
-                        }
-                        let payload = DetachedTerm::from_owner(&mut owner, msg_w);
                         let _ = dir_self.send_signal(
                             target_pid,
                             dreamvm_core_actor::SignalEnvelope::Message {
@@ -9359,34 +9423,7 @@ impl CoreVm {
         #[cfg(not(feature = "beam-core"))]
         let (dir, resources, backend) = {
             let resources = Arc::new(SharedColdResourceTable::new());
-            let sched_count = config.num_schedulers.max(1);
-            let pool = NativeActorPool::new(
-                sched_count,
-                Arc::clone(&atoms),
-                Arc::clone(&owners),
-                node_atom.as_str(),
-            );
-            pool.dir.set_process_limit(config.process_limit);
-            if let Some(online) = config.online_schedulers {
-                pool.dir.set_online_schedulers(online);
-            }
-            if let Some(dcpu) = config.dirty_cpu_schedulers {
-                let d_tot = dcpu.clamp(1, 1024);
-                let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
-                pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
-            }
-            if let Some(dio) = config.dirty_io_schedulers {
-                pool.dir.set_dirty_io_schedulers(dio);
-            }
-            if let Some(async_t) = config.async_threads {
-                pool.dir.set_async_threads(async_t);
-            }
-            if let Some(ets_lim) = config.ets_limit {
-                pool.dir.set_ets_limit(ets_lim as usize);
-            }
-            if let Some(p_lim) = config.port_limit {
-                pool.dir.set_port_limit(p_lim);
-            }
+            let pool = native_pool;
             // A Rust-only VM has no erl_signal_server; it claims for Rust traps.
             if config.os_signals {
                 os_signals = Some(
@@ -9513,7 +9550,9 @@ impl CoreVm {
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
 
         let atoms = Arc::new(match config.frozen_atoms {
-            Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
+            Some(ref base) => {
+                AtomTable::with_frozen_base_and_limit(Arc::clone(base), config.atom_limit)
+            }
             None => AtomTable::with_limit(config.atom_limit),
         });
         #[cfg(feature = "tokio")]
@@ -9532,38 +9571,11 @@ impl CoreVm {
         let resources = Arc::new(SharedColdResourceTable::new());
         let owners = Arc::new(CoreResourceOwnerRegistry::new());
         owners.set_node_identity(node_atom.clone(), config.creation);
+        let pool = build_native_pool(&config, &atoms, &owners, &node_atom);
         let env_store = Arc::new(config.env_store);
         let thread_pool = ThreadTierPool::new(config.max_threads);
         #[cfg(feature = "fiber")]
         let wake_queue = FiberWakeQueue::new();
-        let sched_count = config.num_schedulers.max(1);
-        let pool = NativeActorPool::new(
-            sched_count,
-            Arc::clone(&atoms),
-            Arc::clone(&owners),
-            node_atom.as_str(),
-        );
-        pool.dir.set_process_limit(config.process_limit);
-        if let Some(online) = config.online_schedulers {
-            pool.dir.set_online_schedulers(online);
-        }
-        if let Some(dcpu) = config.dirty_cpu_schedulers {
-            let d_tot = dcpu.clamp(1, 1024);
-            let d_on = d_tot.min(config.online_schedulers.unwrap_or(sched_count).max(1));
-            pool.dir.set_dirty_cpu_schedulers(d_tot, d_on);
-        }
-        if let Some(dio) = config.dirty_io_schedulers {
-            pool.dir.set_dirty_io_schedulers(dio);
-        }
-        if let Some(async_t) = config.async_threads {
-            pool.dir.set_async_threads(async_t);
-        }
-        if let Some(ets_lim) = config.ets_limit {
-            pool.dir.set_ets_limit(ets_lim as usize);
-        }
-        if let Some(p_lim) = config.port_limit {
-            pool.dir.set_port_limit(p_lim);
-        }
         let dir = Arc::clone(&pool.dir);
         let initial_atom_bytes = if let Some(ref q) = vm_quota {
             let proc_table = dir.process_table_bytes().0;
@@ -9938,7 +9950,11 @@ impl CoreVm {
 
     /// Records a typed boot report from an attached upper-layer subsystem (such
     /// as the EPMD address and ownership of a named distribution node).
-    pub fn record_boot_report<T: std::any::Any + Send + Sync>(&self, report: T) {
+    ///
+    /// Only `Copy` reports are accepted: [`Self::boot_report`] returns owned
+    /// copies out of the shared store, so a recorded non-`Copy` value would be
+    /// unreachable.
+    pub fn record_boot_report<T: std::any::Any + Copy + Send + Sync>(&self, report: T) {
         self.node
             .inner
             .boot_reports
@@ -10136,9 +10152,11 @@ mod tty_tests {
 
     use crate::{ProcessSpec, Vm, VmConfig};
 
-    /// Each scheduler thread binds `prim_tty` output to the VM's host writer,
-    /// as the CLI's VM does, so tty writes from BEAM code reach the embedding
-    /// application rather than the process's stdout.
+    /// Each scheduler thread carries a `prim_tty` output binding whose writes
+    /// route to the VM's host writer, as the CLI's VM does, so tty output
+    /// reaches the embedding application rather than the process's stdout.
+    /// The end-to-end BEAM write path is witnessed by the embedded user-io
+    /// probe test in `dreamvm-core-exec`.
     #[test]
     fn scheduler_threads_bind_tty_output_to_the_host_writer() {
         let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
