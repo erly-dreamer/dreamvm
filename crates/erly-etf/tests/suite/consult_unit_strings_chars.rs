@@ -74,6 +74,19 @@ fn string_raw_crlf_keeps_both_codepoints() {
 }
 
 #[test]
+fn string_escape_before_raw_crlf_keeps_both_codepoints() {
+    // OTP scans `"a\` + raw CR LF + `b"` to the string "a\r\nb" with all
+    // four codepoints (probed on OTP 29.1.2): the lenient fallback
+    // returns the CR and the folded LF stays in the literal.
+    let mut input = Vec::new();
+    input.push(b'"');
+    input.extend_from_slice(b"a\\\r\nb");
+    input.push(b'"');
+    input.push(b'.');
+    assert_eq!(parse_term(&input), Ok(list_of_bytes(b"a\r\nb")));
+}
+
+#[test]
 fn quoted_atom_raw_crlf_keeps_both_codepoints() {
     let mut input = Vec::new();
     input.push(b'\'');

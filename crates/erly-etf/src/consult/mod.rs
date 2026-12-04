@@ -98,6 +98,10 @@
 //! counting every character's field in a string segment, is stricter than
 //! OTP's limit. Unsupported segment forms return
 //! [`ParseErrorKind::BadBinarySegment`].
+//!
+//! Based fractional floats (`16#ff.a`, which OTP reads as `255.625`) are
+//! not implemented: the digits parse as a based integer and the fraction
+//! makes the source a parse error.
 
 mod error;
 mod parse;

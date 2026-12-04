@@ -145,11 +145,13 @@ fn punctuation_errors_blame_the_offending_character() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn dot_before_non_whitespace_scans_as_atom_dot() {
-    // A period followed by any character outside the ASCII 0..=32
-    // whitespace band and `%` scans as the atom `.` (erl_scan's tok2
-    // fallthrough), so `a.b.` is a parse error like OTP's
-    // "syntax error before: '.'", not a two-term consult file.
+fn dot_before_non_whitespace_is_a_parse_error_everywhere() {
+    // A period followed by any character outside `?WHITE_SPACE`, `%`, or
+    // end-of-input scans as `erl_scan`'s un-grammatical `.` punctuation
+    // token (erl_scan.erl:885-887), which `erl_parse` rejects in every
+    // position: `a.b.` is one parse error like OTP's "syntax error
+    // before: '.'", not a two-term consult file -- and `{.,ok}.` is
+    // rejected like OTP too (probed on OTP 29.1.2).
     let err = parse_term(b"a.b.").unwrap_err();
     assert!(
         matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
@@ -158,6 +160,11 @@ fn dot_before_non_whitespace_scans_as_atom_dot() {
     assert!(
         parse_terms(b"a.b.").is_err(),
         "a.b. must not consult as two terms"
+    );
+    let err = parse_term(b"{.,ok}.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken for {{.,ok}}., got {err:?}"
     );
 
     // A dot before whitespace or end of input still terminates.
@@ -168,6 +175,41 @@ fn dot_before_non_whitespace_scans_as_atom_dot() {
         parse_terms(b"a. b.").unwrap(),
         vec![a.clone(), Term::Atom(Atom::from_utf8(b"b").unwrap())]
     );
+}
+
+#[test]
+fn otp_whitespace_ranges_terminate_dots_and_separate_tokens() {
+    // `?WHITE_SPACE` (erl_scan.erl:450-452) is ASCII 0..=32 plus the
+    // Latin-1 range 0x80..=0xA0 (probed on OTP 29.1.2): the range
+    // terminates a dot and separates tokens inside a term. Adjacent
+    // atoms separated only by whitespace are still a parse error, like
+    // OTP.
+    use erly_etf::{Atom, Term};
+    let nbsp = "\u{00A0}";
+    let source = format!("a.{nbsp}b.");
+    let terms = parse_terms(source.as_bytes()).unwrap();
+    assert_eq!(
+        terms,
+        vec![
+            Term::Atom(Atom::from_utf8(b"a").unwrap()),
+            Term::Atom(Atom::from_utf8(b"b").unwrap())
+        ]
+    );
+
+    // Whitespace from the top of the range separates tokens inside a term.
+    let source = format!("{{a,{nbsp}{nbsp}b}}.");
+    let terms = parse_terms(source.as_bytes()).unwrap();
+    assert_eq!(
+        terms,
+        vec![Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"a").unwrap()),
+            Term::Atom(Atom::from_utf8(b"b").unwrap())
+        ])]
+    );
+
+    // Adjacent atoms separated only by the range stay a parse error.
+    let source = format!("a{nbsp}b.");
+    assert!(parse_terms(source.as_bytes()).is_err());
 }
 
 // ---------------------------------------------------------------------------
