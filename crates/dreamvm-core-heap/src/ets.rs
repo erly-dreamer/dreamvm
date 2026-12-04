@@ -95,7 +95,7 @@ mod tests {
     use dreamvm_core_word::RawWord;
 
     #[test]
-    fn ets_table_zero_copy_lookup_element_on_immediate_and_sub_dag() {
+    fn ets_lookup_element_zero_copy_immediate_and_three_word_boxed_copy() {
         let ets = EtsTable::new(EtsTableType::Set, 1).unwrap();
         let mut writer = RegionOwner::with_capacity(128, 128);
         let (row_tuple, _) = writer
