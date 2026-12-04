@@ -80,8 +80,11 @@ pub fn map_size(src: &impl crate::etf_wire::RawWordSource, map: RawWord) -> Opti
     }
 }
 
-/// The `(key, value)` pairs of a map in OTP's iteration order (`maps:to_list/1`); empty for a
-/// non-map.
+/// The `(key, value)` pairs of a map in DREAM's physical iteration order; empty for
+/// a non-map. DREAM does not copy OTP's unspecified map order, so unordered
+/// iteration can differ from a given OTP release (see
+/// `docs/reference/otp-implementation-differences.md`); `=:=`, `phash2`, and
+/// `[deterministic]` ETF match OTP regardless.
 pub fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord, RawWord)> {
     crate::etf_wire::collect_map_pairs_iter(read, map).unwrap_or_default()
 }

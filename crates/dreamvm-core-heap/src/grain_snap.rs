@@ -242,6 +242,9 @@ impl<'a> FastPacker<'a> {
         Ok(slot as u32)
     }
 
+    /// Copies a refc payload into the snapshot lane. Deduplication is identity-based:
+    /// payloads are shared by `(source binary slot, visible length)`, so equal bytes
+    /// living in distinct source backings are stored separately.
     fn copy_refc_bin(&mut self, old_bin_id: u32, byte_len: usize) -> Result<u32, GrainSnapError> {
         if let Some(&mapped) = self.refc_seen.get(&(old_bin_id, byte_len)) {
             return Ok(mapped);
@@ -526,13 +529,18 @@ fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
 
 /// Packs `root` on `owner` into a `DREAM_GRAIN_SNAP_V1` container.
 ///
-/// Pure-data terms pack into `[RawWord]` fast-lane form (evacuating `SPACE_LITERAL` and
-/// `SPACE_OLD` into `SPACE_YOUNG`). Under [`GrainSnapPackMode::DurableDualLane`], the
-/// portable `etf_wire` v131 payload is also emitted. If the reachable graph contains
-/// non-fast-lane terms (`HDR_CLOSURE`, `Pid`, `Port`, `LocalRef`, `ExternalId`,
-/// `ColdHandle`, `MatchCtx`, or `NativeRecord`), packing uses the portable ETF encoder
-/// and returns its error if the term cannot be encoded.
-/// A fast lane that exceeds the size or count limits returns [`GrainSnapError::HeapInvalid`].
+/// `root` must resolve within the region's live young/old prefixes (or the literal
+/// slice selected below), with objects at their canonical start coordinates as this
+/// crate produces them. Pure-data terms pack into `[RawWord]` fast-lane form
+/// (evacuating `SPACE_LITERAL` and `SPACE_OLD` into `SPACE_YOUNG`); `literal_override`,
+/// when given, replaces the region's literal snapshot as the `SPACE_LITERAL` source and
+/// must contain whatever literals the graph references. Under
+/// [`GrainSnapPackMode::DurableDualLane`], the portable `etf_wire` v131 payload is also
+/// emitted. If the reachable graph contains non-fast-lane terms (`HDR_CLOSURE`, `Pid`,
+/// `Port`, `LocalRef`, `ExternalId`, `ColdHandle`, `MatchCtx`, or `NativeRecord`),
+/// packing uses the portable ETF encoder and returns its error if the term cannot be
+/// encoded. A fast lane that exceeds the size or count limits returns
+/// [`GrainSnapError::HeapInvalid`].
 #[allow(clippy::too_many_arguments)]
 pub fn pack_grain_snapshot_v1(
     owner: &RegionOwner,

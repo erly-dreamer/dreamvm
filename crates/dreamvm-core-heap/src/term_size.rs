@@ -3,23 +3,27 @@
 use std::collections::HashSet;
 
 use dreamvm_core_word::{
-    EMPTY_TUPLE_RAW, RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    RawWord, SPACE_LITERAL, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::region::{HeapMut, decode_header_layout};
 
-/// Counting mode for [`dream_term_words`] and [`dream_terms_words`].
+/// Counting mode for [`dream_term_words`] and [`dream_terms_words`]. Both modes
+/// describe DREAM's own physical layout, not OTP's; diagnostic consumers compare
+/// DREAM-local quantities with them, not cross-VM storage sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermWords {
     /// Follows every edge and includes literals (`erts_debug:flat_size/1`).
     Flat,
     /// Counts each reachable non-literal heap object once (`erts_debug:size_shared/1`).
     Shared,
-    /// Follows every edge while skipping literals (flat message-copy size).
-    Copied,
 }
 
-/// Physical heap words `root` occupies in DREAM's layout, stopping once `limit` is reached.
+/// Physical heap words `root` occupies in DREAM's layout. The `limit` is checked
+/// between objects, so the result can exceed `limit` by one object's words; it is
+/// a stop threshold, not a clipped bound. Roots are assumed to be canonical
+/// objects produced by this crate: a pointer-form zero-arity tuple, for
+/// instance, sizes as zero words.
 #[must_use]
 pub fn dream_term_words(heap: &HeapMut<'_>, root: RawWord, mode: TermWords, limit: usize) -> usize {
     dream_terms_words(heap, &[root], mode, limit)
@@ -52,9 +56,6 @@ pub fn dream_terms_words(
             continue;
         }
         if shared && !seen.insert(w.0) {
-            continue;
-        }
-        if w.is_nil() || w.0 == EMPTY_TUPLE_RAW {
             continue;
         }
         let tag = if let Some((orig_tag, _)) = w.as_overflow_ref() {
