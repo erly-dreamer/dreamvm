@@ -341,10 +341,39 @@ fn err_description_bad_charlist_element_names_the_element() {
 
 #[test]
 fn err_vsn_not_charlist() {
+    // A vsn slot that is neither string shape, atom, nor tuple describes
+    // itself, and the diagnostic names both accepted string shapes.
     let term = app_tuple("foo", vec![kv("vsn", Term::SmallInteger(1))]);
     match from_term(term) {
-        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+        Err(AppResourceError::PropertyValueShape {
+            property,
+            detail,
+            got,
+        }) => {
             assert_eq!(property, "vsn");
+            assert!(
+                detail.contains("UTF-8 binary"),
+                "expected the binary shape in the diagnostic, got: {detail}"
+            );
+            assert_eq!(got, TermDescription::Integer(1));
+        }
+        other => panic!("expected PropertyValueShape for vsn, got {other:?}"),
+    }
+}
+
+#[test]
+fn err_vsn_bad_charlist_element_names_the_element() {
+    // A vsn charlist with an invalid codepoint reports the offending
+    // element, not the outer list.
+    let bad_list = Term::List {
+        elements: vec![Term::SmallInteger(65), Term::Integer(-1)],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("vsn", bad_list)]);
+    match from_term(term) {
+        Err(AppResourceError::PropertyValueShape { property, got, .. }) => {
+            assert_eq!(property, "vsn");
+            assert_eq!(got, TermDescription::Integer(-1));
         }
         other => panic!("expected PropertyValueShape for vsn, got {other:?}"),
     }
