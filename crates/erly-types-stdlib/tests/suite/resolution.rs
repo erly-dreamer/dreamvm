@@ -33,7 +33,7 @@
 //! ```
 
 use erly_symbols::{Atom, Mfa, ModuleRef, TypeRef};
-use erly_types::{TypeCtx, is_subtype};
+use erly_types::{AtomKind, TypeCtx, TypeKind, is_subtype};
 use erly_types_stdlib::{build_signature, register_stdlib_types, signature};
 
 fn mfa(module: &str, function: &str, arity: u32) -> Mfa {
@@ -94,53 +94,62 @@ fn maps_iterator_2_order_arg_resolves_through_transparent_alias() {
     // iterator_order(Key) :: undefined | ordered | reversed
     //     | fun((Key, Key) -> boolean()).
     //
-    // After register_stdlib_types(ctx), the user_type node for
-    // iterator_order/1 in the Order argument has its body registered.
-    // Concrete members of that union (e.g. atom_lit("ordered")) must be
-    // subtypes of the resolved Order argument.
-    //
-    // Note: the clause is parameterised -- Order :: iterator_order(Key) where
-    // Key == Param(3). We verify subtyping by constructing the user_type node
-    // directly with any() for Key and confirming atom_lit("ordered") resolves
-    // through it.  The registered body for iterator_order/1 is:
-    //   union([ordered, reversed, undefined, fun([P0,P0], boolean)])
-    // Substituting Param(0) <- any() gives the expected union.
+    // After register_stdlib_types(ctx), the Order argument's user_type
+    // node resolves through its registered body, its Key slot is the
+    // same Param as the input map's key rest, and the return's opaque
+    // slots are (Key, Value) in order.
 
     let ctx = TypeCtx::new();
     register_stdlib_types(&ctx);
 
-    // Build user_type(maps:iterator_order/1, [any()]) in this ctx.
-    let order_type = ctx.user_type(tr("maps", "iterator_order", 1), vec![ctx.any()]);
-
-    let ordered = ctx.atom_lit(Atom::known("ordered"));
-    let reversed = ctx.atom_lit(Atom::known("reversed"));
-    let undefined = ctx.atom_lit(Atom::known("undefined"));
-
-    // Each concrete member of iterator_order must be a subtype of the
-    // resolved user_type node.
-    assert!(
-        is_subtype(&ctx, ordered, order_type),
-        "atom_lit(ordered) must be a subtype of iterator_order(any()) after registration"
-    );
-    assert!(
-        is_subtype(&ctx, reversed, order_type),
-        "atom_lit(reversed) must be a subtype of iterator_order(any()) after registration"
-    );
-    assert!(
-        is_subtype(&ctx, undefined, order_type),
-        "atom_lit(undefined) must be a subtype of iterator_order(any()) after registration"
-    );
-
-    // Also verify the Order arg in the built signature is non-empty (the
-    // user_type resolves to something real, not bottom).
     let clause = only_clause(&ctx, &mfa("maps", "iterator", 2));
     assert_eq!(clause.args.len(), 2, "iterator/2 should have 2 args");
+
+    // (Key, Value) come from the input map's rest pair.
+    let TypeKind::Atom(AtomKind::Map(map_shape)) = ctx.kind(clause.args[0]) else {
+        panic!("iterator/2 Map arg should be a map node");
+    };
+    let Some((key, value)) = map_shape.rest else {
+        panic!("iterator/2 Map arg should carry a (Key, Value) rest pair");
+    };
+
+    // Identity: the Order arg is the user_type node for
+    // maps:iterator_order/1 applied to exactly the map's Key param.
     let order_arg = clause.args[1];
+    let TypeKind::Atom(AtomKind::UserType(order_ref, order_args)) = ctx.kind(order_arg) else {
+        panic!("iterator/2 Order arg should be a user_type node");
+    };
+    assert_eq!(order_ref, tr("maps", "iterator_order", 1));
+    assert_eq!(
+        order_args.as_slice(),
+        &[key],
+        "Order must apply to the map's Key param, not another param"
+    );
+
+    // Membership: each concrete iterator_order member is a subtype of
+    // the built Order argument after registration.
+    for member in ["ordered", "reversed", "undefined"] {
+        assert!(
+            is_subtype(&ctx, ctx.atom_lit(Atom::known(member)), order_arg),
+            "atom_lit({member}) must be a subtype of the built Order argument"
+        );
+    }
     // After registration the order arg is not none() (bottom): the
     // user_type resolves to a real, inhabited type.
     assert!(
         !is_subtype(&ctx, order_arg, ctx.none()),
         "iterator/2 Order arg is not bottom -- it resolves"
+    );
+
+    // The return's opaque slots are exactly (Key, Value) from the map.
+    let TypeKind::Atom(AtomKind::Opaque(ret_ref, ret_args)) = ctx.kind(clause.ret) else {
+        panic!("iterator/2 return should be an opaque node");
+    };
+    assert_eq!(ret_ref, tr("maps", "iterator", 2));
+    assert_eq!(
+        ret_args.as_slice(),
+        &[key, value],
+        "iterator/2 return slots must be (Key, Value) in order"
     );
 }
 
@@ -206,9 +215,28 @@ fn maps_iterator_return_is_nominal_opaque() {
          the maps module (D-OPAQUE-VIEW)"
     );
 
-    // The return is parameterised by per-clause Param IDs, so we cannot
-    // check structural equality directly, but we CAN check that the
-    // opaque iterator() return is inhabited (not bottom).
+    // (Key, Value) come from the input map's rest pair.
+    let TypeKind::Atom(AtomKind::Map(map_shape)) = ctx.kind(clause.args[0]) else {
+        panic!("iterator/1 Map arg should be a map node");
+    };
+    let Some((key, value)) = map_shape.rest else {
+        panic!("iterator/1 Map arg should carry a (Key, Value) rest pair");
+    };
+
+    // Identity: the return is exactly the opaque node for
+    // maps:iterator/2 applied to (Key, Value) in order, not some other
+    // opaque identity or an unfolded body.
+    let TypeKind::Atom(AtomKind::Opaque(iter_ref, iter_args)) = ctx.kind(ret) else {
+        panic!("iterator/1 return should be an opaque node");
+    };
+    assert_eq!(iter_ref, tr("maps", "iterator", 2));
+    assert_eq!(
+        iter_args.as_slice(),
+        &[key, value],
+        "iterator/1 return slots must be (Key, Value) in order"
+    );
+
+    // The return is inhabited (not bottom).
     assert!(
         !is_subtype(&ctx, ret, ctx.none()),
         "opaque iterator() return type is not bottom"

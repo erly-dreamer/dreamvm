@@ -63,7 +63,7 @@ fn compile_erlang(dir: &std::path::Path, file_name: &str, src: &str) -> Vec<u8> 
 fn compile_elixir(dir: &std::path::Path, file_name: &str, src: &str, beam_mod: &str) -> Vec<u8> {
     let ex_path = dir.join(file_name);
     fs::write(&ex_path, src).expect("write ex");
-    let elixir = ElixirInstallation::discover().expect("pinned Elixir installation");
+    let elixir = ElixirInstallation::discover().expect("Elixir installation");
     let elixirc_name = if cfg!(windows) {
         "elixirc.bat"
     } else {
@@ -229,6 +229,11 @@ end
     );
     assert_eq!(verified.summary.checked_behaviours, 1);
     assert!(verified.modules.iter().all(|m| m.spec_verified));
+    // The stamped {dreamvm_spec_verified, [true]} attribute must be
+    // present in each emitted .beam, as in the Erlang positive case.
+    for m in &verified.modules {
+        assert!(is_spec_verified(&m.beam_bytes).expect("stamped attribute"));
+    }
 }
 
 #[test]
