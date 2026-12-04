@@ -23,6 +23,10 @@ use crate::{BigInt, Sign};
 /// Print a single term as Erlang source text.
 ///
 /// The output is a valid Erlang term expression without a trailing period.
+///
+/// A [`Term`] the parser cannot produce (a `Pid`, `Port`, `Reference`, or
+/// `NewFun`) prints as the quoted atom `'<unsupported>'`; the round-trip
+/// contract covers parser-producible values only.
 pub fn print_term(term: &Term) -> String {
     let mut out = String::new();
     write_term(term, &mut out);
@@ -30,6 +34,9 @@ pub fn print_term(term: &Term) -> String {
 }
 
 /// Print zero or more terms, each followed by `.\n`.
+///
+/// Like [`print_term`], a runtime-only term (a `Pid`, `Port`, `Reference`,
+/// or `NewFun`) prints as `'<unsupported>'`.
 pub fn print_terms(terms: &[Term]) -> String {
     let mut out = String::new();
     for t in terms {

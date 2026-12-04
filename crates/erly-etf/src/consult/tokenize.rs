@@ -99,12 +99,35 @@ pub(crate) fn tokenize(
     source: &[u8],
     encoding_scan_limit: Option<usize>,
 ) -> Result<Vec<Token>, ParseError> {
-    let text = source_text(source, encoding_scan_limit).map_err(|e| ParseError {
-        line: 1,
-        col: 1,
-        kind: ParseErrorKind::InvalidUtf8 {
-            detail: e.to_string(),
-        },
+    let text = source_text(source, encoding_scan_limit).map_err(|e| {
+        // `valid_up_to` bounds a valid UTF-8 prefix; derive the 1-indexed
+        // line/column of the offending byte from it, matching the lexer's
+        // line convention (`\r\n` folds into one newline) instead of
+        // pinning every error to 1:1.
+        let mut line = 1;
+        let mut col = 1;
+        let mut after_cr = false;
+        for c in core::str::from_utf8(&source[..e.valid_up_to()])
+            .unwrap_or("")
+            .chars()
+        {
+            match c {
+                '\n' if after_cr => {}
+                '\n' | '\r' => {
+                    line += 1;
+                    col = 1;
+                }
+                _ => col += 1,
+            }
+            after_cr = c == '\r';
+        }
+        ParseError {
+            line,
+            col,
+            kind: ParseErrorKind::InvalidUtf8 {
+                detail: e.to_string(),
+            },
+        }
     })?;
     Lexer::new(&text).run()
 }
@@ -233,6 +256,18 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
 
+    /// Advance for literal-content scanning: like [`Self::advance`], but
+    /// also reports whether a `\r\n` pair was folded into the returned
+    /// `\r`. Line accounting folds the pair into one newline, but the
+    /// literal keeps both characters -- OTP scans `"a\r\nb"` to the
+    /// string `"a\r\nb"` with both codepoints (probed on OTP 29.1.2), so
+    /// the folded `\n` is re-appended by the caller.
+    fn advance_literal_char(&mut self) -> Option<(char, bool)> {
+        let folds_lf = self.peek() == Some('\r') && self.peek2() == Some('\n');
+        let c = self.advance()?;
+        Some((c, folds_lf))
+    }
+
     fn cur_pos(&self) -> (u32, u32) {
         (self.line, self.col)
     }
@@ -337,12 +372,12 @@ impl<'a> Lexer<'a> {
                 }
             }
             '<' => {
+                let (line, col) = self.cur_pos();
                 self.advance();
                 if self.peek() == Some('<') {
                     self.advance();
                     Ok(TokenKind::LtLt)
                 } else {
-                    let (line, col) = self.cur_pos();
                     Err(self.err_at(
                         line,
                         col,
@@ -355,7 +390,16 @@ impl<'a> Lexer<'a> {
             }
             '.' => {
                 self.advance();
-                Ok(TokenKind::Dot)
+                // OTP `scan_dot` (erl_scan.erl:863-887): a period
+                // terminates a term before end-of-input, a `%` comment, or
+                // any character in the ASCII 0..=32 whitespace band.
+                // Any other follower scans as the bare atom `.`, so
+                // `a.b.` is one parse error like OTP's "syntax error
+                // before: '.'" instead of two terms.
+                match self.peek() {
+                    Some(c) if (c as u32) > 0x20 && c != '%' => Ok(TokenKind::Atom(".".into())),
+                    _ => Ok(TokenKind::Dot),
+                }
             }
             ':' => {
                 self.advance();
@@ -367,12 +411,12 @@ impl<'a> Lexer<'a> {
                 }
             }
             '=' => {
+                let (line, col) = self.cur_pos();
                 self.advance();
                 if self.peek() == Some('>') {
                     self.advance();
                     Ok(TokenKind::FatArrow)
                 } else {
-                    let (line, col) = self.cur_pos();
                     Err(self.err_at(
                         line,
                         col,
@@ -419,11 +463,16 @@ impl<'a> Lexer<'a> {
                 ))
             }
             other => {
+                let (line, col) = self.cur_pos();
                 self.advance();
-                Err(self.err(ParseErrorKind::UnexpectedToken {
-                    expected: "term",
-                    found: other.to_string(),
-                }))
+                Err(self.err_at(
+                    line,
+                    col,
+                    ParseErrorKind::UnexpectedToken {
+                        expected: "term",
+                        found: other.to_string(),
+                    },
+                ))
             }
         }
     }
@@ -636,7 +685,7 @@ impl<'a> Lexer<'a> {
         self.advance(); // consume opening '
         let mut s = Vec::<u8>::new();
         loop {
-            match self.advance() {
+            match self.advance_literal_char() {
                 None => {
                     return Err(self.err_at(
                         start_line,
@@ -644,8 +693,10 @@ impl<'a> Lexer<'a> {
                         ParseErrorKind::UnterminatedAtom,
                     ));
                 }
-                Some('\'') => break,
-                Some('\\') => {
+                // A folded pair is always `\r`, so the quote and
+                // backslash arms below cannot match one.
+                Some(('\'', false)) => break,
+                Some(('\\', false)) => {
                     let byte = self.parse_escape().map_err(|e| ParseError {
                         line: e.line,
                         col: e.col,
@@ -659,12 +710,15 @@ impl<'a> Lexer<'a> {
                     // Escape may produce multi-byte UTF-8 for high codepoints.
                     encode_codepoint(byte, &mut s);
                 }
-                Some(c) => {
+                Some((c, folds_lf)) => {
                     let cp = c as u32;
                     if !is_unicode_scalar(cp) {
                         return Err(self.err(ParseErrorKind::IllegalCharacter { codepoint: cp }));
                     }
                     encode_char_utf8(c, &mut s);
+                    if folds_lf {
+                        encode_char_utf8('\n', &mut s);
+                    }
                 }
             }
         }
@@ -700,7 +754,7 @@ impl<'a> Lexer<'a> {
         self.advance(); // consume opening "
         let mut codepoints = Vec::<u32>::new();
         loop {
-            match self.advance() {
+            match self.advance_literal_char() {
                 None => {
                     return Err(self.err_at(
                         start_line,
@@ -708,17 +762,25 @@ impl<'a> Lexer<'a> {
                         ParseErrorKind::UnterminatedString,
                     ));
                 }
-                Some('"') => break,
-                Some('\\') => {
+                // A folded pair is always `\r`, so the quote and
+                // backslash arms below cannot match one.
+                Some(('"', false)) => break,
+                Some(('\\', false)) => {
                     let cp = self.parse_escape()?;
                     codepoints.push(cp);
                 }
-                Some(c) => {
+                Some((c, folds_lf)) => {
                     let cp = c as u32;
                     if !is_unicode_scalar(cp) {
                         return Err(self.err(ParseErrorKind::IllegalCharacter { codepoint: cp }));
                     }
                     codepoints.push(cp);
+                    // Keep both characters of the folded `\r\n` pair in
+                    // the literal, matching `erl_scan` (probed on OTP
+                    // 29.1.2: `"a\r\nb"` -> {string,1,"a\r\nb"}).
+                    if folds_lf {
+                        codepoints.push('\n' as u32);
+                    }
                 }
             }
         }
@@ -955,9 +1017,24 @@ impl<'a> Lexer<'a> {
                 Ok(val)
             }
             Some(c) => {
-                // Unknown escape -- Erlang is lenient and treats \c as c.
-                // We follow the same rule for printable ASCII.
-                Ok(c as u32)
+                // Unknown escape -- Erlang is lenient and treats \c as c
+                // (erl_scan's escape_char fallthrough; probed on OTP
+                // 29.1.2: `\G` scans through). The RESULT still passes the
+                // ?UNICODE scalar gate: OTP rejects a raw noncharacter
+                // placed after the backslash with {illegal,character}
+                // (probed on OTP 29.1.2), same as the same character
+                // outside an escape.
+                if is_unicode_scalar(c as u32) {
+                    Ok(c as u32)
+                } else {
+                    Err(self.err_at(
+                        line,
+                        col,
+                        ParseErrorKind::IllegalCharacter {
+                            codepoint: c as u32,
+                        },
+                    ))
+                }
             }
         }
     }

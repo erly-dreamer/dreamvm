@@ -102,6 +102,92 @@ fn error_unexpected_token_in_tuple() {
     );
 }
 
+#[test]
+fn punctuation_errors_blame_the_offending_character() {
+    // `<` not followed by `<`, `=` not followed by `>`, and an unknown
+    // punctuation byte each blame their own position, not the character
+    // after them -- the convention the variable branch documents and OTP
+    // uses (first_location of the offending token).
+    let err = parse_term(b"<1.").unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::UnexpectedToken { expected: "<<", .. }
+        ),
+        "expected the `<<` UnexpectedToken, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 1), "got {err:?}");
+
+    let err = parse_term(b"=2.").unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::UnexpectedToken { expected: "=>", .. }
+        ),
+        "expected the `=>` UnexpectedToken, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 1), "got {err:?}");
+
+    let err = parse_term(b"&1.").unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::UnexpectedToken {
+                expected: "term",
+                ..
+            }
+        ),
+        "expected the term UnexpectedToken, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (1, 1), "got {err:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Dot termination (OTP scan_dot, erl_scan.erl:863-887)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dot_before_non_whitespace_scans_as_atom_dot() {
+    // A period followed by any character outside the ASCII 0..=32
+    // whitespace band and `%` scans as the atom `.` (erl_scan's tok2
+    // fallthrough), so `a.b.` is a parse error like OTP's
+    // "syntax error before: '.'", not a two-term consult file.
+    let err = parse_term(b"a.b.").unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::UnexpectedToken { .. }),
+        "expected UnexpectedToken, got {err:?}"
+    );
+    assert!(
+        parse_terms(b"a.b.").is_err(),
+        "a.b. must not consult as two terms"
+    );
+
+    // A dot before whitespace or end of input still terminates.
+    use erly_etf::{Atom, Term};
+    let a = Term::Atom(Atom::from_utf8(b"a").unwrap());
+    assert_eq!(parse_term(b"a.").unwrap(), a);
+    assert_eq!(
+        parse_terms(b"a. b.").unwrap(),
+        vec![a.clone(), Term::Atom(Atom::from_utf8(b"b").unwrap())]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// InvalidUtf8 position
+// ---------------------------------------------------------------------------
+
+#[test]
+fn invalid_utf8_error_points_at_the_offending_line() {
+    // The valid prefix decides the reported line and column; the
+    // offending byte here is the first byte of line 2.
+    let err = parse_term(&[b'a', b'\n', 0xFF]).unwrap_err();
+    assert!(
+        matches!(err.kind, ParseErrorKind::InvalidUtf8 { .. }),
+        "expected InvalidUtf8, got {err:?}"
+    );
+    assert_eq!((err.line, err.col), (2, 1), "got {err:?}");
+}
+
 // ---------------------------------------------------------------------------
 // UnterminatedString
 // ---------------------------------------------------------------------------

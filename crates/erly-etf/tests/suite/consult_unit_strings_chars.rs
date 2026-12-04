@@ -61,6 +61,52 @@ fn string_escape_r() {
 }
 
 #[test]
+fn string_raw_crlf_keeps_both_codepoints() {
+    // OTP keeps both characters of a raw \r\n inside a string literal
+    // (erl_scan:string("\"a\r\nb\"") -> {string,1,"a\r\nb"} on OTP
+    // 29.1.2); line accounting folds the pair, the content does not.
+    let mut input = Vec::new();
+    input.push(b'"');
+    input.extend_from_slice(b"a\r\nb");
+    input.push(b'"');
+    input.push(b'.');
+    assert_eq!(parse_term(&input), Ok(list_of_bytes(b"a\r\nb")));
+}
+
+#[test]
+fn quoted_atom_raw_crlf_keeps_both_codepoints() {
+    let mut input = Vec::new();
+    input.push(b'\'');
+    input.extend_from_slice(b"a\r\nb");
+    input.push(b'\'');
+    input.push(b'.');
+    let name = erly_symbols::Atom::from_utf8(b"a\r\nb").unwrap();
+    assert_eq!(parse_term(&input), Ok(Term::Atom(name)));
+}
+
+#[test]
+fn escape_with_nonscalar_char_rejected() {
+    // OTP rejects a raw noncharacter placed after a backslash with
+    // {illegal,character} (erl_scan 29.1.2 probe), the same rejection as
+    // the same character outside an escape.
+    use erly_etf::consult::ParseErrorKind;
+    let mut input = Vec::new();
+    input.push(b'"');
+    input.push(b'\\');
+    input.extend_from_slice(&[0xEF, 0xBF, 0xBE]); // U+FFFE
+    input.push(b'"');
+    input.push(b'.');
+    let err = parse_term(&input).unwrap_err();
+    assert!(
+        matches!(
+            err.kind,
+            ParseErrorKind::IllegalCharacter { codepoint: 0xFFFE }
+        ),
+        "expected IllegalCharacter(0xFFFE) after the backslash, got {err:?}"
+    );
+}
+
+#[test]
 fn string_escape_e_is_escape_27() {
     // `\e` is the OTP-defined escape for ESC (0x1B = 27).
     // See lib/stdlib/src/erl_scan.erl::escape_char/1.
