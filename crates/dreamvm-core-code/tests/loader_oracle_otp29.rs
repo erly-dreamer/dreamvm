@@ -324,7 +324,9 @@ fn raw_word_to_etf_lit(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
         let mut cur = w;
         while cur.tag() == TAG_CONS {
             let Some((h, t)) = read.as_cons(read.brand(cur)) else {
-                break;
+                panic!(
+                    "loader oracle cannot read the cons cell at {cur:?}: invalid literal ownership"
+                );
             };
             elems.push(raw_word_to_etf_lit(read, atoms, h.raw()));
             cur = t.raw();
@@ -386,13 +388,26 @@ fn raw_word_to_etf_lit(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
                 let mut bytes = Vec::with_capacity(byte_len + 1);
                 let mut pos = 0usize;
                 while pos + 8 <= total_bits {
-                    let b = read_bits_be_u64(read, read.brand(w), pos, 8).unwrap_or(0) as u8;
+                    let b = read_bits_be_u64(read, read.brand(w), pos, 8).unwrap_or_else(|| {
+                        panic!(
+                            "loader oracle cannot read sub-binary bits at byte {}",
+                            pos / 8
+                        )
+                    }) as u8;
                     bytes.push(b);
                     pos += 8;
                 }
                 let rem = (total_bits - pos) as u8;
-                let last =
-                    read_bits_be_u64(read, read.brand(w), pos, rem as usize).unwrap_or(0) as u8;
+                let last = if rem == 0 {
+                    0
+                } else {
+                    read_bits_be_u64(read, read.brand(w), pos, rem as usize).unwrap_or_else(|| {
+                        panic!(
+                            "loader oracle cannot read sub-binary tail bits at byte {}",
+                            pos / 8
+                        )
+                    }) as u8
+                };
                 bytes.push(last << (8 - rem));
                 return Term::BitBinary(BitBinary::new(bytes, rem).expect("bit binary"));
             }
@@ -535,9 +550,13 @@ fn int_field(val: &toml::Value, field: &str, ctx: &str) -> u64 {
 }
 
 fn table_array_field<'a>(val: &'a toml::Value, field: &str) -> &'a [toml::Value] {
-    val.get(field)
-        .and_then(toml::Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    // An absent field is legitimate: the generator omits empty tables. A
+    // present field of the wrong type is a malformed oracle.
+    match val.get(field) {
+        None => &[],
+        Some(toml::Value::Array(items)) => items.as_slice(),
+        Some(other) => panic!("oracle table field {field:?} must be an array, got {other:?}"),
+    }
 }
 
 fn array_field<'a>(val: &'a toml::Value, field: &str, ctx: &str) -> &'a [toml::Value] {

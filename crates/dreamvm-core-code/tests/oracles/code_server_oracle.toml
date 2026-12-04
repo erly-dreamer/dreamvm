@@ -1,13 +1,18 @@
 # Differential oracle for the code server (dreamvm-core-code).
 #
-# PARTIAL regenerator (ADR 0008 amendment): the deterministic `code:` BIF
+# PARTIAL regenerator: the deterministic `code:` BIF
 # subset (the `otp_expr` entries) is authored from the pinned OTP by
 # `cargo xtask gen-code-server-oracle`; the rest are `curated = true` with a
 # concrete `curated_reason` (genuinely non-driveable through a headless
 # `code:` expression -- see each entry + the module doc in
 # crates/xtask/src/oracle/code_server.rs).
 #
-# Values verified against OTP 29.0.5 per ADR 0008.
+# Reference-only oracle: maintained and byte-verified by the xtask oracle
+# tooling (`cargo xtask gen-code-server-oracle` / verify). DREAM runtime tests
+# do not read it as an integration oracle.
+#
+# Values are verified against the pinned OTP release recorded in `[provenance]`
+# below.
 #
 # Boot-script oracle entries verify DREAM's ETF parser produces the same
 # instruction structure that OTP's init.erl would process. We use
@@ -33,7 +38,7 @@
 [provenance]
 otp_version = "29.1.2"
 generated_by = "partial-regenerator"
-note = "code: BIF subset authored from OTP 29.0.5; mechanism entries curated"
+note = "code: BIF subset authored from the pinned OTP release; mechanism entries curated"
 
 # ---------------------------------------------------------------------------
 # Driveable `code:` BIF subset (otp_expr; authored from OTP)
@@ -71,7 +76,9 @@ expected_value = "file_tuple"
 # loaded / upgraded / not_purged are DREAM LoadResult variants naming OTP's
 # PRIVATE code_server.erl::load_code/4 state machine. No code: BIF returns
 # these atoms from a headless expression, so they cannot be driven; verified
-# manually against the cited OTP source.
+# manually against the cited OTP source. These rows are OTP-behavior
+# reference values, not a contract on DREAM's current Rust load/purge API
+# types.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -199,6 +206,8 @@ expected_value = "ok"
 # nothing-live-in-old legs. OTP's soft_purge/1 + purge/1 verdicts depend on
 # live-frame inspection inside erts_code_purger; the headless return value
 # (true) does not capture the registry decision the consuming test asserts.
+# These rows are OTP-behavior reference values, not a contract on DREAM's
+# current Rust purge API (boolean purge results).
 # ---------------------------------------------------------------------------
 
 [[entries]]

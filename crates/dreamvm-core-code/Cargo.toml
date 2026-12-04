@@ -43,7 +43,31 @@ zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 dreamvm-test-toolchain = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 toml = { workspace = true }
+
+# These targets drive the loader; they are not part of a reduced-profile
+# (no-default-features) test selection.
+[[test]]
+name = "adversarial_beam_resilience"
+required-features = ["loader"]
+
+[[test]]
+name = "bucket_c_otp29_fixtures_load"
+required-features = ["loader"]
+
+[[test]]
+name = "export_ic_epoch_and_trace_barrier"
+required-features = ["loader"]
+
+[[test]]
+name = "loader_oracle_otp29"
+required-features = ["loader"]
+
+[[test]]
+name = "malformed_beam_rejection"
+required-features = ["loader"]
 
 [lints]
 workspace = true

@@ -85,7 +85,9 @@ fn compile_elixir(dir: &Path, file_stem: &str, beam_mod_name: &str, src: &str) -
     std::fs::create_dir_all(dir).unwrap();
     let ex_path = dir.join(format!("{file_stem}.ex"));
     std::fs::write(&ex_path, src).unwrap();
-    let ex = ElixirInstallation::discover().expect("pinned Elixir installation");
+    // Discovery checks the installation's shape, not its exact version; the
+    // version pin comes from the surrounding mise bootstrap.
+    let ex = ElixirInstallation::discover().expect("Elixir installation for compilation");
     let elixirc = ex.executable("elixirc").expect("elixirc executable");
     let out = Command::new(elixirc)
         .arg("--ignore-module-conflict")
@@ -246,6 +248,17 @@ end
         let sh = &mod_ex.type_table.struct_shapes[spread_params[0].struct_shape_idx as usize];
         // `__struct__`, `ask`, `bid`, `lots`, `symbol` = 5 sorted atom keys, interned in `SPACE_LITERAL`.
         assert_eq!(sh.sorted_key_atoms.len(), 5);
+        let mut key_names: Vec<String> = sh
+            .sorted_key_atoms
+            .iter()
+            .map(|&atom| atoms.resolve(atom).expect("struct key atom is interned"))
+            .collect();
+        key_names.sort_unstable();
+        assert_eq!(
+            key_names,
+            ["__struct__", "ask", "bid", "lots", "symbol"],
+            "the shape must name the defstruct's fields"
+        );
         assert!((sh.root_lit_idx as usize) < mod_ex.root_literals.len());
         assert_eq!(spread_params[1].bounds.lower(), Some(0));
         assert_eq!(spread_fn.ret.tags, TypeTagBits::FINITE_FLOAT);
@@ -367,6 +380,9 @@ pkt_len(Tup, Bin) -> tuple_size(Tup) + byte_size(Bin).
 "#,
             &["+no_debug_info"],
         );
+        // DREAM's `beamfile_module_md5` must ignore the ancillary chunk; OTP's
+        // checksum is formed from its selected chunks (beam_bif_load.c), which
+        // is the design reference this local invariance mirrors.
         let md5_before = beamfile_module_md5(&stripped_erl).unwrap();
         let drmt_payload = encode_drmt_v1(
             &[DrmtFunctionEntry {
@@ -391,7 +407,7 @@ pkt_len(Tup, Bin) -> tuple_size(Tup) + byte_size(Bin).
         let md5_after = beamfile_module_md5(&with_drmt).unwrap();
         assert_eq!(
             md5_before, md5_after,
-            "ancillary DrmT chunk must never alter erts_internal:beamfile_module_md5/1"
+            "ancillary DrmT chunk must never alter beamfile_module_md5"
         );
         let mod_drmt = load_beam_module(&with_drmt, &atoms).unwrap();
         let pkt_fn = mod_drmt
@@ -405,12 +421,12 @@ pkt_len(Tup, Bin) -> tuple_size(Tup) + byte_size(Bin).
         assert!(pkt_params[0].exact_tuple_arity);
         assert_eq!(pkt_params[1].tags, TypeTagBits::BINARY);
 
-        // Corrupted `DrmT` bytes degrade gracefully to Tier-1 without failing module load!
+        // Corrupted `DrmT` bytes do not fail module load; the chunk is ignored.
         let corrupted_drmt = append_drmt_chunk(&stripped_erl, &[131, 99, 0, 1, 2]).unwrap();
         assert!(load_beam_module(&corrupted_drmt, &atoms).is_ok());
 
         // Malformed compressed `Dbgi` claiming 31 MiB uncompressed with invalid zlib bytes
-        // degrades cleanly to `Empty` without OOM or load error!
+        // loads cleanly, without OOM, and distills no functions.
         let mut fake_dbgi_beam = stripped_erl.clone();
         let bad_dbgi_payload: [u8; 12] = [
             131, 80, 0x01, 0xEF, 0xFF, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01,
@@ -795,6 +811,9 @@ encode(_) -> 42.
         server.behaviour_warnings()
     );
 
+    // These summaries are DREAM's own load-time advisory check
+    // (`erly_syntax::behaviours`); this test does not compare them against
+    // stock OTP compiler warnings.
     server.register_module(m_invalid_gs);
     let gs_warnings = server.behaviour_warnings();
     assert!(gs_warnings.iter().any(|w| {

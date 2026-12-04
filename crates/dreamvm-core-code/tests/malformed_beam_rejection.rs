@@ -1,11 +1,14 @@
-//! The loader rejects the malformed code OTP's loader rejects, with a typed error.
+//! Focused malformed-input controls for DREAM's loader, each asserting a
+//! typed error on one encoded case.
 //!
 //! Each case assembles a one-function `.beam` around a single instruction, using
 //! the compact term encoding of OTP's `beam_asm`, and loads it the way
 //! `code:load_binary/3` would. A control module with the same frame loads, so each
-//! rejection is caused by the instruction under test. The rejections follow
-//! `beam_file.c` (allocation lists, FunT rows), `asm_load.c` (labels), and the
-//! `ops.tab` predicates that find no instruction for an odd-length pair list.
+//! rejection is caused by the instruction under test. The accepted bounds and
+//! rejections take OTP's loader source as their authority (`beam_file.c`
+//! allocation lists and FunT rows, `asm_load.c` labels, and the `ops.tab`
+//! predicates that find no instruction for an odd-length pair list); live
+//! comparison against OTP itself belongs to the differential suites.
 
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_panics_doc)]
@@ -192,8 +195,8 @@ fn allocation_lists_follow_otp_bounds_and_large_needs_load_exactly() {
     load(&[test_heap(large.clone()), ret()]).expect("test_heap with a large need loads");
     let allocate_heap = op(OP_ALLOCATE_HEAP, &[enc(TAG_U, 1), large, enc(TAG_U, 0)]);
     let deallocate = op(OP_DEALLOCATE, &[enc(TAG_U, 1)]);
-    // The large form takes two instructions; the jump target after it must still
-    // resolve to the instruction that follows.
+    // The large form takes two instructions; the following jump's label must
+    // still resolve during load.
     let after = [
         allocate_heap,
         op(OP_JUMP, &[enc(TAG_F, 3)]),
@@ -323,15 +326,23 @@ fn funt_rows_name_labels_in_range_and_duplicates_fold_as_otp() {
     // the last supplies the code.
     let first: FunRow = [2, 0, 2, 0, 0, 11];
     let last: FunRow = [2, 0, 3, 0, 0, 22];
+    // The folded entry position is anchored against a single-row load, whose
+    // code target comes from direct label resolution instead of the fold.
+    let direct = load_beam_module(
+        &module(&frame, 4, &[last], None),
+        &AtomTable::with_bootstrap(),
+    )
+    .expect("single FunT row loads")
+    .lambdas[0]
+        .entry_pc;
     let loaded = load_beam_module(
         &module(&frame, 4, &[first, last], None),
         &AtomTable::with_bootstrap(),
     )
     .expect("duplicate FunT rows load");
-    let entry_of_label_3 = loaded.lambdas[1].entry_pc;
     for lambda in &loaded.lambdas {
         assert_eq!((lambda.old_index, lambda.old_uniq), (0, 11));
-        assert_eq!(lambda.entry_pc, entry_of_label_3);
+        assert_eq!(lambda.entry_pc, direct);
     }
 }
 
