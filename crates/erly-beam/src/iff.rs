@@ -702,11 +702,15 @@ impl<'a> ParsedBeam<'a> {
     /// chunk id is outside the printable ASCII range the reader
     /// accepts. These conditions cannot arise for a `ParsedBeam`
     /// obtained via `parse()` (which enforces them at parse time), but
-    /// may arise for `ParsedBeam` values constructed by other means.
+    /// may arise for a `ParsedBeam` from `parse_executable()` (which
+    /// permits an absent `StrT`) or constructed by other means.
     ///
     /// Round-trip property: `parse(bytes).encode()? == bytes` for any
-    /// fixture whose original emitter zeroed the pad bytes (every
-    /// modern OTP/Elixir/Gleam toolchain does).
+    /// *plain* (non-gzip-wrapped) fixture whose original emitter zeroed
+    /// the pad bytes (every modern OTP/Elixir/Gleam toolchain does).
+    /// A gzip-wrapped input re-emits as its decompressed plain form,
+    /// and an executable parse's selected chunk index is not a
+    /// verbatim image, so neither round-trips byte-for-byte.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let chunks = self.chunks();
         encode_inner(&chunks)
@@ -747,15 +751,23 @@ impl<'a> ParsedBeam<'a> {
     /// The `FunT` chunk is fed with the `OldUniq` field zeroed in each
     /// entry (4 bytes at offset 20 within every 24-byte entry after the
     /// leading 4-byte count header); this mirrors `beam_lib:filter_funtab/1`.
-    /// Modern OTP-compiled BEAMs already have zeros there; the zeroing
-    /// maintains cross-version stability with old BEAMs on disk.
+    /// The zeroing matches the compiler's own digest convention: it
+    /// computes the module MD5 while every `OldUniq` slot is still
+    /// zero and only afterwards fills each zero slot from part of that
+    /// digest (`finalize_fun_table`, `beam_asm.erl`), so a written
+    /// file's `OldUniq` fields are MD5-derived, not zero. Zeroing here
+    /// is what makes the digest identical on both sides of that write.
     ///
-    /// `vsn` (the MD5 stored in the `Attr` chunk as a module attribute) is
-    /// **not** the same value: `vsn` is computed by the compiler from
-    /// abstract-code essentials before the BEAM file is written and digests
-    /// the source-derived forms, not the chunk bytes. Callers wanting a
-    /// stable module-identity digest derived from the *file* should use
-    /// `module_md5`; callers wanting the compiler-assigned `vsn` should
+    /// The default `vsn` (the compiler inserts one when the source
+    /// defines no `vsn` attribute) is derived from this same module
+    /// MD5: `beam_asm:set_vsn_attribute/2` stores it as the 128-bit
+    /// integer `[Number]` in the `Attr` chunk, and it retains an
+    /// explicitly supplied `vsn` unchanged. So `module_md5()` and a
+    /// compiler-default `vsn` agree in value -- 16 raw digest bytes
+    /// here versus one bignum-list attribute there -- while an
+    /// explicit `vsn` is independent of the file bytes. Callers wanting
+    /// a stable module-identity digest derived from the *file* should
+    /// use `module_md5`; callers wanting the `vsn` attribute should
     /// call `attributes()` and extract the `vsn` key from the resulting
     /// `Term::Map`.
     pub fn module_md5(&self) -> [u8; 16] {

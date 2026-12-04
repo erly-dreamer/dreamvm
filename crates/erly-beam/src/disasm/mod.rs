@@ -24,6 +24,10 @@
 //!     b'A', b't', b'U', b'8', 0, 0, 0, 8, 0, 0, 0, 2, 1, b'm', 1, b'f',
 //!     // Code: 20-byte sub-header, then the instruction stream
 //!     // `func_info m f 0`, `label 1`, `return`, `int_code_end`.
+//!     // The leading sub-header word is a declared header size, which
+//!     // the tooling reader skips (executable admission requires it to
+//!     // declare at least 16); this example targets the tooling
+//!     // entry points below.
 //!     b'C', b'o', b'd', b'e', 0, 0, 0, 0x1c,
 //!     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13, 0, 0, 0, 1, 0, 0, 0, 1,
 //!     2, 0x12, 0x22, 0, 1, 0x10, 0x13, 3,
@@ -98,8 +102,9 @@
 //!
 //! Operands are preserved in wire order. OTP's `beam_disasm.erl`
 //! regroups operands per instruction into Erlang-tuple shapes; this
-//! crate keeps the original ordering so a caller can map each
-//! instruction back to its bytes one-to-one. Source locations for
+//! crate keeps the original ordering (semantic roles such as fail
+//! label or destination follow from the opcode, not from operand
+//! position). Source locations for
 //! `line` instructions are attached out-of-band via
 //! [`Instruction::location`] rather than rewriting the operand list.
 

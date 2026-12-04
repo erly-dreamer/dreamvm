@@ -241,7 +241,10 @@ pub fn decode_dbgb_chunk(
         literals,
     };
 
-    let mut items = Vec::with_capacity((count as usize).min(bytes.len() / 2));
+    // Every item consumes at least three payload bytes (opcode, entry
+    // type, frame size), so remaining bytes over three bounds the item
+    // count better than the whole-chunk length does.
+    let mut items = Vec::with_capacity((count as usize).min(cursor.bytes.len() / 3));
     let mut remaining_items = count as usize;
     let mut remaining_terms = total_num_terms as usize;
     let mut last_entry = usize::MAX;
@@ -429,9 +432,9 @@ fn twos_complement_magnitude(bytes: &[u8], negative: bool) -> Vec<u8> {
 /// `Term::Binary` or a byte-aligned `Term::BitBinary`. Canonicalize the
 /// latter to `Term::Binary`, the heap shape ERTS gives a whole-byte
 /// bitstring. `None` leaves the role unfilled.
-fn debug_binary_term(term: Term) -> Option<Term> {
-    match &term {
-        Term::Binary(_) => Some(term),
+fn debug_binary_term(term: &Term) -> Option<Term> {
+    match term {
+        Term::Binary(_) => Some(term.clone()),
         Term::BitBinary(bits) if bits.bits_in_last_byte() == 8 || bits.bytes().is_empty() => {
             Some(Term::Binary(bits.bytes().to_vec()))
         }
@@ -627,7 +630,6 @@ impl<'a> Cursor<'a> {
                         usize::try_from(lit_idx)
                             .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
                     )
-                    .cloned()
                     .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
                 let Some(term) = debug_binary_term(term) else {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
@@ -761,7 +763,6 @@ impl<'a> Cursor<'a> {
                         usize::try_from(lit_idx)
                             .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
                     )
-                    .cloned()
                     .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
                 let Some(term) = debug_binary_term(term) else {
                     return Err(DebugInfoChunkError::Malformed(start + 12));
@@ -814,7 +815,6 @@ impl<'a> Cursor<'a> {
                         usize::try_from(lit_idx)
                             .map_err(|_| DebugInfoChunkError::LiteralOutOfRange(lit_idx))?,
                     )
-                    .cloned()
                     .ok_or(DebugInfoChunkError::LiteralOutOfRange(lit_idx))?;
                 let Some(term) = debug_binary_term(term) else {
                     return Err(DebugInfoChunkError::Malformed(start + 12));

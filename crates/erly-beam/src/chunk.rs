@@ -96,7 +96,9 @@ pub enum LineFile {
 pub struct LineEntry {
     /// The source file this entry's line number belongs to.
     pub file: LineFile,
-    /// 1-based line number within that file.
+    /// Line number within that file. Compiler-emitted entries are
+    /// 1-based source lines; the wire format (like OTP's parser, which
+    /// rejects only negative values) also admits a decoded `0`.
     pub line: u32,
 }
 
@@ -110,12 +112,18 @@ pub struct LineTable {
     pub version: u32,
     /// Layout-specific flag bits.
     pub flags: u32,
-    /// Number of bytecode instructions covered by the table.
+    /// The instruction count declared in the chunk header, stored as
+    /// declared. It does not bound or size [`Self::entries`], which the
+    /// line-item stream alone determines.
     pub num_instr: u32,
     /// Extra source file names ([`LineFile::Named`] entries; the module's
     /// own source is [`LineFile::Source`] and not listed here).
     pub files: Vec<String>,
-    /// One entry per covered instruction.
+    /// One entry per decoded line item (the chunk's declared line-item
+    /// count). A `line` instruction in `Code` references one entry by
+    /// index, and that entry names the location for the instruction run
+    /// that follows it, so an entry typically covers many instructions
+    /// rather than exactly one.
     pub entries: Vec<LineEntry>,
 }
 

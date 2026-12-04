@@ -1,8 +1,10 @@
 //! The embedded BEAM opcode table.
 //!
-//! Source: OTP `lib/compiler/src/genop.tab`, opcodes 1-191. To
-//! regenerate, read the `N: [-]name/arity` rows from genop.tab for N
-//! in 1..=191; the `-` prefix marks a deprecated opcode (still
+//! Source: OTP `lib/compiler/src/genop.tab`, opcodes 1-191, generated
+//! from the OTP source tree pinned by the workspace toolchain
+//! (`mise.toml`, currently OTP 29.1.2). To regenerate, read the
+//! `N: [-]name/arity` rows from that tree's genop.tab for N in
+//! 1..=191; the `-` prefix marks a deprecated opcode (still
 //! decodable, no longer emitted).
 
 /// Typed opcode name + arity, from `genop.tab`.
@@ -14,11 +16,14 @@ pub struct Opcode {
     pub name: &'static str,
     /// Number of operands in the wire stream.
     pub arity: u8,
-    /// True for opcodes carrying a `-` prefix in `genop.tab`: still
-    /// decodable (they appear in pre-OTP-24 `.beam`), no longer
-    /// emitted.
+    /// True for opcodes carrying a `-` prefix in `genop.tab`: the
+    /// source table marks them deprecated (still decodable, no longer
+    /// emitted by current compilers).
     pub deprecated: bool,
 }
+
+/// The highest opcode number the table supports (1-191).
+pub(crate) const MAX_OPCODE: u8 = 191;
 
 /// Look up an opcode by its wire number. Returns `None` for 0 or any
 /// number above the supported table range.
@@ -32,7 +37,7 @@ pub(crate) fn lookup(num: u8) -> Option<&'static Opcode> {
 
 /// The opcode table, indexed by `num - 1`. Generated from genop.tab
 /// 1-191; see the module doc for the regeneration recipe.
-static OPCODES: [Opcode; 191] = [
+static OPCODES: [Opcode; MAX_OPCODE as usize] = [
     Opcode {
         num: 1,
         name: "label",
@@ -1200,6 +1205,8 @@ mod tests {
 
     #[test]
     fn lookup_returns_known_opcodes() {
+        // Names and arities cross-checked against the pinned OTP's
+        // `beam_opcodes:opname/1` (generated from the same genop.tab).
         assert_eq!(lookup(1).unwrap().name, "label");
         assert_eq!(lookup(2).unwrap().name, "func_info");
         assert_eq!(lookup(184).unwrap().name, "debug_line");
@@ -1209,5 +1216,23 @@ mod tests {
             lookup(14).unwrap().deprecated,
             "allocate_zero is deprecated"
         );
+    }
+
+    #[test]
+    fn lookup_returns_reference_arities() {
+        let expected = [
+            (1, "label", 1),
+            (2, "func_info", 3),
+            (3, "int_code_end", 0),
+            (4, "call", 2),
+            (12, "allocate", 2),
+            (18, "deallocate", 1),
+            (64, "move", 2),
+            (191, "get_record_field", 5),
+        ];
+        for (num, name, arity) in expected {
+            let op = lookup(num).expect("reference opcode");
+            assert_eq!((op.name, op.arity), (name, arity));
+        }
     }
 }

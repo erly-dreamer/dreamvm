@@ -1,9 +1,12 @@
 //! Disassembler errors.
 //!
 //! Every malformed or truncated `Code` byte surfaces as a typed
-//! variant here, never a panic and never a fabricated operand. Each
-//! variant carries enough context (byte offset, opcode number,
-//! out-of-range index) to locate the fault.
+//! variant here, never a panic and never a fabricated operand. Most
+//! variants carry byte-level context (byte offset, opcode number,
+//! out-of-range index) to locate the fault; the structural variants
+//! (`MalformedFunctionStructure`, `MalformedFunT`,
+//! `MalformedDebugChunk`, `MalformedCompileInfo`) describe the fault
+//! in words instead.
 
 use std::fmt;
 
@@ -42,7 +45,8 @@ pub enum DisasmError {
     /// multi-byte length; `needed` further bytes were expected at
     /// `offset` (relative to the start of the opcode stream).
     Truncated {
-        /// Byte offset into the opcode stream where the read ran out.
+        /// Byte offset into the opcode stream where the truncated
+        /// read started.
         offset: usize,
         /// Bytes needed beyond what remained.
         needed: usize,
@@ -180,9 +184,12 @@ pub enum DisasmError {
         /// The Type-table index referenced.
         index: u32,
     },
-    /// The `FunT` chunk was present but its byte layout was malformed
-    /// (short count word, or a body length not a multiple of the
-    /// 24-byte entry stride).
+    /// The `FunT` chunk was present but its byte layout was malformed.
+    /// Tooling resolution rejects a short count word and a body length
+    /// that is not a multiple of the 24-byte entry stride; executable
+    /// validation additionally bounds the declared row count by the
+    /// complete-row total and checks each row's name index and entry
+    /// label against the atom and label tables.
     MalformedFunT {
         /// Human-readable description of the layout fault.
         what: &'static str,
@@ -203,8 +210,9 @@ pub enum DisasmError {
         /// Human-readable description of the layout fault.
         what: &'static str,
     },
-    /// A sibling-chunk decoder in `erly-beam` failed (atom,
-    /// import, literal, or line table). The underlying typed
+    /// A sibling-chunk decoder in `erly-beam` failed (`LitT`, `ImpT`,
+    /// `Line`, or `CInf`), or the mandatory `Code` chunk was absent.
+    /// The underlying typed
     /// [`BeamError`] is preserved as the error source so callers can
     /// inspect or downcast it; the resolution step here cannot proceed
     /// without the sibling table.
@@ -265,7 +273,8 @@ impl fmt::Display for DisasmError {
             ),
             DisasmError::UnknownOpcode { num, offset } => write!(
                 f,
-                "unknown opcode {num} at offset {offset} (supported range 1-191)"
+                "unknown opcode {num} at offset {offset} (supported range 1-{})",
+                super::opcodes::MAX_OPCODE
             ),
             DisasmError::InvalidExtendedTag { sub, offset } => write!(
                 f,

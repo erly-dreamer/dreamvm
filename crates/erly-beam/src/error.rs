@@ -41,10 +41,11 @@ pub enum BeamError {
         actual: usize,
     },
     /// A chunk header carried bytes outside the printable ASCII range
-    /// at the given offset. BEAM chunk ids are always ASCII.
+    /// (`' '..='~'`, covering control bytes and non-ASCII bytes alike)
+    /// at the given offset. BEAM chunk ids are always printable ASCII.
     NonAsciiChunkId {
-        /// Byte offset of the chunk header that carried the
-        /// non-ASCII id.
+        /// Byte offset of the chunk header whose id carried a byte
+        /// outside that printable range.
         offset: usize,
     },
     /// A chunk's declared size would extend past the form's stated
@@ -213,7 +214,7 @@ impl fmt::Display for BeamError {
                 }
             }
             Self::NonAsciiChunkId { offset } => {
-                write!(f, "non-ASCII chunk id at offset {offset}")
+                write!(f, "non-printable chunk id at offset {offset}")
             }
             Self::BadChunkSize {
                 id,
@@ -321,7 +322,10 @@ impl fmt::Display for EncodeError {
                 )
             }
             Self::NonAsciiChunkId { index } => {
-                write!(f, "chunk at index {index} carries a non-ASCII chunk id")
+                write!(
+                    f,
+                    "chunk at index {index} carries a non-printable chunk id"
+                )
             }
         }
     }

@@ -133,7 +133,11 @@ pub fn disassemble_executable(
 /// Returns [`DisasmError`] for any malformed byte in the `Code` chunk
 /// or a referenced sibling table: a truncated sub-header, an unknown
 /// opcode, a compact-term operand with an unsupported tag, or a table
-/// index that runs past the end of its chunk.
+/// index that runs past the end of its chunk. A *missing* location is
+/// not an error: source locations are optional, so a `line` operand
+/// with no resolvable entry (no `Line` table, an out-of-range entry,
+/// or a named file past the file table) leaves
+/// [`Instruction::location`] as `None` instead of failing.
 pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
     disassemble_inner(beam, None)
 }
@@ -326,9 +330,14 @@ fn cinf_source(beam: &ParsedBeam) -> Result<Option<String>, DisasmError> {
             });
         }
     };
-    // Non-`{Key, Value}` elements are skipped rather than rejected:
-    // `proplists:get_value/3` walks past anything that is not a pair
-    // with the sought key, so a stray element does not stop the lookup.
+    // Selection is local: only a `{source, Value}` two-element tuple
+    // is accepted, and any other element (a non-pair, a `source`
+    // tuple of another arity, a bare `source` atom) is skipped rather
+    // than rejected. `proplists:get_value/3` differs there: it stops
+    // on a bare matching atom and on a matching-key tuple of any
+    // arity, so a `{source, _, _}` element would end its search. The
+    // compiler emits only two-element pairs in `CInf`, so the walk
+    // past such elements is safe for this optional metadata.
     let Some(value) = elements.iter().find_map(|item| match item {
         Term::Tuple(kv) => match kv.as_slice() {
             [Term::Atom(key), value] if key.as_str() == "source" => Some(value),
@@ -387,8 +396,8 @@ fn decode_stream(
 }
 
 /// A function chunk: the leading module-level labels, the `func_info`,
-/// the entry label, and the body up to the next `func_info` /
-/// `int_code_end`. Carries the decoded MFA so the resolve pass needn't
+/// the entry label, and the body up to the next function's leading
+/// labels. Carries the decoded MFA so the resolve pass needn't
 /// re-read the `func_info` operands.
 pub(crate) struct FunctionChunk {
     pub(crate) name: Atom,
@@ -403,8 +412,9 @@ pub(crate) struct FunctionChunk {
 /// - Leading `label`/`line` instructions before a `func_info` are
 ///   prepended to that function (the redundant pre-R8 labels OTP keeps).
 /// - Each function body runs from its `func_info` until just before
-///   the *leading labels of the next* `func_info`, or until
-///   `int_code_end` (which terminates the whole segment).
+///   the *leading labels of the next* `func_info`. A module-level
+///   `int_code_end` after the last body is dropped (it belongs to no
+///   function); it is not otherwise treated as a boundary.
 ///
 /// `get_fun` accumulates the body, and when it reaches the next
 /// `func_info` it peels the trailing `label`/`line` run back off as the
@@ -425,7 +435,9 @@ fn chunk_functions(raw: Vec<RawInstruction>) -> Result<Vec<FunctionChunk>, Disas
         instrs.pop();
     }
 
-    // Index of every func_info, plus a sentinel at the end.
+    // Index of every func_info. The last function's body simply
+    // extends to the end of the instruction list (no sentinel is
+    // appended).
     let func_info_idx: Vec<usize> = instrs
         .iter()
         .enumerate()
