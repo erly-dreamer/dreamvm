@@ -187,7 +187,7 @@ impl LinkFaultController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core_dist::DOP_LINK;
+    use crate::core_dist::{ALTACT_FLG_EXIT, DOP_ALTACT_SIG_SEND, DOP_LINK};
 
     fn send_frame(marker: u8) -> CompletedDistFrame {
         // `{2, a, b}` followed by small-int payload `marker`.
@@ -226,6 +226,34 @@ mod tests {
 
     fn peer(name: &str) -> NodeName {
         NodeName::parse(name).expect("valid node name")
+    }
+
+    fn altact_sig_frame(flags: u8) -> CompletedDistFrame {
+        // `{37, Flags, FromPid, To}` with placeholder pid operands; the
+        // classifier only reads the opcode and the Flags element.
+        CompletedDistFrame {
+            attab: Vec::new(),
+            body: vec![
+                TAG_SMALL_TUPLE_EXT,
+                4,
+                TAG_SMALL_INTEGER_EXT,
+                DOP_ALTACT_SIG_SEND,
+                TAG_SMALL_INTEGER_EXT,
+                flags,
+                TAG_SMALL_INTEGER_EXT,
+                0,
+                TAG_SMALL_INTEGER_EXT,
+                1,
+            ],
+        }
+    }
+
+    #[test]
+    fn altact_signal_send_classifies_by_its_exit_flag() {
+        assert!(is_send_frame(&altact_sig_frame(0)));
+        assert!(!is_send_frame(&altact_sig_frame(
+            u8::try_from(ALTACT_FLG_EXIT).unwrap()
+        )));
     }
 
     #[test]
@@ -279,5 +307,30 @@ mod tests {
 
         ctl.clear(&a);
         assert!(ctl.is_empty());
+    }
+
+    #[test]
+    fn clear_discards_a_partially_buffered_reorder_window() {
+        let mut ctl = LinkFaultController::default();
+        let a = peer("a@127.0.0.1");
+        ctl.set(
+            a.clone(),
+            LinkFaultMode::Reorder {
+                window: 3,
+                buffer: Vec::new(),
+            },
+        );
+
+        // Two sends fill the reorder window partially; the link still passes.
+        let out = ctl.apply(&a, vec![send_frame(1), link_frame(8), send_frame(2)]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].body, link_frame(8).body);
+
+        // Clearing retires the buffered partial window: later sends pass through
+        // immediately instead of completing the old window.
+        ctl.clear(&a);
+        let out = ctl.apply(&a, vec![send_frame(3), send_frame(4)]);
+        let markers: Vec<u8> = out.iter().map(|f| *f.body.last().unwrap()).collect();
+        assert_eq!(markers, vec![3, 4]);
     }
 }

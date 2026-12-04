@@ -15,7 +15,7 @@ use dreamvm_core_actor::kernel::{
     PidSlotDirectory, alloc_local_ref_on_owner, fold_signal_into_actor,
 };
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
-use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Processes};
+use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{RegionOwner, TurnRead, decode_header_layout};
 use dreamvm_core_word::{
     AtomTable, BrandWord, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_LOCAL_REF, HDR_REFC_BIN,
@@ -446,13 +446,12 @@ async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
     assert!(seen_bare_down && bare_down_count == 2);
     assert!(seen_info_down);
 
-    // Clean teardown & `OriginAlloc` verification.
+    // Clean teardown.
     drop(actor_a);
     drop(actor_b);
     drop(owner_a);
     rt_a.finish_shutdown().await;
     epmd.shutdown().await;
-    let _ = (Processes::live_bytes(), Binary::live_bytes());
 }
 
 struct ErlChildGuard {
@@ -726,6 +725,14 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             let keys_w = *tail.get(ret_map.ptr_index() + 1).unwrap();
             let k_tail = read.space_slice(keys_w.0);
             let k_slice = &k_tail[keys_w.ptr_index() + 1..keys_w.ptr_index() + 6];
+            // The echo path may return map keys in any order, so compare the
+            // normalized key set before matching each value by name.
+            let mut keys: Vec<String> = k_slice
+                .iter()
+                .map(|kw| read_atom_str(&atoms, *kw))
+                .collect();
+            keys.sort();
+            assert_eq!(keys, ["bin", "kind", "ref", "sub", "val"]);
             for (idx, kw) in k_slice.iter().enumerate() {
                 let val_w = *tail.get(ret_map.ptr_index() + 2 + idx).unwrap();
                 match read_atom_str(&atoms, *kw).as_str() {
@@ -762,7 +769,9 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         })
         .unwrap();
 
-    // 1B. Multi-message `DIST_HEADER (68)` atom-cache hits (`OutAtomCache` -> C-BEAM & C-BEAM -> `InAtomCache`)!
+    // 1B. Three messages repeating the same atoms: the DIST_HEADER (68) atom-cache
+    // eligibility path in both directions. Payload fidelity is asserted here; the
+    // wire encoding choice itself is not observed by this fixture.
     let cached_atoms = [
         atoms.intern("dist_cache_alpha_key"),
         atoms.intern("dist_cache_beta_key"),
@@ -825,7 +834,9 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             .unwrap();
     }
 
-    // 1C. `> 64 KiB` (`256 KiB` = `4+` fragments) `DFLAG_FRAGMENTS` bidirectional roundtrip with C-BEAM `erl`!
+    // 1C. 256 KiB binary payload roundtrip with C-BEAM `erl`, verified after a real
+    // Minor GC on the receiving actor. The fixture never inspects negotiated flags
+    // or wire frames, so any fragmentation carrying the payload is unobserved.
     let frag_payload: Vec<u8> = (0usize..(256 * 1024))
         .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8)
         .collect();
@@ -850,7 +861,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         Duration::from_millis(2500),
     )
     .await;
-    // Survive a real Minor GC on `actor_a` before verifying the reassembled 256 KiB binary & remote IDs!
+    // Survive a real Minor GC on `actor_a` before verifying the reassembled 256 KiB binary!
     let _ = actor_a
         .exec
         .heap
@@ -926,8 +937,9 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         )
         .expect("monitor ErlTarget");
 
-    // Ask `erl` to terminate `ErlTarget` with `custom_erl_down`.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Ask `erl` to terminate `ErlTarget` with `custom_erl_down`. The monitor request
+    // above and this message share the peer's wire FIFO, so `erl` always processes
+    // the monitor before the target can die; no timing hedge is needed.
     let mut kill_slab = dreamvm_core_heap::etf_wire::DetachedEtfSlab::new();
     let pid_idx = kill_slab.words.len();
     kill_slab.words.push(RawWord(
@@ -1053,7 +1065,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         })
         .unwrap();
 
-    // Stop `erl` cleanly and tear down.
+    // Ask `erl` to exit; the `ErlChildGuard` enforces child teardown either way.
     let _ = rt.node().reg_send_detached(
         &otp_node_name,
         pid_a,

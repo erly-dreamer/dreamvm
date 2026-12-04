@@ -22,10 +22,11 @@ use libfuzzer_sys::fuzz_target;
 //   erts/emulator/beam/external.h         -- ETF tag bytes
 fuzz_target!(|data: &[u8]| {
     // Construct a minimal post-handshake Connection using the public
-    // `establish` constructor. Use the default (empty) DFlags so the
-    // pass-through ('p') framing path is active; no atom-cache, no fragments.
-    // This exercises the core decode path that handles well-formed and
-    // malformed frames from any OTP-speaking peer.
+    // `establish` constructor. `DFlags::default()` advertises the modern
+    // capability set (atom-cache and fragment support included), while the
+    // parser accepts every frame class (`'p'`, `'D'`, `'E'`/`'F'`) based on
+    // each frame's leading byte. This exercises the core decode path that
+    // handles well-formed and malformed frames from any OTP-speaking peer.
     let mut conn = Connection::establish(DFlags::default(), 1, 1);
     let _ = conn.feed_bytes(data);
 });

@@ -2,7 +2,7 @@
 //! 1. 128-vnode `(NodeName, creation)` ring & same-name restart cache invalidation,
 //! 2. 1-RTT Arbiter failover residence probe adoption vs fenced fresh activation,
 //! 3. `PartitionPolicy::Consistency` majority quorum + `lease_ttl` read/write fencing,
-//! 4. `PartitionPolicy::Availability` minority branch writes + partition-heal `merge`,
+//! 4. `PartitionPolicy::Availability` minority branch writes leave the majority snapshot alone,
 //! 5. `{grain_passivated, ...}` vs `{grain_moved, ...}` hints & live handoff in chunks of
 //!    at most `MAX_TELEPORT_CHUNK_BYTES`, keeping `ForwardingBuffer` -> `HandoffFlushed`
 //!    causal FIFO ordering.

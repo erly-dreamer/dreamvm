@@ -31,7 +31,10 @@ fn make_bypass_node(name: &str, dist_port: u16) -> CoreDreamNode {
         atoms.intern("killed"),
         atoms.intern("noproc"),
     );
-    // Point EPMD at an unused port (1) to prove EPMD is never contacted.
+    // EPMD points at loopback port 1, which this test neither binds nor probes.
+    // What is asserted: with a fixed `erl_dist_port`, `listen` and `connect_node`
+    // complete a working handshake without any reachable EPMD registration or
+    // lookup. The endpoint itself is unobserved.
     CoreDreamNode::start(
         nn(name),
         COOKIE,
