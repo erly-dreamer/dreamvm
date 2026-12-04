@@ -1,4 +1,4 @@
-# relup_fixtures.toml -- ETF fixture corpus for erly-release
+# relup_fixtures.toml: ETF fixture corpus for erly-release
 #
 # Committed static capture. The historical `gen-relup-fixtures` generator
 # is no longer present in this tree; to re-capture, consult the source
