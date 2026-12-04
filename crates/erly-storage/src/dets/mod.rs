@@ -16,9 +16,12 @@
 //!     b[off..off + 4].copy_from_slice(&v.to_be_bytes());
 //! }
 //!
-//! // Smallest valid v9 file: a 312-byte header with next = 0 (no
-//! // allocated slots or objects), the segment-array region, and a 4-byte
-//! // trailer. Real files come from dets:open_file/2 or mnesia.
+//! // A synthetic minimal header: a 312-byte header with m = next = 0
+//! // (no allocated slots or objects), a zeroed segment-array region,
+//! // and a 4-byte trailer. This is a sequential-scan control -- strict
+//! // parse and iteration accept it, but indexed lookup additionally
+//! // needs the real hash geometry (m / next / n) of a file written by
+//! // dets:open_file/2 or mnesia.
 //! let mut bytes = vec![0u8; 312 + 1024 + 4];
 //! put(&mut bytes, 4, 0x00ab_cdef);   // cookie (DETS magic value)
 //! put(&mut bytes, 8, 1);             // closed_properly = yes

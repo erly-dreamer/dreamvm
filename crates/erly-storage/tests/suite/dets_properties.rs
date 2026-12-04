@@ -1,9 +1,10 @@
-//! Property tests for `erly-dets`.
+//! Property tests for `erly_storage::dets`.
 //!
-//! The bar is panic-freedom: arbitrary bytes in, either an `Err`
-//! out or a `DetsFile` whose `objects()` iterator terminates with
-//! a bounded sequence of `Result` items, none of which panic. This
-//! is the trust-model invariant for a format crate.
+//! The bar is panic-freedom over bounded samples: arbitrary bytes in,
+//! either an `Err` out or a `DetsFile` whose `objects()` iterator is
+//! consumed up to a generous `take()` cap with no panic along the way.
+//! The cap bounds each sample; complete-iteration behaviour over real
+//! files is covered by the committed fixtures and the oracle test.
 
 use erly_storage::dets::{parse, parse_permissive};
 use proptest::prelude::*;
@@ -15,15 +16,17 @@ proptest! {
     })]
 
     /// Strict `parse` over arbitrary bytes never panics; either
-    /// returns `Err` or a `DetsFile` whose iterator terminates
+    /// returns `Err` or a `DetsFile` whose iterator is sampled
     /// without panic. The 4096-byte cap is large enough to span the
     /// 312-byte header plus the 1024-byte segment-array pointer
     /// region, so some inputs reach segment-table lookups (rather
     /// than tripping `HeaderTruncated` immediately).
     #[test]
     fn parse_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
-        // Cap iteration to a generous upper bound to keep the
-        // test fast; any well-formed parse will terminate sooner.
+        // Sampling bound only: consume at most the first 10_000 items
+        // of the iterator to keep the test fast. Nothing here requires
+        // a generated sample to be admitted as a DETS file; successful
+        // admission is exercised by the committed fixtures.
         if let Ok(file) = parse(&bytes) {
             let _ = file.objects().take(10_000).count();
         }
@@ -38,10 +41,13 @@ proptest! {
         }
     }
 
-    /// A 312-byte slice that begins with the magic cookie at the
-    /// right offset still terminates iteration without panic. This
-    /// covers the path where the header looks plausible and the
-    /// iterator follows pointers; pointer bounds-checks must hold.
+    /// A 312-byte slice that begins with the magic cookie and other
+    /// plausible header fields still parses and iterates without
+    /// panic. This is a header-admission witness: the generated
+    /// headers leave m = next = 0, so the iterator's slot bound is
+    /// empty and no pointer traversal runs here. Pointer traversal
+    /// under real hash geometry is covered by the committed fixtures
+    /// (`dets_lookup.rs`, `dets_oracle.rs`).
     #[test]
     fn cookie_plus_random_tail_never_panics(
         tail in proptest::collection::vec(any::<u8>(), 0..2048),

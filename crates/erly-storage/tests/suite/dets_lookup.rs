@@ -45,6 +45,12 @@ fn slot_pointer_offset(bytes: &[u8], slot: u32) -> usize {
 }
 
 fn target_slot(file: &DetsFile<'_>, key: &Term) -> u32 {
+    // Mirrors the production slot arithmetic (`dets/file.rs::lookup_slot`)
+    // so tests can target the collection a key lands in. This helper is
+    // a test-local address calculator, not a check of the formula: the
+    // formula itself is witnessed independently by the OTP-produced
+    // oracle fixtures, whose hits and misses were placed by real OTP
+    // hashing.
     let header = file.header();
     let hash = match header.hash_method {
         HashMethod::Phash2 => u64::from(portable_hash::phash2(key).expect("portable phash2 key")),
@@ -186,7 +192,10 @@ fn bag_lookup_single_object_key() {
 }
 
 /// duplicate_bag keeps duplicate objects; lookup returns them all,
-/// duplicates included, in slot order.
+/// duplicates included, in iteration order. The fixture's three copies
+/// are structurally identical, so this test witnesses multiplicity --
+/// reordering the results cannot change the predicate. Ordering with
+/// distinguishable entries is covered by the bag test above.
 #[test]
 fn duplicate_bag_lookup_keeps_duplicates() {
     let bytes = fs::read(fixture_path("duplicate-bag-typical.dets")).expect("read fixture");
@@ -250,6 +259,16 @@ fn indexed_lookup_supports_compound_and_identity_keys() {
             let hits = dets.lookup(&key).expect("indexed lookup");
             assert_eq!(hits.len(), 1, "{fixture}: {marker}");
             assert_eq!(hits[0].key(), &key, "{fixture}: {marker}");
+            // The returned object is exactly the object full iteration
+            // yields for that key -- lookup returns whole stored
+            // objects, not key-only projections.
+            let expected = dets
+                .objects()
+                .map(Result::unwrap)
+                .find(|object| object.key() == &key)
+                .expect("{fixture}: object present in full iteration")
+                .into_object();
+            assert_eq!(hits[0].object(), &expected, "{fixture}: {marker}");
         }
         assert!(
             dets.lookup(&atom("absent"))
@@ -284,6 +303,14 @@ fn indexed_lookup_falls_back_for_native_records() {
         let hits = dets.lookup(&key).expect("exact native-record fallback");
         assert_eq!(hits.len(), 1, "{fixture}");
         assert_eq!(hits[0].key(), &key, "{fixture}");
+        // The fallback scan returns the same full object iteration yields.
+        let expected = dets
+            .objects()
+            .map(Result::unwrap)
+            .find(|object| object.key() == &key)
+            .expect("{fixture}: native-record object present")
+            .into_object();
+        assert_eq!(hits[0].object(), &expected, "{fixture}");
     }
 }
 

@@ -9,8 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 /// A v9 header is 312 bytes; we set every field to the smallest
-/// valid value and then point the trailer at EOF so the parsed
-/// file would be considered valid in every other respect. Tests
+/// parse-accepted value and then point the trailer at EOF, so the
+/// parsed file passes the header, trailer, and digest checks. Tests
 /// then mutate one field at a time to exercise specific errors.
 fn minimal_header() -> Vec<u8> {
     let mut h = vec![0u8; 312];
@@ -27,18 +27,20 @@ fn minimal_header() -> Vec<u8> {
     put_u32(&mut h, 12, 1);
     // version = 9.
     put_u32(&mut h, 16, 9);
-    // next = 0 -- no allocated slots, iterator yields nothing.
+    // m = 0 (hash geometry is not exercised by these error tests).
     put_u32(&mut h, 20, 0);
     // keypos = 1.
     put_u32(&mut h, 28, 1);
     // hash_method = 1 (phash2).
     put_u32(&mut h, 48, 1);
+    // next (offset 24) stays 0: zero allocated slots, so the object
+    // iterator yields nothing.
     // fl_base = 0 (use default BASE).
 
     // Append 1024 bytes for SegmentArray Pointers (HEADEND=312, SEGARRSZ*4=1024)
     // so the slice is at least 312+1024 = 1336 bytes; values are zero, meaning
     // every part is unallocated, which is fine when next=0.
-    h.extend(vec![0u8; 1024]);
+    h.resize(h.len() + 1024, 0);
 
     // Trailer: file_size = total_len - fl_base. fl_base is 0 here.
     let total_len = (h.len() + 4) as u32;
@@ -160,7 +162,17 @@ fn trailer_mismatch_when_strict() {
     // Stomp the trailer to a wrong value.
     bytes[total - 4..].copy_from_slice(&999u32.to_be_bytes());
     let err = parse(&bytes).unwrap_err();
-    assert!(matches!(err, DetsError::TrailerMismatch { .. }));
+    // The diagnostic fields name the disagreement exactly: declared
+    // trailer 999, observed end-of-file, and the fl_base the trailer
+    // is measured against (0 here).
+    assert!(matches!(
+        err,
+        DetsError::TrailerMismatch {
+            trailer: 999,
+            eof,
+            fl_base: 0,
+        } if eof == total as u64
+    ));
 }
 
 #[test]
@@ -180,9 +192,11 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 /// Real-fixture test: load each committed v9(c) fixture and assert that
-/// `verify_header_md5()` returns `Ok(())`. These fixtures were produced by
-/// the OTP toolchain pinned in `mise.toml` and are confirmed v9(c) (non-zero
-/// MD5 at offset 168). This exercises the actual recompute path.
+/// `verify_header_md5()` returns `Ok(())`. The fixtures are committed
+/// artifacts captured from real OTP dets files (see the oracle header in
+/// `tests/fixtures/dets/dets_oracle.toml` for provenance) and are
+/// v9(c) -- each carries a non-zero MD5 at offset 168, asserted below so
+/// the test genuinely exercises the recompute-and-compare path.
 #[test]
 fn verify_header_md5_real_fixtures_ok() {
     for name in &[
@@ -193,6 +207,11 @@ fn verify_header_md5_real_fixtures_ok() {
     ] {
         let bytes = fs::read(fixture_path(name)).expect("read fixture");
         let dets = parse(&bytes).expect("parse fixture");
+        assert_ne!(
+            dets.header().md5,
+            [0u8; 16],
+            "{name}: premise -- fixture must store a non-zero v9(c) digest"
+        );
         dets.verify_header_md5()
             .unwrap_or_else(|e| panic!("{name}: expected Ok(()), got {e:?}"));
     }
@@ -220,9 +239,13 @@ fn grown_table_traverses_every_allocated_slot() {
     assert_eq!(objects.len(), dets.header().no_objects as usize);
 }
 
-/// v9(a)/v9(b) short-circuit: a header with all-zero MD5 must return
-/// `Ok(())` without attempting to compute or compare anything. We use the
-/// `minimal_header()` helper which leaves the MD5 field zeroed.
+/// v9(a)/v9(b) acceptance: a header with an all-zero MD5 field must be
+/// accepted by `verify_header_md5()` with `Ok(())`. The zero-digest
+/// short-circuit itself lives in the implementation
+/// (`dets/file.rs::verify_header_md5`, mirroring OTP's `has_md5 = false`
+/// gate); this test witnesses the observable acceptance of such files.
+/// We use the `minimal_header()` helper, which leaves the MD5 field
+/// zeroed.
 #[test]
 fn verify_header_md5_all_zero_is_noop() {
     let bytes = minimal_header();
@@ -248,9 +271,11 @@ fn verify_header_md5_detects_corruption() {
     let original = bytes[20];
     bytes[20] = original.wrapping_add(1);
 
-    // Use parse_permissive: the MD5 field itself is untouched but the digest
-    // won't match. The trailer is still valid so strict parse would also work,
-    // but permissive is explicit about bypassing any other condition.
+    // Use parse_permissive so the corrupted bytes reach the explicit
+    // `verify_header_md5()` observation below. The trailer here is
+    // still valid, but strict `parse` would reject the file at its own
+    // header-digest check (it verifies the MD5 too), so permissive is
+    // the only path that surfaces the mismatch through this API.
     let dets = parse_permissive(&bytes).expect("parse with corruption");
     let err = dets
         .verify_header_md5()
@@ -263,7 +288,7 @@ fn verify_header_md5_detects_corruption() {
     }
 }
 
-// --- parse() mandatory MD5 validation tests (Fix F-0001) --------------------
+// --- parse() mandatory MD5 validation tests ---------------------------------
 
 /// Strict parse must reject a v9(c) file whose MD5 digest region has been
 /// corrupted (OTP dets_v9.erl::check_file_header/2 lines 532-534). Flipping
