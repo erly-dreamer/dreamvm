@@ -103,9 +103,7 @@ fn load_oracle() -> Vec<Entry> {
         EXPECTED_SCENARIOS,
         "oracle scenario roster drifted from the pinned capture"
     );
-    // Every row's metadata must parse with the archived producer's grammar,
-    // including rows whose dispatch route does not otherwise consult it
-    // (the check_childspecs rows carry no children and no setup ops).
+    // Every row's metadata must parse with the archived producer's grammar.
     for entry in &parsed.entry {
         parse_children(&entry.children);
         parse_setup_ops(&entry.setup_ops);
@@ -131,7 +129,9 @@ fn decode_reply(entry: &Entry) -> Term {
 
 /// Parse a `name:type;...` children string into an ordered vec of
 /// `(name, type_str)` pairs, matching the archived producer's grammar:
-/// each spec must split into exactly the two fields.
+/// each spec must split into exactly the two fields and declare one of
+/// OTP's two child types (`supervisor.erl` `validChildType` rejects any
+/// other spelling when the spec is checked).
 fn parse_children(children: &str) -> Vec<(&str, &str)> {
     if children.is_empty() {
         return vec![];
@@ -148,6 +148,10 @@ fn parse_children(children: &str) -> Vec<(&str, &str)> {
             assert!(
                 parts.next().is_none(),
                 "child spec must be name:type, got {spec:?}"
+            );
+            assert!(
+                matches!(typ, "worker" | "supervisor"),
+                "child type {typ:?} is not worker or supervisor: {spec:?}"
             );
             (name, typ)
         })
@@ -262,16 +266,12 @@ fn assert_which_children(entry: &Entry, reply: Term) {
             )
         });
 
-        // Verify type matches the declared type. The captured fixture
-        // domain is exactly the two OTP child types; anything else is
-        // fixture drift, not a worker.
-        let expected_type = match *type_str {
-            "supervisor" => ChildType::Supervisor,
-            "worker" => ChildType::Worker,
-            other => panic!(
-                "{}: unsupported declared child type {other:?}",
-                entry.description
-            ),
+        // Verify type matches the declared type. `parse_children` has
+        // already validated the spelling against OTP's two child types.
+        let expected_type = if *type_str == "supervisor" {
+            ChildType::Supervisor
+        } else {
+            ChildType::Worker
         };
         assert_eq!(
             child_info.child_type, expected_type,
@@ -347,16 +347,32 @@ fn expected_active_count(
         .count() as u64
 }
 
+/// Appending a repeated termination and an unknown target to the captured
+/// terminated-worker row must not change the expected count: the repeated
+/// target stays one retained spec and the unknown target is not a declared
+/// child. This drives `assert_count_children` end to end on the captured
+/// reply, so the count model itself is under test.
 #[test]
-fn active_count_ignores_unknown_and_repeated_targets() {
-    let children = [("worker_c", "worker"), ("worker_d", "worker")];
-    // One unknown target plus one repeated target: only worker_c's
-    // termination removes a running child.
-    let terminated: std::collections::HashSet<&str> =
-        ["missing", "worker_c", "worker_c"].into_iter().collect();
-    assert_eq!(expected_active_count(&children, &terminated), 1);
-    // An empty terminated set leaves every declared child active.
-    assert_eq!(expected_active_count(&children, &Default::default()), 2);
+fn count_children_count_model_ignores_repeated_and_unknown_targets() {
+    let entries = load_oracle();
+    let base = entries
+        .iter()
+        .find(|entry| entry.description == "count_children worker terminated")
+        .expect("captured terminated-worker row");
+    let mutated = Entry {
+        description: base.description.clone(),
+        strategy: base.strategy.clone(),
+        children: base.children.clone(),
+        setup_ops: format!(
+            "{};terminate_child:worker_d;terminate_child:missing",
+            base.setup_ops
+        ),
+        bif: base.bif.clone(),
+        call_args: base.call_args.clone(),
+        reply_hex: base.reply_hex.clone(),
+    };
+    let reply = decode_reply(&mutated);
+    assert_count_children(&mutated, reply);
 }
 
 fn assert_count_children(entry: &Entry, reply: Term) {
