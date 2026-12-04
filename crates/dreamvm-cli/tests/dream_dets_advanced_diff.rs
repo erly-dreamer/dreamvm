@@ -314,6 +314,67 @@ fn run_driver(
 /// part-way cannot pass the sanity gate on a truncated transcript.
 const PROBE_LINES: usize = 55;
 
+/// The driver's verdict tags in print order, so a renamed, reordered, or
+/// dropped probe fails the gate even though two engines running the same
+/// edited driver would still emit equal rows.
+const PROBE_TAGS: [&str; PROBE_LINES] = [
+    "set_dup_key",
+    "bag_dup_obj",
+    "dbag_dup_obj",
+    "insert_new_fresh",
+    "insert_new_dup",
+    "insert_new_val",
+    "insert_new_list",
+    "insert_new_list_conflict",
+    "insert_new_after_conflict",
+    "uc_incr",
+    "uc_val",
+    "uc_tuple",
+    "uc_missing",
+    "select_mappat",
+    "select_mappat_guard",
+    "select_delete_n",
+    "select_delete_rest",
+    "select_delete_map",
+    "select_delete_map_rest",
+    "select_drain_all",
+    "match_drain_all",
+    "match_object_3_batch",
+    "info_type",
+    "info_keypos",
+    "info_size",
+    "info_no_keys",
+    "info_no_objects",
+    "info_no_slots_triple",
+    "info_filename_is_list",
+    "info_file_size_int",
+    "info_safe_fixed",
+    "info_memory_eq_file_size",
+    "info_access",
+    "info_auto_save",
+    "info_owner_is_pid",
+    "info_auto_save_ms",
+    "info_auto_save_inf",
+    "keypos_lookup",
+    "keypos_first_next",
+    "foldl_sum",
+    "foldr_sum",
+    "to_ets",
+    "from_ets",
+    "traverse_break",
+    "open_file_1_roundtrip",
+    "reopen_lookup",
+    "reopen_size",
+    "reopen_type",
+    "reopen_all",
+    "err_bad_type",
+    "err_bad_keypos",
+    "err_insert_unopened",
+    "err_lookup_unopened",
+    "err_insert_empty_tuple",
+    "err_insert_not_tuple",
+];
+
 #[test]
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_advanced_matches_otp() {
@@ -341,6 +402,15 @@ fn dream_dets_advanced_matches_otp() {
         "sanity: pinned OTP dets driver emitted {} lines (want {PROBE_LINES}); \
          the driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
+        otp_lines.join("\n")
+    );
+    let tags: Vec<&str> = otp_lines
+        .iter()
+        .map(|line| line.split_once('|').expect("result line").0)
+        .collect();
+    assert_eq!(
+        tags, PROBE_TAGS,
+        "pinned OTP dets driver tag inventory drifted:\n{}",
         otp_lines.join("\n")
     );
 

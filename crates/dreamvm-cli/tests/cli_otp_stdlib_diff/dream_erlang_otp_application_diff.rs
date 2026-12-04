@@ -176,6 +176,44 @@ const PINNED: &[&str] = &[
     "RES:config_erased=erased",
 ];
 
+/// The gizmo driver's `RES:` keys in emit order, so a dropped, renamed, or
+/// reordered observation fails the lane even though two engines running the
+/// same edited driver would still emit equal transcripts.
+const EMIT_TAGS: [&str; 32] = [
+    "app_started",
+    "env_greeting",
+    "env_max_widgets",
+    "env_flags",
+    "env_default",
+    "config_greeting",
+    "config_max",
+    "widget_a",
+    "widget_b",
+    "widget_c",
+    "widget_count",
+    "metric_widgets",
+    "ets_widget_b",
+    "event_tally",
+    "statem_initial",
+    "statem_activate",
+    "statem_active",
+    "statem_quiesce",
+    "statem_final",
+    "server_restarted",
+    "statem_survived",
+    "server_count_after_restart",
+    "worker_gens_initial",
+    "rest_for_one_alpha_bumped",
+    "rest_for_one_beta_bumped",
+    "rest_for_one_beta_new_pid",
+    "crash_beta_alpha_steady",
+    "crash_beta_beta_bumped",
+    "alpha_pid_steady",
+    "app_stop",
+    "app_unloaded",
+    "config_erased",
+];
+
 /// The whole gizmo OTP application, booted single-node, must behave identically
 /// on DREAM and OTP-29: same env, same gen_* results, same restart shapes for
 /// both one_for_one and rest_for_one, same clean shutdown.
@@ -202,6 +240,18 @@ fn dream_gizmo_otp_application_matches_otp() {
             otp.report()
         );
     }
+    let otp_tags: Vec<&str> = otp_lines
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix("RES:")
+                .map(|rest| rest.split('=').next().expect("RES key"))
+        })
+        .collect();
+    assert_eq!(
+        otp_tags, EMIT_TAGS,
+        "the gizmo driver's emitted tag inventory drifted:\n{}",
+        otp.report()
+    );
 
     assert_eq!(
         dream_lines,
@@ -215,7 +265,10 @@ fn dream_gizmo_otp_application_matches_otp() {
     );
     assert_eq!(
         dream.code, otp.code,
-        "exit code diverged: dream={} otp={}",
-        dream.code, otp.code
+        "exit code diverged: dream={} otp={}\n=== DREAM ===\n{}\n=== OTP ===\n{}",
+        dream.code,
+        otp.code,
+        dream.report(),
+        otp.report()
     );
 }
