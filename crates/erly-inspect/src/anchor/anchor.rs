@@ -737,6 +737,9 @@ mod tests {
             .saturating_add(Duration::from_secs(1));
 
         assert_eq!(min_cleanup_timeout(u32::MAX as usize), capped);
+        // `u32::MAX + 1` is not representable in a 32-bit usize; only a
+        // 64-bit target can express a count above the u32 scale.
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(min_cleanup_timeout((u32::MAX as usize) + 1), capped);
         assert_eq!(min_cleanup_timeout(usize::MAX), capped);
     }

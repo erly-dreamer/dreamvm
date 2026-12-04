@@ -187,7 +187,10 @@ impl<A: Adapter> GlobalClient<A> {
     /// reachable in practice; a contested lock instead surfaces as
     /// [`GlobalClientError::RpcTimeout`] once the client's per-call
     /// timeout elapses. Size [`set_rpc_timeout`](Self::set_rpc_timeout)
-    /// accordingly before calling this.
+    /// accordingly before calling this. That deadline bounds only the
+    /// local reply wait: a worker already admitted by the peer's `rex`
+    /// keeps retrying on the peer and may still acquire the lock after
+    /// this call has returned an error.
     ///
     /// # Lock custody is worker-scoped
     ///
@@ -246,7 +249,13 @@ impl<A: Adapter> GlobalClient<A> {
     /// Call `global:del_lock(Id)` (arity 1: `Nodes` defaults to
     /// `[node() | nodes()]` on the peer).
     ///
-    /// Always returns `Ok(())` on the `true` reply.
+    /// Always returns `Ok(())` on the `true` reply. That reply acknowledges
+    /// call completion only: OTP's `del_lock` returns `true`
+    /// unconditionally (`global.erl::del_lock/2` discards the multi-call
+    /// results) and the peer's `global` server removes only the calling
+    /// worker's participation, so it says nothing about a lock held by a
+    /// different holder. Delete from the same peer owner that acquired the
+    /// lock when release must be established.
     ///
     /// Reference: `lib/kernel/src/global.erl::del_lock/1` spec,
     /// lines 652-653.
