@@ -474,8 +474,8 @@ fn exception_throw_fixture_analysis_runs_without_panic() {
     // the erlang:trace_pattern({F, 0}, [{exception_trace}]) match spec.
     //
     // OTP's fprof.erl:2345-2350 throws {incorrect_trace_data} on the plain
-    // call records -- they are structural errors.  After Fix 2 our crate
-    // rejects them with FrameShape.  We use iter_events() (streaming) to
+    // call records: they are structural errors. Our crate rejects them
+    // with FrameShape.  We use iter_events() (streaming) to
     // collect the records we CAN decode and skip the structural errors.
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/fprof/exception-throw/fprof.trace");
@@ -530,7 +530,7 @@ fn trace_call_multilevel_catchall_with_unknown_cp_pins_catchall_outcome() {
     // That second decrement is counter-neutral in every reachable
     // sequence: init_log runs once per call (fprof.erl:3004-3005), a
     // spawned process starts with init_cnt=2, and building a multi-level
-    // stack takes at least two calls -- so by the time the catch-all
+    // stack takes at least two calls, so by the time the catch-all
     // arm can run, the budget is already at 0 and the guard `*n > 0`
     // makes the second decrement (and any hypothetical omission of it)
     // unobservable. This test therefore pins the arm's observable stack
@@ -616,8 +616,9 @@ fn trace_in_double_suspend_pops_only_outer_level() {
     // A subsequent In should pop ONLY the outer suspend, leaving:
     //   [[Suspend,T1],[w:r,T0]]  -- inner suspend remains
     //
-    // Before Fix 7, trace_in called trace_return_to which popped both
-    // suspend levels (wrong). After Fix 7, it pops only the outer one.
+    // trace_in must pop only the outer suspend level; popping both
+    // suspend levels (trace_return_to on the whole stack) would leave
+    // the inner suspend unaccounted for.
     //
     // The observable: after In, the next Out must push ANOTHER suspend
     // (we have one suspend remaining). Then a real In can pop it.

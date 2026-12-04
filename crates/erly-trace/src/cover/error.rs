@@ -65,8 +65,9 @@ pub enum CoverError {
     /// alongside the `{file, ...}` and `{#bump{...}, Count}` shapes,
     /// backed by `COLLECTION_CLAUSE_TABLE`. OTP 27 removed both the
     /// write and the matching `cover:import/1` case; OTP 27+
-    /// `cover:import/1` itself crashes with `function_clause` on
-    /// OTP 26 files. This parser matches OTP's upstream
+    /// `cover:import/1` itself crashes with `case_clause` on
+    /// OTP 26 files (`do_import_to_table/4` has no arm for the
+    /// legacy shape). This parser matches OTP's upstream
     /// breaking-change decision and surfaces this typed error
     /// rather than parsing the legacy shape.
     ///

@@ -261,23 +261,49 @@ impl std::iter::FusedIterator for EventStream<'_> {}
 // Resync scanner (ADR 0020)
 // ---------------------------------------------------------------------------
 
-/// Scan forward from `scan_start` for the next plausible frame header.
-///
-/// A candidate is accepted when all of the following hold:
+/// Plausibility test for a slice starting at a prospective Op==0 term
+/// header: nonzero body length at most `MAX_FRAME_SIZE` whose body
+/// fits the input, followed by the ETF version prefix byte. Requires
+/// at least 6 bytes so the version byte is in bounds.
+fn plausible_term_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 || bytes[0] != 0x00 {
+        return false;
+    }
+    let size = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    size > 0 && size <= MAX_FRAME_SIZE && size as usize + 5 <= bytes.len() && bytes[5] == 0x83
+}
+
+/// Candidate test for a slice starting at a prospective frame header
+/// of either op. Used to judge whether the bytes after an over-cap
+/// drop-count header look like a plausible frame boundary. Op `0x01`
+/// needs only the 5-byte header.
+fn plausible_frame_start(bytes: &[u8]) -> bool {
+    bytes.len() >= 5 && (bytes[0] == 0x01 || plausible_term_header(bytes))
+}
+
+/// Scan forward from `scan_start` for the next plausible frame
+/// header. A candidate is accepted when all of the following hold:
 ///
 /// 1. The byte at `p` is `0x00` or `0x01`.
 /// 2. For Op `0x00`, the four bytes at `p+1..p+5` decode as a
 ///    big-endian `u32` body length at most `MAX_FRAME_SIZE` (16 MiB).
 ///    For Op `0x01` the word is a drop *count*, not a length, and any
-///    `u32` is accepted -- the main scanner accepts every drop count
-///    (`Frame::Drop`), so the recovery heuristic must not be stricter
-///    than the path it resumes into.
+///    `u32` is accepted, because the main scanner accepts every drop
+///    count (`Frame::Drop`) and the recovery heuristic must not be
+///    stricter than the path it resumes into.
 /// 3. For Op `0x00`: the declared body fits within the remaining bytes
 ///    (`p + 5 + size <= input.len()`).
 /// 4. For Op `0x00`: the byte at `p + 5` is `0x83` (ETF version
 ///    prefix). This one-byte probe eliminates the majority of
 ///    false-positive frame starts mid-payload without a full ETF
 ///    decode attempt.
+/// 5. For Op `0x01` with an over-cap count: no plausible term header
+///    may start inside the candidate's own 5-byte span (a real frame
+///    header there outranks the junk drop candidate that overlaps
+///    it), and the header must end the input or be followed by a
+///    plausible frame boundary. Both extra checks reject the common
+///    stray-`0x01`-with-huge-tail-word false candidate that would
+///    otherwise swallow the following real frame.
 ///
 /// Returns `Some((candidate_pos, StreamItem::Corruption { bytes_skipped, cause }))`
 /// on success, or `None` if no candidate was found before end-of-input.
@@ -287,29 +313,6 @@ impl std::iter::FusedIterator for EventStream<'_> {}
 /// trace-event tuples are small (a few hundred bytes at most). If a
 /// genuine frame exceeds 16 MiB in a future OTP release, raise
 /// `MAX_FRAME_SIZE` without changing the API.
-/// The resync candidate test applied to a slice that starts at a
-/// prospective frame header. Used to judge whether the bytes after an
-/// over-cap drop-count header look like a plausible frame boundary.
-/// Op `0x00` applies the same checks as the main candidate rule
-/// (nonzero capped body length that fits the input, ETF version
-/// prefix); Op `0x01` needs only the 5-byte header.
-fn plausible_frame_start(bytes: &[u8]) -> bool {
-    if bytes.len() < 5 {
-        return false;
-    }
-    match bytes[0] {
-        0x01 => true,
-        0x00 => {
-            let size = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-            size > 0
-                && size <= MAX_FRAME_SIZE
-                && size as usize + 5 <= bytes.len()
-                && bytes[5] == 0x83
-        }
-        _ => false,
-    }
-}
-
 fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usize, StreamItem<E>)> {
     let mut p = scan_start;
     while p + 5 <= bytes.len() {
@@ -336,11 +339,16 @@ fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usiz
             // Over-cap drop count: any count is valid in a well-formed
             // file, but mid-corruption a stray `0x01` with a huge tail
             // word is a common false candidate that would swallow the
-            // start of the following real frame. Accept it only when
-            // the header ends the input or the bytes after it look
-            // like a plausible frame boundary.
+            // start of the following real frame. Prefer a plausible
+            // term header that starts inside the candidate's own span,
+            // and otherwise accept only when the header ends the
+            // input or a plausible frame boundary follows.
+            let overlaps_term_header =
+                ((p + 1)..(p + 5)).any(|q| plausible_term_header(&bytes[q..]));
             let after = p + 5;
-            if after == bytes.len() || plausible_frame_start(&bytes[after..]) {
+            if !overlaps_term_header
+                && (after == bytes.len() || plausible_frame_start(&bytes[after..]))
+            {
                 let bytes_skipped = p - scan_start;
                 return Some((
                     p,

@@ -590,6 +590,36 @@ fn trace_ts_exit(timestamp: i32) -> Vec<u8> {
     trace_frame(&term)
 }
 
+fn trace_ts_strict_monotonic_exit(monotonic: i32, unique: i32) -> Vec<u8> {
+    let term = Term::Tuple(vec![
+        small_atom("trace_ts"),
+        Term::Pid(make_pid()),
+        small_atom("exit"),
+        small_atom("normal"),
+        Term::Tuple(vec![Term::Integer(monotonic), Term::Integer(unique)]),
+    ]);
+    trace_frame(&term)
+}
+
+/// Summarize a merged stream as `(node, kind, value)` triples so the
+/// ordering assertions can pin each published head.
+fn merged_order(events: &[NodeTraceEvent]) -> Vec<(&str, &'static str, i128)> {
+    events
+        .iter()
+        .map(|event| match &event.event {
+            TraceEvent::Trace(m) => match &m.timestamp {
+                Some(Timestamp::Monotonic(t)) => (event.node.as_str(), "mono", i128::from(*t)),
+                Some(Timestamp::StrictMonotonic { monotonic, .. }) => {
+                    (event.node.as_str(), "strict", i128::from(*monotonic))
+                }
+                ref other => panic!("expected monotonic timestamp, got {other:?}"),
+            },
+            TraceEvent::Drop(n) => (event.node.as_str(), "drop", i128::from(*n)),
+            ref other => panic!("unexpected event {other:?}"),
+        })
+        .collect()
+}
+
 #[test]
 fn read_merged_orders_events_across_nodes_by_timestamp() {
     // The lexically earlier sidecar is collected first; giving IT the
@@ -692,31 +722,93 @@ fn read_merged_prefers_the_advanced_file_on_timestamp_ties() {
 
     let session = erly_trace::ttb::open(tmp.path()).expect("opens");
     let merged = session.read_merged().expect("read merged");
-    let order: Vec<(&str, i64)> = merged
-        .iter()
-        .map(|event| {
-            let ts = match &event.event {
-                TraceEvent::Trace(m) => match m.timestamp {
-                    Some(Timestamp::Monotonic(t)) => t,
-                    ref other => panic!("expected monotonic timestamp, got {other:?}"),
-                },
-                ref other => panic!("expected trace event, got {other:?}"),
-            };
-            (event.node.as_str(), ts)
-        })
-        .collect();
     assert_eq!(
-        order,
-        [("b_mod@host", 10), ("b_mod@host", 20), ("a_mod@host", 20)],
+        merged_order(&merged),
+        [
+            ("b_mod@host", "mono", 10),
+            ("b_mod@host", "mono", 20),
+            ("a_mod@host", "mono", 20),
+        ],
         "tie must prefer the file that was just advanced"
     );
 }
 
 #[test]
+fn read_merged_three_file_ties_keep_the_pending_publish_order() {
+    // With files A = [2], B = [1], and C = [0, 2]: C0 publishes, C is
+    // advanced to the front; B1 publishes and B ends; the tie between
+    // C2 and A2 must still resolve to C2 (C was advanced more
+    // recently than A, and B ending must not reset the pending
+    // order). Expected: C0, B1, C2, A2 (OTP ttb.erl collector).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair_with_trace(
+        tmp.path(),
+        "a_mod@host-log",
+        "a_mod@host",
+        &trace_ts_exit(20),
+    );
+    write_node_pair_with_trace(
+        tmp.path(),
+        "b_mod@host-log",
+        "b_mod@host",
+        &trace_ts_exit(10),
+    );
+    write_node_pair_with_trace(
+        tmp.path(),
+        "c_mod@host-log",
+        "c_mod@host",
+        &[trace_ts_exit(0), trace_ts_exit(20)].concat(),
+    );
+
+    let session = erly_trace::ttb::open(tmp.path()).expect("opens");
+    let merged = session.read_merged().expect("read merged");
+    assert_eq!(
+        merged_order(&merged),
+        [
+            ("c_mod@host", "mono", 0),
+            ("b_mod@host", "mono", 10),
+            ("c_mod@host", "mono", 20),
+            ("a_mod@host", "mono", 20),
+        ],
+        "ties must follow the pending publish order, not file index"
+    );
+}
+
+#[test]
+fn read_merged_orders_a_number_key_before_a_timestamp_tuple() {
+    // Erlang term ordering sorts numbers before tuples, and
+    // ttb:timestamp/1 passes the timestamp term through: a drop
+    // (number 0) publishes before a strict-monotonic {-1, 1} tuple
+    // even though -1 is numerically smaller.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_node_pair_with_trace(
+        tmp.path(),
+        "a_mod@host-log",
+        "a_mod@host",
+        &[0x01, 0, 0, 0, 7],
+    );
+    write_node_pair_with_trace(
+        tmp.path(),
+        "b_mod@host-log",
+        "b_mod@host",
+        &trace_ts_strict_monotonic_exit(-1, 1),
+    );
+
+    let session = erly_trace::ttb::open(tmp.path()).expect("opens");
+    let merged = session.read_merged().expect("read merged");
+    assert_eq!(
+        merged_order(&merged),
+        [("a_mod@host", "drop", 7), ("b_mod@host", "strict", -1)],
+        "the drop's number key must sort before the timestamp tuple"
+    );
+}
+
+#[test]
 fn read_merged_orders_untimestamped_events_by_zero_key_across_files() {
-    // `ttb:timestamp/1` returns 0 for untimestamped events, so a drop
-    // frame (no timestamp) sorts with key 0: a negative monotonic
-    // timestamp in another file publishes first.
+    // `ttb:timestamp/1` returns the number 0 for untimestamped events,
+    // so a drop frame (no timestamp) sorts with key 0: a negative
+    // monotonic timestamp (also a number) in another file publishes
+    // first.
     let tmp = tempfile::tempdir().expect("tempdir");
     write_node_pair_with_trace(
         tmp.path(),
@@ -733,17 +825,10 @@ fn read_merged_orders_untimestamped_events_by_zero_key_across_files() {
 
     let session = erly_trace::ttb::open(tmp.path()).expect("opens");
     let merged = session.read_merged().expect("read merged");
-    let first_is_negative_ts = match &merged[0].event {
-        TraceEvent::Trace(m) => matches!(m.timestamp, Some(Timestamp::Monotonic(-1))),
-        ref other => panic!("expected trace event, got {other:?}"),
-    };
-    assert!(
-        first_is_negative_ts,
-        "monotonic -1 must publish before the key-0 drop; got {merged:?}"
-    );
-    assert!(
-        matches!(&merged[1].event, TraceEvent::Drop(7)),
-        "the drop follows with its zero key; got {merged:?}"
+    assert_eq!(
+        merged_order(&merged),
+        [("b_mod@host", "mono", -1), ("a_mod@host", "drop", 7)],
+        "monotonic -1 must publish before the key-0 drop"
     );
 }
 

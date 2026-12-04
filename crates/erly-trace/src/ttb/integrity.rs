@@ -139,12 +139,12 @@ pub enum IntegrityIssue {
 // ------------------------------------------------------------------
 
 /// Diagnostic walk of a TTB session directory. Returns a structured
-/// report of every per-node and root-level issue without short-circuiting.
-/// OTP autoresume partial-result segments (`ttb_partial_result*`
-/// directories beside the session files, which `ttb:stop/1` moves into
-/// the session and `ttb:format/2` reads like the root) are part of
-/// discovery: their `.ti` sidecars and trace companions are inspected
-/// like root-level files. Only errors on `read_dir()` failure.
+/// report of every per-node and root-level issue without
+/// short-circuiting. OTP autoresume partial-result segments
+/// (`ttb_partial_result*` directories beside the session files, which
+/// `ttb:stop/1` moves into the session and `ttb:format/2` reads like
+/// the root) are part of discovery: their `.ti` sidecars and trace
+/// companions are inspected like root-level files.
 ///
 /// Every path stored in the report (the session root, per-node
 /// sidecar and trace paths, orphans, wrap segments) is absolute:

@@ -368,9 +368,10 @@ fn classify_item_rejects_otp26_clause_data_shape() {
     // where Clauses is a proper list of five-field clause rows
     // `{Module, Function, Arity, Clause, Lines}` (OTP-26
     // cover.erl:1986-1991 and :3018-3026). OTP 27 removed both the
-    // write and the matching import case; OTP 27+
-    // `cover:import/1` itself crashes with function_clause on
-    // these files. erly-cover surfaces a typed error rather than
+    // write and the matching import case; OTP 27+ `cover:import/1`
+    // itself crashes with case_clause on these files
+    // (do_import_to_table/4 has no arm for the legacy shape).
+    // erly-cover surfaces a typed error rather than
     // misclassifying the term as a bump-pair whose count failed
     // integer decode.
     let clauses_list = Term::List {

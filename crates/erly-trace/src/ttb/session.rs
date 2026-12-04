@@ -115,19 +115,22 @@ impl TtbSession {
         pid_info_at(&self.nodes, *location)
     }
 
-    /// Read all events across all nodes, merged by merging the
-    /// per-file heads in timestamp order. Events without a timestamp
-    /// carry key `0` (matching `ttb:format/1`'s `timestamp/1`), so a
-    /// negative monotonic timestamp sorts before them.
+    /// Read all events across all nodes by merging the per-file
+    /// heads. This mirrors `ttb.erl`'s collector
+    /// (`init_collector`/`collector`/`sort`): the pending file heads
+    /// are kept in stable publish order, the smallest head is
+    /// published and only then is that file advanced, and each newly
+    /// advanced head is inserted at the front of the pending list
+    /// (OTP prepends it before the stable keysort), so it wins
+    /// ties against the heads it passes. Each file's recorded
+    /// sequence therefore survives even where its timestamps are not
+    /// monotonic.
     ///
-    /// This is a merge of file heads, mirroring `ttb.erl`'s collector
-    /// (`init_collector`/`collector`/`sort`): the smallest head across
-    /// all files is published and only then is that file advanced, so
-    /// each file's recorded sequence survives even where its
-    /// timestamps are not monotonic. On an exact timestamp tie the
-    /// file that was just advanced wins (OTP prepends the newly
-    /// advanced head before its stable keysort); otherwise the
-    /// earliest file in session order wins.
+    /// Head keys follow Erlang term ordering (see the module-level
+    /// description of `event_timestamp`): untimestamped events and
+    /// plain monotonic integers are numbers, while now-style and
+    /// strict-monotonic timestamps are tuples, and numbers sort
+    /// before tuples.
     pub fn read_merged(&self) -> Result<Vec<NodeTraceEvent>, TtbError> {
         let mut queues: Vec<VecDeque<NodeTraceEvent>> = Vec::with_capacity(self.nodes.len());
         for entry in &self.nodes {
@@ -142,42 +145,24 @@ impl TtbSession {
             queues.push(queue);
         }
 
+        // Pending file heads, in publish order. A file leaves the
+        // list when its events are exhausted, exactly like the
+        // collector's `Rest`.
+        let mut pending: Vec<usize> = (0..queues.len())
+            .filter(|&index| !queues[index].is_empty())
+            .collect();
+
         let mut merged = Vec::new();
-        // The file whose head was published last, per the tie rule
-        // above.
-        let mut last_published: Option<usize> = None;
-        loop {
-            let mut best: Option<(usize, (i128, i128))> = None;
-            for (queue_index, queue) in queues.iter().enumerate() {
-                let Some(next) = queue.front() else {
-                    continue;
-                };
-                let key = event_timestamp(&next.event);
-                let takes_over = match best {
-                    None => true,
-                    Some((best_index, best_key)) => match key.cmp(&best_key) {
-                        std::cmp::Ordering::Less => true,
-                        std::cmp::Ordering::Greater => false,
-                        std::cmp::Ordering::Equal => match last_published {
-                            Some(last) if last == queue_index => true,
-                            Some(last) if last == best_index => false,
-                            _ => queue_index < best_index,
-                        },
-                    },
-                };
-                if takes_over {
-                    best = Some((queue_index, key));
-                }
-            }
-            let Some((queue_index, _)) = best else {
-                break;
-            };
+        while let Some(pos) = smallest_pending_head(&queues, &pending) {
+            let queue_index = pending.remove(pos);
             merged.push(
                 queues[queue_index]
                     .pop_front()
-                    .expect("head was just inspected"),
+                    .expect("pending head was just inspected"),
             );
-            last_published = Some(queue_index);
+            if queues[queue_index].front().is_some() {
+                pending.insert(0, queue_index);
+            }
         }
         Ok(merged)
     }
@@ -247,41 +232,61 @@ fn read_node_events(entry: &NodeEntry) -> Result<Vec<TraceEvent>, TtbError> {
     Ok(out)
 }
 
-/// Extract a sortable timestamp key from a trace event. Returns
-/// `(0, 0)` for events with no timestamp, matching `ttb:timestamp/1`
-/// returning `0` for unstamped events, so a negative monotonic
-/// timestamp sorts before an untimestamped event. The first key
-/// element is signed because `Timestamp::Monotonic` is signed; the
-/// second is a tie-breaker for `StrictMonotonic`'s unique-integer
-/// field.
-fn event_timestamp(ev: &TraceEvent) -> (i128, i128) {
+/// Sortable merge key for a trace event, following the term ordering
+/// `ttb.erl`'s collector sorts by: `ttb:timestamp/1` returns the
+/// number `0` for untimestamped events and passes a timestamp term
+/// through otherwise, and Erlang sorts numbers before tuples.
+///
+/// Shape: `(class, first, second, third)` where `class` `0` is a
+/// bare number and `class` `1` is a timestamp tuple.
+/// - Untimestamped (drop): number `0`.
+/// - Plain `Monotonic(t)`: number `t`.
+/// - `StrictMonotonic { monotonic, unique }`: tuple
+///   `(monotonic, unique)`; the trailing `-1` marks the shorter
+///   tuple so it sorts first against an equal two-element prefix
+///   (`micro_seconds` is a non-negative `u32`, so `-1` is below every
+///   real third element).
+/// - `NowStyle { mega_seconds, seconds, micro_seconds }`: tuple
+///   `(mega, sec, micro)` compared element-wise like Erlang compares
+///   tuples.
+fn event_timestamp(ev: &TraceEvent) -> (i8, i128, i128, i128) {
     let ts = match ev {
         TraceEvent::Trace(msg) => msg.timestamp.as_ref(),
         TraceEvent::SeqTrace(msg) => msg.timestamp.as_ref(),
         TraceEvent::Drop(_) => None,
     };
     match ts {
-        None => (0, 0),
+        None => (0, 0, 0, 0),
         Some(Timestamp::NowStyle {
             mega_seconds,
             seconds,
             micro_seconds,
-        }) => {
-            // Combine into a single microsecond-since-epoch key.
-            let total_us = (*mega_seconds as i128) * 1_000_000_000_000
-                + (*seconds as i128) * 1_000_000
-                + (*micro_seconds as i128);
-            (total_us, 0)
-        }
-        // Plain Monotonic carries no unique component; the second
-        // tuple element is unused but kept for type-uniformity
-        // with StrictMonotonic. The sort is stable, so equal
-        // monotonic values preserve insertion order.
-        Some(Timestamp::Monotonic(t)) => (*t as i128, 0),
+        }) => (
+            1,
+            i128::from(*mega_seconds),
+            i128::from(*seconds),
+            i128::from(*micro_seconds),
+        ),
+        Some(Timestamp::Monotonic(t)) => (0, i128::from(*t), 0, 0),
         Some(Timestamp::StrictMonotonic { monotonic, unique }) => {
-            (*monotonic as i128, *unique as i128)
+            (1, i128::from(*monotonic), i128::from(*unique), -1)
         }
     }
+}
+
+/// Position in `pending` of the first head carrying the smallest
+/// key. Pending order breaks key ties, matching the collector's
+/// stable keysort over its prepend-updated waiting list.
+fn smallest_pending_head(queues: &[VecDeque<NodeTraceEvent>], pending: &[usize]) -> Option<usize> {
+    let mut best: Option<(usize, (i8, i128, i128, i128))> = None;
+    for (pos, &queue_index) in pending.iter().enumerate() {
+        let head = queues[queue_index].front()?;
+        let key = event_timestamp(&head.event);
+        if best.is_none_or(|(_, best_key)| key < best_key) {
+            best = Some((pos, key));
+        }
+    }
+    best.map(|(pos, _)| pos)
 }
 
 // ------------------------------------------------------------------

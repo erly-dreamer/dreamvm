@@ -397,6 +397,56 @@ fn iter_frames_resync_rejects_false_drop_candidate_before_a_real_frame() {
     );
 }
 
+#[test]
+fn iter_frames_resync_prefers_a_term_header_overlapping_a_drop_candidate() {
+    // The junk drop candidate at offset 1 spans bytes 1..6, and a
+    // large real term frame's header can start inside that span: with
+    // a 257-byte body the real length word `00 00 01 01` puts a `01`
+    // at offset 6, so a boundary lookahead alone would bless the false
+    // candidate. A plausible term header inside the candidate's own
+    // span outranks the junk drop candidate, and the scanner recovers
+    // the real frame at offset 3.
+    let mut data = vec![0xFF, 0x01, 0xFF];
+    let body_len = 257usize;
+    let mut frame = vec![0x00u8];
+    frame.extend_from_slice(&(body_len as u32).to_be_bytes());
+    let mut body = vec![0x83u8];
+    body.resize(body_len, 0xAA);
+    frame.extend_from_slice(&body);
+    data.extend_from_slice(&frame);
+    assert_eq!(data[3], 0x00, "real term header starts at offset 3");
+    assert_eq!(
+        &data[6..8],
+        &[0x01, 0x01],
+        "length word contains the 01 trap"
+    );
+
+    let items: Vec<_> = iter_frames(&data).collect();
+
+    let corruption_pos = items
+        .iter()
+        .position(|i| matches!(i, StreamItem::Corruption { .. }))
+        .expect("expected a Corruption item");
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i, StreamItem::Event(Frame::Drop { .. }))),
+        "the stray 0x01 must not surface as a drop frame; items: {items:?}"
+    );
+    match items.get(corruption_pos + 1) {
+        Some(StreamItem::Event(Frame::Term { payload })) => {
+            assert_eq!(
+                payload.len(),
+                body_len,
+                "the 257-byte term frame must be recovered whole; items: {items:?}"
+            );
+        }
+        other => {
+            panic!("expected the real 257-byte term frame after the Corruption, got {other:?}")
+        }
+    }
+}
+
 /// ETF body for the term `{drop, 7}`, as a parser would produce.
 fn etf_drop_seven() -> Vec<u8> {
     // 0x83 | SMALL_TUPLE_EXT(104), arity 2 | SMALL_ATOM_UTF8_EXT(119),

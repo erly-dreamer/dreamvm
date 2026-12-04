@@ -516,7 +516,7 @@ fn carriers_envelope_not_tuple() {
 }
 
 // ===========================================================================
-// histogram_start bounds (Fix 1): OTP enforces 1 <= HistStart <= (1 bsl 28)
+// histogram_start bounds: OTP enforces 1 <= HistStart <= (1 bsl 28)
 // ===========================================================================
 
 #[test]
@@ -562,7 +562,7 @@ fn allocations_histogram_start_above_max_rejected() {
 }
 
 // ===========================================================================
-// histogram_width upper bound (Fix 2): arity > 32 rejected; 0 accepted
+// histogram_width upper bound: arity > 32 rejected; 0 accepted
 // ===========================================================================
 
 #[test]
@@ -595,7 +595,7 @@ fn histogram_tuple_arity_33_rejected() {
 }
 
 // ===========================================================================
-// histogram BigInt bucket values (Fix 4): values > i32::MAX round-trip
+// histogram BigInt bucket values: values > i32::MAX round-trip
 // ===========================================================================
 
 #[test]
@@ -638,7 +638,7 @@ fn histogram_with_bigint_bucket_decodes() {
 }
 
 // ===========================================================================
-// histogram-arity preservation (Fix 5): decoded length matches encoded arity
+// histogram-arity preservation: decoded length matches encoded arity
 // ===========================================================================
 
 #[test]

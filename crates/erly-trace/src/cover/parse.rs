@@ -204,8 +204,9 @@ fn decode_size_indirection(term: &Term, prefix_offset: usize) -> Result<Option<u
 /// A third shape, `{Module, Clauses}`, was written by OTP 26's
 /// `cover.erl::write_module_data/2` (backed by
 /// `COLLECTION_CLAUSE_TABLE`) and removed in OTP 27. OTP 27+
-/// `cover:import/1` itself crashes with `function_clause` on
-/// OTP 26 files; the parser matches that decision and surfaces
+/// `cover:import/1` itself crashes with `case_clause` on
+/// OTP 26 files (`do_import_to_table/4` has no arm for the legacy
+/// shape); the parser matches that decision and surfaces
 /// [`CoverError::Otp26ClauseDataNotSupported`] when a 2-tuple has an
 /// atom head and a proper list of five-field clause tuples (see
 /// [`is_otp26_clause_shape`]). Detecting it before
