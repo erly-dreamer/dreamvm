@@ -1,12 +1,21 @@
-//! Differential oracle (ADR 0008) for erly-ets-snapshot.
+//! Differential oracle for the ETS snapshot reader in
+//! `erly_storage::ets`.
 //!
-//! The probe drives `ets:tabfile_info/1` against each fixture `.ets` file
-//! and writes a structured TOML oracle capturing: name, kind, protection,
-//! named_table, keypos, size, major_version, minor_version, extended_info,
-//! and trailer values (object_count and md5 hex) when present.
+//! The committed oracle was captured by historical tooling (an OTP-side
+//! probe that drove `ets:tabfile_info/1` against each fixture `.ets`
+//! file and wrote a structured TOML oracle capturing: name, kind,
+//! protection, named_table, keypos, size, major_version, minor_version,
+//! extended_info, and trailer values (object_count and md5 hex) when
+//! present; that probe has since been retired from the tree).
 //!
-//! We open the same fixture with `erly_storage::ets::open`, collapse the
-//! parsed snapshot to the same shape, and compare field-for-field.
+//! This oracle pins header and trailer metadata only. Object payload
+//! coverage comes from the trailer MD5 where a fixture carries
+//! `md5sum` (witnessed by `verify_md5_real_fixtures` below, which
+//! recomputes the digest over the header plus every object payload)
+//! and from the writer round-trip tests.
+//!
+//! We open the same fixture with `erly_storage::ets::open`, collapse
+//! the parsed snapshot to the same shape, and compare field-for-field.
 
 use std::fs;
 use std::path::PathBuf;

@@ -43,8 +43,8 @@ mod ets_gold {
         has_escript.then_some(has_mise).flatten()
     }
 
-    /// GOLD differential test: erly writes a `.ets`, OTP `ets:file2tab/1` reads
-    /// it back.
+    /// GOLD differential test: erly writes a `.ets`, OTP `ets:file2tab/2`
+    /// (with `{verify, true}`) reads it back.
     #[test]
     fn gold_otp_file2tab_reads_erly_written_snapshot() {
         if which_escript().is_none() {
@@ -59,8 +59,15 @@ mod ets_gold {
         let objects = vec![obj(1, "alpha"), obj(2, "beta"), obj(3, "gamma")];
         let bytes = encode_snapshot(&header, objects).expect("valid snapshot");
 
-        let tmp = std::env::temp_dir().join(format!("erly_gold_{}.ets", std::process::id()));
-        std::fs::write(&tmp, &bytes).expect("write temp .ets");
+        // Named temp files: dropped (and deleted) when each value goes
+        // out of scope, including on early test failure -- no setup or
+        // launch error can leak either file.
+        let mut snapshot = tempfile::Builder::new()
+            .prefix("erly_gold_")
+            .suffix(".ets")
+            .tempfile()
+            .expect("create temp .ets");
+        std::io::Write::write_all(&mut snapshot, &bytes).expect("write temp .ets");
 
         let script = r#"
 main([File]) ->
@@ -69,23 +76,23 @@ main([File]) ->
     io:format("~p~n", [Rows]),
     halt(0).
 "#;
-        let script_path =
-            std::env::temp_dir().join(format!("erly_gold_{}.escript", std::process::id()));
-        std::fs::write(&script_path, script).expect("write escript");
+        let mut escript = tempfile::Builder::new()
+            .prefix("erly_gold_")
+            .suffix(".escript")
+            .tempfile()
+            .expect("create temp escript");
+        std::io::Write::write_all(&mut escript, script.as_bytes()).expect("write escript");
 
         let out = Command::new("mise")
             .args(["exec", "--", "escript"])
-            .arg(&script_path)
-            .arg(&tmp)
+            .arg(escript.path())
+            .arg(snapshot.path())
             .output()
             .expect("run escript via mise");
 
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&script_path);
-
         assert!(
             out.status.success(),
-            "ets:file2tab/1 on erly-written file failed: stdout={} stderr={}",
+            "ets:file2tab/2 verify on erly-written file failed: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );

@@ -8,11 +8,11 @@
 /// `disk_log.hrl`). Minimum probe length: 4 bytes.
 ///
 /// The `disk_log` magic is sufficient for this probe. The ETS-specific
-/// header shape (the first `disk_log` entry carries an `{name, ..., type,
-/// ...}` key-value tuple) is parse territory, not probe territory. Both
-/// `crate::disk_log::probe` and this function return `true` for the same
-/// bytes; `crate::disk_log::probe` also returns `true` for ETS snapshot
-/// bytes.
+/// header shape (the first `disk_log` entry is a tuple of `{Key, Value}`
+/// pairs, starting with `{name, ...}`) is parse territory, not probe
+/// territory. Both `crate::disk_log::probe` and this function return
+/// `true` for the same bytes; `crate::disk_log::probe` also returns
+/// `true` for ETS snapshot bytes.
 ///
 /// # False positives and negatives
 ///
