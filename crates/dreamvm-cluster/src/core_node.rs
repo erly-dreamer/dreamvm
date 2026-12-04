@@ -8120,8 +8120,7 @@ fn build_node_lifecycle_term(
         &mut slab,
         &[RawWord::atom(tag_atom), RawWord::atom(peer_atom), info_w],
     );
-    let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
-    shared_bins.shrink_to_fit();
+    let shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
     DetachedTerm::Slab(ProcessSlab {
         words: slab.words,
         shared_bins,
@@ -8471,7 +8470,15 @@ mod tests {
             &mut normalized,
         )
         .expect("normalize pass_through");
-        assert_eq!(normalized.get(4..7), Some(&[131, b'D', 0][..]));
+        // `p`-framed body -> `[len: u32 BE, 131, 'D', 0, ctrl..., payload...]` with the
+        // `131` version magics stripped from both the embedded control and payload parts.
+        let mut expected = Vec::new();
+        let body_len = 3 + (ctrl_etf.len() - 1) + (pay_etf.len() - 1);
+        expected.extend_from_slice(&(u32::try_from(body_len).unwrap()).to_be_bytes());
+        expected.extend_from_slice(&[131, b'D', 0]);
+        expected.extend_from_slice(&ctrl_etf[1..]);
+        expected.extend_from_slice(&pay_etf[1..]);
+        assert_eq!(normalized, expected);
     }
 
     #[test]
@@ -8508,7 +8515,7 @@ mod tests {
         let node = CoreDreamNode::start(
             local.clone(),
             "default_cookie",
-            atoms,
+            Arc::clone(&atoms),
             nodes,
             Arc::clone(&dir),
         )
@@ -8529,6 +8536,23 @@ mod tests {
         node.fail_node_watches(&peer);
         slot.drain_into(&mut drained);
         assert_eq!(drained.len(), 1);
+        let SignalEnvelope::Message { from, payload } = &drained[0] else {
+            panic!("expected a message envelope, got {:?}", drained[0]);
+        };
+        assert_eq!(*from, RawWord::atom(atoms.intern("beta@127.0.0.1")));
+        let DetachedTerm::InlineWords { root, len, words } = payload else {
+            panic!("expected an inline nodedown tuple, got {payload:?}");
+        };
+        assert_eq!(*len, 3);
+        assert_eq!(*root, RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0));
+        assert_eq!(
+            &words[..3],
+            &[
+                RawWord::tuple_header(2),
+                RawWord::atom(atoms.intern("nodedown")),
+                RawWord::atom(atoms.intern("beta@127.0.0.1")),
+            ]
+        );
         node.fail_node_watches(&peer);
         slot.drain_into(&mut drained);
         assert_eq!(drained.len(), 1);
@@ -8591,9 +8615,55 @@ mod tests {
             false,
             7,
             Some(CoreNodeDownCause::NetTickTimeout),
-            CoreMonitorNodesOpts::info_map(CoreNodeTypeOpt::All, true),
+            CoreMonitorNodesOpts {
+                info_map: true,
+                conn_id: true,
+                node_type: CoreNodeTypeOpt::All,
+                reason: true,
+            },
         );
         assert!(matches!(term_map, DetachedTerm::Slab(_)));
+        // `{nodedown, Peer, #{connection_id => 7, nodedown_reason => net_tick_timeout,
+        //                     node_type => hidden}}` with sorted canonical map keys.
+        term_map.with_read(|read, root| {
+            assert_eq!(read.tuple_arity(root), Some(3));
+            assert_eq!(
+                read.tuple_element_1based(root, 1).map(|w| w.raw()),
+                Some(RawWord::atom(atoms.intern("nodedown")))
+            );
+            assert_eq!(
+                read.tuple_element_1based(root, 2).map(|w| w.raw()),
+                Some(RawWord::atom(peer_atom))
+            );
+            let info = read.tuple_element_1based(root, 3).unwrap().raw();
+            let slice = read.space_slice(info.0);
+            let idx = info.ptr_index();
+            let hdr = slice.get(idx).unwrap().0;
+            assert_eq!(hdr & HDR_SUBTAG_MASK, dreamvm_core_word::HDR_FLATMAP);
+            assert_eq!(RawWord::header_payload(hdr), 3);
+            let keys_w = *slice.get(idx + 1).unwrap();
+            let kslice = read.space_slice(keys_w.0);
+            let kid = keys_w.ptr_index();
+            assert_eq!(RawWord::header_payload(kslice.get(kid).unwrap().0), 3);
+            for (i, name) in ["connection_id", "nodedown_reason", "node_type"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    *kslice.get(kid + 1 + i).unwrap(),
+                    RawWord::atom(atoms.intern(name))
+                );
+            }
+            assert_eq!(*slice.get(idx + 2).unwrap(), RawWord::small(7));
+            assert_eq!(
+                *slice.get(idx + 3).unwrap(),
+                RawWord::atom(atoms.intern("net_tick_timeout"))
+            );
+            assert_eq!(
+                *slice.get(idx + 4).unwrap(),
+                RawWord::atom(atoms.intern("hidden"))
+            );
+        });
 
         let term_list = build_node_lifecycle_term(
             &atoms,
@@ -8602,9 +8672,48 @@ mod tests {
             true,
             7,
             None,
-            CoreMonitorNodesOpts::info_list(CoreNodeTypeOpt::Visible, false),
+            CoreMonitorNodesOpts {
+                info_map: false,
+                conn_id: true,
+                node_type: CoreNodeTypeOpt::Visible,
+                reason: false,
+            },
         );
         assert!(matches!(term_list, DetachedTerm::Slab(_)));
+        // `{nodeup, Peer, [{connection_id, 7}, {node_type, visible}]}`.
+        term_list.with_read(|read, root| {
+            assert_eq!(read.tuple_arity(root), Some(3));
+            assert_eq!(
+                read.tuple_element_1based(root, 1).map(|w| w.raw()),
+                Some(RawWord::atom(atoms.intern("nodeup")))
+            );
+            assert_eq!(
+                read.tuple_element_1based(root, 2).map(|w| w.raw()),
+                Some(RawWord::atom(peer_atom))
+            );
+            let mut cur = read.tuple_element_1based(root, 3).unwrap();
+            let mut pairs = Vec::new();
+            while let Some((pair, tail)) = read.as_cons(cur) {
+                let k = read.tuple_element_1based(pair, 1).unwrap().raw();
+                let v = read.tuple_element_1based(pair, 2).unwrap().raw();
+                pairs.push((k, v));
+                cur = tail;
+            }
+            assert!(cur.raw().is_nil());
+            assert_eq!(
+                pairs,
+                vec![
+                    (
+                        RawWord::atom(atoms.intern("connection_id")),
+                        RawWord::small(7),
+                    ),
+                    (
+                        RawWord::atom(atoms.intern("node_type")),
+                        RawWord::atom(atoms.intern("visible")),
+                    ),
+                ]
+            );
+        });
 
         let term_bare = build_node_lifecycle_term(
             &atoms,
@@ -8615,14 +8724,24 @@ mod tests {
             None,
             CoreMonitorNodesOpts::bare(),
         );
-        assert!(matches!(
-            term_bare,
-            DetachedTerm::InlineWords { len: 3, .. }
-        ));
+        let DetachedTerm::InlineWords { root, len, words } = &term_bare else {
+            panic!("bare lifecycle term must be inline words");
+        };
+        assert_eq!(*len, 3);
+        assert_eq!(*root, RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0));
+        assert_eq!(
+            &words[..3],
+            &[
+                RawWord::tuple_header(2),
+                RawWord::atom(atoms.intern("nodedown")),
+                RawWord::atom(peer_atom),
+            ]
+        );
+        assert_eq!(words[3], RawWord::nil());
     }
 
     #[tokio::test]
-    async fn core_node_hidden_visibility_disconnect_and_net_tick_timeout() {
+    async fn core_node_hidden_visibility_disconnect_and_net_tick_keepalive() {
         let atoms_a = Arc::new(AtomTable::with_bootstrap());
         let nodes_a = Arc::new(NodeIdentityTable::new());
         let dir_a = PidSlotDirectory::new(
@@ -8699,8 +8818,9 @@ mod tests {
             vec![name_b.clone()]
         );
 
-        // Keepalive ticks keep both sides alive past 2x net_ticktime.
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        // Keepalive ticks keep both sides alive past 2x net_ticktime (500 ms);
+        // a silenced connection would die at one ticktime.
+        tokio::time::sleep(Duration::from_millis(550)).await;
         assert!(rt_a.node().is_connected(&name_b));
 
         assert!(rt_a.node().disconnect_node(&name_b).await.unwrap());
