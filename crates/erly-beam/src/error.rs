@@ -322,10 +322,7 @@ impl fmt::Display for EncodeError {
                 )
             }
             Self::NonAsciiChunkId { index } => {
-                write!(
-                    f,
-                    "chunk at index {index} carries a non-printable chunk id"
-                )
+                write!(f, "chunk at index {index} carries a non-printable chunk id")
             }
         }
     }

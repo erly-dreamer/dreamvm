@@ -1,12 +1,14 @@
 //! IFF container parser unit tests.
 //!
-//! Each test names the reject case, hand-constructs canonical bytes via the
-//! `build_beam` helper, and asserts the specific error variant via pattern
-//! matching. One per error path; mirrors the erly-etf decode_unit.rs style.
+//! Hand-constructed canonical bytes via the `build_beam` helper cover
+//! both directions: the reject cases (one per error path, asserting the
+//! specific error variant via pattern matching) and the positive parse
+//! cases (chunks and atoms decoded as declared). Mirrors the erly-etf
+//! decode_unit.rs style.
 
 use erly_beam::{
-    AtomEncoding, BeamError, Chunk, DebugInfo, EncodeError, LineEntry, LineFile, ParsedBeam,
-    encode_chunks,
+    AtomEncoding, AtomError, BeamError, Chunk, DebugInfo, EncodeError, LineEntry, LineFile,
+    ParsedBeam, encode_chunks,
 };
 
 // ---------------------------------------------------------------------------
@@ -46,6 +48,8 @@ fn build_beam(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 // Build a minimal valid AtU8 payload for a list of atom names (classic form,
 // count as unsigned u32, each atom <<Len:8, Name/binary>>).
+// Helper domain: each name must fit the one-byte length field (<= 255 bytes,
+// which OTP's atom cap also enforces); callers pass short module names.
 fn build_atu8(names: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(names.len() as u32).to_be_bytes());
@@ -58,6 +62,8 @@ fn build_atu8(names: &[&str]) -> Vec<u8> {
 }
 
 // Build a legacy Atom payload (same wire shape as classic AtU8 but latin-1).
+// Helper domain: each name must fit the one-byte length field (<= 255 bytes);
+// callers pass short ASCII or single-byte latin-1 names.
 fn build_atom_latin1(names: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(names.len() as u32).to_be_bytes());
@@ -201,18 +207,19 @@ fn parse_chunk_header_truncated() {
 }
 
 #[test]
-fn parse_non_ascii_chunk_id() {
-    // Build a BEAM with a chunk id that contains a non-printable byte (0x00).
-    let chunk_payload: &[u8] = &[];
+fn parse_non_printable_chunk_id() {
+    // The chunk-id gate admits only printable ASCII (b' '..=b'~').
+    // Build a BEAM whose chunk id carries a non-printable control
+    // byte (0x00); a byte >= 0x80 is covered by
+    // `parse_non_ascii_chunk_id` below.
     let size_bytes = 0u32.to_be_bytes();
     let form_size: u32 = 4 + 4 + 4; // b"BEAM" + id(4) + size(4)
     let mut beam: Vec<u8> = Vec::new();
     beam.extend_from_slice(b"FOR1");
     beam.extend_from_slice(&form_size.to_be_bytes());
     beam.extend_from_slice(b"BEAM");
-    beam.extend_from_slice(b"\x00ode"); // non-ASCII first byte
+    beam.extend_from_slice(b"\x00ode"); // non-printable first byte
     beam.extend_from_slice(&size_bytes);
-    let _ = chunk_payload;
 
     let err = ParsedBeam::parse(&beam).unwrap_err();
     assert!(
@@ -222,35 +229,36 @@ fn parse_non_ascii_chunk_id() {
 }
 
 #[test]
-fn parse_chunk_size_overruns_form() {
-    // Build a BEAM where the AtU8 chunk declares a size that runs past the
-    // form end.
-    let atu8_payload = build_atu8(&["mymod"]);
-    let real_size = atu8_payload.len() as u32;
-    // Splice an oversize declaration into the raw bytes.
-    let base = build_beam(&[(b"AtU8", &atu8_payload)]);
-
-    // The AtU8 chunk size field is at offset 16 (12 + 4).
-    let mut beam = base;
-    let inflated = real_size + 1000;
-    beam[16..20].copy_from_slice(&inflated.to_be_bytes());
+fn parse_non_ascii_chunk_id() {
+    // The same gate also rejects non-ASCII bytes (>= 0x80): the id
+    // here starts with 0xC3, inside no printable range.
+    let size_bytes = 0u32.to_be_bytes();
+    let form_size: u32 = 4 + 4 + 4; // b"BEAM" + id(4) + size(4)
+    let mut beam: Vec<u8> = Vec::new();
+    beam.extend_from_slice(b"FOR1");
+    beam.extend_from_slice(&form_size.to_be_bytes());
+    beam.extend_from_slice(b"BEAM");
+    beam.extend_from_slice(b"\xC3ode"); // non-ASCII first byte
+    beam.extend_from_slice(&size_bytes);
 
     let err = ParsedBeam::parse(&beam).unwrap_err();
     assert!(
-        matches!(
-            err,
-            BeamError::BadChunkSize { ref id, offset: 12, .. } if id == "AtU8"
-        ),
+        matches!(err, BeamError::NonAsciiChunkId { offset: 12 }),
         "unexpected error: {err}"
     );
 }
 
 #[test]
-fn parse_chunk_size_reports_declared_and_available_bytes() {
+fn parse_chunk_size_overruns_form_reports_declared_and_available_bytes() {
+    // Build a BEAM where the AtU8 chunk declares a size that runs past
+    // the form end. The parser rejects the chunk, carrying the chunk
+    // id, header offset, the declared size, and the bytes actually
+    // available after the chunk header.
     let atu8_payload = build_atu8(&["mymod"]);
     let base = build_beam(&[(b"AtU8", &atu8_payload)]);
     let mut beam = base;
     let inflated = (atu8_payload.len() as u32) + 1000;
+    // The AtU8 chunk size field is at offset 16 (12 + 4).
     beam[16..20].copy_from_slice(&inflated.to_be_bytes());
     let available = beam.len() - 20;
 
@@ -414,10 +422,10 @@ fn parse_atom_table_invalid_utf8() {
             ParsedBeam::parse(&beam).unwrap_err(),
             BeamError::BadAtomConstruction {
                 chunk,
-                ..
+                source: AtomError::InvalidUtf8,
             } if &chunk == b"AtU8"
         ),
-        "expected BadAtomConstruction for invalid UTF-8 atom name"
+        "expected BadAtomConstruction(InvalidUtf8) for invalid UTF-8 atom name"
     );
 }
 
@@ -502,7 +510,8 @@ fn parse_mandatory_chunk_missing_strt() {
 
 #[test]
 fn parse_minimal_valid_beam() {
-    // Self-check the build_beam helper: build and parse, assert round-trip.
+    // Self-check the build_beam helper: build a minimal fixture, parse
+    // it, and assert the decoded chunk inventory and atom table.
     let atu8 = build_atu8(&["mymod", "hello"]);
     let beam = build_beam(&[
         (b"AtU8", &atu8),
@@ -553,6 +562,25 @@ fn parse_with_legacy_atom_chunk() {
 }
 
 #[test]
+fn parse_legacy_atom_chunk_converts_latin1_names_to_utf8() {
+    // The latin-1 conversion witness the ASCII-only legacy fixture
+    // above cannot provide: byte 0xE9 is latin-1 for U+00E9 (é), and
+    // the decoded atom must carry its UTF-8 spelling.
+    let atom_payload = build_atom_latin1(&[b"caf\xe9"]);
+    let beam = build_beam(&[
+        (b"Atom", &atom_payload),
+        (b"Code", &[]),
+        (b"ExpT", &[]),
+        (b"ImpT", &[]),
+        (b"StrT", &[]),
+    ]);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse BEAM with Atom chunk");
+    let atoms = parsed.atoms();
+    assert_eq!(atoms.len(), 1);
+    assert_eq!(atoms[0].as_str(), "caf\u{e9}");
+}
+
+#[test]
 fn parse_with_atu8_chunk_is_flagged_utf8() {
     // A modern AtU8-bearing file decodes and reports Utf8 encoding -- the
     // accept case that C BEAM loads without complaint.
@@ -566,11 +594,13 @@ fn parse_with_atu8_chunk_is_flagged_utf8() {
 }
 
 #[test]
-fn dream_loader_rejects_obsolete_atom_chunk_via_signal() {
-    // Documents how a C-BEAM-faithful consumer (the DREAM loader) wields the
-    // signal: erly stays mechanism-not-policy and always returns Ok for a
-    // structurally-valid file; the consumer inspects atom_encoding() and
-    // applies the reject decision itself.
+fn example_consumer_rejects_obsolete_atom_chunk_via_signal() {
+    // A worked example of consuming the encoding signal, not a witness
+    // about any specific loader: erly stays mechanism-not-policy and
+    // always returns Ok for a structurally-valid file; a consumer
+    // inspects atom_encoding() and applies the reject decision itself.
+    // (The DREAM loader in dreamvm-core-code applies exactly this
+    // policy, with its own typed error.)
     fn load_like_c_beam(bytes: &[u8]) -> Result<ParsedBeam<'_>, &'static str> {
         let parsed = ParsedBeam::parse(bytes).map_err(|_| "corrupt")?;
         if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
@@ -605,14 +635,15 @@ fn dream_loader_rejects_obsolete_atom_chunk_via_signal() {
 
 #[test]
 fn parse_trailing_bytes_silently_ignored() {
-    // Extra bytes after the declared form end should not cause an error.
+    // Extra bytes after the declared form end should not cause an
+    // error, and the parsed value must still expose the declared
+    // form's chunks and atoms (trailing bytes are custody-free, not
+    // parsed).
     let mut beam = minimal_valid_beam();
     beam.extend_from_slice(&[0xFF; 16]);
-    let result = ParsedBeam::parse(&beam);
-    assert!(
-        result.is_ok(),
-        "trailing bytes should be ignored: {result:?}"
-    );
+    let parsed = ParsedBeam::parse(&beam).expect("trailing bytes should be ignored");
+    assert_eq!(parsed.chunks().len(), 5);
+    assert_eq!(parsed.atoms()[0].as_str(), "mymod");
 }
 
 // ---------------------------------------------------------------------------
@@ -783,9 +814,12 @@ fn build_etf_blob(term: &erly_etf::Term) -> Vec<u8> {
 
 #[test]
 fn parse_attributes_decodes_etf() {
-    // Attr chunk contains an ETF-encoded list [{vsn, <<MD5:16-binary>>}],
-    // matching the shape OTP auto-emits (vsn value is a binary, not an
-    // integer list -- the binary path is the realistic one).
+    // Attr chunk contains an ETF-encoded list [{vsn, <<MD5:16-binary>>}]
+    // -- an arbitrary attribute shape exercising the ETF decode path.
+    // (OTP's compiler-inserted default vsn is a different shape: the
+    // module MD5 as a 128-bit integer in a one-element list,
+    // {vsn, [Number]}, per `set_vsn_attribute/2` in beam_asm.erl; an
+    // explicitly supplied vsn attribute is preserved as-is.)
     use erly_etf::Term;
     use erly_symbols::Atom;
 
@@ -2359,6 +2393,13 @@ fn executable_empty_optional_chunks_override_earlier_payloads() {
 
 #[test]
 fn executable_form_rejects_unsigned_high_bit_size() {
+    // A declared FORM length above the signed range is rejected by the
+    // executable range gate (declared must be a positive i32) before
+    // any byte-extent check. The assertion observes the error class
+    // and the declared size it reports; it deliberately does not
+    // distinguish that gate from the shared declared-versus-available
+    // extent check, which reports the same error class for a declared
+    // length the input cannot hold.
     let mut bytes = minimal_valid_beam();
     bytes[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
     assert!(

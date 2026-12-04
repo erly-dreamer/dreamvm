@@ -53,14 +53,18 @@ fn substituting_a_chunk_payload_round_trips_the_new_bytes() {
     let after = reparsed.chunk(b"Dbgi").expect("Dbgi still present").data;
     assert_eq!(after, new_payload.as_slice());
 
-    // Every other chunk is unchanged.
-    let original = ParsedBeam::parse(ELIXIR_SIMPLE).expect("parse");
-    for chunk in reparsed.chunks() {
-        if &chunk.id == b"Dbgi" {
+    // Every other chunk is unchanged, and the chunk inventory itself is
+    // preserved: substitution is payload-level, so no sibling may be
+    // dropped, added, or reordered (the paired walk below covers both
+    // directions, not just the chunks that survived).
+    let before_ids: Vec<[u8; 4]> = beam.chunks().iter().map(|c| c.id).collect();
+    let after_ids: Vec<[u8; 4]> = reparsed.chunks().iter().map(|c| c.id).collect();
+    assert_eq!(after_ids, before_ids, "chunk inventory changed");
+    for (before, after) in beam.chunks().iter().zip(reparsed.chunks()) {
+        if &after.id == b"Dbgi" {
             continue;
         }
-        let before = original.chunk(&chunk.id).expect("chunk present").data;
-        assert_eq!(chunk.data, before, "chunk {:?} changed", chunk.id);
+        assert_eq!(after.data, before.data, "chunk {:?} changed", after.id);
     }
 }
 

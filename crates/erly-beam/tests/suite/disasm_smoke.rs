@@ -5,8 +5,9 @@
 //! an external call (`lists:reverse/1` -> `Operand::ExtFunc`) and a
 //! `case` (`select_val` with a `z=1` list operand).
 //!
-//! This is NOT the differential oracle (that is a separate later task);
-//! it asserts the structural shape a reader would expect from
+//! This is not the differential oracle (`disasm_oracle.rs` in this
+//! suite compares against committed `beam_disasm:file/1` output); it
+//! asserts the structural shape a reader would expect from
 //! `beam_disasm:file/1` on the same module.
 
 use std::sync::Arc;
@@ -70,21 +71,27 @@ fn flip_resolves_external_call_to_lists_reverse() {
         .iter()
         .find(|i| i.op.name == "call_ext_only")
         .expect("flip calls an external function");
-
-    let resolved = ext
-        .args
-        .iter()
-        .find_map(|a| match a {
-            Operand::ExtFunc {
-                module,
-                function,
-                arity,
-            } => Some((module.as_str(), function.as_str(), *arity)),
-            _ => None,
-        })
-        .expect("the external-call operand resolved to ExtFunc");
-
-    assert_eq!(resolved, ("lists", "reverse", 1));
+    // Wire roles are positional: call_ext_only/2 carries [N, Import],
+    // and the resolver places the resolved ExtFunc at operand 1.
+    let [arity_operand, ext_operand] = ext.args.as_slice() else {
+        panic!("call_ext_only has two operands, got {:?}", ext.args);
+    };
+    assert!(
+        matches!(arity_operand, Operand::U(1)),
+        "operand 0 is the call arity, got {arity_operand:?}"
+    );
+    let Operand::ExtFunc {
+        module,
+        function,
+        arity,
+    } = ext_operand
+    else {
+        panic!("operand 1 is the resolved external call, got {ext_operand:?}");
+    };
+    assert_eq!(
+        (module.as_str(), function.as_str(), *arity),
+        ("lists", "reverse", 1)
+    );
 }
 
 #[test]
@@ -302,9 +309,16 @@ fn executable_disassembly(
 
 #[test]
 fn executable_metadata_and_header_are_separate_from_tooling() {
-    let original = ParsedBeam::parse(CORPUS_CORE).expect("real compiler fixture");
-    let expected = executable_disassembly(&original).expect("executable baseline");
-    let mut chunks = original.to_chunks();
+    // The baseline disassembles the executable *index* of the same
+    // bytes, so the comparisons below exercise executable selection on
+    // both sides. The tooling parse is kept only as the verbatim
+    // byte-image source for the mutations.
+    let tooling = ParsedBeam::parse(CORPUS_CORE).expect("real compiler fixture");
+    let expected = executable_disassembly(
+        &ParsedBeam::parse_executable(CORPUS_CORE).expect("executable index of the same fixture"),
+    )
+    .expect("executable baseline");
+    let mut chunks = tooling.to_chunks();
     chunks
         .iter_mut()
         .find(|chunk| &chunk.id == b"CInf")
@@ -327,7 +341,7 @@ fn executable_metadata_and_header_are_separate_from_tooling() {
             .filter_map(|instruction| instruction.location.as_ref())
             .all(|location| location.file.as_ref() == "disasm_corpus_core.erl")
     );
-    let mut chunks = original.to_chunks();
+    let mut chunks = tooling.to_chunks();
     let code = &mut chunks
         .iter_mut()
         .find(|chunk| &chunk.id == b"Code")
@@ -348,7 +362,7 @@ fn executable_metadata_and_header_are_separate_from_tooling() {
         expected.functions
     );
     for size in [0_u32, 12, u32::MAX] {
-        let mut chunks = original.to_chunks();
+        let mut chunks = tooling.to_chunks();
         chunks
             .iter_mut()
             .find(|chunk| &chunk.id == b"Code")

@@ -39,7 +39,9 @@
 //!
 //! For `z=5` typed registers, both sides resolve the Type-table summary:
 //! `beam_disasm` emits `{tr,Reg,TypeTerm}`, while erly keeps the raw type
-//! index and the decoded summary in `TypedReg`. The adapter compares both.
+//! index plus the decoded summary in `TypedReg`. The adapter compares the
+//! register operand and the decoded summary; the raw type index has no
+//! reference counterpart and is deliberately not compared.
 //! See `resolve_arg(#tr{r=Reg})` ~1426.
 //!
 //! Note on `line` instructions: OTP 29 `beam_disasm:file/1` emits
@@ -81,11 +83,18 @@ fn read_fixture(rel_path: &str) -> Vec<u8> {
 
 fn hex_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        panic!(
+            "oracle hex has odd length {} (need pairs of hex digits)",
+            bytes.len()
+        );
+    }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for i in (0..bytes.len()).step_by(2) {
-        let hi = (bytes[i] as char).to_digit(16).unwrap() as u8;
-        let lo = (bytes[i + 1] as char).to_digit(16).unwrap() as u8;
-        out.push((hi << 4) | lo);
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hex = std::str::from_utf8(pair).expect("oracle hex is ASCII");
+        let byte = u8::from_str_radix(hex, 16)
+            .unwrap_or_else(|e| panic!("oracle hex byte pair {i} ({hex:?}) is not hex: {e}"));
+        out.push(byte);
     }
     out
 }
@@ -120,8 +129,11 @@ enum Cmp {
     /// Float compared by bit pattern (both sides come from the same
     /// 8 wire bytes).
     Float(u64),
-    /// A literal term, compared by its ETF byte encoding so the two
-    /// `Term` graphs need not be structurally identical types.
+    /// A literal term, compared by its ETF byte encoding: both sides
+    /// decode to `erly_etf::Term` graphs built through different paths
+    /// (our literal table vs `term_to_binary` of the reference side),
+    /// so equality is asserted on the re-encoded bytes rather than on
+    /// graph construction.
     Literal(Vec<u8>),
     /// Resolved `bs_put_string` / `bs_match_string` / `bs_create_bin`
     /// string-table bytes.
@@ -133,9 +145,11 @@ enum Cmp {
     /// A z=3 allocation list: `(kind, value)` pairs, kind 0/1/2.
     Alloc(Vec<(u8, u64)>),
     /// A resolved lambda: `(module, function, arity, old_uniq)`. Label /
-    /// index / num_free are not in `beam_disasm`'s make_fun3 tuple, so
-    /// they are not compared here (the smoke/unit tests cover FunT
-    /// decode of those fields).
+    /// index / num_free are not in `beam_disasm`'s make_fun tuple, so
+    /// they are absent from this generic projection; the make_fun2 /
+    /// make_fun3 comparators additionally check the reference OldIndex
+    /// and OldUniq fields against the resolved lambda, and the
+    /// smoke/unit tests cover FunT decode of the rest.
     Lambda(String, String, u32, u32),
     /// A character (`h` tag). Rare; kept for completeness.
     Char(u32),
@@ -255,15 +269,6 @@ fn encode_term(t: &Term) -> Vec<u8> {
 /// counts to bare integers that arrive here as `SmallInteger`, while a
 /// real bignum operand arrives as `Term::BigInt` -- both must line up
 /// against our side.
-/// Drop trailing-zero (most-significant) digits from a little-endian
-/// base-256 magnitude so two encodings of the same value compare equal.
-fn trim_le_digits(mut digits: Vec<u8>) -> Vec<u8> {
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
-    digits
-}
-
 fn normalize_bigint(b: &erly_etf::BigInt) -> Cmp {
     // Trim trailing-zero (most-significant) digits to canonical form.
     let digits = trim_le_digits(b.digits.clone());
@@ -287,6 +292,15 @@ fn normalize_bigint(b: &erly_etf::BigInt) -> Cmp {
         // Zero fits i64, so sign is real here.
         Err(_) => Cmp::Big(b.sign, digits),
     }
+}
+
+/// Drop trailing-zero (most-significant) digits from a little-endian
+/// base-256 magnitude so two encodings of the same value compare equal.
+fn trim_le_digits(mut digits: Vec<u8>) -> Vec<u8> {
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    digits
 }
 
 // ---------------------------------------------------------------------
@@ -452,21 +466,9 @@ fn normalise_nil(c: Cmp) -> Cmp {
 fn ref_beam_type(t: &Term) -> BeamType {
     match t {
         Term::Atom(a) if a.as_str() == "any" => BeamType {
-            kinds: vec![
-                BeamTypeKind::Atom,
-                BeamTypeKind::Bitstring,
-                BeamTypeKind::Cons,
-                BeamTypeKind::Float,
-                BeamTypeKind::Fun,
-                BeamTypeKind::Integer,
-                BeamTypeKind::Map,
-                BeamTypeKind::Nil,
-                BeamTypeKind::Pid,
-                BeamTypeKind::Port,
-                BeamTypeKind::Reference,
-                BeamTypeKind::Tuple,
-                BeamTypeKind::NativeRecord,
-            ],
+            // The any type admits every kind, listed in the same
+            // canonical order [`type_kind_order`] ranks unions by.
+            kinds: TYPE_KIND_ORDER.to_vec(),
             numeric_range: None,
             bitstring_unit: Some(1),
         },
@@ -545,22 +547,30 @@ fn is_none_type(t: &Term) -> bool {
     matches!(t, Term::Atom(a) if a.as_str() == "none")
 }
 
+/// The single ordering authority for reference type kinds: the
+/// canonical sequence the any-type projection lists and the sort key
+/// `ref_union_type` ranks merged kinds by.
+const TYPE_KIND_ORDER: [BeamTypeKind; 13] = [
+    BeamTypeKind::Atom,
+    BeamTypeKind::Bitstring,
+    BeamTypeKind::Cons,
+    BeamTypeKind::Float,
+    BeamTypeKind::Fun,
+    BeamTypeKind::Integer,
+    BeamTypeKind::Map,
+    BeamTypeKind::Nil,
+    BeamTypeKind::Pid,
+    BeamTypeKind::Port,
+    BeamTypeKind::Reference,
+    BeamTypeKind::Tuple,
+    BeamTypeKind::NativeRecord,
+];
+
 fn type_kind_order(kind: &BeamTypeKind) -> u8 {
-    match kind {
-        BeamTypeKind::Atom => 0,
-        BeamTypeKind::Bitstring => 1,
-        BeamTypeKind::Cons => 2,
-        BeamTypeKind::Float => 3,
-        BeamTypeKind::Fun => 4,
-        BeamTypeKind::Integer => 5,
-        BeamTypeKind::Map => 6,
-        BeamTypeKind::Nil => 7,
-        BeamTypeKind::Pid => 8,
-        BeamTypeKind::Port => 9,
-        BeamTypeKind::Reference => 10,
-        BeamTypeKind::Tuple => 11,
-        BeamTypeKind::NativeRecord => 12,
-    }
+    TYPE_KIND_ORDER
+        .iter()
+        .position(|ordered| ordered == kind)
+        .expect("every BeamTypeKind has an order") as u8
 }
 
 fn ref_numeric_range(t: &Term) -> Option<BeamTypeRange> {
@@ -614,6 +624,16 @@ fn ref_inst_parts(t: &Term) -> (&str, &[Term]) {
     }
 }
 
+/// Project our instruction's operands onto [`Cmp`], nil-normalised.
+/// Only the comparison branches that consume the projected list call
+/// this; reshaped-family handlers read the raw `Operand`s instead.
+fn project_our_args(ours: &Instruction) -> Vec<Cmp> {
+    ours.args
+        .iter()
+        .map(|o| normalise_nil(our_operand(o)))
+        .collect()
+}
+
 /// Compare one instruction. Returns `Ok(())` on agreement, or an
 /// `Err(String)` locating the divergence. `ours` is our decoded
 /// instruction; `their_inst` is the matching `beam_disasm` term.
@@ -630,11 +650,6 @@ fn compare_inst(
 ) -> Result<(), String> {
     let (their_name, their_rest) = ref_inst_parts(their_inst);
     let our_name = ours.op.name;
-    let our: Vec<Cmp> = ours
-        .args
-        .iter()
-        .map(|o| normalise_nil(our_operand(o)))
-        .collect();
 
     // bif* / gc_bif* / float-arith / raise reshape into {bif,..} /
     // {gc_bif,..}; the opcode names differ. Dispatch on OUR opcode name
@@ -642,9 +657,9 @@ fn compare_inst(
     match our_name {
         // ---- Reshaped: external-call families keep their own name but
         // pull the import out as {extfunc,..}. Our side already upgraded
-        // the import operand to ExtFunc, so a straight compare works
-        // EXCEPT beam_disasm orders operands as {call_ext,N,Ext} (wire
-        // order N, MFAix) -- same order as ours. resolve_inst ~880/882/1029.
+        // the import operand to ExtFunc, and beam_disasm keeps the wire
+        // operand order {call_ext,N,Ext} (N, MFAix), the same order as
+        // ours, so a straight compare works. resolve_inst ~880/882/1029.
         // The reference opcode name must match ours: cmp_lists only uses
         // the name in its error text.
         "call_ext" | "call_ext_last" | "call_ext_only" => {
@@ -653,6 +668,7 @@ fn compare_inst(
                     "{where_}: opcode name mismatch: ours={our_name:?} theirs={their_name:?}"
                 ));
             }
+            let our = project_our_args(ours);
             cmp_lists(&our, their_name, their_rest, where_)
         }
 
@@ -679,6 +695,7 @@ fn compare_inst(
         // the opcode name itself), so our operands are plain registers /
         // labels. resolve_inst ~1058-1075.
         "fadd" | "fsub" | "fmul" | "fdiv" | "fnegate" => {
+            let our = project_our_args(ours);
             cmp_float_bif(our_name, &our, their_name, their_rest, where_)
         }
 
@@ -686,8 +703,12 @@ fn compare_inst(
         // type-test / bit-syntax-test opcodes reshape to
         // {test, Name, Fail, [Args]} (4-tuple) -- the opcode name moves
         // into position 1 and the fail label is pulled out.
-        // resolve_inst ~930-1014 (is_*), ~1014 (test_arity),
-        // ~1140-1143 (is_map / has_map_fields). Our wire order is
+        // resolve_inst ~930-1014 (is_*), ~1014 (test_arity), and
+        // is_map at ~1280 (same {test,I,FLbl,Args} shape). has_map_fields
+        // is NOT part of this family: its reference shape is the
+        // 5-tuple {test,has_map_fields,FLbl,Src,{list,List}}
+        // (resolve_inst ~1283-1286), so it has no 4-tuple handler here.
+        // Our wire order is
         // [Fail, Args...]. The bs_start_match3 reshape is a 6-tuple
         // {test, Name, Fail, Live, [Args], Dst}; resolve_inst ~1311.
         name if is_test_4tuple(name) => {
@@ -828,6 +849,7 @@ fn compare_inst(
                     "{where_}: opcode name mismatch: ours={our_name:?} theirs={their_name:?}"
                 ));
             }
+            let our = project_our_args(ours);
             cmp_lists(&our, their_name, their_rest, where_)
         }
     }
@@ -855,8 +877,13 @@ fn cmp_lists(
 
 /// bifN comparison. beam_disasm: {bif,BifName,Fail,[Args],Dst}.
 /// Our wire order: bif0 [Bif,Reg]; bifN [Fail,Bif,A1..,Reg]. We
-/// upgraded the Bif operand to ExtFunc{m,bifname,arity}. Compare the
-/// reshaped pieces against the corresponding wire positions.
+/// upgraded the Bif operand to ExtFunc{m,bifname,arity}.
+///
+/// Comparison scope: the reference tuple carries only the bif *name*
+/// atom, so the Bif operand is matched on its function name (the
+/// import's module and arity have no reference counterpart here;
+/// import-table contents are covered by the fixture import checks).
+/// The fail label, argument list, and destination compare as usual.
 fn cmp_bif(
     our_name: &str,
     our_args: &[Operand],
@@ -875,17 +902,25 @@ fn cmp_bif(
     };
     let bifname = atom_str(their_bifname, where_)?;
 
-    // Split our wire operands into (fail?, bif, args.., dst).
+    // Validate the expected wire shape before selecting fields; a
+    // short operand list means our decoder disagreed with the opcode
+    // table and should be reported as-is.
     let (our_fail, our_bif, our_inner, our_dst) = match our_name {
         // bif0: [Bif, Reg]; no fail (beam_disasm shows `nofail`).
-        "bif0" => (None, &our_args[0], &our_args[1..1], &our_args[1]),
+        "bif0" if our_args.len() == 2 => (None, &our_args[0], &our_args[1..1], &our_args[1]),
         // bifN: [Fail, Bif, A1.., Reg].
-        _ => (
+        name if name.starts_with("bif") && our_args.len() >= 3 => (
             Some(&our_args[0]),
             &our_args[1],
             &our_args[2..our_args.len() - 1],
             &our_args[our_args.len() - 1],
         ),
+        _ => {
+            return Err(format!(
+                "{where_}: {our_name} wire arity {}: expected bif0 [Bif, Reg] or bifN [Fail, Bif, A1.., Reg]",
+                our_args.len()
+            ));
+        }
     };
 
     // Bif operand: we upgraded it to ExtFunc; its function name must be
@@ -902,11 +937,17 @@ fn cmp_bif(
     // Fail label.
     match our_fail {
         None => {
-            // beam_disasm shows the atom `nofail` for bif0.
-            if atom_str(their_fail, where_).ok().as_deref() != Some("nofail") {
-                return Err(format!(
-                    "{where_}: bif0 fail expected nofail, got {their_fail:?}"
-                ));
+            // beam_disasm shows the atom `nofail` for bif0. A fail to
+            // read the reference fail operand as an atom is its own
+            // shape error, distinct from a non-nofail label.
+            match atom_str(their_fail, where_) {
+                Ok(name) if name == "nofail" => {}
+                Ok(name) => {
+                    return Err(format!(
+                        "{where_}: bif0 fail expected nofail, got atom {name:?}"
+                    ));
+                }
+                Err(shape) => return Err(shape),
             }
         }
         Some(f) => cmp_one(f, their_fail, where_, "bif fail")?,
@@ -945,6 +986,14 @@ fn cmp_gc_bif(
         ));
     };
     let bifname = atom_str(their_name_atom, where_)?;
+    // Validate the expected wire shape [Fail, Live, Bif, A1.., Reg]
+    // before selecting fields.
+    if our_args.len() < 4 {
+        return Err(format!(
+            "{where_}: {our_name} wire arity {}: expected [Fail, Live, Bif, A1.., Reg]",
+            our_args.len()
+        ));
+    }
     // ours: [Fail, Live, Bif, A1.., Reg]
     let our_fail = &our_args[0];
     let our_live = &our_args[1];
@@ -1318,15 +1367,16 @@ fn cmp_make_fun3(
         where_,
     )?;
     cmp_one(our_dst, their_dst, where_, "make_fun3 dst")?;
-    // {list, Env}
-    let their_env_list = match their_env {
+    // {list, Env}: borrow the reference elements rather than cloning
+    // them; the projection below reads each element once.
+    let their_env_list: &[Term] = match their_env {
         Term::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
             (Term::Atom(a), Term::List { elements, tail })
                 if a.as_str() == "list" && matches!(**tail, Term::Nil) =>
             {
-                elements.clone()
+                elements
             }
-            (Term::Atom(a), Term::Nil) if a.as_str() == "list" => Vec::new(),
+            (Term::Atom(a), Term::Nil) if a.as_str() == "list" => &[],
             _ => return Err(format!("{where_}: make_fun3 env shape: {their_env:?}")),
         },
         _ => {
@@ -1986,7 +2036,8 @@ fn cmp_call_fun2_lambda(
 /// `{test, Name, Fail, [Args]}`. Each reverses a `resolve_inst` clause
 /// of the form `{Op=I, Args0} -> [L|Args] = resolve_args(Args0),
 /// {test,I,L,Args}` (the `is_*` / `test_arity` / `is_tagged_tuple`
-/// family, beam_disasm.erl ~930-1014, ~1140). Only the opcodes the
+/// family, beam_disasm.erl ~930-1014; is_map shares the shape at
+/// ~1280). Only the opcodes the
 /// corpus exercises plus the obvious siblings are listed; an unlisted
 /// test opcode falls through to the generic path and fails loudly
 /// (better than silently mis-handling a shape we have not verified).
@@ -2603,9 +2654,14 @@ fn beam_disasm_oracle_matches_our_decoder() {
 
         for (our_fn, their_fn_term) in ours.functions.iter().zip(&their_funcs) {
             let their_fn = ref_function(their_fn_term);
+            // Identity includes the entry label: ref_function_entry has
+            // already validated the reference tuple's shape for the
+            // label map above, and our decoder derives the same entry
+            // from the label following func_info.
+            let (_, their_arity, their_entry) = ref_function_entry(their_fn_term);
             assert_eq!(
-                (our_fn.name.as_str(), our_fn.arity),
-                (their_fn.name.as_str(), their_fn.arity),
+                (our_fn.name.as_str(), our_fn.arity, our_fn.entry),
+                (their_fn.name.as_str(), their_arity, their_entry),
                 "{desc}: function identity mismatch"
             );
             assert_eq!(
@@ -2622,16 +2678,18 @@ fn beam_disasm_oracle_matches_our_decoder() {
                 their_fn.code,
             );
 
-            // beam_disasm REVERSES the leading label/line run that
-            // precedes `func_info` for every function after the first
-            // (its get_fun/labels_r peels the next function's leading
-            // labels off the previous body already-reversed and feeds
-            // them to get_funs without re-reversing -- ~404/426). Our
-            // decoder keeps faithful wire order. Empirically the first
-            // function agrees (`label,line`) and every later function is
-            // flipped (`line,label`). So compare the pre-`func_info`
-            // leading run order-INSENSITIVELY (as a multiset of projected
-            // instructions) and the `func_info`-onward body in order.
+            // beam_disasm's leading label/line run ordering is an
+            // artifact of its get_fun/labels_r accumulation: the run
+            // peeled off the previous body arrives reordered, and not
+            // uniformly (the first function agrees with wire order;
+            // later functions are sometimes flipped, sometimes not,
+            // depending on which accumulation path built the run).
+            // Re-deriving that artifact would mean reimplementing
+            // beam_disasm's function walk, so this oracle asserts the
+            // leading run as a multiset of projected instructions
+            // (contents, not order) and leaves ordering to the
+            // func_info-onward body below, which is compared in order
+            // and covers the wire-order guarantee where it matters.
             let our_lead_end = leading_run_len(&our_fn.instructions);
             let their_lead_end = leading_run_len_terms(&their_fn.code);
             assert_eq!(
@@ -2641,8 +2699,7 @@ fn beam_disasm_oracle_matches_our_decoder() {
             );
 
             // Leading run: compare as multisets of projected operand
-            // lists (order-insensitive, accommodating the beam_disasm
-            // reversal).
+            // lists (contents only; see the ordering note above).
             let our_lead = project_insts(&our_fn.instructions[..our_lead_end]);
             let their_lead = project_terms(&their_fn.code[..their_lead_end]);
             assert!(

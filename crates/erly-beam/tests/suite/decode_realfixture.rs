@@ -472,11 +472,20 @@ fn elixir_simple_litt_decodes_two_literals() {
         vec![("add".to_string(), 2u8), ("greet".to_string(), 1u8)]
     );
 
-    // literal 1: the 16-byte exports MD5 binary.
+    // literal 1: the 16-byte exports MD5 binary, pinned byte-for-byte to
+    // the committed fixture's value (`beam_lib:chunks(File, [literals])`
+    // on the pinned OTP returns
+    // <<27,144,0,144,72,142,252,46,94,212,245,150,145,228,89,241>>).
     let Term::Binary(md5) = &literals[1] else {
         panic!("literal[1] should be a binary, got {:?}", literals[1]);
     };
-    assert_eq!(md5.len(), 16, "exports MD5 should be 16 bytes");
+    assert_eq!(
+        md5.as_slice(),
+        &[
+            27, 144, 0, 144, 72, 142, 252, 46, 94, 212, 245, 150, 145, 228, 89, 241
+        ],
+        "exports MD5 should match the committed fixture's value"
+    );
 }
 
 // ---------------------------------------------------------------------------

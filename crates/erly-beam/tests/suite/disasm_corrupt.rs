@@ -1,6 +1,6 @@
 //! Corrupt-input tests for erly-beam.
 //!
-//! The format-crate trust model says malformed or truncated `Code`
+//! The disassembler's trust model says malformed or truncated `Code`
 //! bytes surface as typed [`DisasmError`] variants, never a panic and
 //! never a fabricated operand. Each test patches the committed smoke
 //! fixture's `Code` chunk to inject one specific fault and asserts the
@@ -8,8 +8,10 @@
 //!
 //! The fixture is patched at the IFF level (locate the `Code` chunk,
 //! splice new payload bytes, fix the chunk size + form size + pad) so
-//! the result is a structurally-valid BEAM whose only fault is the one
-//! under test.
+//! the tooling IFF parse still accepts the container and the only
+//! fault the tooling disassembler sees is the one under test.
+//! Executable loader validation is a separate gate and is not
+//! exercised here.
 //!
 //! Binary literals are grouped to mirror the BEAM bit layout (tag in
 //! the low 3 bits, size flags in bits 3-4), which reads against
@@ -22,29 +24,6 @@ use erly_beam::disasm::{DisasmError, disassemble};
 
 const SMOKE: &[u8] = include_bytes!("../fixtures/disasm_smoke.beam");
 const CORPUS_CORE: &[u8] = include_bytes!("../fixtures/disasm_corpus_core.beam");
-
-/// Locate the `Code` chunk in an IFF BEAM: returns
-/// `(header_offset, payload_offset, payload_len)`. The header offset
-/// points at the 4-byte id; payload starts 8 bytes later.
-fn find_code_chunk(bytes: &[u8]) -> (usize, usize, usize) {
-    // Skip FOR1 / size / BEAM (12 bytes), then walk chunks.
-    let mut pos = 12usize;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size = u32::from_be_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        if id == b"Code" {
-            return (pos, pos + 8, size);
-        }
-        let pad = (4 - size % 4) % 4;
-        pos += 8 + size + pad;
-    }
-    panic!("Code chunk not found in fixture");
-}
 
 /// Locate any named chunk in an IFF BEAM: returns
 /// `(header_offset, payload_offset, payload_len)`. Panics if the
@@ -97,27 +76,7 @@ fn disasm_bytes(bytes: &[u8]) -> Result<(), DisasmError> {
 /// `new_payload`. Fixes the chunk size word, the IFF form size, and
 /// the 4-byte pad so [`ParsedBeam::parse`] accepts the result.
 fn with_code_payload(new_payload: &[u8]) -> Vec<u8> {
-    let (hdr, payload_start, old_len) = find_code_chunk(SMOKE);
-    let old_pad = (4 - old_len % 4) % 4;
-    let new_pad = (4 - new_payload.len() % 4) % 4;
-
-    let mut out = Vec::new();
-    // Everything up to and including the chunk id (4 bytes after hdr).
-    out.extend_from_slice(&SMOKE[..hdr + 4]);
-    // New size word.
-    out.extend_from_slice(&(new_payload.len() as u32).to_be_bytes());
-    // New payload + pad.
-    out.extend_from_slice(new_payload);
-    out.extend(std::iter::repeat_n(0u8, new_pad));
-    // The rest of the file, after the old payload + old pad.
-    let rest_start = payload_start + old_len + old_pad;
-    out.extend_from_slice(&SMOKE[rest_start..]);
-
-    // Fix the IFF form size (offset 4, big-endian): total bytes after
-    // the FOR1+size pair, i.e. out.len() - 8.
-    let form_size = (out.len() - 8) as u32;
-    out[4..8].copy_from_slice(&form_size.to_be_bytes());
-    out
+    with_named_chunk_payload(SMOKE, b"Code", new_payload)
 }
 
 /// A minimal valid 20-byte `Code` sub-header (SubSize 16, InstrSet 0,
@@ -492,10 +451,11 @@ fn funt_body_length_not_multiple_of_24_is_typed_error() {
 //   - Line: beam.lines() returns Err
 //   - CInf: beam.compile_info() returns Err
 // Patching the respective chunk to a single 0x00 byte gives a byte
-// slice that the format decoder cannot parse, surfacing ChunkDecode.
+// slice that the sibling chunk decoder cannot parse, surfacing
+// ChunkDecode.
 //
 // Verified: each error path is exercised by its specific chunk being
-// corrupt; a valid fixture passes all three decoders cleanly.
+// corrupt; a valid fixture passes all four decoders cleanly.
 
 #[test]
 fn corrupt_litt_chunk_surfaces_chunk_decode_error() {
