@@ -31,9 +31,8 @@ impl std::error::Error for CookieResolverError {}
 /// Errors returned by the distribution handshake and connection state
 /// machines.
 ///
-/// No `panic!` on user input; no `unwrap` outside tests. Every decode
-/// failure produces a typed variant rather than crashing the state
-/// machine.
+/// No `panic!` on user input: every decode failure produces a typed variant
+/// rather than crashing the state machine.
 #[derive(Debug)]
 pub enum DistError {
     /// The runtime cookie authority rejected this handshake before its challenge.
@@ -43,9 +42,10 @@ pub enum DistError {
     },
     /// The buffer was shorter than the framing required.
     ///
-    /// The state machine retains the partial bytes and waits for more;
-    /// this variant is informational rather than fatal when returned from
-    /// `feed_bytes`.
+    /// In the post-handshake codec (`feed_bytes`) this is informational:
+    /// the state machine retains the partial bytes and waits for more.
+    /// During the handshake a body shorter than the fixed minimum for its
+    /// stage is fatal: the handshake fails closed with this variant.
     Truncated {
         /// Number of bytes required to complete the frame.
         needed: usize,
@@ -138,14 +138,18 @@ pub enum DistError {
         expected: IdentityKind,
     },
 
-    /// A `Term`-shaped field of a control tuple contained malformed ETF.
+    /// Malformed ETF in a `Term`-shaped field: either a control-tuple
+    /// field or a message payload failed to decode.
     EtfDecode {
         /// The underlying decode error from `erly-etf`.
         source: erly_etf::DecodeError,
     },
 
-    /// The MD5 digest in `recv_challenge_reply` or `recv_challenge_ack`
-    /// did not match the expected value.
+    /// The MD5 cookie digest failed: either the digest received in
+    /// `recv_challenge_reply` or `recv_challenge_ack` did not match the
+    /// expected value, or the local digest could not be computed because
+    /// the configured cookie is not representable (a codepoint above
+    /// U+00FF cannot round-trip through OTP's Latin-1 digest formula).
     ///
     /// Reference: `dist_util.erl`'s `gen_digest` and the
     /// challenge-reply / challenge-ack receive paths.
@@ -194,12 +198,13 @@ pub enum DistError {
         missing: DFlags,
     },
 
-    /// The encoded message body exceeds the 4-byte length-prefix capacity
+    /// An encoded extent exceeded the 4-byte length-prefix capacity
     /// (`u32::MAX` bytes).
     ///
-    /// In practice this cannot occur with well-formed Erlang terms because
-    /// the distribution protocol predates 4 GB messages; the check is a
-    /// correctness bound, not a resource limit.
+    /// The direct frame builder returns this when the encoded body exceeds
+    /// the prefix capacity; the fragment builder returns it when checked
+    /// extent arithmetic (fragment count or output length) overflows. The
+    /// check is a correctness bound, not a resource limit.
     FrameTooLarge {
         /// The actual body length that could not be encoded.
         len: usize,
@@ -209,7 +214,9 @@ pub enum DistError {
     /// state machine is willing to buffer.
     ///
     /// The cap (`MAX_FRAME_LEN`) protects against runaway allocation on
-    /// malformed input before bytes are read from the socket.
+    /// malformed input: it is checked at the codec boundary, as soon as a
+    /// length prefix is visible in the bytes already handed to the state
+    /// machine, before the frame body is buffered.
     FrameLengthExceedsCap {
         /// The length declared by the peer.
         declared: usize,
@@ -331,9 +338,8 @@ pub enum DistError {
     ///
     /// OTP's `dist.c:2532-2534` asserts (debug-only) that this position is
     /// `am_Empty` -- the empty atom `''`.  We surface non-`am_Empty` values as
-    /// a typed error to catch protocol drift early: silently accepting an
-    /// unexpected shape here would be the fabrication antipattern named in
-    /// the AGENTS.md pitfalls.
+    /// a typed error to catch protocol drift early instead of silently
+    /// accepting an unexpected shape.
     ///
     /// Note: REG_SEND (ops 6/16) is explicitly excluded from this validation;
     /// `dist.c:2472` documents that the cookie position is intentionally not
@@ -421,7 +427,7 @@ impl fmt::Display for DistError {
                 write!(f, "ETF decode error: {source}")
             }
             Self::BadCookieDigest => {
-                write!(f, "cookie digest mismatch")
+                write!(f, "cookie digest check failed")
             }
             Self::BadHandshakeMessage { tag, expected } => {
                 write!(

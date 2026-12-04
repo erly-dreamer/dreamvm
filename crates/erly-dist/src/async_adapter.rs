@@ -64,7 +64,7 @@ impl<E: fmt::Display> fmt::Display for EnqueueError<E> {
         match self {
             Self::BufferFull { pending_bytes, .. } => write!(
                 f,
-                "outbound buffer at its watermark with {pending_bytes} bytes queued"
+                "outbound buffer at its watermark with {pending_bytes} queued"
             ),
             Self::Fatal(e) => write!(f, "enqueue failed: {e}"),
         }
@@ -164,13 +164,20 @@ pub trait LocalAsyncAdapter {
     /// terms.
     fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>>;
 
-    /// Push as many queued bytes to the socket as it will take right now,
-    /// returning the number flushed.
+    /// Make outbound progress now, returning how much moved.
     ///
-    /// Never parks: a socket that is not writable yields `Ok(0)` and leaves
-    /// the residual queued for the next call. Drive this every cycle, not
-    /// only after an [`enqueue`](Self::enqueue), so a buffer that accumulated
-    /// against a slow peer drains as the peer catches up.
+    /// Never parks. Two adapter shapes implement this seam:
+    ///
+    /// - An inline stream adapter pushes as many queued bytes to the socket
+    ///   as it will take right now; a socket that is not writable yields
+    ///   `Ok(0)` and leaves the residual queued for the next call.
+    /// - A background-writer adapter (such as the QUIC connection) reports
+    ///   the progress its writer task made since the last call; the count is
+    ///   whatever drained in the background, not bytes this call moved.
+    ///
+    /// Drive this every cycle, not only after an [`enqueue`](Self::enqueue),
+    /// so a buffer that accumulated against a slow peer drains as the peer
+    /// catches up.
     ///
     /// # Error contract
     ///

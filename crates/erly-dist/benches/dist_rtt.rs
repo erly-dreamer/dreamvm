@@ -187,8 +187,9 @@ fn bench_pid(node: &str, creation: u32) -> Pid {
 
 /// A small application message: `DistMessage::Send` carrying a single atom.
 ///
-/// The shape an RPC reply or a `gen_server` cast takes on the wire, and the
-/// small-message workload the RTT residual was attributed to.
+/// The floor for the small-message workload the RTT residual was attributed
+/// to: a scalar payload with no structure to encode, so the measured time is
+/// almost entirely framing, handshake bookkeeping, and transport.
 fn small_message(to: &Pid, payload: &Atom) -> DistMessage {
     DistMessage::Send {
         to: to.clone(),
@@ -640,8 +641,10 @@ fn bench_transport_floor(c: &mut Criterion) {
         });
     });
 
-    // Echo side on its own task: the reply crosses the reactor and the
-    // scheduler, so this pays a real park/unpark per direction.
+    // Echo side on its own task: a reply that has not landed yet crosses
+    // tasks through the reactor. `tasked - tokio_tcp` prices that wakeup;
+    // readiness caching can still absorb some turns, so not every round
+    // trip transitions the scheduler.
     group.bench_function("tokio_tcp_tasked", |b| {
         b.iter_custom(|iters| {
             rt.block_on(async {

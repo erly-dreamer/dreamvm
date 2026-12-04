@@ -139,6 +139,10 @@ impl<A: AsyncAdapter + Send + 'static> PeerActor<A> {
         shutdown: Arc<Notify>,
     ) -> Option<PeerDownReason> {
         loop {
+            // Biased, in priority order: teardown first, then caller
+            // commands, then inbound polling. Sustained command traffic can
+            // therefore delay a poll turn; `with_peer` closures that must
+            // progress against inbound traffic drive the adapter themselves.
             ::tokio::select! {
                 biased;
 

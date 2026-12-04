@@ -1,4 +1,5 @@
-// Criterion benchmark for the `erly-rpc` reply hot path.
+// Criterion benchmark for the pending-reply correlation hot path of the
+// `Rpc` state machine (`erly_dist::rpc`).
 //
 // `Rpc::on_event` takes its `DistEvent` by value, so the reply payload --
 // the caller's RPC result, a term of arbitrary size -- moves into the

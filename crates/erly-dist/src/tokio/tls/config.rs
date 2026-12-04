@@ -356,6 +356,12 @@ pub struct TlsConnectOptions {
 }
 
 impl Default for TlsConnectOptions {
+    /// The defaults are loopback test values: in particular the TLS mode is
+    /// [`TlsClientMode::Insecure`] (no certificate verification, test
+    /// fixtures only). Production callers must select an authenticated
+    /// configuration via [`DistTlsConfig::mutual_auth`] or
+    /// [`DistTlsConfig::server_auth`]; `build_client` turns those into the
+    /// negotiated [`TlsConfig`].
     fn default() -> Self {
         Self {
             epmd_address: std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
@@ -404,6 +410,11 @@ impl TlsConnectOptions {
         if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
             return Err(crate::tokio::tls::error::TlsDistTokioError::InvalidConfig {
                 reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
+            });
+        }
+        if self.max_pending_writes_bytes == 0 {
+            return Err(crate::tokio::tls::error::TlsDistTokioError::InvalidConfig {
+                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
             });
         }
         Ok(())

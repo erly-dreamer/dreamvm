@@ -204,9 +204,10 @@ impl DistConnection {
     /// cache as it encodes, and that mutation has no rollback -- so the buffer
     /// may overshoot the limit by at most one message, as OTP's does.
     ///
-    /// Returns `Err(Closed)` immediately if the connection has already emitted
-    /// a `DistEvent::Closed` (i.e. the peer sent a TCP FIN or the dead-peer
-    /// deadline fired). The TCP socket may still be technically open in the
+    /// Returns `Err(Closed)` immediately if the connection has already
+    /// emitted a `DistEvent::Closed` (peer TCP FIN, dead-peer deadline, or
+    /// a terminal write failure -- the shared driver's terminal path covers
+    /// all three). The TCP socket may still be technically open in the
     /// half-close sense, but any data written after `Closed` is silently lost.
     pub fn send(&mut self, msg: DistMessage) -> Result<(), DistBlockingError> {
         if self.state.closed_signaled {
@@ -304,7 +305,9 @@ impl DistConnection {
     /// Flush pending writes and close the connection gracefully.
     ///
     /// Best-effort: tries to flush queued writes before calling
-    /// `shutdown(Write)`. Returns `Err` if the flush or shutdown errors.
+    /// `shutdown(Write)`. A flush that cannot complete (the peer is not
+    /// reading, or the socket errors) drops the residual; `Err` reports only
+    /// the `shutdown(Write)` failure.
     ///
     /// The `Drop` impl calls this and ignores the result.
     pub fn close(mut self) -> Result<(), DistBlockingError> {
@@ -367,8 +370,8 @@ impl Drop for DistConnection {
 }
 
 // The canonical `Adapter` trait lives in the sans-io tier of this crate so
-// callers like `erly-cluster` can name it without pulling in this
-// crate's I/O machinery. Re-exported from lib.rs; the canonical
+// callers can name it without pulling in this crate's I/O machinery.
+// Re-exported from lib.rs; the canonical
 // `impl Adapter for DistConnection` lives here next to the type it impls.
 
 impl Adapter for DistConnection {

@@ -2,15 +2,15 @@
 //! `rpc:call/4` round trips against a BEAM node.
 //!
 //! Exposes [`AsyncClient`] for the standalone case, plus the
-//! [`AsyncRpcDriver`] and [`drive_loop`] primitives that higher-level
-//! hosts (the tokio pool's per-peer tasks, standalone clients) compose into
-//! their own select loops.
+//! [`AsyncRpcDriver`] and [`drive_loop`] primitives for hosts that want to
+//! compose their own select loop. (The tokio pool's per-peer actor drives
+//! its adapter and `Rpc` directly instead, because its `with_peer` closures
+//! need `&mut` access to both -- see `crate::pool::tokio::actor`.)
 //!
 //! ## Quick start
 //!
-//! Most callers use a per-family async wrapper (`erly-supervisor-tokio`,
-//! `erly-net-kernel-tokio`, ...) which embeds an [`AsyncClient`] and adds
-//! typed query methods. Use this crate directly when writing a new wrapper
+//! Most callers embed [`AsyncClient`] in a higher-level type that adds
+//! typed query methods; use this crate directly when writing such a host
 //! or driving an ad-hoc RPC by hand.
 //!
 //! [`AsyncClient::spawn`] takes a connected adapter and an [`Rpc`] state
@@ -72,10 +72,13 @@
 //! ([`drive_loop`], or its own select loop) interleaves command intake
 //! with one [`AsyncRpcDriver::step`] per iteration.
 //!
-//! For a BEAM reader: [`AsyncClient::run_rpc`] is the async analogue of
-//! issuing `rpc:call(Node, M, F, A)` from inside a GenServer. The
-//! caller's process is free to handle other messages while the RPC is in
-//! flight; here, the caller's task is free to select over other futures.
+//! For a BEAM reader: each [`AsyncClient::run_rpc`] future corresponds to one
+//! synchronous `rpc:call(Node, M, F, A)` (OTP delegates it to `erpc:call`,
+//! which blocks its calling process in a receive until the reply or
+//! timeout). The difference is scheduling granularity: a BEAM caller
+//! dedicating a helper process per call keeps the rest of the node
+//! responsive; here the caller's task can select over several in-flight
+//! `run_rpc` futures (or other work) without one process per call.
 //!
 //! ## Main entry points
 //!
@@ -86,8 +89,7 @@
 //! - [`AsyncRpcDriver`] - the per-peer driver for hosts that already own a
 //!   task (a dist pool, a node supervisor). Call [`AsyncRpcDriver::step`]
 //!   in a select loop interleaved with command intake.
-//! - [`drive_loop`] - the canonical select loop shared by [`AsyncClient`]
-//!   and the tokio pool's per-peer tasks.
+//! - [`drive_loop`] - the canonical select loop [`AsyncClient`] runs.
 //! - [`DriverCmd`] / [`DriverEvent`] - the command and lifecycle-event
 //!   channels between a host task and the driver.
 //! - [`DriveError`] / [`ClosedReason`] - the error types threaded through

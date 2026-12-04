@@ -338,11 +338,11 @@ impl BlockingDistState {
 
     /// Compute the readiness-wait slice duration for the waker-based poll loop.
     ///
-    /// Returns `min(remaining, tick_interval, until_next_tick, 1ms floor)`.
-    /// Used by adapter crates to compute their readiness-wait timeout so the
-    /// poll loop wakes for tick management on schedule. Public so the TLS
-    /// sibling module (`crate::blocking::tls`) can use the same logic
-    /// without duplicating field access.
+    /// Returns `min(remaining, tick_interval, until_next_tick)` clamped to a
+    /// 1 ms lower bound. Used by adapter crates to compute their readiness-wait
+    /// timeout so the poll loop wakes for tick management on schedule. Public
+    /// so the TLS sibling module (`crate::blocking::tls`) can use the same
+    /// logic without duplicating field access.
     pub fn poll_select_slice(
         &self,
         now: std::time::Instant,
@@ -944,9 +944,10 @@ pub fn poll<T: BlockingTransport>(
         } else {
             let until_dead = state.not_responding_at.saturating_duration_since(now3);
 
-            // Wait slice: cap at next meaningful deadline (tick / dead-peer /
-            // outer caller timeout / poll_interval). `poll_select_slice` handles
-            // the tick-interval and poll_interval caps; we add the dead-peer cap
+            // Wait slice: cap at the next meaningful deadline (outer caller
+            // timeout / tick interval / next tick / dead-peer).
+            // `poll_select_slice` handles the caller-timeout, tick-interval,
+            // and next-tick caps; we add the dead-peer cap
             // so we wake up to fire PeerNotResponding on schedule. A 1 ms floor
             // prevents busy-spin when a deadline has just expired.
             let select_slice = state
@@ -1813,8 +1814,10 @@ fn alias_mref_reply<'a>(
 /// Flush pending writes and close the connection gracefully.
 ///
 /// Best-effort: tries to flush queued writes, then calls `shutdown_write`.
+/// A flush that cannot complete drops the residual; the returned error
+/// (if any) is the `shutdown_write` failure.
 /// `Drop` impls call this and discard errors; the explicit `close` method on
-/// `DistConnection` surfaces them.
+/// `DistConnection` surfaces it.
 pub fn close<T: BlockingTransport>(
     state: &mut BlockingDistState,
     transport: &mut T,

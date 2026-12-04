@@ -1,7 +1,7 @@
 //! The async RPC driver and the shared [`drive_loop`] function.
 //!
-//! The driver owns the [`Rpc`] state machine (not the caller) because `Rpc` is
-//! `!Sync`. All pending-id allocation happens inside the driver via
+//! The driver owns the [`Rpc`] state machine (not the caller) so that all
+//! pending-id allocation happens inside the driver via
 //! [`DriverCmd::IssueCall`]; the allocated id is returned on a side-channel
 //! oneshot so callers can issue a `Cancel` if the call times out.
 
@@ -410,9 +410,12 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// Bytes the adapter still has queued for the peer, plus the messages the
     /// driver is holding because the adapter would not take them.
     ///
-    /// A number that keeps climbing is a peer that has stopped reading. The
-    /// driver keeps polling inbound throughout, so the connection stays
-    /// diagnosable; individual calls resolve through their own timeouts.
+    /// A number that keeps climbing means the local producer is enqueueing
+    /// faster than the outbound seam drains -- most commonly a peer that has
+    /// stopped reading, but the counts alone do not distinguish producer
+    /// pressure from transport stall. The driver keeps polling inbound
+    /// throughout, so the connection stays diagnosable; individual calls
+    /// resolve through their own timeouts.
     pub fn pending_outbound(&self) -> (usize, usize) {
         (
             self.adapter.pending_write_bytes(),
@@ -480,11 +483,15 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     }
 
     /// Issue an `erpc:call` via the modern `spawn_request` path, register the
-    /// waker, and put the spawn request on the wire **before** returning.
+    /// waker, and queue the request **before** returning.
     ///
-    /// Mirrors [`issue_call`](Self::issue_call): the request is sent through
-    /// the adapter here (not deferred to the next `step()`) so the caller's
-    /// per-call timeout starts only after the request is on the wire.
+    /// Mirrors [`issue_call`](Self::issue_call): the request is encoded and
+    /// offered to the adapter here (not deferred to the next `step()`), so
+    /// the caller's per-call timeout starts only after the message is in the
+    /// adapter's custody. Like `issue_call`, `write_out` enqueues and then
+    /// flushes whatever the socket will take; a residual the transport
+    /// refuses stays queued in the driver's deferred queue and drains on a
+    /// later step.
     ///
     /// If the underlying [`Rpc`] was constructed with `spawn_negotiated =
     /// false`, no message is sent: the method fires `reply_tx` with
@@ -523,14 +530,14 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         Ok((pending_id, send_result))
     }
 
-    /// Issue an `erpc:cast` (fire-and-forget) by putting the spawn request on
-    /// the wire.
+    /// Issue an `erpc:cast` (fire-and-forget) by queueing its spawn request.
     ///
     /// No [`PendingId`] is allocated; the cast's worker process exit is
     /// ignored by the state machine (a late `SpawnReply` finds no
     /// `spawn_index` entry and is silently dropped). The cast message is
-    /// sent through the adapter here so the caller knows the send outcome
-    /// before the method returns.
+    /// offered to the adapter here so the caller knows the admission outcome
+    /// before the method returns; like every outbound send, the transport
+    /// transfer itself completes on the driver's later flush steps.
     ///
     /// Returns `Ok(Ok(()))` on a successful send, `Ok(Err(_))` on an adapter
     /// send failure (the drive loop tears the connection down), and
@@ -573,7 +580,9 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     /// [`StepResult::AdapterError`].
     ///
     /// When [`ProactiveCancel::EveryNthStep`] is configured, this method also
-    /// sweeps all wakers for closed receivers on the Nth step.
+    /// sweeps all wakers for closed receivers on the Nth step. The counter is
+    /// a step-entry cadence: it advances when `step()` begins, before that
+    /// step's poll and outbound drain.
     pub async fn step(&mut self) -> StepResult {
         self.step_count += 1;
 
@@ -805,8 +814,10 @@ async fn wait_cancel_overflow(notify: Option<&Notify>) {
 
 /// The canonical driver loop.
 ///
-/// Both [`AsyncClient`](crate::tokio::rpc::AsyncClient) and the tokio pool's
-/// per-peer tasks call this; defining it once prevents duplicated select logic.
+/// [`AsyncClient`](crate::tokio::rpc::AsyncClient) runs this loop on its own
+/// task; defining it once prevents duplicated select logic. (The tokio pool's
+/// per-peer actor drives its adapter and `Rpc` directly instead, because its
+/// closures need `&mut` access to both -- see `crate::pool::tokio::actor`.)
 ///
 /// The loop interleaves command intake (from `cmd_rx`) with one `step()` call
 /// per iteration. On shutdown (via [`DriverCmd::Shutdown`] or adapter close)
