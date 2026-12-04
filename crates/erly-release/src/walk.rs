@@ -803,7 +803,9 @@ fn slice_of<'a>(
         }
     };
     let end = offset.checked_add(len).ok_or_else(|| out_of_bounds(None))?;
-    bytes.get(offset..end).ok_or_else(|| out_of_bounds(Some(end)))
+    bytes
+        .get(offset..end)
+        .ok_or_else(|| out_of_bounds(Some(end)))
 }
 
 // ---------------------------------------------------------------------------

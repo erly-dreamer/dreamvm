@@ -217,7 +217,9 @@ fn err_env_duplicate_parameter_rejected() {
         )],
     );
     match from_term(term) {
-        Err(AppResourceError::PropertyValueShape { property, detail, .. }) => {
+        Err(AppResourceError::PropertyValueShape {
+            property, detail, ..
+        }) => {
             assert_eq!(property, "env");
             assert_eq!(detail, "duplicate environment parameter");
         }

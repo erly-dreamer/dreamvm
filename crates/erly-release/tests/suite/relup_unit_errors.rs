@@ -692,11 +692,9 @@ fn test_print_relup_exotic_descr_surfaces_print_error() {
 /// `PrintError`.
 #[test]
 fn test_print_map_and_bitstring_extras_round_trip() {
-    use erly_etf::consult::parse_term;
     use erly_etf::Term;
-    use erly_release::relup::{
-        CodeChangeMode, LowLevelInstruction, print_low_level_instruction,
-    };
+    use erly_etf::consult::parse_term;
+    use erly_release::relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
     use erly_symbols::Atom;
 
     let mod_a = Atom::from_utf8(b"mod_a").unwrap();
@@ -727,10 +725,7 @@ fn test_print_map_and_bitstring_extras_round_trip() {
 
 /// Rebuild the `{code_change, [{Mod, Extra}]}` term shape the printer
 /// emits, for exact comparison against the re-parsed output.
-fn code_change_term_shape(
-    instr: &erly_release::relup::LowLevelInstruction,
-    extra: Term,
-) -> Term {
+fn code_change_term_shape(instr: &erly_release::relup::LowLevelInstruction, extra: Term) -> Term {
     let erly_release::relup::LowLevelInstruction::CodeChange { targets, .. } = instr else {
         panic!("expected code_change");
     };
@@ -942,8 +937,8 @@ fn test_print_wide_bigint_round_trips() {
 /// printer regression of the same shape.
 #[test]
 fn test_print_deep_code_change_extra_on_a_small_stack() {
-    use erly_etf::consult::parse_term;
     use erly_etf::Term;
+    use erly_etf::consult::parse_term;
     use erly_release::relup::{CodeChangeMode, LowLevelInstruction, print_low_level_instruction};
     use erly_symbols::Atom;
 

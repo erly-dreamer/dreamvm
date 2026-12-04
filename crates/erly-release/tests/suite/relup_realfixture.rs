@@ -47,10 +47,7 @@ fn load_fixtures() -> Vec<FixtureEntry> {
 #[test]
 fn test_all_fixtures_parse_and_print() {
     let entries = load_fixtures();
-    assert!(
-        !entries.is_empty(),
-        "fixture file is empty"
-    );
+    assert!(!entries.is_empty(), "fixture file is empty");
 
     for entry in &entries {
         let bytes = hex_decode(&entry.etf_hex);

@@ -4,3 +4,4 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc 832fa151f82a5e5d414eaac772985d73a8ff008f155cae974a487bd18dd0eb2f # shrinks to app = App { name: Atom { inner: "a" }, description: None, id: None, vsn: None, modules: [], registered: [], applications: [], optional_applications: [], env: [(Atom { inner: "m" }, Atom(Atom { inner: "a" })), (Atom { inner: "m" }, Atom(Atom { inner: "a" }))], mod_callback: None, start_phases: None, included_applications: [], max_p: None, max_t: None, runtime_dependencies: [], other: [] }

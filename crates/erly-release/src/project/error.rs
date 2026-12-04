@@ -76,7 +76,9 @@ pub(crate) fn io_err(path: impl Into<PathBuf>, source: io::Error) -> ProjectErro
 /// `Ok(false)`, which would report an unreadable project as "not a
 /// project" instead of surfacing the I/O failure the combined detector
 /// promises.
-pub(crate) fn metadata_or_none(path: &std::path::Path) -> Result<Option<fs::Metadata>, ProjectError> {
+pub(crate) fn metadata_or_none(
+    path: &std::path::Path,
+) -> Result<Option<fs::Metadata>, ProjectError> {
     match fs::metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),

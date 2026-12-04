@@ -550,8 +550,12 @@ fn test_gnu_sparse_entry_is_rejected() {
     gnu.sparse[0].set_length(512);
     gnu.set_real_size(512);
     header.set_cksum();
-    b.append_data(&mut header, "lib/app-1.0/priv/sparse.bin", &vec![0u8; 512][..])
-        .expect("append sparse entry");
+    b.append_data(
+        &mut header,
+        "lib/app-1.0/priv/sparse.bin",
+        &vec![0u8; 512][..],
+    )
+    .expect("append sparse entry");
     let tar = b.into_inner().expect("tar build");
 
     let err = from_tarball_bytes(&tar).unwrap_err();

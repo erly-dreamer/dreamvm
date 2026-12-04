@@ -126,7 +126,11 @@ fn live_mix() {
         return;
     }
     let root = fixture_path("mix_demo");
-    if !fixture_cache_ready(&root, "deps/plug", "prime the fixture cache (module header has the fetch steps)") {
+    if !fixture_cache_ready(
+        &root,
+        "deps/plug",
+        "prime the fixture cache (module header has the fetch steps)",
+    ) {
         return;
     }
     let tree = match mix_deps_tree(&root) {
@@ -167,7 +171,11 @@ fn live_rebar3() {
         return;
     }
     let root = fixture_path("rebar3_demo");
-    if !fixture_cache_ready(&root, "_build/default/lib/cowboy", "prime the fixture cache (module header has the fetch steps)") {
+    if !fixture_cache_ready(
+        &root,
+        "_build/default/lib/cowboy",
+        "prime the fixture cache (module header has the fetch steps)",
+    ) {
         return;
     }
     let tree = match rebar3_tree(&root) {
@@ -202,7 +210,11 @@ fn live_gleam_tree() {
         return;
     }
     let root = fixture_path("gleam_demo");
-    if !fixture_cache_ready(&root, "build/packages/wisp", "prime the fixture cache (module header has the fetch steps)") {
+    if !fixture_cache_ready(
+        &root,
+        "build/packages/wisp",
+        "prime the fixture cache (module header has the fetch steps)",
+    ) {
         return;
     }
     let tree = match gleam_deps_tree(&root) {
@@ -227,7 +239,11 @@ fn live_gleam_list() {
         return;
     }
     let root = fixture_path("gleam_demo");
-    if !fixture_cache_ready(&root, "build/packages/wisp", "prime the fixture cache (module header has the fetch steps)") {
+    if !fixture_cache_ready(
+        &root,
+        "build/packages/wisp",
+        "prime the fixture cache (module header has the fetch steps)",
+    ) {
         return;
     }
     let deps = match gleam_deps_list(&root) {
