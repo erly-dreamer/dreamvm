@@ -165,9 +165,6 @@ fn write_atom(name: &str, out: &mut String) {
 }
 
 fn write_bigint(b: &BigInt, out: &mut String) {
-    if matches!(b.sign, Sign::Negative) {
-        out.push('-');
-    }
     // Reconstruct the decimal value from little-endian base-256 digits.
     // u128 holds up to 2^128 - 1; the parser's i128 range covers magnitudes
     // up to 2^127 (i128::MIN), so 17+ bytes is the true overflow threshold.
@@ -195,11 +192,22 @@ fn write_bigint(b: &BigInt, out: &mut String) {
         }
         shift += 8;
     }
+    // Zero magnitude carries no sign: `-0` would parse back as an
+    // untyped zero with a misleading leading minus. All-zero digits never
+    // overflow, so a negative zero never reaches the hex fallback.
+    if matches!(b.sign, Sign::Negative) && !overflowed && mag == 0 {
+        out.push('0');
+        return;
+    }
+    if matches!(b.sign, Sign::Negative) {
+        out.push('-');
+    }
     if overflowed {
         // Fallback: emit hex-encoded digits for bignums beyond u128 range.
         // These cannot round-trip through the decimal parser, but they are
         // outside the i128 value space this crate models, so the fallback
-        // is acceptable (the BigInt was constructed externally).
+        // is acceptable (the BigInt was constructed externally). All-zero
+        // digits never overflow, so a negative zero never reaches here.
         out.push_str("16#");
         for d in b.digits.iter().rev() {
             let _ = write!(out, "{d:02X}");

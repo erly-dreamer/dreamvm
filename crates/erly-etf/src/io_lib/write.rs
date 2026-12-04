@@ -252,7 +252,16 @@ fn write_leaf(
         Term::Atom(a) => push_atom(out, a.as_str(), mode.unicode()),
         Term::Nil => out.push_str("[]"),
         Term::Binary(bytes) => write_binary(out, bytes, depth, mode),
-        Term::BitBinary(bb) => write_bit_binary(out, bb, depth),
+        Term::BitBinary(bb) => {
+            // A byte-aligned bitstring IS a binary in OTP (`<<1,2:8>>` is
+            // `is_binary`), so it renders through the same mode-aware
+            // route instead of the numeric bit writer.
+            if bb.bits_in_last_byte() == 8 {
+                write_binary(out, bb.bytes(), depth, mode)
+            } else {
+                write_bit_binary(out, bb, depth)
+            }
+        }
         // Pids, ports and refs carry node- and runtime-specific textual forms
         // that a sans-io renderer cannot reproduce in full. Funs (`Export`,
         // `NewFun`) carry their whole identity in the Term and render
@@ -344,15 +353,17 @@ fn write_leaf(
         }
         // A local fun (closure) prints as `#Fun<module.OldIndex.OldUniq>`.
         // OTP source: `erts/emulator/beam/erl_printf_term.c:674-690` (FUN_DEF,
-        // `is_local_fun`) prints the defining module atom, then `fe->old_index`
-        // and `fe->old_uniq` separated by dots. The wire NEW_FUN_EXT carries
-        // those exact values in its OldIndex / OldUniq fields (decode.rs), so
-        // this render is byte-faithful sans-io -- unlike pids/ports/refs whose
-        // textual form depends on runtime state not present in the Term.
+        // `is_local_fun`) prints the defining module's raw atom-name bytes
+        // (`PRINT_BUF` of `erts_atom_get_name`) with no atom quoting, then
+        // `fe->old_index` and `fe->old_uniq` separated by dots. The wire
+        // NEW_FUN_EXT carries those exact values in its OldIndex / OldUniq
+        // fields (decode.rs), so this render is byte-faithful sans-io --
+        // unlike pids/ports/refs whose textual form depends on runtime
+        // state not present in the Term.
         // `~p` and `~w` render identically (OTP has no print-mode branch here).
         Term::NewFun(nf) => {
             out.push_str("#Fun<");
-            erly_symbols::push_atom_name(out, nf.module.as_str());
+            out.push_str(nf.module.as_str());
             out.push('.');
             push_i64(out, i64::from(nf.old_index));
             out.push('.');
@@ -798,10 +809,13 @@ fn write_bit_binary(out: &mut String, bb: &crate::BitBinary, depth: i32) {
 }
 
 fn write_bigint(out: &mut String, b: &BigInt) {
-    if matches!(b.sign, Sign::Negative) {
+    // Zero magnitude carries no sign -- OTP has no `-0` bignum, and the
+    // radix formatter normalizes the same way.
+    let mag = bigint_decimal(&b.digits);
+    if matches!(b.sign, Sign::Negative) && mag != "0" {
         out.push('-');
     }
-    out.push_str(&bigint_decimal(&b.digits));
+    out.push_str(&mag);
 }
 
 /// Convert little-endian base-256 digits to a decimal string.
@@ -1218,12 +1232,51 @@ mod tests {
         );
     }
 
-    // A module name needing quoting (non-ident atom) is quoted in the render,
-    // matching OTP's atom-name printing inside `#Fun<...>`.
+    // A module name needing quoting in ordinary atom position is emitted
+    // RAW inside `#Fun<...>`: the C branch prints the atom-name bytes with
+    // PRINT_BUF and no quoting (erl_printf_term.c:681-682).
     #[test]
-    fn local_closure_quotes_module_atom() {
+    fn local_closure_prints_module_name_raw() {
         let f = local_new_fun("has space", 0, 5);
-        assert_eq!(write(&f), "#Fun<'has space'.0.5>");
+        assert_eq!(write(&f), "#Fun<has space.0.5>");
+    }
+
+    // A zero-magnitude BigInt with a negative sign prints without the
+    // sign: OTP has no `-0` bignum, and `-0` would mislead.
+    #[test]
+    fn negative_zero_bigint_prints_without_sign() {
+        let t = Term::BigInt(crate::BigInt {
+            sign: crate::Sign::Negative,
+            digits: vec![0, 0],
+        });
+        assert_eq!(write(&t), "0");
+    }
+
+    // A byte-aligned bit binary IS a binary in OTP (`<<1,2:8>>` is
+    // `is_binary`), so it renders through the same mode-aware route as
+    // `Term::Binary`: `~w` prints bytes numerically, `~p` quotes printable
+    // bytes. A genuinely partial final byte keeps the numeric bit form.
+    #[test]
+    fn aligned_bit_binary_renders_through_the_binary_route() {
+        let printable = Term::BitBinary(crate::BitBinary::new(vec![104, 105], 8).unwrap());
+        assert_eq!(write(&printable), "<<104,105>>");
+        assert_eq!(
+            print_single_line(&printable, -1, true, false, false, PrintableRange::Latin1),
+            "<<\"hi\">>"
+        );
+        let raw = Term::BitBinary(crate::BitBinary::new(vec![0], 8).unwrap());
+        assert_eq!(
+            print_single_line(&raw, -1, true, false, false, PrintableRange::Latin1),
+            "<<0>>"
+        );
+        let partial = Term::BitBinary(crate::BitBinary::new(vec![0b1010_0000], 4).unwrap());
+        // OTP prints the significant bits' value: `<<160:4>>` displays as
+        // `<<10:4>>` on the pinned OTP shell.
+        assert_eq!(write(&partial), "<<10:4>>");
+        assert_eq!(
+            print_single_line(&partial, -1, true, false, false, PrintableRange::Latin1),
+            "<<10:4>>"
+        );
     }
 
     /// A proper list of integer codepoints (`tail = Nil`).

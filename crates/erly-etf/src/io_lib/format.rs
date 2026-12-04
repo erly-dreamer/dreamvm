@@ -1718,6 +1718,29 @@ fn flatten_chardata_one<'a>(
     Ok(None)
 }
 
+/// Gate and append one integer chardata codepoint, applying OTP's value
+/// gates: latin1 `~s` accepts `0..=255` (`iolist_to_chars/1`,
+/// io_lib_format.erl:789-793), unicode `~ts` accepts any non-negative
+/// integer OTP's `cdata_to_chars/1` keeps -- which for this crate's
+/// `String` output is the Unicode scalar values (`char::from_u32`).
+fn push_chardata_codepoint(
+    cp: u32,
+    term: &Term,
+    unicode: bool,
+    out: &mut String,
+) -> Result<(), IoLibError> {
+    if !unicode && cp > 255 {
+        return Err(IoLibError::wrong_type(
+            's',
+            "a latin1 codepoint (0..=255)",
+            term,
+        ));
+    }
+    char::from_u32(cp)
+        .map(|ch| out.push(ch))
+        .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term))
+}
+
 /// Append one non-list chardata item to `out`.
 fn flatten_chardata_leaf(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
     match term {
@@ -1728,48 +1751,39 @@ fn flatten_chardata_leaf(term: &Term, out: &mut String, unicode: bool) -> Result
             out.push(*v as char);
             Ok(())
         }
-        Term::Integer(v) if *v >= 0 => {
-            // OTP's `iolist_to_chars/1` (used by plain `~s`, latin1 mode)
-            // gates on `C >= 0, C =< 255`. Any integer above 255 fails the
-            // guard and is treated as a nested list, which then fails with
-            // `function_clause` -> `badarg` (OTP `io_lib_format.erl:789-793`).
-            // OTP's `cdata_to_chars/1` (used by `~ts`, unicode mode) accepts
-            // any non-negative integer as a codepoint (`is_integer(C)`, no
-            // upper bound). Mirror both gates:
-            if !unicode && *v > 255 {
-                return Err(IoLibError::wrong_type(
-                    's',
-                    "a latin1 codepoint (0..=255)",
-                    term,
-                ));
-            }
-            char::from_u32(*v as u32)
-                .map(|ch| out.push(ch))
-                .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term))
-        }
-        // OTP's `cdata_to_chars` accepts any integer codepoint via `is_integer/1`
-        // with no upper bound, so a bignum-encoded codepoint is valid for `~ts`.
-        // OTP's `iolist_to_chars` (latin1 `~s`) rejects any value > 255, which
-        // includes bignums since they cannot fit in a latin1 byte. The erly
-        // decoder never normalises a SMALL_BIG/LARGE_BIG down to Integer, so a
-        // bignum arrives here as BigInt. In non-unicode (latin1 `~s`) mode,
-        // every BigInt exceeds 255 and is rejected. In unicode (`~ts`) mode,
-        // accept non-negative bignums that are valid Unicode scalar values.
+        Term::Integer(v) if *v >= 0 => push_chardata_codepoint(
+            u32::try_from(*v).expect("non-negative i32 fits u32"),
+            term,
+            unicode,
+            out,
+        ),
+        // OTP's chardata gates are on the integer VALUE, not the wire
+        // representation: `iolist_to_chars([C|Cs]) when is_integer(C), C
+        // >= 0, C =< 255` (io_lib_format.erl:789) and `cdata_to_chars`'s
+        // bare `is_integer(C)`. The erly decoder never normalises a
+        // SMALL_BIG/LARGE_BIG down to Integer, so a non-minimal bignum
+        // carrying a byte value arrives here as a BigInt and must format
+        // exactly like the same value in the Integer arm.
         Term::BigInt(_) => {
-            if !unicode {
-                // Any bignum is > 255, so it's always a latin1 error for `~s`.
-                return Err(IoLibError::wrong_type(
-                    's',
-                    "a latin1 codepoint (0..=255)",
-                    term,
-                ));
-            }
-            bigint_to_i64(term)
+            match bigint_to_i64(term)
                 .filter(|v| *v >= 0)
                 .and_then(|v| u32::try_from(v).ok())
-                .and_then(char::from_u32)
-                .map(|ch| out.push(ch))
-                .ok_or_else(|| IoLibError::wrong_type('s', "a valid codepoint integer", term))
+            {
+                Some(cp) => push_chardata_codepoint(cp, term, unicode, out),
+                // Beyond i64/u32: OTP keeps such a bignum as a chardata
+                // integer for `~ts`; this crate's String output cannot
+                // hold it, and every such value also fails the latin1
+                // value gate.
+                None => Err(IoLibError::wrong_type(
+                    's',
+                    if unicode {
+                        "a valid codepoint integer"
+                    } else {
+                        "a latin1 codepoint (0..=255)"
+                    },
+                    term,
+                )),
+            }
         }
         Term::Binary(bytes) => {
             push_string_binary(bytes, unicode, out);
@@ -1823,5 +1837,32 @@ mod tests {
         }
         let binary_tail = list(vec![Term::SmallInteger(b'a')], Term::Binary(b"b".to_vec()));
         assert_eq!(format("~ts", &[binary_tail]).unwrap(), "ab");
+    }
+
+    #[test]
+    fn string_directives_gate_bigint_by_value_like_otp() {
+        // OTP's latin1 `~s` gate is on the integer value (`iolist_to_chars`
+        // accepts `C >= 0, C =< 255`, io_lib_format.erl:789), not the ETF
+        // representation: a non-minimal SMALL_BIG carrying 200 decodes as
+        // a BigInt and formats like the same value inside a charlist. A
+        // top-level integer argument has no `iolist_to_chars` clause and
+        // stays rejected, exactly like OTP.
+        let byte_value = Term::BigInt(crate::BigInt {
+            sign: crate::Sign::Positive,
+            digits: vec![200],
+        });
+        let nested = list(vec![byte_value.clone()], Term::Nil);
+        assert_eq!(format("~s", &[nested.clone()]).unwrap(), "\u{c8}");
+        assert_eq!(format("~ts", &[nested]).unwrap(), "\u{c8}");
+        assert!(format("~s", std::slice::from_ref(&byte_value)).is_err());
+        // Values above the latin1 byte range stay rejected in `~s`.
+        let above = list(
+            vec![Term::BigInt(crate::BigInt {
+                sign: crate::Sign::Positive,
+                digits: vec![0, 1],
+            })],
+            Term::Nil,
+        );
+        assert!(format("~s", &[above]).is_err());
     }
 }
