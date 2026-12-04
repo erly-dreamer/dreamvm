@@ -416,11 +416,7 @@ impl Encoder<'_> {
                 self.push_u8(TAG_NIL_EXT);
             }
             Term::Binary(bytes) => {
-                self.push_u8(TAG_BINARY_EXT);
-                let len = u32::try_from(bytes.len())
-                    .expect("BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
-                self.push_u32_be(len);
-                self.push_bytes(bytes);
+                self.write_binary_parts(bytes);
             }
             Term::BitBinary(bb) => {
                 // An empty bitstring (`<<>>`) is wire-identical to an empty
@@ -432,12 +428,7 @@ impl Encoder<'_> {
                     self.push_u8(TAG_BINARY_EXT);
                     self.push_u32_be(0);
                 } else {
-                    let len = u32::try_from(bb.bytes().len())
-                        .expect("BIT_BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
-                    self.push_u8(TAG_BIT_BINARY_EXT);
-                    self.push_u32_be(len);
-                    self.push_u8(bb.bits_in_last_byte());
-                    self.push_bytes(bb.bytes());
+                    self.write_bit_binary_parts(bb.bytes(), bb.bits_in_last_byte());
                 }
             }
             Term::Pid(pid) => {
@@ -629,6 +620,41 @@ impl Encoder<'_> {
             self.push_u8(TAG_LARGE_TUPLE_EXT);
             self.push_u32_be(arity as u32);
         }
+    }
+
+    /// Emit a `BINARY_EXT` (tag 109) with its length field.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `bytes` exceeds the 4 GiB u32 wire field; such a
+    /// payload has no ETF encoding, so writing a wrapped length would
+    /// silently corrupt the output.
+    pub(crate) fn write_binary_parts(&mut self, bytes: &[u8]) {
+        let len = u32::try_from(bytes.len())
+            .expect("BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
+        self.push_u8(TAG_BINARY_EXT);
+        self.push_u32_be(len);
+        self.push_bytes(bytes);
+    }
+
+    /// Emit a `BIT_BINARY_EXT` (tag 77) for a non-empty payload.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `bytes` exceeds the 4 GiB u32 wire field; such a
+    /// payload has no ETF encoding, so writing a wrapped length would
+    /// silently corrupt the output.
+    pub(crate) fn write_bit_binary_parts(&mut self, bytes: &[u8], bits_in_last_byte: u8) {
+        debug_assert!(
+            (1..=8).contains(&bits_in_last_byte),
+            "bits_in_last_byte must be 1..=8"
+        );
+        let len = u32::try_from(bytes.len())
+            .expect("BIT_BINARY_EXT payload exceeds the 4 GiB u32 wire limit");
+        self.push_u8(TAG_BIT_BINARY_EXT);
+        self.push_u32_be(len);
+        self.push_u8(bits_in_last_byte);
+        self.push_bytes(bytes);
     }
 
     fn begin_list<'a>(&mut self, elements: &'a [Term], tail: &'a Term) -> Option<EncodeFrame<'a>> {

@@ -19,9 +19,9 @@ use smallvec::SmallVec;
 
 use crate::decode::{Decoder, LARGE_BIG_DIGIT_BYTE_CAP, VERSION_BYTE, tag};
 use crate::encode::{
-    Encoder, TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT, TAG_INTEGER_EXT, TAG_LIST_EXT,
-    TAG_MAP_EXT, TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEWER_REFERENCE_EXT,
-    TAG_NIL_EXT, TAG_RECORD_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
+    Encoder, TAG_BINARY_EXT, TAG_EXPORT_EXT, TAG_INTEGER_EXT, TAG_LIST_EXT, TAG_MAP_EXT,
+    TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
+    TAG_RECORD_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT,
     VERSION_BYTE as ENC_VERSION_BYTE,
 };
 use crate::error::DecodeError;
@@ -155,9 +155,9 @@ enum VisitFrame {
 ///
 /// Trailing bytes in the term body are checked after that term's callbacks
 /// run. For compressed input, bytes after the zlib stream are checked before
-/// any callbacks run, and the inflated body must hold exactly one term: a
-/// tree decoder ([`decode_with_prefix`]) accepts trailing inner bytes after
-/// the first inner term instead.
+/// any callbacks run, and the inflated body must hold exactly one term: the
+/// tree decoder [`crate::decode_with_prefix`] ignores inner trailing bytes
+/// after the first inner term instead.
 ///
 /// # Errors
 ///
@@ -672,18 +672,27 @@ impl<'a> EtfSink<'a> {
     }
 
     /// Write a `BINARY_EXT` (tag 109).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `bytes` exceeds the 4 GiB u32 wire field; such a
+    /// payload has no ETF encoding, so writing a wrapped length would
+    /// silently corrupt the output.
     pub fn write_binary(&mut self, bytes: &[u8]) {
-        self.enc.push_u8(TAG_BINARY_EXT);
-        self.enc.push_u32_be(bytes.len() as u32);
-        self.enc.push_bytes(bytes);
+        self.enc.write_binary_parts(bytes);
     }
 
     /// Write a `BIT_BINARY_EXT` (tag 77), emitting an empty `BINARY_EXT`
     /// when `bytes` is empty.
     ///
-    /// For non-empty `bytes`, `bits_in_last_byte` must be `1..=8` -- the
+    /// For non-empty `bytes`, `bits_in_last_byte` must be `1..=8`: the
     /// count of significant bits in the final byte, high bits first --
     /// the same domain [`BitBinary`](crate::BitBinary) validates.
+    ///
+    /// # Panics
+    ///
+    /// Panics when non-empty `bytes` exceeds the 4 GiB u32 wire field;
+    /// such a payload has no ETF encoding.
     pub fn write_bit_binary(&mut self, bytes: &[u8], bits_in_last_byte: u8) {
         debug_assert!(
             bytes.is_empty() || (1..=8).contains(&bits_in_last_byte),
@@ -693,10 +702,7 @@ impl<'a> EtfSink<'a> {
             self.enc.push_u8(TAG_BINARY_EXT);
             self.enc.push_u32_be(0);
         } else {
-            self.enc.push_u8(TAG_BIT_BINARY_EXT);
-            self.enc.push_u32_be(bytes.len() as u32);
-            self.enc.push_u8(bits_in_last_byte);
-            self.enc.push_bytes(bytes);
+            self.enc.write_bit_binary_parts(bytes, bits_in_last_byte);
         }
     }
 
@@ -761,26 +767,28 @@ impl<'a> EtfSink<'a> {
 
     /// Write a `LIST_EXT` header; caller must follow with `len` elements and a tail term.
     ///
-    /// `len` must fit the 32-bit wire field (`u32::MAX`).
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the 32-bit wire field; such a header
+    /// has no ETF encoding, and a wrapped count would silently corrupt
+    /// the output.
     pub fn write_list_header(&mut self, len: usize) {
-        debug_assert!(
-            u32::try_from(len).is_ok(),
-            "LIST_EXT element count exceeds the u32 wire field"
-        );
+        let len = u32::try_from(len).expect("LIST_EXT element count exceeds the u32 wire field");
         self.enc.push_u8(TAG_LIST_EXT);
-        self.enc.push_u32_be(len as u32);
+        self.enc.push_u32_be(len);
     }
 
     /// Write a `MAP_EXT` header; caller must follow with `len` `(key, value)` term pairs.
     ///
-    /// `len` must fit the 32-bit wire field (`u32::MAX`).
+    /// # Panics
+    ///
+    /// Panics when `len` exceeds the 32-bit wire field; such a header
+    /// has no ETF encoding, and a wrapped count would silently corrupt
+    /// the output.
     pub fn write_map_header(&mut self, len: usize) {
-        debug_assert!(
-            u32::try_from(len).is_ok(),
-            "MAP_EXT pair count exceeds the u32 wire field"
-        );
+        let len = u32::try_from(len).expect("MAP_EXT pair count exceeds the u32 wire field");
         self.enc.push_u8(TAG_MAP_EXT);
-        self.enc.push_u32_be(len as u32);
+        self.enc.push_u32_be(len);
     }
 
     /// Write a `RECORD_EXT` header and field names; caller must follow with `field_names.len()` field values.
