@@ -126,17 +126,28 @@ pub fn parse_function_type(term: &Term) -> Result<FunctionType, ParseError> {
 
 /// Parse a single `is_subtype` constraint from an absform term.
 ///
-/// Wire shape: `{type,ANNO,constraint,[{atom,ANNO,is_subtype},[Var,Type]]}`
+/// Wire shape: `{type,ANNO,constraint,[{atom,ANNO,is_subtype},[Var,Type]]}`.
+/// Every tag in that shape is required: the outer node must be tagged
+/// `type`, the constraint name atom `is_subtype`, and the left operand a
+/// `{var, ANNO, Name}` node with a concrete name. OTP's builder
+/// (`erl_parse.yrl` `build_constraint`) rejects a wildcard `_` left
+/// operand as a bad type variable.
 #[doc(hidden)]
 pub fn parse_type_constraint(term: &Term) -> Result<TypeConstraint, ParseError> {
     // {type, ANNO, constraint, [{atom, _, is_subtype}, [Var, Type]]}
-    let elems = untagged(term, 4, "constraint")?;
-    let anno = decode_anno(elems[0].clone())?;
-    let name_str = expect_atom(elems[1].clone())?;
+    // The outer tag is validated here rather than left to dispatch:
+    // this entry point is individually reachable.
+    let elems = tuple_elements(term, 4, "constraint")?;
+    let outer_tag = expect_atom(elems[0].clone())?;
+    if outer_tag.as_str() != "type" {
+        return Err(ParseError::UnknownTypeTag { tag: outer_tag });
+    }
+    let anno = decode_anno(elems[1].clone())?;
+    let name_str = expect_atom(elems[2].clone())?;
     if name_str.as_str() != "constraint" {
         return Err(ParseError::UnknownTypeTag { tag: name_str });
     }
-    let args_list = list_elements(&elems[2])?;
+    let args_list = list_elements(&elems[3])?;
     if args_list.len() != 2 {
         return Err(ParseError::WrongArity {
             expected: 2,
@@ -158,17 +169,22 @@ pub fn parse_type_constraint(term: &Term) -> Result<TypeConstraint, ParseError> 
         });
     }
     // Left operand: OTP's builder emits a `{var, _, Name}` node here and
-    // rejects every other node kind as a bad type variable, so a non-var
-    // tag has no vocabulary at this position. (The wildcard name `_`,
-    // which OTP's builder also rejects, is not re-checked here.)
+    // rejects every other node kind, and the wildcard `_` name, as a bad
+    // type variable. A non-var tag has no vocabulary at this position;
+    // the wildcard is reported naming the variable.
     let lhs = parse_type_expr(&var_type_list[0])?;
-    if !matches!(lhs, TypeExpr::Var { .. }) {
+    let TypeExpr::Var { name: lhs_name, .. } = &lhs else {
         let tag = tuple_tag(&var_type_list[0])
             .cloned()
             .ok_or(ParseError::ExpectedTuple {
                 got: describe(&var_type_list[0]),
             })?;
         return Err(ParseError::UnknownTypeTag { tag });
+    };
+    if lhs_name.as_str() == "_" {
+        return Err(ParseError::UnknownTypeTag {
+            tag: lhs_name.clone(),
+        });
     }
     let rhs = parse_type_expr(&var_type_list[1])?;
     Ok(TypeConstraint {
@@ -509,9 +525,17 @@ fn parse_ann_type(term: &Term) -> Result<TypeExpr, ParseError> {
 }
 
 /// Extract the atom name from a `{var, ANNO, Name}` term.
+///
+/// The `var` tag is required: this helper also runs outside the
+/// tag-dispatching entry points (e.g. an `ann_type` pair's variable), so
+/// a differently-tagged node must not decode as a variable.
 fn parse_var_name(term: &Term) -> Result<Atom, ParseError> {
-    let elems = untagged(term, 3, "var")?;
-    expect_atom(elems[1].clone())
+    let elems = tuple_elements(term, 3, "var")?;
+    let tag = expect_atom(elems[0].clone())?;
+    if tag.as_str() != "var" {
+        return Err(ParseError::UnknownTypeTag { tag });
+    }
+    expect_atom(elems[2].clone())
 }
 
 // ---------------------------------------------------------------------------

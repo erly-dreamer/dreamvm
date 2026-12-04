@@ -804,6 +804,67 @@ fn type_constraint_rejects_non_var_left_operand() {
 }
 
 #[test]
+fn type_constraint_rejects_wildcard_left_operand() {
+    // OTP's builder rejects the wildcard variable as the constraint's
+    // left operand ("bad type variable", probed against pinned OTP).
+    let term = tuple(vec![
+        term_atom("type"),
+        small_int(1),
+        term_atom("constraint"),
+        list(vec![
+            atom_type(1, "is_subtype"),
+            list(vec![var_type(1, "_"), type_any(1)]),
+        ]),
+    ]);
+    match parse_type_constraint(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("_"));
+        }
+        other => panic!("expected UnknownTypeTag(_) for the wildcard LHS, got {other:?}"),
+    }
+}
+
+#[test]
+fn type_constraint_rejects_bogus_outer_tag() {
+    // The outer node must be tagged `type`: parse_type_constraint is
+    // individually reachable, so `{bogus, ...}` cannot ride in on the
+    // dispatcher's check.
+    let term = tuple(vec![
+        term_atom("bogus"),
+        small_int(1),
+        term_atom("constraint"),
+        list(vec![
+            atom_type(1, "is_subtype"),
+            list(vec![var_type(1, "V"), type_any(1)]),
+        ]),
+    ]);
+    match parse_type_constraint(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("bogus"));
+        }
+        other => panic!("expected UnknownTypeTag(bogus), got {other:?}"),
+    }
+}
+
+#[test]
+fn ann_type_pair_rejects_non_var_name_node() {
+    // The `{var, ANNO, Name}` element of an `ann_type` pair must carry
+    // the `var` tag even though the pair is parsed outside the
+    // tag-dispatching entry point.
+    let term = tuple(vec![
+        term_atom("ann_type"),
+        small_int(1),
+        list(vec![atom_type(1, "not_a_var"), type_any(1)]),
+    ]);
+    match parse_type_expr(&term) {
+        Err(ParseError::UnknownTypeTag { tag }) => {
+            assert_eq!(tag, Atom::known("atom"));
+        }
+        other => panic!("expected UnknownTypeTag(atom), got {other:?}"),
+    }
+}
+
+#[test]
 fn type_list_maybe_improper() {
     // maybe_improper_list(integer(), atom()) -- a two-parameter type that
     // we surface as TypeExpr::Call so both args are preserved (the earlier
