@@ -1,6 +1,7 @@
 {
   "otp_release": "29",
   "erts_version": "17.1.1",
+  "capture": "compiled and result-observed on stock OTP 29.1.2 (ERTS 17.1.1); every result re-observed against these exact blob digests",
   "modules": [
     {
       "module": "bucket_c_map_collisions",
