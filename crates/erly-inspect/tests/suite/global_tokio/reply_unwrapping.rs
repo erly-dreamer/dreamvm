@@ -29,6 +29,28 @@ fn extract_single_arg(msg: &DistMessage) -> Term {
     }
 }
 
+/// Extract the argument list from a recorded `global:*` RegSend call
+/// (`{'$gen_call', From, {call, M, F, Args, Gleader}}`).
+fn extract_args(msg: &DistMessage) -> Vec<Term> {
+    let DistMessage::RegSend { message, .. } = msg else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected tuple envelope");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request element should be a tuple");
+    };
+    match &request[3] {
+        Term::List { elements, tail } => {
+            assert!(matches!(tail.as_ref(), Term::Nil), "args must be proper");
+            elements.clone()
+        }
+        Term::Nil => vec![],
+        other => panic!("expected args list, got {other:?}"),
+    }
+}
+
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
 }
@@ -224,13 +246,25 @@ async fn set_lock_nodes_false_reply_returns_false() {
 /// recorded oracle row and the archived generator's confirmed holder.
 #[tokio::test]
 async fn set_lock_retries_zero_false_reply_returns_false() {
-    let live = build_live(vec![atom_term("false")]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![atom_term("false")]);
+    let live = GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let id = LockId::new(atom_term("my_resource"), atom_term("me"));
     let result = live
-        .set_lock_retries(id, vec![], LockRetries::Finite(0))
+        .set_lock_retries(id.clone(), vec![], LockRetries::Finite(0))
         .await
         .expect("set_lock_retries");
     assert!(!result);
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(
+        extract_args(&msgs[0]),
+        vec![
+            Term::Tuple(vec![atom_term("my_resource"), atom_term("me")]),
+            Term::Nil,
+            Term::Integer(0),
+        ],
+        "the outgoing set_lock/3 request must carry the id tuple, empty node list, and 0"
+    );
 }
 
 /// `set_lock_retries` accepts the explicit infinite policy.
@@ -242,13 +276,25 @@ async fn set_lock_retries_zero_false_reply_returns_false() {
 /// archived contention controls own.
 #[tokio::test]
 async fn set_lock_retries_infinity_true_reply_returns_true() {
-    let live = build_live(vec![atom_term("true")]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![atom_term("true")]);
+    let live = GlobalClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let id = LockId::new(atom_term("my_resource"), atom_term("me"));
     let result = live
-        .set_lock_retries(id, vec![], LockRetries::Infinity)
+        .set_lock_retries(id.clone(), vec![], LockRetries::Infinity)
         .await
         .expect("set_lock_retries");
     assert!(result);
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(
+        extract_args(&msgs[0]),
+        vec![
+            Term::Tuple(vec![atom_term("my_resource"), atom_term("me")]),
+            Term::Nil,
+            atom_term("infinity"),
+        ],
+        "the outgoing set_lock/3 request must carry the infinity retry term"
+    );
 }
 
 /// `del_lock` with `true` decodes to `Ok(())`.

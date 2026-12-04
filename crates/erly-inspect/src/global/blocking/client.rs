@@ -231,7 +231,11 @@ impl<A: Adapter> GlobalClient<A> {
     /// `Ok(false)` when the resource is contested. Positive finite values
     /// permit bounded retries; [`LockRetries::Infinity`] can block until the
     /// configured RPC timeout when the lock remains contested. Same
-    /// worker-scoped custody as [`set_lock`](Self::set_lock).
+    /// worker-scoped custody as [`set_lock`](Self::set_lock), and the same
+    /// timeout caveat: the deadline bounds only the local reply wait, so
+    /// a worker already admitted by the peer's `rex` keeps retrying on
+    /// the peer and may still acquire the lock after this call has
+    /// returned an error.
     ///
     /// Reference: `lib/kernel/src/global.erl::set_lock/3` spec and
     /// implementation, lines 626-648.
@@ -264,6 +268,11 @@ impl<A: Adapter> GlobalClient<A> {
     }
 
     /// Call `global:del_lock(Id, Nodes)` (arity 2: explicit node set).
+    ///
+    /// Same acknowledgement semantics as [`del_lock`](Self::del_lock): the
+    /// `true` reply acknowledges call completion only and says nothing
+    /// about a lock held by a different holder. Delete from the same peer
+    /// owner that acquired the lock when release must be established.
     ///
     /// Reference: `lib/kernel/src/global.erl::del_lock/2` spec,
     /// lines 658-660.

@@ -18,6 +18,30 @@ const TEST_NAME: &str = "my_global_name";
 const BOOT_EVAL: &str =
     "Pid = spawn(fun() -> receive _ -> ok end end), global:register_name(my_global_name, Pid).";
 
+/// `true` when `reason` matches `{'EXIT', {badarg, _}}`, the inner shape
+/// OTP produces for the boot race this fixture retries: `global:registered_names/0`
+/// reads the `global_names` ETS table (`global.erl:530-535`) and raises
+/// `badarg` before the global name server creates it, and `rex` wraps the
+/// exit as `{badrpc, {'EXIT', {badarg, _}}}` (`rpc.erl::rpcify_exception/1`).
+fn is_missing_global_table_exit(reason: &Term) -> bool {
+    let Term::Tuple(outer) = reason else {
+        return false;
+    };
+    if outer.len() != 2 {
+        return false;
+    }
+    let Term::Atom(tag) = &outer[0] else {
+        return false;
+    };
+    if tag.as_str() != "EXIT" {
+        return false;
+    }
+    let Term::Tuple(inner) = &outer[1] else {
+        return false;
+    };
+    inner.len() == 2 && matches!(&inner[0], Term::Atom(a) if a.as_str() == "badarg")
+}
+
 fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
     fixture
         .connect_live_with_retry(
@@ -27,8 +51,15 @@ fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
             |live| match live.registered_names() {
                 Ok(_) => SentinelStep::Ready,
                 Err(GlobalClientError::NodeDown { .. })
-                | Err(GlobalClientError::RpcTimeout { .. })
-                | Err(GlobalClientError::BadRpc { .. }) => SentinelStep::Transient,
+                | Err(GlobalClientError::RpcTimeout { .. }) => SentinelStep::Transient,
+                // Only the identified missing-table boot error retries;
+                // any other badrpc reason (undef, system_limit, ...) is
+                // terminal and must surface.
+                Err(GlobalClientError::BadRpc { reason, .. })
+                    if is_missing_global_table_exit(&reason) =>
+                {
+                    SentinelStep::Transient
+                }
                 Err(e) => SentinelStep::Fatal(format!("registered_names sentinel: {e:?}")),
             },
         )
@@ -44,14 +75,16 @@ fn connect_to_fixture(fixture: &OtpFixture) -> GlobalClient {
 ///
 /// - `Ok(vec![])` -- global module running but the spawned process hasn't
 ///   registered yet.
-/// - `Err(BadRpc { ... })` -- `global:registered_names/0` reads the
-///   `global_names` ETS table (`global.erl:530-535`); before the global
-///   name server has created it the call raises and `rex` wraps the exit
-///   as `{badrpc, _}`. Treated as "not yet ready"; we retry.
+/// - `Err(BadRpc { {'EXIT', {badarg, _}}, .. })` -- `global:registered_names/0`
+///   reads the `global_names` ETS table (`global.erl:530-535`); before the
+///   global name server has created it the call raises and `rex` wraps the
+///   exit as `{badrpc, _}`. This one identified shape is treated as "not
+///   yet ready" and retried.
 ///
-/// Any other error variant (Adapter, RpcTimeout, NodeDown, UnexpectedReply)
-/// propagates immediately: infrastructure faults, or a semantic reply
-/// shape that no amount of retrying will fix.
+/// Any other error variant (Adapter, RpcTimeout, NodeDown, UnexpectedReply,
+/// or a BadRpc with any other reason) propagates immediately:
+/// infrastructure faults, or semantic replies no amount of retrying will
+/// fix.
 fn wait_for_test_name(live: &mut GlobalClient, budget: Duration) {
     let target = TEST_NAME;
     poll_until(
@@ -66,7 +99,11 @@ fn wait_for_test_name(live: &mut GlobalClient, budget: Duration) {
                     PollStep::NotYet
                 }
             }
-            Err(GlobalClientError::BadRpc { .. }) => PollStep::NotYet,
+            Err(GlobalClientError::BadRpc { reason, .. })
+                if is_missing_global_table_exit(&reason) =>
+            {
+                PollStep::NotYet
+            }
             Err(e) => PollStep::Fatal(format!("unexpected live error: {e:?}")),
         },
         budget,
@@ -208,7 +245,11 @@ fn global_live_against_real_otp() {
     );
 
     // set_lock / del_lock: an uncontested lock is acquired immediately
-    // (true) and released cleanly (always true -> Ok(())).
+    // (true). The del_lock `true` reply acknowledges call completion on
+    // the same peer owner that acquired the lock -- it does not
+    // establish anything about a lock held by a different holder (OTP
+    // replies true unconditionally and removes only the calling worker's
+    // participation).
     let lock_id = LockId::new(
         Term::Atom(Atom::known("erly_global_realotp_lock")),
         Term::Pid(live_pid.clone()),
