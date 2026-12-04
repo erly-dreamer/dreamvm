@@ -72,6 +72,12 @@ const EXPECTED_DISPATCH_LABELS: &[&str] = &[
     "change_code_timeout",
 ];
 
+/// Setup tokens the archived capture probe recognized; the probe failed the
+/// capture loudly on anything else. The reader rejects other tokens so a
+/// drifted row cannot silently change a derived expectation (e.g. the
+/// Suspended projection in `assert_get_status`).
+const KNOWN_SETUP_OPS: [&str; 4] = ["suspend", "log_on", "state_badrpc", "emit_event"];
+
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
@@ -86,6 +92,12 @@ fn load_oracle() -> Vec<Entry> {
             "duplicate oracle scenario description: {:?}",
             entry.description
         );
+        for op in entry.setup_ops.split(';').filter(|op| !op.is_empty()) {
+            assert!(
+                KNOWN_SETUP_OPS.contains(&op),
+                "oracle setup op {op:?} is outside the capture probe's vocabulary"
+            );
+        }
     }
     for expected in EXPECTED_SCENARIOS {
         assert!(

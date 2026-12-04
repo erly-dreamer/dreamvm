@@ -216,8 +216,12 @@ handle_cast(_, S) -> {noreply, S}.
 ";
 
 /// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
-/// Returns the raw reply `Term` on success, panics on any transport or
-/// timeout failure.
+/// Retries transient connect/send/poll failures on a fresh connection until
+/// the 20s overall deadline; panics if no reply has arrived by then. Note
+/// that a timed-out attempt whose call still executed on the peer is NOT
+/// reconciled before resubmission -- the spawned subject tolerates a
+/// duplicate start (the retry's `{error, {already_started, _}}` result only
+/// ends the duplicate process).
 fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
     let peer = fixture.peer_node_name();
     let mut opts = fixture.connect_options();
@@ -265,6 +269,20 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
                 };
             for ev in events {
                 rpc.on_event(ev);
+            }
+            // The peer's rpc worker monitors our synthesised caller pid, and
+            // the state machine answers its MONITOR_P with a queued
+            // MONITOR_P_EXIT that only reaches the wire if this driver
+            // drains it -- the same contract as the cover fixture driver.
+            let mut outbound_ok = true;
+            while let Some(out) = rpc.take_outbound() {
+                if DistConnection::send(&mut conn, out).is_err() {
+                    outbound_ok = false;
+                    break;
+                }
+            }
+            if !outbound_ok {
+                break None;
             }
             match rpc.poll(pending_id) {
                 Status::Ready(reply) => break Some(reply),
