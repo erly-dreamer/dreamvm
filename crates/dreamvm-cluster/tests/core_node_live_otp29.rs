@@ -1270,12 +1270,22 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
                         read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
                         "nodeup"
                     );
+                    assert_eq!(
+                        read_atom_str(&atoms_a, read_tuple_elem(read, w, 2)),
+                        name_b.as_str(),
+                        "bare nodeup must name the connected peer"
+                    );
                     bare_ups += 1;
                 }
                 Some(3) => {
                     assert_eq!(
                         read_atom_str(&atoms_a, read_tuple_elem(read, w, 1)),
                         "nodeup"
+                    );
+                    assert_eq!(
+                        read_atom_str(&atoms_a, read_tuple_elem(read, w, 2)),
+                        name_b.as_str(),
+                        "map nodeup must name the connected peer"
                     );
                     let info_map = read.tuple_element_1based(w, 3).unwrap().raw();
                     let nt_val = map_get_general(read, None, info_map, nt_key, None)
@@ -1285,7 +1295,15 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
                     let cid_val = map_get_general(read, None, info_map, cid_key, None)
                         .unwrap()
                         .expect("connection_id in FlatMap");
-                    assert!(cid_val.as_small().unwrap() >= 1);
+                    let conn_id = rt_a
+                        .node()
+                        .peer_connection_id(&name_b)
+                        .expect("peer connection recorded once connected");
+                    assert_eq!(
+                        cid_val.as_small(),
+                        Some(i64::try_from(conn_id).expect("connection id fits i64")),
+                        "nodeup connection_id must be the peer's recorded connection"
+                    );
                     map_ups += 1;
                 }
                 other => panic!("unexpected nodeup arity {other:?}"),
@@ -1345,7 +1363,23 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
             .reg_send_detached(&name_b, pid_a, echo_atom, detached_64k.clone(), None)
         {
             Ok(()) => {}
-            Err(DistNodeError::TxQueueFull { .. }) => {
+            Err(DistNodeError::TxQueueFull {
+                peer,
+                queued_bytes,
+                max_bytes,
+            }) => {
+                assert_eq!(peer, name_b, "backpressure must name the congested peer");
+                assert_eq!(
+                    max_bytes, 4096,
+                    "backpressure must report the configured byte watermark"
+                );
+                // Each burst message estimates far above the 4 KiB watermark,
+                // so the byte budget (not the 4,096-slot command channel)
+                // must be what refused the send.
+                assert!(
+                    queued_bytes >= max_bytes,
+                    "byte-budget refusal must report queued {queued_bytes} >= max {max_bytes}"
+                );
                 saw_tx_full = true;
                 break;
             }
@@ -1390,14 +1424,10 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
 
 #[cfg(feature = "tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
+async fn core_node_mutual_tls_roundtrip() {
     use dreamvm_cluster::NodeTlsConfig;
-    use dreamvm_core_heap::term_cmp::map_get_general;
-    use erly_dist::{DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    // Part 1: Mutual-TLS (`Framing::Packet4`) two-node roundtrip!
+    // Mutual-TLS (`Framing::Packet4`) two-node roundtrip!
     let tmp = tempfile::tempdir().expect("tempdir");
     let ca_path = tmp.path().join("ca.pem");
     let cert_path = tmp.path().join("cert.pem");
@@ -1495,8 +1525,37 @@ async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
 
     rt_b.finish_shutdown().await;
     rt_a.finish_shutdown().await;
+    epmd.shutdown().await;
+}
 
-    // Part 2: Real 4-tick silence `NetTickTimeout` (`nodedown_reason => net_tick_timeout`)!
+/// Plaintext two-node tick exercise: a peer that completes the handshake and
+/// then sends nothing is brought down by the real silence `NetTickTimeout`
+/// (`nodedown_reason => net_tick_timeout`), after at least one observable
+/// `[0, 0, 0, 0]` heartbeat tick. Runs ungated so plaintext-only builds
+/// (no `tls` feature) keep this coverage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn core_node_four_tick_silence_timeout() {
+    use dreamvm_core_heap::term_cmp::map_get_general;
+    use erly_dist::{DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let epmd = EpmdLease::start(
+        EpmdStrategy::Embedded,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+    )
+    .await
+    .unwrap();
+
+    let atoms_a = Arc::new(AtomTable::with_bootstrap());
+    let nodes_a = Arc::new(NodeIdentityTable::new());
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+
     let silent_listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await
         .unwrap();

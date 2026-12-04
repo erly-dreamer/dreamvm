@@ -70,15 +70,39 @@ async fn listen_registers_visible_node_and_stop_deregisters() {
     node.stop_listening();
     assert!(node.listen_addr().is_none());
 
+    // Bounded deregistration wait: EPMD reaps the registration once the
+    // node's connection closes. `timeout_at` caps each lookup at the shared
+    // deadline so a hung `port_please` cannot outrun it, and the last
+    // observation is kept for the failure message.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut gone = false;
-    for _ in 0..50 {
-        if let Ok(PortResponse::NotFound { .. }) = client.port_please(short_name).await {
-            gone = true;
-            break;
+    let mut last_seen = String::from("never polled");
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, client.port_please(short_name)).await {
+            Ok(Ok(PortResponse::NotFound { .. })) => {
+                gone = true;
+                break;
+            }
+            Ok(Ok(PortResponse::Found(reg))) => {
+                last_seen = format!("still registered on port {}", reg.port);
+            }
+            Ok(Err(err)) => {
+                last_seen = format!("port_please error: {err}");
+            }
+            Err(_elapsed) => {
+                last_seen = "deadline exceeded mid-lookup".to_owned();
+                break;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(20)),
+        )
+        .await;
     }
-    assert!(gone, "stop_listening must deregister DREAM from EPMD");
+    assert!(
+        gone,
+        "stop_listening must deregister DREAM from EPMD; last observation: {last_seen}"
+    );
 }
 
 #[tokio::test]

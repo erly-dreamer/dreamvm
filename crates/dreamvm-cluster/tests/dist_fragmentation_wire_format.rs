@@ -15,7 +15,7 @@
 //! connection with "corrupted distribution header" if the first fragment has a
 //! stray `131 'D'` after the 18-byte frag header.
 //!
-//! DREAM advertises `DFLAG_FRAGMENTS` and delegates the codec to `erly-erldist`;
+//! DREAM advertises `DFLAG_FRAGMENTS` and delegates the codec to `erly-dist`;
 //! these tests drive that codec directly (no live `erl` node needed), the same
 //! encoder DREAM's outbound dist path uses, and pin the OTP layout.
 
@@ -125,4 +125,12 @@ fn continuation_fragments_are_bare_frag_cont() {
             "continuation fragment {i} must be DIST_FRAG_CONT('F')",
         );
     }
+    // The walk above must have consumed the whole wire: no trailing partial
+    // frame may remain.
+    assert_eq!(
+        off,
+        wire.len(),
+        "fragment walk must consume the wire exactly; {} trailing bytes",
+        wire.len() - off,
+    );
 }

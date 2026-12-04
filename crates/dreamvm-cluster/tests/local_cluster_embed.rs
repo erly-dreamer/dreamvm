@@ -308,5 +308,26 @@ async fn link_fault_drop_duplicate_and_reorder_over_live_tcp() {
     assert_eq!(got_reord, vec![3, 2, 1]);
 
     cluster.clear_link_fault(&a, &b).await.expect("clear fault");
+    // Restoration: with no fault installed, the next message is delivered
+    // as-is and in order.
+    node_a
+        .send_detached_to_pid(
+            &b,
+            peer_b_on_a,
+            target_id_serial,
+            DetachedTerm::Immediate(RawWord::small(7)),
+            None,
+        )
+        .expect("send after clear");
+    let got_clear = recv_small_ints(
+        &mut recv_actor,
+        &dir_b,
+        &mut wheel_b,
+        1,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(got_clear, vec![7]);
+
     cluster.stop().await;
 }
