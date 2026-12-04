@@ -16,9 +16,6 @@ pub enum SchedulerRuntimeError {
     /// Invalid node name supplied to `VmConfig`.
     #[error("invalid node name '{0}'")]
     InvalidNodeName(String),
-    /// Scheduler stopped before startup completed.
-    #[error("scheduler stopped during VM boot")]
-    SchedulerBootStopped,
     /// OS thread creation failed while starting scheduler workers.
     #[error("failed to spawn scheduler thread: {0}")]
     ThreadSpawn(String),
@@ -298,13 +295,18 @@ impl BeamBootError {
         &self.detail
     }
 
-    /// Application boot source, when `stage() == ApplicationBoot`.
+    /// Application boot source, when the error was built through
+    /// [`Self::application_boot`] (which also sets that stage). A
+    /// detail-only [`Self::new`] value with the same stage carries none.
     #[must_use]
     pub const fn as_application_boot_source(&self) -> Option<&BootExecError> {
         self.application_boot.as_ref()
     }
 
-    /// Kernel `.app` load source, when `stage() == KernelApplication` (`feature = "beam-core"`).
+    /// Kernel `.app` load source, when the error was built through
+    /// [`Self::kernel_application`] (`feature = "beam-core"`, which also sets
+    /// that stage). A detail-only [`Self::new`] value with the same stage
+    /// carries none.
     #[cfg(feature = "beam-core")]
     #[must_use]
     pub const fn as_kernel_application_source(
@@ -313,13 +315,17 @@ impl BeamBootError {
         self.kernel_app.as_ref()
     }
 
-    /// Rejected application name string, when `stage() == InvalidApplicationName`.
+    /// Rejected application name string, when the error was built through
+    /// [`Self::invalid_application_name_err`] (which also sets that stage). A
+    /// detail-only [`Self::new`] value with the same stage carries none.
     #[must_use]
     pub fn invalid_application_name(&self) -> Option<&str> {
         self.invalid_app_name.as_ref().map(|(s, _)| s.as_str())
     }
 
-    /// Atom error for rejected application name, when `stage() == InvalidApplicationName`.
+    /// Atom error for rejected application name, when the error was built
+    /// through [`Self::invalid_application_name_err`]. A detail-only
+    /// [`Self::new`] value with the same stage carries none.
     #[must_use]
     pub const fn as_invalid_application_name_source(&self) -> Option<&AtomError> {
         match &self.invalid_app_name {
@@ -328,7 +334,9 @@ impl BeamBootError {
         }
     }
 
-    /// Child-command installation error source, when `stage() == ChildCommands`.
+    /// Child-command installation error source, when the error was built
+    /// through [`Self::child_commands`]. A detail-only [`Self::new`] value
+    /// with the same stage carries none.
     #[must_use]
     pub const fn as_child_commands_source(&self) -> Option<&ChildCommandInstallError> {
         self.child_commands.as_ref()
