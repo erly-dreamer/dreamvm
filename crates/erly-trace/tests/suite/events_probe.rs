@@ -324,7 +324,10 @@ fn negative_size_exceeds_cap() {
     // isolates the size guard: with the cap removed the same bytes
     // would still probe true.
     let mut bytes = op0_frame(104 /* SMALL_TUPLE_EXT */, &[0x03 /* arity=3 */]);
-    assert!(probe(&bytes), "arity-3 prefix should probe true before patching");
+    assert!(
+        probe(&bytes),
+        "arity-3 prefix should probe true before patching"
+    );
     let over: u32 = 16 * 1024 * 1024 + 1;
     bytes[1..5].copy_from_slice(&over.to_be_bytes());
     assert!(!probe(&bytes), "size over 16 MiB should probe false");

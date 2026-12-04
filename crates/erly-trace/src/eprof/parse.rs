@@ -41,10 +41,7 @@ pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {
     // Find the first non-blank line (with its 1-based number) to
     // determine mode; the number doubles as the diagnostic location for
     // an unrecognised header and as the block context for Total mode.
-    let first_non_blank = text
-        .lines()
-        .enumerate()
-        .find(|(_, l)| !l.trim().is_empty());
+    let first_non_blank = text.lines().enumerate().find(|(_, l)| !l.trim().is_empty());
 
     let mode = match &first_non_blank {
         Some((_, l)) if l.trim_start().starts_with("****** Process ") => EprofMode::Procs,

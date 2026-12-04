@@ -526,7 +526,10 @@ fn block_after_process_header_without_column_header_reports_header_line() {
     let err = parse(text).expect_err("expected Malformed");
     match err {
         EprofError::Malformed { line, detail } => {
-            assert_eq!(line, 2, "diagnostic must carry the process-header line: {detail}");
+            assert_eq!(
+                line, 2,
+                "diagnostic must carry the process-header line: {detail}"
+            );
             assert!(detail.contains("column header"), "got {detail}");
         }
         other => panic!("expected Malformed, got {other:?}"),
@@ -561,7 +564,10 @@ fn malformed_missing_total_row() {
     let err = parse(text).expect_err("expected Malformed");
     match err {
         EprofError::Malformed { line, detail } => {
-            assert_eq!(line, 5, "the bottom separator is the context line: {detail}");
+            assert_eq!(
+                line, 5,
+                "the bottom separator is the context line: {detail}"
+            );
             assert!(detail.contains("Total row"), "got {detail}");
         }
         other => panic!("expected Malformed, got {other:?}"),
@@ -579,7 +585,10 @@ fn malformed_missing_bottom_separator() {
     let err = parse(text).expect_err("expected Malformed");
     match err {
         EprofError::Malformed { line, detail } => {
-            assert_eq!(line, 5, "the last consumed data row is the context: {detail}");
+            assert_eq!(
+                line, 5,
+                "the last consumed data row is the context: {detail}"
+            );
             assert!(detail.contains("bottom separator"), "got {detail}");
         }
         other => panic!("expected Malformed, got {other:?}"),
