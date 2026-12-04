@@ -1,3 +1,4 @@
+use crate::support::hex_decode;
 use erly_etf::{Term, decode_with_prefix};
 use erly_inspect::sys::{
     SysError, SysState, parse_change_code_reply, parse_get_log_reply, parse_get_state_reply,
@@ -112,17 +113,6 @@ fn load_oracle() -> Vec<Entry> {
         );
     }
     parsed.entry
-}
-
-fn hex_decode(s: &str) -> Vec<u8> {
-    assert!(
-        s.len().is_multiple_of(2),
-        "hex string has even length: {s:?}"
-    );
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex byte"))
-        .collect()
 }
 
 fn decode_reply(entry: &Entry) -> Term {

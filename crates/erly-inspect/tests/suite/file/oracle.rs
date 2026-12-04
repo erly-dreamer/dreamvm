@@ -1,3 +1,4 @@
+use crate::support::hex_decode;
 use std::collections::BTreeSet;
 
 use erly_etf::{Term, decode_with_prefix};
@@ -49,16 +50,8 @@ struct Entry {
     reply_hex: String,
 }
 
-fn decode_hex(value: &str) -> Vec<u8> {
-    assert!(value.len().is_multiple_of(2));
-    (0..value.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).unwrap())
-        .collect()
-}
-
 fn reply(entry: &Entry) -> Term {
-    decode_with_prefix(&decode_hex(&entry.reply_hex))
+    decode_with_prefix(&hex_decode(&entry.reply_hex))
         .unwrap_or_else(|error| panic!("{}: invalid ETF: {error}", entry.description))
 }
 

@@ -1,3 +1,4 @@
+use crate::support::hex_decode;
 use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::{Term, decode_with_prefix};
 use erly_inspect::cluster::{
@@ -24,7 +25,8 @@ struct Oracle {
 struct Entry {
     description: String,
     op: String,
-    /// Provenance: the call arg. Not used by assertions.
+    /// Placeholder column from the capture format (`"-"` for every
+    /// entry here). Not used by assertions.
     #[allow(dead_code)]
     call_arg: String,
     reply_hex: String,
@@ -34,21 +36,34 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Every dispatch key the fixture must carry, once each.
+const EXPECTED_OPS: [&str; 13] = [
+    "all",
+    "info_named",
+    "info_bag",
+    "info_duplicate_bag",
+    "info_ordered_set",
+    "info_unnamed",
+    "info_undefined",
+    "fixed_true",
+    "fixed_false",
+    "fixed_undefined",
+    "fixation_fixed",
+    "fixation_unfixed",
+    "fixation_undefined",
+];
+
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
-    assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
-    parsed.entry
-}
-
-fn hex_decode(s: &str) -> Vec<u8> {
-    assert!(
-        s.len().is_multiple_of(2),
-        "hex string has even length: {s:?}"
+    let mut ops: Vec<&str> = parsed.entry.iter().map(|e| e.op.as_str()).collect();
+    ops.sort_unstable();
+    let mut expected = EXPECTED_OPS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        ops, expected,
+        "oracle fixture must carry each scenario exactly once"
     );
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex byte"))
-        .collect()
+    parsed.entry
 }
 
 fn decode_reply(entry: &Entry) -> Term {
@@ -63,13 +78,19 @@ fn test_rpc() -> Rpc {
 }
 
 /// Discard the `(PendingId, DistMessage)` pair from a verb call and return
-/// the `ReplyParser`. The sans-io verbs are pure -- they only mutate the
-/// `Rpc` counter, and we never actually send the message in this test.
+/// the `ReplyParser`. The sans-io verbs are pure: they only mutate the
+/// `Rpc` state (the call counter plus the pending-entry bookkeeping for
+/// the built request). This test builds one `Rpc` before the loop and
+/// reuses it for every parse, so those pending entries accumulate across
+/// scenarios; nothing is ever sent on the wire.
 fn all_parser(rpc: &mut Rpc) -> ReplyParser<Vec<EtsTableId>> {
     let (_, _, parser) = all(rpc).expect("all builds without error");
     parser
 }
 
+/// The request's table selector is fixed here and does not participate
+/// in reply parsing: the `info` reply parser decodes the returned
+/// proplist regardless of which table was requested.
 fn info_named_parser(rpc: &mut Rpc) -> ReplyParser<Option<erly_inspect::cluster::ets::EtsInfo>> {
     use erly_symbols::Atom;
     let name = Atom::from_utf8(b"oracle_named_set").expect("valid atom");
@@ -157,7 +178,7 @@ fn assert_all(entry: &Entry, reply: Term, rpc: &mut Rpc) {
         "{}: ets:all must contain at least one Name id (got {:?})",
         entry.description, ids
     );
-    // The three named tables must be in the list.
+    // The four named tables must be in the list.
     let has_named_set = ids
         .iter()
         .any(|id| matches!(id, EtsTableId::Name(a) if a.as_str() == "oracle_named_set"));
@@ -268,6 +289,12 @@ fn assert_info_named(entry: &Entry, reply: Term, rpc: &mut Rpc) {
     assert!(
         owner.creation() > 0,
         "{}: owner pid creation must be > 0 (ADR 0012)",
+        entry.description
+    );
+    assert_eq!(
+        owner.node().as_str(),
+        "clets_oracle_peer@127.0.0.1",
+        "{}: owner pid must decode with the capture node",
         entry.description
     );
 }

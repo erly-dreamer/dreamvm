@@ -87,6 +87,7 @@ mod supervisor;
 mod supervisor_blocking;
 #[cfg(feature = "tokio")]
 mod supervisor_tokio;
+mod support;
 mod sys;
 #[cfg(feature = "blocking")]
 mod sys_blocking;
