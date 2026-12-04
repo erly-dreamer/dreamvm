@@ -1,9 +1,9 @@
 %% EUnit tests for erly_companion.
 %%
-%% Compiled and run by `cargo xtask test-companion-beams`, which uses the
-%% mise-pinned erlc/erl for one OTP major (the default test target). Tests
-%% should be portable across the supported peer-OTP range; pin a specific
-%% major in the xtask command if a test ever needs to be version-sensitive.
+%% Compiled and run by `cargo xtask test-companion-beams`, which compiles
+%% against the LAST `[[erlang]]` row of `otp-matrix.toml` (the newest
+%% pinned major); the runner takes no version argument. Tests should
+%% therefore be portable across the supported peer-OTP range.
 %%
 %% NOTE on the race fix: the `{nodedown, _}` arm of `anchor_loop/2`
 %% carries a receive-with-after-0 drain, so a `{dismiss, From, Ref}` or
@@ -23,11 +23,13 @@
 %% ---------------------------------------------------------------------
 
 version_returns_compiled_protocol_version_test() ->
-    %% The companion module's `-vsn` attribute is the protocol version
-    %% the Rust side checks. Bumping it is a deliberate cross-side
-    %% change; this test catches accidental drift between the source
-    %% and the rebuilt .beam.
-    ?assertEqual(7, erly_companion:version()).
+    %% version/0 and the module's `-vsn` attribute are two independent
+    %% authorities for the protocol version the Rust side checks.
+    %% Bumping it is a deliberate cross-side change; this test catches
+    %% accidental drift between the two authorities in this source.
+    ?assertEqual(7, erly_companion:version()),
+    ?assertMatch({vsn, [7]},
+                 lists:keyfind(vsn, 1, erly_companion:module_info(attributes))).
 
 %% ---------------------------------------------------------------------
 %% Cleanup actions: coverage teardown
@@ -387,16 +389,10 @@ action_failures_are_reported_in_action_order_test() ->
 %% ({nodedown, _} first), then resume and verify the dismiss arm fires.
 nodedown_drains_pending_dismiss_test() ->
     Self = self(),
-    %% An action that signals back if it runs. If actions run despite the
-    %% dismiss, this message lands and the test fails.
-    RecordPid = spawn(fun() ->
-        receive
-            stop -> ok
-        after 5000 ->
-            ok
-        end
-    end),
-    Actions = [{apply, erlang, send, [RecordPid, action_ran]}],
+    %% An action that signals back if it runs: if actions run despite
+    %% the dismiss, `action_ran` lands in Self's mailbox and the test
+    %% fails.
+    Actions = [{apply, erlang, send, [Self, action_ran]}],
     %% Install the anchor against the local node so the kernel's real
     %% nodedown never fires (we are the local node; we are not going
     %% anywhere). The race signal is a hand-injected `{nodedown, _}`.
@@ -415,14 +411,14 @@ nodedown_drains_pending_dismiss_test() ->
     after 2000 ->
         error({timeout_waiting_for_dismiss_reply, mailbox_contents()})
     end,
-    %% Verify actions did not run.
+    %% Verify actions did not run: the action's signal must be absent
+    %% from the mailbox the action targets.
     receive
         action_ran ->
             error(actions_ran_despite_dismiss_winning_race)
     after 100 ->
         ok
     end,
-    RecordPid ! stop,
     ok.
 
 %% Same race shape with the `{cleanup, _}` message instead of `{dismiss, _}`.
@@ -494,9 +490,12 @@ monitor_node_notalive_runs_actions_test() ->
     Actions = [{apply, erlang, send, [Self, action_ran]}],
     %% A bogus node name guaranteed to be not-alive.
     BogusNode = 'definitely_not_alive_test@nowhere.invalid',
-    %% install_anchor returns {ok, Pid} even though monitor_node will
-    %% raise notalive; the try-catch arm makes the anchor run actions
-    %% immediately and exit.
+    %% install_anchor returns {ok, Pid}; monitor_node does NOT raise
+    %% notalive here because the LOCAL node is alive. The monitor traps
+    %% to the disconnected-peer path, which sends {nodedown, BogusNode}
+    %% immediately, and the anchor runs the actions and exits. The
+    %% literal catch error:notalive arm in anchor_init is NOT exercised
+    %% by this fixture (see the header comment above).
     {ok, _Anchor} = erly_companion:install_anchor(BogusNode, Actions),
     receive
         action_ran -> ok

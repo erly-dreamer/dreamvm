@@ -98,8 +98,9 @@ pub struct CompanionBeam {
     /// OTP major version this `.beam` was compiled against.
     pub otp_major: u32,
     /// Module name encoded in the `.beam` (always `erly_companion`).
-    /// Exposed for asserting against the peer's `code:which/1` result
-    /// after a load.
+    /// Pass it as the module argument to `code:load_binary/3` when
+    /// installing the blob, and to `code:which/1` afterwards to verify
+    /// the load took (`non_existing` means the module is not loaded).
     pub module: Atom,
     /// The companion's protocol version, parsed from the `.beam`'s `vsn`
     /// attribute. Equal to [`COMPANION_PROTOCOL_VSN`] for every bundled

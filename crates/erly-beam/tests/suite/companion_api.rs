@@ -1,4 +1,4 @@
-//! API tests for `erly-companion-beams`.
+//! API tests for the companion `.beam` bundle shipped in `erly-beam`.
 //!
 //! These tests exercise the Rust API -- `all()`, `for_otp_major`, struct
 //! fields, and the `COMPANION_PROTOCOL_VSN` constant -- plus BEAM-file
@@ -155,13 +155,25 @@ fn bundled_beams_parse_cleanly() {
         let parsed = ParsedBeam::parse(entry.bytes)
             .unwrap_or_else(|e| panic!("OTP {}: ParsedBeam::parse failed: {e}", entry.otp_major));
 
-        // Atom table must contain the module name.
-        let atom_names: Vec<&str> = parsed.atoms().iter().map(|a| a.as_str()).collect();
-        assert!(
-            atom_names.contains(&"erly_companion"),
-            "OTP {}: atom table does not contain 'erly_companion'; atoms: {:?}",
+        // The declared module atom (BEAM convention: atom-table index 1)
+        // must equal the bundle's `module` field.
+        let Some(declared_module) = parsed.atoms().first() else {
+            panic!("OTP {}: atom table is empty", entry.otp_major);
+        };
+        assert_eq!(
+            declared_module,
+            &entry.module,
+            "OTP {}: declared module atom {:?} != bundle module field {:?}",
             entry.otp_major,
-            atom_names
+            declared_module.as_str(),
+            entry.module.as_str()
+        );
+        assert_eq!(
+            declared_module.as_str(),
+            "erly_companion",
+            "OTP {}: unexpected module name {:?}",
+            entry.otp_major,
+            declared_module.as_str()
         );
 
         // Attr chunk must be present and decode cleanly.
