@@ -29,7 +29,8 @@ use crate::ets_full::{CmpSrc, TermSource};
 pub trait TermPrinterHost {
     /// `<C.N.S>`, `#Port<C.N>`, or `#Ref<C.…>` for the remote-node identity whose boxed
     /// words are `words`, where `C` is the node's channel number (`dist_entry_channel_no`,
-    /// the node name's atom index).
+    /// the node name's atom index). The slice is the readable tail from the object's
+    /// start; the exact external-id extent is not re-validated before the call.
     fn external_identity(&self, words: &[RawWord]) -> Option<String>;
 
     /// The defining module atom, `old_index`, and `old_uniq` of a loaded local fun with
@@ -246,10 +247,12 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
         true
     }
 
-    /// `(*dcount)-- <= 0`: debits one unit and reports whether the counter was exhausted.
+    /// `(*dcount)-- <= 0`: debits one unit and reports whether the counter was
+    /// exhausted. Arithmetic is saturating, so every `precision` input (including
+    /// `i64::MIN`) is accepted without overflow.
     fn debit(&mut self) -> bool {
         let exhausted = self.dcount <= 0;
-        self.dcount -= 1;
+        self.dcount = self.dcount.saturating_sub(1);
         exhausted
     }
 
@@ -265,7 +268,7 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
     /// `PRINT_ATOM`: prints the atom, debits its byte length, and stops on exhaustion.
     fn atom(&mut self, atom_id: u32) -> Result<Flow, Unprintable> {
         let name = self.atom_name(atom_id)?;
-        self.dcount -= name.len() as i64;
+        self.dcount = self.dcount.saturating_sub(name.len() as i64);
         self.out.extend_from_slice(&quoted_atom(&name));
         Ok(if self.dcount <= 0 {
             Flow::Done
@@ -307,9 +310,12 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
         let (head, tail) = self.cons(cell)?;
         if !tail.is_nil() {
             if self.is_cons(tail) {
-                self.push_seq(vec![Work::Text(b","), Work::Cell(tail)]);
+                // Pushed so `,` pops first.
+                self.stack.push(Work::Cell(tail));
+                self.stack.push(Work::Text(b","));
             } else {
-                self.push_seq(vec![Work::Text(b"|"), Work::Term(tail)]);
+                self.stack.push(Work::Term(tail));
+                self.stack.push(Work::Text(b"|"));
             }
         }
         self.term(head)
@@ -355,7 +361,9 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
     fn list(&mut self, list: RawWord) -> Result<Flow, Unprintable> {
         let Some((chars, complete)) = self.printable_string(list) else {
             self.out.push(b'[');
-            self.push_seq(vec![Work::Cell(list), Work::Text(b"]")]);
+            // Pushed so `]` pops after the cells.
+            self.stack.push(Work::Text(b"]"));
+            self.stack.push(Work::Cell(list));
             return Ok(Flow::Continue);
         };
         self.out.push(b'"');
@@ -768,6 +776,20 @@ mod tests {
                 assert_eq!(
                     render_term(&*heap, &atoms, None, list, i64::MAX, Some(7)).unwrap(),
                     b"\"aaaaaa"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn minimum_precision_immediate_renders_exhausted_suffix() {
+        let atoms = AtomTable::new();
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        owner
+            .with_heap_mut(|heap| {
+                assert_eq!(
+                    render_term(&*heap, &atoms, None, RawWord::small(1), i64::MIN, None).unwrap(),
+                    b"... "
                 );
             })
             .unwrap();
