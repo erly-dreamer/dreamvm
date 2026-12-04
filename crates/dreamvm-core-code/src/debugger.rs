@@ -66,9 +66,15 @@ impl DebuggerSupport {
         }
     }
 
-    /// Registers `pid` with a fresh session unless a live debugger holds the
+    /// Registers `pid` with `session` unless a live debugger holds the
     /// registration (`erl_debugger_register_1`). `is_alive` answers for the
     /// current holder.
+    ///
+    /// The caller owns the inputs' provenance: `pid` is an untyped
+    /// local-process word and `session` a plain caller-chosen number, so the
+    /// Erlang wrapper checks the PID shape and supplies a fresh session token
+    /// per registration. `is_alive` runs while the registration lock is held
+    /// and must not re-enter this type.
     pub fn register(
         &self,
         pid: RawWord,

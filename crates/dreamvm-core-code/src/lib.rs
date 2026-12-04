@@ -3980,9 +3980,11 @@ pub type NifOnLoadFn = Arc<
         + Sync,
 >;
 
-/// Optional dev-mode `:erlang.load_nif/2` dynamic builder/loader callback (`ADR 0066`):
+/// Optional dev-mode `:erlang.load_nif/2` dynamic builder/loader callback:
 /// `(module_name, nif_path_str, caller_pid, caller_heap, load_info_word, predecessor_has_nif)
-/// -> Option<Result<(), RawWord>>`.
+/// -> Option<Result<(), RawWord>>`. `None` falls through to the ordinary NIF
+/// route; `Some(Ok(()))` or `Some(Err(reason))` is the outcome `load_nif/2`
+/// reports.
 pub type DevNifLoadFn = Arc<
     dyn Fn(
             &str,
@@ -3998,6 +4000,10 @@ pub type DevNifLoadFn = Arc<
 
 /// Maximum number of generation entries in the native epoch mirror.
 /// Code server generation IDs can outgrow the mirror and use uncached lookup.
+///
+/// A newly constructed [`CodeServer`] reserves the full mirror up front;
+/// `CodeServer::from_boot_snapshot` instead sizes it from the image's module
+/// count plus capped headroom.
 pub const MAX_MODULE_GENERATIONS: usize = 65_536;
 
 /// Exports of `module` answered by the same exports of `target_module`.
@@ -4015,6 +4021,10 @@ pub struct ExportRedirect {
 /// `erlang:load_module/2`, `erlang:prepare_loading/2`, or `CoreVm::load_bytes`).
 /// Receives `(module_name, raw_beam_bytes, shadows_existing_module)` and returns
 /// `Ok(())` to allow or `Err(reason_atom_name)` (e.g. `"sticky_directory"` or `"bad_signature"`).
+///
+/// `shadows_existing_module` is `true` when the module atom occupies a slot in
+/// this VM's code view, including a slot retained by `delete_module`; it does
+/// not promise currently callable code.
 pub type CodeLoadPolicyHook =
     Arc<dyn Fn(&str, &[u8], bool) -> Result<(), &'static str> + Send + Sync>;
 
@@ -4313,6 +4323,9 @@ impl CodeServer {
 
     /// `(collections, words_reclaimed)` across every process of this VM, as
     /// `statistics(garbage_collection)` reports them (`erts_gc_info`, erl_gc.c).
+    /// The two totals are sampled independently, so under parallel collection
+    /// a reader can observe them at different progress points; each is a
+    /// truthful cumulative total.
     #[must_use]
     pub fn garbage_collection_stats(&self) -> (u64, u64) {
         (
@@ -4337,8 +4350,11 @@ impl CodeServer {
     }
 
     /// A code server whose BEAM code names remote nodes through `nodes`, so a
-    /// VM's distribution layer can share the same table. It starts as
-    /// `nonode@nohost` with creation 0.
+    /// VM's distribution layer can share the same table. Construction
+    /// initializes the table for a new VM: its local identity becomes
+    /// `nonode@nohost` with creation 0, replacing any previous setting. A host
+    /// that shares the table with other VM support applies its configured
+    /// identity after construction.
     pub fn with_node_table(nodes: Arc<dreamvm_core_word::NodeIdentityTable>) -> Self {
         nodes.set_local("nonode@nohost", 0);
         let literals = Arc::new(dreamvm_core_heap::literal_pool::LiteralPool::new());
@@ -5011,6 +5027,8 @@ impl CodeServer {
 
     /// Keeps code loading with this VM after `code_server` starts: for an embedder whose
     /// `init` surrogate does not boot OTP's `init`, which is what loads code before then.
+    /// Set this before [`Self::hand_off_autoload`]: the hand-off reads the
+    /// preference once, and this does not undo a hand-off that already ran.
     pub fn keep_autoload(&self) {
         self.shared
             .autoload_kept
@@ -5140,6 +5158,9 @@ impl CodeServer {
         self.has_staged_loads.store(true, Ordering::Release);
     }
 
+    /// Whether the staged-binary queue has signalled work. This flag is a
+    /// scheduler wake hint: set on enqueue and cleared when a pop drains the
+    /// queue under its own mutex, which owns the reliable contents.
     #[inline(always)]
     pub fn has_staged_binary_loads(&self) -> bool {
         self.has_staged_loads.load(Ordering::Acquire)
@@ -5154,6 +5175,9 @@ impl CodeServer {
         self.has_staged_code_ops.store(true, Ordering::Release);
     }
 
+    /// Whether the staged code-op queue has signalled work. Like
+    /// [`Self::has_staged_binary_loads`], this is a wake hint; the queue's own
+    /// mutex owns the reliable contents.
     #[inline(always)]
     pub fn has_staged_code_ops(&self) -> bool {
         self.has_staged_code_ops.load(Ordering::Acquire)
@@ -5171,7 +5195,9 @@ impl CodeServer {
         op
     }
 
-    /// Records the coordinator's outcome for the process that requested an op.
+    /// Records the coordinator's outcome for the process that requested an
+    /// op. The outcome is retained under its caller key until
+    /// [`Self::take_code_op_outcome`] consumes it.
     pub fn record_code_op_outcome(&self, caller: u64, outcome: CodeOpOutcome) {
         self.code_op_outcomes
             .lock()
@@ -5229,6 +5255,10 @@ impl CodeServer {
             .contains(&app_atom)
     }
 
+    /// Stores the `init` argument groups and plain arguments for
+    /// `init:get_arguments/0` and `init:get_plain_arguments/0`. Configure
+    /// before boot; the two groups are stored under separate locks and
+    /// observed independently.
     pub fn set_init_args(&self, args: Vec<(String, Vec<Vec<String>>)>, plain: Vec<String>) {
         *self.init_args.write().unwrap_or_else(|e| e.into_inner()) = args;
         *self.plain_args.write().unwrap_or_else(|e| e.into_inner()) = plain;
@@ -5318,6 +5348,9 @@ impl CodeServer {
         self.real_application_controller.load(Ordering::Acquire)
     }
 
+    /// Publishes this VM's local distribution identity: the node-identity
+    /// table first, then the wire-identity view. Observers read the two views
+    /// independently; configure before distribution starts.
     pub fn set_local_vm_identity(&self, vm_id: dreamvm_core_heap::etf_wire::VmIdentity) {
         self.nodes.set_local(&vm_id.node_name, vm_id.creation);
         *self.local_vm_id.write().unwrap_or_else(|e| e.into_inner()) = vm_id;
@@ -5643,7 +5676,10 @@ impl CodeServer {
     }
 
     /// Returns `true` when JIT `fast_ext_bif` (`erlang:'++'/2`, `lists:reverse/2`) may bypass
-    /// slow external call dispatch.
+    /// slow external call dispatch. The two BIFs are admitted as one pair:
+    /// both modules must be allowed and both registry slots permitted, so a
+    /// policy that excludes only one disables the paired shortcut and its
+    /// calls take the ordinary dispatch route.
     #[must_use]
     pub fn allows_fast_list_bifs(&self) -> bool {
         if self.is_sandbox_trusted() {
@@ -5684,7 +5720,10 @@ impl CodeServer {
         self.dev_epoch.load(Ordering::Acquire)
     }
 
-    /// Installs the dynamic `erlang:load_nif/2` dev builder/loader callback (`ADR 0066`).
+    /// Installs the dynamic `erlang:load_nif/2` dev builder/loader callback.
+    /// While one is installed, `load_nif/2` calls route through
+    /// [`Self::run_dev_nif_loader`], which passes the caller's heap and
+    /// reports the hook's `Some` outcome as the call's result.
     pub fn set_dev_nif_loader(&self, loader: Option<DevNifLoadFn>) {
         *self
             .dev_nif_loader
@@ -5769,6 +5808,9 @@ impl CodeServer {
             .collect()
     }
 
+    /// Installs the host's virtual-filesystem `reader` and `stat` hooks.
+    /// Configure before boot: guest code and the autoloader read through them.
+    /// Calls run outside this type's internal locks.
     pub fn set_virtual_fs(&self, reader: VirtualReadFn, stat: VirtualStatFn) {
         *self
             .virtual_reader
@@ -5778,28 +5820,32 @@ impl CodeServer {
     }
 
     pub fn read_virtual_file(&self, path: &str) -> Option<Vec<u8>> {
-        self.virtual_reader
+        let reader = self
+            .virtual_reader
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|f| f(path))
+            .clone()?;
+        reader(path)
     }
 
     pub fn stat_virtual_file(&self, path: &str) -> Option<(u64, bool, u32)> {
-        self.virtual_stat
+        let stat = self
+            .virtual_stat
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|f| f(path))
+            .clone()?;
+        stat(path)
     }
 
+    /// Writes guest output through the host writer when one is installed, or
+    /// to this process's stdout or stderr. Write and flush failures propagate.
     pub fn write_host_output(&self, is_stderr: bool, bytes: &[u8]) -> std::io::Result<()> {
-        if let Some(w) = self
+        let writer = self
             .host_writer
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+            .clone();
+        if let Some(w) = writer {
             w(is_stderr, bytes)
         } else {
             use std::io::Write as _;
@@ -5910,17 +5956,25 @@ impl CodeServer {
     }
 
     /// `(mfa, exported)` of each function of a loaded `curr` module matching
-    /// `(mod_pat, fun_pat, arity_pat)`.
+    /// `(mod_pat, fun_pat, arity_pat)`. A `Some` module pattern looks up that
+    /// one slot instead of scanning the whole table.
     fn matching_functions(
         &self,
         mod_pat: Option<u32>,
         fun_pat: Option<u32>,
         arity_pat: Option<u8>,
     ) -> impl Iterator<Item = (breakpoints::Mfa, bool)> + '_ {
-        self.slots
-            .iter()
-            .filter(move |&(&m_atom, _)| mod_pat.is_none_or(|mp| mp == m_atom))
-            .filter_map(|(&m_atom, slot)| Some((m_atom, slot.curr.as_ref()?)))
+        let modules: Box<dyn Iterator<Item = (u32, &ModuleGenerationSlot)> + '_> = match mod_pat {
+            Some(mod_atom) => Box::new(
+                self.slots
+                    .get(&mod_atom)
+                    .map(|slot| (mod_atom, slot))
+                    .into_iter(),
+            ),
+            None => Box::new(self.slots.iter().map(|(&atom, slot)| (atom, slot))),
+        };
+        modules
+            .filter_map(|(m_atom, slot)| Some((m_atom, slot.curr.as_ref()?)))
             .flat_map(move |(m_atom, (_, curr_mod))| {
                 curr_mod
                     .functions
@@ -6093,7 +6147,7 @@ impl CodeServer {
             return None;
         }
         let mod_atom = self.module_atom_of_id(mod_id)?;
-        if self.cow_line_breakpoints.lines_of(mod_atom).is_empty() {
+        if !self.cow_line_breakpoints.any_for_module(mod_atom) {
             return None;
         }
         if let Some(slot) = self.slots.get(&mod_atom)
@@ -6166,7 +6220,13 @@ impl CodeServer {
         self.from_boot_snapshot.load(Ordering::Relaxed)
     }
 
-    /// Inserts pre-lowered `CodeModule`s keyed by `raw_sha256` for `O(1)` activation on demand.
+    /// Inserts pre-lowered `CodeModule`s keyed by each module's recorded
+    /// `raw_sha256` for `O(1)` activation on demand. Insertion itself does no
+    /// hashing; lookup ([`Self::take_prelowered_for_bytes`]) hashes the full
+    /// requested bytes to find the entry. The cache keeps a single variant per
+    /// digest: inserting the same bytes under different `options` replaces the
+    /// stored module, and an option mismatch at lookup falls back to the
+    /// ordinary loader.
     #[cfg(feature = "loader")]
     pub fn insert_prelowered_modules(
         &self,
@@ -6185,7 +6245,9 @@ impl CodeServer {
         }
     }
 
-    /// Takes a pre-lowered `CodeModule` matching `bytes` and `options` in `O(1)`, or returns `None`.
+    /// Takes a pre-lowered `CodeModule` matching `bytes` and `options`, or
+    /// returns `None`. Matching costs one SHA-256 over the full `bytes` plus
+    /// the map operation; a miss is the ordinary loader's cue.
     #[cfg(feature = "loader")]
     #[inline]
     pub fn take_prelowered_for_bytes(
@@ -6243,7 +6305,10 @@ impl CodeServer {
             .len()
     }
 
-    /// Lowers `.beam` byte slices in parallel across scoped worker threads into the `prelowered` cache.
+    /// Lowers `.beam` byte slices in parallel across scoped worker threads into
+    /// the `prelowered` cache. Prewarm is best effort: a slice that fails to
+    /// decode is skipped and loads through the ordinary path with its own
+    /// error.
     #[cfg(feature = "loader")]
     pub fn prewarm_beam_slices_parallel(
         &self,
@@ -6349,7 +6414,11 @@ impl CodeServer {
         Some(self.breakpoints.of_function((mod_atom, fun_atom, arity)))
     }
 
-    /// Per-module `ModuleEpoch` value (`0` if `curr` is `None`, e.g. uninstalled or `delete_module`).
+    /// Per-module `ModuleEpoch` value for warm caches: `0` when the module has
+    /// no cache-visible current code, either because `curr` is absent
+    /// (uninstalled, or retained by `delete_module`) or because a pending
+    /// generation waits beside current code in an on-load transaction. `0`
+    /// makes caches re-resolve instead of trusting a warm epoch.
     #[inline]
     pub fn module_epoch_of(&self, name_atom: u32) -> u64 {
         let Some(slot) = self.slots.get(&name_atom) else {

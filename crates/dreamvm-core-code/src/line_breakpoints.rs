@@ -44,6 +44,17 @@ impl LineBreakpoints {
                 .contains(&(module, line))
     }
 
+    /// Whether any line of `module` is armed, without collecting the lines.
+    pub(crate) fn any_for_module(&self, module: u32) -> bool {
+        self.has_any()
+            && self
+                .armed
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|&(m, _)| m == module)
+    }
+
     pub(crate) fn forget(&self, module: u32) {
         let mut armed = self.armed.write().unwrap_or_else(|e| e.into_inner());
         armed.retain(|&(m, _)| m != module);
