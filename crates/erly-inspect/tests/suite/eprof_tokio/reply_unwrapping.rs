@@ -831,21 +831,46 @@ async fn start_profiling_all_processes_expands_pid_list_and_starts() {
     let pid1 = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 10, 0, 1));
     let pid2 = Term::Pid(Pid::new(Atom::known("nonode@nohost"), 11, 0, 1));
     let pid_list = Term::List {
-        elements: vec![pid1, pid2],
+        elements: vec![pid1.clone(), pid2.clone()],
         tail: Box::new(Term::Nil),
     };
     let replies = vec![
         ok_pid_reply(),         // eprof:start
-        pid_list,               // erlang:processes/0 -- pid list for AllProcesses
+        pid_list.clone(),       // erlang:processes/0 -- pid list for AllProcesses
         atom_term("profiling"), // eprof:start_profiling(pids, pattern) -- step 2
     ];
-    let live = build_live(replies);
+    let (live, sent) = build_live_with_sent(replies);
     let result = live
         .start_profiling(&EprofScope::AllProcesses, &EprofPattern::ANY)
         .await;
     assert!(
         result.is_ok(),
         "expected Ok for AllProcesses two-step expansion, got {result:?}"
+    );
+
+    // The discovered pid list and the request's pattern must be forwarded
+    // to eprof:start_profiling verbatim: the expansion resolves the scope
+    // from the discovery reply, not from any local assumption.
+    let msgs = sent.lock().unwrap();
+    let targets: Vec<(String, String)> = msgs.iter().map(extract_call_target).collect();
+    assert_eq!(
+        targets,
+        vec![
+            ("eprof".to_owned(), "start".to_owned()),
+            ("erlang".to_owned(), "processes".to_owned()),
+            ("eprof".to_owned(), "start_profiling".to_owned()),
+        ],
+        "expected the discovery call followed by start_profiling; got {targets:?}"
+    );
+    let any_pattern = Term::Tuple(vec![
+        atom_term("_"),
+        atom_term("_"),
+        atom_term("_"),
+    ]);
+    assert_eq!(
+        extract_args(&msgs[2]),
+        vec![pid_list, any_pattern],
+        "start_profiling must receive the discovered pid list and the ANY pattern"
     );
 }
 
@@ -872,7 +897,8 @@ async fn failing_adapter_surfaces_as_node_down() {
 #[tokio::test]
 async fn peer_roundtrip() {
     let live = build_live(vec![]);
-    let _ = live.peer(); // must not panic
+    // The constructed peer metadata must round-trip unchanged.
+    assert_eq!(live.peer(), &mock_peer_info());
 }
 
 // ---------------------------------------------------------------------------
@@ -945,6 +971,9 @@ async fn analyze_with_timeout_short_deadline_times_out() {
 }
 
 /// `analyze_procs_with_timeout` with a valid reply returns an `EprofAnalysis`.
+///
+/// The fixture is a per-process report with two process blocks; the
+/// analysis must come back in Procs mode carrying both processes.
 #[tokio::test]
 async fn analyze_procs_with_timeout_ok_returns_analysis() {
     let replies = vec![
@@ -955,10 +984,18 @@ async fn analyze_procs_with_timeout_ok_returns_analysis() {
     let live = build_live(replies);
     let result = live
         .analyze_procs_with_timeout(Duration::from_secs(60))
-        .await;
-    assert!(
-        result.is_ok(),
-        "expected Ok(EprofAnalysis) from analyze_procs_with_timeout, got {result:?}"
+        .await
+        .expect("expected Ok(EprofAnalysis) from analyze_procs_with_timeout");
+    assert_eq!(
+        result.mode(),
+        EprofMode::Procs,
+        "the procs collector must admit a Procs-mode report"
+    );
+    assert_eq!(
+        result.processes().len(),
+        2,
+        "the fixture report carries two process blocks; got {:?}",
+        result.processes()
     );
 }
 
@@ -1083,36 +1120,27 @@ async fn sample_log_failure_still_calls_stop() {
         ),
         "expected FileRead(Posix) (log failure), got {err:?}"
     );
-    assert!(
-        sent_log_contains(&sent, "eprof", "stop"),
-        "expected sample to issue eprof:stop after log failure; sent calls were {:?}",
-        sent.lock()
-            .unwrap()
-            .iter()
-            .map(extract_call_target)
-            .collect::<Vec<_>>()
-    );
-    // The acquired profile's trace flags are cleaned up too: stop_profiling
-    // runs best-effort before the log error surfaces.
-    assert!(
-        sent_log_contains(&sent, "eprof", "stop_profiling"),
-        "expected sample to issue stop_profiling after log failure; sent calls were {:?}",
-        sent.lock()
-            .unwrap()
-            .iter()
-            .map(extract_call_target)
-            .collect::<Vec<_>>()
-    );
-    // The report file was never opened (log failed), so no file:delete
-    // fires on this path.
-    assert!(
-        !sent_log_contains(&sent, "file", "delete"),
-        "log failure must not attempt a report delete; sent calls were {:?}",
-        sent.lock()
-            .unwrap()
-            .iter()
-            .map(extract_call_target)
-            .collect::<Vec<_>>()
+    // The whole cleanup choreography is exact and ordered: the acquired
+    // profile's trace flags are released (stop_profiling) before the
+    // gen_server teardown (stop), the log failure is the last thing that
+    // runs, and the report file was never opened (log failed) so no
+    // file:delete fires anywhere in the sequence.
+    let targets: Vec<(String, String)> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(extract_call_target)
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            ("eprof".to_owned(), "start".to_owned()),
+            ("eprof".to_owned(), "start_profiling".to_owned()),
+            ("eprof".to_owned(), "log".to_owned()),
+            ("eprof".to_owned(), "stop_profiling".to_owned()),
+            ("eprof".to_owned(), "stop".to_owned()),
+        ],
+        "expected the exact ordered sample sequence after a log failure; got {targets:?}"
     );
 }
 
