@@ -16,8 +16,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// + 1 s dispatch margin); 16 s leaves headroom for fixture load latency.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(16);
 
-/// Serialise real-OTP tests to prevent EPMD port collisions when all three
-/// run in the same tokio runtime concurrently.
+/// Serialise real-OTP tests to prevent EPMD port collisions. Each test
+/// is its own `#[tokio::test]`, so each builds its own runtime; the
+/// static mutex is shared across those separately constructed runtimes.
 static SERIAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ---------------------------------------------------------------------------
