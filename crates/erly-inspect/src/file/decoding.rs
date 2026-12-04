@@ -13,10 +13,14 @@
 //! posix atoms surface as `PosixError::Other(atom)`.
 
 use crate::deps::erly_rpc::take_badrpc_reason;
-use erly_etf::{Term, TermDescription, term_to_i64, term_to_u64};
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+use erly_etf::TermDescription;
+use erly_etf::{Term, term_to_i64, term_to_u64};
 
 use crate::file::error::{FileError, PosixError, describe_term};
-use crate::file::types::{Access, FileInfo, FileTime, FileTimeFormat, FileType};
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+use crate::file::types::FileTimeFormat;
+use crate::file::types::{Access, FileInfo, FileTime, FileType};
 
 // ---------------------------------------------------------------------------
 // file:read_file/1
@@ -174,6 +178,7 @@ pub fn parse_read_file_info_reply(term: Term) -> Result<FileInfo, FileError> {
 /// borrowed [`crate::file::calls`] descriptors decode replies without
 /// seeing the request); only the four option-aware client wrappers route
 /// through here.
+#[cfg(any(feature = "blocking", feature = "tokio"))]
 pub(crate) fn parse_file_info_reply_matching_format(
     term: Term,
     call: &'static str,
@@ -552,9 +557,9 @@ fn decode_access(t: &Term, call: &'static str) -> Result<Access, FileError> {
 /// Calendar fields must lie in the `calendar:datetime()` domains (month
 /// 1-12, day 1-31, hour 0-23, minute 0-59, second 0-59 per
 /// `calendar.erl:170-176`), with second 60 additionally tolerated for
-/// platforms that report leap seconds -- the documented
+/// platforms that report leap seconds (the documented
 /// [`FileTime::Calendar`] range, which is wider than OTP's `calendar`
-/// domain. Any other out-of-domain value is `WrongFieldType` even though
+/// domain). Any other out-of-domain value is `WrongFieldType` even though
 /// its integer width fits.
 ///
 /// Reference: `kernel/include/file.hrl:32-43`.

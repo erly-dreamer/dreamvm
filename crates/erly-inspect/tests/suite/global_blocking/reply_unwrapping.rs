@@ -240,7 +240,7 @@ fn set_lock_retries_zero_false_reply_returns_false() {
 /// Local decoder check: with an empty node vector OTP returns `true`
 /// without invoking a lock attempt for either admitted retry policy, so
 /// this pins the arity-3 client path's mapping of the `infinity` retry
-/// term to a `true` reply -- not an actual acquisition, which the
+/// term to a `true` reply, not an actual acquisition, which the
 /// archived contention controls own.
 #[test]
 fn set_lock_retries_infinity_true_reply_returns_true() {

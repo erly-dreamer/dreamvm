@@ -1011,8 +1011,8 @@ mod tests {
         );
     }
 
-    /// `{'EXIT', fprof_server, noproc}` -- the shape OTP produces when the
-    /// server is not registered -- surfaces as `ServerDown` with the
+    /// `{'EXIT', fprof_server, noproc}`, the shape OTP produces when the
+    /// server is not registered, surfaces as `ServerDown` with the
     /// `NotRegistered` identity.
     #[test]
     fn exit_tuple_with_fprof_server_atom_and_noproc_surfaces_as_not_registered() {

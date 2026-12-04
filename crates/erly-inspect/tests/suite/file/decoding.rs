@@ -853,7 +853,7 @@ fn timestamp_second_over_u8_max_is_wrong_field_type() {
 }
 
 // ---------------------------------------------------------------------------
-// Calendar domain checks -- integer widths that fit u8/u16 but lie outside
+// Calendar domain checks: integer widths that fit u8/u16 but lie outside
 // the calendar:datetime() domains the FileTime::Calendar contract documents
 // (month 1-12, day 1-31, hour 0-23, minute 0-59, second 0-60).
 // ---------------------------------------------------------------------------
