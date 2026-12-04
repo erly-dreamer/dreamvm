@@ -1,4 +1,5 @@
-//! An `OwnedTerm` returned from `.beam` evaluation decodes its atoms later.
+//! An `OwnedTerm` returned from a BIF evaluation (`erlang:list_to_tuple/1`)
+//! decodes its atoms later.
 
 use std::time::Duration;
 

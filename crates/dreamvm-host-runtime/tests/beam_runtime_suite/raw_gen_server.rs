@@ -106,8 +106,11 @@ impl GenServer for CounterServer {
     }
 
     fn terminate(reason: &EtfTerm, _state: Counter, _context: &mut Context<'_>) {
+        // The stop constructs the full reason `{shutdown, done}`; require both.
         if let EtfTerm::Tuple(elems) = reason
-            && matches!(elems.first(), Some(EtfTerm::Atom(a)) if a.as_str() == "shutdown")
+            && let [EtfTerm::Atom(a), EtfTerm::Atom(done)] = elems.as_slice()
+            && a.as_str() == "shutdown"
+            && done.as_str() == "done"
         {
             TERMINATED_WITH_SHUTDOWN.store(true, Ordering::SeqCst);
         }

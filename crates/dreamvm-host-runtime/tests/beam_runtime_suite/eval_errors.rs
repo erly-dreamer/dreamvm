@@ -35,7 +35,8 @@ fn eval_errors_follow_the_raised_exception() {
     // Only a missing evaluated function is Undef; an undef deeper down is a raise.
     let missing = node.eval_blocking::<OwnedTerm, OwnedTerm>("no_such_mod", "f", &[], TIMEOUT);
     assert!(
-        matches!(missing, Err(EvalError::Undef { .. })),
+        matches!(&missing, Err(EvalError::Undef { module, function, arity: 0 })
+            if module == "no_such_mod" && function == "f"),
         "{missing:?}"
     );
     let nested = node.eval_blocking::<_, OwnedTerm>(
@@ -49,8 +50,8 @@ fn eval_errors_follow_the_raised_exception() {
         TIMEOUT,
     );
     assert!(
-        matches!(&nested, Err(EvalError::Raised { reason, .. })
-            if reason.as_atom() == Some(atom("undef"))),
+        matches!(&nested, Err(EvalError::Raised { class, reason, .. })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "{nested:?}"
     );
 
@@ -88,8 +89,8 @@ fn an_undef_inside_an_autoloaded_module_is_a_raise() {
         vm.node()
             .eval_blocking::<OwnedTerm, OwnedTerm>("undef_inside", "call", &[], TIMEOUT);
     assert!(
-        matches!(&raised, Err(EvalError::Raised { reason, .. })
-            if reason.as_atom() == Some(atom("undef"))),
+        matches!(&raised, Err(EvalError::Raised { class, reason, .. })
+            if class.as_str() == "error" && reason.as_atom() == Some(atom("undef"))),
         "{raised:?}"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

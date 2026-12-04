@@ -122,7 +122,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
     fiber_handle.send_blocking(100_i64).expect("send bonus");
     let total = done_rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("fiber completed");
+        .expect("fiber arithmetic result");
     assert_eq!(total, 150);
 
     // 3. Supervised transient worker restart + `trap_exit(true)` linked fiber observer.
@@ -133,8 +133,8 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
             // linking to a dead process would kill the worker with `noproc`.
             ProcessSpec::fiber(move |fiber| {
                 loop {
-                    if let Delivery::Exit { reason_atom, .. } = fiber.recv::<()>() {
-                        let _ = exit_tx.send(reason_atom);
+                    if let Delivery::Exit { pid, reason_atom, .. } = fiber.recv::<()>() {
+                        let _ = exit_tx.send((pid, reason_atom));
                     }
                 }
             })
@@ -184,10 +184,11 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
 
     node.send_blocking("transient_worker", "crash".to_owned())
         .expect("crash first worker");
-    let trapped_reason = exit_rx
+    let (crashed_from, crashed_reason) = exit_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("observer received Delivery::Exit");
-    assert_eq!(trapped_reason.as_deref(), Some("worker_boom"));
+    assert_eq!(crashed_from, first_pid, "the crashed worker's exit");
+    assert_eq!(crashed_reason.as_deref(), Some("worker_boom"));
 
     let second_pid = started_rx
         .recv_timeout(Duration::from_secs(2))
@@ -196,6 +197,15 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
 
     node.send_blocking("transient_worker", "done".to_owned())
         .expect("finish restarted worker cleanly");
+    let (finished_from, finished_reason) = exit_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("restarted worker exit reaches the observer");
+    assert_eq!(finished_from, second_pid);
+    assert_eq!(
+        finished_reason.as_deref(),
+        Some("normal"),
+        "the restarted worker finished cleanly, not through another restart"
+    );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

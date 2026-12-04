@@ -32,9 +32,11 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
             let path = term(&path);
 
             // code_server answers code:get_object_code/1 with the module's bytes.
-            let (module, _beam, _file): (Atom, OwnedTerm, OwnedTerm) = ctx
+            let (module, beam, file): (Atom, OwnedTerm, OwnedTerm) = ctx
                 .apply("code", "get_object_code", &[term(&atom("lists"))])
                 .expect("code:get_object_code/1");
+            let beam_bytes: Vec<u8> = beam.decode().expect("object code is a binary");
+            let file_name: String = file.decode().expect("object code file is a charlist");
 
             // io:format/3 writes through a file device that file:open/2 starts.
             let (opened, device): (Atom, OwnedTerm) = ctx
@@ -69,13 +71,28 @@ fn a_rust_process_uses_code_file_io_and_erpc() {
                 )
                 .expect("erpc:call/4");
 
-            let _ = tx.send((module, opened, formatted, closed, read, contents, abs));
+            let _ = tx.send((
+                module,
+                beam_bytes.len(),
+                file_name,
+                opened,
+                formatted,
+                closed,
+                read,
+                contents,
+                abs,
+            ));
             Ok(())
         }))
         .expect("Rust process starts");
-    let (module, opened, formatted, closed, read, contents, abs) =
+    let (module, beam_len, file_name, opened, formatted, closed, read, contents, abs) =
         rx.recv_timeout(TIMEOUT).expect("Rust process reports");
     assert_eq!(module, atom("lists"));
+    assert!(beam_len > 0, "code_server returns the module's bytes");
+    assert!(
+        file_name.ends_with("lists.beam"),
+        "object code names its source file: {file_name}"
+    );
     assert_eq!(
         (opened, formatted, closed, read),
         (atom("ok"), atom("ok"), atom("ok"), atom("ok"))

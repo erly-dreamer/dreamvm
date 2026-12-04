@@ -113,12 +113,13 @@ fn installed_subsystem_hooks_see_process_exits_and_install_once() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
-/// Each home's own pid after the VM adopts its EPMD creation, and that pid
-/// after a round trip through an echo, carry the adopted creation, including
-/// for a fiber that started before the change. The echo is addressed by name:
-/// a `Pid` value taken before the change names the previous incarnation.
+/// The fiber's and thread's own pids after the VM adopts its EPMD creation,
+/// and those pids after a round trip through an echo, carry the adopted
+/// creation, including for a fiber that started before the change. The echo is
+/// addressed by name: a `Pid` value taken before the change names the previous
+/// incarnation.
 #[test]
-fn every_home_reads_the_adopted_creation_live() {
+fn fiber_and_thread_homes_read_the_adopted_creation_live() {
     use dreamvm_host_runtime::{Delivery, atom};
     use erly_symbols::Pid;
     use std::sync::mpsc;

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec, TypedCallReply,
-    TypedGenServer, Vm, VmConfig, atom,
+    HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec, ShutdownOutcome,
+    TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -34,7 +34,13 @@ impl<'a> BeamDecode<'a> for Ping {
         dec: &TurnDecoder<'a, 'turn>,
         word: dreamvm_core_word::BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        Atom::decode_beam(dec, word).map(|_| Self)
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "ping" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "ping",
+                actual: "atom",
+            }),
+        }
     }
 }
 
@@ -108,7 +114,7 @@ fn an_async_apply_receives_mail_the_home_set_aside() {
         }))
         .expect("async process starts");
     expect_seen(&rx, "async");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -130,7 +136,7 @@ fn a_thread_apply_receives_mail_the_home_set_aside() {
         }))
         .expect("thread process starts");
     expect_seen(&rx, "thread");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -152,5 +158,5 @@ fn a_fiber_apply_receives_mail_the_home_set_aside() {
         }))
         .expect("fiber starts");
     expect_seen(&rx, "fiber");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

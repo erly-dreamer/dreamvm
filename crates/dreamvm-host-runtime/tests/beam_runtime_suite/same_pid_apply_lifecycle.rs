@@ -61,7 +61,9 @@ fn count(counter: &AtomicUsize) -> usize {
 }
 
 /// `process_info(Pid, current_function)` names `function` in `module`.
-fn runs(node: &Node, pid: &Pid, module: &str, function: &str) -> bool {
+/// A failed or timed-out request counts as "not yet"; each request is bounded
+/// by the wait's remaining budget so a wedged VM reports at the deadline.
+fn runs(node: &Node, pid: &Pid, module: &str, function: &str, timeout: Duration) -> bool {
     let info = node.eval_blocking::<_, OwnedTerm>(
         "erlang",
         "process_info",
@@ -69,7 +71,7 @@ fn runs(node: &Node, pid: &Pid, module: &str, function: &str) -> bool {
             OwnedTerm::encode(pid).expect("pid"),
             OwnedTerm::from_atom(atom("current_function")),
         ],
-        TIMEOUT,
+        timeout,
     );
     matches!(
         info.map(|term| term.decode::<(Atom, (Atom, Atom, i64))>()),
@@ -79,8 +81,12 @@ fn runs(node: &Node, pid: &Pid, module: &str, function: &str) -> bool {
 
 fn wait_until_runs(node: &Node, pid: &Pid, module: &str, function: &str) {
     let deadline = Instant::now() + TIMEOUT;
-    while !runs(node, pid, module, function) {
-        assert!(Instant::now() < deadline, "{module}:{function} never ran");
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "{module}:{function} never ran");
+        if runs(node, pid, module, function, remaining) {
+            return;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -185,9 +191,18 @@ fn an_apply_dropped_before_it_starts_never_runs() {
                 }
                 () = std::future::ready(()) => {}
             }
-            // A later turn, when a started apply would have run.
-            ctx.sleep(Duration::from_millis(10)).await;
-            let stored: Option<Atom> = ctx.pdict_get("applied").await.expect("get");
+            // Poll past any turn a started apply would have run in: the marker
+            // must never appear, and the body reports only after the window
+            // closes (or immediately if it does).
+            let mut stored: Option<Atom> = None;
+            let window = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < window {
+                if let Some(seen) = ctx.pdict_get("applied").await.expect("get") {
+                    stored = Some(seen);
+                    break;
+                }
+                ctx.sleep(Duration::from_millis(10)).await;
+            }
             let _ = tx.send(stored);
             let _ = ctx.recv::<OwnedTerm>().await;
             Ok(())
@@ -195,7 +210,7 @@ fn an_apply_dropped_before_it_starts_never_runs() {
         .expect("process starts");
     assert_eq!(rx.recv_timeout(TIMEOUT).expect("reports"), None);
     assert!(process.is_alive(), "nothing ran that needs undoing");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

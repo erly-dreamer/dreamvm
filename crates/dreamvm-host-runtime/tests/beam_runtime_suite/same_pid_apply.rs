@@ -6,7 +6,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Delivery, DownObject, EvalError, FiberApplyError, ProcessSpec, Vm, VmConfig, atom,
+    Delivery, DownObject, EvalError, FiberApplyError, ProcessSpec, ShutdownOutcome, Vm, VmConfig,
+    atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::Atom;
@@ -81,7 +82,7 @@ fn async_apply_resolves_bifs_unloaded_modules_and_undef() {
             }
         }))
         .expect("borrowed process");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -126,7 +127,7 @@ fn an_uncaught_undef_exits_with_the_call_on_the_stack() {
         (atom("dream_no_such_module"), atom("f"), vec![1])
     );
     assert!(location.is_empty());
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -161,5 +162,5 @@ fn fiber_apply_resolves_bifs_unloaded_modules_and_undef() {
                 if reason.as_atom() == Some(atom("undef"))),
         "undefined function raises undef, got {undef:?}"
     );
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

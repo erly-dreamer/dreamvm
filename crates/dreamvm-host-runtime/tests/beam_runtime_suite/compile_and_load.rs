@@ -56,9 +56,13 @@ fn each_stage_reports_its_own_error() {
     let Err(CompileError::Compiler { errors, .. }) = compile else {
         panic!("expected compiler errors, got {compile:?}");
     };
+    // This fixture pins the diagnostic category and description; the file and
+    // location terms are compiler-reported shapes this suite does not pin.
     // [{File, [{Location, erl_lint, {undefined_function, {missing, 0}}}]}]
     let errors: Vec<(OwnedTerm, Vec<ErrorInfo>)> = errors.decode().expect("error_info shape");
+    assert_eq!(errors.len(), 1, "one file group: {errors:?}");
     let (_, infos) = &errors[0];
+    assert_eq!(infos.len(), 1, "one diagnostic: {infos:?}");
     assert_eq!(
         (infos[0].1.clone(), infos[0].2.clone()),
         (
