@@ -1,6 +1,6 @@
 //! Distributed Virtual Actor ("Grain") arbiter ring, 1-RTT failover residence probe,
-//! majority-quorum `lease_ttl` read/write fencing, `Availability` minority branch
-//! reconciliation, cache hints, and live handoff that streams a grain's state in
+//! majority-quorum `lease_ttl` read/write fencing, `Availability` minority
+//! branching, cache hints, and live handoff that streams a grain's state in
 //! chunks of at most
 //! [`MAX_TELEPORT_CHUNK_BYTES`](crate::grain_dist::MAX_TELEPORT_CHUNK_BYTES) of state data
 //! each.

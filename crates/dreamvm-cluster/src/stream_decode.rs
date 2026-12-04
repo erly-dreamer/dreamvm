@@ -251,6 +251,11 @@ impl EtfStreamDecoder {
     }
 
     /// Returns `true` when the decoder is between top-level terms with no buffered partial state.
+    ///
+    /// Only the byte ledger spans the decoder's lifetime; idleness does not reset
+    /// it. Completed items release their pending-container capacity, including
+    /// between top-level terms. `discard_only` mode stays engaged until the
+    /// decoder is dropped.
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.hdr_len == 0 && matches!(self.active_leaf, ActiveLeaf::None) && self.frames.is_empty()
@@ -580,7 +585,8 @@ impl EtfStreamDecoder {
                     Ok(None)
                 } else {
                     // Stream directly into a single `TrackedBinVec` (`OriginAlloc<Binary>`) with
-                    // bounded upfront reservation so multi-fragment payloads copy bytes ONCE!
+                    // bounded upfront reservation, so multi-fragment payloads assemble into one
+                    // contiguous tracked buffer instead of per-fragment buffers being joined.
                     let avail = chunk.len().saturating_sub(*pos);
                     let take = len.min(avail);
                     let first_slice = chunk.get(*pos..*pos + take).unwrap_or(&[]);

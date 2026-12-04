@@ -1,6 +1,6 @@
 //! Cluster grain coordinator: 1-RTT failover residence probing, majority-quorum
-//! `lease_ttl` read/write fencing, `Availability` minority branching and heal `merge`,
-//! and zero-drop `ForwardingBuffer` -> `HandoffFlushed` live teleportation.
+//! `lease_ttl` read/write fencing, `Availability` minority branching, and
+//! zero-drop `ForwardingBuffer` -> `HandoffFlushed` live teleportation.
 
 #![forbid(unsafe_code)]
 

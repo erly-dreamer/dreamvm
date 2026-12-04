@@ -28,8 +28,8 @@ use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::{BinBacking, TurnRead, alloc_tracked_bin_box};
 use dreamvm_core_word::{
     AtomTable, HDR_EXTERNAL_ID, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord,
-    NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_OVERFLOW, TAG_TUPLE,
+    NodeIdentityTable, NodeSlot, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 use erly_dist::{DFlag, DFlags, NodeDownReason};
 
@@ -1205,8 +1205,9 @@ impl CoreDistPeer {
         )
     }
 
-    /// Queues `DOP_SEND (2)` or `DOP_SEND_TT (12)` directly from `payload_src` (zero AST,
-    /// zero payload copy for `TurnRead` / `DetachedEtfSlab`).
+    /// Queues `DOP_SEND (2)` or `DOP_SEND_TT (12)` directly from `payload_src` (zero AST;
+    /// zero payload copy when the payload is an immediate word, while a boxed
+    /// payload is copied into a detached slab for encoding).
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding fails.
@@ -1298,8 +1299,12 @@ impl CoreDistPeer {
         )
     }
 
-    /// Zero-copy [`TurnRead`] variant of [`Self::send_dop_reg_send`] that encodes
-    /// `payload_read` directly in place without allocating an intermediate payload slab.
+    /// [`TurnRead`] variant of [`Self::send_dop_reg_send`] that encodes
+    /// `payload_read` in place on the merged-view paths of the shared
+    /// `encode_ctrl_and_turn_read` encoder (zero payload copy, no intermediate
+    /// payload slab); a payload read that misses those conditions, such as one
+    /// with both `SPACE_YOUNG` and `SPACE_DETACHED` populated, falls back to
+    /// copying the control and payload into a fresh slab.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding fails.
@@ -2512,8 +2517,8 @@ impl CoreDistPeer {
         }
         if ctrl_slab.bins.slots.is_empty() {
             let young = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 0).0);
-            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b01, 0).0);
-            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b10, 0).0);
+            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_OLD, 0).0);
+            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_LITERAL, 0).0);
             let det = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0);
             if det.is_empty() {
                 let merged =
@@ -2581,8 +2586,9 @@ impl CoreDistPeer {
         )
     }
 
-    /// Sender-attributed zero-copy `DOP_SEND` / `DOP_SEND_TT` encoder directly over a
-    /// [`TurnRead`] (`DetachedTerm` or `RegionOwner`).
+    /// Sender-attributed `DOP_SEND` / `DOP_SEND_TT` encoder over a
+    /// [`TurnRead`] (`DetachedTerm` or `RegionOwner`): the merged-view paths
+    /// avoid payload copies, and other shapes fall back to a detached-slab copy.
     ///
     /// # Errors
     /// Returns [`CoreDistErr`] if ETF encoding fails.
@@ -2614,8 +2620,8 @@ impl CoreDistPeer {
                 ext_pid_word,
             ];
             let ctrl = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, 3);
-            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b01, 0).0);
-            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, 0b10, 0).0);
+            let old = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_OLD, 0).0);
+            let lit = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_LITERAL, 0).0);
             let det = payload_read.space_slice(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, 0).0);
             let merged = TurnRead::new([&ctrl_young, old, lit, det], payload_read.bins());
             return self.encode_frames_for_queue(
@@ -4569,7 +4575,9 @@ fn relocate_ctrl_slab_to_young(
     Some((young, root))
 }
 
-/// Converts a `DetachedEtfSlab` into a [`DetachedTerm`] with zero `RefcBin` payload copy.
+/// Converts a `DetachedEtfSlab` into a [`DetachedTerm`]. Shared (`Arc`) binary
+/// backing transfers without copying its payload; writable backing is copied
+/// into a fresh tracked binary.
 pub fn detached_slab_to_term(slab: DetachedEtfSlab, root: RawWord) -> DetachedTerm {
     if !root.is_direct_ptr() && root.tag() != TAG_OVERFLOW {
         return DetachedTerm::Immediate(root);

@@ -7,14 +7,20 @@
 //! with zero intermediate `erly_etf::Term` AST decode/re-encode passes:
 //! - **Stream Class 0:** Dedicated bidirectional control stream (`0x0000_0000` ticks,
 //!   `GOAWAY`, and `sync_epoch` barriers).
-//! - **Zero-AST Raw Causal Lanes (`0x03`, default `64`):** Persistent unidirectional
+//! - **Zero-AST Raw Causal Lanes (`0x03`, default `64`, tunable via
+//!   `QuicTransportTuning`):** Persistent unidirectional
 //!   streams keyed by canonical sender identity (`SenderKey`), carrying an
 //!   authenticated [`QuicFrameClass`] (`Dist` vs `Hub`) byte tag so untrusted
 //!   BEAM messages can never spoof hub control/routed frames, and hub-routed
 //!   traffic spreads across all `L` causal lanes by routed sender key.
-//! - **Zero-AST Raw Bulk Streams (`0x04`, `>= 256 KiB`):** Ephemeral unidirectional
-//!   streams bound to the causal lane via `16 B` [`BulkTransferToken`] tickets so
-//!   large binary transfers never stall small RPCs on other lanes.
+//! - **Zero-AST Raw Bulk Streams (`0x04`, `>=` the configured bulk threshold,
+//!   default `256 KiB`):** Ephemeral unidirectional
+//!   streams bound to the causal lane via `16 B` [`BulkTransferToken`] tickets.
+//!   A ticket pauses its receiving lane until the payload arrives, so small
+//!   RPCs queued behind it on that lane wait; bulk transfers never reorder a
+//!   lane's FIFO. All stream classes also share the connection's peer-wide
+//!   pending-write admission budget, so a bulk burst can defer senders across
+//!   lanes until it drains.
 
 #![forbid(unsafe_code)]
 
