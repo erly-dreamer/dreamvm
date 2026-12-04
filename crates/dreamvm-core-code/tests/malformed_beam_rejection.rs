@@ -328,18 +328,19 @@ fn funt_rows_name_labels_in_range_and_duplicates_fold_as_otp() {
     let last: FunRow = [2, 0, 3, 0, 0, 22];
     // The folded entry position is anchored against a single-row load, whose
     // code target comes from direct label resolution instead of the fold.
-    let direct = load_beam_module(
+    let control = load_beam_module(
         &module(&frame, 4, &[last], None),
         &AtomTable::with_bootstrap(),
     )
-    .expect("single FunT row loads")
-    .lambdas[0]
-        .entry_pc;
+    .expect("single FunT row loads");
+    assert_eq!(control.lambdas.len(), 1);
+    let direct = control.lambdas[0].entry_pc;
     let loaded = load_beam_module(
         &module(&frame, 4, &[first, last], None),
         &AtomTable::with_bootstrap(),
     )
     .expect("duplicate FunT rows load");
+    assert_eq!(loaded.lambdas.len(), 2, "both FunT rows must survive the fold");
     for lambda in &loaded.lambdas {
         assert_eq!((lambda.old_index, lambda.old_uniq), (0, 11));
         assert_eq!(lambda.entry_pc, direct);
