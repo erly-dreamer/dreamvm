@@ -133,7 +133,10 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
             // linking to a dead process would kill the worker with `noproc`.
             ProcessSpec::fiber(move |fiber| {
                 loop {
-                    if let Delivery::Exit { pid, reason_atom, .. } = fiber.recv::<()>() {
+                    if let Delivery::Exit {
+                        pid, reason_atom, ..
+                    } = fiber.recv::<()>()
+                    {
                         let _ = exit_tx.send((pid, reason_atom));
                     }
                 }
