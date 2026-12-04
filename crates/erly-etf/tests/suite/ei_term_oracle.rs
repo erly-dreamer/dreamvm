@@ -71,6 +71,14 @@ fn differential_oracle() {
         "expected the full curated oracle corpus, found {} entries",
         entries.len()
     );
+    // The rejection half of the corpus is its own contract: ei's
+    // structural rejections must keep their own floor, not just the
+    // total row count.
+    let rejections = entries.iter().filter(|e| e.result == "ERR").count();
+    assert!(
+        rejections >= 14,
+        "expected the curated rejection corpus, found {rejections} ERR rows"
+    );
 
     let mut failures: Vec<String> = Vec::new();
 
@@ -88,10 +96,20 @@ fn differential_oracle() {
             continue;
         }
 
-        // ei accepted: compare structurally against the decoded oracle term.
+        // ei accepted: compare structurally against the decoded oracle
+        // term, which must span the captured bytes exactly.
         let oracle_bytes = hex_to_bytes(&entry.result);
         let oracle_term = match decode_term(&oracle_bytes) {
-            Ok((t, _rest)) => t,
+            Ok((t, rest)) => {
+                assert!(
+                    rest.is_empty(),
+                    "[{}] oracle bytes {:?} leave {} unread trailing bytes",
+                    entry.description,
+                    entry.result,
+                    rest.len()
+                );
+                t
+            }
             Err(e) => {
                 failures.push(format!(
                     "[{}] source={:?}: oracle bytes {:?} do not decode to a single term: {e} \

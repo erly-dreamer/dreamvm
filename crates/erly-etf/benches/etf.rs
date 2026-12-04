@@ -170,6 +170,20 @@ fn bench_decode(c: &mut Criterion) {
     let large_bytes = large_encoded_payload();
     let string_ext_bytes = maximum_string_ext_payload();
 
+    // Every timed closure decodes an input its own setup built; assert
+    // once, outside the timed loops, that each input decodes.
+    for (name, bytes) in [
+        ("small", &small_bytes),
+        ("medium", &medium_bytes),
+        ("large", &large_bytes),
+        ("string_ext", &string_ext_bytes),
+    ] {
+        assert!(
+            decode_with_prefix(bytes).is_ok(),
+            "bench input {name} must decode before it can be timed"
+        );
+    }
+
     let mut group = c.benchmark_group("decode");
 
     group.throughput(Throughput::Bytes(small_bytes.len() as u64));

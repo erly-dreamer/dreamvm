@@ -279,40 +279,31 @@ fn erl_term_oracle() {
             }
         };
 
-        // Step 2: encode the term.
-        let encoded = encode_with_prefix(&term);
-
+        // Step 2: for non-map entries, encode and compare bytes; for map
+        // entries the comparison is structural on the parsed value, so
+        // the local codec's normalization cannot mask a parser
+        // difference by decoding both sides through it.
         if is_map_entry(&entry.source) {
-            // Structural equality with map-key-order insensitivity.
-            let our_decoded = decode_with_prefix(&encoded);
-            let oracle_decoded = decode_with_prefix(&oracle_bytes);
-            match (our_decoded, oracle_decoded) {
-                (Ok(our), Ok(oracle)) if terms_equal_map_insensitive(&our, &oracle) => {
-                    // Structurally equal (with map-order insensitivity).
-                }
-                (Ok(our), Ok(oracle)) => {
-                    eprintln!(
-                        "FAIL [{}]: map structural mismatch\n  ours:   {our:?}\n  oracle: {oracle:?}",
-                        entry.description
-                    );
-                    failures += 1;
-                }
-                (Err(e), _) => {
-                    eprintln!(
-                        "FAIL [{}]: could not decode our map encoding: {e}",
-                        entry.description
-                    );
-                    failures += 1;
-                }
-                (_, Err(e)) => {
+            let oracle_term = match decode_with_prefix(&oracle_bytes) {
+                Ok(oracle) => oracle,
+                Err(e) => {
                     eprintln!(
                         "FAIL [{}]: could not decode oracle bytes: {e}",
                         entry.description
                     );
                     failures += 1;
+                    continue;
                 }
+            };
+            if !terms_equal_map_insensitive(&term, &oracle_term) {
+                eprintln!(
+                    "FAIL [{}]: map structural mismatch\n  ours:   {term:?}\n  oracle: {oracle_term:?}",
+                    entry.description
+                );
+                failures += 1;
             }
         } else {
+            let encoded = encode_with_prefix(&term);
             // Byte-for-byte equality.
             if encoded != oracle_bytes {
                 eprintln!(

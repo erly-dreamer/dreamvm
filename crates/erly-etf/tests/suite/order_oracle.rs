@@ -43,13 +43,17 @@ fn parse_oracle(text: &str) -> Vec<OracleEntry> {
                  l: &mut Option<String>,
                  r: &mut Option<String>,
                  o: &mut Option<String>| {
-        if let (Some(d), Some(l), Some(r), Some(o)) = (d.take(), l.take(), r.take(), o.take()) {
-            entries.push(OracleEntry {
+        match (d.take(), l.take(), r.take(), o.take()) {
+            (Some(d), Some(l), Some(r), Some(o)) => entries.push(OracleEntry {
                 description: d,
                 left: l,
                 right: r,
                 ordering: o,
-            });
+            }),
+            // A partially-filled row would silently shrink the corpus;
+            // the committed fixture must parse completely.
+            (None, None, None, None) => {}
+            _ => panic!("incomplete [[entry]] row in the term-order oracle"),
         }
     };
 
@@ -241,6 +245,11 @@ impl<'a> Parser<'a> {
             self.i += 1;
         }
         let name = std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())?;
+        // Escape sequences are outside the curated grammar: reject loudly
+        // rather than silently mis-parsing the raw bytes as the name.
+        if name.contains('\\') {
+            return Err(format!("quoted-atom escapes are not supported: {name:?}"));
+        }
         let name = name.to_string();
         self.eat(b'\'')?;
         Ok(Term::Atom(
@@ -302,6 +311,20 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // OTP evaluates map associations through successive updates, so a
+        // duplicate key in the source never yields a duplicate pair.
+        // Duplicate associations are outside the curated grammar: reject
+        // loudly rather than building a map value Erlang cannot produce.
+        for i in 0..pairs.len() {
+            for later in &pairs[i + 1..] {
+                if compare_terms(&pairs[i].0, &later.0) == std::cmp::Ordering::Equal {
+                    return Err(format!(
+                        "duplicate map association is not supported: {:?}",
+                        pairs[i].0
+                    ));
+                }
+            }
+        }
         self.eat(b'}')?;
         Ok(Term::Map(pairs))
     }
@@ -323,6 +346,14 @@ impl<'a> Parser<'a> {
                     }
                     let text =
                         std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())?;
+                    // Erlang string escapes are outside the curated
+                    // grammar: reject loudly rather than copying the raw
+                    // bytes as segment values.
+                    if text.contains('\\') {
+                        return Err(format!(
+                            "string-segment escapes are not supported: {text:?}"
+                        ));
+                    }
                     for byte in text.bytes() {
                         push_bits(&mut bits, byte as u128, 8);
                     }
@@ -331,7 +362,8 @@ impl<'a> Parser<'a> {
                     let val = self.uint()?;
                     let size = if self.peek() == Some(b':') {
                         self.eat(b':')?;
-                        self.uint()? as u32
+                        u32::try_from(self.uint()?)
+                            .map_err(|e| format!("segment size out of u32 range: {e}"))?
                     } else {
                         8
                     };

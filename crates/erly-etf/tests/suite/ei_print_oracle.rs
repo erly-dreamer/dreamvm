@@ -59,8 +59,19 @@ fn differential_oracle() {
 
     for entry in &entries {
         let bytes = hex_to_bytes(&entry.etf_hex);
+        // The captured hex is one complete term; any remainder would mean
+        // a malformed fixture row.
         let term = match decode_term(&bytes) {
-            Ok((t, _rest)) => t,
+            Ok((t, rest)) => {
+                assert!(
+                    rest.is_empty(),
+                    "[{}] etf_hex {:?} leaves {} unread trailing bytes",
+                    entry.description,
+                    entry.etf_hex,
+                    rest.len()
+                );
+                t
+            }
             Err(e) => {
                 failures.push(format!(
                     "[{}] etf_hex {:?} does not decode to a Term: {e}",

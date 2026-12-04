@@ -38,6 +38,25 @@ struct OracleEntry {
 }
 
 fn parse_oracle(text: &str) -> Vec<OracleEntry> {
+    fn flush(
+        entries: &mut Vec<OracleEntry>,
+        description: &mut Option<String>,
+        source: &mut Option<String>,
+        encoded_hex: &mut Option<String>,
+    ) {
+        match (description.take(), source.take(), encoded_hex.take()) {
+            (Some(d), Some(s), Some(e)) => entries.push(OracleEntry {
+                description: d,
+                source: s,
+                encoded_hex: e,
+            }),
+            // A partially-filled row would silently shrink the corpus;
+            // the committed fixture must parse completely.
+            (None, None, None) => {}
+            _ => panic!("incomplete [[entry]] row in the ETF oracle"),
+        }
+    }
+
     let mut entries: Vec<OracleEntry> = Vec::new();
     let mut description: Option<String> = None;
     let mut source: Option<String> = None;
@@ -50,16 +69,13 @@ fn parse_oracle(text: &str) -> Vec<OracleEntry> {
             continue;
         }
         if line == "[[entry]]" {
-            // Flush the previous entry if all fields are present.
-            if let (Some(d), Some(s), Some(e)) =
-                (description.take(), source.take(), encoded_hex.take())
-            {
-                entries.push(OracleEntry {
-                    description: d,
-                    source: s,
-                    encoded_hex: e,
-                });
-            }
+            // Flush the previous entry; all fields must be present.
+            flush(
+                &mut entries,
+                &mut description,
+                &mut source,
+                &mut encoded_hex,
+            );
             continue;
         }
         if let Some(rest) = line.strip_prefix("description = ") {
@@ -71,13 +87,12 @@ fn parse_oracle(text: &str) -> Vec<OracleEntry> {
         }
     }
     // Flush the last entry.
-    if let (Some(d), Some(s), Some(e)) = (description.take(), source.take(), encoded_hex.take()) {
-        entries.push(OracleEntry {
-            description: d,
-            source: s,
-            encoded_hex: e,
-        });
-    }
+    flush(
+        &mut entries,
+        &mut description,
+        &mut source,
+        &mut encoded_hex,
+    );
     entries
 }
 
