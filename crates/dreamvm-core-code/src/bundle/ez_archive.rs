@@ -669,9 +669,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_multi_top_dir_archive_selects_the_smallest_ebin_entry_deterministically() {
-        // Enough ordered candidates that a first-match selection reliably
-        // misses the lexicographic minimum.
+        // Enough candidates inserted larger-first that a first-match
+        // selection reliably misses the lexicographic minimum.
         let candidates: Vec<(String, &[u8])> = (0..32)
+            .rev()
             .map(|i| (format!("dir-{i:02}/ebin/dup.beam"), b"BEAM".as_slice()))
             .collect();
         let entries: Vec<(&str, &[u8])> = candidates

@@ -1433,9 +1433,10 @@ impl CodePath {
     /// Mirrors OTP's `code:where_is_file/1`: first match in path order wins;
     /// the filename is taken verbatim (no extension appended).
     /// Embedded entries use virtual metadata, including directory targets.
-    /// Archive lookups are metadata-only: an entry answers by central-directory
-    /// name, and a name that is a directory prefix also resolves, exactly as
-    /// OTP's archive file-info fold does. No entry payload is read.
+    /// Archive lookups use entry names from the parsed container without
+    /// decompressing entry payloads; a name that is a directory prefix also
+    /// resolves, exactly as OTP's archive file-info fold does. A cold cache
+    /// still reads the container file itself.
     /// An owned miss continues to the next entry without host fallback.
     ///
     /// Primary-archive files whose virtual directories are not path entries
