@@ -364,6 +364,27 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
 mod tests {
     use super::*;
 
+    /// A `file://` URI is a Git source, not a path: Mix.SCM.Git accepts any
+    /// `:git` URL (git handles local `file://` clones) and prints the URI
+    /// verbatim in `deps.tree`, with the revision after ` - ` when pinned.
+    #[test]
+    fn file_scheme_git_uri_is_not_a_path() {
+        assert_eq!(
+            parse_mix_source_tag("file:///srv/repos/lib1"),
+            SourceTag::Git {
+                url: Some("file:///srv/repos/lib1".to_string()),
+                ref_: None,
+            }
+        );
+        assert_eq!(
+            parse_mix_source_tag("file:///srv/repos/lib1 - 1234567"),
+            SourceTag::Git {
+                url: Some("file:///srv/repos/lib1".to_string()),
+                ref_: Some("1234567".to_string()),
+            }
+        );
+    }
+
     #[test]
     fn latin1_locale_output_reaches_the_parser_as_utf8() {
         if !super::super::tests::tool_available("mix") {

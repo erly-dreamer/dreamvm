@@ -9,17 +9,22 @@
 //! hg sources under `--verbose`).
 
 /// Recognise an SCM dep URL by its prefix: a git/hg-capable scheme
-/// (`https://`, `http://`, `git://`, `ssh://`) or the SCP-style `git@`
-/// host prefix. Only prefixes are checked; host and path structure is
-/// not validated and remains the consuming tool's concern.
+/// (`https://`, `http://`, `git://`, `ssh://`, `file://`) or the
+/// SCP-style `git@` host prefix. Only prefixes are checked; host and
+/// path structure is not validated and remains the consuming tool's
+/// concern.
 ///
 /// Mix's `redact_uri/1` and rebar3's raw `{git|hg, Url, _}` source tuples both
-/// produce URLs in this set. Used to distinguish an SCM URL from a path tag
-/// that merely happens to contain `/` or `.`.
+/// produce URLs in this set. Mix.SCM.Git accepts any `:git` URL (it shells
+/// out to git, which handles `file://` clones), and Mix.SCM.Path prints its
+/// `:path` option verbatim, so a `file://` prefix identifies a Git tag, not
+/// a path. Used to distinguish an SCM URL from a path tag that merely
+/// happens to contain `/` or `.`.
 pub(crate) fn has_scm_uri_scheme(s: &str) -> bool {
     s.starts_with("https://")
         || s.starts_with("http://")
         || s.starts_with("git://")
         || s.starts_with("ssh://")
+        || s.starts_with("file://")
         || s.starts_with("git@")
 }

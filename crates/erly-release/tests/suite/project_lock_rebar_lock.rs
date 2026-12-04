@@ -171,13 +171,16 @@ fn unknown_source_tag_tolerated() {
 
 #[test]
 fn order_is_preserved() {
+    // The input order is deliberately not alphabetical: a parser that
+    // sorted package names would satisfy an alphabetically ordered
+    // expectation, so this test pins source order specifically.
     let input = br#"{"1.2.0",
-[{<<"aaa">>,{pkg,<<"aaa">>,<<"1.0.0">>},0},
- {<<"bbb">>,{pkg,<<"bbb">>,<<"2.0.0">>},1},
- {<<"ccc">>,{pkg,<<"ccc">>,<<"3.0.0">>},2}]}."#;
+[{<<"mmm">>,{pkg,<<"mmm">>,<<"3.0.0">>},0},
+ {<<"aaa">>,{pkg,<<"aaa">>,<<"1.0.0">>},1},
+ {<<"zzz">>,{pkg,<<"zzz">>,<<"2.0.0">>},2}]}."#;
     let lf = parse_rebar_lock(input).expect("should parse");
     let names: Vec<_> = lf.packages.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["aaa", "bbb", "ccc"]);
+    assert_eq!(names, ["mmm", "aaa", "zzz"]);
 }
 
 // ---------------------------------------------------------------------------

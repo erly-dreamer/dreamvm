@@ -108,6 +108,9 @@ fn config_value<'a>(config: &'a [Term], key: &str) -> Option<&'a Term> {
 ///
 /// `project_app_dirs` is the canonical rebar3 multi-app config key
 /// (`rebar_dir:project_app_dirs/2`; default `["apps/*", "lib/*", "."]`).
+/// Discovery follows only the conventional `apps/` directory: a custom
+/// `project_app_dirs` value selects multi-app mode, but its configured
+/// application roots are not followed.
 fn is_multi_app(root: &Path, config: &[Term]) -> bool {
     config_value(config, "project_app_dirs").is_some() || root.join("apps").is_dir()
 }
@@ -121,7 +124,12 @@ fn is_multi_app(root: &Path, config: &[Term]) -> bool {
 /// projects.
 fn app_name_from_app_src(src_dir: &Path) -> Option<String> {
     let rd = std::fs::read_dir(src_dir).ok()?;
-    rd.flatten().find_map(|entry| {
+    // Sort by file name so the first eligible declaration is deterministic;
+    // `read_dir` order is OS-dependent, and an ambiguous application
+    // identity must not depend on it.
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    entries.into_iter().find_map(|entry| {
         let path = entry.path();
         let is_app_src = path
             .file_name()
@@ -582,6 +590,34 @@ mod tests {
         // 2 apps * 2 source roots each.
         assert_eq!(project.source_roots.len(), 4);
         assert_eq!(project.beam_dirs.len(), 2);
+    }
+
+    /// The single-app name scan must select the first eligible `.app.src`
+    /// declaration deterministically (by file name), not by the OS's
+    /// `read_dir` order.
+    #[test]
+    fn app_name_scan_is_deterministic_by_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rebar.config"),
+            "{erl_opts, [debug_info]}.\n",
+        )
+        .unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("zzz.app.src"),
+            "{application, from_zzz, [{vsn, \"0.1.0\"}]}.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("aaa.app.src"),
+            "{application, from_aaa, [{vsn, \"0.1.0\"}]}.\n",
+        )
+        .unwrap();
+
+        let project = detect_rebar3(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["from_aaa"]);
     }
 
     #[test]

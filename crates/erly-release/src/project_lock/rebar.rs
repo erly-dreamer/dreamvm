@@ -11,6 +11,11 @@
 //!   populated from `pkg_hash` and `pkg_hash_ext` respectively. Absent or
 //!   malformed second terms leave checksums as `None` (best-effort enrichment).
 //!
+//! Top-level terms beyond the second are ignored: the envelope is fixed, and
+//! this parser selects the terms it knows rather than rejecting the file for
+//! trailing content, the way a consult-based reader that matches on known
+//! term shapes does.
+//!
 //! Source variants the first-term parser recognises:
 //! - `{pkg, Name :: binary, Vsn :: binary}` -- hex.pm package
 //! - `{git, Url :: binary, Ref :: binary}` -- git at a ref
