@@ -54,7 +54,11 @@ fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceClient, String> {
 }
 
 /// Poll `erlang:whereis(dbg)` at 50ms intervals until the peer reports
-/// `undefined` (dbg server gone) or `budget` elapses.
+/// `undefined` (dbg server gone) or `budget` elapses. The budget is a
+/// cutoff for starting probes and for reply polling, not a hard bound on
+/// one attempt: the EPMD lookup has its own timers and each handshake
+/// read and write gets the configured connect timeout, so a single
+/// attempt can outlast the budget.
 ///
 /// The post-Drop / post-stop cleanup is an asynchronous RPC: the
 /// session's Drop or `stop()` sends a teardown to the peer, but the
@@ -87,10 +91,9 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
             return false;
         }
         // Tighten the distribution connect timeout to the remaining budget.
-        // This bounds the TCP connect and handshake, not the EPMD lookup
-        // that precedes them, so a single attempt can still overrun the
-        // budget; the deadline check on every failure path keeps the overall
-        // poller bounded at the budget plus one attempt.
+        // The budget is a cutoff for starting probes and for reply polling:
+        // the EPMD lookup has its own timers and each handshake read and
+        // write gets this timeout, so a single attempt can outlast it.
         let mut opts = fixture.connect_options();
         opts.connect_timeout = deadline.saturating_duration_since(Instant::now());
         // Open a fresh connection for each poll -- see doc comment above.

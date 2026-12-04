@@ -191,7 +191,12 @@ where
         self.timeout = timeout;
     }
 
-    /// The per-call timeout applied to every query on this client.
+    /// The configured per-call timeout.
+    ///
+    /// This is the value `set_timeout` stored, not necessarily the
+    /// effective budget: `deadline_after` saturates a deadline that
+    /// `Instant` cannot represent, so an extreme configured value is
+    /// capped at that horizon.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -1101,12 +1106,8 @@ mod tests {
 
     /// An unrepresentable absolute deadline (`Instant + Duration` overflow)
     /// saturates at a far-future horizon instead of panicking inside the
-    /// call.
-    ///
-    /// The panic is not reachable through `set_timeout` (the client stores
-    /// nanos in a `u64`, capping the budget below `Instant`'s overflow
-    /// horizon on this platform), so this is a platform-portability guard
-    /// against the `deadline_after` helper, not a red-line regression test.
+    /// call. Driven here through `set_timeout(Duration::MAX)`, whose stored
+    /// value overflows `Instant`'s horizon on this platform.
     #[tokio::test]
     async fn unrepresentable_timeout_saturates_instead_of_panicking() {
         let (adapter, _sent) = MockAsyncAdapter::new(vec![Term::Atom(Atom::known("peer@host"))]);

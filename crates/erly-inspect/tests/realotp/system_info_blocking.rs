@@ -108,8 +108,6 @@ fn system_info_blocking_against_real_otp() {
     );
     assert!(self_info.node_type.is_some(), "node_type requested -> Some");
 
-    // -- system_flag(BacktraceDepth(12)) -> previous unsigned int --
-    //
     // We avoid `SchedulerWallTime` here because the BIF traps through the
     // `kernel_refc` gen_server (see `bif.c:5164` and
     // `kernel_refc:scheduler_wall_time/1` in OTP), whose reply shape

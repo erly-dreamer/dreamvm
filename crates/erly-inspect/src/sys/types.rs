@@ -48,11 +48,9 @@ pub enum SysTimeout {
 /// a 2-tuple of two 3-tuples of non-negative integers. This struct captures
 /// the typed, range-validated form.
 ///
-/// Field ranges match the OTP calendar type constraints, with one
-/// projection bound: the decoder narrows `year` to `u16` because the reply
-/// it decodes carries a running-node wall-clock time from `sys:statistics`,
-/// always far below the bound. The generic `calendar:datetime()` domain
-/// (`year() :: integer()`) is wider than this struct represents.
+/// Field ranges match the OTP calendar type constraints, except `year`:
+/// the decoder accepts `0..=65535` (`u16`). The generic `calendar:datetime()`
+/// domain (`year() :: integer()`) is wider than this struct represents.
 /// - `year`: 0-65535
 /// - `month`: 1-12
 /// - `day`: 1-31
@@ -63,9 +61,9 @@ pub enum SysTimeout {
 /// Decoding is done by [`crate::sys::decode_datetime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DateTime {
-    /// Year. `u16` covers any year the `sys:statistics` wall-clock
-    /// producer reports; the generic `calendar:datetime()` year domain is
-    /// wider than this struct represents.
+    /// Year, as accepted by the decoder: 0..=65535. The generic
+    /// `calendar:datetime()` year domain is wider than this struct
+    /// represents.
     pub year: u16,
     /// Month of the year: 1 (January) through 12 (December).
     pub month: u8,

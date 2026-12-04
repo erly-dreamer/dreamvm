@@ -216,11 +216,13 @@ handle_cast(_, S) -> {noreply, S}.
 ";
 
 /// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
-/// Retries transient connect/send/drive failures on a fresh connection until
-/// the 20s overall deadline; panics if no reply has arrived by then. A timed
-/// out attempt whose call still executed on the peer is not reconciled
-/// before resubmission; the spawned subject tolerates the losing duplicate
-/// (its `{error, {already_started, _}}` result only ends that process).
+/// Retries transient connect/send/drive failures on a fresh connection.
+/// The 20s deadline is a cutoff for starting attempts and for reply
+/// polling, not a bound on a single attempt; the helper panics if no reply
+/// has arrived by the deadline. A timed-out attempt whose call still
+/// executed on the peer is not reconciled before resubmission; the spawned
+/// subject tolerates the losing duplicate (its `{error, {already_started,
+/// _}}` result only ends that process).
 fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
     let peer = fixture.peer_node_name();
     let mut opts = fixture.connect_options();
