@@ -2,8 +2,9 @@
 //!
 //! Each arm reproduces OTP's `erl_call` formatting rules. Where a
 //! `Term` variant has no `ei_print_term` representation (native records), this
-//! module renders a structural fallback shape; everything `erl_call`
-//! realistically prints matches `ei` byte-for-byte.
+//! module renders a structural fallback shape; atom-name text is the
+//! module-documented exception, and the other shapes match `ei`
+//! byte-for-byte.
 
 use std::fmt::{self, Write};
 

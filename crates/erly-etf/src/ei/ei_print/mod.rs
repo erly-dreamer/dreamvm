@@ -1,8 +1,9 @@
 //! Format a [`crate::Term`] as the text OTP's `erl_call` tool
-//! prints for an RPC result term. The output matches what `erl_call`
+//! prints for an RPC result term. The output follows what `erl_call`
 //! emits by calling `ei_print_term` on the reply buffer, so a Rust
 //! client that wants its log lines to read like `erl_call`'s can drop
-//! a [`Term`] straight into [`print_term`].
+//! a [`Term`] straight into [`print_term`]; the limitations below
+//! record where the bytes differ.
 //!
 //! ## Quick start
 //!
@@ -42,9 +43,11 @@
 //! - Atoms single-quote iff the first char is not lowercase or any
 //!   char is not `[A-Za-z0-9_@]`: `ei`'s rule (`!islower` plus
 //!   `isalnum || _ || @`), narrower than the Erlang lexer's. Atom
-//!   names render as Rust text, so a non-ASCII name emits UTF-8
-//!   bytes; `libei` writes the atom's Latin-1 bytes and refuses
-//!   codepoints beyond Latin-1.
+//!   names render as Rust text, so the emitted bytes differ from
+//!   `libei`'s wherever a name is not plain ASCII: this writer keeps
+//!   UTF-8 bytes and embedded NULs, while `libei` writes Latin-1
+//!   bytes, stops at the first NUL, and refuses codepoints beyond
+//!   Latin-1.
 //! - Identity words (`pid.num`, `pid.serial`, `port.id`,
 //!   `port.creation`, ref words) print with C's signed `%d`, so a
 //!   32-bit word with bit 31 set renders negative. Distributed pids
@@ -64,9 +67,9 @@
 //!
 //! ## Main entry points
 //!
-//! - [`print_term`] - allocate a `String` with the exact text
-//!   `erl_call` would print (no trailing newline; `erl_call` adds its
-//!   own).
+//! - [`print_term`] - allocate a `String` with the text `erl_call`
+//!   prints (no trailing newline; `erl_call` adds its own), within the
+//!   limitations above.
 //! - [`write_term`] - the allocation-light variant for callers writing
 //!   into an existing `fmt::Write` sink.
 //!
@@ -88,7 +91,7 @@
 //! owns its own allocation; [`write_term`] writes into a caller-supplied
 //! sink and fails only when that sink returns an error.
 //!
-//! Every shape above except atom names is pinned by a differential
+//! Every shape other than atom-name text is pinned by a differential
 //! oracle: a C harness compiled against the pinned OTP `libei` drives
 //! the real `ei_print_term` over a battery of inputs, and this crate's
 //! output is compared byte-for-byte. The signed-char `\xffffffNN`
@@ -104,12 +107,12 @@ mod render;
 // Re-export Term so callers can use it without importing the root.
 pub use crate::Term;
 
-/// Format `term` to the text `erl_call` prints for it.
+/// Format `term` to the text `erl_call` prints for it, within the
+/// module's documented limitations.
 ///
 /// Returns a freshly allocated `String` with no trailing newline
-/// (`erl_call` adds its own). Atom names outside ASCII are the one
-/// deviation from byte parity (see the module limitations). For the
-/// allocation-light path, use [`write_term`].
+/// (`erl_call` adds its own). For the allocation-light path, use
+/// [`write_term`].
 pub fn print_term(term: &Term) -> String {
     let mut out = String::new();
     // Writing into a String is infallible; the only fmt::Error source
