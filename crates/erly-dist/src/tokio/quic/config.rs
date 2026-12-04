@@ -205,6 +205,10 @@ pub struct QuicConnectOptions {
     pub tick_intensity: u32,
     /// Maximum outbound bytes queued before `enqueue` returns `BufferFull`.
     /// Default: `16 MiB`.
+    ///
+    /// Minimum: one byte. Validation rejects a zero watermark because the
+    /// pre-append refusal predicate (`pending >= watermark`) fires on an
+    /// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warning threshold percentage (`1..=99`). Default: `50`.
     pub backpressure_warn_pct: u8,
@@ -306,6 +310,10 @@ pub struct QuicAcceptOptions {
     pub tick_intensity: u32,
     /// Maximum outbound bytes queued before `enqueue` returns `BufferFull`.
     /// Default: `16 MiB`.
+    ///
+    /// Minimum: one byte. Validation rejects a zero watermark because the
+    /// pre-append refusal predicate (`pending >= watermark`) fires on an
+    /// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warning threshold percentage (`1..=99`). Default: `50`.
     pub backpressure_warn_pct: u8,

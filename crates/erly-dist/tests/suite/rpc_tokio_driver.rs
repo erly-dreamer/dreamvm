@@ -224,8 +224,8 @@ async fn closed_event_carries_real_reason() {
 #[tokio::test]
 async fn close_preceding_reply_in_one_batch_resolves_node_down() {
     use dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter;
-    use erly_dist::{DistEvent, NodeDownReason};
     use erly_dist::tokio::rpc::ClosedReason;
+    use erly_dist::{DistEvent, NodeDownReason};
 
     // inject_then_reply prepends the injected events, so the first poll
     // batch is [Closed, Reply]: the close disconnects the state machine

@@ -2294,13 +2294,14 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(pool.healthy_count(), 2);
 
-    pool.shutdown().await;
+    let result = pool.shutdown().await;
 
-    // Collect events from the broadcast stream with a short bound, keeping
-    // each event's peer so the terminal identities can be compared with the
-    // peers that were up.
+    // Drain the broadcast stream to its end: shutdown consumes the pool and
+    // drops the senders, so the stream terminates on its own. Collect every
+    // disconnect rather than stopping after two, so an extra event for the
+    // same peer cannot hide behind the count.
     let mut down_nodes = Vec::new();
-    let collect = tokio::time::timeout(Duration::from_millis(200), async {
+    let collect = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(ev) = events.next().await {
             if let PoolEvent::PeerDown {
                 reason: PeerDownReason::Disconnect,
@@ -2309,15 +2310,22 @@ async fn shutdown_emits_disconnect_event_for_each_up_peer() {
             } = ev
             {
                 down_nodes.push(node);
-                if down_nodes.len() == 2 {
-                    break;
-                }
             }
         }
     })
     .await;
     let _ = collect;
 
+    assert!(
+        result.abandoned.is_empty() && result.panicked.is_empty(),
+        "shutdown must join every up peer cleanly; got: {:?}",
+        (&result.abandoned, &result.panicked)
+    );
+    assert_eq!(
+        result.joined.len(),
+        2,
+        "both up peers must be joined by shutdown"
+    );
     assert_eq!(
         down_nodes.len(),
         2,
@@ -2393,10 +2401,13 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // We must have seen at least 2 attempts to compare inter-attempt gaps.
-    assert!(
-        attempt_times.len() >= 2,
-        "expected at least 2 ReconnectAttempt events for backoff verification; got {attempt_times:?}"
+    // The deterministic schedule fires three attempts inside the window
+    // (delays 50ms + 100ms plus connector overhead); missing one is a bug,
+    // not scheduler noise.
+    assert_eq!(
+        attempt_times.len(),
+        3,
+        "expected 3 ReconnectAttempt events for backoff verification; got {attempt_times:?}"
     );
 
     // Verify attempt numbers are monotonically increasing.
@@ -2432,82 +2443,6 @@ async fn exponential_backoff_delay_follows_power_of_two_scaling() {
             initial * 2
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// Item 11: Deterministic jitter via seed
-// ---------------------------------------------------------------------------
-
-/// Two pools built with the same `jitter_seed` must produce identical
-/// attempt sequences (the seed governs the PRNG, so both runs draw the
-/// same jitter values). This exercises the `jitter_seed` field's effect
-/// on `sample_jitter` end to end; the sampled values themselves are
-/// pinned by `sample_jitter`'s unit tests.
-#[tokio::test]
-async fn jitter_seed_produces_reproducible_delays() {
-    use std::time::Instant;
-
-    async fn collect_attempt_times(seed: u64) -> Vec<(u32, Instant)> {
-        let pool = Pool::with_connector(
-            PoolConfig {
-                reconnect: ReconnectPolicy::ExponentialBackoff {
-                    initial: Duration::from_millis(30),
-                    max: Duration::from_millis(200),
-                    multiplier: 2.0,
-                    jitter_fraction: 0.5, // non-trivial jitter
-                    max_attempts: None,
-                },
-                jitter_seed: Some(seed),
-                ..Default::default()
-            },
-            mock_local_caller(),
-            PoolLayout::TaskPerPeer,
-            |_node| {
-                futures_util::future::ready(Err::<MockAsyncAdapter, ConnectError>(
-                    ConnectError::message("always fails"),
-                ))
-            },
-        );
-
-        let node = NodeName::parse("jitter@localhost").unwrap();
-        pool.add_peer(node.clone()).await;
-
-        let mut times: Vec<(u32, Instant)> = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
-        while tokio::time::Instant::now() < deadline && times.len() < 3 {
-            let events = pool.poll_events(Duration::from_millis(20)).await;
-            for ev in &events {
-                if let PoolEvent::ReconnectAttempt { attempt, at, .. } = ev {
-                    times.push((*attempt, *at));
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        times
-    }
-
-    // Run the same seed twice; both must see the same number of attempts.
-    // We don't compare absolute timestamps (which vary by scheduling), but
-    // we DO assert that the attempt sequence is identical, which is what the
-    // seed discipline guarantees (same jitter factor -> same delay sequence).
-    // The per-attempt delay values themselves are pinned at the sampler
-    // level in `pool::types` (`sample_jitter`) unit tests; this fixture pins
-    // the pool event-stream determinism end to end.
-    let run_a = collect_attempt_times(42).await;
-    let run_b = collect_attempt_times(42).await;
-
-    assert!(
-        !run_a.is_empty() && !run_b.is_empty(),
-        "both seeded runs must produce at least one attempt"
-    );
-
-    // Attempt numbers must be identical across runs (same policy, same seed).
-    let attempts_a: Vec<u32> = run_a.iter().map(|(a, _)| *a).collect();
-    let attempts_b: Vec<u32> = run_b.iter().map(|(a, _)| *a).collect();
-    assert_eq!(
-        attempts_a, attempts_b,
-        "seeded jitter must produce the same attempt sequence across two runs"
-    );
 }
 
 // ---------------------------------------------------------------------------

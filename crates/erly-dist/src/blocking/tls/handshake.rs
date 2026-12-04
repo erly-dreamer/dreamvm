@@ -1040,6 +1040,11 @@ fn validate_tick(tick: &TickConfig) -> Result<(), TlsDistBlockingError> {
             reason: "backpressure thresholds must be in 1..=99 and warn > recover",
         });
     }
+    if tick.max_pending_writes_bytes == 0 {
+        return Err(TlsDistBlockingError::InvalidTickConfig {
+            reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
+        });
+    }
     Ok(())
 }
 

@@ -373,18 +373,14 @@ async fn drive_loop_issue_erpc_call_spawn_not_negotiated_fires_waker() {
     );
 }
 
-/// The SpawnRequest the client sends carries the requested MFA. The
-/// comparison scope is module / function / arity against a locally-encoded
-/// expectation built through the same `Rpc::erpc_call` builder; the full
-/// wire shape (control tuple, options, token, alias) is pinned separately
-/// by the recorded RPC differential oracle (`rpc_oracle.rs`).
+/// The SpawnRequest the client sends is the wire's `erpc` execution frame
+/// and carries the requested MFA in its argument list. Literal values:
+/// module `erpc`, function `execute_call`, arity 4 with an argument list of
+/// `[result_ref, module, function, args]`. The full wire shape (control
+/// tuple, options, token, alias) is pinned separately by the recorded RPC
+/// differential oracle (`rpc_oracle.rs`).
 #[tokio::test]
 async fn erpc_call_sent_message_carries_requested_mfa() {
-    let mut rpc_direct = rpc_with_spawn();
-    let (_expected_id, expected_msg) = rpc_direct
-        .erpc_call(atom("erlang"), atom("node"), vec![])
-        .expect("spawn negotiated");
-
     let (adapter, sent) = MockAsyncAdapter::new(vec![]);
     let rpc = rpc_with_spawn();
     let mut client: AsyncClient<MockAsyncAdapter, TestError> = AsyncClient::spawn(adapter, rpc);
@@ -403,23 +399,28 @@ async fn erpc_call_sent_message_carries_requested_mfa() {
         module: sent_module,
         function: sent_function,
         arity: sent_arity,
+        arg_list,
         ..
     } = &sent_msgs[0]
     else {
         panic!("expected SpawnRequest, got {:?}", sent_msgs[0]);
     };
-    let DistMessage::SpawnRequest {
-        module: expected_module,
-        function: expected_function,
-        arity: expected_arity,
-        ..
-    } = &expected_msg
-    else {
-        panic!("expected SpawnRequest from direct codec call");
+    assert_eq!(sent_module.as_str(), "erpc", "module mismatch");
+    assert_eq!(sent_function.as_str(), "execute_call", "function mismatch");
+    assert_eq!(*sent_arity, 4, "arity mismatch");
+
+    // The requested MFA rides in the argument list: [result_ref, M, F, A].
+    let Term::List { elements, tail: _ } = arg_list else {
+        panic!("arg_list must be a proper list, got {arg_list:?}");
     };
-    assert_eq!(sent_module, expected_module, "module mismatch");
-    assert_eq!(sent_function, expected_function, "function mismatch");
-    assert_eq!(sent_arity, expected_arity, "arity mismatch");
+    assert_eq!(elements.len(), 4, "arg_list must carry four elements");
+    assert_eq!(elements[1], Term::Atom(atom("erlang")), "requested module");
+    assert_eq!(elements[2], Term::Atom(atom("node")), "requested function");
+    let expected_args = Term::List {
+        elements: Vec::new(),
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(elements[3], expected_args, "requested args");
 
     client.shutdown().await;
 }

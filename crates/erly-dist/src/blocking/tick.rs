@@ -40,6 +40,11 @@ pub struct TickConfig {
     /// queued is refused with
     /// [`crate::blocking::DistBlockingError::WriteBufferFull`], so the buffer may hold
     /// up to this many bytes plus one message.
+    ///
+    /// The minimum is one byte: every validated route (plaintext connect /
+    /// bind, TLS connect / bind) rejects a zero watermark because the
+    /// pre-append refusal predicate (`pending >= watermark`) fires on an
+    /// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warning threshold as a percentage of `max_pending_writes_bytes`.
     ///

@@ -217,3 +217,29 @@ pub trait LocalAsyncAdapter {
     /// from its completed handshake; it does no I/O.
     fn negotiated_flags(&self) -> DFlags;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    /// The backpressure diagnostic must not claim a byte count for adapters
+    /// whose outbound seam is a message queue; the field doc leaves the unit
+    /// to the adapter, and the display stays unit-neutral.
+    #[test]
+    fn buffer_full_display_is_unit_neutral() {
+        let err: EnqueueError<io::Error> = EnqueueError::BufferFull {
+            msg: Box::new(DistMessage::Send {
+                to: erly_symbols::Pid::new(erly_symbols::Atom::known("erly@127.0.0.1"), 1, 0, 1),
+                message: erly_etf::Term::Nil,
+                trace_token: None,
+            }),
+            pending_bytes: 7,
+        };
+        let s = err.to_string();
+        assert_eq!(
+            s, "outbound buffer at its watermark with 7 queued",
+            "display must not assume the backlog unit"
+        );
+    }
+}

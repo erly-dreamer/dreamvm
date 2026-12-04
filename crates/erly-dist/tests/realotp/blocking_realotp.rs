@@ -12,7 +12,7 @@
 //! Per ADR 0016 (adapter-crate oracle carve-out): adapters do not
 //! commit oracle files. The live-differential surface is this test.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +22,11 @@ use erly_dist::rpc::{LocalCaller, Rpc, Status};
 use erly_dist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_epmd::blocking::PortResponse;
 use erly_symbols::NodeName;
+
+// The harness's foreground EPMD guard: it owns the daemon as its own child
+// and kills that child on drop, so teardown can never hit a competing
+// daemon that claimed the same port.
+use dreamvm_test_support::otp_harness::EpmdGuard;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -54,65 +59,6 @@ fn matrix_row_required() -> bool {
         .ok()
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
-}
-
-/// RAII guard that kills the `epmd` daemon when dropped.
-struct EpmdGuard {
-    child: Child,
-    port: u16,
-}
-
-impl EpmdGuard {
-    fn start(port: u16) -> Option<Self> {
-        // `epmd -daemon -port <port>` forks immediately; the launcher process
-        // exits and the daemon runs in the background.
-        let child = otp_command("epmd")
-            .arg("-daemon")
-            .arg("-port")
-            .arg(port.to_string())
-            .spawn()
-            .ok()?;
-        let guard = Self { child, port };
-        // Poll for epmd readiness with a TCP-connect probe rather than a fixed
-        // sleep. Workspace-parallel load can stretch the spawn delay well past
-        // 200 ms; polling matches what `harness::poll_epmd_for_node` does at
-        // the higher tier, but we keep it inline so this layer-5 crate has no
-        // dep on the test harness.
-        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("loopback addr");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-                return Some(guard);
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        None
-    }
-}
-
-impl Drop for EpmdGuard {
-    fn drop(&mut self) {
-        // Graceful kill first, bounded so a wedged `epmd -kill` cannot hang
-        // the test binary in Drop; then hard-kill the launcher child.
-        if let Ok(mut kill) = otp_command("epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .spawn()
-        {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if matches!(kill.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            let _ = kill.kill();
-            let _ = kill.wait();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 /// RAII guard that kills an OTP node process when dropped.

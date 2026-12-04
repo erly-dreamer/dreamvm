@@ -2316,6 +2316,32 @@ mod tests {
         }
     }
 
+    /// The exact backoff schedule with jitter disabled: `initial *
+    /// multiplier^(attempt-1)`, clamped at `max`.
+    #[test]
+    fn exponential_backoff_delays_follow_the_multiplier_and_cap() {
+        let policy = ReconnectPolicy::ExponentialBackoff {
+            initial: Duration::from_millis(50),
+            max: Duration::from_millis(150),
+            multiplier: 2.0,
+            jitter_fraction: 0.0,
+            max_attempts: None,
+        };
+        let error = PeerFailure::Connect(ConnectError::message("down"));
+        let now = Instant::now();
+        let delay_of =
+            |attempt: u32| match compute_next_state(&policy, attempt, error.clone(), now, 0.0) {
+                NextState::Reconnecting { next_try_at, .. } => next_try_at - now,
+                NextState::Failed => panic!("attempt {attempt} must stay reconnecting"),
+            };
+
+        assert_eq!(delay_of(1), Duration::from_millis(50));
+        assert_eq!(delay_of(2), Duration::from_millis(100));
+        // 4x initial would be 200ms; the cap holds the schedule at 150ms.
+        assert_eq!(delay_of(3), Duration::from_millis(150));
+        assert_eq!(delay_of(4), Duration::from_millis(150));
+    }
+
     #[::tokio::test]
     async fn pool_drop_signals_up_peer_actors_to_exit() {
         use std::sync::Arc;

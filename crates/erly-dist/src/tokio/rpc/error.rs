@@ -10,10 +10,12 @@ use std::time::Duration;
 /// so callers can match without going through an extra wrapping layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClosedReason {
-    /// The driver shut down cleanly
-    /// ([`AsyncRpcDriver::shutdown`](crate::tokio::rpc::AsyncRpcDriver::shutdown)
-    /// or a [`DriverCmd::Shutdown`] command), not because the peer closed
-    /// the transport. A peer transport close surfaces as
+    /// The driver shut down cleanly: either the host called
+    /// [`AsyncRpcDriver::shutdown`](crate::tokio::rpc::AsyncRpcDriver::shutdown)
+    /// or the shared
+    /// [`drive_loop`](crate::tokio::rpc::drive_loop) processed a
+    /// [`DriverCmd::Shutdown`](crate::tokio::rpc::DriverCmd::Shutdown)
+    /// command. Not a peer transport close; that surfaces as
     /// [`ClosedReason::ConnectionClosed`](Self::ConnectionClosed) instead.
     Graceful,
     /// OTP net tick timeout: no tick received within `net_ticktime * 4`.

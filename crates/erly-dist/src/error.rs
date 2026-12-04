@@ -40,12 +40,13 @@ pub enum DistError {
         /// The typed selection failure, without cookie material.
         source: CookieResolverError,
     },
-    /// The buffer was shorter than the framing required.
+    /// A handshake frame was shorter than the fixed minimum its stage
+    /// requires.
     ///
-    /// In the post-handshake codec (`feed_bytes`) this is informational:
-    /// the state machine retains the partial bytes and waits for more.
-    /// During the handshake a body shorter than the fixed minimum for its
-    /// stage is fatal: the handshake fails closed with this variant.
+    /// Only the handshake produces this variant, and only fatally: the
+    /// handshake fails closed and the close reason carries it as a protocol
+    /// error. The post-handshake codec never does: `feed_bytes` retains
+    /// partial input silently (no event) until a full frame is available.
     Truncated {
         /// Number of bytes required to complete the frame.
         needed: usize,
@@ -202,9 +203,11 @@ pub enum DistError {
     /// (`u32::MAX` bytes).
     ///
     /// The direct frame builder returns this when the encoded body exceeds
-    /// the prefix capacity; the fragment builder returns it when checked
-    /// extent arithmetic (fragment count or output length) overflows. The
-    /// check is a correctness bound, not a resource limit.
+    /// the prefix capacity. The fragment builder returns it when the
+    /// aggregate output arithmetic overflows `usize`: a fragment count of
+    /// `payload.len() / FRAGMENT_SIZE` times the per-frame overhead, plus
+    /// the payload itself, is checked rather than assumed to fit. The check
+    /// is a correctness bound, not a resource limit.
     FrameTooLarge {
         /// The actual body length that could not be encoded.
         len: usize,
@@ -214,9 +217,10 @@ pub enum DistError {
     /// state machine is willing to buffer.
     ///
     /// The cap (`MAX_FRAME_LEN`) protects against runaway allocation on
-    /// malformed input: it is checked at the codec boundary, as soon as a
-    /// length prefix is visible in the bytes already handed to the state
-    /// machine, before the frame body is buffered.
+    /// malformed input. `feed_bytes` appends the bytes the caller supplies
+    /// to its buffer first; the cap fires there, as soon as a declared
+    /// length prefix becomes visible in that buffer and before any frame
+    /// body is buffered.
     FrameLengthExceedsCap {
         /// The length declared by the peer.
         declared: usize,
@@ -576,5 +580,33 @@ impl fmt::Display for AuthStage {
             Self::ChallengeReply => write!(f, "challenge_reply"),
             Self::ChallengeAck => write!(f, "challenge_ack"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digest diagnostic must not claim a mismatch when the configured
+    /// cookie cannot be encoded for the local digest.
+    #[test]
+    fn bad_cookie_digest_display_names_a_check_failure() {
+        assert_eq!(
+            DistError::BadCookieDigest.to_string(),
+            "cookie digest check failed"
+        );
+    }
+
+    /// The missing-mask diagnostic names the complete set.
+    #[test]
+    fn mandatory_flags_missing_display_lists_the_bits() {
+        let err = DistError::MandatoryFlagsMissing {
+            missing: DFlags::from_bits(DFlag::UnlinkId.bits()),
+        };
+        let s = err.to_string();
+        assert!(
+            s.contains("missing mandatory capability flags"),
+            "display must name the missing set: {s}"
+        );
     }
 }

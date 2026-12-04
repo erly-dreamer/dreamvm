@@ -187,9 +187,9 @@ fn bench_pid(node: &str, creation: u32) -> Pid {
 
 /// A small application message: `DistMessage::Send` carrying a single atom.
 ///
-/// The floor for the small-message workload the RTT residual was attributed
-/// to: a scalar payload with no structure to encode, so the measured time is
-/// almost entirely framing, handshake bookkeeping, and transport.
+/// The smallest post-handshake payload the dist path can carry, so each
+/// timed round trip is almost entirely frame encoding, decoding, and
+/// transport.
 fn small_message(to: &Pid, payload: &Atom) -> DistMessage {
     DistMessage::Send {
         to: to.clone(),

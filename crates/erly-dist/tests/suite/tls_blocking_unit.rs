@@ -1125,6 +1125,50 @@ fn tls_bind_rejects_a_sub_millisecond_tick_interval() {
     );
 }
 
+/// A zero write watermark must fail the TLS admission routes: the driver's
+/// send gate refuses on an empty buffer when the watermark is zero, so no
+/// message could ever be queued. `connect_at` validates before dialling and
+/// `TlsListener::bind` validates before binding, so neither case needs a
+/// peer.
+#[test]
+fn tls_admission_rejects_a_zero_write_watermark() {
+    let certs = generate_test_certs();
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let (local_id, _local_node) = local_identity("client@127.0.0.1");
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let mut connect_opts = insecure_connect_opts(addr);
+    connect_opts.tick.max_pending_writes_bytes = 0;
+    let err = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts)
+        .expect_err("a zero write watermark must fail the TLS connect");
+    assert!(
+        matches!(err, TlsDistBlockingError::InvalidTickConfig { .. }),
+        "expected InvalidTickConfig, got: {err}"
+    );
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let opts = TlsAcceptOptions {
+        accept_timeout: Duration::from_secs(5),
+        tick: erly_dist::blocking::TickConfig {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        },
+        tls: insecure_server_config(&certs),
+        check_ip: false,
+        iface_provider: erly_dist::blocking::system_iface_provider(),
+        dynamic_name_assigner: None,
+    };
+    let err = match TlsListener::bind(bind_addr, acceptor_id, COOKIE.to_owned(), opts) {
+        Err(err) => err,
+        Ok(_) => panic!("a zero write watermark must fail the TLS bind"),
+    };
+    assert!(
+        matches!(err, TlsDistBlockingError::InvalidTickConfig { .. }),
+        "expected InvalidTickConfig, got: {err}"
+    );
+}
+
 /// Connect options with an insecure client posture pointed at `addr`.
 fn insecure_connect_opts(addr: SocketAddr) -> erly_dist::blocking::tls::TlsConnectOptions {
     erly_dist::blocking::tls::TlsConnectOptions {

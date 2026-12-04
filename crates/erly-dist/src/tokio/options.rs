@@ -83,6 +83,10 @@ pub struct ConnectOptions {
     /// Maximum bytes allowed in the write buffer before backpressure.
     ///
     /// Default: 16 MiB.
+    ///
+    /// Minimum: one byte. Validation rejects a zero watermark because the
+    /// pre-append refusal predicate (`pending >= watermark`) fires on an
+    /// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warning threshold as a percentage of `max_pending_writes_bytes`.
     ///
@@ -263,6 +267,10 @@ pub struct AcceptOptions {
     /// Maximum write-buffer bytes.
     ///
     /// Default: 16 MiB.
+    ///
+    /// Minimum: one byte. Validation rejects a zero watermark because the
+    /// pre-append refusal predicate (`pending >= watermark`) fires on an
+    /// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warn percentage.
     ///

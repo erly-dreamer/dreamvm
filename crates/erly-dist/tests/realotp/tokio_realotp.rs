@@ -661,10 +661,15 @@ async fn listener_pending_handshake_limit_is_enforced() {
             .await
         }
     });
-    let pending = listener
-        .accept_handshake()
-        .await
-        .expect("first socket accepted");
+    // Bound the socket accept so a regression cannot hang before any
+    // phase-local diagnostic exists.
+    let pending = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        listener.accept_handshake(),
+    )
+    .await
+    .expect("first socket accepted within 10 s")
+    .expect("first socket accepted");
     let err = match listener.accept_handshake().await {
         Ok(_) => panic!("second pending handshake should exceed the limit"),
         Err(err) => err,

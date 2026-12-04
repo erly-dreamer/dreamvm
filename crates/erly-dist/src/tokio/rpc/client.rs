@@ -873,8 +873,12 @@ mod tests {
         };
 
         {
-            let driver_fut =
-                drive_loop_mut(&mut driver, cmd_rx, None, Some(Arc::clone(&cancel_overflow)));
+            let driver_fut = drive_loop_mut(
+                &mut driver,
+                cmd_rx,
+                None,
+                Some(Arc::clone(&cancel_overflow)),
+            );
             ::tokio::pin!(driver_fut);
 
             let scenario = async {
@@ -902,12 +906,13 @@ mod tests {
                 let permit = cmd_tx.reserve().await.expect("reserve sole permit");
 
                 let started = std::time::Instant::now();
-                let result = ::tokio::time::timeout(Duration::from_secs(2), call_fut.take().unwrap())
-                    .await
-                    .expect(
-                        "run_rpc_with_timeout must return at its reply deadline \
+                let result =
+                    ::tokio::time::timeout(Duration::from_secs(2), call_fut.take().unwrap())
+                        .await
+                        .expect(
+                            "run_rpc_with_timeout must return at its reply deadline \
                          even with a full command queue",
-                    );
+                        );
                 let err = result.expect_err("no reply is coming");
                 assert!(
                     matches!(err, TestError(DriveError::Timeout { .. })),

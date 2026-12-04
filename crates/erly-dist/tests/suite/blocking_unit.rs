@@ -798,80 +798,6 @@ fn write_buffer_full() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 10: close_flushes_pending_writes
-// ---------------------------------------------------------------------------
-
-#[test]
-fn close_flushes_pending_writes() {
-    // Harness completes the handshake, then reads all post-handshake bytes.
-    let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-    let received_clone = received.clone();
-
-    let (addr, _handle) = spawn_harness(move |mut stream| {
-        do_harness_handshake(&mut stream, "peer@127.0.0.1");
-        stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
-        let mut tmp = [0u8; 4096];
-        loop {
-            match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    received_clone
-                        .lock()
-                        .expect("lock")
-                        .extend_from_slice(&tmp[..n]);
-                }
-            }
-        }
-        Vec::new()
-    });
-
-    let opts = ConnectOptions {
-        address: Some(addr.ip()),
-        address_family: AddressFamily::V4,
-        connect_timeout: Duration::from_secs(5),
-        ..Default::default()
-    };
-
-    let mut conn =
-        connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
-
-    // Smoke check: `send` flushed the frame (or left it queued) and `close`
-    // must drain whatever is still queued, so the harness receives the whole
-    // message. The queued-at-close drain with an explicitly non-reading peer
-    // is pinned by `write_buffer_full` above.
-    use erly_etf::Term;
-    use erly_symbols::{Atom, Pid};
-
-    let from_pid = Pid::new(
-        "local@127.0.0.1".parse::<Atom>().expect("valid atom"),
-        0,
-        0,
-        1,
-    );
-    let to_name = "rex".parse::<Atom>().expect("atom");
-    let msg = DistMessage::RegSend {
-        from: from_pid,
-        to_name,
-        message: Term::Atom("hello".parse::<Atom>().expect("atom")),
-        trace_token: None,
-    };
-
-    conn.send(msg).expect("send should succeed");
-
-    // close() should flush any remaining pending writes.
-    conn.close().expect("close should succeed");
-
-    // Give the harness a moment to read.
-    thread::sleep(Duration::from_millis(100));
-
-    let buf = received.lock().expect("lock").clone();
-    assert!(
-        !buf.is_empty(),
-        "harness should have received some bytes after close"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Test 11: drop_after_peer_closed_does_not_panic
 // ---------------------------------------------------------------------------
 
@@ -1050,8 +976,8 @@ fn error_invalid_tick_config() {
 }
 
 /// InvalidTickConfig when `max_pending_writes_bytes` is zero: a zero
-/// watermark refuses every outbound send, so the validators reject it
-/// before dialing.
+/// watermark refuses every outbound send, so the connect and bind
+/// validators reject it before any I/O.
 #[test]
 fn error_zero_write_watermark_config() {
     let addr: SocketAddr = "127.0.0.1:1".parse().expect("valid socket addr");
@@ -1065,6 +991,27 @@ fn error_zero_write_watermark_config() {
     };
     let err = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts)
         .expect_err("a zero write watermark must fail with InvalidTickConfig");
+    assert!(
+        matches!(err, DistBlockingError::InvalidTickConfig { .. }),
+        "expected InvalidTickConfig, got: {err}"
+    );
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let accept_opts = AcceptOptions {
+        handshake_timeout: Duration::from_secs(5),
+        tick: TickConfig {
+            max_pending_writes_bytes: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let err = bind_without_epmd(addr, local, COOKIE.to_owned(), accept_opts)
+        .expect_err("a zero write watermark must fail the bind");
     assert!(
         matches!(err, DistBlockingError::InvalidTickConfig { .. }),
         "expected InvalidTickConfig, got: {err}"

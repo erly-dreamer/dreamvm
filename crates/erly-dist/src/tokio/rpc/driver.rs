@@ -407,15 +407,16 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         Ok(())
     }
 
-    /// Bytes the adapter still has queued for the peer, plus the messages the
-    /// driver is holding because the adapter would not take them.
+    /// Outbound backlog in two units: the first element is the byte extent
+    /// (or, for an adapter whose outbound seam is a message queue, the queue
+    /// depth) the adapter still holds; the second is the count of messages
+    /// the driver holds in its deferred queue because the adapter refused
+    /// them.
     ///
-    /// A number that keeps climbing means the local producer is enqueueing
-    /// faster than the outbound seam drains -- most commonly a peer that has
-    /// stopped reading, but the counts alone do not distinguish producer
-    /// pressure from transport stall. The driver keeps polling inbound
-    /// throughout, so the connection stays diagnosable; individual calls
-    /// resolve through their own timeouts.
+    /// Numbers that keep climbing mean the local producer outpaces the
+    /// outbound seam; the counts alone do not say why. The driver keeps
+    /// polling inbound throughout, so the connection stays diagnosable;
+    /// individual calls resolve through their own timeouts.
     pub fn pending_outbound(&self) -> (usize, usize) {
         (
             self.adapter.pending_write_bytes(),
@@ -423,16 +424,20 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
         )
     }
 
-    /// Issue an `rpc:call`, register the waker, and queue the request
-    /// **before** returning.
+    /// Issue an `rpc:call`, register the waker, and offer the request to the
+    /// adapter **before** returning.
     ///
     /// Returns the allocated [`PendingId`] so the caller can later issue a
-    /// [`cancel`](Self::cancel) if the call times out. The request is queued
+    /// [`cancel`](Self::cancel) if the call times out. The request is offered
     /// here rather than deferred to a later [`step`](Self::step): the
-    /// caller's per-call timeout starts the instant this returns, so the
-    /// message has to be in the adapter's outbound queue before then.
+    /// caller's per-call timeout starts the instant this returns, and the
+    /// message must already be in the driver's custody. On adapter admission
+    /// the encoded frame sits in the adapter's outbound queue; on backpressure
+    /// the driver keeps custody in its deferred queue and re-offers it on a
+    /// later step. Either way the message is held (driver or adapter), never
+    /// dropped, when the caller's timer starts.
     ///
-    /// Queued, not drained. OTP's deadline starts at the same point:
+    /// Queued, not drained, mirrors OTP's deadline start:
     /// `gen:call/4` (`do_call/4` in `lib/stdlib/src/gen.erl`) calls
     /// `erlang:send(Process, Msg, [noconnect])` and only then enters its
     /// `receive ... after Timeout`, and for a remote destination that send
@@ -483,15 +488,15 @@ impl<A: AsyncAdapter> AsyncRpcDriver<A> {
     }
 
     /// Issue an `erpc:call` via the modern `spawn_request` path, register the
-    /// waker, and queue the request **before** returning.
+    /// waker, and put the request in driver custody **before** returning.
     ///
     /// Mirrors [`issue_call`](Self::issue_call): the request is encoded and
     /// offered to the adapter here (not deferred to the next `step()`), so
-    /// the caller's per-call timeout starts only after the message is in the
-    /// adapter's custody. Like `issue_call`, `write_out` enqueues and then
-    /// flushes whatever the socket will take; a residual the transport
-    /// refuses stays queued in the driver's deferred queue and drains on a
-    /// later step.
+    /// the caller's per-call timeout starts only after the message is held,
+    /// in the adapter's outbound queue on admission or in the driver's
+    /// deferred queue on backpressure. Like `issue_call`, `write_out`
+    /// enqueues and then flushes whatever the socket will take; a residual
+    /// the transport refuses drains on a later step.
     ///
     /// If the underlying [`Rpc`] was constructed with `spawn_negotiated =
     /// false`, no message is sent: the method fires `reply_tx` with

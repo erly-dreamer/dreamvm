@@ -315,8 +315,15 @@ async fn connect_and_accept_with_tick_intensity(
     })
     .await;
 
-    // Accept in a background task.
-    let server_handle = tokio::spawn(async move { listener.accept().await.expect("accept") });
+    // Accept in a background task. The accept itself is bounded so the task
+    // settles even without a client, and the join below is bounded too: a
+    // dropped handle would detach the task and lose its outcome.
+    let server_handle = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("accept must settle within 10 s")
+            .expect("accept")
+    });
 
     // Initiator side.
     let local_id = local_identity("client@127.0.0.1");
@@ -336,19 +343,19 @@ async fn connect_and_accept_with_tick_intensity(
         dynamic_name_admission: None,
     };
 
-    let client_result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).await;
+    // Bounded join of the two setup futures, so a client failure cannot
+    // detach the accept half and a wedge cannot hang the helper.
+    let (client_result, server_join) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            connect_at(addr, &local_id, &peer, COOKIE, &connect_opts),
+            server_handle
+        )
+    })
+    .await
+    .unwrap_or_else(|_| panic!("TLS setup futures did not settle within 10 s"));
 
-    // Resolve the accept task on both setup outcomes: a client failure must
-    // not detach the spawned accept half. The wait is bounded so a client
-    // failure that leaves nothing to accept cannot hang the helper; the
-    // client result is carried into the panic message for diagnosis.
-    let server_conn = match tokio::time::timeout(Duration::from_secs(10), server_handle).await {
-        Ok(joined) => joined.expect("server task panicked"),
-        Err(_elapsed) => {
-            panic!("accept task did not settle within 10 s; client result: {client_result:?}")
-        }
-    };
     let client_conn = client_result.expect("connect_at");
+    let server_conn = server_join.expect("server task panicked");
 
     (client_conn, server_conn)
 }
@@ -681,10 +688,9 @@ async fn initiator_reports_the_full_missing_mandatory_mask() {
         .clear(DFlag::V4Nc)
         .clear(DFlag::Mandatory25Digest)
         .clear(DFlag::ExtendedReferences);
-    let expected_missing =
-        DFlags::from_bits(
-            DFlag::ExtendedReferences.bits() | DFlag::V4Nc.bits() | DFlag::UnlinkId.bits(),
-        );
+    let expected_missing = DFlags::from_bits(
+        DFlag::ExtendedReferences.bits() | DFlag::V4Nc.bits() | DFlag::UnlinkId.bits(),
+    );
 
     let server_task = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept tcp");
@@ -771,10 +777,9 @@ async fn acceptor_reports_the_full_missing_mandatory_mask() {
     })
     .await;
 
-    let expected_missing =
-        DFlags::from_bits(
-            DFlag::ExtendedReferences.bits() | DFlag::V4Nc.bits() | DFlag::UnlinkId.bits(),
-        );
+    let expected_missing = DFlags::from_bits(
+        DFlag::ExtendedReferences.bits() | DFlag::V4Nc.bits() | DFlag::UnlinkId.bits(),
+    );
 
     let accept_task = tokio::spawn(async move { listener.accept().await });
 
@@ -1074,8 +1079,7 @@ async fn listener_advertises_pre_accept_final_creation() {
 
 /// A full write buffer must refuse the auxiliary `health_check` tick with
 /// the typed watermark error, reporting the actually-queued extent rather
-/// than a post-append projection. (The periodic in-`poll` tick path never
-/// reaches the watermark: its `should_send_tick` requires an empty buffer.)
+/// than a post-append projection.
 #[tokio::test]
 async fn health_check_rejected_when_buffer_full() {
     use erly_dist::DistMessage;
@@ -1210,6 +1214,9 @@ async fn health_check_does_not_lose_application_messages() {
         0,
         server_conn.local_creation(),
     );
+    // `msg` moves the sender into `send`; keep a copy for the
+    // delivered-frame comparison.
+    let sent_from = from_pid.clone();
     let msg = DistMessage::RegSend {
         from: from_pid,
         to_name: Atom::from_latin1(b"test_target").expect("valid atom"),
@@ -1225,15 +1232,16 @@ async fn health_check_does_not_lose_application_messages() {
     // Must NOT read or discard the RegSend that is waiting.
     client_conn.health_check().await.expect("health_check");
 
-    // The RegSend must still surface from the next poll, byte-identical:
-    // same destination and payload the server sent.
+    // The RegSend must still surface from the next poll, complete:
+    // sender, destination, and payload exactly as the server sent them.
     let events = client_conn.poll().await.expect("poll after health_check");
     assert!(
         events.iter().any(|e| matches!(
             e,
-            erly_dist::DistEvent::Message(msg) if matches!(
-                msg.as_ref(), DistMessage::RegSend { to_name, message, .. }
-                    if to_name.as_str() == "test_target"
+            erly_dist::DistEvent::Message(delivered) if matches!(
+                delivered.as_ref(), DistMessage::RegSend { from, to_name, message, .. }
+                    if *from == sent_from
+                        && to_name.as_str() == "test_target"
                         && *message == Term::Atom(Atom::from_latin1(b"hello").expect("valid atom"))
             )
         )),
@@ -1564,8 +1572,9 @@ async fn health_check_failed_tick_send_records_send_net_tick_failed() {
         .await
         .expect_err("second tick write should fail on the reset connection");
     assert!(
-        matches!(err, TlsDistTokioError::Write(_) | TlsDistTokioError::Closed),
-        "expected a transport Write or Closed error, got {err:?}"
+        matches!(err, TlsDistTokioError::Closed),
+        "expected the typed Closed sentinel (the connection is down by this \
+         point), got {err:?}"
     );
 
     let lifecycle = client_conn.lifecycle_events();

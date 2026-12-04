@@ -23,7 +23,9 @@
 //! use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
 //! use erly_dist::tokio::rpc::AsyncClient;
 //! use erly_symbols::{Atom, NodeName};
-//! // `adapter` is a connected tokio dist adapter (e.g. from `crate::tokio`);
+//! // `adapter` is a connected tokio dist adapter, built by
+//! // [`connect`](erly_dist::tokio::connect) or
+//! // [`bind_without_epmd`](erly_dist::tokio::bind_without_epmd);
 //! // `MyError` is your error type, converting from DriveError<A::Error>.
 //! # #[derive(Debug)]
 //! # struct MyError;

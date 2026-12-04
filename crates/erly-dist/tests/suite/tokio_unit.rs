@@ -649,6 +649,9 @@ async fn health_check_does_not_lose_application_messages() {
         0,
         server_conn.local_creation(),
     );
+    // `msg` moves the sender into `send`; keep a copy for the
+    // delivered-frame comparison.
+    let sent_from = from_pid.clone();
     let msg = DistMessage::RegSend {
         from: from_pid,
         to_name: Atom::from_latin1(b"test_target").expect("valid atom"),
@@ -664,15 +667,16 @@ async fn health_check_does_not_lose_application_messages() {
     // Must NOT read or discard the RegSend that is waiting in the TCP buffer.
     client_conn.health_check().await.expect("health_check");
 
-    // The RegSend must still surface from the next poll, byte-identical:
-    // same destination and payload the server sent.
+    // The RegSend must still surface from the next poll, complete:
+    // sender, destination, and payload exactly as the server sent them.
     let events = client_conn.poll().await.expect("poll after health_check");
     assert!(
         events.iter().any(|e| matches!(
             e,
-            erly_dist::DistEvent::Message(msg) if matches!(
-                msg.as_ref(), DistMessage::RegSend { to_name, message, .. }
-                    if to_name.as_str() == "test_target"
+            erly_dist::DistEvent::Message(delivered) if matches!(
+                delivered.as_ref(), DistMessage::RegSend { from, to_name, message, .. }
+                    if *from == sent_from
+                        && to_name.as_str() == "test_target"
                         && *message == Term::Atom(Atom::from_latin1(b"hello").expect("valid atom"))
             )
         )),
@@ -1234,21 +1238,27 @@ async fn malformed_handshake_frame_surfaces_typed_error() {
         .expect("bind loopback");
     let listen_addr: SocketAddr = listener.local_addr().expect("local_addr");
 
-    tokio::spawn(async move {
+    let peer_task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.expect("accept");
 
         // Drain send_name from the initiator.
         let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await.ok();
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .expect("scripted peer: read send_name length");
         let frame_len = u16::from_be_bytes(len_buf) as usize;
         let mut frame_body = vec![0u8; frame_len];
-        stream.read_exact(&mut frame_body).await.ok();
+        stream
+            .read_exact(&mut frame_body)
+            .await
+            .expect("scripted peer: read send_name");
 
         // Send status "ok" (correct).
         stream
             .write_all(&build_status(b"ok"))
             .await
-            .expect("write status ok");
+            .expect("scripted peer: write status ok");
 
         // Send a frame with a valid 2-byte length prefix but garbage payload.
         // The 'N' tag is not present; the sans-io handshake will reject it.
@@ -1256,10 +1266,14 @@ async fn malformed_handshake_frame_surfaces_typed_error() {
         let mut garbage_frame = Vec::new();
         garbage_frame.extend_from_slice(&(garbage_body.len() as u16).to_be_bytes());
         garbage_frame.extend_from_slice(&garbage_body);
-        stream.write_all(&garbage_frame).await.ok();
+        stream
+            .write_all(&garbage_frame)
+            .await
+            .expect("scripted peer: write garbage frame");
 
         // Hold open long enough for the initiator to read.
         tokio::time::sleep(Duration::from_millis(500)).await;
+        stream
     });
 
     let local = HandshakeIdentity::new(
@@ -1290,6 +1304,9 @@ async fn malformed_handshake_frame_surfaces_typed_error() {
         matches!(*source, erly_dist::DistError::BadHandshakeMessage { .. }),
         "expected BadHandshakeMessage, got: {source:?}"
     );
+
+    // The scripted peer must have completed its script.
+    peer_task.await.expect("scripted peer task");
 }
 
 /// A malformed post-handshake frame (garbage distop tag) must surface as

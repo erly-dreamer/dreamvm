@@ -3,9 +3,9 @@
 //
 // `Rpc::on_event` takes its `DistEvent` by value, so the reply payload --
 // the caller's RPC result, a term of arbitrary size -- moves into the
-// pending entry instead of being deep-copied out of a borrow. Every reply
-// on every connection goes through this path, which makes it the hottest
-// place in the workspace where the distinction shows.
+// pending entry instead of being deep-copied out of a borrow. This
+// benchmark isolates that move-versus-copy distinction at three payload
+// sizes.
 //
 // The group walks one `call` -> `on_event` -> `poll` round trip at three
 // payload sizes. What the numbers are for is their *shape*: the work is an

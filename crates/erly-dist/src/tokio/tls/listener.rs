@@ -48,6 +48,10 @@ pub struct TlsAcceptOptions {
     /// Tick divisor. Default: 4.
     pub tick_intensity: u32,
     /// Maximum write-buffer bytes. Default: 16 MiB.
+    ///
+    /// Minimum: one byte. Validation rejects a zero watermark because the
+    /// pre-append refusal predicate (`pending >= watermark`) fires on an
+    /// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warn percentage. Default: 50.
     pub backpressure_warn_pct: u8,
@@ -249,12 +253,12 @@ impl TlsDistListener {
 
     /// Accept the next incoming TLS connection, waiting at most `timeout`.
     ///
-    /// Returns `Ok(None)` if `timeout` elapses before a fully-established
-    /// connection (the timeout spans socket arrival, the TLS handshake, and
-    /// the dist handshake). A peer that arrives but stalls mid-handshake
-    /// surfaces the typed handshake [`TlsDistTokioError::Timeout`] error
-    /// instead, because the inner future completes with that error before
-    /// the outer bound fires.
+    /// The bound spans socket arrival plus the TLS and dist handshakes.
+    /// Whichever deadline elapses first decides the outcome: `Ok(None)`
+    /// when this caller-supplied bound is the shorter one, and the typed
+    /// handshake [`TlsDistTokioError::Timeout`] error when the configured
+    /// handshake budget fires first (a peer that arrives and then stalls
+    /// under a long caller-supplied bound).
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
@@ -384,12 +388,12 @@ impl TlsDistListenerNoEpmd {
 
     /// Accept the next incoming TLS connection, waiting at most `timeout`.
     ///
-    /// Returns `Ok(None)` if `timeout` elapses before a fully-established
-    /// connection (the timeout spans socket arrival, the TLS handshake, and
-    /// the dist handshake). A peer that arrives but stalls mid-handshake
-    /// surfaces the typed handshake [`TlsDistTokioError::Timeout`] error
-    /// instead, because the inner future completes with that error before
-    /// the outer bound fires.
+    /// The bound spans socket arrival plus the TLS and dist handshakes.
+    /// Whichever deadline elapses first decides the outcome: `Ok(None)`
+    /// when this caller-supplied bound is the shorter one, and the typed
+    /// handshake [`TlsDistTokioError::Timeout`] error when the configured
+    /// handshake budget fires first (a peer that arrives and then stalls
+    /// under a long caller-supplied bound).
     pub async fn accept_with_timeout(
         &mut self,
         timeout: Duration,
