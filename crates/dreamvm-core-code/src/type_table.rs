@@ -595,9 +595,10 @@ impl ParamTypeSummary {
     /// Refines `self` (e.g. OTP `"Type"` chunk summary) with a richer spec/Gleam/`DrmT` summary.
     ///
     /// Both summaries' tags are widened to the leaf variants they cover before
-    /// intersection, so a subtype of one side keeps its membership. A summary
-    /// that contradicts `self` (no common tags, or bounds and tuple arities
-    /// with no common value) is discarded: `self` stays the answer.
+    /// intersection, so a subtype of one side keeps its membership. A part of
+    /// the spec that contradicts `self` is discarded: no common tags keep
+    /// `self` whole, contradictory bounds keep `self`'s bounds, and a tuple
+    /// minimum that contradicts `self`'s exact arity keeps `self`'s arity.
     #[must_use]
     pub fn refine_with(self, spec: Self) -> Self {
         if !spec.tags.is_known() {
