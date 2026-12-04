@@ -1,4 +1,5 @@
-//! Pinned BEAM bytes exercise the selected module digest callback.
+//! Pinned BEAM bytes exercise the selected `beamfile_module_md5` digest
+//! callback and the `beamfile_chunk` extraction results.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -43,7 +44,7 @@ fn result_lines(output: &str) -> Vec<&str> {
 }
 
 #[test]
-fn dream_beamfile_module_md5_matches_pinned_otp() {
+fn dream_beamfile_md5_and_chunk_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -85,6 +86,6 @@ fn dream_beamfile_module_md5_matches_pinned_otp() {
     assert_eq!(
         result_lines(&dream),
         expected,
-        "module MD5 differs: {dream}"
+        "BEAM module digest or chunk result differs: {dream}"
     );
 }

@@ -105,17 +105,17 @@ fn apply_opcode_badarg_frames_match_pinned_otp() {
         &dir,
     ));
     let oracle_verdicts = support::verdicts(&oracle, " -> ");
-    for expected in [
+    let expected_oracle = [
         "tail_bad_module -> {erlang,apply,[42,foo,[x]],[{error_info,#{module => erl_erts_errors}}],{dream_apply_badarg_probe,tail,3}}",
         "tail_bad_function -> {erlang,apply,[erlang,42,[x]],[{error_info,#{module => erl_erts_errors}}],{dream_apply_badarg_probe,tail,3}}",
         "nontail_bad_module -> {erlang,apply,[42,foo,[x]],[{error_info,#{module => erl_erts_errors}}],{dream_apply_badarg_probe,non_tail,3}}",
         "nontail_bad_function -> {erlang,apply,[erlang,42,[x]],[{error_info,#{module => erl_erts_errors}}],{dream_apply_badarg_probe,non_tail,3}}",
-    ] {
-        assert!(
-            oracle_verdicts.contains(expected),
-            "OTP apply badarg oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}",
-        );
-    }
+    ]
+    .join("\n");
+    assert_eq!(
+        oracle_verdicts, expected_oracle,
+        "OTP apply badarg oracle drifted (want the exact four-row inventory)\nOTP said:\n{oracle_verdicts}",
+    );
 
     {
         let dream = run(command(support::dream_bin(), true, &otp_root, &dir));

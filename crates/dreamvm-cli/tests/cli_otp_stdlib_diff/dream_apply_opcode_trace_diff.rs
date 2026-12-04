@@ -26,12 +26,15 @@
 //! second shape, and `-compile({no_inline, ...})` keeps the compiler from
 //! folding it back.
 //!
-//! **Cold and warm are both measured.** Three calls exercise the interpreter's
-//! arm; twenty thousand let the JIT compile the driver first, which is the
-//! shape a parity-register row previously attributed to the JIT's callee-entry
-//! hooks. It reproduced cold, at three calls, with no JIT involvement at all,
-//! so the row's diagnosis was wrong; the warm row stays here to keep the JIT
-//! honest as it grows.
+//! **Cold and warmed workloads are both measured.** Three calls are the
+//! un-warmed workload; twenty thousand warm the driver first (enough calls
+//! that a JIT would have compiled it) and then count. The probe prints call
+//! counters and trace messages only -- it reports no engine receipt -- so the
+//! rows pin workload shapes, not an engine attribution. (A parity-register row
+//! previously attributed the warm shape to the JIT's callee-entry hooks; it
+//! reproduced cold, at three calls, with no JIT involvement at all, so that
+//! row's diagnosis was wrong. The warm workload stays to keep the JIT honest
+//! as it grows.)
 //!
 //! **Both surfaces are compared.** `call_count` and the `call` MESSAGE are
 //! separate breakpoint classes in OTP and separate registry surfaces in DREAM.
@@ -157,22 +160,22 @@ fn a_callee_entered_through_the_apply_opcode_is_traced_like_any_other() {
     ));
     let oracle = support::verdicts(&oracle_text, " -> ");
 
-    // State the oracle's own claim, so a future OTP that changed one of these
-    // semantics fails here rather than letting the comparison below pass while
-    // silently testing something else.
-    for expected in [
+    // State the oracle's own claim as the exact row inventory, so a future OTP
+    // that changed one of these semantics fails here rather than letting the
+    // comparison below pass while silently testing something else.
+    let expected_oracle = [
         "a_cold_dynamic_count -> {call_count,3}",
         "b_cold_static_count -> {call_count,3}",
         "c_warm_dynamic_count -> {call_count,20000}",
         "d_dynamic_call_events -> 3",
         "e_static_call_events -> 3",
         "done -> ok",
-    ] {
-        assert!(
-            oracle.contains(expected),
-            "OTP oracle drifted: expected {expected:?}\nOTP said:\n{oracle}"
-        );
-    }
+    ]
+    .join("\n");
+    assert_eq!(
+        oracle, expected_oracle,
+        "OTP oracle drifted (want the exact six-row inventory)\nOTP said:\n{oracle}"
+    );
 
     let dream = run(erl_command(support::dream_bin(), true, &otp_root, &dir));
     assert_eq!(

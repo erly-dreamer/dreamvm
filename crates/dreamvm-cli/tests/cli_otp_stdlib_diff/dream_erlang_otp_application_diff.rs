@@ -93,7 +93,21 @@ fn compile_gizmo(otp_root: &Path, dir: &Path) -> PathBuf {
 
 struct Run {
     stdout: String,
+    stderr: String,
     code: i32,
+}
+
+impl Run {
+    /// Captured output for a failure message: stdout, then stderr when the
+    /// child wrote any, so a crashed boot's diagnostics stay attached to the
+    /// comparison that failed.
+    fn report(&self) -> String {
+        if self.stderr.trim().is_empty() {
+            self.stdout.clone()
+        } else {
+            format!("{}\n--- stderr ---\n{}", self.stdout, self.stderr)
+        }
+    }
 }
 
 /// Collect the diffable `RES:` lines from a run's stdout, in order.
@@ -113,6 +127,7 @@ fn run_otp(otp_root: &Path, script: &Path, ebin: &Path) -> Run {
         .expect("spawn OTP escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code().unwrap_or(-1),
     }
 }
@@ -128,6 +143,7 @@ fn run_dream(otp_root: &Path, script: &Path, ebin: &Path) -> Run {
         .expect("spawn dreamvm escript");
     Run {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code().unwrap_or(-1),
     }
 }
@@ -182,15 +198,20 @@ fn dream_gizmo_otp_application_matches_otp() {
     for pin in PINNED {
         assert!(
             otp_lines.iter().any(|l| l == pin),
-            "The pinned OTP oracle drifted -- expected pinned line {pin:?} not in\n{otp_lines:#?}"
+            "The pinned OTP oracle drifted -- expected pinned line {pin:?} not in\n{otp_lines:#?}\nOTP full output:\n{}",
+            otp.report()
         );
     }
 
     assert_eq!(
-        dream_lines, otp_lines,
+        dream_lines,
+        otp_lines,
         "DREAM diverged from OTP on the gizmo application drive:\n\
          dream={dream_lines:#?}\notp={otp_lines:#?}\n\
-         (empty dream lines => the OTP application boot crashed under DREAM)"
+         (empty dream lines => the OTP application boot crashed under DREAM)\n\
+         === DREAM full output ===\n{}\n=== OTP full output ===\n{}",
+        dream.report(),
+        otp.report()
     );
     assert_eq!(
         dream.code, otp.code,

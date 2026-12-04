@@ -5,12 +5,17 @@
 //!
 //! By ENUMERATION, not by sampling. Eighteen upstream suites define an
 //! `error_info/1` case; eleven of them drive it through `error_info_lib`, and
-//! the rest carry a private copy of the same helper. Replacing that helper with
-//! one that PRINTS each `{Module, Function, Args}` triple's rendered exception
-//! instead of asserting on it turns every one of those suites into a probe that
-//! runs unchanged on both engines. Across the thirteen suites that run without
-//! a live peer node that is 828 calls, and it is the only way to tell a fixed
-//! function from a fixed *shape*.
+//! the rest carry a private copy of the same helper. That enumeration -- 828
+//! calls across the thirteen suites that run without a live peer node -- is
+//! what selected the surface; it is the only way to tell a fixed function from
+//! a fixed *shape*.
+//!
+//! The committed probe is the selected outcome, not those suites re-run: it
+//! stages one module (`dream_error_info_probe`, fixture-staged below) whose
+//! case lists are derived from the upstream suites (minus entries such as the
+//! fd-exhaustion and compile-diagnostic controls) plus explicit controls, and
+//! renders each selected `{Module, Function, Args}` triple's exception on both
+//! engines.
 //!
 //! Two shapes accounted for every divergence closed here, and both are about
 //! the MAP rather than the class or reason -- DREAM raised `badarg` with the
@@ -72,7 +77,7 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
 }
 
 #[test]
-fn dream_bif_error_info_maps_match_otp() {
+fn dream_bif_error_info_rendered_diagnostics_match_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -284,6 +289,8 @@ fn dream_bif_error_info_maps_match_otp() {
     assert_eq!(
         support::verdicts(&dream, "=>"),
         oracle_verdicts,
-        "DREAM's BIF `error_info` maps must match OTP.\nDREAM raw output:\n{dream}"
+        "DREAM's rendered `error_info` diagnostics must match OTP's (each exception \
+         rendered through erl_error:format_exception with opaque identities \
+         normalised; raw map equality is not compared).\nDREAM raw output:\n{dream}"
     );
 }
