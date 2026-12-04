@@ -115,8 +115,10 @@ async fn step_3_rebuild_from_wal(
 // Step 4: put acct-bob to sleep now (the 30 second idle timeout would do
 // the same), restart the VM over the same WAL, then move the reminder clock
 // to settlement time. The stored reminder wakes Bob from disk and
-// `on_reminder` records the notice. Returns the new VM, the number of
-// accounts in memory after Bob went to sleep, and Bob's notices.
+// `on_reminder` records the notice. Reminder delivery runs concurrently with
+// `tick_due_reminders`, which only reports how many reminders were due, so
+// this waits for the notice before reading it. Returns the new VM, the number
+// of accounts in memory after Bob went to sleep, and Bob's notices.
 async fn step_4_reminder_after_restart(
     vm: Vm,
     wal_dir: &Path,
@@ -133,7 +135,14 @@ async fn step_4_reminder_after_restart(
     let vm = start_ledger_vm(wal_dir).await?;
     let fired = vm.node().grain_host().tick_due_reminders(settle_at_ms);
     let bob = vm.node().grain::<LedgerGrain>("acct-bob");
-    let notices = inspect(&bob).await?.settlement_notices;
+    let mut notices = Vec::new();
+    for _ in 0..100 {
+        notices = inspect(&bob).await?.settlement_notices;
+        if !notices.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     println!(
         "Step 4: acct-bob asleep (accounts in memory {awake_before} -> {awake_after}); \
          after a restart {fired} reminder fired; notices {notices:?}"
