@@ -144,10 +144,7 @@ pub fn encode_get_key_call(app: Atom, key: ApplicationKey) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("application"),
         function: Atom::known("get_key"),
-        args: Term::List {
-            elements: vec![Term::Atom(app), key_atom],
-            tail: Box::new(Term::Nil),
-        },
+        args: list2(Term::Atom(app), key_atom),
         label: "application:get_key",
     }
 }
@@ -158,12 +155,11 @@ pub fn encode_get_key_call(app: Atom, key: ApplicationKey) -> RpcEnvelope {
 //
 // These functions share the `'ok' | {'error', Reason}` reply shape decoded by
 // `parse_mutation_reply`. `load/1` only covers the `Application :: atom()`
-// form of `AppDescr`; the raw `application_spec()` tuple form and the
-// `load/2` distributed-nodes variant are deferred (see the scope doc's
-// "Deferred" section) alongside `takeover/2`, all three hinging on either a
-// disproportionate one-off type (the full `.app` resource tuple, or the
-// `Nodes :: [node() | tuple_of(node())]` priority-group union) for a rarely
-// used legacy path.
+// form of `AppDescr`: the raw `application_spec()` tuple form, the `load/2`
+// distributed-nodes variant, and `takeover/2` are left out, all three
+// hinging on either a disproportionate one-off type (the full `.app`
+// resource tuple, or the `Nodes :: [node() | tuple_of(node())]`
+// priority-group union) for a rarely used legacy path.
 
 /// Encode an `application:load(Application)` envelope.
 ///
@@ -311,7 +307,10 @@ pub fn encode_permit_call(app: Atom, permission: bool) -> RpcEnvelope {
 /// Encode an `application:ensure_all_started(Applications)` envelope.
 ///
 /// Starts `Applications` and every not-yet-started dependency, in `serial`
-/// mode with the default `temporary` restart type.
+/// mode with the default `temporary` restart type. Missing optional
+/// dependencies are skipped; a missing required dependency fails the call
+/// (peer behaviour per `lib/kernel/src/application.erl::ensure_all_started/3`,
+/// `enqueue_or_start/6`).
 ///
 /// Reply is `{ok, Started} | {error, {AppName, Reason}}`.
 ///
@@ -423,10 +422,7 @@ pub fn encode_set_env_kv_call(app: Atom, key: Atom, val: Term) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("application"),
         function: Atom::known("set_env"),
-        args: Term::List {
-            elements: vec![Term::Atom(app), Term::Atom(key), val],
-            tail: Box::new(Term::Nil),
-        },
+        args: list3(Term::Atom(app), Term::Atom(key), val),
         label: "application:set_env/3",
     }
 }
@@ -550,10 +546,10 @@ fn apps_arg_term(apps: AppsArg) -> Term {
 
 /// Build a proper list term, canonicalising the empty case to `Term::Nil`
 /// rather than an empty `Term::List` -- both encode identically on the wire
-/// (the writer collapses an empty proper list to `NIL_EXT` either way), but
-/// keeping the in-memory shape canonical matches this crate's decoders
-/// (which already treat `Term::Nil` as the sole empty-list shape) and avoids
-/// surprising callers who compare terms structurally.
+/// (the writer collapses an empty proper list to `NIL_EXT` either way), and
+/// `Term::Nil` is the canonical empty-list shape this crate's own encoders
+/// hand back. (Inbound replies are a separate matter: the decoders accept
+/// either a canonical `Term::Nil` or an empty proper `Term::List`.)
 fn proper_list(elements: Vec<Term>) -> Term {
     if elements.is_empty() {
         Term::Nil
@@ -578,6 +574,9 @@ fn proplist_term(pairs: Vec<(Atom, Term)>) -> Term {
 /// The wire term for a [`SetEnvOpts`]: `[{timeout, T}, {persistent, B}]`
 /// with absent fields omitted.
 fn set_env_opts_term(opts: SetEnvOpts) -> Term {
+    if opts.timeout.is_none() && opts.persistent.is_none() {
+        return Term::Nil;
+    }
     let mut pairs = Vec::with_capacity(2);
     if let Some(timeout) = opts.timeout {
         pairs.push((Atom::known("timeout"), timeout.to_term()));
