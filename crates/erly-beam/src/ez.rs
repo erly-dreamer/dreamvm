@@ -65,7 +65,12 @@ impl std::error::Error for EzError {
 /// Split a code-path entry at its first `.ez` archive component.
 ///
 /// Returns `(archive_path, in_archive_prefix)`, where `in_archive_prefix` is
-/// empty when `path` names the `.ez` archive directly.
+/// empty when `path` names the `.ez` archive directly. Components that are
+/// not valid Unicode are converted with [`OsStr::to_string_lossy`], so the
+/// returned prefix cannot match an archive entry whose name carried the
+/// original bytes.
+///
+/// [`OsStr::to_string_lossy`]: std::ffi::OsStr::to_string_lossy
 #[must_use]
 pub fn archive_split(path: &Path) -> Option<(PathBuf, String)> {
     let mut components = path.components();
@@ -162,9 +167,15 @@ pub fn read_archive_entry_bounded(
 
 /// Read a named entry from an open [`ZipArchive`], returning `Ok(None)` if absent.
 ///
+/// The inflated byte count is verified against the entry's declared
+/// uncompressed size before returning, so a central directory that
+/// misreports the extent is a typed error rather than silently
+/// truncated or padded bytes.
+///
 /// # Errors
 ///
-/// Returns [`EzError`] on corrupt ZIP entries, oversized decompression, or I/O failure.
+/// Returns [`EzError`] on corrupt ZIP entries, oversized decompression, a
+/// declared-size mismatch, or I/O failure.
 pub fn read_entry_from_zip<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     entry_path: &str,
@@ -175,7 +186,17 @@ pub fn read_entry_from_zip<R: Read + Seek>(
         Err(err) => return Err(EzError::Zip(err)),
     };
     let size = file.size();
-    read_archive_entry_bounded(&mut file, size, MAX_EZ_ENTRY_BYTES).map(Some)
+    let bytes = read_archive_entry_bounded(&mut file, size, MAX_EZ_ENTRY_BYTES)?;
+    if bytes.len() as u64 != size {
+        return Err(EzError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                ".ez entry {entry_path:?} inflated to {} bytes but the archive declares {size}",
+                bytes.len()
+            ),
+        )));
+    }
+    Ok(Some(bytes))
 }
 
 /// Read a named entry from an in-memory `.ez` archive slice, returning `Ok(None)` if absent.
@@ -189,16 +210,21 @@ pub fn read_entry(archive_bytes: &[u8], entry_path: &str) -> Result<Option<Vec<u
 }
 
 /// Find the `<top_dir>/ebin/<filename>` entry path in an open [`ZipArchive`].
+///
+/// When several top-level directories contain the target, the
+/// lexicographically smallest entry path is selected so the result is
+/// deterministic over any archive iteration order.
 #[must_use]
 pub fn top_level_ebin_entry<R: Read + Seek>(zip: &ZipArchive<R>, filename: &str) -> Option<String> {
     let target_suffix = format!("/ebin/{filename}");
     zip.file_names()
-        .find(|name| {
+        .filter(|name| {
             let Some(prefix) = name.strip_suffix(&target_suffix) else {
                 return false;
             };
-            !prefix.contains('/')
+            !prefix.is_empty() && !prefix.contains('/')
         })
+        .min()
         .map(str::to_owned)
 }
 
@@ -274,5 +300,77 @@ mod tests {
         assert_eq!(path, "demo-1.0/ebin/demo_mod.beam");
         assert_eq!(bytes, b"FOR1\x00\x00\x00\x04BEAM");
         assert_eq!(read_entry(&buf, "missing").unwrap(), None);
+    }
+
+    /// Build an in-memory ZIP archive from `(name, bytes)` entries, stored
+    /// uncompressed so entry bytes and CRC stay valid under direct edits.
+    fn stored_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, bytes) in entries {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn top_level_ebin_entry_requires_a_top_directory() {
+        // A leading-slash entry names no top-level directory: stripping
+        // "/ebin/loose.beam" leaves an empty prefix, which must not
+        // satisfy the lookup contract.
+        let buf = stored_archive(&[("/ebin/loose.beam", b"FOR1\x00\x00\x00\x04BEAM")]);
+        let zip = ZipArchive::new(Cursor::new(&buf)).unwrap();
+        assert_eq!(
+            top_level_ebin_entry(&zip, "loose.beam"),
+            None,
+            "an entry with no top-level directory must not match"
+        );
+    }
+
+    #[test]
+    fn top_level_ebin_entry_selects_deterministically() {
+        // Three top-level directories all carry the target; HashMap-backed
+        // iteration order makes `find` arbitrary, so verify across several
+        // freshly opened archives that the smallest entry always wins.
+        let buf = stored_archive(&[
+            ("b-1.0/ebin/dup.beam", b"b"),
+            ("a-1.0/ebin/dup.beam", b"a"),
+            ("c-1.0/ebin/dup.beam", b"c"),
+        ]);
+        for _ in 0..32 {
+            let zip = ZipArchive::new(Cursor::new(&buf)).unwrap();
+            assert_eq!(
+                top_level_ebin_entry(&zip, "dup.beam"),
+                Some(String::from("a-1.0/ebin/dup.beam")),
+            );
+        }
+    }
+
+    #[test]
+    fn zip_entry_read_rejects_a_misreported_extent() {
+        let mut buf =
+            stored_archive(&[("demo-1.0/ebin/demo_mod.beam", b"FOR1\x00\x00\x00\x04BEAM")]);
+        // Patch the central-directory record's uncompressed-size field
+        // (offset 24 in the PK\x01\x02 header) to a smaller lie while the
+        // stored bytes and CRC stay valid: zip's own CRC reader does not
+        // compare lengths, so only the read boundary can catch this.
+        let cd = buf
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .expect("central directory signature");
+        buf[cd + 24..cd + 28].copy_from_slice(&4u32.to_le_bytes());
+        let mut zip = ZipArchive::new(Cursor::new(&buf)).unwrap();
+        let err = read_entry_from_zip(&mut zip, "demo-1.0/ebin/demo_mod.beam")
+            .expect_err("a central directory that lies about the extent must be rejected");
+        assert!(
+            err.to_string().contains("inflated to 12 bytes"),
+            "unexpected error: {err}"
+        );
     }
 }
