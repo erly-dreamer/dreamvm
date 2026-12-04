@@ -261,13 +261,20 @@ impl Limits {
     ///
     /// Returns `InvalidRecipe` when `read_timeout` exceeds
     /// `max_duration` (a quiet stream cannot block the iterator past
-    /// the wall-clock cap).
+    /// the wall-clock cap), or when `max_events` is `Some(0)`: the
+    /// reader delivers an event and then honors the stop decision, so a
+    /// zero cap would still admit one event.
     pub fn validate(&self) -> Result<(), TraceClientError> {
         if let (Some(max_dur), Some(rt)) = (self.max_duration, self.read_timeout)
             && rt > max_dur
         {
             return Err(TraceClientError::InvalidRecipe(
                 "Limits::read_timeout must not exceed Limits::max_duration",
+            ));
+        }
+        if self.max_events == Some(0) {
+            return Err(TraceClientError::InvalidRecipe(
+                "Limits::max_events of zero admits no events; use a positive cap",
             ));
         }
         Ok(())

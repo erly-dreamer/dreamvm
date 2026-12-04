@@ -24,20 +24,33 @@ fn connect_to_fixture(fixture: &OtpFixture) -> TraceClient {
 }
 
 fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceClient, String> {
-    fixture
-        .connect_live_with_retry(
-            "tlclient",
-            Duration::from_secs(10),
-            |local, peer, cookie, opts| TraceClient::connect(local, peer, cookie, opts).ok(),
-            |live| match live.probe() {
-                Ok(_) => SentinelStep::Ready,
-                Err(TraceClientError::NodeDown { .. })
-                | Err(TraceClientError::RpcTimeout { .. })
-                | Err(TraceClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
-                Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
-            },
+    // The retry harness collapses connect failures to `None`, so keep the
+    // last connect cause here to make a terminal warmup failure diagnosable.
+    let last_connect_error = std::cell::RefCell::new(None::<String>);
+    let warmed = fixture.connect_live_with_retry(
+        "tlclient",
+        Duration::from_secs(10),
+        |local, peer, cookie, opts| match TraceClient::connect(local, peer, cookie, opts) {
+            Ok(client) => Some(client),
+            Err(e) => {
+                *last_connect_error.borrow_mut() = Some(format!("{e:?}"));
+                None
+            }
+        },
+        |live| match live.probe() {
+            Ok(_) => SentinelStep::Ready,
+            Err(TraceClientError::NodeDown { .. })
+            | Err(TraceClientError::RpcTimeout { .. })
+            | Err(TraceClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
+            Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
+        },
+    );
+    warmed.ok_or_else(|| {
+        format!(
+            "warmed TraceClient within 10s: no value returned (last connect error: {:?})",
+            last_connect_error.borrow()
         )
-        .ok_or_else(|| "warmed TraceClient within 10s: no value returned".to_string())
+    })
 }
 
 /// Poll `erlang:whereis(dbg)` at 50ms intervals until the peer reports
@@ -61,7 +74,6 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
 
     let local = fixture.local_identity("tlprobe");
     let peer = fixture.peer_node_name();
-    let opts = fixture.connect_options();
     // Canonical LocalCaller path per ADR 0022 -- the
     // HandshakeIdentity built by `local_identity` always carries a
     // non-zero creation, so this is infallible in practice.
@@ -69,11 +81,19 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         Ok(lc) => lc,
         Err(_) => return false,
     };
-
     let deadline = Instant::now() + budget;
     loop {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        // Bound connection setup by the remaining observation budget: the
+        // connect path has its own default timeout policy, and one slow
+        // connect must not outlast the budget this poller was given.
+        let mut opts = fixture.connect_options();
+        opts.connect_timeout = deadline.saturating_duration_since(Instant::now());
         // Open a fresh connection for each poll -- see doc comment above.
-        let mut conn = match erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts) {
+        let mut conn = match erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &opts)
+        {
             Ok(c) => c,
             Err(_) => {
                 // Connect failed (peer cleaning up); retry after a brief wait.

@@ -110,6 +110,30 @@ impl LimitTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trace::blocking::recipe::Limits;
+
+    #[test]
+    fn validate_rejects_zero_max_events() {
+        // The reader delivers an event and then honors the stop decision,
+        // so a zero cap would still admit one event; reject it at
+        // validation instead.
+        let limits = Limits {
+            max_events: Some(0),
+            max_duration: None,
+            read_timeout: None,
+        };
+        assert!(limits.validate().is_err(), "zero max_events must be rejected");
+        assert!(
+            Limits {
+                max_events: Some(1),
+                max_duration: None,
+                read_timeout: None,
+            }
+            .validate()
+            .is_ok(),
+            "positive max_events must be accepted"
+        );
+    }
 
     #[test]
     fn record_event_stops_at_max_events() {
