@@ -2156,6 +2156,7 @@ version = "0.1.0-dev"
 dependencies = [
  "bimap",
  "bitcode",
+ "dreamvm-test-toolchain",
  "erly-beam",
  "erly-etf",
  "erly-symbols",
