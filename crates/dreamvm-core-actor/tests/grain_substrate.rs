@@ -2770,3 +2770,47 @@ fn fs_wal_preserves_turn_seq_zero_journal_entry_before_prune() {
     assert!(loaded4.journal.is_empty());
     assert_eq!(loaded4.snapshot.expect("snap").bytes, b"state0");
 }
+
+/// The typed error chain: stale-epoch errors expose their cause through
+/// `Error::source` downcasts, `GrainError::Storage` exposes its inner
+/// `StorageError`, and root-cause variants expose nothing.
+#[test]
+fn grain_errors_chain_typed_causes_through_source() {
+    use core::error::Error;
+
+    let stale = StaleEpoch {
+        attempted_epoch: 1,
+        current_epoch: 2,
+    };
+
+    let storage = StorageError::StaleEpoch(stale);
+    let source = (&storage as &dyn Error)
+        .source()
+        .and_then(|e| e.downcast_ref::<StaleEpoch>())
+        .expect("StorageError::StaleEpoch must source its StaleEpoch cause");
+    assert_eq!(source, &stale);
+
+    for grain in [
+        GrainError::StaleEpoch(stale),
+        GrainError::from(StorageError::StaleEpoch(stale)),
+    ] {
+        let source = (&grain as &dyn Error)
+            .source()
+            .and_then(|e| e.downcast_ref::<StaleEpoch>())
+            .expect("a stale-epoch GrainError must source its StaleEpoch cause");
+        assert_eq!(source, &stale);
+    }
+
+    let source = (&GrainError::Storage(StorageError::NotFound) as &dyn Error)
+        .source()
+        .and_then(|e| e.downcast_ref::<StorageError>())
+        .expect("GrainError::Storage must source its StorageError cause");
+    assert_eq!(source, &StorageError::NotFound);
+
+    assert!(
+        (&GrainError::MinorityPartition as &dyn Error)
+            .source()
+            .is_none(),
+        "a root-cause variant must have no source"
+    );
+}

@@ -43,8 +43,10 @@ impl GrainKey {
     ///
     /// # Errors
     ///
-    /// Returns the [`AtomError`] from [`Atom::from_utf8`]: invalid UTF-8, or a
-    /// type name over OTP's 255-Unicode-codepoint atom cap.
+    /// # Errors
+    ///
+    /// Returns [`AtomError::TooLong`] when `grain_type` exceeds OTP's
+    /// 255-Unicode-character atom cap (`grain_type` is already valid UTF-8).
     pub fn from_type_str(grain_type: &str, grain_id: impl AsRef<[u8]>) -> Result<Self, AtomError> {
         Ok(Self {
             grain_type: Atom::from_utf8(grain_type.as_bytes())?,
@@ -56,8 +58,8 @@ impl GrainKey {
     ///
     /// # Panics
     ///
-    /// Panics if `grain_type` exceeds OTP's 255-Unicode-codepoint atom cap (the
-    /// check runs at compile time in `const` context), via [`Atom::from_static`].
+    /// Panics if `grain_type` exceeds OTP's 255-Unicode-character atom cap,
+    /// via [`Atom::from_static`].
     #[must_use]
     pub fn from_static(grain_type: &'static str, grain_id: impl AsRef<[u8]>) -> Self {
         Self {
@@ -111,8 +113,10 @@ impl GrainEpoch {
     /// Epoch `0`, strictly below every minted incarnation epoch (`>= 1`).
     pub const ZERO: Self = Self(0);
 
-    /// Pack `(ring_view_epoch, arbiter_seq)` into a 64-bit volatile epoch. The
-    /// packed value is monotonic only while callers pass non-decreasing halves.
+    /// Pack `(ring_view_epoch, arbiter_seq)` into a 64-bit volatile epoch. Epoch
+    /// order is the lexicographic pair order, so `(2, 0)` follows `(1, 77)` even
+    /// though the sequence half resets; the packed value is monotonic only while
+    /// callers advance the pair in that order.
     #[must_use]
     pub const fn volatile(ring_view_epoch: u32, arbiter_seq: u32) -> Self {
         Self(((ring_view_epoch as u64) << 32) | (arbiter_seq as u64))
@@ -467,6 +471,9 @@ impl fmt::Display for StaleEpoch {
 impl core::error::Error for StaleEpoch {}
 
 /// Typed error surface for the grain storage contract.
+///
+/// `StaleEpoch` chains its typed cause through [`core::error::Error::source`];
+/// the other variants are their own root cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageError {
     StaleEpoch(StaleEpoch),
@@ -547,6 +554,10 @@ pub enum ReconcileRefusal {
 }
 
 /// Unified typed error surface for core grain operations.
+///
+/// `StaleEpoch` and `Storage` chain their nested cause through
+/// [`core::error::Error::source`] (`StaleEpoch` itself, then the inner
+/// [`StorageError`]); the other variants are their own root cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrainError {
     StaleEpoch(StaleEpoch),

@@ -6,7 +6,7 @@ mod substrate_conformance;
 //
 // This is the payoff of the seam: the same `dispatch_event` +
 // `apply_outcome` surface the drive loop uses runs unchanged over the
-// in-memory `StubSubstrate` -- the DREAM shape in miniature. No real
+// in-memory `StubSubstrate`, the DREAM shape in miniature. No real
 // node, no real I/O; the stub records the reply op the gen_server
 // callback produced, and the test asserts it landed.
 

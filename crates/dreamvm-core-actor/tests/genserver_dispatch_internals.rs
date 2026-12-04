@@ -345,10 +345,11 @@ fn classify_node_up_synthesizes_nodeup() {
 
 /// classify(NodeDown) synthesises `{nodedown, Node}`; reason is intentionally discarded.
 ///
-/// The default OTP notification (`net_kernel:monitor_nodes/1,2` with no options)
-/// is the `{nodedown, Node}` two-tuple; the three-field `{nodedown, Node, Info}`
-/// shape appears only when the monitor request asked for it. Keeping `reason`
-/// here would diverge from that default gen_server nodedown message shape.
+/// `net_kernel:monitor_nodes/1` and `monitor_nodes/2` with `[]` deliver the
+/// `{nodedown, Node}` two-tuple; any options argument at all, even `%{}`,
+/// selects the three-field `{nodedown, Node, Info}` shape instead
+/// (net_kernel.erl:504-530, OTP 29.1.2). Keeping `reason` here would diverge
+/// from that two-tuple gen_server nodedown message shape.
 #[test]
 fn classify_node_down_synthesizes_nodedown_dropping_reason() {
     let node = NodeName::parse("peer@host").expect("valid node name");

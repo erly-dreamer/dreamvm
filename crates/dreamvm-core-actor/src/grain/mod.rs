@@ -9,9 +9,8 @@
 //! selected store adapters ([`store_mem`], [`store_fs_wal`]). Applications do
 //! not drive these directly: the `dreamvm` SDK's `GrainHost` (`dreamvm::grain`)
 //! owns scheduling and transport and calls into this core, whose entry is
-//! feature-gated by `native-processes`. Only the filesystem adapter touches
-//! the host's directory and file APIs, and only in its ordinary open and
-//! compaction paths.
+//! feature-gated by `native-processes`. The filesystem adapter performs real
+//! directory and file I/O in its ordinary open, append, and compaction paths.
 //!
 //! Operates strictly under `#![forbid(unsafe_code)]` with zero `tokio`, zero `.beam`,
 //! and zero C dependencies.

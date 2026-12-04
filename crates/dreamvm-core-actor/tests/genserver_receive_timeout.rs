@@ -137,25 +137,32 @@ fn drive<G: GenServer>(
 }
 
 /// Fire every due timer on the stub's wheel, then hand back the timer-fire
-/// messages it delivered as ordinary sends since the last drain. A fire is a
-/// `send` of a `{timeout, Ref, _}` tuple (the wrapped `start_timer` shape); the
-/// server's own callbacks never send such a tuple, so filtering by shape is
-/// unambiguous.
-fn take_timer_fires(stub: &mut StubSubstrate, advance_ms: u64) -> Vec<Term> {
+/// messages it delivered as ordinary sends since the last drain, each paired
+/// with its rendered recipient. A fire is a `send` of a `{timeout, Ref, _}`
+/// tuple (the wrapped `start_timer` shape); the server's own callbacks never
+/// send such a tuple, so filtering by shape is unambiguous. The caller asserts
+/// the recipient against the server it feeds the term to.
+fn take_timer_fires(stub: &mut StubSubstrate, advance_ms: u64) -> Vec<(String, Term)> {
     let before = stub.ops().len();
     stub.advance_clock(advance_ms);
     stub.ops()
         .into_iter()
         .skip(before)
         .filter_map(|op| match op {
-            StubSubstrateOp::Send { message, .. } => Some(message),
+            StubSubstrateOp::Send { target, message } => Some((target, message)),
             _ => None,
         })
-        .filter(|m| {
+        .filter(|(_, m)| {
             matches!(m, Term::Tuple(e) if e.len() == 3
                 && matches!(&e[0], Term::Atom(a) if a.as_str() == "timeout"))
         })
         .collect()
+}
+
+/// The rendered stub recipient for a local pid, so a recorded timer-fire
+/// target can be compared against the server that should own the fire.
+fn local_pid_target(pid: &Pid) -> String {
+    format!("local_pid:{pid:?}")
 }
 
 /// Spawn a `Probed` on the stub and return its pid and initial state.
@@ -201,9 +208,14 @@ fn noreply_timeout_fires_and_delivers_timeout_to_handle_info() {
     assert_eq!(state.timeouts, 0, "the timeout has not fired yet");
 
     // Nothing else arrives; cross the deadline. The wheel delivers
-    // {timeout, Ref, $gen_timeout} as an ordinary message.
+    // {timeout, Ref, $gen_timeout} as an ordinary message to this server.
     let fires = take_timer_fires(&mut stub, TIMEOUT_MS);
     assert_eq!(fires.len(), 1, "exactly one timer fired at the deadline");
+    assert_eq!(
+        fires[0].0,
+        local_pid_target(&pid),
+        "the fire was addressed to this server"
+    );
 
     // Feed the fire back through the drive surface: it is recognised as this
     // server's live timeout and delivered to handle_info as the atom `timeout`.
@@ -211,7 +223,7 @@ fn noreply_timeout_fires_and_delivers_timeout_to_handle_info() {
         &mut stub,
         &mut timer,
         &pid,
-        SubstrateEvent::Message(fires[0].clone()),
+        SubstrateEvent::Message(fires[0].1.clone()),
         state,
     )
     .unwrap();
@@ -247,10 +259,10 @@ fn message_arrival_cancels_pending_timeout() {
 }
 
 /// `{reply, Reply, State, Timeout}` sends the reply *and* arms the timeout
-/// (gen_server.erl:139). The reply lands via `reply_gen_call`; the timer fires
-/// as normal.
+/// (gen_server.erl:139). This test checks both effects: the recorded reply to
+/// the caller, the armed timer, and the fire landing in `handle_info`.
 #[test]
-fn reply_timeout_replies_then_arms() {
+fn reply_timeout_sends_the_reply_and_arms_the_timer() {
     let mut stub = StubSubstrate::new("host@stub");
     let (pid, state) = spawn_probed(&mut stub, "probe");
     let mut timer = TimeoutTimer::new();
@@ -279,11 +291,16 @@ fn reply_timeout_replies_then_arms() {
 
     let fires = take_timer_fires(&mut stub, TIMEOUT_MS);
     assert_eq!(fires.len(), 1);
+    assert_eq!(
+        fires[0].0,
+        local_pid_target(&pid),
+        "the fire was addressed to this server"
+    );
     let state = drive::<Probed>(
         &mut stub,
         &mut timer,
         &pid,
-        SubstrateEvent::Message(fires[0].clone()),
+        SubstrateEvent::Message(fires[0].1.clone()),
         state,
     )
     .unwrap();
@@ -309,6 +326,11 @@ fn timeout_zero_fires_immediately_when_mailbox_empty() {
         fires.len(),
         1,
         "a 0 ms timeout fires immediately when nothing is queued"
+    );
+    assert_eq!(
+        fires[0].0,
+        local_pid_target(&pid),
+        "the fire was addressed to this server"
     );
 }
 
@@ -358,6 +380,11 @@ fn stale_timer_fire_is_dropped() {
         .expect("arm test timer");
     let stale = take_timer_fires(&mut stub, TIMEOUT_MS);
     assert_eq!(stale.len(), 1, "timeout #1 fired");
+    assert_eq!(
+        stale[0].0,
+        local_pid_target(&pid),
+        "the stale fire was addressed to this server"
+    );
 
     let state = drive::<Probed>(&mut stub, &mut timer, &pid, cast("arm"), state).unwrap();
     assert!(
@@ -371,7 +398,7 @@ fn stale_timer_fire_is_dropped() {
         &mut stub,
         &mut timer,
         &pid,
-        SubstrateEvent::Message(stale[0].clone()),
+        SubstrateEvent::Message(stale[0].1.clone()),
         state,
     )
     .unwrap();
@@ -396,8 +423,14 @@ fn sys_message_leaves_the_timeout_armed() {
     let state = drive::<Probed>(&mut stub, &mut timer, &pid, cast("arm"), state).unwrap();
     assert!(timer.is_armed());
 
-    // A sys get_state arrives. The default handle_sys ignores it; crucially the
-    // timeout survives.
+    // Sample just before the deadline: nothing has fired, and the clock now
+    // sits one tick short of the original deadline, so a cancel-and-rearm on
+    // a later event cannot masquerade as preservation.
+    let early = take_timer_fires(&mut stub, TIMEOUT_MS - 1);
+    assert!(early.is_empty(), "no timer fires before the deadline");
+
+    // A sys get_state arrives at that pre-deadline clock value. The default
+    // handle_sys ignores it; crucially the timeout survives.
     use dreamvm_core_actor::substrate::{SpawnMfa, SpawnOpts, SpawnRequest};
     let spawn = SubstrateEvent::SpawnRequest {
         request: Box::new(SpawnRequest {
@@ -430,15 +463,27 @@ fn sys_message_leaves_the_timeout_armed() {
         "a sys message must not disarm a pending receive-timeout"
     );
 
-    // The timeout still fires at its original deadline.
-    let fires = take_timer_fires(&mut stub, TIMEOUT_MS);
-    assert_eq!(fires.len(), 1, "the surviving timeout fires as scheduled");
+    // Crossing the ORIGINAL deadline fires exactly once. Had the sys leg
+    // cancelled and rearmed at the same manual clock value, the fresh timer
+    // would sit a full TIMEOUT_MS away and miss this one-tick advance.
+    let fires = take_timer_fires(&mut stub, 1);
+    assert_eq!(
+        fires.len(),
+        1,
+        "the surviving timeout kept its original deadline"
+    );
+    assert_eq!(
+        fires[0].0,
+        local_pid_target(&pid),
+        "the surviving fire was addressed to this server"
+    );
 }
 
 /// `init` returning `{ok, State, Timeout}` (here via [`GenServer::init_timeout`])
-/// arms the receive-timeout before the first mailbox wait.
+/// surfaces the timeout to the startup closure; the drive loop arms it on
+/// entry, and the fire lands in `handle_info`.
 #[test]
-fn init_timeout_arms_before_the_first_message() {
+fn init_timeout_surfaces_to_the_drive_loop() {
     struct ArmOnInit;
     impl GenServer for ArmOnInit {
         type State = Probe;
@@ -477,27 +522,32 @@ fn init_timeout_arms_before_the_first_message() {
     )
     .expect("spawn");
     let (_pid, state, init_timeout) = captured.unwrap();
+    let dreamvm_core_actor::genserver::Timeout::After { after_ms } = init_timeout else {
+        panic!("spawn_genserver must surface an After init timeout");
+    };
     assert_eq!(
-        init_timeout,
-        dreamvm_core_actor::genserver::Timeout::After {
-            after_ms: TIMEOUT_MS
-        },
+        after_ms, TIMEOUT_MS,
         "spawn_genserver surfaces the init timeout"
     );
 
-    // Arm it, exactly as a drive loop does on entry.
+    // Arm it, exactly as a drive loop does on entry, from the captured timeout.
     let mut timer = TimeoutTimer::new();
     timer
-        .arm(&mut stub, &pid, TIMEOUT_MS)
+        .arm(&mut stub, &pid, after_ms)
         .expect("arm test timer");
 
     let fires = take_timer_fires(&mut stub, TIMEOUT_MS);
     assert_eq!(fires.len(), 1);
+    assert_eq!(
+        fires[0].0,
+        local_pid_target(&pid),
+        "the fire was addressed to this server"
+    );
     let state = drive::<ArmOnInit>(
         &mut stub,
         &mut timer,
         &pid,
-        SubstrateEvent::Message(fires[0].clone()),
+        SubstrateEvent::Message(fires[0].1.clone()),
         state,
     )
     .unwrap();
@@ -506,8 +556,8 @@ fn init_timeout_arms_before_the_first_message() {
 
 /// A gen_server that returns a timeout on a substrate with **no timer engine**
 /// fails LOUD at the arm rather than silently dropping the requested timeout
-/// (the timer-contract's `TimerError::Unsupported` case). This is the shape the
-/// shipped erly node runtimes take -- they host no wheel.
+/// (the timer-contract's `TimerError::Unsupported` case). This test supplies a
+/// local substrate with the trait's default timer ops.
 #[test]
 fn arm_on_timerless_substrate_returns_error() {
     // A substrate that hosts no wheel: it inherits the trait's start_timer /

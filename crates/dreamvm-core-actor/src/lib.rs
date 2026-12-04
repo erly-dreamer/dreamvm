@@ -14,9 +14,9 @@
 //!   homes under one `Pid`!
 //! - **`16 B` `#[repr(C)] TurnOutcome`** (`ScalarPair(u64, u64)` returned in `(rax, rdx)`
 //!   with zero `sret` spills).
-//! - **`32 B` `TimerEntry` `LocalTimerWheel`** (generational-token indexed cancel,
-//!   `O(active_buckets)` earliest-deadline scan, and Rust `1.88`
-//!   `core::hint::select_unpredictable` branchless deadline min).
+//! - **`32 B` `TimerEntry` `LocalTimerWheel`** (generational-token indexed cancel;
+//!   hint renewal scans the mask and every stored entry of each non-empty bucket,
+//!   canceled slots included, and takes a `select_unpredictable` min).
 //! - **`MailboxQueue`** with `O(1)` `recv_mark` / `recv_set` selective-receive cursors.
 //! - **`ActorTable`** borrows sender and receiver together through
 //!   [`PagedActorSlots::get_disjoint_mut`] for same-scheduler send, link and monitor.
@@ -256,7 +256,7 @@ impl XRegFile {
     /// [`XRegFile::save`] for an engine that keeps `X0..X5` in `ActorHot::x` while it runs.
     /// Grow-only on hot turns (`needed <= ext.len()` writes in place and `nil`-fills the tail
     /// with `0` allocations); trailing `nil` capacity is shrunk only on initial `WaitingRecv`
-    /// park or `hibernate` via [`Actor::compact_parked_beam_slack`].
+    /// park or `hibernate` via `Actor::compact_parked_beam_slack`.
     #[inline]
     pub fn save_ext(&mut self, window: usize, ext: &mut XExt) {
         let window = window.clamp(INLINE_X_REGS, MAX_X_REGS);
@@ -718,9 +718,11 @@ impl LocalTimerWheel {
 
     /// Array-indexed cancel with intrusive freelist (`0` panics, `0` allocs, `0` pushes).
     ///
-    /// Slot/index/generation removal itself is `O(1)`. When the canceled deadline held the
-    /// earliest-deadline hint and timers remain armed, the hint is renewed by one
-    /// `earliest_active_deadline` walk, `O(active_buckets × entries_per_bucket)`.
+    /// Slot/index/generation removal itself is `O(1)`. When the canceled deadline held
+    /// the earliest-deadline hint and timers remain armed, the hint is renewed by one
+    /// `earliest_active_deadline` walk, which scans the non-empty mask and visits every
+    /// stored entry of each non-empty bucket, canceled slots included
+    /// (`O(active buckets × entries per bucket)`).
     #[inline(always)]
     pub fn cancel(&mut self, token: TimerToken) -> Option<u64> {
         let (slot, idx, generation) = token.unpack();
@@ -3154,12 +3156,13 @@ impl ColdSuspendedState {
             && self.grain_chain_id.is_none()
     }
 
-    /// Clones the BEAM-valid cold actor metadata for [`ActorSliceCheckpoint`], applying
-    /// the checkpoint capture policy: returns `None` while a native continuation
-    /// (`ParkedBif`, staged native entry, parked activation, active `CallWaitEntry`,
-    /// pending service step) or an in-flight coordination (`TraceChangeWait`, dirty-NIF
-    /// park) is parked on this actor — whether or not the parked value is itself
-    /// copyable — and clones everything else.
+    /// Clones the cold actor metadata a checkpoint may carry, applying the checkpoint
+    /// capture policy: returns `None` while a native continuation (`ParkedBif`, staged
+    /// native entry, parked activation, active `CallWaitEntry`, pending service step)
+    /// or an in-flight coordination (`TraceChangeWait`, dirty-NIF park) is parked on
+    /// this actor, whether or not the parked value is itself copyable. Every other
+    /// field clones as it stands; the refused slots reset to their empty values in
+    /// the copy instead of carrying parked state.
     pub fn try_clone_for_checkpoint(&self) -> Option<Box<Self, OriginAlloc<Processes>>> {
         #[cfg(feature = "beam")]
         let has_parked_dirty_snap = self.parked_dirty_snapshot.is_some();
@@ -3302,10 +3305,11 @@ pub enum AsyncPoll {
 ///
 /// Heap custody: every `RawWord` a body hands back via
 /// [`AsyncActorBody::pinned_roots_mut`] must be a word in [`AsyncTurnCtx::heap`] the
-/// body keeps across polls — collections read those words as roots and rewrite them
-/// in place. Payloads given to [`AsyncTurnCtx::send`] must also be words on this
-/// actor's heap; their custody transfers to the runtime at the end of the turn, so
-/// the body must not reuse them afterwards.
+/// body keeps across polls, because collections read those words as roots and
+/// rewrite them in place. Payloads given to [`AsyncTurnCtx::send`] may be
+/// immediates (such as `RawWord::small(1)`); a heap-backed payload must stay a
+/// word of this actor's heap, and its custody transfers at the turn boundary
+/// when the runtime prepares delivery, so the body must not reuse it afterwards.
 pub struct AsyncTurnCtx<'a> {
     pub pid: RawWord,
     pub reply_alias_token: u64,
@@ -3323,9 +3327,10 @@ impl<'a> AsyncTurnCtx<'a> {
         self.mailbox.pop_front(self.msg_head, self.save_cursor)
     }
 
-    /// Stages `payload` for delivery after this poll. `payload` must be a word on this
-    /// actor's own heap; the runtime detaches or copies it at the turn boundary (per
-    /// scheduler), so the body must not keep or reuse the word once the turn ends.
+    /// Stages `payload` for delivery after this poll. Immediates are fine; a
+    /// heap-backed payload must be a word on this actor's own heap and stay valid
+    /// until the runtime detaches or copies it at the turn boundary, so the body
+    /// must not keep or reuse the word once the turn ends.
     #[inline(always)]
     pub fn send(&mut self, target_pid: RawWord, payload: RawWord) {
         self.outbox.push(OutboundMsg {
@@ -3375,8 +3380,8 @@ pub struct ActorHot {
     pub total_reds: u64,          // 0x18..0x20 (8 B)
     pub active_timer: TimerToken, // 0x20..0x28 (8 B)
     pub reply_alias_token: u64,   // 0x28..0x30 (8 B)
-    pub young_top: u32,           // 0x30..0x34 (4 B)
-    pub young_limit: u32,         // 0x34..0x38 (4 B)
+    pub young_top: u32,           // 0x30..0x34 (4 B); the heap's usize Young fill narrowed to u32
+    pub young_limit: u32,         // 0x34..0x38 (4 B); the heap's usize Young limit narrowed to u32
     pub msg_head: u32,            // 0x38..0x3C (4 B)
     pub save_cursor: u32,         // 0x3C..0x40 (4 B)
 
@@ -3599,10 +3604,10 @@ impl ProcessEffect {
 }
 
 /// The instant `timeout` from now. A timeout past what the clock can represent
-/// gets a deadline about a century ahead — far past any caller's remaining
-/// lifetime, which is what `infinity` means for these deadlines — instead of
-/// saturating immediately. Panics if even that fallback cannot be represented;
-/// no supported clock runs that close to `Instant`'s horizon.
+/// gets a finite fallback deadline of 36,500 days (100 × 365) from the sampled
+/// now instead of saturating immediately, which is what `infinity` means for
+/// these deadlines. Panics if the fallback itself cannot be represented on the
+/// clock; no supported clock runs that close to `Instant`'s horizon.
 #[must_use]
 pub fn instant_after(timeout: std::time::Duration) -> std::time::Instant {
     const FOREVER: std::time::Duration = std::time::Duration::from_secs(100 * 365 * 24 * 60 * 60);
@@ -4219,10 +4224,12 @@ impl Actor {
     }
 
     /// Builds an actor from a hot dispatch tag and an execution home supplied
-    /// independently. The caller must pass the matching combination — a
+    /// independently. The caller must pass the matching combination, a
     /// [`HomeTag::RustAsync`] tag with an `ExecutionHome::RustAsync` home, a
-    /// [`HomeTag::RustFiber`] tag with an `ExecutionHome::RustFiber` home, and so on —
-    /// as every in-tree spawner does; a mismatching pair misroutes dispatch.
+    /// [`HomeTag::RustFiber`] tag with an `ExecutionHome::RustFiber` home, and so
+    /// on, as every in-tree spawner does; a mismatching pair misroutes dispatch.
+    /// The Young counters narrow the heap's `usize` quantities to the hot prefix's
+    /// `u32` fields (heaps are far below `2^32` words).
     pub fn new_with_home(
         pid: RawWord,
         home_tag: HomeTag,
@@ -4267,7 +4274,7 @@ impl Actor {
     }
 
     /// `true` when this actor must stay on one scheduler: it is suspended in a
-    /// continuation, or it is a fiber home — checked on both the hot dispatch tag and
+    /// continuation, or it is a fiber home, checked on both the hot dispatch tag and
     /// the stored execution home, which the constructor receives independently.
     #[inline(always)]
     pub fn is_scheduler_pinned(&self) -> bool {
@@ -4366,8 +4373,8 @@ impl Actor {
     }
 
     /// Writes `X(idx)` between turns, widening the saved window to cover it. Indices
-    /// at or past `MAX_X_REGS` are ignored; [`reserve_x_regs`] clamps its request the
-    /// same way.
+    /// at or past `MAX_X_REGS` are ignored; [`Self::reserve_x_regs`] clamps its
+    /// request the same way.
     #[inline]
     pub fn set_reg(&mut self, idx: usize, val: RawWord) {
         if let Some(slot) = self.hot.x.get_mut(idx) {
@@ -4387,7 +4394,7 @@ impl Actor {
     }
 
     /// The words a BEAM process's stack occupies at the end of its heap block in
-    /// OTP's layout; see [`stack_words`].
+    /// OTP's layout; see `stack_words`.
     #[must_use]
     pub fn stack_words(&self) -> usize {
         match &self.exec.home {

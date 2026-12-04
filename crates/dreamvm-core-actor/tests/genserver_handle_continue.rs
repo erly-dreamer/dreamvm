@@ -2,7 +2,7 @@
 #[path = "support/substrate_conformance/mod.rs"]
 mod substrate_conformance;
 
-// `handle_continue/2` -- the OTP 21 init-returns-fast contract.
+// `handle_continue/2`, the OTP 21 init-returns-fast contract.
 //
 // OTP's `gen_server` runs `handle_continue(Continue, State)` immediately after
 // a callback returns a `{..., {continue, Continue}}` shape, before the process

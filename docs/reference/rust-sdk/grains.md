@@ -26,8 +26,8 @@ rationale and workload selection, see
 
 ### `GrainKey` and `GrainId`
 
-`GrainKey` pairs a validated `grain_type: Atom` (`<= 255` UTF-8 bytes) with raw
-instance key bytes (`grain_id: Box<[u8]>`):
+`GrainKey` pairs a validated `grain_type: Atom` (`<= 255` Unicode characters,
+OTP's atom cap) with raw instance key bytes (`grain_id: Box<[u8]>`):
 
 - `GrainKey::new(grain_type: Atom, grain_id: impl Into<Box<[u8]>>) -> Self`
 - `GrainKey::from_type_str(grain_type: &str, grain_id: impl AsRef<[u8]>) -> Result<Self, AtomError>`
@@ -479,7 +479,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
 | `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew) |
-| `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
+| `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-character atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
 | `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), or `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`) |
 | `StoreMismatch { grain_type, node }` | Cluster node `node` hosts the durable grain type `grain_type` with a different store than this node, so activating one of its grains here could read state older than that node wrote; register the type with one store shared by every node that hosts it |
 | `ReplayDiverged { turn_seq }` | Recovery replayed journal turn `turn_seq` of an Erlang or Elixir grain, and the callback asked for different effects than the turn recorded, or a recorded result could not be read back, so activation fails instead of running unrecorded effects |

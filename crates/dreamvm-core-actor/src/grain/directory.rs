@@ -118,7 +118,10 @@ impl GrainDirectory {
         false
     }
 
-    /// Invalidate every cached grain residing on `node_slot` (and optional `creation`).
+    /// Remove the cached residences on `node_slot` (and optional `creation`) that
+    /// are present when their stripe is walked. Stripes lock one at a time, so a
+    /// residence inserted into a stripe after that stripe was visited survives
+    /// this walk; single-key operations remain atomic per stripe.
     pub fn invalidate_node(&self, node_slot: u32, creation: Option<u32>) -> usize {
         let mut removed = 0usize;
         for shard in &self.shards {

@@ -14,7 +14,9 @@
 //! Scenarios assume a freshly constructed substrate: the fixed registry
 //! names (`conformance_*`, `collision_test`) are registered and kept,
 //! and spawned probes stay live, so a rerun needs a new substrate
-//! instance.
+//! instance. The foreign-pid scenarios additionally require the
+//! subject's own node name to differ from `remote_peer@elsewhere` and
+//! `foreign@host`, or those pids would classify as local.
 //!
 //! The battery is split into three tiers:
 //!
@@ -64,7 +66,7 @@ pub fn run_identity<C: ConformanceSubject>(subject: &mut C) {
     stale_incarnation_classifies_not_local(subject);
     register_whereis_unregister_round_trip(subject);
     terminate_local_marks_pid_dead(subject);
-    spawn_local_named_atomically_registers(subject);
+    named_spawn_registers_the_name(subject);
     register_undefined_name_fails(subject);
     register_dead_pid_fails(subject);
     register_pid_with_existing_name_fails(subject);
@@ -88,7 +90,8 @@ pub fn fresh_spawn_classifies_local_and_alive<C: ConformanceSubject>(subject: &m
 /// A pid on a deliberately different node: not local, but reads as
 /// alive. The owning node is authoritative for remote liveness, so
 /// the substrate does not claim a remote process is dead (matching
-/// `global:where/1`).
+/// `global:where/1`). Requires the subject's own node name to differ
+/// from `remote_peer@elsewhere`, or the pid would classify as local.
 pub fn remote_pid_classifies_not_local_but_alive<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
@@ -148,8 +151,10 @@ pub fn terminate_local_marks_pid_dead<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// An atomic named spawn registers the name, resolvable via whereis.
-pub fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &mut C) {
+/// A named spawn leaves the name registered: the whereis lookup runs after
+/// the spawn call returns, so this pins the post-return registration, not
+/// visibility during the call.
+pub fn named_spawn_registers_the_name<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let named = Atom::known("conformance_named");
     let (named_pid, _mb) = s
@@ -158,7 +163,7 @@ pub fn spawn_local_named_atomically_registers<C: ConformanceSubject>(subject: &m
     assert_eq!(
         s.whereis(&named),
         Some(named_pid),
-        "spawn_local_named must atomically register the name"
+        "the name must resolve to the spawned pid once spawn_local_named returns"
     );
 }
 
@@ -217,7 +222,8 @@ pub fn register_pid_with_existing_name_fails<C: ConformanceSubject>(subject: &mu
 }
 
 /// `register(_, foreign_pid)` is rejected: OTP `register_2` rejects a pid that
-/// does not belong to the local node.
+/// does not belong to the local node. Requires the subject's own node name to
+/// differ from `foreign@host`, or the pid would belong to the local node.
 pub fn register_non_local_pid_fails<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let own_creation = own_creation_of(s);
@@ -581,8 +587,9 @@ pub fn link_to_trapping_delivers_exit<C: ConformanceSubject>(subject: &mut C) {
 /// `link(Pid)` to a same-node pid the substrate never issued fails rather
 /// than recording a dangling local link. The exact substrate error variant
 /// is implementation-owned, so the battery pins only the observable
-/// contract: the call fails, the caller survives, and no signal is
-/// delivered.
+/// contract: the call fails, the caller survives, and the mailbox drain
+/// taken immediately after the failed link is empty. Delivery that a
+/// substrate may schedule later is out of this tier's observation scope.
 pub fn link_to_missing_pid_returns_error<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (linker, mut lb) = s
@@ -606,7 +613,7 @@ pub fn link_to_missing_pid_returns_error<C: ConformanceSubject>(subject: &mut C)
     assert_eq!(
         C::observe(&mut lb),
         vec![],
-        "linking to a missing pid must not deliver a signal"
+        "linking to a missing pid must deliver no signal in the immediate drain"
     );
 }
 

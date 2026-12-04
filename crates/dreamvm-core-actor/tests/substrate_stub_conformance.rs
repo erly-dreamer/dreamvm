@@ -11,8 +11,8 @@ mod substrate_conformance;
 // silently diverges (e.g. the `is_process_alive` remote-pid semantics a
 // global-host retrofit once caught) weakens every one of those proofs.
 //
-// This runs the conformance battery's identity tier -- the same `run_identity`
-// any real substrate runs -- against the stub, so the stub is pinned to the
+// This runs the conformance battery's identity tier, the same `run_identity`
+// any real substrate runs, against the stub, so the stub is pinned to the
 // *same* spec a real substrate is, rather than merely to whatever one
 // substrate happens to do. The signal tier is not run here: the stub's
 // exit / link / monitor ops are recorded no-ops that deliver nothing, so
