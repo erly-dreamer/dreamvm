@@ -1,5 +1,6 @@
 //! `EprofTokioClient` connection type and async BIF wrappers.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -118,15 +119,78 @@ fn sanitize_for_path(s: &str) -> String {
 /// [`analyze`]: EprofTokioClient::analyze
 /// [`stop`]: EprofTokioClient::stop
 pub struct EprofTokioClient<A: AsyncAdapter + Send + 'static>(
-    AsyncClient<A, EprofTokioClientError>,
+    /// Arc'd driver (fprof's `SharedDriver` pattern) so a dropped sample
+    /// window's runtime-owned cleanup task can share it.
+    Arc<SampleDriver<A>>,
     PeerInfo,
     /// Per-client report-file identity (see `eprof_log_path`).
     u64,
+    /// Per-call RPC timeout, kept on the client (fprof's shape) so a
+    /// cleanup owner captures it by value when the window is armed.
+    Duration,
 );
 
 /// Module-global client sequence backing [`EprofTokioClient`]'s
 /// report-file identity.
 static NEXT_CLIENT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Arc'd per-client driver, mirroring fprof's `SharedDriver`: the sample
+/// future and a dropped window's runtime-owned cleanup task share one
+/// `AsyncClient`, and finished cleanup tasks are reaped as new ones
+/// register so repeated cancellations do not accumulate handles.
+struct SampleDriver<A: AsyncAdapter + Send + 'static> {
+    rpc: AsyncClient<A, EprofTokioClientError>,
+    /// Runtime handle captured at construction: the cleanup a dropped
+    /// `sample` window still owes the peer spawns here, whatever thread
+    /// drops the future.
+    runtime: tokio::runtime::Handle,
+    /// JoinHandles of cleanup tasks (the still-owed legs of a dropped
+    /// window). Finished handles are reaped on every new registration;
+    /// [`EprofTokioClient::close`] awaits whatever remains before
+    /// shutting the driver down so an attempt never races a shutdown.
+    cleanup_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl<A: AsyncAdapter + Send + 'static> SampleDriver<A> {
+    /// Run one RPC with an explicit per-call timeout.
+    async fn run_rpc(
+        &self,
+        envelope: crate::deps::erly_rpc::RpcEnvelope,
+        timeout: Duration,
+    ) -> Result<Term, EprofTokioClientError> {
+        self.rpc.run_rpc_with_timeout(envelope, timeout).await
+    }
+
+    /// Record a cleanup task so [`EprofTokioClient::close`] can await it,
+    /// reaping already-finished handles so repeated cancellations do not
+    /// accumulate them until shutdown.
+    fn track_cleanup(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut tasks = self
+            .cleanup_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|handle| !handle.is_finished());
+        tasks.push(handle);
+    }
+
+    /// Await every remaining cleanup task and clear the tracker.
+    ///
+    /// Called from [`EprofTokioClient::close`] before the driver shuts
+    /// down; each task bounds itself at the captured timeouts, so
+    /// awaiting cannot hang.
+    async fn await_cleanups(&self) {
+        let handles = {
+            let mut tasks = self
+                .cleanup_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
 
 impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// Connect to a remote BEAM node and prepare for call-time profiling.
@@ -158,11 +222,15 @@ impl EprofTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
         // yet so the bound must live here.
         let mut conn = conn;
         bootstrap_gleader_on_rpc(&mut conn, &mut rpc, DEFAULT_RPC_TIMEOUT).await?;
-        let inner = AsyncClient::spawn(conn, rpc);
         Ok(Self(
-            inner,
+            Arc::new(SampleDriver {
+                rpc: AsyncClient::spawn(conn, rpc),
+                runtime: tokio::runtime::Handle::current(),
+                cleanup_tasks: std::sync::Mutex::new(Vec::new()),
+            }),
             peer_info,
             NEXT_CLIENT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            DEFAULT_RPC_TIMEOUT,
         ))
     }
 }
@@ -186,9 +254,16 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// `mock_rpc()` from `erly-otp-harness`).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(
-            AsyncClient::spawn(adapter, rpc),
+            Arc::new(SampleDriver {
+                // `AsyncClient::spawn` here already required a runtime
+                // context, so the capture cannot fail.
+                rpc: AsyncClient::spawn(adapter, rpc),
+                runtime: tokio::runtime::Handle::current(),
+                cleanup_tasks: std::sync::Mutex::new(Vec::new()),
+            }),
             peer_info,
             NEXT_CLIENT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+            DEFAULT_RPC_TIMEOUT,
         )
     }
 
@@ -206,7 +281,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// [`analyze_with_timeout`]: EprofTokioClient::analyze_with_timeout
     /// [`analyze_procs_with_timeout`]: EprofTokioClient::analyze_procs_with_timeout
     pub fn rpc_timeout(&self) -> Duration {
-        self.0.rpc_timeout()
+        self.3
     }
 
     /// Set the per-call RPC timeout. Tool builders tune this to their
@@ -215,12 +290,21 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// use [`ANALYZE_RPC_TIMEOUT`]. Use the `_with_timeout` variants to
     /// control those calls individually.
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
-        self.0.set_rpc_timeout(timeout);
+        self.3 = timeout;
     }
 
     /// The validated identity of the remote peer.
     pub fn peer(&self) -> &PeerInfo {
         &self.1
+    }
+
+    /// Run one RPC with the client's configured per-call timeout (a
+    /// reply-wait budget after driver admission).
+    async fn run_rpc(
+        &self,
+        envelope: crate::deps::erly_rpc::RpcEnvelope,
+    ) -> Result<Term, EprofTokioClientError> {
+        self.0.run_rpc(envelope, self.3).await
     }
 
     /// Graceful shutdown of the async driver task.
@@ -229,7 +313,12 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// task exited cleanly (`clean: true`) or panicked (`clean: false`).
     /// Callers who do not care can use `let _ = client.close().await`.
     pub async fn close(self) -> ShutdownResult {
-        self.0.shutdown().await
+        // A dropped sample window's cleanup task may still hold the driver
+        // while it finishes the owed legs; await it so an attempt never
+        // races the driver shutdown (fprof's close contract).
+        self.0.await_cleanups().await;
+        let driver = Arc::into_inner(self.0).expect("a cleanup task still holds the driver");
+        driver.rpc.shutdown().await
     }
 
     /// Per-instance temp file path for `eprof:log/1` and `file:read_file/1`.
@@ -255,7 +344,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             args: Term::Nil,
             label: "erlang:node/0",
         };
-        let mut reply = self.0.run_rpc(env).await?;
+        let mut reply = self.run_rpc(env).await?;
         if let Some(reason) = take_badrpc_reason(&mut reply) {
             return Err(EprofTokioClientError::BadRpc {
                 call: "erlang:node/0",
@@ -291,7 +380,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ///
     /// [`probe`]: EprofTokioClient::probe
     pub async fn start(&self) -> Result<(), EprofTokioClientError> {
-        let reply = self.0.run_rpc(encode_eprof_start_call()).await?;
+        let reply = self.run_rpc(encode_eprof_start_call()).await?;
         extract_start_reply(reply).map(|_| ())
     }
 
@@ -312,7 +401,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// Reference: `eprof.erl` `log/1` (line 323).
     pub async fn log(&self) -> Result<(), EprofTokioClientError> {
         let path = self.log_path();
-        let reply = self.0.run_rpc(encode_log_call(&path)).await?;
+        let reply = self.run_rpc(encode_log_call(&path)).await?;
         extract_log_reply(reply)
     }
 
@@ -349,7 +438,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             return Err(EprofTokioClientError::InvalidPattern(reason));
         }
         // OTP's start_profiling/3 calls start_internal() first (eprof.erl:375-377).
-        let start_reply = self.0.run_rpc(encode_eprof_start_call()).await?;
+        let start_reply = self.run_rpc(encode_eprof_start_call()).await?;
         extract_start_reply(start_reply)?;
         self.start_profiling_inner(scope, pattern).await
     }
@@ -367,7 +456,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // pid list via an `erlang:processes/0` round-trip first.
         let env = match scope {
             EprofScope::AllProcesses => {
-                let proc_reply = self.0.run_rpc(encode_erlang_processes_call()).await?;
+                let proc_reply = self.run_rpc(encode_erlang_processes_call()).await?;
                 let pids = extract_processes_reply(proc_reply)?;
                 encode_start_profiling_pids_call(&pids, pattern)
             }
@@ -375,7 +464,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             EprofScope::Empty => encode_start_profiling_call(&[], pattern),
             EprofScope::Named(names) => encode_start_profiling_call(names, pattern),
         };
-        let reply = self.0.run_rpc(env).await?;
+        let reply = self.run_rpc(env).await?;
         extract_profiling_reply(reply)
     }
 
@@ -392,6 +481,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // ANALYZE_RPC_TIMEOUT, not DEFAULT_RPC_TIMEOUT.
         let reply = self
             .0
+            .rpc
             .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
             .await?;
         extract_stop_profiling_reply(reply)
@@ -464,6 +554,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ) -> Result<(), EprofTokioClientError> {
         let reply = self
             .0
+            .rpc
             .run_rpc_with_timeout(encode_stop_profiling_call(), timeout)
             .await?;
         extract_stop_profiling_reply(reply)
@@ -527,7 +618,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     ///
     /// Reference: `eprof.erl` `stop/0` (line 98).
     pub async fn stop(&self) -> Result<(), EprofTokioClientError> {
-        let reply = self.0.run_rpc(encode_eprof_stop_call()).await?;
+        let reply = self.run_rpc(encode_eprof_stop_call()).await?;
         extract_stopped_reply(reply)
     }
 
@@ -576,6 +667,20 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
     /// stop error, while a successful analysis surfaces an unacknowledged
     /// stop. The first failure is returned; cleanup errors are dropped.
     ///
+    /// # Cancel safety
+    ///
+    /// Not cancellation-safe as a whole: dropping the future loses the
+    /// measurement result. The *cleanup* is custody-owned: once the
+    /// `eprof:start/0` reply is accepted, the window holds a
+    /// [`SampleCleanupOwner`], and dropping the future at any later point
+    /// hands the still-owed `eprof:stop_profiling/0` / `eprof:stop/0` to a
+    /// task spawned on the runtime captured at construction (fprof's
+    /// custody pattern), so a peer that acknowledged this window's
+    /// profiling is not left with tracing enabled and a leaked gen_server.
+    /// Each cleanup leg is issued exactly once: the sample's own legs
+    /// disarm the matching obligation immediately before issuing, and a
+    /// drop re-issues nothing the sample already claimed.
+    ///
     /// [`stop_profiling_with_timeout`]: EprofTokioClient::stop_profiling_with_timeout
     pub async fn sample(
         &self,
@@ -598,38 +703,67 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // teardown custody: a server this call created is always this
         // sample's to stop; a pre-existing singleton is only torn down if
         // this sample acquires the profile (step 3 succeeds).
-        let start_reply = self.0.run_rpc(encode_eprof_start_call()).await?;
+        let start_reply = self.run_rpc(encode_eprof_start_call()).await?;
         let custody = extract_start_reply(start_reply)?;
 
-        // Steps 2-8; the first component reports whether this sample
-        // acquired the profile.
-        let (profiling_acquired, analysis_result) = self
-            .sample_after_eprof_start(scope, pattern, duration)
+        // The start reply is accepted: the window now owns its cleanup
+        // obligations, recorded on the owner. A created server is this
+        // sample's to stop outright; a pre-existing singleton only becomes
+        // so once the profile is acquired (step 2 records that). Dropping
+        // the window from here on hands any still-owed leg to a
+        // runtime-owned task; the stop timeout is captured by value so a
+        // later `set_rpc_timeout` cannot change the armed window's bound.
+        let mut cleanup = SampleCleanupOwner {
+            driver: Arc::clone(&self.0),
+            stop_timeout: self.3,
+            stop_profiling_owed: false,
+            server_stop_owed: custody == StartCustody::Created,
+        };
+
+        // Steps 2-8.
+        let analysis_result = self
+            .sample_after_eprof_start(scope, pattern, duration, &mut cleanup)
             .await;
 
         // Step 9: stop gen_server -- only when this sample owns the
-        // session. An `already_profiling` refusal means the running
-        // singleton is another session's: `eprof:stop/0` would tear that
-        // session down and close its output handle (eprof.erl handle_call
-        // `stop` -> `{stop, normal, stopped, S}`, terminate closes `fd`).
+        // session (the custody rules above are recorded in
+        // `cleanup.server_stop_owed`). An `already_profiling` refusal means
+        // the running singleton is another session's: `eprof:stop/0` would
+        // tear that session down and close its output handle (eprof.erl
+        // handle_call `stop` -> `{stop, normal, stopped, S}`, terminate
+        // closes `fd`).
         //
         // Process tracing was already stopped in step 5 (`stop_profiling`)
         // and the temp report was already collected/deleted; stopping the
         // idle `eprof` singleton here is best-effort so a teardown hiccup
-        // never discards an already-collected analysis.
-        if custody == StartCustody::Created || profiling_acquired {
-            let _ = self.0.run_rpc(encode_eprof_stop_call()).await;
+        // never discards an already-collected analysis -- but an
+        // unacknowledged stop after a successful analysis surfaces: the
+        // gen_server may still be running with tracing state on the peer.
+        if cleanup.server_stop_owed {
+            // Disarm before issuing so a drop during the reply wait cannot
+            // re-issue the same stop.
+            cleanup.disarm_server_stop();
+            let stop_result = self
+                .run_rpc(encode_eprof_stop_call())
+                .await
+                .and_then(extract_stopped_reply);
+            match analysis_result {
+                // A failed analysis outranks the stop error.
+                Err(e) => Err(e),
+                Ok(analysis) => stop_result.map(|()| analysis),
+            }
+        } else {
+            analysis_result
         }
-        analysis_result
     }
 
     /// Steps 2-8 of `sample`, executed after the eprof gen_server is running.
     ///
-    /// Returns whether this sample acquired the profile (step 3
-    /// `start_profiling` succeeded) alongside the step outcome, so the
-    /// caller can decide whether the session is its to tear down.
-    /// Extracted so `sample` can issue `eprof:stop` after this helper
-    /// returns regardless of outcome.
+    /// Records the sample's accumulating cleanup obligations on `cleanup`
+    /// as the peer acknowledges them, so a dropped window hands the
+    /// still-owed legs to the runtime-owned task. Extracted so `sample`
+    /// can issue `eprof:stop` after this helper returns regardless of
+    /// outcome.
     // erly-no-badrpc-check: the first match is on Result<Term,_>; is_badrpc is
     // called inside the Ok arm before any term-level match -- ordering correct.
     async fn sample_after_eprof_start(
@@ -637,25 +771,25 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
         duration: Duration,
-    ) -> (bool, Result<EprofAnalysis, EprofTokioClientError>) {
+        cleanup: &mut SampleCleanupOwner<A>,
+    ) -> Result<EprofAnalysis, EprofTokioClientError> {
         // Step 2: acquire the profile BEFORE touching the singleton's
         // output binding. A refusal here (typically
         // `{error, already_profiling}`) means the running singleton is not
         // ours to proceed against; `eprof:log/1` would have replaced its
         // report sink (open in write mode truncates) without custody.
-        let profiling_acquired = match self.start_profiling_inner(scope, pattern).await {
-            Ok(()) => true,
-            // A refusal (typically `{error, already_profiling}`) means the
-            // running singleton is not ours to proceed against.
-            Err(e) => return (false, Err(e)),
-        };
+        self.start_profiling_inner(scope, pattern).await?;
+        // The profile is acknowledged: its trace flags are this window's
+        // to release, and a pre-existing singleton acquired against is
+        // this window's to tear down.
+        cleanup.stop_profiling_owed = true;
+        cleanup.server_stop_owed = true;
 
         // Step 3: redirect output to this client's per-instance temp file.
         // eprof formats each analysis to this file in addition to the
         // group leader, so it only has to precede the analysis step.
         let path = self.log_path();
         let log_opened = match self
-            .0
             .run_rpc(encode_log_call(&path))
             .await
             .and_then(extract_log_reply)
@@ -665,12 +799,16 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
                 // This sample acquired the profile (step 2), so the process
                 // trace flags are its to clean up: best-effort stop_profiling
                 // before returning the log error, so a failed output redirect
-                // does not leave tracing enabled on the peer.
+                // does not leave tracing enabled on the peer. Disarm the
+                // obligation first so a drop during the reply wait cannot
+                // re-issue the same request.
+                cleanup.disarm_stop_profiling();
                 let _ = self
                     .0
+                    .rpc
                     .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
                     .await;
-                return (true, Err(e));
+                return Err(e);
             }
         };
 
@@ -678,6 +816,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         let duration_ms = duration_to_ms(duration);
         let sleep_result = self
             .0
+            .rpc
             .run_rpc_with_timeout(
                 encode_sleep_call(duration_ms),
                 sample_sleep_timeout(duration),
@@ -687,9 +826,13 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         // Step 5: stop profiling -- always attempted so tracing is removed,
         // and its receipt gates the analysis: only `profiling_stopped`
         // confirms this sample's collection (see
-        // `extract_sample_collection_receipt`).
+        // `extract_sample_collection_receipt`). Disarm the obligation
+        // first so a drop during the reply wait cannot re-issue the same
+        // request.
+        cleanup.disarm_stop_profiling();
         let stop_prof_result = self
             .0
+            .rpc
             .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
             .await
             .and_then(|reply| extract_sample_collection_receipt(reply, "eprof:stop_profiling/0"));
@@ -738,9 +881,9 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             // orphaned report. A duplicate delete after a successful
             // collection is harmless (`file:delete` on a missing name is
             // an ignored `{error, enoent}`).
-            let _ = self.0.run_rpc(encode_delete_file_call(&path)).await;
+            let _ = self.run_rpc(encode_delete_file_call(&path)).await;
         }
-        (profiling_acquired, result)
+        result
     }
 
     // -------------------------------------------------------------------------
@@ -763,7 +906,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
             EprofMode::Total => encode_analyze_call(),
             EprofMode::Procs => encode_analyze_procs_call(),
         };
-        let reply = self.0.run_rpc_with_timeout(env, timeout).await?;
+        let reply = self.0.rpc.run_rpc_with_timeout(env, timeout).await?;
         if !extract_analyze_reply(reply)? {
             return Err(EprofTokioClientError::NothingToAnalyze);
         }
@@ -776,10 +919,10 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
         expected_mode: EprofMode,
     ) -> Result<EprofAnalysis, EprofTokioClientError> {
         let path = self.log_path();
-        let read_result = self.0.run_rpc(encode_read_file_call(&path)).await;
+        let read_result = self.run_rpc(encode_read_file_call(&path)).await;
 
         // Best-effort cleanup: delete the temp file regardless of read outcome.
-        let _ = self.0.run_rpc(encode_delete_file_call(&path)).await;
+        let _ = self.run_rpc(encode_delete_file_call(&path)).await;
 
         let bytes = crate::file::parse_read_file_reply(read_result?, None)
             .map_err(EprofTokioClientError::FileRead)?;
@@ -953,6 +1096,74 @@ enum StartCustody {
     Created,
     /// The singleton was already registered.
     AlreadyRunning,
+}
+
+/// Exclusive custody for the cleanup RPCs an acknowledged `sample` window
+/// owes the peer.
+///
+/// Mirrors fprof's `SampleStopOwner` custody: while the window runs, the
+/// owner records which cleanup legs the peer's acknowledgements have made
+/// this window's to issue. The sample's own legs disarm the matching flag
+/// immediately before issuing the same request (no await between disarm
+/// and issue); if the sample future is dropped with flags still armed,
+/// `Drop` spawns a runtime-owned task on the handle captured at
+/// construction that issues whatever is still owed (stop_profiling first,
+/// then the server stop, mirroring the live path's order). Each leg is
+/// therefore issued exactly once whichever side wins the race, and a peer
+/// that acknowledged this window's profiling is never left with tracing
+/// enabled and a leaked gen_server.
+struct SampleCleanupOwner<A: AsyncAdapter + Send + 'static> {
+    driver: Arc<SampleDriver<A>>,
+    /// The per-call timeout captured by value when the owner was created;
+    /// it bounds the server-stop leg whatever happens to later
+    /// `set_rpc_timeout` calls (the stop_profiling leg uses the fixed
+    /// [`ANALYZE_RPC_TIMEOUT`], matching the live path).
+    stop_timeout: Duration,
+    /// `eprof:stop_profiling/0` is owed: the profile was acquired and its
+    /// trace flags are this window's to release.
+    stop_profiling_owed: bool,
+    /// `eprof:stop/0` is owed: this window created the server, or acquired
+    /// the profile against a pre-existing singleton.
+    server_stop_owed: bool,
+}
+
+impl<A: AsyncAdapter + Send + 'static> SampleCleanupOwner<A> {
+    /// Claim the `eprof:stop_profiling/0` leg for the sample's own step 5.
+    fn disarm_stop_profiling(&mut self) {
+        self.stop_profiling_owed = false;
+    }
+
+    /// Claim the `eprof:stop/0` leg for the sample's own step 9.
+    fn disarm_server_stop(&mut self) {
+        self.server_stop_owed = false;
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for SampleCleanupOwner<A> {
+    fn drop(&mut self) {
+        if !self.stop_profiling_owed && !self.server_stop_owed {
+            return;
+        }
+        let task_driver = Arc::clone(&self.driver);
+        let stop_timeout = self.stop_timeout;
+        let stop_profiling_owed = self.stop_profiling_owed;
+        let server_stop_owed = self.server_stop_owed;
+        let runtime = task_driver.runtime.clone();
+        let task = runtime.spawn(async move {
+            if stop_profiling_owed {
+                let _ = task_driver
+                    .rpc
+                    .run_rpc_with_timeout(encode_stop_profiling_call(), ANALYZE_RPC_TIMEOUT)
+                    .await;
+            }
+            if server_stop_owed {
+                let _ = task_driver
+                    .run_rpc(encode_eprof_stop_call(), stop_timeout)
+                    .await;
+            }
+        });
+        self.driver.track_cleanup(task);
+    }
 }
 
 /// Decode an `eprof:start/0` reply.
@@ -1504,5 +1715,237 @@ mod tests {
             "expected configured 50ms budget to govern the send phase (got {elapsed:?})"
         );
         assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    /// Dropping the `sample` future while it awaits the sleep leg must
+    /// hand the acknowledged cleanup (stop_profiling, then the server
+    /// stop) to a runtime-owned task: the peer acknowledged this window's
+    /// profiling, so tracing and the gen_server may not leak (fprof's
+    /// custody pattern).
+    #[tokio::test]
+    async fn sample_drop_during_sleep_issues_owed_cleanup() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use dreamvm_test_support::otp_harness::mock::extract_alias;
+        use std::sync::Mutex;
+
+        use crate::deps::erly_erldist::{DFlags, DistEvent, DistMessage, NodeDownReason};
+
+        let atom_term = |s: &str| Term::Atom(Atom::known(s));
+        // `{ok, Pid}` reply for `eprof:start/0` (fresh gen_server start).
+        let ok_pid_reply = || {
+            Term::Tuple(vec![
+                atom_term("ok"),
+                Term::Pid(Pid::new(Atom::known("nonode@nohost"), 1, 0, 1)),
+            ])
+        };
+        // RegSend `{call, M, F, Args, Gleader}` -> (M, F), mirroring the
+        // suite-side `extract_call_target`.
+        let extract_call_target = |msg: &DistMessage| -> (String, String) {
+            let DistMessage::RegSend {
+                to_name, message, ..
+            } = msg
+            else {
+                panic!("expected RegSend, got {msg:?}");
+            };
+            assert_eq!(to_name.as_str(), "rex");
+            let Term::Tuple(envelope) = message else {
+                panic!("expected tuple envelope");
+            };
+            let Term::Tuple(request) = &envelope[2] else {
+                panic!("request element should be a tuple");
+            };
+            let Term::Atom(m) = &request[1] else {
+                panic!("M should be an atom");
+            };
+            let Term::Atom(f) = &request[2] else {
+                panic!("F should be an atom");
+            };
+            (m.as_str().to_owned(), f.as_str().to_owned())
+        };
+
+        /// Serves the first three scripted replies unconditionally (the
+        /// start/profiling/log legs), then parks the sleep leg until
+        /// `released` is set -- after which the remaining replies flow to
+        /// the dropped window's cleanup task.
+        struct ParkSleepThenServe {
+            sent: Arc<Mutex<Vec<DistMessage>>>,
+            replies: Mutex<VecDeque<Term>>,
+            served: AtomicUsize,
+            released: Arc<AtomicBool>,
+            /// One reply may be served per recorded send (the mock-adapter
+            /// arming discipline): a reply consumed before its call is
+            /// issued would find no correlation and be lost.
+            armed: AtomicBool,
+        }
+
+        #[derive(Debug)]
+        struct PollError;
+        impl std::fmt::Display for PollError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("poll error")
+            }
+        }
+        impl std::error::Error for PollError {}
+
+        impl ParkSleepThenServe {
+            /// Build one AliasSend reply event for the most recent send.
+            fn alias_reply(&self, reply: Term) -> Option<DistEvent> {
+                let sent = self.sent.lock().unwrap();
+                let msg = sent.last()?;
+                let (alias, from) = extract_alias(msg)?;
+                let tag = Term::List {
+                    elements: vec![Term::Atom(Atom::known("alias"))],
+                    tail: Box::new(Term::Reference(alias.clone())),
+                };
+                let message = Term::Tuple(vec![tag, reply]);
+                Some(DistEvent::Message(Box::new(DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message,
+                    trace_token: None,
+                })))
+            }
+        }
+
+        impl crate::deps::erly_erldist::AsyncAdapter for ParkSleepThenServe {
+            type Error = PollError;
+
+            async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+                self.sent.lock().unwrap().push(msg);
+                self.armed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn enqueue(
+                &mut self,
+                msg: DistMessage,
+            ) -> Result<(), crate::deps::erly_erldist::EnqueueError<Self::Error>> {
+                self.sent.lock().unwrap().push(msg);
+                self.armed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn try_flush(&mut self) -> Result<usize, Self::Error> {
+                Ok(0)
+            }
+
+            fn pending_write_bytes(&self) -> usize {
+                0
+            }
+
+            async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+                tokio::task::yield_now().await;
+                if !self.armed.swap(false, Ordering::SeqCst) {
+                    return Ok(vec![]);
+                }
+                let gate_open =
+                    self.served.load(Ordering::SeqCst) < 3 || self.released.load(Ordering::SeqCst);
+                if !gate_open {
+                    // The sleep leg's send stays armed until the test
+                    // releases the cleanup replies.
+                    self.armed.store(true, Ordering::SeqCst);
+                    return Ok(vec![]);
+                }
+                let mut replies = self.replies.lock().unwrap();
+                match replies.pop_front() {
+                    Some(reply) => {
+                        self.served.fetch_add(1, Ordering::SeqCst);
+                        Ok(self.alias_reply(reply).into_iter().collect())
+                    }
+                    None => {
+                        self.armed.store(true, Ordering::SeqCst);
+                        Ok(vec![])
+                    }
+                }
+            }
+
+            fn negotiated_flags(&self) -> DFlags {
+                DFlags::default()
+            }
+        }
+        let _ = NodeDownReason::ConnectionClosed; // keep the import list honest
+
+        let released = Arc::new(AtomicBool::new(false));
+        let adapter = ParkSleepThenServe {
+            sent: Arc::new(Mutex::new(Vec::new())),
+            replies: Mutex::new(VecDeque::from(vec![
+                ok_pid_reply(),                 // step 1: eprof:start
+                atom_term("profiling"),         // step 2: start_profiling
+                atom_term("ok"),                // step 3: eprof:log
+                atom_term("profiling_stopped"), // cleanup leg: stop_profiling
+                atom_term("stopped"),           // cleanup leg: eprof:stop
+            ])),
+            served: AtomicUsize::new(0),
+            released: Arc::clone(&released),
+            armed: AtomicBool::new(false),
+        };
+        let sent_handle = Arc::clone(&adapter.sent);
+        let live = EprofTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+
+        let task = tokio::spawn(async move {
+            live.sample(
+                &EprofScope::Empty,
+                &EprofPattern::ANY,
+                Duration::from_millis(50),
+            )
+            .await
+        });
+
+        // Wait until the window is parked awaiting the sleep leg.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let targets: Vec<(String, String)> = sent_handle
+                .lock()
+                .unwrap()
+                .iter()
+                .map(extract_call_target)
+                .collect();
+            if targets.contains(&("eprof".to_owned(), "log".to_owned())) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sample never reached the log leg; sent {targets:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        task.abort();
+
+        // Release the cleanup replies; the runtime-owned task must issue
+        // stop_profiling then eprof:stop, exactly once each, in order.
+        released.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let targets: Vec<(String, String)> = sent_handle
+                .lock()
+                .unwrap()
+                .iter()
+                .map(extract_call_target)
+                .collect();
+            let has_both = targets.contains(&("eprof".to_owned(), "stop_profiling".to_owned()))
+                && targets.contains(&("eprof".to_owned(), "stop".to_owned()));
+            if has_both {
+                assert_eq!(
+                    targets,
+                    vec![
+                        ("eprof".to_owned(), "start".to_owned()),
+                        ("eprof".to_owned(), "start_profiling".to_owned()),
+                        ("eprof".to_owned(), "log".to_owned()),
+                        ("timer".to_owned(), "sleep".to_owned()),
+                        ("eprof".to_owned(), "stop_profiling".to_owned()),
+                        ("eprof".to_owned(), "stop".to_owned()),
+                    ],
+                    "the dropped window's cleanup must issue exactly the owed legs"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cleanup task never issued the owed legs; sent {targets:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
