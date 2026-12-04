@@ -110,7 +110,9 @@ impl CallbackError {
         }
     }
 
-    /// Raises `error:Reason` with any encodable term.
+    /// Raises `error:Reason` with any encodable term. A reason that fails to
+    /// encode becomes the `encode_error` atom instead, so the raise still
+    /// carries an exception the BEAM side can see.
     pub fn error_term<T: BeamEncode>(node: &Node, reason: T) -> Self {
         let reason_term = node
             .encode_term(&reason)

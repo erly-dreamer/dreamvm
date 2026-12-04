@@ -12962,9 +12962,12 @@ fn boot_failure(reason: OwnedTerm) -> crate::boot_error::BootExecError {
             reason: cause,
         };
     }
-    if let Ok((_, name, _, _, _, cause)) = reason.decode::<Kernel>() {
+    if let Ok((_, name, module, function, arity, cause)) = reason.decode::<Kernel>()
+        && let Ok(arity) = u32::try_from(arity)
+    {
         return BootExecError::KernelProcess {
             name,
+            mfa: Mfa::new(module, function, arity),
             reason: cause,
         };
     }

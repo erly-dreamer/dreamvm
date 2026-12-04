@@ -9,15 +9,20 @@
 /// duration of the call. Tokio deliberately panics on a current-thread runtime,
 /// where no worker exists to take over. A `spawn_blocking` closure is already a
 /// blocking region and is accepted by `block_in_place` in either runtime
-/// flavor.
+/// flavor. All of that Tokio behavior requires the crate's `tokio` feature:
+/// without it no Tokio integration is compiled and `operation` runs directly
+/// on the calling thread after the guards below.
 ///
 /// DREAM scheduler slots and fibers cannot use this escape hatch: their VM
 /// would need the same thread to make progress on the operation being awaited.
 ///
 /// # Panics
 ///
-/// Panics if called from a DREAM scheduler thread or inside a parked fiber step,
-/// or if called directly on a single-threaded Tokio current-thread runtime.
+/// Panics if called from a DREAM scheduler thread or while a fiber body is
+/// executing on the calling thread (the fiber's installed per-step channel
+/// marks it), or if called directly on a single-threaded Tokio current-thread
+/// runtime. A fiber that has parked and returned to its host is outside the
+/// active step and is not rejected.
 #[doc(hidden)]
 #[track_caller]
 pub fn run<R>(operation: impl FnOnce() -> R) -> R {
@@ -68,6 +73,8 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[test]
     fn multi_thread_runtime_hands_off_the_worker() {
+        use std::time::Duration;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -83,10 +90,15 @@ mod tests {
                 7
             })
         });
-        entered_rx.recv().expect("enter blocking region");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker entered the blocking region within 5s");
         assert_eq!(runtime.block_on(async { 35 }), 35);
         release_tx.send(()).expect("release blocked worker");
-        assert_eq!(runtime.block_on(blocked).expect("join blocked task"), 7);
+        let joined = tokio::time::timeout(Duration::from_secs(5), blocked)
+            .expect("the blocked task finished within 5s")
+            .expect("join blocked task");
+        assert_eq!(joined, 7);
     }
 
     #[cfg(feature = "tokio")]

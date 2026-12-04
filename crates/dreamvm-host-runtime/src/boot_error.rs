@@ -50,14 +50,17 @@ pub enum BootExecError {
         application: Atom,
     },
     /// Starting a kernel process (`application_controller`, `logger`, etc.) failed.
-    #[error("boot kernel_process '{name}' failed: {}", reason.display_limited(1024))]
+    #[error("boot kernel_process '{name}' at {mfa} failed: {}", reason.display_limited(1024))]
     KernelProcess {
         /// Kernel process registered name.
         name: Atom,
+        /// The `M:F/A` the boot driver started the process with.
+        mfa: Mfa,
         /// Detached failure reason term.
         reason: OwnedTerm,
     },
-    /// Boot script or `.beam` module loading failed before execution.
+    /// Boot script or `.beam` module loading failed before execution, or the
+    /// embedded boot driver failed in a way without a more specific variant.
     #[error("boot script failed: {0}")]
     Script(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
 }
@@ -69,7 +72,10 @@ pub enum BootError {
     #[error("DREAM requires panic = \"unwind\" to contain process panics")]
     PanicAbort,
 
-    /// Runtime construction panicked before the scheduler started.
+    /// Runtime construction panicked anywhere inside DREAM's boot boundary.
+    /// This covers the whole `Vm::start` construction path, not only
+    /// pre-scheduler work; the no-Tokio async bridge also maps a lost startup
+    /// task here. The panic payload itself is not preserved.
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
 
@@ -170,6 +176,10 @@ pub struct BeamBootError {
 
 impl BeamBootError {
     /// Construct a `BeamBootError` for `stage` with `detail`.
+    ///
+    /// Detail-only: the typed source accessors return `None` unless the error
+    /// was built through the matching typed constructor, which also sets that
+    /// constructor's stage.
     #[must_use]
     pub fn new(stage: BeamBootStage, detail: impl Into<String>) -> Self {
         Self {
