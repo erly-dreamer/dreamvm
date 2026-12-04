@@ -75,36 +75,48 @@ impl DebuggerSupport {
     /// Erlang wrapper checks the PID shape and supplies a fresh session token
     /// per registration. `is_alive` runs without this type's registration
     /// lock held, so it may take caller locks freely; the sampled
-    /// holder/session pair is rechecked under the lock before a dead holder's
-    /// registration is replaced.
+    /// holder/session pair is rechecked under the lock, an emptied slot
+    /// installs the new registration, and a different pair is resampled.
     pub fn register(
         &self,
         pid: RawWord,
         session: u32,
         is_alive: impl Fn(RawWord) -> bool,
     ) -> Result<u32, AlreadyRegistered> {
-        let sampled = *self.lock();
-        let Some((holder, holder_session)) = sampled else {
-            let mut registered = self.lock();
-            if registered.is_some() {
-                return Err(AlreadyRegistered);
-            }
-            *registered = Some((pid, session));
-            return Ok(session);
-        };
-        // Liveness runs without the registration lock held, so it may take
-        // caller locks freely.
-        let holder_live = is_alive(holder);
-        let mut registered = self.lock();
-        match *registered {
-            // Replace only the exact dead pair that was sampled.
-            Some((current, current_session))
-                if !holder_live && current == holder && current_session == holder_session =>
-            {
+        loop {
+            let sampled = *self.lock();
+            let Some((holder, holder_session)) = sampled else {
+                let mut registered = self.lock();
+                if registered.is_some() {
+                    // A pair appeared while the lock was released: resample.
+                    continue;
+                }
                 *registered = Some((pid, session));
-                Ok(session)
+                return Ok(session);
+            };
+            // Liveness runs without the registration lock held, so it may
+            // take caller locks freely.
+            let holder_live = is_alive(holder);
+            let mut registered = self.lock();
+            match *registered {
+                // The callback emptied the slot: install under the lock.
+                None => {
+                    *registered = Some((pid, session));
+                    return Ok(session);
+                }
+                Some((current, current_session))
+                    if current == holder && current_session == holder_session =>
+                {
+                    if holder_live {
+                        return Err(AlreadyRegistered);
+                    }
+                    // Replace the exact dead pair that was sampled.
+                    *registered = Some((pid, session));
+                    return Ok(session);
+                }
+                // A different pair occupies the slot: resample it.
+                Some(_) => continue,
             }
-            _ => Err(AlreadyRegistered),
         }
     }
 
@@ -182,6 +194,25 @@ mod tests {
         assert!(
             lock_free.load(Ordering::SeqCst),
             "is_alive must sample the holder while the registration lock is free"
+        );
+        assert_eq!(support.registered(), Some((RawWord::small(42), 8)));
+    }
+
+    #[test]
+    fn a_callback_that_unregisters_the_dead_holder_still_installs() {
+        let support = DebuggerSupport::default();
+        let holder = RawWord::small(41);
+        support.register(holder, 7, |_| false).expect("first registration");
+
+        // The liveness callback unregisters the sampled pair itself and
+        // answers false: the rechecked slot is empty, so the registration
+        // installs instead of refusing with the slot still empty.
+        assert_eq!(
+            support.register(RawWord::small(42), 8, |sampled| {
+                let _ = support.unregister(sampled, 7);
+                false
+            }),
+            Ok(8)
         );
         assert_eq!(support.registered(), Some((RawWord::small(42), 8)));
     }
