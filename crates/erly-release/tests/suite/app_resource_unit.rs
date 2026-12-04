@@ -187,11 +187,15 @@ fn err_property_not_key_value_triple() {
 
 #[test]
 fn err_property_not_key_value_key_not_atom() {
-    // Key is an integer, not an atom. The diagnostic must name the actual
-    // problem (a non-atom key), not the tuple shape: reverting the wording
-    // fix makes this assertion fail.
+    // Key is an integer, not an atom. The diagnostic must carry the typed
+    // variant AND name the actual problem (a non-atom key), not the tuple
+    // shape: reverting the wording fix makes the text assertion fail.
     let term = app_tuple("foo", vec![tuple(vec![Term::SmallInteger(1), nil()])]);
     let err = from_term(term).unwrap_err();
+    assert!(
+        matches!(err, AppResourceError::PropertyNotKeyValue { .. }),
+        "expected PropertyNotKeyValue, got {err:?}"
+    );
     assert!(
         err.to_string().contains("atom key"),
         "diagnostic must name the non-atom key problem: {err}"
