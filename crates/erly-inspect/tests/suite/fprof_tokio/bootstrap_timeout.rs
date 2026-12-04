@@ -285,3 +285,105 @@ async fn bootstrap_times_out_promptly_under_ready_event_spam() {
         "the timed-out correlation must be cancelled before the Rpc is handed back"
     );
 }
+
+/// A reply delivered in the same poll batch as the `Closed` event is
+/// retained by `Rpc` across the disconnect; the bootstrap must honor it
+/// instead of reporting `NodeDown` (reply-wins, matching the shared
+/// async driver's contract and the eprof sibling).
+#[tokio::test]
+async fn bootstrap_honors_reply_delivered_before_close() {
+    use dreamvm_test_support::otp_harness::mock::extract_alias;
+    use erly_dist::NodeDownReason;
+    use erly_symbols::{Atom, Pid};
+
+    /// Delivers the scripted reply and a `Closed` event in one poll
+    /// batch: a peer reply that races the disconnect on the wire.
+    struct ReplyThenClose {
+        sent: Arc<Mutex<Vec<DistMessage>>>,
+        reply: Term,
+        batch_emitted: bool,
+    }
+
+    #[derive(Debug)]
+    struct PollError;
+    impl std::fmt::Display for PollError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("poll error")
+        }
+    }
+    impl std::error::Error for PollError {}
+
+    impl AsyncAdapter for ReplyThenClose {
+        type Error = PollError;
+
+        async fn send(&mut self, msg: DistMessage) -> Result<(), Self::Error> {
+            self.sent.lock().unwrap().push(msg);
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<Self::Error>> {
+            self.sent.lock().unwrap().push(msg);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, Self::Error> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            0
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, Self::Error> {
+            if self.batch_emitted {
+                return Ok(vec![]);
+            }
+            self.batch_emitted = true;
+            let sent = self.sent.lock().unwrap();
+            let Some(msg) = sent.first() else {
+                return Ok(vec![]);
+            };
+            let Some((alias, from)) = extract_alias(msg) else {
+                return Ok(vec![]);
+            };
+            let tag = Term::List {
+                elements: vec![Term::Atom(Atom::from_utf8(b"alias").expect("static atom"))],
+                tail: Box::new(Term::Reference(alias.clone())),
+            };
+            let message = Term::Tuple(vec![tag, self.reply.clone()]);
+            drop(sent);
+            Ok(vec![
+                DistEvent::Message(Box::new(DistMessage::AliasSend {
+                    from,
+                    alias,
+                    message,
+                    trace_token: None,
+                })),
+                DistEvent::Closed {
+                    reason: NodeDownReason::ConnectionClosed,
+                },
+            ])
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    let reply_pid = Term::Pid(Pid::new(
+        Atom::from_utf8(b"nonode@nohost").expect("static atom"),
+        9,
+        0,
+        1,
+    ));
+    let mut adapter = ReplyThenClose {
+        sent: Arc::new(Mutex::new(Vec::new())),
+        reply: reply_pid.clone(),
+        batch_emitted: false,
+    };
+    let mut rpc = mock_rpc();
+
+    bootstrap_gleader_on_rpc(&mut adapter, &mut rpc, Duration::from_secs(5))
+        .await
+        .expect("a reply delivered before the close must be honored, not NodeDown");
+}
