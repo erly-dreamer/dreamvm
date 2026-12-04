@@ -6,7 +6,9 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::{Delivery, Node, ProcessHandle, ProcessSpec, Vm, VmConfig, atom};
+use dreamvm_host_runtime::{
+    Delivery, Node, ProcessHandle, ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom,
+};
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, Pid};
 
@@ -87,10 +89,14 @@ fn drop_body_after(
 fn a_timed_receive_that_gets_mail_leaves_no_timer_behind() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let (tx, rx) = mpsc::channel();
+    let (armed_tx, armed_rx) = mpsc::channel();
     let process = vm
         .node()
         .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
+            // Tell the caller the body is about to arm its first timer, so the
+            // mail below cannot race that receive's admission.
+            let _ = armed_tx.send(());
             // Mail arrives while the first receive's 300 ms timer runs.
             let first = ctx.recv_timeout::<i64>(Duration::from_millis(300)).await;
             // That timer must not end this receive or this sleep early.
@@ -104,14 +110,16 @@ fn a_timed_receive_that_gets_mail_leaves_no_timer_behind() {
             Ok(())
         }))
         .expect("receiver starts");
-    std::thread::sleep(Duration::from_millis(50));
+    armed_rx
+        .recv_timeout(TIMEOUT)
+        .expect("the receiver armed its first timer");
     process.send_blocking(1_i64).expect("send");
     let (first, timed_out, waited, slept) = rx.recv_timeout(TIMEOUT).expect("receiver reports");
     assert!(first, "the first receive took the message");
     assert!(timed_out, "nothing else arrived");
     assert!(lasted(waited, 600), "the second receive waited {waited:?}");
     assert!(lasted(slept, 400), "the sleep took {slept:?}");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -141,7 +149,7 @@ fn each_sleep_keeps_its_own_deadline() {
         "the race took {raced:?}"
     );
     assert!(lasted(slept, 500), "the sleep took {slept:?}");
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -180,7 +188,7 @@ fn a_dropped_receive_leaves_its_message_for_the_next_one() {
         vec![7],
         "delivered exactly once"
     );
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -199,12 +207,25 @@ fn a_timer_for_an_exited_process_is_already_cancelled() {
                 .start_timer(&doomed, atom("late"), Duration::from_secs(30))
                 .expect("arm cancel timer");
             let left = ctx.read_timer(&read).expect("read");
-            ctx.monitor(&doomed).expect("monitor");
+            let monitor = ctx.monitor(&doomed).expect("monitor");
             ctx.exit(&doomed, "kill").expect("kill");
-            assert!(matches!(
-                ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await,
-                Ok(Delivery::Down { .. })
-            ));
+            match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
+                Ok(Delivery::Down {
+                    mref, reason_atom, ..
+                }) => {
+                    assert_eq!(
+                        mref,
+                        monitor.reference().clone(),
+                        "the DOWN names the killed target's monitor"
+                    );
+                    assert_eq!(
+                        reason_atom.as_deref(),
+                        Some("killed"),
+                        "`exit/2` with `kill` reports reason `killed`"
+                    );
+                }
+                other => panic!("expected a DOWN for the killed target, got {other:?}"),
+            }
             // OTP: `read_timer/1` and `cancel_timer/1` return `false`.
             let gone = (
                 ctx.read_timer(&read).expect("read"),
@@ -246,7 +267,7 @@ fn a_timer_for_an_exited_process_is_already_cancelled() {
         late_rx.recv_timeout(TIMEOUT).expect("receiver reports"),
         vec![atom("from_gone")]
     );
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -273,7 +294,7 @@ fn signals_queued_before_a_dropped_body_are_sent_once() {
             .expect("unlinked reports"),
         Vec::<String>::new()
     );
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 // The test reads the target's monitors with `erlang:process_info/2`, which needs
@@ -332,7 +353,7 @@ fn a_monitor_from_a_dropped_body_does_not_outlive_it() {
     let observer = observer.take().expect("the body installed its monitor");
     wait_until(false, &observer);
     assert!(target.is_alive());
-    let _ = vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

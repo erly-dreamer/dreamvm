@@ -27,15 +27,28 @@ async fn tokio_work() -> Result<u64, String> {
         socket.write_all(&buf).await.map_err(|e| e.to_string())?;
         Ok::<_, String>(())
     });
-    let mut client = tokio::net::TcpStream::connect(address)
-        .await
-        .map_err(|e| e.to_string())?;
-    client.write_all(b"ping").await.map_err(|e| e.to_string())?;
-    let mut echoed = [0_u8; 4];
-    client
-        .read_exact(&mut echoed)
-        .await
-        .map_err(|e| e.to_string())?;
+    let round_trip = async {
+        let mut client = tokio::net::TcpStream::connect(address)
+            .await
+            .map_err(|e| e.to_string())?;
+        client.write_all(b"ping").await.map_err(|e| e.to_string())?;
+        let mut echoed = [0_u8; 4];
+        client
+            .read_exact(&mut echoed)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<[u8; 4], String>(echoed)
+    };
+    let echoed = match round_trip.await {
+        Ok(echoed) => echoed,
+        Err(client_err) => {
+            // The server stays blocked in `accept` without its client; cancel
+            // and join it so no task outlives this call on an error path.
+            server.abort();
+            let _ = server.await;
+            return Err(client_err);
+        }
+    };
     server.await.map_err(|e| e.to_string())??;
     if &echoed != b"ping" {
         return Err(format!("echo returned {echoed:?}"));

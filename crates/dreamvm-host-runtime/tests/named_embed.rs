@@ -3,7 +3,6 @@
 #![cfg(feature = "cluster")]
 #![forbid(unsafe_code)]
 
-use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
 
@@ -71,7 +70,7 @@ fn a_vm_without_a_named_node_reports_no_epmd() {
 }
 
 #[test]
-fn a_private_named_vm_reports_the_epmd_it_registered_with() -> Result<(), Box<dyn Error>> {
+fn a_private_named_vm_reports_the_epmd_it_registered_with() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -90,11 +89,10 @@ fn a_private_named_vm_reports_the_epmd_it_registered_with() -> Result<(), Box<dy
     );
     names_list_node(address, "private_report", &runtime);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-    Ok(())
 }
 
 #[test]
-fn an_external_named_vm_reports_the_daemon_it_registered_with() -> Result<(), Box<dyn Error>> {
+fn an_external_named_vm_reports_the_daemon_it_registered_with() {
     let owner = NamedVm::start_blocking(VmConfig::new(), private_epmd_node("epmd_owner@127.0.0.1"))
         .expect("owner VM boots");
     let owner_epmd = expect_private_epmd(owner.vm());
@@ -117,13 +115,12 @@ fn an_external_named_vm_reports_the_daemon_it_registered_with() -> Result<(), Bo
 
     assert_eq!(guest.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(owner.stop_blocking(), ShutdownOutcome::Drained);
-    Ok(())
 }
 
 /// One `NamedNodeConfig` boots two named VMs, so what a running VM reports
 /// must be collected per boot rather than shared through the config.
 #[test]
-fn one_config_started_twice_reports_one_epmd_per_vm() -> Result<(), Box<dyn Error>> {
+fn one_config_started_twice_reports_one_epmd_per_vm() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -146,26 +143,23 @@ fn one_config_started_twice_reports_one_epmd_per_vm() -> Result<(), Box<dyn Erro
 
     assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
-    Ok(())
 }
 
 /// A private EPMD stops with its VM on an owned runtime.
 #[test]
-fn stopping_a_private_vm_releases_its_epmd_port_on_an_owned_runtime() -> Result<(), Box<dyn Error>>
-{
+fn stopping_a_private_vm_releases_its_epmd_port_on_an_owned_runtime() {
     let vm = NamedVm::start_blocking(VmConfig::new(), private_epmd_node("stop_owned@127.0.0.1"))
         .expect("private named VM boots");
     let address = expect_private_epmd(vm.vm());
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     assert_port_is_free(address);
-    Ok(())
 }
 
 /// A private EPMD stops with its VM on a lent runtime (catching any leaked task
 /// that would otherwise survive because the lent runtime stays alive).
 #[test]
-fn stopping_a_private_vm_releases_its_epmd_port_on_a_lent_runtime() -> Result<(), Box<dyn Error>> {
+fn stopping_a_private_vm_releases_its_epmd_port_on_a_lent_runtime() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -180,13 +174,12 @@ fn stopping_a_private_vm_releases_its_epmd_port_on_a_lent_runtime() -> Result<()
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     assert_port_is_free(address);
-    Ok(())
 }
 
 /// Dropping a `NamedVm` without calling `stop` on a lent runtime still releases
 /// its private EPMD port before `drop` returns.
 #[test]
-fn dropping_a_private_vm_releases_its_epmd_port() -> Result<(), Box<dyn Error>> {
+fn dropping_a_private_vm_releases_its_epmd_port() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -201,7 +194,6 @@ fn dropping_a_private_vm_releases_its_epmd_port() -> Result<(), Box<dyn Error>> 
 
     drop(vm);
     assert_port_is_free(address);
-    Ok(())
 }
 
 #[test]

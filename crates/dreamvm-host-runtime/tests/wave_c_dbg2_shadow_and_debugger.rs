@@ -12,37 +12,45 @@
 #![cfg(feature = "beam-std")]
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_host_runtime::logging::crashdump::read_crashdump;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::Bytes;
+use dreamvm_test_toolchain::output_bounded;
 use erly_symbols::Atom;
 
 fn compile_ex(dir: &Path, name: &str, beam_name: &str, src: &str) -> Vec<u8> {
     let elixir = dreamvm_test_toolchain::ElixirInstallation::discover().expect("discover Elixir");
     let ex_path = dir.join(format!("{name}.ex"));
     std::fs::write(&ex_path, src).expect("write .ex");
-    let st = Command::new(elixir.executable("elixirc").expect("elixirc"))
-        .arg("--ignore-module-conflict")
-        .arg("-o")
-        .arg(dir)
-        .arg(&ex_path)
-        .stdin(Stdio::null())
-        .status()
-        .expect("run elixirc");
-    assert!(st.success(), "elixirc failed for {name}");
+    let out = output_bounded(
+        Command::new(elixir.executable("elixirc").expect("elixirc"))
+            .arg("--ignore-module-conflict")
+            .arg("-o")
+            .arg(dir)
+            .arg(&ex_path),
+        Duration::from_secs(30),
+    );
+    assert!(
+        out.status.success(),
+        "elixirc failed for {name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(dir.join(format!("{beam_name}.beam"))).expect("read elixir .beam")
 }
 
 fn pinned_gleam() -> std::path::PathBuf {
-    let out = Command::new("mise")
-        .args(["which", "gleam"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("mise which gleam");
-    assert!(out.status.success(), "mise which gleam failed");
+    let out = output_bounded(
+        Command::new("mise").args(["which", "gleam"]),
+        Duration::from_secs(10),
+    );
+    assert!(
+        out.status.success(),
+        "mise which gleam failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
 }
 
@@ -56,13 +64,15 @@ fn compile_gleam(dir: &Path, mod_name: &str, src: &str) -> Vec<u8> {
     )
     .expect("write gleam.toml");
     std::fs::write(src_dir.join(format!("{mod_name}.gleam")), src).expect("write .gleam");
-    let st = Command::new(pinned_gleam())
-        .arg("build")
-        .current_dir(&proj)
-        .stdin(Stdio::null())
-        .status()
-        .expect("run gleam build");
-    assert!(st.success(), "gleam build failed for {mod_name}");
+    let out = output_bounded(
+        Command::new(pinned_gleam()).arg("build").current_dir(&proj),
+        Duration::from_secs(60),
+    );
+    assert!(
+        out.status.success(),
+        "gleam build failed for {mod_name}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let beam_path = proj
         .join("build")
         .join("dev")
@@ -266,14 +276,18 @@ end
 
     let erl_path = tmp.path().join("dbg2_probe.erl");
     std::fs::write(&erl_path, PROBE_ERL).expect("write erl");
-    let erlc_st = Command::new(otp.executable("erlc").expect("erlc"))
-        .arg("-o")
-        .arg(tmp.path())
-        .arg(&erl_path)
-        .stdin(Stdio::null())
-        .status()
-        .expect("run erlc");
-    assert!(erlc_st.success(), "erlc failed");
+    let erl_out = output_bounded(
+        Command::new(otp.executable("erlc").expect("erlc"))
+            .arg("-o")
+            .arg(tmp.path())
+            .arg(&erl_path),
+        Duration::from_secs(30),
+    );
+    assert!(
+        erl_out.status.success(),
+        "erlc compiling dbg2_probe failed: {}",
+        String::from_utf8_lossy(&erl_out.stderr)
+    );
     let erl_beam = std::fs::read(tmp.path().join("dbg2_probe.beam")).expect("read erl beam");
 
     let vm = Vm::start(

@@ -1,7 +1,8 @@
 //! End-to-end Wave C `Batch DBG-2` (Part 2) integration suite for First-Class Captured Rust Funs:
-//! - `HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN` (`0` `.beam` wrappers, full `0..=255` arity).
+//! - `HDR_CLOSURE` `CLOSURE_FLAG_NATIVE_FUN` (wrapper-free native closures; this suite
+//!   exercises arity 1 and the 255-argument boundary).
 //! - All 5 constructors (`node.fun` / `cx.fun`, `node.fun_async` same-pid `ActivationStack`
-//!   reentry with Tokio `.await` + `cx.apply_caught` preserving `self()`/`pdict`/JIT eligibility,
+//!   reentry with Tokio `.await` + `cx.apply_caught` preserving `self()`/`pdict`,
 //!   `node.fun_mut` with `callback_busy` while running + `callback_poisoned` on panic,
 //!   `node.fun_once` with pre-consume `badarity`/`badarg` + `callback_consumed`, and
 //!   `node.with_callback_scope` with borrowed `'scope` captures + `callback_closed` after exit).
@@ -13,27 +14,28 @@
 #![cfg(feature = "beam-std")]
 
 use std::cell::Cell;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{CallbackCtx, CallbackError, Fun, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::{Bytes, OwnedTerm};
+use dreamvm_test_toolchain::output_bounded;
 use erly_symbols::Atom;
 
 const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
 -export([
     map_with_fun/2,
-    inspect_fun_reflection_and_eq/2,
+    inspect_fun_reflection_and_eq/3,
     call_arity_255/1,
     call_async_with_pdict/2,
     double_it/1,
     test_fun_mut_recursion_and_poison/2,
     test_fun_mut_close_precedence/3,
     test_fun_once_semantics/1,
-    stash_in_ets_and_call/1,
-    call_stashed_ets/0,
+    stash_in_persistent_term_and_call/1,
+    call_stashed_persistent_term/0,
     verify_young_roots_across_large_sync_return/1,
     call_scoped_f1/2,
     call_scoped_f2/2,
@@ -46,17 +48,18 @@ const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
 map_with_fun(F, List) ->
     lists:map(F, List).
 
-inspect_fun_reflection_and_eq(F1, F2) ->
+inspect_fun_reflection_and_eq(F1, F1Clone, F2) ->
     true = is_function(F1),
     true = is_function(F1, 1),
     false = is_function(F1, 2),
     {type, local} = erlang:fun_info(F1, type),
     {module, dreamvm_native_fun} = erlang:fun_info(F1, module),
     {arity, 1} = erlang:fun_info(F1, arity),
-    CloneEq = (F1 =:= F1),
+    %% A second encoding of the same Rust closure must compare identical.
+    true = (F1 =:= F1Clone),
     DistinctNeq = (F1 =/= F2),
     OrdConsistent = ((F1 < F2) xor (F2 < F1)),
-    true = CloneEq andalso DistinctNeq andalso OrdConsistent,
+    true = DistinctNeq andalso OrdConsistent,
     ok.
 
 call_arity_255(F255) ->
@@ -115,11 +118,11 @@ test_fun_once_semantics(OnceFun) ->
     ok = Consumed,
     ok.
 
-stash_in_ets_and_call(ScopedFun) ->
+stash_in_persistent_term_and_call(ScopedFun) ->
     ok = persistent_term:put(scoped_fun_stashed, ScopedFun),
     ScopedFun(7).
 
-call_stashed_ets() ->
+call_stashed_persistent_term() ->
     F = persistent_term:get(scoped_fun_stashed),
     _ = persistent_term:erase(scoped_fun_stashed),
     true = is_function(F, 1),
@@ -135,17 +138,16 @@ verify_young_roots_across_large_sync_return(BigFun) ->
     erlang:put(pdict_young_key, {live_pdict_root, lists:seq(1, 12)}),
     self() ! {unread_mail_young, lists:seq(100, 115)},
     BigList = BigFun(1024),
-    1024 = length(BigList),
-    1 = hd(BigList),
+    BigList = lists:seq(1, 1024),
     {live_y_root, [10, 20, 30], YStackYoung} = YTuple,
     {live_pdict_root, PdictSeq} = erlang:get(pdict_young_key),
-    78 = lists:sum(PdictSeq),
-    MailSum = receive
-        {unread_mail_young, MSeq} -> lists:sum(MSeq)
+    PdictSeq = lists:seq(1, 12),
+    MailSeq = receive
+        {unread_mail_young, MSeq} -> MSeq
     after 1000 ->
         missing_mailbox_young_term
     end,
-    1720 = MailSum,
+    MailSeq = lists:seq(100, 115),
     ok.
 
 call_scoped_f1(F1, X) ->
@@ -220,14 +222,18 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let erl_path = tmp.path().join("fun_probe.erl");
     std::fs::write(&erl_path, FUN_PROBE_ERL).expect("write fun_probe.erl");
-    let st = Command::new(otp.executable("erlc").expect("erlc"))
-        .arg("-o")
-        .arg(tmp.path())
-        .arg(&erl_path)
-        .stdin(Stdio::null())
-        .status()
-        .expect("erlc");
-    assert!(st.success(), "erlc failed");
+    let erl_out = output_bounded(
+        Command::new(otp.executable("erlc").expect("erlc"))
+            .arg("-o")
+            .arg(tmp.path())
+            .arg(&erl_path),
+        Duration::from_secs(10),
+    );
+    assert!(
+        erl_out.status.success(),
+        "erlc compiling fun_probe failed: {}",
+        String::from_utf8_lossy(&erl_out.stderr)
+    );
     let probe_beam = std::fs::read(tmp.path().join("fun_probe.beam")).expect("read beam");
 
     let vm = Vm::start(
@@ -280,7 +286,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         .eval(
             "fun_probe",
             "inspect_fun_reflection_and_eq",
-            vec![add7.clone(), add7_other],
+            vec![add7.clone(), add7.clone(), add7_other],
             timeout,
         )
         .await
@@ -288,19 +294,18 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     assert_eq!(refl_ok.as_str(), "ok");
 
     // Full 255-argument native closure (`0` `.beam` wrappers, no `254` free-var ceiling!):
-    let sum255 = node
+    let echo255 = node
         .fun_arity(255, |args: Vec<OwnedTerm>| {
-            assert_eq!(args.len(), 255);
             args.iter()
                 .map(|t| t.as_i64().expect("int arg"))
-                .sum::<i64>()
+                .collect::<Vec<i64>>()
         })
         .expect("fun_arity(255)");
-    let total_255: i64 = node
-        .eval("fun_probe", "call_arity_255", vec![sum255], timeout)
+    let echoed_255: Vec<i64> = node
+        .eval("fun_probe", "call_arity_255", vec![echo255], timeout)
         .await
         .expect("call_arity_255");
-    assert_eq!(total_255, (255 * 256) / 2);
+    assert_eq!(echoed_255, (1..=255).collect::<Vec<i64>>());
 
     // 2. Mode 2 (`node.fun_async`): Tokio `.await` + same-pid `cx.apply_caught` preserving `self()` & `pdict`!
     let async_fun = node
@@ -458,7 +463,7 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     assert_eq!(once_ok.as_str(), "ok");
 
     // 5. Mode 5 (`node.with_callback_scope`): borrows local `'scope` data with `#![forbid(unsafe_code)]`;
-    //    escaped ETS copy raises `error:callback_closed` after scope exits!
+    //    an escaped persistent_term copy raises `error:callback_closed` after scope exits!
     let node_for_scope = node.clone();
     let scoped_val = tokio::task::spawn_blocking(move || {
         let stack_local = vec![10_i64, 20, 30];
@@ -468,8 +473,13 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
                 .fun(move |(x,): (i64,)| borrowed_ref.iter().sum::<i64>() + x)
                 .expect("scope.fun");
             node_for_scope
-                .eval_blocking("fun_probe", "stash_in_ets_and_call", &[sf], timeout)
-                .expect("stash_in_ets_and_call")
+                .eval_blocking(
+                    "fun_probe",
+                    "stash_in_persistent_term_and_call",
+                    &[sf],
+                    timeout,
+                )
+                .expect("stash_in_persistent_term_and_call")
         })
     })
     .await
@@ -505,9 +515,14 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
     .expect("join close scope task");
 
     let (caught_tag, caught_cls, caught_rsn): (Atom, Atom, Atom) = node
-        .eval("fun_probe", "call_stashed_ets", Vec::<i64>::new(), timeout)
+        .eval(
+            "fun_probe",
+            "call_stashed_persistent_term",
+            Vec::<i64>::new(),
+            timeout,
+        )
         .await
-        .expect("call_stashed_ets");
+        .expect("call_stashed_persistent_term");
     assert_eq!(caught_tag.as_str(), "caught");
     assert_eq!(caught_cls.as_str(), "error");
     assert_eq!(caught_rsn.as_str(), "callback_closed");
@@ -538,20 +553,28 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
 
     // Once Rust `Fun` + ephemeral `eval` process drop, finalizer drain drops `DropCounter`
     // and decoding `wire_bytes` later on the SAME VM raises `error:callback_closed` (no immortal leak!):
+    let mut gc_succeeded = false;
     for _ in 0..20 {
         if drops.load(Ordering::SeqCst) >= 1 {
             break;
         }
-        let _: bool = node
-            .eval("erlang", "garbage_collect", Vec::<i64>::new(), timeout)
+        if let Ok(true) = node
+            .eval::<_, bool>("erlang", "garbage_collect", Vec::<i64>::new(), timeout)
             .await
-            .unwrap_or(true);
+        {
+            gc_succeeded = true;
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
         drops.load(Ordering::SeqCst),
         1,
-        "expected NativeCallable destructor to run"
+        "expected NativeCallable destructor to run (garbage_collect{})",
+        if gc_succeeded {
+            " ran"
+        } else {
+            " never succeeded"
+        }
     );
 
     let (t2b_tag, t2b_cls, t2b_rsn): (Atom, Atom, Atom) = node
@@ -568,7 +591,9 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         ("caught", "error", "callback_closed")
     );
 
-    // Cross-node / foreign-VM decode of non-local `term_to_binary(Fun)` raises `error:callback_unavailable`!
+    // Foreign-VM ETF decode of non-local `term_to_binary(Fun)` bytes — no
+    // distribution transport between the two VMs — raises
+    // `error:callback_unavailable`!
     let live_foreign_fun: Fun<(i64,), i64> = node.fun(|(x,): (i64,)| x + 1).expect("foreign fun");
     let non_local_bin: Bytes = node
         .eval(
