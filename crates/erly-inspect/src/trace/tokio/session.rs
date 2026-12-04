@@ -143,11 +143,20 @@ impl TraceReader {
             return Ok(message);
         }
 
+        // The channel is closed: the reader task has dropped its sender.
+        // Join the task in place. The handle stays owned by `self` across
+        // cancellation, so a dropped await cannot lose the sole join
+        // handle (a taken-and-dropped `JoinHandle` detaches the worker
+        // and would panic the next call on the emptied field). The
+        // handle is `Unpin`, so it is polled through a pinned mutable
+        // reference; a completed handle keeps returning its stored
+        // result, keeping the abnormal-close outcome stable across
+        // repeated calls.
         let task = self
             .task
-            .take()
+            .as_mut()
             .expect("trace reader task is only awaited after its channel closes");
-        match task.await {
+        match std::future::poll_fn(|cx| std::pin::Pin::new(&mut *task).poll(cx)).await {
             Ok(()) => Err(TraceTokioClientError::TraceStream(TracerError::Io(
                 std::io::Error::other("trace reader exited without a terminal message"),
             ))),
@@ -316,6 +325,17 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
                 reason: Box::new(reason),
             });
         }
+        // The spec-fun reply must be a fun term (`dbg:trace_port/2`'s
+        // documented result is `fun(() -> port())`). Anything else would
+        // be forwarded as the fun argument to `dbg:tracer/2` below and
+        // surface as a confusing `dbg:tracer` failure, so classify it
+        // against the call that produced it.
+        if !is_fun(&port_fun) {
+            return Err(TraceTokioClientError::UnexpectedReply {
+                call: "dbg:trace_port",
+                term: Box::new(port_fun),
+            });
+        }
 
         // Step 2: install the tracer using the spec fun. A successful
         // install acknowledges the dbg server pid that now owns our
@@ -355,25 +375,39 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         };
 
         // Steps 3-5: run after the tracer is installed. Any error triggers
-        // a best-effort cleanup before propagating.
+        // a best-effort cleanup before propagating. The guard keeps that
+        // cleanup ownership across cancellation: a caller that drops the
+        // setup future during this window cannot reach the explicit
+        // rollback branch below, so the guard's `Drop` queues the same
+        // best-effort destroy cast the session destructor uses.
+        let mut cleanup_guard = TraceSetupGuard {
+            client: &self.inner,
+            dbg_server: Some(dbg_server.clone()),
+        };
         let setup_result = self.setup_after_tracer(recipe_cfg).await;
         match setup_result {
-            Ok(tracer_client) => Ok(TraceTokioSession {
-                client: &self.inner,
-                tracer: Some(tracer_client),
-                reader: None,
-                dbg_server,
-                limits: recipe::LimitTracker::new(recipe_cfg.limits),
-                stopped: false,
-                stop_reason: StopReason::UserStop,
-                cleanup_done: false,
-            }),
+            Ok(tracer_client) => {
+                // The session owns cleanup from here on.
+                cleanup_guard.disarm();
+                Ok(TraceTokioSession {
+                    client: &self.inner,
+                    tracer: Some(tracer_client),
+                    reader: None,
+                    dbg_server,
+                    limits: recipe::LimitTracker::new(recipe_cfg.limits),
+                    stopped: false,
+                    stop_reason: StopReason::UserStop,
+                    cleanup_done: false,
+                })
+            }
             Err(setup_err) => {
-                // Best-effort cleanup; discard result.
+                // Best-effort awaited cleanup; the guard stays armed so a
+                // cancellation during this await still queues the cast.
                 let _ = self
                     .inner
                     .run_rpc(recipe::encode_session_destroy_call(&dbg_server))
                     .await;
+                cleanup_guard.disarm();
                 Err(setup_err)
             }
         }
@@ -381,7 +415,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 
     /// Steps 3-5 of trace setup, after the remote tracer is running.
     async fn setup_after_tracer(
-        &mut self,
+        &self,
         recipe_cfg: &Recipe,
     ) -> Result<TracerClient<TraceStream>, TraceTokioClientError> {
         // Step 3: ask for the listen port.
@@ -417,6 +451,37 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
         // Step 5: connect to the tracer port.
         let host = self.peer_info.name.host();
         connect_tracer_port(host, listen_port, recipe_cfg.limits.read_timeout).await
+    }
+}
+
+/// Cleanup owner for the window between the remote tracer
+/// acknowledgement and [`TraceTokioSession`] construction.
+///
+/// `TraceTokioClient::trace` awaits several RPCs and a TCP connect after
+/// the peer has published the tracer. If the caller cancels the setup
+/// future during that window, no session exists to run
+/// `dbg:session_destroy`, so the guard's `Drop` queues the same
+/// best-effort destroy cast the session destructor uses. Disarm exactly
+/// once when ownership transfers to the session or the awaited rollback
+/// has completed.
+struct TraceSetupGuard<'a, A: AsyncAdapter + Send + 'static> {
+    client: &'a AsyncClient<A, TraceTokioClientError>,
+    dbg_server: Option<Pid>,
+}
+
+impl<A: AsyncAdapter + Send + 'static> TraceSetupGuard<'_, A> {
+    fn disarm(&mut self) {
+        self.dbg_server = None;
+    }
+}
+
+impl<A: AsyncAdapter + Send + 'static> Drop for TraceSetupGuard<'_, A> {
+    fn drop(&mut self) {
+        if let Some(dbg_server) = self.dbg_server.take() {
+            let _ = self
+                .client
+                .try_rpc_cast(recipe::encode_session_destroy_call(&dbg_server));
+        }
     }
 }
 
@@ -724,8 +789,14 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceTokioClientError> {
     match reply {
         Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
             match &elements[1] {
-                Term::SmallInteger(n) => Ok(*n as u16),
-                Term::Integer(n) if (0..=u16::MAX as i32).contains(n) => Ok(*n as u16),
+                // The `get_listen_port` reply is the port the trace-ip
+                // driver's listen socket already resolved (the driver
+                // replaces an ephemeral allocation request of 0 with the
+                // assigned port before reporting it), so zero is not a
+                // usable success value. Reject it at the parse boundary
+                // instead of failing later on a connect to port 0.
+                Term::SmallInteger(n) if *n > 0 => Ok(*n as u16),
+                Term::Integer(n) if (1..=u16::MAX as i32).contains(n) => Ok(*n as u16),
                 _ => Err(TraceTokioClientError::UnexpectedReply {
                     call: "dbg:trace_port_control",
                     term: Box::new(reply.clone()),
@@ -798,6 +869,12 @@ fn atom_eq(t: &Term, name: &str) -> bool {
 
 fn is_pid(t: &Term) -> bool {
     matches!(t, Term::Pid(_))
+}
+
+/// Whether `t` is a fun term (`EXPORT_EXT` external fun or `NEW_FUN_EXT`
+/// compiled closure), the documented shape of `dbg:trace_port/2`'s result.
+fn is_fun(t: &Term) -> bool {
+    matches!(t, Term::Export(_) | Term::NewFun(_))
 }
 
 #[cfg(test)]
@@ -1551,5 +1628,163 @@ mod tests {
             "expected the truncated-frame error, got {error:?}"
         );
         assert_eq!(message.stop_reason, Some(StopReason::Error));
+    }
+
+    #[tokio::test]
+    async fn cancelled_join_keeps_the_reader_handle_for_the_next_call() {
+        // Closed channel + a worker that is still running: exactly the
+        // abnormal-close window where the sole join handle must survive a
+        // cancelled await.
+        let (_sender, messages) = tokio::sync::mpsc::channel::<TraceReadMessage>(1);
+        drop(_sender);
+        let task = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut reader = TraceReader {
+            messages,
+            task: Some(task),
+        };
+
+        // The channel is already closed but the worker has not finished;
+        // a short timeout cancels the pending join. The handle must stay
+        // in the reader rather than detach with the dropped future.
+        let first = tokio::time::timeout(Duration::from_millis(30), reader.next_message()).await;
+        assert!(
+            first.is_err(),
+            "join should stay pending while the worker runs"
+        );
+
+        // The next call rejoins the same handle and surfaces the worker's
+        // outcome instead of panicking on an emptied field.
+        let second = reader.next_message().await;
+        assert!(
+            second.is_err(),
+            "abnormal close without a terminal message must surface an error"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_setup_after_tracer_ack_queues_cleanup_cast() {
+        use crate::deps::erly_erldist::DistMessage;
+        use dreamvm_test_support::otp_harness::mock::{mock_rpc, ok_reply};
+        use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
+
+        let pid = mock_dbg_server_pid();
+        let replies = vec![
+            // Step 1: dbg:trace_port -> fun-shaped placeholder.
+            Term::Export(erly_etf::Export {
+                module: Atom::known("dbg"),
+                function: Atom::known("trace_port_ip"),
+                arity: 0,
+            }),
+            // Step 2: dbg:tracer -> {ok, DbgServer}.
+            ok_reply(Term::Pid(pid)),
+            // Step 3: dbg:trace_port_control reply withheld, so setup stays
+            // pending after the tracer was acknowledged.
+        ];
+        let (adapter, sent) = MockAsyncAdapter::new(replies);
+        let mut client = TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe = crate::trace::blocking::Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+
+        let pending = tokio::time::timeout(Duration::from_millis(100), client.trace(&recipe)).await;
+        assert!(
+            pending.is_err(),
+            "setup should stay pending on the withheld port-control reply"
+        );
+        // End the (never-materialised) session borrow before shutdown.
+        drop(pending);
+
+        // Dropping the setup future must have queued the best-effort
+        // destroy cast; the driver sends it before a clean shutdown.
+        let shutdown = client.close().await;
+        assert!(
+            shutdown.clean,
+            "driver should process the queued cleanup cast before exit"
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            4,
+            "expected 3 setup RPCs + the cancellation cleanup cast, got {sent:?}"
+        );
+        let DistMessage::RegSend {
+            to_name, message, ..
+        } = &sent[3]
+        else {
+            panic!(
+                "expected RegSend for the cancellation cast, got {:?}",
+                sent[3]
+            );
+        };
+        assert_eq!(to_name.as_str(), "rex");
+        let Term::Tuple(envelope) = message else {
+            panic!("expected gen cast envelope, got {message:?}");
+        };
+        assert!(matches!(&envelope[0], Term::Atom(tag) if tag.as_str() == "$gen_cast"));
+        let Term::Tuple(request) = &envelope[1] else {
+            panic!("expected rex cast request, got {:?}", envelope[1]);
+        };
+        assert!(
+            matches!(&request[2], Term::Atom(function) if function.as_str() == "session_destroy"),
+            "cancellation must queue dbg:session_destroy, got {request:?}"
+        );
+    }
+
+    #[test]
+    fn parse_listen_port_reply_rejects_zero() {
+        for zero in [Term::SmallInteger(0), Term::Integer(0)] {
+            let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), zero]);
+            let err = parse_listen_port_reply(&reply).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TraceTokioClientError::UnexpectedReply {
+                        call: "dbg:trace_port_control",
+                        ..
+                    }
+                ),
+                "expected UnexpectedReply for a zero listen port, got {err:?}"
+            );
+        }
+        assert_eq!(
+            parse_listen_port_reply(&Term::Tuple(vec![
+                Term::Atom(Atom::known("ok")),
+                Term::Integer(1)
+            ]))
+            .unwrap(),
+            1,
+            "the smallest usable port stays accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_port_spec_reply_must_be_a_fun() {
+        use dreamvm_test_support::otp_harness::mock::{atom_term, mock_rpc};
+        use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
+
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![atom_term("not_a_fun")]);
+        let mut live = TraceTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe = crate::trace::blocking::Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+        let err = live.trace(&recipe).await.err().expect("expected error");
+        assert!(
+            matches!(
+                err,
+                TraceTokioClientError::UnexpectedReply {
+                    call: "dbg:trace_port",
+                    ..
+                }
+            ),
+            "expected UnexpectedReply for a non-fun trace_port reply, got {err:?}"
+        );
     }
 }

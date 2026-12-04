@@ -15,6 +15,17 @@ fn mock_pid() -> Term {
     Term::Pid(Pid::new(Atom::known("target@127.0.0.1"), 1, 0, 1))
 }
 
+/// Fun-shaped placeholder for the `dbg:trace_port/2` spec-fun reply. The
+/// session's setup gate rejects a non-fun reply before step 2, so fixtures
+/// that drive `trace()` past step 1 need this shape.
+fn port_fun_placeholder() -> Term {
+    Term::Export(erly_etf::Export {
+        module: Atom::known("dbg"),
+        function: Atom::known("trace_port_ip"),
+        arity: 0,
+    })
+}
+
 fn build_with_replies(
     replies: Vec<Term>,
 ) -> (
@@ -56,8 +67,8 @@ fn extract_mf(msg: &erly_dist::DistMessage) -> (String, String) {
 #[test]
 fn recv_flag_installs_receive_match_spec() {
     let (mut live, sent) = build_with_replies(vec![
-        // step 1: dbg:trace_port/2 -> a plausible port-fun placeholder
-        atom_term("port_fun"),
+        // step 1: dbg:trace_port/2 -> a fun-shaped port-fun placeholder
+        port_fun_placeholder(),
         // step 2: dbg:tracer/2 -> {ok, Pid}
         Term::Tuple(vec![atom_term("ok"), mock_pid()]),
         // step 3: dbg:trace_port_control/2 -> {ok, Port}
@@ -111,11 +122,14 @@ fn recv_flag_installs_receive_match_spec() {
 #[test]
 fn no_recv_flag_skips_receive_match_spec() {
     let (mut live, sent) = build_with_replies(vec![
-        // step 1: dbg:trace_port/2 -> a plausible port-fun placeholder
-        atom_term("port_fun"),
+        // step 1: dbg:trace_port/2 -> a fun-shaped port-fun placeholder
+        port_fun_placeholder(),
         // step 2: dbg:tracer/2 -> {ok, Pid}
         Term::Tuple(vec![atom_term("ok"), mock_pid()]),
-        // step 3: dbg:trace_port_control/2 -> {badrpc, nodedown} (fail here)
+        // step 3: dbg:trace_port_control/2 -> {ok, Port}
+        Term::Tuple(vec![atom_term("ok"), Term::Integer(9999)]),
+        // step 4b: dbg:p -> {badrpc, nodedown} (fail here, after the
+        // recv=false decision skipped the 4a match-spec install)
         badrpc(atom_term("nodedown")),
     ]);
 
@@ -130,26 +144,32 @@ fn no_recv_flag_skips_receive_match_spec() {
     assert!(
         matches!(
             err,
-            erly_inspect::trace::blocking::TraceClientError::BadRpc {
-                call: "dbg:trace_port_control",
-                ..
-            }
+            erly_inspect::trace::blocking::TraceClientError::BadRpc { call: "dbg:p", .. }
         ),
-        "expected BadRpc for dbg:trace_port_control, got {err:?}"
+        "expected BadRpc for dbg:p, got {err:?}"
     );
 
     let messages = sent.lock().unwrap();
-    // 4 envelopes: trace_port, tracer, trace_port_control (fails here),
+    // 5 envelopes: trace_port, tracer, trace_port_control, p (fails here),
     // plus a best-effort dbg:session_destroy cleanup issued on error.
     assert_eq!(
         messages.len(),
-        4,
-        "recv=false: 4 envelopes (trace_port, tracer, trace_port_control, \
+        5,
+        "recv=false: 5 envelopes (trace_port, tracer, trace_port_control, p, \
          session_destroy cleanup), got {}",
         messages.len()
     );
 
-    // Confirm none of the four RPCs is the receive match-spec install.
+    // The failure fired at the first post-decision envelope: the only RPC
+    // between the listen-port query and the cleanup is the process-flag
+    // install, proving the recv=false decision skipped 4a entirely.
+    let (m, f) = extract_mf(&messages[3]);
+    assert_eq!(
+        (m.as_str(), f.as_str()),
+        ("dbg", "p"),
+        "the 4th RPC must be the dbg:p process-flag install, got ({m}, {f})"
+    );
+    // Confirm none of the five RPCs is the receive match-spec install.
     for (i, msg) in messages.iter().enumerate() {
         let (m, f) = extract_mf(msg);
         assert_ne!(

@@ -52,10 +52,10 @@ impl TraceClient<DistConnection> {
         cookie: &str,
         options: &ConnectOptions,
     ) -> Result<Self, TraceClientError> {
+        let lc = LocalCaller::try_from(local).map_err(TraceClientError::ZeroCreation)?;
         let conn = crate::deps::erly_erldist_blocking::connect(local, peer, cookie, options)
             .map_err(TraceClientError::Connect)?;
         let peer_info = conn.peer().clone();
-        let lc = LocalCaller::try_from(local).map_err(TraceClientError::ZeroCreation)?;
         let rpc = Rpc::new(lc, false);
         Ok(Self {
             adapter: conn,
@@ -211,6 +211,17 @@ impl<A: Adapter> TraceClient<A> {
             return Err(TraceClientError::BadRpc {
                 call: "dbg:trace_port",
                 reason: Box::new(reason),
+            });
+        }
+        // The spec-fun reply must be a fun term (`dbg:trace_port/2`'s
+        // documented result is `fun(() -> port())`). Anything else would
+        // be forwarded as the fun argument to `dbg:tracer/2` below and
+        // surface as a confusing `dbg:tracer` failure, so classify it
+        // against the call that produced it.
+        if !is_fun(&port_fun) {
+            return Err(TraceClientError::UnexpectedReply {
+                call: "dbg:trace_port",
+                term: Box::new(port_fun),
             });
         }
 
@@ -806,8 +817,14 @@ fn parse_listen_port_reply(reply: &Term) -> Result<u16, TraceClientError> {
     match reply {
         Term::Tuple(elements) if elements.len() == 2 && atom_eq(&elements[0], "ok") => {
             match &elements[1] {
-                Term::SmallInteger(n) => Ok(*n as u16),
-                Term::Integer(n) if (0..=u16::MAX as i32).contains(n) => Ok(*n as u16),
+                // The `get_listen_port` reply is the port the trace-ip
+                // driver's listen socket already resolved (the driver
+                // replaces an ephemeral allocation request of 0 with the
+                // assigned port before reporting it), so zero is not a
+                // usable success value. Reject it at the parse boundary
+                // instead of failing later on a connect to port 0.
+                Term::SmallInteger(n) if *n > 0 => Ok(*n as u16),
+                Term::Integer(n) if (1..=u16::MAX as i32).contains(n) => Ok(*n as u16),
                 _ => Err(TraceClientError::UnexpectedReply {
                     call: "dbg:trace_port_control",
                     term: Box::new(reply.clone()),
@@ -887,6 +904,12 @@ fn atom_eq(t: &Term, name: &str) -> bool {
 
 fn is_pid(t: &Term) -> bool {
     matches!(t, Term::Pid(_))
+}
+
+/// Whether `t` is a fun term (`EXPORT_EXT` external fun or `NEW_FUN_EXT`
+/// compiled closure), the documented shape of `dbg:trace_port/2`'s result.
+fn is_fun(t: &Term) -> bool {
+    matches!(t, Term::Export(_) | Term::NewFun(_))
 }
 
 #[cfg(test)]
@@ -1537,6 +1560,121 @@ mod tests {
                 } if **term == payload
             ),
             "expected UnexpectedReply for an improper match list, got {err:?}"
+        );
+    }
+
+    // --- validate-before-transport connect ordering ---
+
+    #[test]
+    fn connect_rejects_zero_creation_before_any_network_io() {
+        use crate::deps::erly_erldist_blocking::ConnectOptions;
+        use crate::trace::blocking::{HandshakeIdentity, HandshakeRole};
+
+        let local = HandshakeIdentity::new(
+            NodeName::parse("erly@127.0.0.1").expect("valid node name"),
+            0,
+            HandshakeRole::Initiator,
+            crate::deps::erly_erldist::DFlags::default(),
+        );
+        let peer = NodeName::parse("peer@127.0.0.1").expect("valid peer name");
+        let err = TraceClient::connect(&local, &peer, "cookie", &ConnectOptions::default())
+            .err()
+            .expect("zero creation must be rejected");
+        assert!(
+            matches!(err, TraceClientError::ZeroCreation(_)),
+            "expected ZeroCreation before any transport work, got {err:?}"
+        );
+    }
+
+    // --- trace_port spec-fun reply shape ---
+
+    #[test]
+    fn trace_port_spec_reply_must_be_a_fun() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let (adapter, _sent) = MockAdapter::new(vec![Term::Atom(Atom::known("not_a_fun"))]);
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe = Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+        let err = live.trace(&recipe).err().expect("expected error");
+        assert!(
+            matches!(
+                err,
+                TraceClientError::UnexpectedReply {
+                    call: "dbg:trace_port",
+                    ..
+                }
+            ),
+            "expected UnexpectedReply for a non-fun trace_port reply, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trace_port_spec_reply_fun_shape_is_accepted() {
+        use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        // The fun placeholder gets the client to step 2; the tracer reply
+        // is a plain atom so the run fails there with a *tracer* error,
+        // proving the spec-fun gate did not fire first.
+        let port_fun = Term::Export(erly_etf::Export {
+            module: Atom::known("dbg"),
+            function: Atom::known("trace_port_ip"),
+            arity: 0,
+        });
+        let (adapter, _sent) = MockAdapter::new(vec![port_fun, Term::Atom(Atom::known("refused"))]);
+        let mut live = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let recipe = Recipe {
+            patterns: vec![],
+            processes: crate::trace::blocking::ProcessSelector::All,
+            flags: crate::trace::blocking::ProcessFlags::default(),
+            limits: crate::trace::blocking::Limits::default(),
+        };
+        let err = live.trace(&recipe).err().expect("expected error");
+        assert!(
+            matches!(
+                err,
+                TraceClientError::UnexpectedReply {
+                    call: "dbg:tracer",
+                    ..
+                }
+            ),
+            "expected the failure to surface at dbg:tracer, got {err:?}"
+        );
+    }
+
+    // --- listen-port bounds ---
+
+    #[test]
+    fn parse_listen_port_reply_rejects_zero() {
+        // The trace-ip driver resolves an ephemeral allocation before
+        // reporting, so a success reply of zero is a protocol violation,
+        // not a usable destination.
+        for zero in [Term::SmallInteger(0), Term::Integer(0)] {
+            let reply = Term::Tuple(vec![Term::Atom(Atom::known("ok")), zero]);
+            let err = parse_listen_port_reply(&reply).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TraceClientError::UnexpectedReply {
+                        call: "dbg:trace_port_control",
+                        ..
+                    }
+                ),
+                "expected UnexpectedReply for a zero listen port, got {err:?}"
+            );
+        }
+        assert_eq!(
+            parse_listen_port_reply(&Term::Tuple(vec![
+                Term::Atom(Atom::known("ok")),
+                Term::Integer(1)
+            ]))
+            .unwrap(),
+            1,
+            "the smallest usable port stays accepted"
         );
     }
 }

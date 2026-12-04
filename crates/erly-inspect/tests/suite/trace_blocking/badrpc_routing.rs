@@ -9,6 +9,17 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
+/// Fun-shaped placeholder for the `dbg:trace_port/2` spec-fun reply. The
+/// session's setup gate rejects a non-fun reply before step 2, so fixtures
+/// that drive `trace()` past step 1 need this shape.
+fn port_fun_placeholder() -> Term {
+    Term::Export(erly_etf::Export {
+        module: Atom::known("dbg"),
+        function: Atom::known("trace_port_ip"),
+        arity: 0,
+    })
+}
+
 fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
@@ -53,12 +64,11 @@ fn trace_port_badrpc_surfaces_as_dbg_trace_port_not_dbg_tracer() {
 /// guard is not disturbed by the new step-1 guard.
 #[test]
 fn tracer_badrpc_surfaces_as_dbg_tracer() {
-    // A plausible (non-badrpc) step-1 reply: a fun-like atom placeholder.
+    // A plausible (non-badrpc) step-1 reply: a fun-shaped placeholder.
     // MockAdapter delivers replies in order; the second is for step 2.
-    let port_fun_placeholder = atom_term("some_port_fun");
     let mut live = build_with_replies(vec![
-        // step 1 dbg:trace_port/2 -> a non-badrpc term (plausible fun)
-        port_fun_placeholder,
+        // step 1 dbg:trace_port/2 -> a non-badrpc fun term
+        port_fun_placeholder(),
         // step 2 dbg:tracer/2 -> {badrpc, nodedown}
         badrpc(atom_term("nodedown")),
     ]);

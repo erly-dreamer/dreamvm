@@ -10,6 +10,17 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
 }
 
+/// Fun-shaped placeholder for the `dbg:trace_port/2` spec-fun reply. The
+/// session's setup gate rejects a non-fun reply before step 2, so fixtures
+/// that drive `trace()` past step 1 need this shape.
+fn port_fun_placeholder() -> Term {
+    Term::Export(erly_etf::Export {
+        module: Atom::known("dbg"),
+        function: Atom::known("trace_port_ip"),
+        arity: 0,
+    })
+}
+
 fn badrpc(reason: Term) -> Term {
     Term::Tuple(vec![atom_term("badrpc"), reason])
 }
@@ -113,9 +124,8 @@ async fn trace_port_badrpc_surfaces_badrpc() {
 #[tokio::test]
 async fn tracer_refused_surfaces_remote_refused() {
     // trace_port_spec -> port_fun placeholder, tracer -> {error, already_started}
-    let port_fun = atom_term("fun_placeholder");
     let tracer_refused = Term::Tuple(vec![atom_term("error"), atom_term("already_started")]);
-    let mut live = build_live(vec![port_fun, tracer_refused]);
+    let mut live = build_live(vec![port_fun_placeholder(), tracer_refused]);
     let err = trace_err(&mut live, &minimal_recipe()).await;
     assert!(
         matches!(
@@ -131,9 +141,8 @@ async fn tracer_refused_surfaces_remote_refused() {
 
 #[tokio::test]
 async fn tracer_badrpc_surfaces_badrpc() {
-    let port_fun = atom_term("fun_placeholder");
     let tracer_reply = badrpc(atom_term("nodedown"));
-    let mut live = build_live(vec![port_fun, tracer_reply]);
+    let mut live = build_live(vec![port_fun_placeholder(), tracer_reply]);
     let err = trace_err(&mut live, &minimal_recipe()).await;
     assert!(
         matches!(
@@ -149,9 +158,8 @@ async fn tracer_badrpc_surfaces_badrpc() {
 
 #[tokio::test]
 async fn tracer_unexpected_shape_surfaces_unexpected_reply() {
-    let port_fun = atom_term("fun_placeholder");
     let tracer_reply = atom_term("nope");
-    let mut live = build_live(vec![port_fun, tracer_reply]);
+    let mut live = build_live(vec![port_fun_placeholder(), tracer_reply]);
     let err = trace_err(&mut live, &minimal_recipe()).await;
     assert!(
         matches!(
