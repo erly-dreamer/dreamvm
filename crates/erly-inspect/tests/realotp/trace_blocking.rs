@@ -39,9 +39,9 @@ fn try_connect_to_fixture(fixture: &OtpFixture) -> Result<TraceClient, String> {
         },
         |live| match live.probe() {
             Ok(_) => SentinelStep::Ready,
-            Err(TraceClientError::NodeDown { .. })
-            | Err(TraceClientError::RpcTimeout { .. })
-            | Err(TraceClientError::UnexpectedReply { .. }) => SentinelStep::Transient,
+            Err(TraceClientError::NodeDown { .. }) | Err(TraceClientError::RpcTimeout { .. }) => {
+                SentinelStep::Transient
+            }
             Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
         },
     );
@@ -86,9 +86,11 @@ fn wait_for_dbg_clear(fixture: &OtpFixture, budget: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        // Bound connection setup by the remaining observation budget: the
-        // connect path has its own default timeout policy, and one slow
-        // connect must not outlast the budget this poller was given.
+        // Tighten the distribution connect timeout to the remaining budget.
+        // This bounds the TCP connect and handshake, not the EPMD lookup
+        // that precedes them, so a single attempt can still overrun the
+        // budget; the deadline check on every failure path keeps the overall
+        // poller bounded at the budget plus one attempt.
         let mut opts = fixture.connect_options();
         opts.connect_timeout = deadline.saturating_duration_since(Instant::now());
         // Open a fresh connection for each poll -- see doc comment above.

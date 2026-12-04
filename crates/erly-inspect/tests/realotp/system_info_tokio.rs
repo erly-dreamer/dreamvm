@@ -52,10 +52,16 @@ async fn connect_to_fixture(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn system_info_tokio_methods_round_trip_against_real_otp() {
-    let Some(fixture) = crate::shared_default_fixture() else {
-        return;
+    // Dedicated fixture: the backtrace-depth mutation below updates a
+    // node-wide setting, and a stock depth of 8 means a nondefault depth is
+    // a real state change that does not rely on restoration for later tests.
+    let fixture = match dreamvm_test_support::otp_harness::OtpFixture::start(
+        &dreamvm_test_support::otp_harness::OtpNodeSpec::new("sysbacktracetokio"),
+    ) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
     };
-    let client = connect_to_fixture(fixture).await;
+    let client = connect_to_fixture(&fixture).await;
 
     let release = client
         .system_info(SystemInfoKey::OtpRelease)
@@ -138,25 +144,16 @@ async fn system_info_tokio_methods_round_trip_against_real_otp() {
     assert!(info[0].connection_id.is_some());
     assert!(info[0].node_type.is_some());
 
+    // Stock depth on a fresh node is 8 (`erl_init.c`, `error.h`), so 12 is
+    // a real state change on this dedicated fixture; no restore is needed,
+    // the fixture is torn down with the test.
     let previous = client
-        .system_flag(SystemFlag::BacktraceDepth(8))
+        .system_flag(SystemFlag::BacktraceDepth(12))
         .await
         .expect("set backtrace_depth");
-    // Restore before asserting on the captured value so no assertion can
-    // leave the shared fixture node at depth 8. An unexpected previous
-    // variant falls back to the stock initial depth (bif.c updates a
-    // node-wide setting whose documented initial value is 8).
-    let previous_value = match &previous {
-        SystemFlagPrevious::UnsignedInteger(value) => u32::try_from(*value).unwrap_or(8),
-        _ => 8,
-    };
-    client
-        .system_flag(SystemFlag::BacktraceDepth(previous_value))
-        .await
-        .expect("restore backtrace_depth");
     assert!(
-        matches!(previous, SystemFlagPrevious::UnsignedInteger(_)),
-        "expected UnsignedInteger previous value for BacktraceDepth, got {previous:?}"
+        matches!(previous, SystemFlagPrevious::UnsignedInteger(8)),
+        "expected stock previous depth 8 for BacktraceDepth, got {previous:?}"
     );
     assert!(client.schedulers_online().await.expect("schedulers_online") >= 1);
 

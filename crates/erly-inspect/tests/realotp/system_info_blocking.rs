@@ -26,13 +26,19 @@ fn connect_to_fixture(fixture: &OtpFixture) -> SystemInfoClient {
 }
 
 /// Connect, exercise every public method per the DoD.
+///
+/// The backtrace-depth mutation check runs on this test's own fixture:
+/// `system_flag(BacktraceDepth, _)` updates a node-wide setting, and the
+/// stock depth is 8, so a nondefault depth exercises a real state change
+/// without relying on restoration for later tests.
 #[test]
 fn system_info_blocking_against_real_otp() {
-    let Some(fixture) = crate::shared_default_fixture() else {
-        return; // toolchain not available; skip gracefully.
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("sysbacktrace")) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
     };
 
-    let mut live = connect_to_fixture(fixture);
+    let mut live = connect_to_fixture(&fixture);
 
     // -- system_info(OtpRelease) --
     let otp_release = live
@@ -102,7 +108,7 @@ fn system_info_blocking_against_real_otp() {
     );
     assert!(self_info.node_type.is_some(), "node_type requested -> Some");
 
-    // -- system_flag(BacktraceDepth(8)) -> previous unsigned int --
+    // -- system_flag(BacktraceDepth(12)) -> previous unsigned int --
     //
     // We avoid `SchedulerWallTime` here because the BIF traps through the
     // `kernel_refc` gen_server (see `bif.c:5164` and
@@ -111,27 +117,18 @@ fn system_info_blocking_against_real_otp() {
     // upstream is `Open question 4` in the scope doc; the
     // unsigned-integer flags fire directly and exercise the round-trip
     // happy path the same way.
+    //
+    // The stock depth on a fresh node is 8 (`erl_init.c`, `error.h`), so 12
+    // is a real state change on this test's dedicated fixture; the previous
+    // value must report that stock depth. No restore is needed: the fixture
+    // is owned here and torn down with the test.
     let prev = live
-        .system_flag(SystemFlag::BacktraceDepth(8))
-        .expect("system_flag(BacktraceDepth(8))");
+        .system_flag(SystemFlag::BacktraceDepth(12))
+        .expect("system_flag(BacktraceDepth(12))");
     eprintln!("system_flag previous: {prev:?}");
     assert!(
-        matches!(prev, SystemFlagPrevious::UnsignedInteger(_)),
-        "expected UnsignedInteger previous value for BacktraceDepth, got {prev:?}"
-    );
-    // Restore the captured previous depth: `system_flag(BacktraceDepth, _)`
-    // updates a node-wide setting on the shared fixture, and a later test
-    // in the same process must observe the stock value, not this test's 8.
-    let prev_value = match &prev {
-        SystemFlagPrevious::UnsignedInteger(value) => u32::try_from(*value).unwrap_or(8),
-        _ => 8,
-    };
-    let restored = live
-        .system_flag(SystemFlag::BacktraceDepth(prev_value))
-        .expect("restore backtrace_depth");
-    assert!(
-        matches!(restored, SystemFlagPrevious::UnsignedInteger(8)),
-        "expected restored previous depth 8, got {restored:?}"
+        matches!(prev, SystemFlagPrevious::UnsignedInteger(8)),
+        "expected stock previous depth 8 for BacktraceDepth, got {prev:?}"
     );
 
     // -- statistics(RunQueue) --

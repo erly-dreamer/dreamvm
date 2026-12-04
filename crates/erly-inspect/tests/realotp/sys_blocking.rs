@@ -4,7 +4,7 @@ use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until,
 };
 use erly_dist::blocking::DistConnection;
-use erly_dist::rpc::{LocalCaller, Rpc, Status};
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
 use erly_inspect::sys::blocking::{SysClient, SysClientError};
 use erly_inspect::sys::{LogFlag, LogReply, StatisticsFlag, StatisticsReply, SysState, name_local};
@@ -216,12 +216,11 @@ handle_cast(_, S) -> {noreply, S}.
 ";
 
 /// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
-/// Retries transient connect/send/poll failures on a fresh connection until
-/// the 20s overall deadline; panics if no reply has arrived by then. Note
-/// that a timed-out attempt whose call still executed on the peer is NOT
-/// reconciled before resubmission -- the spawned subject tolerates a
-/// duplicate start (the retry's `{error, {already_started, _}}` result only
-/// ends the duplicate process).
+/// Retries transient connect/send/drive failures on a fresh connection until
+/// the 20s overall deadline; panics if no reply has arrived by then. A timed
+/// out attempt whose call still executed on the peer is not reconciled
+/// before resubmission; the spawned subject tolerates the losing duplicate
+/// (its `{error, {already_started, _}}` result only ends that process).
 fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
     let peer = fixture.peer_node_name();
     let mut opts = fixture.connect_options();
@@ -256,40 +255,12 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
             continue;
         }
         let attempt_deadline = (Instant::now() + Duration::from_secs(5)).min(overall_deadline);
-        let result = loop {
-            let now = Instant::now();
-            if now >= attempt_deadline {
-                break None;
-            }
-            let remaining = attempt_deadline.saturating_duration_since(now);
-            let events =
-                match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
-                    Ok(v) => v,
-                    Err(_) => break None,
-                };
-            for ev in events {
-                rpc.on_event(ev);
-            }
-            // The peer's rpc worker monitors our synthesised caller pid, and
-            // the state machine answers its MONITOR_P with a queued
-            // MONITOR_P_EXIT that only reaches the wire if this driver
-            // drains it -- the same contract as the cover fixture driver.
-            let mut outbound_ok = true;
-            while let Some(out) = rpc.take_outbound() {
-                if DistConnection::send(&mut conn, out).is_err() {
-                    outbound_ok = false;
-                    break;
-                }
-            }
-            if !outbound_ok {
-                break None;
-            }
-            match rpc.poll(pending_id) {
-                Status::Ready(reply) => break Some(reply),
-                Status::Pending => continue,
-                Status::Unknown => break None,
-            }
-        };
+        let attempt_budget = attempt_deadline.saturating_duration_since(Instant::now());
+        // The shared blocking driver preserves a ready reply over a queued
+        // monitor response, drains the terminal outbound queue best-effort,
+        // and retires the correlation on failure.
+        let result =
+            erly_dist::blocking::rpc::drive(&mut conn, &mut rpc, pending_id, attempt_budget).ok();
         if let Some(reply) = result {
             return reply;
         }

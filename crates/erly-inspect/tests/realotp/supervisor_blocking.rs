@@ -4,7 +4,7 @@ use dreamvm_test_support::otp_harness::{
     OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until,
 };
 use erly_dist::blocking::DistConnection;
-use erly_dist::rpc::{LocalCaller, Rpc, Status};
+use erly_dist::rpc::{LocalCaller, Rpc};
 use erly_etf::Term;
 use erly_inspect::supervisor::blocking::{
     ChildState, StartChildResult, SupervisorClient, SupervisorClientError,
@@ -215,17 +215,8 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 start_and_block() ->
-    case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
-        {ok, _Sup} ->
-            receive stop -> ok end;
-        %% A lost RPC reply makes the one-shot driver retry erlang:spawn/3
-        %% without reconciling the first attempt. The first attempt owns the
-        %% registered name; this duplicate exits instead of crashing the
-        %% fixture (its abnormal link exit does not reach the winning
-        %% supervisor's parent).
-        {error, {already_started, _Sup}} ->
-            exit(normal)
-    end.
+    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+    receive stop -> ok end.
 
 init([]) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
@@ -246,11 +237,11 @@ worker_loop() ->
 ";
 
 /// Make a one-shot RPC call to `Module:Function(Args)` on the fixture peer.
-/// Retries transient connect/send/poll failures on a fresh connection until
-/// the 20s overall deadline; panics if no reply has arrived by then. Note
-/// that a timed-out attempt whose call still executed on the peer is NOT
-/// reconciled before resubmission -- fixture-side subjects spawned through
-/// this helper therefore handle a duplicate start (see `start_and_block`).
+/// Retries transient connect/send/drive failures on a fresh connection until
+/// the 20s overall deadline; panics if no reply has arrived by then. A timed
+/// out attempt whose call still executed on the peer is not reconciled
+/// before resubmission; the peer rejects the duplicate registration and the
+/// losing process exits without disturbing the winner.
 fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) -> Term {
     let peer = fixture.peer_node_name();
     let mut opts = fixture.connect_options();
@@ -286,40 +277,12 @@ fn one_shot_rpc(fixture: &OtpFixture, module: &str, function: &str, args: Term) 
             continue;
         }
         let attempt_deadline = (Instant::now() + Duration::from_secs(5)).min(overall_deadline);
-        let result = loop {
-            let now = Instant::now();
-            if now >= attempt_deadline {
-                break None;
-            }
-            let remaining = attempt_deadline.saturating_duration_since(now);
-            let events =
-                match DistConnection::poll(&mut conn, remaining.min(Duration::from_millis(200))) {
-                    Ok(v) => v,
-                    Err(_) => break None,
-                };
-            for ev in events {
-                rpc.on_event(ev);
-            }
-            // The peer's rpc worker monitors our synthesised caller pid, and
-            // the state machine answers its MONITOR_P with a queued
-            // MONITOR_P_EXIT that only reaches the wire if this driver
-            // drains it -- the same contract as the cover fixture driver.
-            let mut outbound_ok = true;
-            while let Some(out) = rpc.take_outbound() {
-                if DistConnection::send(&mut conn, out).is_err() {
-                    outbound_ok = false;
-                    break;
-                }
-            }
-            if !outbound_ok {
-                break None;
-            }
-            match rpc.poll(pending_id) {
-                Status::Ready(reply) => break Some(reply),
-                Status::Pending => continue,
-                Status::Unknown => break None,
-            }
-        };
+        let attempt_budget = attempt_deadline.saturating_duration_since(Instant::now());
+        // The shared blocking driver preserves a ready reply over a queued
+        // monitor response, drains the terminal outbound queue best-effort,
+        // and retires the correlation on failure.
+        let result =
+            erly_dist::blocking::rpc::drive(&mut conn, &mut rpc, pending_id, attempt_budget).ok();
         if let Some(reply) = result {
             return reply;
         }
@@ -585,17 +548,8 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 start_and_block() ->
-    case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
-        {ok, _Sup} ->
-            receive stop -> ok end;
-        %% A lost RPC reply makes the one-shot driver retry erlang:spawn/3
-        %% without reconciling the first attempt. The first attempt owns the
-        %% registered name; this duplicate exits instead of crashing the
-        %% fixture (its abnormal link exit does not reach the winning
-        %% supervisor's parent).
-        {error, {already_started, _Sup}} ->
-            exit(normal)
-    end.
+    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+    receive stop -> ok end.
 
 init([]) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
@@ -819,17 +773,8 @@ start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
 start_and_block() ->
-    case supervisor:start_link({local, ?MODULE}, ?MODULE, []) of
-        {ok, _Sup} ->
-            receive stop -> ok end;
-        %% A lost RPC reply makes the one-shot driver retry erlang:spawn/3
-        %% without reconciling the first attempt. The first attempt owns the
-        %% registered name; this duplicate exits instead of crashing the
-        %% fixture (its abnormal link exit does not reach the winning
-        %% supervisor's parent).
-        {error, {already_started, _Sup}} ->
-            exit(normal)
-    end.
+    {ok, _} = supervisor:start_link({local, ?MODULE}, ?MODULE, []),
+    receive stop -> ok end.
 
 init([]) ->
     SupFlags = #{strategy => one_for_one, intensity => 5, period => 10},
