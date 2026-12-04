@@ -30,14 +30,12 @@ fn error_empty_input() {
 
 #[test]
 fn error_unexpected_end_of_input_tuple() {
-    // Truncated tuple: { with no closing }
-    let err = parse_term(b"{ok.").unwrap_err();
+    // Truncated tuple: `{ok` with no closing `}` and no terminating
+    // period, so the token stream ends after the element.
+    let err = parse_term(b"{ok").unwrap_err();
     assert!(
-        matches!(
-            err.kind,
-            ParseErrorKind::UnexpectedToken { .. } | ParseErrorKind::UnexpectedEndOfInput { .. }
-        ),
-        "expected UnexpectedToken or UnexpectedEndOfInput, got {err:?}"
+        matches!(err.kind, ParseErrorKind::UnexpectedEndOfInput { .. }),
+        "expected UnexpectedEndOfInput, got {err:?}"
     );
 }
 
@@ -236,11 +234,10 @@ fn error_unterminated_binary() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn error_bad_atom_escape_truncated_caret() {
-    // Quoted atom with truncated `\^` escape -- caret followed by EOF inside
-    // the atom yields an unterminated-atom error path; the caret-with-bad-char
-    // case below is the BadAtomEscape trigger.
-    let err = parse_term(b"'\\^!'.").unwrap_err();
+fn error_bad_atom_escape_invalid_caret_char() {
+    // Caret-escape with an out-of-range control character, mirroring the
+    // string and char variants below.
+    let err = parse_term(b"'\\^!.'").unwrap_err();
     // `!` is not in the valid control-char range (`@..=_` or `a..=z`).
     assert!(
         matches!(err.kind, ParseErrorKind::BadAtomEscape { .. }),

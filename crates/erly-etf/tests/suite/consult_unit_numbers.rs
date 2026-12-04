@@ -231,21 +231,31 @@ fn float_negative() {
 #[test]
 fn float_scientific() {
     let t = parse_term(b"1.5e10.").unwrap();
-    assert!(matches!(t, Term::Float(_)));
+    if let Term::Float(f) = t {
+        assert_eq!(f.value(), 1.5e10);
+    } else {
+        panic!("expected Float, got {t:?}");
+    }
 }
 
 #[test]
 fn float_scientific_negative_exp() {
     let t = parse_term(b"1.5e-3.").unwrap();
-    assert!(matches!(t, Term::Float(_)));
+    if let Term::Float(f) = t {
+        assert_eq!(f.value(), 1.5e-3);
+    } else {
+        panic!("expected Float, got {t:?}");
+    }
 }
 
 #[test]
 fn float_negative_zero_preserved() {
     let t = parse_term(b"-0.0.").unwrap();
     if let Term::Float(f) = t {
-        // Sign bit should be set for -0.0
-        assert!(f.value().is_sign_negative());
+        // Zero magnitude AND the negative sign bit, i.e. exactly -0.0.
+        assert_eq!(f.value(), 0.0, "magnitude must be zero");
+        assert!(f.value().is_sign_negative(), "sign bit must be negative");
+        assert_eq!(f.value().to_bits(), (-0.0f64).to_bits());
     } else {
         panic!("expected Float");
     }
@@ -417,6 +427,10 @@ fn integer_far_above_i128_is_bigint() {
     assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
     if let Term::BigInt(b) = &t {
         assert_eq!(b.sign, Sign::Positive);
+        // Magnitude: print -> parse preserves the value end to end.
+        let printed = print_term(&t);
+        let reparsed = parse_term(format!("{printed}.").as_bytes()).expect("round-trip failed");
+        assert_eq!(reparsed, t, "round-trip mismatch: printed={printed}");
     }
 }
 
@@ -427,6 +441,10 @@ fn integer_below_i128_min_is_bigint() {
     assert!(matches!(t, Term::BigInt(_)), "expected BigInt, got {t:?}");
     if let Term::BigInt(b) = &t {
         assert_eq!(b.sign, Sign::Negative);
+        // Magnitude: print -> parse preserves the value end to end.
+        let printed = print_term(&t);
+        let reparsed = parse_term(format!("{printed}.").as_bytes()).expect("round-trip failed");
+        assert_eq!(reparsed, t, "round-trip mismatch: printed={printed}");
     }
 }
 

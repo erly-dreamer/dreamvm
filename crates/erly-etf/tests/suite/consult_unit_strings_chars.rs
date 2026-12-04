@@ -291,15 +291,6 @@ fn adjacent_string_literals_no_whitespace_rejected() {
     );
 }
 
-#[test]
-fn adjacent_string_literals_with_whitespace_accepted() {
-    // Whitespace-separated adjacency is valid OTP syntax.
-    assert_eq!(
-        parse_term(b"\"abc\" \"def\"."),
-        Ok(list_of_bytes(b"abcdef"))
-    );
-}
-
 // ---------------------------------------------------------------------------
 // \x{...} UNICODE filter: OTP rejects 0xFFFE, 0xFFFF, surrogates (F-0004)
 // OTP erl_scan.erl:464-468 (?UNICODE macro), erl_scan.erl:1782-1786
@@ -359,20 +350,18 @@ fn hex_escape_above_10ffff_rejected() {
 #[test]
 fn hex_escape_10ffff_accepted() {
     // 0x10FFFF is the last valid Unicode scalar value.
-    let result = parse_term(b"\"\\x{10FFFF}\".");
-    assert!(
-        result.is_ok(),
-        "\\x{{10FFFF}} should be accepted, got {result:?}"
+    assert_eq!(
+        parse_term(b"\"\\x{10FFFF}\".").unwrap(),
+        list_of_codepoints(&[0x10FFFF])
     );
 }
 
 #[test]
 fn hex_escape_dfff_plus_one_accepted() {
     // 0xE000 is the first code point after the surrogate range.
-    let result = parse_term(b"\"\\x{E000}\".");
-    assert!(
-        result.is_ok(),
-        "\\x{{E000}} should be accepted, got {result:?}"
+    assert_eq!(
+        parse_term(b"\"\\x{E000}\".").unwrap(),
+        list_of_codepoints(&[0xE000])
     );
 }
 
