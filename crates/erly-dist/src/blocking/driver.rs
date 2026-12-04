@@ -2698,9 +2698,9 @@ mod tests {
         // Advance the clock past tick_interval (200ms / 4 = 50ms).
         FakeClock::advance(&shared, Duration::from_millis(60));
 
-        // Transport: writes always timeout so the flush stalls and
-        // write_buf stays non-empty. The tick write_all will also timeout,
-        // causing the tick bytes to be queued into write_buf.
+        // Transport: writes always report WouldBlock, so the flush stalls and
+        // write_buf stays non-empty. The tick is appended into write_buf
+        // behind the pending bytes, and the stalled flush leaves it queued.
         let mut transport = ScriptedTransport::idle();
         transport.write_would_block_all = true;
         let wakeup = test_wakeup_pipe();
@@ -2850,6 +2850,18 @@ mod tests {
                 panic!("expected PeerNotResponding or Closed from send_blocking, got: {other:?}")
             }
         }
+
+        // The reason-bearing lifecycle cause must be queued too: dead-peer
+        // detection pushes PeerNotResponding before the close is signalled.
+        let lifecycle = state.drain_lifecycle_events();
+        assert!(
+            lifecycle.iter().any(|e| matches!(
+                e,
+                crate::blocking::events::DistConnectionEvent::PeerNotResponding
+            )),
+            "a dead-peer send must record PeerNotResponding in the lifecycle \
+             queue; got: {lifecycle:?}"
+        );
     }
 
     /// A transport that drains writes one byte at a time (forcing
@@ -2988,7 +3000,8 @@ mod tests {
             .expect("send_blocking drains and returns Ok");
 
         // The inbound message must survive: it was read during a flush-loop
-        // poll and re-queued. The next poll returns it.
+        // poll and re-queued. The next poll returns it -- and it must be the
+        // exact inbound RegSend, not just any message event.
         let events = poll(
             &mut state,
             &mut transport,
@@ -2996,11 +3009,35 @@ mod tests {
             Duration::from_millis(10),
         )
         .expect("poll after send_blocking");
-        assert!(
-            events.iter().any(|e| matches!(e, DistEvent::Message(_))),
-            "inbound message arriving during send_blocking must be observable on \
-             the next poll; got events: {events:?}"
-        );
+        let [DistEvent::Message(m)] = &events[..] else {
+            panic!("expected exactly the re-queued message event; got events: {events:?}")
+        };
+        match m.as_ref() {
+            DistMessage::RegSend {
+                from,
+                to_name,
+                message,
+                ..
+            } => {
+                assert_eq!(
+                    from.node(),
+                    &"peer@127.0.0.1".parse::<Atom>().expect("atom"),
+                    "the re-queued message must be the inbound RegSend's sender"
+                );
+                assert_eq!((from.id(), from.serial()), (0, 0));
+                assert_eq!(
+                    to_name,
+                    &"rex".parse::<Atom>().expect("atom"),
+                    "the re-queued message must keep its registered target"
+                );
+                assert_eq!(
+                    message,
+                    &Term::Atom("ping".parse::<Atom>().expect("atom")),
+                    "the re-queued message must keep its payload"
+                );
+            }
+            other => panic!("expected the inbound RegSend; got {other:?}"),
+        }
     }
 
     /// A zero-timeout poll performs one non-blocking transport read, not
@@ -3055,6 +3092,10 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// `poll` after `close` yields the `Closed` lifecycle event.
+    ///
+    /// Driver-level lifecycle witness: this drives the raw `close` and `poll`
+    /// functions over retained `BlockingDistState`; facade-level connection
+    /// ownership is covered by the connection tests.
     ///
     /// Fail-when-reverted: without the lifecycle emit in `close`, the post-close
     /// poll returns `Err(Closed)` and never a `DistEvent::Closed`.
@@ -3369,9 +3410,9 @@ mod tests {
              got: {lifecycle:?}"
         );
         assert!(
-            peer_not_responding_pos.unwrap() < closed_pos.unwrap(),
-            "PeerNotResponding must precede Closed in lifecycle queue; \
-             PeerNotResponding at {}, Closed at {}",
+            peer_not_responding_pos.unwrap() + 1 == closed_pos.unwrap(),
+            "Closed must immediately follow PeerNotResponding in the lifecycle \
+             queue; PeerNotResponding at {}, Closed at {}",
             peer_not_responding_pos.unwrap(),
             closed_pos.unwrap()
         );
@@ -3388,8 +3429,10 @@ mod tests {
     /// The interval used to be stamped at connect time and immutable for the
     /// life of the connection, so OTP's `net_kernel:set_net_ticktime/2` could
     /// not be implemented on top of it at all. The injected [`FakeClock`]
-    /// carries all the timing, so nothing here races a wall clock: the same
-    /// 20 ms of (fake) silence is asserted twice, once per interval.
+    /// carries all the cadence timing -- tick intervals and the
+    /// not-responding deadline -- so those never race a wall clock; the
+    /// poll's own wait bound is still a wall-clock timeout. The same 20 ms of
+    /// (fake) silence is asserted twice, once per interval.
     ///
     /// Fail-when-reverted: leave `TickConfig::net_ticktime` untouched in
     /// `set_net_ticktime` and the second poll sends no tick.
@@ -3664,13 +3707,16 @@ mod tests {
             "expected DistEvent::Closed in poll result after peer EOF; got: {events:?}"
         );
 
-        // The lifecycle queue must contain PeerClosed before Closed.
-        // (HandshakeBegin and HandshakeComplete are pre-seeded; skip them.)
+        // The lifecycle queue must contain PeerClosed(ConnectionClosed)
+        // before Closed. (HandshakeBegin and HandshakeComplete are
+        // pre-seeded; skip them.)
         let lifecycle: Vec<_> = state.drain_lifecycle_events();
         let peer_closed_pos = lifecycle.iter().position(|e| {
             matches!(
                 e,
-                crate::blocking::events::DistConnectionEvent::PeerClosed { .. }
+                crate::blocking::events::DistConnectionEvent::PeerClosed {
+                    reason: crate::NodeDownReason::ConnectionClosed
+                }
             )
         });
         let closed_pos = lifecycle
@@ -3779,6 +3825,24 @@ mod tests {
             !state.closed_signaled,
             "WouldBlock must not signal the connection closed"
         );
+
+        // The retry claim needs a later-read witness: a follow-up read that
+        // returns real bytes must still be decoded on the open connection.
+        transport
+            .read_queue
+            .borrow_mut()
+            .push_back(Ok(vec![0, 0, 0, 0]));
+        let events = poll(
+            &mut state,
+            &mut transport,
+            wakeup.rx.as_fd(),
+            Duration::from_millis(20),
+        )
+        .expect("a follow-up read on an open connection must not fail");
+        assert!(
+            events.iter().any(|e| matches!(e, DistEvent::Tick)),
+            "the retried read path must still decode frames; got: {events:?}"
+        );
     }
 
     /// A tick that only partially reaches the socket leaves the exact
@@ -3885,19 +3949,22 @@ mod tests {
             intended.len(),
             "no byte may be dropped or duplicated between the socket and the queue"
         );
+        // Byte-exact custody: what the socket has not accepted yet must be
+        // exactly the intended tail, with the tick appended behind it.
+        let expected_queue = &intended[written.len()..];
+        assert_eq!(
+            &state.write_buf[..],
+            expected_queue,
+            "the retained suffix must be exactly the unwritten tail {expected_queue:x?}; \
+             got {:x?}",
+            &state.write_buf[..]
+        );
     }
 
     // -----------------------------------------------------------------------
     // Tick telemetry across deferred completion
     // -----------------------------------------------------------------------
 
-    /// A keepalive tick queued behind a partially-flushed buffer counts as
-    /// sent (and emits `TickSent`) when the queue finally drains, not only
-    /// when the tick step's own flush empties it in one pass.
-    ///
-    /// Fail-when-reverted: with the accounting only in the tick step, the
-    /// deferred completion never increments `ticks_sent` and never publishes
-    /// `TickSent`.
     /// A transport that accepts a fixed total budget of write bytes, then
     /// blocks every further write until `unblock` is called. Lets a test
     /// split one frame across poll calls deterministically.

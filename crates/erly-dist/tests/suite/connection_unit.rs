@@ -1,8 +1,9 @@
 //! Unit tests for the post-handshake Connection state machine.
 //!
-//! Each test constructs hand-computed canonical byte vectors derived
-//! from the OTP wire-format references and asserts the state machine
-//! produces the expected event sequence.
+//! Some tests feed hand-computed canonical byte vectors derived from the
+//! OTP wire-format references; others build frames with the ETF encoders or
+//! typed `DistMessage` values and assert the state machine produces the
+//! expected event sequence.
 //!
 //! Wire-format references:
 //!   - `erts/doc/guides/erl_dist_protocol.md` -- canonical wire spec
@@ -21,7 +22,7 @@ use MonitorTarget as MT;
 
 /// Build a 4-byte-prefixed distribution frame from a body.
 fn dist_frame(body: &[u8]) -> Vec<u8> {
-    let len = body.len() as u32;
+    let len = u32::try_from(body.len()).expect("fixture body fits in u32");
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(body);
@@ -99,20 +100,12 @@ fn make_ref(node: &str, creation: u32, id: u32) -> Ref {
 }
 
 // ---------------------------------------------------------------------------
-// Connection constructor access shim
+// Connection construction
 //
-// from_handshake is pub(crate); we need a test shim to access it.
-// We use the #[doc(hidden)] pattern from the handshake module.
+// `Handshake::into_connection` is the public path from a completed
+// handshake to a Connection, so the helpers below drive a minimal
+// acceptor->initiator handshake pair in-process and convert the initiator.
 // ---------------------------------------------------------------------------
-
-// from_handshake is pub(crate) -- not accessible from integration tests.
-// We expose a thin wrapper via a test helper.
-// The handshake tests in handshake_unit.rs use into_connection(); we do the
-// same here through a minimal handshake round-trip, OR we expose a test
-// constructor.
-//
-// Checking the public API: Handshake::into_connection() is the only way.
-// Let's build a minimal accepted handshake to produce a Connection.
 
 use erly_dist::{Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
 use erly_symbols::NodeName;
@@ -322,6 +315,12 @@ fn send_applies_staged_cache_teachings_after_admission() {
 /// When the connection was created without `DistHdrAtomCache` in the
 /// negotiated flags, the encoder emits `'p'` PASS_THROUGH per
 /// `erts/emulator/beam/external.c:407-411`.
+///
+/// Only `DistHdrAtomCache` is cleared here; the rest of `DFlags::default()`
+/// (including `DFLAG_FRAGMENTS`) stays set. That is the combination the
+/// no-cache encoder path selects for: the header choice depends only on the
+/// atom-cache flag, and the small Link frame stays below the fragment
+/// threshold.
 #[test]
 fn send_emits_pass_through_when_cache_not_negotiated() {
     use erly_dist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
@@ -417,11 +416,16 @@ fn decode_accepts_legacy_d0_header() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1, "expected one event");
-    assert!(
-        matches!(msg_of(&events[0]), DistMessage::Link { .. }),
-        "expected Link decoded from legacy 'D' 0x00 frame; got {:?}",
-        events[0]
-    );
+    match msg_of(&events[0]) {
+        DistMessage::Link {
+            from: got_from,
+            to: got_to,
+        } => {
+            assert_eq!(got_from, &from);
+            assert_eq!(got_to, &to);
+        }
+        other => panic!("expected Link decoded from legacy 'D' 0x00 frame; got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -549,8 +553,8 @@ fn complete_frame_before_partial_frame_preserves_only_the_unread_suffix() {
     let pid_b = make_pid("b@host", 2, 0, 1);
     let control = Term::Tuple(vec![
         Term::SmallInteger(1),
-        Term::Pid(pid_a),
-        Term::Pid(pid_b),
+        Term::Pid(pid_a.clone()),
+        Term::Pid(pid_b.clone()),
     ]);
     let frame = make_frame(&control, None);
     let split = frame.len() / 2;
@@ -565,7 +569,13 @@ fn complete_frame_before_partial_frame_preserves_only_the_unread_suffix() {
 
     let events = conn.feed_bytes(&frame[split..]);
     assert_eq!(events.len(), 1);
-    assert!(matches!(msg_of(&events[0]), DistMessage::Link { .. }));
+    match msg_of(&events[0]) {
+        DistMessage::Link { from, to } => {
+            assert_eq!(from, &pid_a);
+            assert_eq!(to, &pid_b);
+        }
+        other => panic!("expected the buffered suffix to decode as Link; got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

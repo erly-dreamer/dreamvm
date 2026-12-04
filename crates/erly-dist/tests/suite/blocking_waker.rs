@@ -9,14 +9,9 @@ use std::time::{Duration, Instant};
 
 use erly_dist::blocking::{AdapterWaker, PipeWaker};
 
-// A concrete adapter is needed to test the waker. We use MockAdapter from
-// the otp-harness mock feature, which implements Adapter with a no-op waker
-// that doesn't exercise the pipe. Instead, we test via the real DistConnection
-// path or a dedicated waker test that exercises the WakeupPipe directly.
-//
-// The most robust test: exercise the WakeupPipe primitives directly, then
-// verify the timing guarantee via a thread that wakes a readiness wait
-// parked in poll(2).
+// Coverage in this file: the WakeupPipe/PipeWaker primitives are exercised
+// directly below, and the real DistConnection::poll loop is driven end to
+// end against a scripted in-process peer at the bottom of the file.
 
 use erly_dist::blocking::waker::{WakeupPipe, drain_wakeup};
 

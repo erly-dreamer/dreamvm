@@ -1370,6 +1370,7 @@ fn acceptor_handshake_accept() {
 
     // Spawn an initiator thread that connects into the listener.
     let initiator_peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
+    let connector_peer = initiator_peer.clone();
     let initiator_handle = thread::spawn(move || {
         let connect_opts = ConnectOptions {
             address: Some(listen_addr.ip()),
@@ -1387,7 +1388,7 @@ fn acceptor_handshake_accept() {
         connect_at(
             listen_addr,
             &local_identity(),
-            &initiator_peer,
+            &connector_peer,
             COOKIE,
             &connect_opts,
         )
@@ -1410,7 +1411,11 @@ fn acceptor_handshake_accept() {
         NodeName::parse("local@127.0.0.1").expect("valid"),
         "acceptor sees initiator as local@127.0.0.1"
     );
-    let _ = initiated; // initiator connected successfully
+    assert_eq!(
+        initiated.peer().name,
+        initiator_peer,
+        "initiator sees the acceptor under the name it connected to"
+    );
 }
 
 #[test]
@@ -1566,8 +1571,9 @@ fn acceptor_handshake_refuse() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::Refuse));
 
-    // Spawn a connector that will be refused.
-    let _connector = thread::spawn(move || {
+    // Spawn a connector that will be refused. The thread returns the
+    // connector outcome so the initiator side can be asserted too.
+    let connector = thread::spawn(move || {
         let peer = NodeName::parse("acceptor@127.0.0.1").expect("valid");
         let opts = ConnectOptions {
             address: Some(listen_addr.ip()),
@@ -1575,22 +1581,39 @@ fn acceptor_handshake_refuse() {
             connect_timeout: Duration::from_secs(5),
             ..Default::default()
         };
-        // This will fail because the acceptor refuses; ignore the error.
-        let _ = connect_at(listen_addr, &local_identity(), &peer, COOKIE, &opts);
+        connect_at(listen_addr, &local_identity(), &peer, COOKIE, &opts)
     });
 
     let err = listener
         .accept_with_timeout(Duration::from_secs(5))
         .expect_err("should return AcceptRefused");
+    match err {
+        DistBlockingError::AcceptRefused {
+            peer,
+            decision: AcceptDecision::Refuse,
+            status_write_error,
+        } => {
+            assert_eq!(
+                peer.as_ref(),
+                Some(&NodeName::parse("local@127.0.0.1").expect("valid")),
+                "the refusal must carry the parsed peer name"
+            );
+            assert!(
+                status_write_error.is_none(),
+                "the 'nok' status frame write must succeed here; got {status_write_error:?}"
+            );
+        }
+        other => panic!("expected AcceptRefused(Refuse), got: {other}"),
+    }
+
+    // The refused initiator observes the 'nok' status as PeerStatusNok.
+    let connector_err = connector
+        .join()
+        .expect("connector thread")
+        .expect_err("the refused initiator must fail");
     assert!(
-        matches!(
-            err,
-            DistBlockingError::AcceptRefused {
-                decision: AcceptDecision::Refuse,
-                ..
-            }
-        ),
-        "expected AcceptRefused(Refuse), got: {err}"
+        matches!(connector_err, DistBlockingError::PeerStatusNok),
+        "the initiator must see PeerStatusNok; got {connector_err}"
     );
 }
 
@@ -1916,8 +1939,12 @@ fn health_check_probe_uses_alias_mref_tag_shape() {
     );
 }
 
-/// `health_check` returns an error when the peer closes the connection
+/// `health_check` returns `Err(Closed)` when the peer closes the connection
 /// immediately after the handshake.
+///
+/// The close is observed first via `poll`, so the probe cannot race the
+/// 200 ms dead-peer deadline into `PeerNotResponding`; `health_check` on the
+/// already-closed connection fails deterministically with `Closed`.
 #[test]
 fn health_check_error_when_peer_closes() {
     let (addr, _handle) = spawn_harness(|mut stream| {
@@ -1930,13 +1957,31 @@ fn health_check_error_when_peer_closes() {
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Give the harness a moment to close its side.
-    std::thread::sleep(Duration::from_millis(50));
+    // Poll until the peer's TCP FIN surfaces as a closed observation.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let closed = loop {
+        match conn.poll(Duration::from_millis(100)) {
+            Ok(events) if events.iter().any(|e| matches!(e, DistEvent::Closed { .. })) => {
+                break true;
+            }
+            Ok(_) if Instant::now() >= deadline => break false,
+            Ok(_) => {}
+            Err(DistBlockingError::Closed) | Err(DistBlockingError::PeerNotResponding) => {
+                break true;
+            }
+            Err(other) => {
+                panic!("unexpected error while waiting for the peer close: {other}")
+            }
+        }
+    };
+    assert!(closed, "the peer's close never surfaced within the budget");
 
-    let result = conn.health_check(Duration::from_millis(500));
+    let err = conn
+        .health_check(Duration::from_millis(500))
+        .expect_err("health_check on a closed connection must fail");
     assert!(
-        result.is_err(),
-        "expected Err when peer closed; got: {result:?}"
+        matches!(err, DistBlockingError::Closed),
+        "expected Closed after the peer closed; got: {err}"
     );
 }
 
@@ -2006,23 +2051,35 @@ fn error_invalid_tick_config_upper_bound() {
 // into_inner behaviour
 // ---------------------------------------------------------------------------
 
-/// `into_inner` returns the live `TcpStream` and `Connection`.
+/// `into_inner` hands over both components: the returned codec still decodes
+/// frames, and the returned socket is the ownership transfer this test
+/// witnesses.
 ///
-/// After `into_inner` the `DistConnection` is consumed; the returned socket
-/// must still be usable for I/O and the returned `Connection` must be in a
-/// post-handshake state (so it can process dist frames via `feed_bytes`).
+/// Socket *usability* (blocking mode, live I/O) is pinned separately by
+/// `into_inner_hands_back_a_blocking_socket`.
 #[test]
-fn into_inner_returns_usable_components() {
+fn into_inner_hands_over_both_components() {
     let (addr, _handle) = spawn_success_harness();
     let opts = fast_tick_opts(addr);
     let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    let (_stream, _connection) = conn.into_inner().expect("empty queues allow extraction");
-    // If we reach here without panicking the components were handed over.
-    // Verifying the socket is usable requires interacting with the harness
-    // post-handshake, which is outside the harness contract for this test.
-    // The primary assertion is that into_inner does not panic and returns
-    // both components.
+    let (stream, mut connection) = conn.into_inner().expect("empty queues allow extraction");
+
+    // The codec must be live: a complete 4-zero-byte tick frame decodes to a
+    // Tick event without any socket involvement.
+    let events = connection.feed_bytes(&[0, 0, 0, 0]);
+    assert!(
+        matches!(events.as_slice(), [DistEvent::Tick]),
+        "the handed-over codec must still decode frames; got {events:?}"
+    );
+
+    // The socket must still be a live descriptor: a metadata-only op that
+    // reaches the fd errors if the socket was not actually handed over.
+    stream
+        .set_nodelay(true)
+        .expect("the handed-over socket must accept socket options");
+
+    drop(stream);
 }
 
 /// The socket `into_inner` surrenders is in blocking mode.
@@ -2078,49 +2135,21 @@ fn into_inner_hands_back_a_blocking_socket() {
 // Closed error after into_inner
 // ---------------------------------------------------------------------------
 
-/// After `into_inner`, using `send` or `poll` on a new connection that had
-/// its state taken via `Option::take` returns `Err(Closed)`.
+/// The `Closed` variant's `Display` mentions the closure, so callers that
+/// surface the error text do not present a bare empty string.
 ///
-/// This test exercises the `Closed` error path directly without going through
-/// `into_inner` (which consumes `self`), by constructing the error variant
-/// from the enum directly and verifying its Display.
+/// `into_inner` consumes the connection, so "send after `into_inner`" is not
+/// a runtime scenario: the type system prevents it. The terminal `Closed`
+/// path (socket already taken) is exercised through the close/adapter paths
+/// in other tests.
 #[test]
-fn error_closed_after_into_inner() {
-    // Verify the Closed variant is returned by send on a moved-out connection
-    // by exercising the error Display (the send path itself is exercised
-    // indirectly through the Adapter::send implementation in integration tests).
+fn closed_error_display_mentions_closure() {
     let err = DistBlockingError::Closed;
     let s = err.to_string();
     assert!(
         s.contains("closed") || s.contains("already"),
         "Closed Display must mention closure: {s}"
     );
-}
-
-/// `send` on a `DistConnection` after `into_inner` has been called returns
-/// `Err(Closed)`.
-///
-/// This exercises the `Option::None` fast-path in `DistConnection::send`.
-#[test]
-fn send_after_into_inner_returns_closed() {
-    let (addr, _handle) = spawn_success_harness();
-    let opts = fast_tick_opts(addr);
-    let conn = connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
-
-    // Take the inner components; conn is consumed.
-    let (_stream, _connection) = conn.into_inner().expect("empty queues allow extraction");
-
-    // We cannot call send on the consumed conn. Instead, verify the Closed
-    // variant through a standalone poll on a second connection whose socket
-    // field is known to be None -- but that requires unsafe or direct field
-    // access. The correct shape is: the harness test above confirms into_inner
-    // works; the Display test confirms the Closed error is well-formed. The
-    // full scenario (send after into_inner) is covered by the type system:
-    // into_inner takes `self` by value, so a second send is a compile error.
-    // The runtime Closed path (None socket) is exercised via drop/close paths
-    // in existing tests.
-    let _ = _stream; // suppress unused
-    let _ = _connection;
 }
 
 // ---------------------------------------------------------------------------
@@ -3302,11 +3331,16 @@ fn peer_clean_close_surfaces_peer_closed_lifecycle_event() {
         "expected DistEvent::Closed after peer TCP FIN; got: {events:?}"
     );
 
-    // Lifecycle must contain PeerClosed before Closed.
+    // Lifecycle must contain PeerClosed(ConnectionClosed) before Closed.
     let lifecycle = conn.lifecycle_events();
-    let peer_closed_pos = lifecycle
-        .iter()
-        .position(|e| matches!(e, DistConnectionEvent::PeerClosed { .. }));
+    let peer_closed_pos = lifecycle.iter().position(|e| {
+        matches!(
+            e,
+            DistConnectionEvent::PeerClosed {
+                reason: NodeDownReason::ConnectionClosed
+            }
+        )
+    });
     let closed_pos = lifecycle
         .iter()
         .position(|e| matches!(e, DistConnectionEvent::Closed));
@@ -3347,16 +3381,80 @@ fn build_send_name_raw(flags: u64, creation: u32, name: &str) -> Vec<u8> {
     framed
 }
 
+/// Drive the raw-peer side of an up_pending `"true"` exchange against a
+/// `bind_without_epmd` listener whose accept predicate returns
+/// `AcceptDecision::UpPending`: send_name -> `"alive"` -> `"strue"` ->
+/// send_challenge -> challenge_reply -> challenge_ack. Returns the ack body.
+///
+/// Shared by the up_pending success fixtures; their acceptor-side
+/// assertions stay in the individual tests.
+fn drive_up_pending_true_exchange(listen_addr: SocketAddr) -> Vec<u8> {
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(listen_addr).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+    // 1. Send send_name.
+    let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
+    stream.write_all(&send_name).expect("write send_name");
+
+    // 2. Read status -- must be "alive" (the up_pending path).
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).expect("read status len");
+    let status_len = u16::from_be_bytes(len_buf) as usize;
+    let mut status_body = vec![0u8; status_len];
+    stream.read_exact(&mut status_body).expect("read status");
+    assert_eq!(status_body[0], b's', "status tag");
+    assert_eq!(
+        &status_body[1..],
+        b"alive",
+        "expected 'alive' in up_pending path"
+    );
+
+    // 3. Reply "strue".
+    stream
+        .write_all(&build_status(b"true"))
+        .expect("write true");
+
+    // 4. Read send_challenge.
+    let mut len_buf2 = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf2)
+        .expect("read challenge len");
+    let ch_len = u16::from_be_bytes(len_buf2) as usize;
+    let mut ch_body = vec![0u8; ch_len];
+    stream.read_exact(&mut ch_body).expect("read challenge");
+    assert_eq!(ch_body[0], b'N', "challenge tag");
+    let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
+
+    // 5. Reply with challenge_reply: [r][our_challenge:4][digest:16]
+    let our_challenge: u32 = 0x1234_ABCD;
+    let digest = test_digest(COOKIE, acc_challenge);
+    let mut reply = vec![b'r'];
+    reply.extend_from_slice(&our_challenge.to_be_bytes());
+    reply.extend_from_slice(&digest);
+    let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
+    reply_frame.extend_from_slice(&reply);
+    stream
+        .write_all(&reply_frame)
+        .expect("write challenge_reply");
+
+    // 6. Read challenge_ack: the acceptor resolved the wait and acked.
+    let mut len_buf3 = [0u8; 2];
+    stream.read_exact(&mut len_buf3).expect("read ack len");
+    let ack_len = u16::from_be_bytes(len_buf3) as usize;
+    let mut ack_body = vec![0u8; ack_len];
+    stream
+        .read_exact(&mut ack_body)
+        .expect("read challenge_ack");
+    assert_eq!(ack_body[0], b'a', "ack tag");
+
+    ack_body
+}
+
 /// `AcceptDecision::UpPending` with the initiator replying `"true"` completes
 /// the full acceptor handshake through `run_up_pending_acceptor_handshake_inner`.
-///
-/// The raw peer thread:
-///   1. Sends `send_name`.
-///   2. Receives `"alive"` status.
-///   3. Replies `"strue"`.
-///   4. Receives `send_challenge`.
-///   5. Replies with the correct `challenge_reply`.
-///   6. Receives `challenge_ack`.
 ///
 /// The acceptor side must produce a `DistConnection` with the peer's identity.
 ///
@@ -3364,8 +3462,6 @@ fn build_send_name_raw(flags: u64, creation: u32, name: &str) -> Vec<u8> {
 /// `connect_at` or the harness errors on an unexpected status byte.
 #[test]
 fn up_pending_true_reply_acceptor_completes_handshake() {
-    use std::net::TcpStream;
-
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
@@ -3389,77 +3485,15 @@ fn up_pending_true_reply_acceptor_completes_handshake() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
 
-    // Spawn a raw peer thread that drives the up_pending exchange.
-    let raw_peer = thread::spawn(move || {
-        let mut stream = TcpStream::connect(listen_addr).expect("connect");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-        // 1. Send send_name.
-        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
-        stream.write_all(&send_name).expect("write send_name");
-
-        // 2. Read status -- must be "alive".
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).expect("read status len");
-        let status_len = u16::from_be_bytes(len_buf) as usize;
-        let mut status_body = vec![0u8; status_len];
-        stream.read_exact(&mut status_body).expect("read status");
-        assert_eq!(status_body[0], b's', "status tag");
-        assert_eq!(
-            &status_body[1..],
-            b"alive",
-            "expected 'alive' in up_pending path"
-        );
-
-        // 3. Reply "strue".
-        stream
-            .write_all(&build_status(b"true"))
-            .expect("write true");
-
-        // 4. Read send_challenge.
-        let mut len_buf2 = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf2)
-            .expect("read challenge len");
-        let ch_len = u16::from_be_bytes(len_buf2) as usize;
-        let mut ch_body = vec![0u8; ch_len];
-        stream.read_exact(&mut ch_body).expect("read challenge");
-        assert_eq!(ch_body[0], b'N', "challenge tag");
-        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
-
-        // 5. Reply with challenge_reply: [r][our_challenge:4][digest:16]
-        let our_challenge: u32 = 0x1234_ABCD;
-        let digest = test_digest(COOKIE, acc_challenge);
-        let mut reply = vec![b'r'];
-        reply.extend_from_slice(&our_challenge.to_be_bytes());
-        reply.extend_from_slice(&digest);
-        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
-        reply_frame.extend_from_slice(&reply);
-        stream
-            .write_all(&reply_frame)
-            .expect("write challenge_reply");
-
-        // 6. Read challenge_ack.
-        let mut len_buf3 = [0u8; 2];
-        stream.read_exact(&mut len_buf3).expect("read ack len");
-        let ack_len = u16::from_be_bytes(len_buf3) as usize;
-        let mut ack_body = vec![0u8; ack_len];
-        stream
-            .read_exact(&mut ack_body)
-            .expect("read challenge_ack");
-        assert_eq!(ack_body[0], b'a', "ack tag");
-
-        // Handshake complete from peer side.
-        ack_body
-    });
+    // Drive the up_pending exchange from the raw peer side.
+    let raw_peer = thread::spawn(move || drive_up_pending_true_exchange(listen_addr));
 
     // Acceptor should successfully accept.
     let accepted = listener
         .accept_with_timeout(Duration::from_secs(5))
         .expect("accept should succeed on up_pending 'true' path");
 
-    let _ = raw_peer.join().expect("peer thread");
+    raw_peer.join().expect("peer thread");
 
     // The acceptor should see the peer's name.
     assert_eq!(
@@ -3471,6 +3505,11 @@ fn up_pending_true_reply_acceptor_completes_handshake() {
 
 /// `AcceptDecision::UpPending` with the initiator replying `"false"` returns
 /// `DistBlockingError::PeerAbortedAlive`.
+///
+/// Scope: this witnesses the acceptor's local typed outcome. The peer's view
+/// of the abort (the connection closing without a `challenge_ack`) is covered
+/// by `up_pending_with_resolver_err_aborts_handshake`, which asserts the peer
+/// transcript.
 ///
 /// Fail-when-reverted: without the `PeerAbortedAlive` error variant, the
 /// error would be untyped or the match below would panic.
@@ -3537,8 +3576,6 @@ fn up_pending_false_reply_returns_peer_aborted_alive() {
 /// the ack, causing the peer to time out waiting for `challenge_ack`.
 #[test]
 fn up_pending_blocking_adapter_auto_resolves_wait_pending() {
-    use std::net::TcpStream;
-
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
@@ -3562,77 +3599,16 @@ fn up_pending_blocking_adapter_auto_resolves_wait_pending() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
 
-    // Spawn a raw peer that drives the full up_pending exchange including the
-    // wait_pending hook: after receiving the ack, the handshake is complete.
-    let raw_peer = thread::spawn(move || {
-        let mut stream = TcpStream::connect(listen_addr).expect("connect");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-        // 1. Send send_name.
-        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
-        stream.write_all(&send_name).expect("write send_name");
-
-        // 2. Read status -- must be "alive" (up_pending path).
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).expect("read status len");
-        let status_len = u16::from_be_bytes(len_buf) as usize;
-        let mut status_body = vec![0u8; status_len];
-        stream.read_exact(&mut status_body).expect("read status");
-        assert_eq!(status_body[0], b's', "status tag");
-        assert_eq!(
-            &status_body[1..],
-            b"alive",
-            "expected 'alive' in up_pending path; auto-resolve test"
-        );
-
-        // 3. Reply "strue".
-        stream
-            .write_all(&build_status(b"true"))
-            .expect("write true");
-
-        // 4. Read send_challenge.
-        let mut len_buf2 = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf2)
-            .expect("read challenge len");
-        let ch_len = u16::from_be_bytes(len_buf2) as usize;
-        let mut ch_body = vec![0u8; ch_len];
-        stream.read_exact(&mut ch_body).expect("read challenge");
-        assert_eq!(ch_body[0], b'N', "challenge tag");
-        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
-
-        // 5. Reply with challenge_reply.
-        let our_challenge: u32 = 0xABCD_1234;
-        let digest = test_digest(COOKIE, acc_challenge);
-        let mut reply = vec![b'r'];
-        reply.extend_from_slice(&our_challenge.to_be_bytes());
-        reply.extend_from_slice(&digest);
-        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
-        reply_frame.extend_from_slice(&reply);
-        stream
-            .write_all(&reply_frame)
-            .expect("write challenge_reply");
-
-        // 6. Read challenge_ack. The blocking adapter must auto-resolve
-        //    WaitPending and send the ack without stalling.
-        let mut len_buf3 = [0u8; 2];
-        stream.read_exact(&mut len_buf3).expect("read ack len");
-        let ack_len = u16::from_be_bytes(len_buf3) as usize;
-        let mut ack_body = vec![0u8; ack_len];
-        stream
-            .read_exact(&mut ack_body)
-            .expect("read challenge_ack");
-        assert_eq!(ack_body[0], b'a', "ack tag");
-        ack_body
-    });
+    // Drive the up_pending exchange from the raw peer side. The adapter must
+    // auto-resolve WaitPending and send the ack without stalling.
+    let raw_peer = thread::spawn(move || drive_up_pending_true_exchange(listen_addr));
 
     // Acceptor must complete successfully.
     let accepted = listener
         .accept_with_timeout(Duration::from_secs(5))
         .expect("accept must succeed; auto-resolve of WaitPending must not stall");
 
-    let _ = raw_peer.join().expect("peer thread");
+    raw_peer.join().expect("peer thread");
 
     assert_eq!(
         accepted.peer().name,
@@ -3649,7 +3625,6 @@ fn up_pending_blocking_adapter_auto_resolves_wait_pending() {
 /// will be 0 and the assertion panics.
 #[test]
 fn up_pending_with_resolver_ok_completes_handshake() {
-    use std::net::TcpStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let call_count = Arc::new(AtomicUsize::new(0));
@@ -3688,66 +3663,15 @@ fn up_pending_with_resolver_ok_completes_handshake() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
 
-    // Spawn a raw peer driving the full up_pending exchange.
-    let raw_peer = thread::spawn(move || {
-        let mut stream = TcpStream::connect(listen_addr).expect("connect");
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-
-        // 1. Send send_name.
-        let send_name = build_send_name_raw(DFlags::default().bits(), 1, "init@127.0.0.1");
-        stream.write_all(&send_name).expect("write send_name");
-
-        // 2. Read "alive" status.
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).expect("read status len");
-        let status_len = u16::from_be_bytes(len_buf) as usize;
-        let mut status_body = vec![0u8; status_len];
-        stream.read_exact(&mut status_body).expect("read status");
-        assert_eq!(&status_body[1..], b"alive");
-
-        // 3. Reply "strue".
-        stream
-            .write_all(&build_status(b"true"))
-            .expect("write true");
-
-        // 4. Read send_challenge.
-        let mut len_buf2 = [0u8; 2];
-        stream
-            .read_exact(&mut len_buf2)
-            .expect("read challenge len");
-        let ch_len = u16::from_be_bytes(len_buf2) as usize;
-        let mut ch_body = vec![0u8; ch_len];
-        stream.read_exact(&mut ch_body).expect("read challenge");
-        let acc_challenge = u32::from_be_bytes(ch_body[9..13].try_into().expect("4 bytes"));
-
-        // 5. Reply with challenge_reply.
-        let our_challenge: u32 = 0x5678_CDEF;
-        let digest = test_digest(COOKIE, acc_challenge);
-        let mut reply = vec![b'r'];
-        reply.extend_from_slice(&our_challenge.to_be_bytes());
-        reply.extend_from_slice(&digest);
-        let mut reply_frame = (reply.len() as u16).to_be_bytes().to_vec();
-        reply_frame.extend_from_slice(&reply);
-        stream
-            .write_all(&reply_frame)
-            .expect("write challenge_reply");
-
-        // 6. Read challenge_ack. The resolver returned Ok so the ack must arrive.
-        let mut len_buf3 = [0u8; 2];
-        stream.read_exact(&mut len_buf3).expect("read ack len");
-        let ack_len = u16::from_be_bytes(len_buf3) as usize;
-        let mut ack_body = vec![0u8; ack_len];
-        stream.read_exact(&mut ack_body).expect("read ack");
-        assert_eq!(ack_body[0], b'a', "ack tag");
-        ack_body
-    });
+    // Drive the up_pending exchange from the raw peer side. The resolver
+    // returned Ok, so the challenge_ack must arrive.
+    let raw_peer = thread::spawn(move || drive_up_pending_true_exchange(listen_addr));
 
     let accepted = listener
         .accept_with_timeout(Duration::from_secs(5))
         .expect("accept must succeed with Ok resolver");
 
-    let _ = raw_peer.join().expect("peer thread");
+    raw_peer.join().expect("peer thread");
 
     // Resolver called exactly once.
     assert_eq!(
@@ -3800,9 +3724,10 @@ fn allow_simultaneous_expands_peer_digest_before_intersection() {
     // mandatory-25 bits -- exactly what a peer asserting the composite shorthand
     // would send (expand_mandatory_25_flag recovers them on the peer side).
     fn build_send_name_mandatory25_composite(name: &str) -> Vec<u8> {
-        // Include the full mandatory set via Mandatory25Digest + the OTP-26 bits
-        // (UnlinkId, V4Nc) individually -- but NOT the OTP-25 individual bits.
-        // A real OTP-25+ peer would send exactly this.
+        // Include the full mandatory set via Mandatory25Digest + the OTP-26
+        // bits (UnlinkId, V4Nc) individually -- but NOT the OTP-25 individual
+        // bits. This is the selected mask under test for shorthand expansion;
+        // it makes no claim about which flag word any real peer sends.
         let flags: u64 = DFlag::Mandatory25Digest.bits()
             | DFlag::UnlinkId.bits()
             | DFlag::V4Nc.bits()
@@ -3860,8 +3785,10 @@ fn allow_simultaneous_expands_peer_digest_before_intersection() {
 
     let send_name_frame = build_send_name_mandatory25_composite("initiator@127.0.0.1");
 
-    // Drive the AllowSimultaneous handshake from the peer side.
-    let _peer = thread::spawn(move || {
+    // Drive the AllowSimultaneous handshake from the peer side. The thread's
+    // own assertions (ok_simultaneous, challenge tag, ack tag) are part of
+    // the witness, so the join must happen before the negotiated-flag check.
+    let peer = thread::spawn(move || {
         let mut stream = TcpStream::connect(listen_addr).expect("connect");
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -3931,6 +3858,8 @@ fn allow_simultaneous_expands_peer_digest_before_intersection() {
     let conn = listener
         .accept_with_timeout(Duration::from_secs(5))
         .expect("AllowSimultaneous with Mandatory25Digest composite flags must succeed");
+
+    peer.join().expect("peer thread");
 
     // Utf8Atoms = 0x10000 is one of the mandatory-25 flags the peer's
     // Mandatory25Digest shorthand expands to. The local default already carries
@@ -4035,10 +3964,13 @@ fn allow_simultaneous_unnamed_mandatory_flag_surfaces_bitmask_error() {
     // Before the fix: PeerStatusNotAllowed (the fallthrough -- no bitmask).
     match &err {
         DistBlockingError::MissingMandatoryFlags { missing } => {
+            // The peer word above carries every mandatory bit except
+            // Utf8Atoms, so the missing set is exactly that bit.
             let utf8atoms_bit: u64 = 0x1_0000;
-            assert!(
-                missing.bits() & utf8atoms_bit != 0,
-                "MissingMandatoryFlags must have Utf8Atoms bit set; got missing={:#x}",
+            assert_eq!(
+                missing.bits(),
+                utf8atoms_bit,
+                "MissingMandatoryFlags must be exactly Utf8Atoms; got missing={:#x}",
                 missing.bits()
             );
         }
@@ -4060,14 +3992,17 @@ fn allow_simultaneous_unnamed_mandatory_flag_surfaces_bitmask_error() {
 
 /// `AcceptRefused` carries an optional `status_write_error: Option<std::io::Error>`
 /// field. Verify that constructing an `AcceptRefused` variant with
-/// `status_write_error: Some(io::Error::other("test"))` is well-typed and
-/// that the `Display` impl includes the inner error description.
+/// `status_write_error: Some(io::Error::other("test"))` is well-typed, that
+/// the `Display` impl includes the inner error description, and that the
+/// nested cause is traversable through `Error::source`.
 ///
 /// This is a structural/compile-time test. We do not have a handy write-failure
 /// injection point without a custom adapter, so we pin the field's existence
 /// and basic usage.
 #[test]
 fn accept_refused_has_status_write_error_field() {
+    use std::error::Error as _;
+
     let peer = NodeName::parse("peer@127.0.0.1").expect("valid");
     let err = DistBlockingError::AcceptRefused {
         peer: Some(peer.clone()),
@@ -4081,14 +4016,34 @@ fn accept_refused_has_status_write_error_field() {
         s.contains("peer@127.0.0.1") || s.contains("Refuse"),
         "AcceptRefused Display must include peer or decision: {s}"
     );
+    // The nested status-write description must survive into the Display text.
+    assert!(
+        s.contains("test write failure"),
+        "AcceptRefused Display must include the status-write cause: {s}"
+    );
 
-    // Also verify None is accepted (the normal non-error case).
+    // The nested cause must be traversable through the standard source chain.
+    let source = err
+        .source()
+        .expect("AcceptRefused with a status_write_error must expose it as source");
+    assert_eq!(
+        source.to_string(),
+        "test write failure",
+        "source() must surface the status-write error"
+    );
+
+    // Also verify None is accepted (the normal non-error case): no source and
+    // no cause text.
     let err_none = DistBlockingError::AcceptRefused {
         peer: None,
         decision: AcceptDecision::NotAllowed,
         status_write_error: None,
     };
     assert!(!err_none.to_string().is_empty());
+    assert!(
+        err_none.source().is_none(),
+        "AcceptRefused without a status_write_error must have no source"
+    );
 }
 
 /// `AcceptDecision::UpPending` with a resolver returning `Err` aborts the
@@ -4223,9 +4178,9 @@ fn up_pending_with_resolver_err_aborts_handshake() {
 /// When `check_ip = true` and the connecting peer is on the same subnet as
 /// the listener (loopback to loopback), the accept succeeds.
 ///
-/// The subnet-membership logic is tested exhaustively in the unit tests inside
-/// `crate::check_ip`. This integration test confirms
-/// the option wires through the accept path correctly.
+/// The subnet-membership helper unit tests in `src/check_ip.rs` cover the
+/// bitwise logic; this integration test confirms the option wires through
+/// the accept path correctly.
 #[test]
 fn check_ip_true_allows_same_subnet_loopback_peer() {
     let local = HandshakeIdentity::new(
@@ -4348,7 +4303,11 @@ fn check_ip_true_rejects_peer_outside_scripted_subnet() {
     });
 
     let server_result = listener.accept_with_timeout(Duration::from_secs(5));
-    let _ = initiator_handle.join();
+    // The connector is deliberately best-effort (the accept-side check fires
+    // before handshake bytes), but a panic in it must still fail the test.
+    initiator_handle
+        .join()
+        .expect("connector thread must not panic");
 
     match server_result {
         Err(DistBlockingError::PeerOutsideLocalSubnet { peer }) => {
@@ -4462,14 +4421,24 @@ fn error_epmd_register_when_epmd_rejects() {
     // Scripted EPMD that accepts the connection and sends an ALIVE2_RESP
     // with result=1 (failure). Port 4369 registration uses ALIVE2_REQ/RESP.
     let (epmd_listener, epmd_addr) = bind_loopback();
-    let _epmd_handle = thread::spawn(move || {
+    let epmd_handle = thread::spawn(move || {
         // Accept the registration connection.
         epmd_listener.set_nonblocking(false).ok();
         if let Ok((mut stream, _)) = epmd_listener.accept() {
             stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            // Drain the ALIVE2_REQ bytes.
+            // Drain the ALIVE2_REQ bytes; the tag after the 2-byte EPMD
+            // length prefix is the request evidence for the rejection
+            // asserted below.
             let mut buf = [0u8; 256];
-            let _ = stream.read(&mut buf);
+            let n = stream.read(&mut buf).expect("read ALIVE2_REQ");
+            assert!(
+                n >= 3,
+                "EPMD stub must receive the registration request; got {n} bytes"
+            );
+            assert_eq!(
+                buf[2], 120,
+                "expected the ALIVE2_REQ tag 'x' after the length prefix"
+            );
             // Send ALIVE2_RESP: tag=121 ('y'), result=1 (failure), port=0, creation=0.
             // Wire: [tag:1][result:1][creation:2]
             let _ = stream.write_all(&[121u8, 1, 0, 0]);
@@ -4507,10 +4476,23 @@ fn error_epmd_register_when_epmd_rejects() {
     let err = bind(bind_addr, local, COOKIE.to_owned(), opts)
         .expect_err("bind should return EpmdRegister on failure");
 
-    assert!(
-        matches!(err, DistBlockingError::EpmdRegister { .. }),
-        "expected EpmdRegister, got: {err}"
-    );
+    match err {
+        DistBlockingError::EpmdRegister { source } => {
+            // The stub replied result=1, so the nested cause must carry it.
+            assert!(
+                matches!(
+                    source,
+                    erly_epmd::blocking::EpmdBlockingError::RegistrationRejected { raw_result: 1 }
+                ),
+                "expected RegistrationRejected {{ raw_result: 1 }}; got {source:?}"
+            );
+        }
+        other => panic!("expected EpmdRegister, got: {other}"),
+    }
+
+    // The stub's request assertions are part of the witness: the exchange
+    // has completed by the time bind returned its error.
+    epmd_handle.join().expect("EPMD stub thread");
 }
 
 // --- TooManyPendingHandshakes ---
@@ -4555,24 +4537,17 @@ fn error_too_many_pending_handshakes() {
 
 // --- HealthCheckMismatch ---
 
-// `HealthCheckMismatch` is raised from the `BadFrame { .. }` arm inside
-// `health_check`'s receive loop. In practice `poll()` intercepts `BadFrame`
-// via `signal_closed_or_err` and returns `DistEvent::Closed` before the
-// `health_check` loop can see the raw `BadFrame` variant. The arm is
-// therefore unreachable through the current call stack and the event is
-// never surfaced as `HealthCheckMismatch` to callers.
+// `HealthCheckMismatch` has two production sources:
 //
-// The driver comment at driver.rs (health_check receive loop) documents this:
-//   "poll intercepts BadFrame via signal_closed_or_err and converts it to
-//   DistEvent::Closed before this arm is reached. Unreachable in practice;
-//   retained defensively."
-//
-// There is no synthetic test for this variant: constructing a state where
-// `poll()` bypasses `signal_closed_or_err` would require introducing a
-// mock transport that violates the `BlockingTransport` contract or unsafe
-// field manipulation -- neither of which is appropriate without a real
-// engineering need. The variant is retained in the error enum for forward
-// compatibility should the driver logic change.
+// 1. The matched-reply path in `health_check`'s receive loop: the probe's
+//    own alias-tagged reply arrives, but its body is a `{badrpc, _}` or
+//    anything other than the peer's node-name atom. This path is live --
+//    the reply-matcher tests in `driver.rs` pin the badrpc-addressed-to-
+//    our-alias case at unit level.
+// 2. The `BadFrame { .. }` arm of the same loop, which is unreachable in
+//    practice: `poll()` intercepts `BadFrame` via `signal_closed_or_err`
+//    and returns `DistEvent::Closed` before the loop sees the raw variant.
+//    The driver comment on that arm documents it as retained defensively.
 
 // --- HandshakeFrameTooLarge ---
 
@@ -4646,8 +4621,10 @@ fn error_bad_alive_reply() {
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
 
     // Spawn a raw peer that sends a valid send_name, then reads the "alive"
-    // status, and replies with "garbage" instead of "true" or "false".
-    let _peer = thread::spawn(move || {
+    // status, and replies with "garbage" instead of "true" or "false". The
+    // thread's asserts are part of the witness, so join it before checking
+    // the acceptor error.
+    let peer = thread::spawn(move || {
         let mut stream = StdTcpStream::connect(listen_addr).expect("connect");
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -4693,10 +4670,19 @@ fn error_bad_alive_reply() {
         .accept_with_timeout(Duration::from_secs(5))
         .expect_err("bad alive reply must return an error");
 
-    assert!(
-        matches!(err, DistBlockingError::BadAliveReply { .. }),
-        "expected BadAliveReply, got: {err}"
-    );
+    peer.join().expect("peer thread");
+
+    match err {
+        DistBlockingError::BadAliveReply { got } => {
+            // The diagnostic must carry the raw offending body the peer sent.
+            assert_eq!(
+                got,
+                b"garbage".to_vec(),
+                "BadAliveReply must preserve the offending status body"
+            );
+        }
+        other => panic!("expected BadAliveReply, got: {other}"),
+    }
 }
 
 // --- PeerStatusNok ---
