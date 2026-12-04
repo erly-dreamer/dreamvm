@@ -270,13 +270,6 @@ where
     // at lines 1041-1050: updates HSData.this_node / this_creation and passes
     // the updated values to do_setnode. We mirror that here.
     let mut assigned_identity: Option<(NodeName, u32)> = None;
-    // Accumulate per-flag MissingMandatoryFlag events; the terminal
-    // FlagNegotiationFailed event signals when the full set is known.
-    // The shared machine emits one event per named missing flag, then the
-    // terminal diagnostic (or a Closed carrying the full mask when only
-    // unnamed bits are absent) -- report the complete set like the
-    // plaintext tokio and blocking adapters do.
-    let mut missing_flags = DFlags::from_bits(0);
 
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = time::timeout_at(deadline, stream.read(&mut read_buf))
@@ -313,9 +306,11 @@ where
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
                     return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
                 }
-                HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-                }
+                // Per-flag notices and the terminal diagnostic are both
+                // advisory: the shared machine always follows them with a
+                // Closed carrying the complete missing mask, which
+                // map_close_reason projects onto the typed error.
+                HandshakeEvent::MissingMandatoryFlag { .. } => {}
                 HandshakeEvent::Closed { reason } => {
                     return Err(map_close_reason(reason));
                 }
@@ -369,14 +364,10 @@ where
                 HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch
                 | HandshakeEvent::CookieEncodingError { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. }
                 | HandshakeEvent::AcceptorUpPending { .. }
                 | HandshakeEvent::WaitPending { .. }
                 | HandshakeEvent::DynamicPeerName { .. } => {}
-                HandshakeEvent::FlagNegotiationFailed { .. } => {
-                    return Err(TlsDistTokioError::MissingMandatoryFlags {
-                        missing: missing_flags,
-                    });
-                }
             }
         }
     };
@@ -479,9 +470,6 @@ where
 
     // Feed the initial send_name frame.
     let events = handshake.feed_bytes(&full_frame);
-    // Accumulate per-flag MissingMandatoryFlag events; the terminal
-    // FlagNegotiationFailed event signals when the full set is known.
-    let mut missing_flags = DFlags::from_bits(0);
     let mut pending = VecDeque::from(events);
     while let Some(event) = pending.pop_front() {
         match event {
@@ -497,17 +485,14 @@ where
             HandshakeEvent::AuthFailed { stage } => {
                 return Err(TlsDistTokioError::AuthFailed { stage });
             }
-            HandshakeEvent::MissingMandatoryFlag { flag } => {
-                missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-            }
+            // Advisory per-flag notices: the shared machine follows them
+            // with a Closed carrying the complete missing mask, which
+            // map_close_reason projects onto the typed error.
+            HandshakeEvent::MissingMandatoryFlag { .. } => {}
             HandshakeEvent::UnsupportedVersion { peer_supports } => {
                 return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
             }
-            HandshakeEvent::FlagNegotiationFailed { .. } => {
-                return Err(TlsDistTokioError::MissingMandatoryFlags {
-                    missing: missing_flags,
-                });
-            }
+            HandshakeEvent::FlagNegotiationFailed { .. } => {}
             HandshakeEvent::HandshakeComplete { .. } => unreachable!(
                 "HandshakeComplete cannot fire from AwaitingName on the TLS acceptor path"
             ),
@@ -621,20 +606,14 @@ where
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
                     return Err(TlsDistTokioError::PeerVersionTooOld { peer_supports });
                 }
-                HandshakeEvent::MissingMandatoryFlag { flag } => {
-                    missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
-                }
+                HandshakeEvent::MissingMandatoryFlag { .. } => {}
                 HandshakeEvent::Closed { reason } => return Err(map_close_reason(reason)),
                 HandshakeEvent::StatusAlive { .. }
                 | HandshakeEvent::DynamicNameProposed { .. }
                 | HandshakeEvent::EarlyStatus { .. }
                 | HandshakeEvent::ChallengeReplyMismatch
-                | HandshakeEvent::CookieEncodingError { .. } => {}
-                HandshakeEvent::FlagNegotiationFailed { .. } => {
-                    return Err(TlsDistTokioError::MissingMandatoryFlags {
-                        missing: missing_flags,
-                    });
-                }
+                | HandshakeEvent::CookieEncodingError { .. }
+                | HandshakeEvent::FlagNegotiationFailed { .. } => {}
                 // AcceptorUpPending / WaitPending: unreachable on the TLS
                 // acceptor path because run_acceptor_dist_handshake never
                 // calls mark_up_pending, and the sans-io machine gates both

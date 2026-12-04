@@ -325,6 +325,10 @@ pub struct TlsConnectOptions {
     /// Divisor controlling how often ticks are sent. Default: 4.
     pub tick_intensity: u32,
     /// Maximum bytes allowed in the write buffer before backpressure. Default: 16 MiB.
+///
+/// Minimum: one byte. Validation rejects a zero watermark because the
+/// pre-append refusal predicate (`pending >= watermark`) fires on an
+/// empty buffer and no message could ever be queued.
     pub max_pending_writes_bytes: usize,
     /// Backpressure warning threshold percentage. Default: 50.
     pub backpressure_warn_pct: u8,
@@ -928,7 +932,6 @@ impl DistTlsConfig {
     pub fn build_client(&self) -> Result<TlsConfig, ConfigError> {
         static SERVER_SIDE_PIN_VERIFIER: std::sync::OnceLock<Arc<dyn ServerCertVerifier>> =
             std::sync::OnceLock::new();
-        ensure_ring_crypto_provider();
         let additional_verifier: Option<Arc<dyn ServerCertVerifier>> = if self.node_name_pin {
             Some(Arc::clone(SERVER_SIDE_PIN_VERIFIER.get_or_init(|| {
                 Arc::new(crate::tokio::tls::cn_san_verifier::ServerSidePinVerifier)
@@ -960,7 +963,6 @@ impl DistTlsConfig {
     /// Load PEM files and build the acceptor [`TlsServerConfig`] (preferring
     /// TLS 1.3 with TLS 1.2 fallback).
     pub fn build_server(&self) -> Result<TlsServerConfig, ConfigError> {
-        ensure_ring_crypto_provider();
         let mode = match self.mode {
             PeerVerifyMode::ServerAuth => TlsServerMode::ServerAuth,
             PeerVerifyMode::MutualAuth => TlsServerMode::MutualAuth {
@@ -1008,12 +1010,6 @@ impl DistTlsConfig {
             .build_server()
             .map_err(crate::tokio::tls::error::TlsDistTokioError::TlsConfiguration)?;
         build_server_config(tls).map(Arc::new)
-    }
-}
-
-fn ensure_ring_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }
 
@@ -1120,4 +1116,32 @@ pub(crate) fn parse_private_key_from_bytes(
     let mut reader = BufReader::new(std::io::Cursor::new(bytes));
     PrivateKeyDer::from_pem_reader(&mut reader)
         .map_err(|e| ConfigError::InvalidPemBytes { label, source: e })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed PEM load must not install a process-wide crypto provider.
+    ///
+    /// The conversion helpers used to install the ring provider as the
+    /// process default before attempting the fallible file loads, so a
+    /// failed build left a global behind. The rustls builders supply their
+    /// provider directly, so no global is needed at any point.
+    #[test]
+    fn failed_config_build_does_not_install_a_process_crypto_provider() {
+        let config = DistTlsConfig::server_auth(
+            "/nonexistent/erly-dist-test-cert.pem",
+            "/nonexistent/erly-dist-test-key.pem",
+            "/nonexistent/erly-dist-test-ca.pem",
+        );
+        assert!(
+            config.build_client().is_err(),
+            "missing PEM files must fail the build"
+        );
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "a failed config build must not install a process-wide crypto provider"
+        );
+    }
 }

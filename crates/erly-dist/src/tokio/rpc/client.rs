@@ -201,33 +201,6 @@ where
         self.rpc_timeout = timeout;
     }
 
-    /// Run one RPC round trip with the client's configured
-    /// [`rpc_timeout`](AsyncClient::rpc_timeout).
-    ///
-    /// Encodes the call via the driver task's [`DriverCmd::IssueCall`]
-    /// command, then awaits the reply oneshot with a `tokio::time::timeout`
-    /// guard. On timeout, sends a `Cancel` command and returns
-    /// [`DriveError::Timeout`].
-    ///
-    /// Tell the driver to drop a pending call that this client has given up
-    /// on, awaiting queue capacity rather than dropping the command.
-    ///
-    /// `try_send` is not enough here. The command channel is bounded, and a
-    /// `Cancel` that does not land leaves the driver holding the pending
-    /// entry and its waker for the rest of the connection: no reply is coming
-    /// (the caller has stopped waiting), and the default
-    /// `ProactiveCancel::OnDispatch` only inspects a waker when its reply
-    /// arrives. A burst of concurrent timeouts is exactly when the channel is
-    /// full, so the drop would be systematic rather than incidental.
-    ///
-    /// Awaiting is bounded: the driver drains `cmd_rx` every loop iteration
-    /// and its outbound path cannot park, so capacity frees up promptly. If
-    /// the driver task is gone the send fails at once and there is nothing
-    /// left to cancel.
-    async fn cancel_pending(&self, pending_id: PendingId) {
-        let _ = self.cmd_tx.send(DriverCmd::Cancel { pending_id }).await;
-    }
-
     /// Returns the raw reply [`Term`]; the wrapper's query method decodes it.
     pub async fn run_rpc(&self, envelope: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_with_timeout(envelope, self.rpc_timeout).await
@@ -316,6 +289,12 @@ where
     /// admission itself carries no deadline: the channel send and the
     /// pending-id wait can extend the caller-visible wall-clock duration
     /// beyond `timeout` when the driver's command queue is saturated.
+    ///
+    /// On timeout the method returns [`DriveError::Timeout`] immediately
+    /// with the cancel guard still armed: the guard's Drop try-sends the
+    /// [`DriverCmd::Cancel`] command, and when the bounded command queue is
+    /// full it wakes the driver through `cancel_overflow` so the pending
+    /// entry is still retired without the caller waiting for capacity.
     pub async fn run_rpc_with_timeout(
         &self,
         envelope: RpcEnvelope,
@@ -348,8 +327,9 @@ where
             .await
             .map_err(|_| E::from(DriveError::DriverGone { label }))?;
 
-        // Retrieve the allocated pending id (for cancellation on timeout or drop).
-        let pending_id = cancel_guard
+        // Retrieve the allocated pending id: the guard keeps it armed so the
+        // timeout path and future drops cancel through it.
+        cancel_guard
             .await_call_id()
             .await
             .map_err(|_| E::from(DriveError::DriverGone { label }))?;
@@ -400,9 +380,11 @@ where
                 Err(E::from(DriveError::DriverGone { label }))
             }
             Err(_elapsed) => {
-                // Timeout: cancel the pending call and return Timeout.
-                self.cancel_pending(pending_id).await;
-                cancel_guard.disarm();
+                // Timeout: return with the cancel guard still armed. Its
+                // Drop try-sends the Cancel command, and a full command
+                // queue wakes the driver through `cancel_overflow`, so
+                // returning never waits on queue capacity: the reply
+                // deadline alone bounds this method.
                 Err(E::from(DriveError::Timeout { label, timeout }))
             }
         }
@@ -538,13 +520,14 @@ where
             .await
             .map_err(|_| E::from(DriveError::DriverGone { label }))?;
 
-        // The driver allocates the pending id internally. On
-        // SpawnNotNegotiated it forwards `None` (no pending entry to cancel)
-        // and the reply oneshot resolves to SpawnNotNegotiated before this
-        // id_rx resolves, so the second branch below attributes the failure
-        // correctly.
-        let pending_id = match cancel_guard.await_erpc_id().await {
-            Ok(Some(pending_id)) => pending_id,
+        // The driver allocates the pending id internally; the guard keeps
+        // whatever id was delivered so a timeout or drop can cancel it. On
+        // SpawnNotNegotiated the driver forwards `None` (no pending entry to
+        // cancel) and the reply oneshot resolves to SpawnNotNegotiated
+        // before this id_rx resolves, so the second branch below attributes
+        // the failure correctly.
+        match cancel_guard.await_erpc_id().await {
+            Ok(Some(_)) => {}
             Ok(None) => {
                 // SpawnNotNegotiated: the driver already fired reply_tx with
                 // CallOutcome::SpawnNotNegotiated. Await it for symmetry (and
@@ -594,8 +577,9 @@ where
                 Err(E::from(DriveError::DriverGone { label }))
             }
             Err(_elapsed) => {
-                self.cancel_pending(pending_id).await;
-                cancel_guard.disarm();
+                // Timeout: return with the cancel guard still armed, exactly
+                // like the legacy path above; the reply deadline alone
+                // bounds this method.
                 Err(E::from(DriveError::Timeout { label, timeout }))
             }
         }
@@ -871,6 +855,88 @@ mod tests {
             DriverCmd::Cancel { pending_id } => assert_eq!(pending_id, expected_erpc_id),
             _ => panic!("expected DriverCmd::Cancel"),
         }
+    }
+
+    #[::tokio::test]
+    async fn reply_timeout_returns_while_the_cancel_queue_is_full() {
+        use crate::tokio::rpc::driver::drive_loop_mut;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let cancel_overflow = Arc::new(Notify::new());
+        let mut driver = AsyncRpcDriver::new(IdleAdapter, test_rpc());
+        let client: AsyncClient<IdleAdapter, TestError> = AsyncClient {
+            cmd_tx: cmd_tx.clone(),
+            cancel_overflow: Arc::clone(&cancel_overflow),
+            task: ::tokio::spawn(async {}),
+            rpc_timeout: Duration::from_millis(20),
+            _marker: PhantomData,
+        };
+
+        {
+            let driver_fut =
+                drive_loop_mut(&mut driver, cmd_rx, None, Some(Arc::clone(&cancel_overflow)));
+            ::tokio::pin!(driver_fut);
+
+            let scenario = async {
+                let mut call_fut = Some(Box::pin(
+                    client.run_rpc_with_timeout(envelope(), Duration::from_millis(20)),
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                // Drive the call until IssueCall is admitted and the cancel
+                // guard is armed.
+                for _ in 0..8 {
+                    assert!(
+                        call_fut
+                            .as_mut()
+                            .unwrap()
+                            .as_mut()
+                            .poll(&mut cx)
+                            .is_pending()
+                    );
+                    ::tokio::task::yield_now().await;
+                }
+
+                // Hold the sole command permit so the timeout path's Cancel
+                // cannot enqueue. A timeout path that awaited this send would
+                // hang past the reply deadline instead of returning.
+                let permit = cmd_tx.reserve().await.expect("reserve sole permit");
+
+                let started = std::time::Instant::now();
+                let result = ::tokio::time::timeout(Duration::from_secs(2), call_fut.take().unwrap())
+                    .await
+                    .expect(
+                        "run_rpc_with_timeout must return at its reply deadline \
+                         even with a full command queue",
+                    );
+                let err = result.expect_err("no reply is coming");
+                assert!(
+                    matches!(err, TestError(DriveError::Timeout { .. })),
+                    "expected Timeout, got {err:?}"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "the timeout path must not wait on command-queue capacity"
+                );
+
+                // The armed guard try-sent its Cancel (full queue woke the
+                // driver through cancel_overflow). Free the permit and give
+                // the loop a moment to sweep.
+                drop(permit);
+                ::tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+
+            ::tokio::select! {
+                _ = &mut driver_fut => panic!("drive_loop_mut exited unexpectedly"),
+                _ = scenario => {}
+            }
+        }
+
+        assert_eq!(
+            driver.rpc_pending_count(),
+            0,
+            "the timed-out call must be retired"
+        );
+        assert_eq!(driver.waker_count(), 0, "the waker must be swept");
     }
 
     #[::tokio::test]

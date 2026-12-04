@@ -630,20 +630,21 @@ async fn accept_surfaces_corrupt_tls_handshake_bytes() {
     );
 }
 
-/// The TLS initiator accumulates every missing mandatory flag before
-/// reporting, like the plaintext tokio and blocking adapters.
+/// The TLS initiator reports the complete mandatory-flag mask.
 ///
 /// The scripted TLS acceptor replies `ok`, then sends a `send_challenge`
-/// whose flag set strips two flags outside the OTP-25 expansion set
-/// (`UnlinkId`, `V4Nc`). The shared machine emits one `MissingMandatoryFlag`
-/// event per flag and a terminal `FlagNegotiationFailed`; the initiator must
-/// report the complete set (`dist_util.erl` accumulates all missing flags
-/// before reporting).
+/// whose flag set strips `UnlinkId`, `V4Nc`, `Mandatory25Digest`, and
+/// `ExtendedReferences`. Clearing the digest bit disables the OTP-25
+/// shorthand expansion, so `ExtendedReferences` stays genuinely missing:
+/// a mixed omission. The shared machine emits advisory per-flag notices
+/// followed by a `Closed` carrying the complete mask; the adapter must
+/// project that mask unchanged (`dist_util.erl` accumulates all missing
+/// flags before reporting).
 ///
-/// Fail-when-reverted: an initiator that returns on the first per-flag event
-/// reports a one-flag set and the assertions below fail.
+/// Fail-when-reverted: an initiator that returns on the first advisory
+/// notice reports a single flag and the exact-mask assertion fails.
 #[tokio::test]
-async fn initiator_accumulates_all_missing_mandatory_flags() {
+async fn initiator_reports_the_full_missing_mandatory_mask() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // TLS dist frames with Packet4: 4-byte big-endian length prefix.
@@ -671,12 +672,19 @@ async fn initiator_accumulates_all_missing_mandatory_flags() {
         .expect("bind");
     let addr = listener.local_addr().expect("local_addr");
 
-    // These two flags are NOT in the OTP-25 expand_mandatory_25_flag
-    // expansion set, so they are still absent after expansion.
+    // Digest cleared plus two individual bits: the digest disables the
+    // OTP-25 expansion, so ExtendedReferences is missing on top of the
+    // OTP-26 bits. Mandatory25Digest itself is not in DFLAG_DIST_MANDATORY,
+    // so the expected mask is exactly these three flags.
     let peer_flags = DFlags::default()
         .clear(DFlag::UnlinkId)
         .clear(DFlag::V4Nc)
-        .bits();
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::ExtendedReferences);
+    let expected_missing =
+        DFlags::from_bits(
+            DFlag::ExtendedReferences.bits() | DFlag::V4Nc.bits() | DFlag::UnlinkId.bits(),
+        );
 
     let server_task = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.expect("accept tcp");
@@ -697,7 +705,7 @@ async fn initiator_accumulates_all_missing_mandatory_flags() {
         tls.write_all(&frame4(b"sok")).await.expect("write status");
         let name = b"server@127.0.0.1";
         let mut challenge = vec![b'N'];
-        challenge.extend_from_slice(&peer_flags.to_be_bytes());
+        challenge.extend_from_slice(&peer_flags.bits().to_be_bytes());
         challenge.extend_from_slice(&12345u32.to_be_bytes());
         challenge.extend_from_slice(&7u32.to_be_bytes());
         challenge.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -730,23 +738,91 @@ async fn initiator_accumulates_all_missing_mandatory_flags() {
         .await
         .expect_err("peer missing mandatory flags must be rejected");
 
-    let missing = match err {
-        TlsDistTokioError::MissingMandatoryFlags { missing } => missing,
+    match err {
+        TlsDistTokioError::MissingMandatoryFlags { missing } => {
+            assert_eq!(
+                missing, expected_missing,
+                "the initiator must report the complete missing mask; got {missing:?}"
+            );
+        }
         other => panic!("expected MissingMandatoryFlags, got: {other:?}"),
-    };
-    assert!(
-        missing.bits() & DFlag::UnlinkId.bits() != 0,
-        "UnlinkId must be in the missing set; got missing={:#x}",
-        missing.bits()
-    );
-    assert!(
-        missing.bits() & DFlag::V4Nc.bits() != 0,
-        "V4Nc must be in the missing set; got missing={:#x}",
-        missing.bits()
-    );
+    }
 
     // The scripted peer must have completed its script.
     let _tls = server_task.await.expect("scripted peer task");
+}
+
+/// The TLS acceptor reports the complete mandatory-flag mask offered by
+/// the initiator's `send_name`.
+///
+/// The initiator connects with the same mixed omission as the initiator
+/// fixture (digest bit plus individual mandatory bits cleared); the
+/// listener's accept must project the shared machine's terminal mask
+/// unchanged.
+///
+/// Fail-when-reverted: an acceptor that returns on the first advisory
+/// notice reports a single flag and the exact-mask assertion fails.
+#[tokio::test]
+async fn acceptor_reports_the_full_missing_mandatory_mask() {
+    let certs = generate_test_certs();
+    let acceptor_id = acceptor_identity("server@127.0.0.1");
+    let (addr, mut listener) = bind_test_listener_retry(&acceptor_id, |_addr| {
+        accept_opts(insecure_server_config(&certs))
+    })
+    .await;
+
+    let expected_missing =
+        DFlags::from_bits(
+            DFlag::ExtendedReferences.bits() | DFlag::V4Nc.bits() | DFlag::UnlinkId.bits(),
+        );
+
+    let accept_task = tokio::spawn(async move { listener.accept().await });
+
+    let stripped_flags = DFlags::default()
+        .clear(DFlag::UnlinkId)
+        .clear(DFlag::V4Nc)
+        .clear(DFlag::Mandatory25Digest)
+        .clear(DFlag::ExtendedReferences);
+    let local_id = HandshakeIdentity::new(
+        NodeName::parse("client@127.0.0.1").expect("valid node name"),
+        1,
+        HandshakeRole::Initiator,
+        stripped_flags,
+    );
+    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
+    let connect_opts = erly_dist::tokio::tls::TlsConnectOptions {
+        epmd_address: addr,
+        connect_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(10),
+        net_ticktime: Duration::from_secs(60),
+        tick_intensity: 4,
+        max_pending_writes_bytes: 16 * 1024 * 1024,
+        backpressure_warn_pct: 50,
+        backpressure_recover_pct: 25,
+        tls: insecure_tls_config(),
+        alive_resolution: erly_dist::tokio::tls::AliveResolution::Decline,
+        dynamic_name_admission: None,
+    };
+    let client_result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).await;
+
+    let server_err = accept_task
+        .await
+        .expect("accept task panicked")
+        .expect_err("the stripped peer flags must fail the accept");
+    match server_err {
+        TlsDistTokioError::MissingMandatoryFlags { missing } => {
+            assert_eq!(
+                missing, expected_missing,
+                "the acceptor must report the complete missing mask; got {missing:?}"
+            );
+        }
+        other => panic!("expected MissingMandatoryFlags, got: {other:?}"),
+    }
+    // The initiator observes the acceptor's fail-closed close.
+    assert!(
+        client_result.is_err(),
+        "the initiator must fail when the acceptor rejects its flags"
+    );
 }
 
 #[tokio::test]

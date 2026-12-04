@@ -1048,6 +1048,118 @@ mod tests {
         accepted: usize,
     }
 
+    /// A quiet peer: every poll returns an empty batch, so `step` completes
+    /// and the test can drive steps deterministically.
+    struct QuietAdapter;
+
+    impl AsyncAdapter for QuietAdapter {
+        type Error = DummyErr;
+
+        async fn send(&mut self, _msg: DistMessage) -> Result<(), DummyErr> {
+            Ok(())
+        }
+
+        fn enqueue(&mut self, _msg: DistMessage) -> Result<(), EnqueueError<DummyErr>> {
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, DummyErr> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            0
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, DummyErr> {
+            Ok(Vec::new())
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
+    /// A peer that answers the first issued call with a reply and a `Closed`
+    /// in the same poll batch, in that order.
+    struct ReplyThenCloseAdapter {
+        alias: Option<(erly_symbols::Ref, erly_symbols::Pid)>,
+        batch_emitted: bool,
+    }
+
+    impl ReplyThenCloseAdapter {
+        fn capture_alias(&mut self, msg: &DistMessage) {
+            let DistMessage::RegSend { from, message, .. } = msg else {
+                return;
+            };
+            let Term::Tuple(elems) = message else {
+                return;
+            };
+            let Some(Term::Tuple(from_with_alias)) = elems.get(1) else {
+                return;
+            };
+            let Some(Term::List { tail, .. }) = from_with_alias.get(1) else {
+                return;
+            };
+            let Term::Reference(alias_ref) = &**tail else {
+                return;
+            };
+            self.alias = Some((alias_ref.clone(), from.clone()));
+        }
+    }
+
+    impl AsyncAdapter for ReplyThenCloseAdapter {
+        type Error = DummyErr;
+
+        async fn send(&mut self, msg: DistMessage) -> Result<(), DummyErr> {
+            self.capture_alias(&msg);
+            Ok(())
+        }
+
+        fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<DummyErr>> {
+            self.capture_alias(&msg);
+            Ok(())
+        }
+
+        fn try_flush(&mut self) -> Result<usize, DummyErr> {
+            Ok(0)
+        }
+
+        fn pending_write_bytes(&self) -> usize {
+            0
+        }
+
+        async fn poll(&mut self) -> Result<Vec<DistEvent>, DummyErr> {
+            if self.batch_emitted {
+                return Ok(Vec::new());
+            }
+            self.batch_emitted = true;
+            let Some((alias, from)) = self.alias.take() else {
+                return Ok(Vec::new());
+            };
+            let tag = Term::List {
+                elements: vec![Term::Atom(Atom::known("alias"))],
+                tail: Box::new(Term::Reference(alias.clone())),
+            };
+            let reply = Term::Tuple(vec![tag, Term::Atom(Atom::known("won"))]);
+            let reply_event = DistEvent::Message(Box::new(DistMessage::AliasSend {
+                from,
+                alias,
+                message: reply,
+                trace_token: None,
+            }));
+            let close_event = DistEvent::Closed {
+                reason: crate::NodeDownReason::ConnectionClosed,
+            };
+            // Reply first, close second: one poll batch in reply-wins order.
+            Ok(vec![reply_event, close_event])
+        }
+
+        fn negotiated_flags(&self) -> DFlags {
+            DFlags::default()
+        }
+    }
+
     impl AsyncAdapter for FullAfterOneAdapter {
         type Error = DummyErr;
 
@@ -1115,5 +1227,93 @@ mod tests {
         // Call 2 is purged immediately; live call 3 and the uncorrelated cast stay.
         assert_eq!(driver.pending_outbound(), (1, 2));
         assert_eq!(driver.wakers.len(), 2);
+    }
+
+    #[::tokio::test]
+    async fn every_nth_step_sweep_retires_dropped_receivers() {
+        let local =
+            LocalCaller::try_from_raw(NodeName::parse("erly@127.0.0.1").unwrap(), 1).unwrap();
+        let config = DriverConfig {
+            proactive_cancel: ProactiveCancel::EveryNthStep(NonZeroUsize::new(2).unwrap()),
+            ..DriverConfig::default()
+        };
+        let mut driver = AsyncRpcDriver::with_config(QuietAdapter, Rpc::new(local, false), config);
+
+        let (tx, rx) = oneshot::channel();
+        let (_, send) = driver
+            .issue_call(Atom::known("m"), Atom::known("f"), Term::Nil, tx)
+            .await;
+        send.expect("issue ok");
+        assert_eq!(driver.waker_count(), 1);
+
+        drop(rx);
+        let r1 = driver.step().await;
+        assert!(
+            matches!(r1, StepResult::Continue),
+            "step 1 must not sweep: {r1:?}"
+        );
+        assert_eq!(
+            driver.waker_count(),
+            1,
+            "step 1 must leave the closed waker in place"
+        );
+        assert_eq!(
+            driver.rpc_pending_count(),
+            1,
+            "step 1 must leave the pending call in place"
+        );
+
+        let r2 = driver.step().await;
+        assert!(
+            matches!(r2, StepResult::Continue),
+            "step 2 must sweep and continue: {r2:?}"
+        );
+        assert_eq!(
+            driver.waker_count(),
+            0,
+            "the second step's sweep must drop the closed waker"
+        );
+        assert_eq!(
+            driver.rpc_pending_count(),
+            0,
+            "the second step's sweep must retire the pending call"
+        );
+    }
+
+    #[::tokio::test]
+    async fn reply_wins_when_close_shares_its_poll_batch() {
+        let local =
+            LocalCaller::try_from_raw(NodeName::parse("erly@127.0.0.1").unwrap(), 1).unwrap();
+        let mut driver = AsyncRpcDriver::new(
+            ReplyThenCloseAdapter {
+                alias: None,
+                batch_emitted: false,
+            },
+            Rpc::new(local, false),
+        );
+
+        let (tx, rx) = oneshot::channel();
+        let (_, send) = driver
+            .issue_call(Atom::known("m"), Atom::known("f"), Term::Nil, tx)
+            .await;
+        send.expect("issue ok");
+
+        // One poll batch carries [Message(reply), Closed]: the reply
+        // resolves the waker, then the close drains the rest.
+        let r1 = driver.step().await;
+        assert!(
+            matches!(
+                r1,
+                StepResult::Closed {
+                    reason: ClosedReason::ConnectionClosed
+                }
+            ),
+            "the shared-batch close must surface on the same step: {r1:?}"
+        );
+        let outcome = rx.await.expect("waker notified");
+        assert!(
+            matches!(&outcome, CallOutcome::Reply(Status::Ready(t)) if t == &Term::Atom(Atom::known("won"))),
+            "the reply must win over the close in its own batch: {outcome:?}"
+        );
     }
 }

@@ -215,51 +215,50 @@ async fn closed_event_carries_real_reason() {
 }
 
 // ---------------------------------------------------------------------------
-// Reply-wins: a reply that resolved is delivered even when the connection
-// closes in the same poll batch (mirrors the blocking drive loop).
+// Same-batch reply/close ordering: one poll batch carries both, and each
+// order resolves the waker with the right outcome (reply-wins when the
+// reply precedes the close is pinned in-crate with a scripted adapter;
+// this fixture pins the close-first order through the shared mock).
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn reply_wins_over_simultaneous_close() {
+async fn close_preceding_reply_in_one_batch_resolves_node_down() {
     use dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter;
+    use erly_dist::{DistEvent, NodeDownReason};
     use erly_dist::tokio::rpc::ClosedReason;
 
-    // replies_then_drop: the call's reply is delivered, then the next poll
-    // emits Closed. The reply must win.
-    let reply = Term::Atom(atom("won"));
-    let (adapter, _sent) = MockAsyncAdapter::replies_then_drop(vec![reply.clone()]);
+    // inject_then_reply prepends the injected events, so the first poll
+    // batch is [Closed, Reply]: the close disconnects the state machine
+    // before the reply arrives, and the late reply must not resurrect the
+    // pending call as Ready.
+    let reply = Term::Atom(atom("late"));
+    let close = DistEvent::Closed {
+        reason: NodeDownReason::ConnectionClosed,
+    };
+    let (adapter, _sent) = MockAsyncAdapter::inject_then_reply(vec![close], vec![reply.clone()]);
     let rpc = mock_rpc();
     let mut driver = AsyncRpcDriver::new(adapter, rpc);
 
     let (tx, rx) = oneshot::channel();
-    // `issue_call` sends the request here (alias captured).
     let (_, send) = driver.issue_call(atom("m"), atom("f"), Term::Nil, tx).await;
     send.expect("issue ok");
 
-    // Step: poll synthesises the reply; on_event resolves + fires the waker.
-    // The Closed the mock emits on the *next* poll never reaches this waker
-    // (it was removed on dispatch), and that next step must surface the
-    // close cleanly.
     let r1 = driver.step().await;
-    assert!(matches!(r1, StepResult::Continue), "step: {r1:?}");
-
-    let outcome = rx.await.expect("waker notified");
-    assert!(
-        matches!(outcome, CallOutcome::Reply(erly_dist::rpc::Status::Ready(ref t)) if t == &reply),
-        "reply should win over the subsequent close: {outcome:?}"
-    );
-
-    // The close the mock emits after the script is exhausted surfaces on the
-    // next step, without disturbing the already-resolved waker.
-    let r2 = driver.step().await;
     assert!(
         matches!(
-            r2,
+            r1,
             StepResult::Closed {
                 reason: ClosedReason::ConnectionClosed
             }
         ),
-        "the follow-up close must surface as StepResult::Closed, got {r2:?}"
+        "the shared-batch close must surface on the same step: {r1:?}"
+    );
+
+    let outcome = rx.await.expect("waker notified");
+    assert!(
+        matches!(outcome, CallOutcome::Closed(ClosedReason::ConnectionClosed)),
+        "a reply that arrives after the close in the same batch must not \
+         win: {outcome:?}"
     );
 }
 
