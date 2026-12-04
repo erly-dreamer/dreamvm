@@ -51,16 +51,22 @@ fn find_beam_chunk<'a>(beam: &'a [u8], id: &[u8; 4]) -> Option<&'a [u8]> {
         let chunk_id = &beam[pos..pos + 4];
         let chunk_size = u32::from_be_bytes(beam[pos + 4..pos + 8].try_into().ok()?) as usize;
         let data_start = pos + 8;
-        let data_end = data_start + chunk_size;
-        if data_end > beam.len() {
+        // The chunk payload must lie inside the declared form extent, not
+        // merely inside the physical blob.
+        let Some(data_end) = data_start.checked_add(chunk_size) else {
+            break;
+        };
+        if data_end > form_end {
             break;
         }
         if chunk_id == id.as_ref() {
             return Some(&beam[data_start..data_end]);
         }
         // Advance past data + padding to 4-byte boundary.
-        let padded = (chunk_size + 3) & !3;
-        pos = data_start + padded;
+        let Some(padded) = data_start.checked_add((chunk_size + 3) & !3) else {
+            break;
+        };
+        pos = padded;
     }
     None
 }
