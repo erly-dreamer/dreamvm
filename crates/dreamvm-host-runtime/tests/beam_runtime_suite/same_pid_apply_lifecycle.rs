@@ -61,22 +61,26 @@ fn count(counter: &AtomicUsize) -> usize {
 }
 
 /// `process_info(Pid, current_function)` names `function` in `module`.
-/// A failed or timed-out request counts as "not yet"; each request is bounded
-/// by the wait's remaining budget so a wedged VM reports at the deadline.
+/// A failed or timed-out request is a broken probe, not a "not yet": surface
+/// it. `undefined` (the pid is alive but running elsewhere) reads as not yet.
+/// Each request is bounded by the wait's remaining budget so a wedged VM
+/// reports at the deadline.
 fn runs(node: &Node, pid: &Pid, module: &str, function: &str, timeout: Duration) -> bool {
-    let info = node.eval_blocking::<_, OwnedTerm>(
-        "erlang",
-        "process_info",
-        &[
-            OwnedTerm::encode(pid).expect("pid"),
-            OwnedTerm::from_atom(atom("current_function")),
-        ],
-        timeout,
-    );
-    matches!(
-        info.map(|term| term.decode::<(Atom, (Atom, Atom, i64))>()),
-        Ok(Ok((_, (m, f, _)))) if m == atom(module) && f == atom(function)
-    )
+    let info = node
+        .eval_blocking::<_, OwnedTerm>(
+            "erlang",
+            "process_info",
+            &[
+                OwnedTerm::encode(pid).expect("pid"),
+                OwnedTerm::from_atom(atom("current_function")),
+            ],
+            timeout,
+        )
+        .expect("process_info/2 answers");
+    match info.decode::<(Atom, (Atom, Atom, i64))>() {
+        Ok((_, (m, f, _))) => m == atom(module) && f == atom(function),
+        Err(_) => false,
+    }
 }
 
 fn wait_until_runs(node: &Node, pid: &Pid, module: &str, function: &str) {
@@ -125,13 +129,19 @@ fn watcher(node: &Node) -> (Pid, mpsc::Receiver<&'static str>, mpsc::Receiver<St
     (pid, running, down)
 }
 
-/// Polls `running` from the caller's executor until it reports.
+/// Polls `running` from the caller's executor until it reports. A closed
+/// channel means the watcher died before the apply ran; that is a failure.
 async fn until(running: &mpsc::Receiver<&'static str>) {
     loop {
-        if running.try_recv().is_ok() {
-            return;
+        match running.try_recv() {
+            Ok(_) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                panic!("the watcher died before the apply ran")
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -191,24 +201,23 @@ fn an_apply_dropped_before_it_starts_never_runs() {
                 }
                 () = std::future::ready(()) => {}
             }
-            // Poll past any turn a started apply would have run in: the marker
-            // must never appear, and the body reports only after the window
-            // closes (or immediately if it does).
-            let mut stored: Option<Atom> = None;
-            let window = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < window {
-                if let Some(seen) = ctx.pdict_get("applied").await.expect("get") {
-                    stored = Some(seen);
-                    break;
-                }
-                ctx.sleep(Duration::from_millis(10)).await;
-            }
+            // Same-pid applies run in FIFO order: once this `get` executes,
+            // a started `put` would already have stored the key. The dropped
+            // one never did, so the key reads as `undefined`.
+            let stored: Atom = ctx
+                .apply("erlang", "get", &[atom("applied")])
+                .await
+                .expect("get");
             let _ = tx.send(stored);
             let _ = ctx.recv::<OwnedTerm>().await;
             Ok(())
         }))
         .expect("process starts");
-    assert_eq!(rx.recv_timeout(TIMEOUT).expect("reports"), None);
+    assert_eq!(
+        rx.recv_timeout(TIMEOUT).expect("reports"),
+        atom("undefined"),
+        "the dropped put never stored the key"
+    );
     assert!(process.is_alive(), "nothing ran that needs undoing");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
