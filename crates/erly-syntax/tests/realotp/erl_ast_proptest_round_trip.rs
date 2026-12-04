@@ -47,6 +47,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use super::common;
 
@@ -163,7 +164,8 @@ fn arb_cons_list_expr() -> BoxedStrategy<Expr> {
         .boxed()
 }
 
-// ASCII string. Codepoints 0x20..0x7f only, all printable, no control chars.
+// ASCII string. Codepoints 0x21..=0x7e only (`!` through `~`): every
+// character printable and non-space, no control chars.
 fn arb_string_expr() -> BoxedStrategy<Expr> {
     proptest::string::string_regex("[!-~]{0,8}")
         .expect("valid regex")
@@ -515,6 +517,54 @@ fn probe_path() -> PathBuf {
     ws_root.join("crates/xtask/oracles/erl-ast/round_trip_probe.erl")
 }
 
+/// Wall-clock bound for one escript probe run. A healthy batch of a few
+/// printed modules compiles in well under a second; the bound exists so a
+/// wedged probe is killed with a leg-specific diagnostic instead of
+/// running to nextest's process-group termination.
+const PROBE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Wait for `child` with a local deadline, killing it and panicking with
+/// the bound when it expires.
+///
+/// stdout/stderr drain on background threads so a chatty probe cannot
+/// wedge on pipe backpressure while the deadline polls for exit.
+fn wait_bounded(mut child: std::process::Child, deadline: Duration) -> std::process::Output {
+    let started = Instant::now();
+    fn drain<R: std::io::Read + Send + 'static>(
+        pipe: Option<R>,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            }
+            buf
+        })
+    }
+    let stdout_buf = drain(child.stdout.take());
+    let stderr_buf = drain(child.stderr.take());
+
+    loop {
+        match child.try_wait().expect("probe waitstate failed") {
+            Some(status) => {
+                let stdout = stdout_buf.join().unwrap_or_default();
+                let stderr = stderr_buf.join().unwrap_or_default();
+                return std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                };
+            }
+            None if started.elapsed() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("escript probe did not finish within {deadline:?}; killed it");
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 // Send a batch of (description, source) pairs to one escript run.
 // Returns a Vec<(description, Result<etf_bytes, error_message>)>.
 fn probe_batch(pairs: &[(String, String)]) -> Vec<(String, Result<Vec<u8>, String>)> {
@@ -535,7 +585,7 @@ fn probe_batch(pairs: &[(String, String)]) -> Vec<(String, Result<Vec<u8>, Strin
     }
     drop(child.stdin.take());
 
-    let output = child.wait_with_output().expect("probe did not finish");
+    let output = wait_bounded(child, PROBE_DEADLINE);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         panic!("escript probe exited non-zero: {stderr}");

@@ -234,6 +234,22 @@ fn run_realfixture_with(
     let original_result = probe_call(original_source, entry_fn, arity, args, "original");
     let rewritten_result = probe_call(&rewritten_source, entry_fn, arity, args, "rewritten");
 
+    // The fixtures all call total functions with valid arguments, so both
+    // legs must produce actual return values. A payload the probe labels
+    // as an error (compile failure, load failure, call exception, or
+    // arg-parse failure) must fail the leg outright: matching error
+    // strings are not return parity, or two identically-broken legs
+    // would pass.
+    for (label, payload) in [
+        ("original", &original_result),
+        ("rewritten", &rewritten_result),
+    ] {
+        assert!(
+            !payload.starts_with("error:") && !payload.starts_with("load_error:"),
+            "{label} leg of {entry_fn}/{arity} failed instead of returning: {payload}"
+        );
+    }
+
     assert_eq!(
         original_result, rewritten_result,
         "return values must match:\n  original:  {original_result}\n  rewritten: {rewritten_result}"
