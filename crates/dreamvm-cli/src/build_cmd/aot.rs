@@ -40,6 +40,10 @@ pub(super) struct AotEmitInputs<'a> {
     pub has_beam_std: bool,
     pub rust_target: &'a str,
     pub snapshot_frozen_atoms: Option<Arc<FrozenAtomBase>>,
+    /// The frozen-atom table carried by the embedded bundle, if any. A
+    /// standalone build (`snapshot_frozen_atoms: None`) decodes it, and a
+    /// table that does not decode fails the build.
+    pub carried_frozen_seed: Option<&'static [u8]>,
     pub otp_archive_bytes: Option<&'a [u8]>,
     pub elixir_archive_bytes: Option<&'a [u8]>,
     pub extra_exclude_modules: &'a BTreeSet<String>,
@@ -54,6 +58,7 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
         has_beam_std,
         rust_target,
         snapshot_frozen_atoms,
+        carried_frozen_seed,
         otp_archive_bytes,
         elixir_archive_bytes,
         extra_exclude_modules,
@@ -90,12 +95,16 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
         Some(snap) => (snap, false),
         None => {
             #[cfg(feature = "embedded-otp")]
-            let base_opt = decode_carried_frozen_seed(
-                manifest.runtime.profile,
-                dreamvm_embedded_bundles::embedded_frozen_atoms_bytes(),
-            )?;
+            let base_opt =
+                decode_carried_frozen_seed(manifest.runtime.profile, carried_frozen_seed)?;
             #[cfg(not(feature = "embedded-otp"))]
-            let base_opt: Option<FrozenAtomBase> = None;
+            let base_opt: Option<FrozenAtomBase> = {
+                debug_assert!(
+                    carried_frozen_seed.is_none(),
+                    "a carried frozen seed requires the embedded-otp feature"
+                );
+                None
+            };
             let built = build_bundle_aot_frozen_atoms(&runtime_bundle, base_opt.as_ref())
                 .map_err(|e| e.to_string())?;
             (built, true)

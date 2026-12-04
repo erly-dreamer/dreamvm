@@ -347,10 +347,10 @@ fn probe_matrix(
         run(&["-sname", node, "-h", &c_home, "-a", "erlang node []"]),
     );
 
-    // --- long-form target spelling ----------------------------------------
-    // The peer is the short-name node started above; these cases pass the
-    // host-qualified `node@host` spelling through -n / -name / -sname against
-    // it, so they pin target spelling, not a long-name distribution session.
+    // Long-form target spelling: the peer is the short-name node started
+    // above; these cases pass the host-qualified `node@host` spelling through
+    // -n / -name / -sname against it, so they pin target spelling, not a
+    // long-name distribution session.
     let host = short_hostname(otp_root);
     let long_target = format!("{node}@{host}");
     let c_n = next_client();

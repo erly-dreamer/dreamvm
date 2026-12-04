@@ -225,7 +225,7 @@ fn run_driver(
 }
 
 /// Every concurrency / isolation / explicit-lock probe in the stable driver
-/// produces a byte-identical result on DREAM (`dreamvm escript` -- real
+/// produces the same selected rows on DREAM (`dreamvm escript`, real
 /// `mnesia.beam` over DREAM's ETS + scheduler) and the pinned OTP (`escript`). OTP
 /// runs live as a sanity gate; a baseline drift fails loudly.
 ///
@@ -260,12 +260,11 @@ fn dream_mnesia_concurrency_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM mnesia concurrency/isolation/lock result diverged from the pinned OTP \
-         (a divergence routes into the DREAM ETS / BIF / scheduler layer, never mnesia.beam)"
+        "DREAM mnesia concurrency/isolation/lock result diverged from the pinned OTP"
     );
 }
 
-/// Contended multi-writer transactions serialize byte-identically to OTP under
+/// Contended multi-writer transactions serialize to OTP's same selected rows under
 /// multiple schedulers (pinned via `DREAMVM_SCHEDULERS=2`): `N` transactions each
 /// increment one write-locked key, so a correct VM commits all `N`
 /// (`workers_done == N`, final value `N`).

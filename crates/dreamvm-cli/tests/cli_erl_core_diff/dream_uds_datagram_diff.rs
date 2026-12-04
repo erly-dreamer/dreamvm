@@ -16,7 +16,7 @@
 //!
 //! The probe binds two Unix datagram sockets at fixed paths, sends a datagram
 //! from A to B and reads it back, and checks the `sockname` / peer-address
-//! shapes. Fixed paths (not PID-derived) keep the printed terms byte-identical
+//! shapes. Fixed paths (not PID-derived) keep the printed terms identical
 //! across the two sequential runs (both delete the paths first).
 //!
 //! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
@@ -104,7 +104,7 @@ const OTP_ROWS: [&str; 6] = [
 ];
 
 /// Classic `gen_udp` over a `{local, Path}` Unix-domain datagram socket produces
-/// byte-identical results on DREAM (`dreamvm escript`) and the pinned OTP
+/// the same selected rows on DREAM (`dreamvm escript`) and the pinned OTP
 /// (`escript`): the same `sockname` shape (`{ok, {local, <<Path>>}}`), the same
 /// `send/3` to a peer path, and the same `recv` peer-address shape
 /// (`{ok, {{local, <<Path>>}, 0, Data}}`). A divergence means DREAM either fails

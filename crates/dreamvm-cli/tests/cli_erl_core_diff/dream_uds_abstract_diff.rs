@@ -166,11 +166,7 @@ const OTP_ROWS: [&str; PROBE_LINES] = [
 
 /// The selected verdict rows for Unix-domain sockets over Linux abstract
 /// addresses, and the reasons the Unix-domain address paths report, compare
-/// equal on DREAM (`dreamvm escript`) and the pinned OTP (`escript`). A
-/// divergence means DREAM either cannot express the abstract address (the
-/// original defect: `{error, closed}` on every line), reports a different
-/// send, receive or duplicate-bind outcome, or names a failure differently
-/// from `erl_errno_id`.
+/// equal on DREAM (`dreamvm escript`) and the pinned OTP (`escript`).
 #[test]
 fn dream_uds_abstract_addresses_match_otp() {
     let Some(otp_root) = otp_root() else {

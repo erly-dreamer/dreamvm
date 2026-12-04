@@ -6,8 +6,8 @@
 //! whole stack end-to-end through
 //! `dreamvm escript` (the real bytecode path: `mnesia:start()` over RAM schema,
 //! its supervisor tree, transactions, dirty ops, indexes, select/match-spec,
-//! qlc) and asserts DREAM's printed result for each probe is byte-identical to
-//! The pinned OTP's `escript` on the same driver.
+//! qlc) and asserts DREAM's selected `tag|term` rows compare equal to the
+//! pinned OTP's `escript` on the same driver.
 //!
 //! ## Surface covered
 //!
@@ -397,7 +397,6 @@ fn dream_mnesia_advanced_matches_otp() {
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM mnesia advanced-op result diverged from the pinned OTP \
-         (a divergence routes into the DREAM ETS / BIF / interp layer, never mnesia.beam)"
+        "DREAM mnesia advanced-op result diverged from the pinned OTP"
     );
 }

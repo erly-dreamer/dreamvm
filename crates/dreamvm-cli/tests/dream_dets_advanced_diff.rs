@@ -301,10 +301,11 @@ fn run_driver(
         .collect()
 }
 
-/// Every advanced dets operation in the driver produces a byte-identical result
-/// on DREAM (`dreamvm escript` -- real `dets.beam` over DREAM's `prim_file` + ETS +
-/// match-spec machinery) and the pinned OTP (`escript`). OTP runs live as a sanity
-/// gate; a baseline drift fails loudly rather than silently re-pinning.
+/// Every advanced dets operation in the driver produces the same selected
+/// `tag|term` rows on DREAM (`dreamvm escript`, real `dets.beam` over DREAM's
+/// `prim_file` + ETS + match-spec machinery) and the pinned OTP (`escript`).
+/// OTP runs live as a sanity gate; a baseline drift fails loudly rather than
+/// silently re-pinning.
 ///
 /// This is the regression lock proving the recent ETS match-spec map-pattern
 /// support carries through dets selects (`select_mappat` / `select_delete_map`),

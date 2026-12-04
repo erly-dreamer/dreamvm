@@ -1042,6 +1042,20 @@ fn runner_includes_beam_std(features: &[String]) -> bool {
         .any(|f| matches!(f.as_str(), "beam-std" | "mobile-aot" | "server"))
 }
 
+/// The frozen-atom table carried by the embedded bundle, if this build embeds
+/// one. A standalone AOT build decodes it, and a table that does not decode
+/// fails the build rather than silently rebuilding it.
+fn embedded_frozen_seed() -> Option<&'static [u8]> {
+    #[cfg(feature = "embedded-otp")]
+    {
+        dreamvm_embedded_bundles::embedded_frozen_atoms_bytes()
+    }
+    #[cfg(not(feature = "embedded-otp"))]
+    {
+        None
+    }
+}
+
 /// The members of `dreamvm-runner`'s `server` preset that remain when the JIT
 /// is excluded. Keep in step with the `server` feature in the runner manifest.
 const SERVER_PRESET_WITHOUT_JIT: [&str; 11] = [
@@ -2698,6 +2712,7 @@ fn generate_and_build(
     let active_elixir_bytes = shaken_elixir_override
         .as_deref()
         .or_else(|| dreamvm_runner::embedded_elixir_zip());
+    let carried_frozen_seed = embedded_frozen_seed();
 
     let snapshot_frozen_atoms = if effective_manifest.runtime.snapshot {
         match snapshot::emit_boot_snapshot_module(
@@ -2743,6 +2758,7 @@ fn generate_and_build(
         has_beam_std,
         rust_target: &target,
         snapshot_frozen_atoms,
+        carried_frozen_seed,
         otp_archive_bytes: active_otp_bytes,
         elixir_archive_bytes: active_elixir_bytes,
         extra_exclude_modules: &aot_exclude_modules,
@@ -7487,6 +7503,7 @@ mod tests {
             has_beam_std: true,
             rust_target: target,
             snapshot_frozen_atoms: Some(frozen),
+            carried_frozen_seed: embedded_frozen_seed(),
             otp_archive_bytes: None,
             elixir_archive_bytes: None,
             extra_exclude_modules: &empty_excludes,
@@ -7519,6 +7536,7 @@ mod tests {
             has_beam_std: true,
             rust_target: target,
             snapshot_frozen_atoms: None,
+            carried_frozen_seed: embedded_frozen_seed(),
             otp_archive_bytes: None,
             elixir_archive_bytes: None,
             extra_exclude_modules: &empty_excludes,
@@ -7539,10 +7557,59 @@ mod tests {
 
     #[test]
     #[cfg(feature = "embedded-otp")]
-    fn standalone_aot_rejects_a_malformed_carried_frozen_seed() {
-        // A carried table that does not decode must fail the build. The base
-        // behavior silently mapped the decode error to a missing seed and
-        // rebuilt from the runtime bundle instead.
+    fn standalone_aot_emitter_rejects_a_malformed_carried_frozen_seed() {
+        // The rejection lives at the emitter: a carried seed that does not
+        // decode must fail AOT emission rather than silently rebuilding the
+        // table from the runtime bundle (the base behavior).
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let app_root = dir.path().join("mini_app");
+        std::fs::create_dir_all(app_root.join("ebin")).expect("create ebin");
+        std::fs::write(
+            app_root.join("ebin/mini_app.app"),
+            b"{application, mini_app, [{vsn, \"0.1.0\"}, {modules, [factorial]}, {applications, []}, {mod, {factorial, []}}]}.",
+        )
+        .expect("write .app");
+        std::fs::write(
+            app_root.join("ebin/factorial.beam"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
+        )
+        .expect("write factorial.beam");
+        let raw_toml = format!(
+            "[project]\nruntime = \"otp\"\n\n\
+             [[project.applications]]\nname = \"mini_app\"\nversion = \"0.1.0\"\npath = {:?}\n\n\
+             [build]\ncodegen = \"aot-only\"\nsnapshot = false\n",
+            app_root.display().to_string()
+        );
+        let manifest = BuildManifest::parse(&raw_toml).unwrap();
+        let generated = dir.path().join("generated");
+        std::fs::create_dir_all(generated.join("src")).expect("create src");
+        materialize_for_test(&manifest, dir.path(), &generated).unwrap();
+
+        let malformed: &'static [u8] =
+            Box::leak(vec![0xd4, 0x21, 0x07, 0xff, 0x00].into_boxed_slice());
+        let empty_excludes = std::collections::BTreeSet::new();
+        let error = aot::emit_aot_artifacts(aot::AotEmitInputs {
+            manifest: &manifest,
+            crate_dir: &generated,
+            has_beam_std: true,
+            rust_target: "x86_64-unknown-linux-gnu",
+            snapshot_frozen_atoms: None,
+            carried_frozen_seed: Some(malformed),
+            otp_archive_bytes: dreamvm_runner::embedded_otp_zip(),
+            elixir_archive_bytes: None,
+            extra_exclude_modules: &empty_excludes,
+        })
+        .expect_err("a malformed carried frozen seed must fail AOT emission");
+        assert!(error.contains("frozen atom table"), "{error}");
+        assert!(error.contains("does not decode"), "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "embedded-otp")]
+    fn carried_frozen_seed_decodes_for_seedless_profiles_and_names_the_fault() {
+        // The decoder itself: a malformed table names the fault, the real
+        // embedded table decodes, and profiles that carry no seed ignore the
+        // carried bytes.
         let malformed: &'static [u8] =
             Box::leak(vec![0xd4, 0x21, 0x07, 0xff, 0x00].into_boxed_slice());
         let error = aot::decode_carried_frozen_seed(ManifestRuntimeProfile::Otp, Some(malformed))
@@ -7550,15 +7617,10 @@ mod tests {
         assert!(error.contains("does not decode"), "{error}");
         assert!(error.contains("frozen atom table"), "{error}");
 
-        // The rejection is the failure path only: the real embedded table
-        // decodes, and profiles that carry no seed keep receiving none.
         assert!(
-            aot::decode_carried_frozen_seed(
-                ManifestRuntimeProfile::Otp,
-                dreamvm_embedded_bundles::embedded_frozen_atoms_bytes(),
-            )
-            .unwrap()
-            .is_some()
+            aot::decode_carried_frozen_seed(ManifestRuntimeProfile::Otp, embedded_frozen_seed(),)
+                .unwrap()
+                .is_some()
         );
         assert_eq!(
             aot::decode_carried_frozen_seed(ManifestRuntimeProfile::Minimal, Some(malformed)),
@@ -7602,11 +7664,16 @@ mod tests {
                 has_beam_std: true,
                 rust_target: "x86_64-unknown-linux-gnu",
                 snapshot_frozen_atoms: None,
+                carried_frozen_seed: None,
                 otp_archive_bytes: Some(&[]),
                 elixir_archive_bytes: None,
                 extra_exclude_modules: &empty_excludes,
             })
             .expect_err("a missing application archive must fail AOT emission");
+            assert!(
+                error.contains("cannot read materialized application archive"),
+                "the failure must be the archive read: {error}"
+            );
             assert!(
                 error.contains(&format!("--codegen {mode}")),
                 "mode {mode} must appear in the bundle error: {error}"
