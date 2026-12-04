@@ -26,12 +26,15 @@ pub const DREAM_COMPAT_COMMANDS: &[&str] = &[
 
 /// Commands which a VM should resolve to the embedding application executable.
 ///
-/// The policy is opt-in. It changes only the VM-owned `PATH`; it does not
-/// modify the Rust process environment. The application must handle each
-/// selected basename when the operating system starts it. Standard DREAM
-/// language tools are handled by `dreamvm::toolchain::dispatch()`, which the
-/// application calls first in `main`; custom entries such as a packaged
-/// `rebar3` command remain application-defined.
+/// The policy is opt-in. It changes only the VM-owned environment the installer
+/// receives: it prepends the resolved command directory to that environment's
+/// `PATH` and, when the environment has no `HOME` entry, publishes a private
+/// VM-local `HOME` for the child. It does not modify the Rust process
+/// environment. The application must handle each selected basename when the
+/// operating system starts it. Standard DREAM language tools are handled by
+/// `dreamvm::toolchain::dispatch()`, which the application calls first in
+/// `main`; custom entries such as a packaged `rebar3` command remain
+/// application-defined.
 ///
 /// ```
 /// use dreamvm_host_runtime::ChildCommandPolicy;
@@ -396,6 +399,12 @@ fn prepend_path(environment: &EnvStore, directory: &Path) -> Result<(), ChildCom
     Ok(())
 }
 
+/// Whether every adjacent command entry resolves to the exact executable.
+///
+/// Only an adjacent symlink layout matches: each entry's canonical path must
+/// equal the canonical executable path. An equivalent copied or hard-linked
+/// twin has its own canonical path and does not match, so such a layout falls
+/// through to private staging.
 fn command_directory_targets(
     directory: &Path,
     executable: &Path,

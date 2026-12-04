@@ -170,6 +170,11 @@ impl Node {
 
     /// Async [`Self::compile_and_load_blocking`].
     ///
+    /// The one-deadline clock starts when the blocking worker enters the
+    /// pipeline, so queueing for a worker thread (the async dispatch, and any
+    /// wait once the blocking pool is at its thread limit) is outside the
+    /// `timeout` budget.
+    ///
     /// # Errors
     ///
     /// Returns [`CompileError`] as [`Self::compile_and_load_blocking`] does.
