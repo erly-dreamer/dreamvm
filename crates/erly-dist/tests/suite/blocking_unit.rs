@@ -1113,7 +1113,8 @@ fn error_peer_not_registered_display() {
     assert!(s.contains("foo@bar"), "Display should include name: {s}");
 }
 
-/// PeerVersionTooOld with Some(version).
+/// PeerVersionTooOld with Some(version) states the required protocol
+/// version and carries no milestone label.
 #[test]
 fn error_peer_version_too_old_some() {
     let err = DistBlockingError::PeerVersionTooOld {
@@ -1121,9 +1122,18 @@ fn error_peer_version_too_old_some() {
     };
     let s = err.to_string();
     assert!(s.contains('5'), "Display should include version: {s}");
+    assert!(
+        s.contains("dist version 6"),
+        "Display must state the required protocol version: {s}"
+    );
+    assert!(
+        !s.contains("v0.1"),
+        "Display must not carry a milestone label: {s}"
+    );
 }
 
-/// PeerVersionTooOld with None.
+/// PeerVersionTooOld with None names the OTP generation without a
+/// milestone label.
 #[test]
 fn error_peer_version_too_old_none() {
     let err = DistBlockingError::PeerVersionTooOld {
@@ -1131,6 +1141,14 @@ fn error_peer_version_too_old_none() {
     };
     let s = err.to_string();
     assert!(!s.is_empty());
+    assert!(
+        s.contains("OTP 23"),
+        "Display must state the OTP requirement: {s}"
+    );
+    assert!(
+        !s.contains("v0.1"),
+        "Display must not carry a milestone label: {s}"
+    );
 }
 
 /// Closed Display.
@@ -1845,9 +1863,9 @@ fn health_check_timeout_when_peer_silent() {
 /// `health_check` matches the reply against this exact alias (see
 /// `health_reply_matches`), so the Tag must carry the real `[alias|Mref]`
 /// shape or rex's `ALIAS_SEND` reply would not match and the probe would
-/// time out. Regression pin: the bytes must contain the LIST_EXT
-/// improper-list encoding of `[alias|Ref]` -- i.e., LIST_EXT(0x6C) len=1,
-/// atom "alias", then a Reference tail.
+/// time out. The captured wire frame is decoded with the same codec a peer
+/// runs, and the parsed `rex` target, alias tag, and call tuple are
+/// asserted directly.
 #[test]
 fn health_check_probe_uses_alias_mref_tag_shape() {
     let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1889,86 +1907,134 @@ fn health_check_probe_uses_alias_mref_tag_shape() {
         "harness must have received the health_check probe bytes"
     );
 
-    // The connection negotiated DistHdrAtomCache by default, so atom names
-    // are sent via the distribution header's atom cache table and the
-    // message body references them by cache index (e.g. `0x52 NN`) rather
-    // than inline. Two markers must both be present in the same frame:
-    //   1. LIST_EXT(0x6C) length=1 -- the improper-list header for
-    //      `[<atom-ref> | tail]`. This is what makes the tag an improper
-    //      list rather than a bare ref.
-    //   2. The literal atom bytes "alias" somewhere in the frame (inside
-    //      the dist-header atom cache table). If the encoder had emitted
-    //      a bare Ref tag, the "alias" atom would never need to be cached
-    //      and these bytes would not appear.
-    // The combination pins the [alias|Mref] shape without parsing the
-    // full atom-cache header.
-    let list_ext_len1: &[u8] = &[0x6C, 0x00, 0x00, 0x00, 0x01];
-    let alias_atom_bytes: &[u8] = b"alias";
+    // Decode the captured frame with the same codec a real peer runs, so
+    // the assertions inspect the parsed control term rather than raw byte
+    // windows. The negotiated flags are `DFlags::default()` on both sides
+    // of the handshake, so the decoder takes the same atom-cache path the
+    // wire frame was written for.
+    use erly_dist::Connection;
+    use erly_etf::Term;
+    use erly_symbols::Atom;
 
-    let has_improper_list = bytes
-        .windows(list_ext_len1.len())
-        .any(|w| w == list_ext_len1);
-    let has_alias_atom = bytes
-        .windows(alias_atom_bytes.len())
-        .any(|w| w == alias_atom_bytes);
+    let mut peer_side = Connection::establish(DFlags::default(), HARNESS_CREATION, 1);
+    let events = peer_side.feed_bytes(&bytes);
+    let probe = events
+        .iter()
+        .find_map(|e| match e {
+            DistEvent::Message(m) => Some(m),
+            _ => None,
+        })
+        .expect("the captured bytes must decode to the probe message");
 
-    assert!(
-        has_improper_list && has_alias_atom,
-        "health_check probe must contain `[alias | Mref]` improper-list \
-         Tag shape per `gen.erl:251-262`. Need both LIST_EXT(0x6C) len=1 \
-         (improper-list header) AND the literal atom bytes \"alias\" (in \
-         the dist-header atom cache). Found: has_improper_list={}, \
-         has_alias_atom={}. Captured bytes ({}): {:02X?}",
-        has_improper_list,
-        has_alias_atom,
-        bytes.len(),
-        bytes
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = probe.as_ref()
+    else {
+        panic!("expected the probe as a RegSend; got {probe:?}");
+    };
+    assert_eq!(
+        to_name,
+        &"rex".parse::<Atom>().expect("atom"),
+        "the probe must target the peer's rex server"
     );
 
-    // Gleader slot: must be the atom `user`, NOT `none`. rex's
-    // `set_group_leader/1` (rpc.erl) only matches a pid,
-    // `{send_stdout_to_caller, _}`, or `user`; `none` is a function_clause
-    // that crashes the worker on every probe. The atom is sent via the
-    // dist-header atom cache, so its literal bytes appear in the frame.
-    let has_user_atom = bytes.windows(4).any(|w| w == b"user");
-    let has_none_atom = bytes.windows(4).any(|w| w == b"none");
+    // {$gen_call, {FromPid, [alias|Mref]}, {call, erlang, node, [], user}}
+    let Term::Tuple(fields) = message else {
+        panic!("expected the gen_call tuple; got {message:?}");
+    };
+    assert_eq!(fields.len(), 3, "gen_call tuple shape: {fields:?}");
+    assert_eq!(
+        fields[0],
+        Term::Atom("$gen_call".parse::<Atom>().expect("atom")),
+        "the envelope must be a gen_call"
+    );
+
+    // Caller: {FromPid, Tag}. The Tag is the OTP-canonical improper list
+    // `[alias | Mref]` (gen.erl:251-262), not a bare reference.
+    let Term::Tuple(from_to) = &fields[1] else {
+        panic!("expected the {{FromPid, Tag}} tuple; got {:?}", fields[1]);
+    };
+    assert_eq!(from_to.len(), 2, "caller tuple shape: {from_to:?}");
     assert!(
-        has_user_atom && !has_none_atom,
-        "health_check probe gleader must be `user`, not `none`: \
-         has_user={has_user_atom}, has_none={has_none_atom}. Bytes: {bytes:02X?}"
+        matches!(from_to[0], Term::Pid(_)),
+        "the probe caller must be a pid; got {:?}",
+        from_to[0]
+    );
+    let Term::List { elements, tail } = &from_to[1] else {
+        panic!("expected the [alias|Mref] tag list; got {:?}", from_to[1]);
+    };
+    assert_eq!(
+        elements.as_slice(),
+        &[Term::Atom("alias".parse::<Atom>().expect("atom"))],
+        "the tag head must be the `alias` atom"
+    );
+    assert!(
+        matches!(tail.as_ref(), Term::Reference(_)),
+        "the tag tail must be the probe's Mref reference; got {:?}",
+        tail.as_ref()
+    );
+
+    // Request: `{call, erlang, node, [], user}`. The gleader slot must be
+    // the atom `user`, NOT `none`: rex's `set_group_leader/1` (rpc.erl)
+    // only matches a pid, `{send_stdout_to_caller, _}`, or `user`;
+    // `none` is a function_clause that crashes the worker on every probe.
+    let expected_call = Term::Tuple(vec![
+        Term::Atom("call".parse::<Atom>().expect("atom")),
+        Term::Atom("erlang".parse::<Atom>().expect("atom")),
+        Term::Atom("node".parse::<Atom>().expect("atom")),
+        Term::Nil,
+        Term::Atom("user".parse::<Atom>().expect("atom")),
+    ]);
+    assert_eq!(
+        fields[2], expected_call,
+        "the probe must call erlang:node/0 with gleader `user`; got {:?}",
+        fields[2]
     );
 }
 
 /// `health_check` returns `Err(Closed)` when the peer closes the connection
 /// immediately after the handshake.
 ///
-/// The close is observed first via `poll`, so the probe cannot race the
-/// 200 ms dead-peer deadline into `PeerNotResponding`; `health_check` on the
-/// already-closed connection fails deterministically with `Closed`.
+/// The long-tick configuration keeps the dead-peer deadline out of the
+/// window, so the only closure source is the peer's TCP FIN; the fixture
+/// requires that reason explicitly before probing, and joining the harness
+/// proves the FIN was issued before the probe window opens.
 #[test]
 fn health_check_error_when_peer_closes() {
-    let (addr, _handle) = spawn_harness(|mut stream| {
+    let (addr, handle) = spawn_harness(|mut stream| {
         do_harness_handshake(&mut stream, "peer@127.0.0.1");
         drop(stream); // Close immediately.
         Vec::new()
     });
 
-    let opts = fast_tick_opts(addr);
+    let opts = health_check_test_opts(addr);
     let mut conn =
         connect_at(addr, &local_identity(), &peer_name(), COOKIE, &opts).expect("connect");
 
-    // Poll until the peer's TCP FIN surfaces as a closed observation.
+    // The harness body ends by closing its side; joining it proves the
+    // TCP FIN was issued.
+    handle.join().expect("harness thread");
+
+    // Poll until the FIN surfaces as a ConnectionClosed event. The 5 s
+    // dead-peer deadline cannot fire inside this bounded loop, so a closed
+    // observation here can only be the peer's.
     let deadline = Instant::now() + Duration::from_secs(2);
     let closed = loop {
         match conn.poll(Duration::from_millis(100)) {
-            Ok(events) if events.iter().any(|e| matches!(e, DistEvent::Closed { .. })) => {
+            Ok(events)
+                if events.iter().any(|e| {
+                    matches!(
+                        e,
+                        DistEvent::Closed {
+                            reason: NodeDownReason::ConnectionClosed
+                        }
+                    )
+                }) =>
+            {
                 break true;
             }
             Ok(_) if Instant::now() >= deadline => break false,
             Ok(_) => {}
-            Err(DistBlockingError::Closed) | Err(DistBlockingError::PeerNotResponding) => {
-                break true;
-            }
             Err(other) => {
                 panic!("unexpected error while waiting for the peer close: {other}")
             }
@@ -3384,11 +3450,11 @@ fn build_send_name_raw(flags: u64, creation: u32, name: &str) -> Vec<u8> {
 /// Drive the raw-peer side of an up_pending `"true"` exchange against a
 /// `bind_without_epmd` listener whose accept predicate returns
 /// `AcceptDecision::UpPending`: send_name -> `"alive"` -> `"strue"` ->
-/// send_challenge -> challenge_reply -> challenge_ack. Returns the ack body.
+/// send_challenge -> challenge_reply -> challenge_ack.
 ///
 /// Shared by the up_pending success fixtures; their acceptor-side
 /// assertions stay in the individual tests.
-fn drive_up_pending_true_exchange(listen_addr: SocketAddr) -> Vec<u8> {
+fn drive_up_pending_true_exchange(listen_addr: SocketAddr) {
     use std::net::TcpStream;
 
     let mut stream = TcpStream::connect(listen_addr).expect("connect");
@@ -3449,67 +3515,12 @@ fn drive_up_pending_true_exchange(listen_addr: SocketAddr) -> Vec<u8> {
         .read_exact(&mut ack_body)
         .expect("read challenge_ack");
     assert_eq!(ack_body[0], b'a', "ack tag");
-
-    ack_body
 }
-
-/// `AcceptDecision::UpPending` with the initiator replying `"true"` completes
-/// the full acceptor handshake through `run_up_pending_acceptor_handshake_inner`.
-///
-/// The acceptor side must produce a `DistConnection` with the peer's identity.
-///
-/// Fail-when-reverted: without the `UpPending` arm, the test panics on
-/// `connect_at` or the harness errors on an unexpected status byte.
-#[test]
-fn up_pending_true_reply_acceptor_completes_handshake() {
-    let local = HandshakeIdentity::new(
-        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
-        HARNESS_CREATION,
-        HandshakeRole::Acceptor,
-        DFlags::default(),
-    );
-    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
-    let opts = AcceptOptions {
-        handshake_timeout: Duration::from_secs(5),
-        tick: TickConfig {
-            net_ticktime: Duration::from_millis(200),
-            tick_intensity: 4,
-            poll_interval: Duration::from_millis(10),
-            max_pending_writes_bytes: 16 * 1024 * 1024,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let mut listener = bind_without_epmd(bind_addr, local, COOKIE.to_owned(), opts).expect("bind");
-    let listen_addr = listener.local_addr();
-    listener.set_accept_predicate(Box::new(|_| AcceptDecision::UpPending));
-
-    // Drive the up_pending exchange from the raw peer side.
-    let raw_peer = thread::spawn(move || drive_up_pending_true_exchange(listen_addr));
-
-    // Acceptor should successfully accept.
-    let accepted = listener
-        .accept_with_timeout(Duration::from_secs(5))
-        .expect("accept should succeed on up_pending 'true' path");
-
-    raw_peer.join().expect("peer thread");
-
-    // The acceptor should see the peer's name.
-    assert_eq!(
-        accepted.peer().name,
-        NodeName::parse("init@127.0.0.1").expect("valid"),
-        "acceptor must see initiator's node name"
-    );
-}
-
 /// `AcceptDecision::UpPending` with the initiator replying `"false"` returns
 /// `DistBlockingError::PeerAbortedAlive`.
 ///
-/// Scope: this witnesses the acceptor's local typed outcome. The peer's view
-/// of the abort (the connection closing without a `challenge_ack`) is covered
-/// by `up_pending_with_resolver_err_aborts_handshake`, which asserts the peer
-/// transcript.
+/// Scope: this witnesses the acceptor's local typed outcome; it does not
+/// assert the peer's view of the abort.
 ///
 /// Fail-when-reverted: without the `PeerAbortedAlive` error variant, the
 /// error would be untyped or the match below would panic.
@@ -4426,22 +4437,22 @@ fn error_epmd_register_when_epmd_rejects() {
         epmd_listener.set_nonblocking(false).ok();
         if let Ok((mut stream, _)) = epmd_listener.accept() {
             stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            // Drain the ALIVE2_REQ bytes; the tag after the 2-byte EPMD
-            // length prefix is the request evidence for the rejection
-            // asserted below.
-            let mut buf = [0u8; 256];
-            let n = stream.read(&mut buf).expect("read ALIVE2_REQ");
-            assert!(
-                n >= 3,
-                "EPMD stub must receive the registration request; got {n} bytes"
-            );
-            assert_eq!(
-                buf[2], 120,
-                "expected the ALIVE2_REQ tag 'x' after the length prefix"
-            );
+            // Read the 2-byte EPMD length prefix, then the declared request
+            // body; the body's leading tag is the request evidence for the
+            // rejection asserted below.
+            let mut len_buf = [0u8; 2];
+            stream
+                .read_exact(&mut len_buf)
+                .expect("read ALIVE2_REQ length prefix");
+            let body_len = u16::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; body_len];
+            stream.read_exact(&mut body).expect("read ALIVE2_REQ body");
+            assert_eq!(body[0], 120, "expected the ALIVE2_REQ tag 'x'");
             // Send ALIVE2_RESP: tag=121 ('y'), result=1 (failure), port=0, creation=0.
             // Wire: [tag:1][result:1][creation:2]
-            let _ = stream.write_all(&[121u8, 1, 0, 0]);
+            stream
+                .write_all(&[121u8, 1, 0, 0])
+                .expect("write ALIVE2_RESP failure reply");
         }
     });
 

@@ -3000,8 +3000,8 @@ mod tests {
             .expect("send_blocking drains and returns Ok");
 
         // The inbound message must survive: it was read during a flush-loop
-        // poll and re-queued. The next poll returns it -- and it must be the
-        // exact inbound RegSend, not just any message event.
+        // poll and re-queued. The next poll returns it -- and it must be
+        // byte-identical to the inbound RegSend, not just any message event.
         let events = poll(
             &mut state,
             &mut transport,
@@ -3012,32 +3012,17 @@ mod tests {
         let [DistEvent::Message(m)] = &events[..] else {
             panic!("expected exactly the re-queued message event; got events: {events:?}")
         };
-        match m.as_ref() {
-            DistMessage::RegSend {
-                from,
-                to_name,
-                message,
-                ..
-            } => {
-                assert_eq!(
-                    from.node(),
-                    &"peer@127.0.0.1".parse::<Atom>().expect("atom"),
-                    "the re-queued message must be the inbound RegSend's sender"
-                );
-                assert_eq!((from.id(), from.serial()), (0, 0));
-                assert_eq!(
-                    to_name,
-                    &"rex".parse::<Atom>().expect("atom"),
-                    "the re-queued message must keep its registered target"
-                );
-                assert_eq!(
-                    message,
-                    &Term::Atom("ping".parse::<Atom>().expect("atom")),
-                    "the re-queued message must keep its payload"
-                );
-            }
-            other => panic!("expected the inbound RegSend; got {other:?}"),
-        }
+        assert_eq!(
+            m.as_ref(),
+            &DistMessage::RegSend {
+                from: Pid::new("peer@127.0.0.1".parse::<Atom>().expect("atom"), 0, 0, 7),
+                to_name: "rex".parse::<Atom>().expect("atom"),
+                message: Term::Atom("ping".parse::<Atom>().expect("atom")),
+                trace_token: None,
+            },
+            "the re-queued message must be the exact inbound RegSend; got {:?}",
+            m.as_ref()
+        );
     }
 
     /// A zero-timeout poll performs one non-blocking transport read, not

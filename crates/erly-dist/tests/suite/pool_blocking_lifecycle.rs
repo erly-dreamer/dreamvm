@@ -399,6 +399,15 @@ fn fan_out_two_up_peers() {
     );
 }
 
+/// `fan_out` waits for a Connecting peer when
+/// `fan_out_wait_connecting` is set.
+///
+/// The Connecting peer's connector parks on a release channel. The release
+/// is sent from an already-Up peer's fan-out callback, and `fan_out`
+/// dispatches callbacks only after it has snapshotted peer states, so the
+/// snapshot is guaranteed to have observed Connecting. Removing the wait
+/// branch would therefore skip the peer at snapshot time and the fixture
+/// would fail on the missing success.
 #[test]
 fn fan_out_waits_for_connecting_peer_when_configured() {
     let (started_tx, started_rx) = mpsc::channel();
@@ -409,33 +418,64 @@ fn fan_out_waits_for_connecting_peer_when_configured() {
         fan_out_wait_connecting: true,
         ..PoolConfig::default()
     };
-    let mut pool = Pool::with_connector(config, mock_local_caller(), move |_node| {
-        started_tx.send(()).expect("signal connector start");
-        release_rx
-            .lock()
-            .unwrap()
-            .recv()
-            .expect("release connector");
+    let n_up = node("wait-up@127.0.0.1");
+    let n_wait = node("wait-connect@127.0.0.1");
+    let n_wait_for_connector = n_wait.clone();
+    let mut pool = Pool::with_connector(config, mock_local_caller(), move |node| {
+        if *node == n_wait_for_connector {
+            started_tx.send(()).expect("signal connector start");
+            release_rx
+                .lock()
+                .unwrap()
+                .recv()
+                .expect("release connector");
+        }
         Ok(healthy_adapter())
     });
-    let peer = node("wait-connect@127.0.0.1");
-    pool.add_peer(peer.clone());
+    pool.add_peer(n_up.clone());
+    pool.add_peer(n_wait.clone());
+
+    // The Connecting peer's connector must be parked, and the Up peer must
+    // be Up, before fan_out snapshots the states.
     started_rx
         .recv_timeout(BUDGET)
         .expect("connector should start");
+    let deadline = Instant::now() + BUDGET;
+    let mut saw_up = false;
+    while Instant::now() < deadline && !saw_up {
+        let events = pool.poll_events(Duration::from_millis(10));
+        saw_up = events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::PeerUp { node, .. } if *node == n_up));
+    }
+    assert!(saw_up, "the up peer never became Up within {BUDGET:?}");
 
-    let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        release_tx.send(()).expect("release connector");
-    });
-    let result = pool.fan_out(|_node, _adapter, _rpc| 42u32, Duration::from_secs(1));
-    releaser
-        .join()
-        .expect("connector releaser should not panic");
+    // The callback releases the parked connector; the wait branch must
+    // still fold the peer in.
+    let n_up_for_callback = n_up.clone();
+    let result = pool.fan_out(
+        move |node, _adapter, _rpc| {
+            if *node == n_up_for_callback {
+                release_tx.send(()).expect("release connector");
+            }
+            42u32
+        },
+        Duration::from_secs(1),
+    );
 
-    assert_eq!(result.successes, vec![(peer, 42)]);
-    assert!(result.failures.is_empty());
-    assert!(result.skipped.is_empty());
+    assert!(result.failures.is_empty(), "got {:?}", result.failures);
+    assert!(result.skipped.is_empty(), "got {:?}", result.skipped);
+    assert_eq!(result.successes.len(), 2, "got {:?}", result.successes);
+    for n in [&n_up, &n_wait] {
+        assert!(
+            result
+                .successes
+                .iter()
+                .any(|(node, v)| node == n && *v == 42),
+            "expected ({n:?}, 42) in successes; got {:?}",
+            result.successes
+        );
+    }
 }
 
 #[test]
@@ -533,19 +573,15 @@ fn fan_out_failed_peer_is_skipped() {
 
     let result: FanOutResult<u32, FanOutError> = pool.fan_out(|_node, _adapter, _rpc| 1u32, BUDGET);
 
-    assert_eq!(result.successes.len(), 1);
-    assert_eq!(result.skipped.len(), 1);
-    assert_eq!(result.skipped[0].0, n_fail);
-    assert!(matches!(result.skipped[0].1, SkipReason::Failed { .. }));
-    assert_eq!(
-        result.successes[0].0, n_up,
-        "the up peer must be the success"
-    );
+    assert_eq!(result.successes, vec![(n_up, 1)]);
     assert!(
         result.failures.is_empty(),
         "a skipped peer is not a failure; got {:?}",
         result.failures
     );
+    assert_eq!(result.skipped.len(), 1);
+    assert_eq!(result.skipped[0].0, n_fail);
+    assert!(matches!(result.skipped[0].1, SkipReason::Failed { .. }));
 }
 
 /// `fan_out` on an empty pool returns empty result.

@@ -976,11 +976,25 @@ fn error_display_peer_version_too_old() {
     let err = TlsDistBlockingError::PeerVersionTooOld {
         peer_supports: Some(5),
     };
-    assert!(err.to_string().contains("dist version 5"));
+    let s = err.to_string();
+    assert!(s.contains("dist version 5"));
+    assert!(
+        s.contains("dist version 6"),
+        "Display must state the required protocol version: {s}"
+    );
+    assert!(
+        !s.contains("v0.1"),
+        "Display must not carry a milestone label: {s}"
+    );
     let err2 = TlsDistBlockingError::PeerVersionTooOld {
         peer_supports: None,
     };
-    assert!(err2.to_string().contains("legacy"));
+    let s2 = err2.to_string();
+    assert!(s2.contains("legacy"));
+    assert!(
+        !s2.contains("v0.1"),
+        "Display must not carry a milestone label: {s2}"
+    );
 }
 
 #[test]

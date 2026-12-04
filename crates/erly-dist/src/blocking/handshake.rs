@@ -193,12 +193,9 @@ fn run_handshake(
     options: &ConnectOptions,
     peer_creation_hint: u32,
 ) -> Result<DistConnection, DistBlockingError> {
-    // Reuse connect_timeout as the per-syscall handshake-stage timeout: each
-    // blocking handshake read and write is bounded by it (SO_RCVTIMEO /
-    // SO_SNDTIMEO), so a stalled peer cannot hold the connect call
-    // indefinitely. The value bounds individual socket operations, not the
-    // whole handshake end to end. Reset to poll_interval after the handshake
-    // completes.
+    // Reuse connect_timeout as the per-operation handshake-stage bound (see
+    // `ConnectOptions::connect_timeout`). Reset to poll_interval after the
+    // handshake completes.
     let hs_timeout = options.connect_timeout;
     socket
         .set_read_timeout(Some(hs_timeout))

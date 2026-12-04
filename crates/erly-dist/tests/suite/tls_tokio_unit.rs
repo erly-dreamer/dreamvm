@@ -2857,3 +2857,21 @@ async fn slow_drip_tls_acceptor_hits_whole_handshake_deadline() {
         start.elapsed()
     );
 }
+
+/// PeerVersionTooOld states the required protocol version without a
+/// milestone label.
+#[tokio::test]
+async fn error_display_peer_version_too_old_states_requirement() {
+    let err = TlsDistTokioError::PeerVersionTooOld {
+        peer_supports: Some(5),
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("dist version 6"),
+        "Display must state the required protocol version: {s}"
+    );
+    assert!(
+        !s.contains("v0.1"),
+        "Display must not carry a milestone label: {s}"
+    );
+}

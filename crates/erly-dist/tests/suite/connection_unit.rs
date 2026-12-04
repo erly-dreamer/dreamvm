@@ -635,31 +635,6 @@ fn link_encode() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn send_decode() {
-    let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(Atom::known("hello"));
-    let control = Term::Tuple(vec![
-        Term::SmallInteger(2),
-        Term::Atom(Atom::known("")), // Unused sentinel: am_Empty (empty atom)
-        Term::Pid(pid.clone()),
-    ]);
-    let frame = make_frame(&control, Some(&message));
-
-    let mut conn = make_connection_via_handshake();
-    let events = conn.feed_bytes(&frame);
-    assert_eq!(events.len(), 1);
-    match msg_of(&events[0]) {
-        DistMessage::Send {
-            to, message: msg, ..
-        } => {
-            assert_eq!(to, &pid);
-            assert_eq!(msg, &message);
-        }
-        other => panic!("expected Send, got {other:?}"),
-    }
-}
-
-#[test]
 fn send_encode() {
     let pid = make_pid("a@host", 1, 0, 1);
     let message = Term::SmallInteger(42);
@@ -684,6 +659,35 @@ fn send_encode() {
             assert_eq!(to, &pid);
             assert_eq!(m, &message);
             assert_eq!(trace_token, &None, "plain SEND (op 2) carries no token");
+        }
+        other => panic!("expected Send, got {other:?}"),
+    }
+}
+
+/// SEND (op 2) decodes with `am_Empty` (the empty atom `''`) in the Unused
+/// sentinel position, which must be accepted: dist.c:1692 sets
+/// `sender_id = am_Empty` for the DOP_SEND path. A non-empty atom in the
+/// sentinel is rejected by `send_unused_non_empty_atom_rejected` below.
+#[test]
+fn send_decode() {
+    let pid = make_pid("a@host", 1, 0, 1);
+    let message = Term::Atom(Atom::known("hello"));
+    let control = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Atom(Atom::known("")), // Unused sentinel: am_Empty (empty atom)
+        Term::Pid(pid.clone()),
+    ]);
+    let frame = make_frame(&control, Some(&message));
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match msg_of(&events[0]) {
+        DistMessage::Send {
+            to, message: msg, ..
+        } => {
+            assert_eq!(to, &pid);
+            assert_eq!(msg, &message);
         }
         other => panic!("expected Send, got {other:?}"),
     }
@@ -723,37 +727,6 @@ fn send_unused_non_empty_atom_rejected() {
     }
     assert!(conn.is_failed());
 }
-
-/// SEND (op 2) with `am_Empty` (empty atom `''`) in the Unused sentinel
-/// decodes successfully.
-///
-/// This is the OTP-canonical shape: dist.c:1692 sets `sender_id = am_Empty`
-/// for the DOP_SEND path.
-#[test]
-fn send_unused_empty_atom_accepted() {
-    let pid = make_pid("a@host", 1, 0, 1);
-    let message = Term::Atom(Atom::known("hello"));
-    let control = Term::Tuple(vec![
-        Term::SmallInteger(2),
-        Term::Atom(Atom::known("")), // am_Empty: must be accepted
-        Term::Pid(pid.clone()),
-    ]);
-    let frame = make_frame(&control, Some(&message));
-
-    let mut conn = make_connection_via_handshake();
-    let events = conn.feed_bytes(&frame);
-    assert_eq!(events.len(), 1);
-    match msg_of(&events[0]) {
-        DistMessage::Send {
-            to, message: msg, ..
-        } => {
-            assert_eq!(to, &pid);
-            assert_eq!(msg, &message);
-        }
-        other => panic!("expected Send, got {other:?}"),
-    }
-}
-
 /// SEND (op 2) with `Term::Nil` (empty list) in the Unused sentinel must be
 /// rejected -- `Term::Nil` is not an atom.
 ///

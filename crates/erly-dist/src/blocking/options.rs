@@ -68,6 +68,12 @@ pub struct ConnectOptions {
     pub epmd: erly_epmd::blocking::ConnectOptions,
     /// Timeout for the initial TCP connect to the peer node.
     ///
+    /// The handshake reuses this value as a per-operation bound: each
+    /// blocking handshake-phase socket read and write is limited to it, so
+    /// a stalled peer cannot hold the connect call indefinitely. The value
+    /// bounds individual socket operations, not the whole handshake end
+    /// to end.
+    ///
     /// Default: 10 s.
     pub connect_timeout: Duration,
     /// Address-family preference for the TCP connect to the peer node.

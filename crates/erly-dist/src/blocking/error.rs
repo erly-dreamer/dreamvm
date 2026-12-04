@@ -181,9 +181,10 @@ pub enum DistBlockingError {
         /// Human-readable explanation.
         reason: &'static str,
     },
-    /// The connection is in its terminal state: the socket has already been
-    /// surrendered via `into_inner` or shut down, so no further I/O is
-    /// possible on it.
+    /// The connection has reached its terminal closed state, so no further
+    /// I/O is possible on it. This is the same surface whether the socket
+    /// is still owned by the connection or already handed over via
+    /// `into_inner`.
     Closed,
     /// Too many simultaneous handshakes are already in progress.
     TooManyPendingHandshakes {
@@ -204,7 +205,8 @@ pub enum DistBlockingError {
         /// (`dist_util.erl:1129-1137`). The connection is dropped on return
         /// regardless; this field preserves the diagnostic for callers that
         /// want to distinguish a clean refusal from one where the status
-        /// frame could not be delivered.
+        /// frame could not be delivered. Exposed to callers through
+        /// [`std::error::Error::source`] when present.
         status_write_error: Option<io::Error>,
     },
 

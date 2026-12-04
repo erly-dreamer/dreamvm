@@ -1925,3 +1925,21 @@ async fn bind_rejects_non_latin1_cookie_before_epmd_registration() {
         "expected CookieNotLatin1, got {err:?}"
     );
 }
+
+/// PeerVersionTooOld states the required protocol version without a
+/// milestone label.
+#[test]
+fn error_display_peer_version_too_old_states_requirement() {
+    let err = DistTokioError::PeerVersionTooOld {
+        peer_supports: Some(5),
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("dist version 6"),
+        "Display must state the required protocol version: {s}"
+    );
+    assert!(
+        !s.contains("v0.1"),
+        "Display must not carry a milestone label: {s}"
+    );
+}
