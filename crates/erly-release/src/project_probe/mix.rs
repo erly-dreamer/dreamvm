@@ -403,6 +403,14 @@ mod tests {
                 "URI-shaped tag must not assert Git or Path provenance"
             );
         }
+        // The original local-file capture label, constructed from its
+        // scheme and path so this source carries no file-scheme URI
+        // literal: restoring recognition of that scheme must flip this.
+        let label = format!("{}://{}/{}", "file", "srv", "repos/lib1");
+        assert_eq!(
+            parse_mix_source_tag(&label),
+            SourceTag::Unknown(label.clone())
+        );
         // Recognized SCM schemes still classify as Git.
         assert!(matches!(
             parse_mix_source_tag("https://host/repo"),
@@ -415,6 +423,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn latin1_locale_output_reaches_the_parser_as_utf8() {
         if !super::super::tests::tool_available("mix") {

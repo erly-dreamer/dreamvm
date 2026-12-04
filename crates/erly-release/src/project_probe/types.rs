@@ -64,8 +64,11 @@ pub enum VersionSpec {
 /// text extracted from the tool's row after the parser's preprocessing
 /// (ANSI stripping and Latin-1 `\x{NNNN}` escape decoding), not raw
 /// tool output. Tags the heuristics do claim never reach it: Mix folds
-/// a slash- or dot-containing tag into [`SourceTag::Path`] and an
-/// SCM-scheme URL into [`SourceTag::Git`].
+/// a slash- or dot-containing tag into [`SourceTag::Path`] and a
+/// recognized SCM-scheme URL into [`SourceTag::Git`]. A URI-shaped tag
+/// whose scheme is outside the recognized SCM set lands here: Mix's
+/// Git and Path producers can print the identical label, so the tree
+/// output alone does not establish provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).

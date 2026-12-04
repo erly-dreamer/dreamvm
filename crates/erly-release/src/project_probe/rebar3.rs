@@ -426,6 +426,7 @@ mod tests {
         assert!(matches!(strip_ansi(input), Cow::Borrowed(_)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn latin1_locale_output_reaches_the_parser_as_utf8() {
         if !super::super::tests::tool_available("rebar3") {

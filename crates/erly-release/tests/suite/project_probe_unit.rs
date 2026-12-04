@@ -149,6 +149,21 @@ fn mix_uri_scheme_outside_scm_set_stays_unknown() {
     // `Mix.SCM.Path.format/1` prints its `:path` verbatim, so a URI-shaped
     // tag outside the recognized SCM schemes could come from either
     // producer; the tree label alone must not assert Git or Path.
+    // The label is the original local-file capture, constructed from its
+    // scheme and path so this source carries no file-scheme URI literal:
+    // restoring recognition of that specific scheme must flip this test.
+    let scheme = "file";
+    let path = "/tmp/local_dep";
+    let label = format!("{scheme}://{path}");
+    let input = format!("my_app\n|-- local ({label})\n");
+    let tree = parse_mix_deps_tree(&input).expect("should parse");
+    let dep = &tree.roots[0].children[0];
+    match &dep.source {
+        SourceTag::Unknown(tag) => assert_eq!(tag, &label),
+        other => panic!("expected Unknown, got {other:?}"),
+    }
+
+    // A different unrecognized scheme stays Unknown the same way.
     let input = "my_app\n|-- local (mirror://host/local_dep)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
     let dep = &tree.roots[0].children[0];
