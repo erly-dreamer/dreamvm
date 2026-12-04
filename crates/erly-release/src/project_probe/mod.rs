@@ -199,15 +199,19 @@ pub(super) mod tests {
     /// Whether `tool` runs on this machine; tests that drive a real build
     /// tool skip without it. The probe runs through the bounded
     /// subprocess owner so a hung tool (and the processes it starts)
-    /// cannot hang the suite.
+    /// cannot hang the suite; a tool that cannot be spawned is the skip
+    /// answer, not a failure.
+    #[cfg(unix)]
     pub(crate) fn tool_available(tool: &str) -> bool {
         let mut cmd = Command::new(tool);
-        cmd.arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let run = dreamvm_test_toolchain::run_bounded(cmd, std::time::Duration::from_secs(30));
+        cmd.arg("--version");
+        let Ok(child) = dreamvm_test_toolchain::try_spawn_bounded(&mut cmd) else {
+            return false;
+        };
+        let deadline = std::time::Duration::from_secs(30);
+        let run = child.wait(deadline);
         if run.timed_out {
-            eprintln!("{tool} --version did not exit within 30s -- treating as unavailable");
+            eprintln!("{tool} --version did not exit within 30s; treating as unavailable");
         }
         run.status.success()
     }

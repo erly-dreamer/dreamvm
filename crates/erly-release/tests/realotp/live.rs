@@ -25,7 +25,7 @@
 //! regression and panics; every other failure is an environment gap and skips.
 
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use erly_release::project_probe::{
@@ -44,7 +44,9 @@ fn fixture_path(name: &str) -> PathBuf {
 }
 
 /// How long the `--version` availability probe may run before the tool
-/// counts as unavailable: a hung child must not hang the suite.
+/// counts as unavailable: a hung child must not hang the suite. Unix
+/// only, like the bounded subprocess owner it runs through.
+#[cfg(unix)]
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns true if `name` is available on PATH.  Used to self-skip live tests
@@ -53,36 +55,57 @@ const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// The child runs through the bounded subprocess owner, so a hung tool
 /// (and any process it starts) is killed with its process group at the
-/// deadline instead of hanging the suite.
+/// deadline instead of hanging the suite. A tool that cannot be spawned
+/// at all is the skip answer, not a failure.
+#[cfg(unix)]
 fn tool_available(name: &str) -> bool {
     let mut cmd = Command::new(name);
-    cmd.arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let run = dreamvm_test_toolchain::run_bounded(cmd, TOOL_PROBE_TIMEOUT);
+    cmd.arg("--version");
+    probe_available(&mut cmd, TOOL_PROBE_TIMEOUT)
+}
+
+/// Run one availability probe: `Ok(false)` when the child cannot be
+/// spawned, otherwise whether it exited successfully within `deadline`.
+#[cfg(unix)]
+fn probe_available(cmd: &mut Command, deadline: Duration) -> bool {
+    let Ok(child) = dreamvm_test_toolchain::try_spawn_bounded(cmd) else {
+        return false;
+    };
+    let run = child.wait(deadline);
     if run.timed_out {
         eprintln!(
-            "{name} --version did not exit within {TOOL_PROBE_TIMEOUT:?} -- \
+            "availability probe did not exit within {deadline:?} -- \
              treating as unavailable"
         );
     }
     run.status.success()
 }
 
+/// The bounded availability probe treats an unspawnable tool as the skip
+/// answer rather than panicking: this is what a missing optional tool
+/// looks like.
+#[cfg(unix)]
+#[test]
+fn absent_tool_counts_as_unavailable() {
+    let mut cmd = Command::new("dreamvm-probe-no-such-tool");
+    assert!(!probe_available(&mut cmd, Duration::from_secs(30)));
+}
+
 /// The bounded availability probe kills a hung child (and the processes
 /// it starts) at its deadline: a shell shim that starts a sleeping child
-/// and waits must come back as unavailable quickly.
+/// and waits must come back as unavailable promptly through the probe
+/// itself, not after the shim finishes.
 #[cfg(unix)]
 #[test]
 fn tool_probe_bounds_a_hung_tool() {
+    let mut shim = Command::new("sh");
+    shim.args(["-c", "sleep 30 & wait $!"]);
     let started = Instant::now();
-    let mut cmd = Command::new("sh");
-    cmd.args(["-c", "sleep 30 & wait $!"]);
-    let run = dreamvm_test_toolchain::run_bounded(cmd, Duration::from_millis(200));
+    let available = probe_available(&mut shim, Duration::from_millis(200));
     let elapsed = started.elapsed();
     assert!(
-        run.timed_out,
-        "the hung shim must be killed at the bound, not run to completion"
+        !available,
+        "the hung shim must count as unavailable at its bound"
     );
     assert!(
         elapsed < Duration::from_secs(10),
