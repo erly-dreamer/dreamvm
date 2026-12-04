@@ -21,7 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::error::{ProjectError, io_err};
+use super::error::{ProjectError, io_err, metadata_or_none};
 use super::types::{
     App, BeamDir, BuildTool, Dep, DepSource, GleamArtefactDir, Project, SourceRoot,
 };
@@ -34,7 +34,12 @@ use super::types::{
 /// Returns `Err(Io)` when `gleam.toml` is present but unreadable.
 pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
     let toml_path = root.join("gleam.toml");
-    if !toml_path.is_file() {
+    let Some(meta) = metadata_or_none(&toml_path)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        // A deliberate non-file (e.g. a directory named gleam.toml) is
+        // not a Gleam project.
         return Ok(None);
     }
 
@@ -118,20 +123,28 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
 /// Discover build environment names by scanning `build/*/erlang/<pkg>/`.
 ///
 /// Returns sorted names so output is deterministic across runs.
-/// Returns `Err(ProjectError::Io)` if the `build/` directory exists but
-/// cannot be read (permission denied, etc.); callers can distinguish
-/// "no build yet" (`build/` absent) from an I/O failure.
+/// Returns `Err(ProjectError::Io)` when metadata cannot be read: the
+/// `build/` directory or an entry inside it exists but is unreadable
+/// (permission denied, I/O error). Callers can distinguish "no build
+/// yet" (`build/` absent) from an I/O failure.
 fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, ProjectError> {
-    if !build_dir.is_dir() {
+    let Some(build_meta) = metadata_or_none(build_dir)? else {
+        return Ok(Vec::new());
+    };
+    if !build_meta.is_dir() {
         return Ok(Vec::new());
     }
 
     let rd = std::fs::read_dir(build_dir).map_err(|e| io_err(build_dir.to_path_buf(), e))?;
 
     let mut envs = Vec::new();
-    for entry in rd.flatten() {
+    for entry in rd {
+        let entry = entry.map_err(|e| io_err(build_dir.to_path_buf(), e))?;
         let path = entry.path();
-        if !path.is_dir() {
+        let Some(env_meta) = metadata_or_none(&path)? else {
+            continue;
+        };
+        if !env_meta.is_dir() {
             continue;
         }
         let env_name = match path.file_name().and_then(|n| n.to_str()) {
@@ -141,9 +154,9 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
         if env_name.starts_with('.') {
             continue;
         }
-        // Confirm `erlang/<pkg>` exists under this env to avoid false positives
-        // from unrelated directories.
-        if path.join("erlang").join(pkg_name).is_dir() {
+        // Confirm `erlang/<pkg>` exists under this env to avoid false
+        // positives from unrelated directories.
+        if metadata_or_none(&path.join("erlang").join(pkg_name))?.is_some_and(|m| m.is_dir()) {
             envs.push(env_name);
         }
     }

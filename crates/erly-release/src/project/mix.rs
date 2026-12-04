@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::error::{ProjectError, io_err};
+use super::error::{ProjectError, io_err, metadata_or_none};
 use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot};
 
 /// Detect a Mix project at `root`.
@@ -61,7 +61,12 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 /// function supplies the dependency list.
 pub fn detect_mix(root: &Path) -> Result<Option<Project>, ProjectError> {
     let mix_exs = root.join("mix.exs");
-    if !mix_exs.is_file() {
+    let Some(meta) = metadata_or_none(&mix_exs)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        // A deliberate non-file (e.g. a directory named mix.exs) is not
+        // a Mix project.
         return Ok(None);
     }
 

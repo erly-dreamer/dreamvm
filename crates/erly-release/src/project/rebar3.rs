@@ -54,7 +54,7 @@ use std::path::{Path, PathBuf};
 use erly_etf::Term;
 use erly_etf::consult::parse_terms;
 
-use super::error::{ProjectError, io_err};
+use super::error::{ProjectError, io_err, metadata_or_none};
 use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot};
 use crate::rel::as_proper_list;
 
@@ -66,7 +66,12 @@ use crate::rel::as_proper_list;
 /// is not a sequence of Erlang terms (rebar3 refuses such a file too).
 pub fn detect_rebar3(root: &Path) -> Result<Option<Project>, ProjectError> {
     let rebar_config = root.join("rebar.config");
-    if !rebar_config.is_file() {
+    let Some(meta) = metadata_or_none(&rebar_config)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        // A deliberate non-file (e.g. a directory named rebar.config) is
+        // not a rebar3 project.
         return Ok(None);
     }
 

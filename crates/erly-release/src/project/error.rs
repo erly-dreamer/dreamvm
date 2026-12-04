@@ -1,5 +1,6 @@
 //! Error type for project detection.
 
+use std::fs;
 use std::io;
 use std::path::PathBuf;
 
@@ -64,5 +65,21 @@ pub(crate) fn io_err(path: impl Into<PathBuf>, source: io::Error) -> ProjectErro
     ProjectError::Io {
         path: path.into(),
         source,
+    }
+}
+
+/// Stat a path: `Ok(Some(metadata))` when it exists, `Ok(None)` when
+/// absent, `Err(Io)` for any other metadata failure (permission denied,
+/// I/O error).
+///
+/// `Path::is_file` and `Path::is_dir` collapse the third case into
+/// `Ok(false)`, which would report an unreadable project as "not a
+/// project" instead of surfacing the I/O failure the combined detector
+/// promises.
+pub(crate) fn metadata_or_none(path: &std::path::Path) -> Result<Option<fs::Metadata>, ProjectError> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(io_err(path.to_path_buf(), source)),
     }
 }

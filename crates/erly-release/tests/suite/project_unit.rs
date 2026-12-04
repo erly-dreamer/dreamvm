@@ -235,6 +235,15 @@ fn gleam_config_parse_error_on_malformed_toml() {
     );
 }
 
+/// Returns early (after restoring permissions) when the process can
+/// still read the path despite mode bits -- a privileged process such as
+/// root bypasses permission checks, and the tests below need a real
+/// denial to exercise the error paths.
+fn can_read_despite_mode(path: &std::path::Path) -> bool {
+    std::fs::read(path).is_ok()
+}
+
+#[cfg(unix)]
 #[test]
 fn mix_io_error_on_unreadable_file() {
     use std::os::unix::fs::PermissionsExt;
@@ -244,6 +253,11 @@ fn mix_io_error_on_unreadable_file() {
     std::fs::write(&mix_path, "[app: :unreadable]\n").unwrap();
     // Remove read permission.
     std::fs::set_permissions(&mix_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if can_read_despite_mode(&mix_path) {
+        std::fs::set_permissions(&mix_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        eprintln!("process bypasses mode-bit denial -- skipping");
+        return;
+    }
 
     let result = detect_mix(dir.path());
     // Restore permissions so tempdir cleanup succeeds.
@@ -256,6 +270,7 @@ fn mix_io_error_on_unreadable_file() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn rebar3_io_error_on_unreadable_config() {
     use std::os::unix::fs::PermissionsExt;
@@ -264,6 +279,11 @@ fn rebar3_io_error_on_unreadable_config() {
     let rebar_path = dir.path().join("rebar.config");
     std::fs::write(&rebar_path, "{erl_opts, [debug_info]}.\n").unwrap();
     std::fs::set_permissions(&rebar_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if can_read_despite_mode(&rebar_path) {
+        std::fs::set_permissions(&rebar_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        eprintln!("process bypasses mode-bit denial -- skipping");
+        return;
+    }
 
     let result = detect_rebar3(dir.path());
     std::fs::set_permissions(&rebar_path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -275,6 +295,7 @@ fn rebar3_io_error_on_unreadable_config() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn gleam_io_error_on_unreadable_toml() {
     use std::os::unix::fs::PermissionsExt;
@@ -283,9 +304,74 @@ fn gleam_io_error_on_unreadable_toml() {
     let toml_path = dir.path().join("gleam.toml");
     std::fs::write(&toml_path, "name = \"ok\"\n").unwrap();
     std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if can_read_despite_mode(&toml_path) {
+        std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        eprintln!("process bypasses mode-bit denial -- skipping");
+        return;
+    }
 
     let result = detect_gleam(dir.path());
     std::fs::set_permissions(&toml_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Io { .. }),
+        "expected Io error, got {err:?}"
+    );
+}
+
+// == Marker metadata errors ====================================================
+
+/// When the project root itself cannot be inspected, the detector cannot
+/// tell an absent marker from an unreadable one and must surface `Io`
+/// rather than reporting "not a project". The fixture makes the root
+/// directory unsearchable; a privileged process bypasses that denial and
+/// the test skips instead.
+#[cfg(unix)]
+#[test]
+fn unreadable_project_root_surfaces_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("mix.exs"), "[app: :locked]\n").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if can_read_despite_mode(&dir.path().join("mix.exs")) {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("process bypasses mode-bit denial -- skipping");
+        return;
+    }
+
+    let result = detect_mix(dir.path());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Io { .. }),
+        "expected Io error, got {err:?}"
+    );
+}
+
+/// The Gleam build scan must propagate entry metadata errors instead of
+/// dropping them: an env directory that cannot be inspected is an I/O
+/// failure, not a missing environment.
+#[cfg(unix)]
+#[test]
+fn gleam_build_scan_surfaces_env_metadata_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gleam.toml"), "name = \"p\"\n").unwrap();
+    let env_dir = dir.path().join("build").join("dev");
+    std::fs::create_dir_all(env_dir.join("erlang").join("p")).unwrap();
+    std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if can_read_despite_mode(&env_dir.join("erlang")) {
+        std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("process bypasses mode-bit denial -- skipping");
+        return;
+    }
+
+    let result = detect_gleam(dir.path());
+    std::fs::set_permissions(&env_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let err = result.unwrap_err();
     assert!(
