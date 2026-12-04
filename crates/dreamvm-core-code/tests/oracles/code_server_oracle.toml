@@ -15,11 +15,10 @@
 # recorded in `[provenance]` below; the `curated` rows are not driveable
 # through a headless `code:` expression and cite OTP source instead.
 #
-# Boot-script oracle entries verify DREAM's ETF parser produces the same
-# instruction structure that OTP's init.erl would process. We use
-# synthetically-constructed .boot terms (encoded by the test harness)
-# rather than loading real .boot files from disk, which avoids runtime
-# path dependencies.
+# The boot-script oracle entries describe the instruction structure that
+# OTP's init.erl processes, stated over synthetically-constructed .boot
+# terms rather than real .boot files from disk, so the rows carry no
+# runtime path dependencies.
 #
 # OTP citations:
 # - code:which/1: code.erl:1782 -> where_is_file/2 (code.erl:1817)
@@ -85,7 +84,7 @@ name = "load_fresh_module_gives_loaded"
 description = "First load of a module returns Loaded"
 oracle_tag = "load_fresh"
 curated = true
-curated_reason = "DREAM LoadResult::Loaded mirrors OTP code_server.erl::load_code/4's first-load leg; no headless code: BIF projects this state-machine atom"
+curated_reason = "OTP code_server.erl load_code/4 fills curr on a first load; no headless code: BIF projects this state-machine atom"
 expected_value = "loaded"
 
 [[entries]]
@@ -93,7 +92,7 @@ name = "second_load_same_module_gives_upgraded"
 description = "Second load promotes curr to old, returns Upgraded"
 oracle_tag = "load_upgrade"
 curated = true
-curated_reason = "DREAM LoadResult::Upgraded mirrors OTP code_server.erl::load_code/4's curr->old promotion; not a headless code: BIF projection"
+curated_reason = "OTP code_server.erl load_code/4 promotes curr to old on a second load; not a headless code: BIF projection"
 expected_value = "upgraded"
 
 [[entries]]
@@ -101,7 +100,7 @@ name = "third_load_blocked_when_old_occupied"
 description = "Third load without purge returns NotPurged"
 oracle_tag = "load_not_purged"
 curated = true
-curated_reason = "DREAM LoadResult::NotPurged mirrors OTP code_server.erl::load_code/4 blocking a third load while old is occupied; not a headless code: BIF projection"
+curated_reason = "OTP code_server.erl load_code/4 blocks a third load while old is occupied; not a headless code: BIF projection"
 expected_value = "not_purged"
 
 # ---------------------------------------------------------------------------
@@ -119,7 +118,7 @@ name = "boot_preloaded_instruction_parsed"
 description = "preLoaded instruction round-trips through parser"
 oracle_tag = "boot_pre_loaded"
 curated = true
-curated_reason = "structural parse-shape check of DREAM's parse_boot_script vs init.erl:1321 private eval_script/2; no headless code: projection"
+curated_reason = "structural parse shape cited from init.erl:1321 private eval_script/2; no headless code: projection"
 expected_value = "ok"
 
 [[entries]]
@@ -201,11 +200,12 @@ expected_value = "ok"
 # ---------------------------------------------------------------------------
 # Soft/hard purge entries (curated)
 #
-# OTP's soft_purge/1 retires old code when no live frame runs it, and
-# purge/1 retires it unconditionally; both verdicts come from live-frame
-# inspection inside erts_code_purger. The headless return value (true)
-# does not capture that inspection, so these rows cite OTP source instead
-# of being captured.
+# OTP's soft_purge/1 retires old code when no live frame runs it and
+# returns false when one does; purge/1 retires old code unconditionally
+# and returns false when there is no old generation to remove (an absent
+# module answers hard=false soft=true). Both verdicts come from
+# live-frame inspection inside erts_code_purger, so these rows cite OTP
+# source instead of being captured.
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -213,7 +213,7 @@ name = "soft_purge_on_absent_module"
 description = "soft_purge on unregistered module returns true"
 oracle_tag = "soft_purge_absent"
 curated = true
-curated_reason = "DREAM registry remove_old no-op for an absent module mirrors OTP soft_purge/1 returning true (erts_code_purger.erl:144); the registry-state assertion is not a headless code: projection"
+curated_reason = "OTP soft_purge/1 answers true for an absent module (erts_code_purger.erl:144); no headless code: projection"
 expected_value = "true"
 
 [[entries]]
@@ -221,7 +221,7 @@ name = "soft_purge_clears_old_when_no_consumers"
 description = "soft_purge removes old generation when no processes are running it"
 oracle_tag = "soft_purge_no_consumers"
 curated = true
-curated_reason = "DREAM registry remove_old clears old when no consumers, mirroring OTP soft_purge/1 (erts_code_purger.erl:144); the old-gone registry assertion is not a headless code: projection"
+curated_reason = "OTP soft_purge/1 retires old when no process runs it (erts_code_purger.erl:144); no headless code: projection"
 expected_value = "true"
 
 [[entries]]
@@ -229,5 +229,5 @@ name = "hard_purge_removes_old_generation"
 description = "hard_purge always clears old generation"
 oracle_tag = "hard_purge_clears_old"
 curated = true
-curated_reason = "DREAM registry remove_old unconditionally clears old, mirroring OTP purge/1 (erts_code_purger.erl:120); the old-gone registry assertion is not a headless code: projection"
+curated_reason = "OTP purge/1 retires old unconditionally when one exists and answers false for an absent module (erts_code_purger.erl:120); no headless code: projection"
 expected_value = "true"
