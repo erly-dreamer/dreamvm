@@ -166,17 +166,19 @@ pub enum DistTokioError {
         codepoint: u32,
     },
 
-    /// The peer uses an older dist protocol version than v0.1 supports.
+    /// The peer uses an older dist protocol version than this build supports.
     ///
     /// This is the version-frame gate only. Peers that support version 6
     /// but lack required capability flags fail as [`Self::MissingMandatoryFlags`].
-    #[error("peer supports dist version {peer_supports:?}; v0.1 requires dist version 6")]
+    #[error(
+        "peer supports dist version {peer_supports:?}; dist version 6 (OTP 23+) or newer is required"
+    )]
     PeerVersionTooOld {
         /// The version the peer reported, if it could be parsed.
         peer_supports: Option<u16>,
     },
 
-    /// The peer did not set one or more flags that v0.1 requires.
+    /// The peer did not set one or more flags that this build requires.
     #[error("peer is missing required capability flags ({missing:?})")]
     MissingMandatoryFlags {
         /// The full set of absent mandatory bits.

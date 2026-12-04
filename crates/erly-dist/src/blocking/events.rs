@@ -78,8 +78,9 @@ pub struct DistConnectionStats {
 
 /// Stage at which a timeout occurred on the distribution connection.
 ///
-/// Distinct from `erly_epmd_blocking::TimeoutStage`; the two enums live
-/// in separate crates to keep crate-boundary hygiene.
+/// Distinct from the `TimeoutStage` in `erly_epmd::blocking`, which covers
+/// the EPMD protocol stages; this enum covers the distribution-connection
+/// stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutStage {
     /// Timeout during TCP connect.
@@ -94,7 +95,8 @@ pub enum TimeoutStage {
     HandshakeRead,
     /// Timeout during an acceptor-side handshake write.
     AcceptHandshakeWrite,
-    /// Timeout during an acceptor-side handshake read (waiting for TCP accept).
+    /// Timeout while waiting to accept: either the arrival wait on the
+    /// listener socket or an acceptor-side handshake read.
     AcceptHandshakeRead,
     /// Timeout during a health check RPC round trip.
     HealthCheck,

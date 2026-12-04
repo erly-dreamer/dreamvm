@@ -90,9 +90,9 @@ pub fn connect(
             source,
         })?;
 
-    // `peer_creation` from EPMD (stored on the NodeRegistration) is not
-    // available (NodeRegistration has no creation field; that is assigned by
-    // EPMD internally). We pass 0; `Handshake::initiate` accepts it as
+    // The peer's creation is assigned by EPMD internally and is not part of
+    // the `NodeRegistration` reply, so the initiator never learns it here.
+    // Pass 0 as the hint; `Handshake::initiate` accepts it as
     // `_peer_creation` (unused in the wire encoding for the initiator path).
     run_handshake(socket, local, peer, cookie, options, 0)
 }
@@ -193,10 +193,12 @@ fn run_handshake(
     options: &ConnectOptions,
     peer_creation_hint: u32,
 ) -> Result<DistConnection, DistBlockingError> {
-    // Reuse connect_timeout as the per-syscall handshake-stage timeout:
-    // the user's "I want the connection up within this duration" naturally
-    // covers the handshake's five wire messages too. Reset to poll_interval
-    // after the handshake completes.
+    // Reuse connect_timeout as the per-syscall handshake-stage timeout: each
+    // blocking handshake read and write is bounded by it (SO_RCVTIMEO /
+    // SO_SNDTIMEO), so a stalled peer cannot hold the connect call
+    // indefinitely. The value bounds individual socket operations, not the
+    // whole handshake end to end. Reset to poll_interval after the handshake
+    // completes.
     let hs_timeout = options.connect_timeout;
     socket
         .set_read_timeout(Some(hs_timeout))
@@ -299,10 +301,9 @@ fn run_handshake(
                             ),
                         }
                     }
-                    // If we declined, the state machine is now Failed. The
-                    // next read will produce a Closed event which will call
-                    // map_close_reason -> ConnectionAliveDeclined. Return
-                    // early to avoid an unnecessary read.
+                    // If we declined, the state machine is now Failed and the
+                    // terminal outcome is the typed decline itself: return it
+                    // directly instead of taking a further read.
                     if !accept {
                         return Err(DistBlockingError::ConnectionAliveDeclined);
                     }
@@ -566,8 +567,9 @@ pub(crate) fn run_acceptor_state_machine_inner(
             }
             // The following variants cannot fire from AwaitingName (the only
             // state active when this initial feed_bytes call processes the
-            // send_name frame).  The state machine never transitions to Complete
-            // or emits initiator-side events on the acceptor path.
+            // send_name frame): that single-frame feed cannot reach Complete
+            // and cannot emit initiator-side events. The read loop below
+            // drives the remaining messages and observes completion there.
             HandshakeEvent::HandshakeComplete { .. } => unreachable!(
                 "HandshakeComplete cannot fire from AwaitingName on the normal acceptor path"
             ),
@@ -772,8 +774,10 @@ pub(crate) fn run_up_pending_acceptor_handshake_inner(
 ///
 /// Feeds `initial_bytes` (the pre-read `send_name` frame) first, then enters
 /// the read loop. The `AwaitingAliveReply` state is handled transparently by
-/// the sans-io state machine; the adapter loop only needs to write bytes and
-/// handle `HandshakeComplete` / error events as usual.
+/// the sans-io state machine; the adapter loop writes bytes, resolves a
+/// `WaitPending` pause through the configured `wait_pending_resolver`
+/// (auto-resolving when unset), and handles `HandshakeComplete` / error
+/// events as usual.
 fn run_up_pending_state_machine_inner(
     mut stream: TcpStream,
     local: &HandshakeIdentity,

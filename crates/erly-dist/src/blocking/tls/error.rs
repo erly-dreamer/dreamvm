@@ -520,7 +520,8 @@ impl fmt::Display for TlsDistBlockingError {
             Self::PeerVersionTooOld { peer_supports } => match peer_supports {
                 Some(v) => write!(
                     f,
-                    "peer supports dist version {v}; v0.1 requires v6 (OTP 23+)"
+                    "peer supports dist version {v}; dist version 6 (OTP 23+) or \
+                     newer is required"
                 ),
                 None => write!(
                     f,

@@ -135,12 +135,12 @@ pub enum DistBlockingError {
         /// The first offending codepoint (above U+00FF).
         codepoint: u32,
     },
-    /// The peer uses an older dist protocol version than v0.1 supports.
+    /// The peer uses an older dist protocol version than this build supports.
     PeerVersionTooOld {
         /// The version the peer reported, if it could be parsed.
         peer_supports: Option<u16>,
     },
-    /// The peer did not set one or more flags that v0.1 requires.
+    /// The peer did not set one or more flags that this build requires.
     ///
     /// `missing` is the bitwise AND of `DFLAG_DIST_MANDATORY` with the
     /// complement of the peer's expanded flag set -- i.e. every mandatory bit
@@ -181,8 +181,9 @@ pub enum DistBlockingError {
         /// Human-readable explanation.
         reason: &'static str,
     },
-    /// Attempted to use a `DistConnection` that has already been closed via
-    /// `into_inner`.
+    /// The connection is in its terminal state: the socket has already been
+    /// surrendered via `into_inner` or shut down, so no further I/O is
+    /// possible on it.
     Closed,
     /// Too many simultaneous handshakes are already in progress.
     TooManyPendingHandshakes {
@@ -360,7 +361,8 @@ impl fmt::Display for DistBlockingError {
                 Some(v) => {
                     write!(
                         f,
-                        "peer supports dist version {v}; v0.1 requires v6 (OTP 23+)"
+                        "peer supports dist version {v}; dist version 6 (OTP 23+) or \
+                         newer is required"
                     )
                 }
                 None => write!(
@@ -510,6 +512,10 @@ impl std::error::Error for DistBlockingError {
             Self::EncodeOnSend { source } => Some(source),
             Self::DecodeAfterHandshake { source } => Some(source),
             Self::WaitPendingRejected { source } => Some(source),
+            Self::AcceptRefused {
+                status_write_error: Some(source),
+                ..
+            } => Some(source),
             _ => None,
         }
     }
