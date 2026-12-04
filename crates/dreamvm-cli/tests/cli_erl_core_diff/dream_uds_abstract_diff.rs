@@ -39,7 +39,7 @@ use crate::support;
 use std::path::Path;
 use std::process::Command;
 
-use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, result_lines, tool_bin};
 
 /// The abstract-address driver.
 const DRIVER: &str = r#"#!/usr/bin/env escript
@@ -75,20 +75,27 @@ main(_) ->
     Name107 = list_to_binary(lists:duplicate(107, $n)),
     Name108 = list_to_binary(lists:duplicate(108, $n)),
     p("abstract_107", fun() ->
-        {ok, X} = gen_tcp:listen(0, [{ifaddr, {local, <<0, Name107/binary>>}}]),
-        gen_tcp:close(X), ok end),
-    p("abstract_108", fun() -> gen_tcp:listen(0, [{ifaddr, {local, <<0, Name108/binary>>}}]) end),
+        admit(gen_tcp:listen(0, [{ifaddr, {local, <<0, Name107/binary>>}}])) end),
+    p("abstract_108", fun() ->
+        admit(gen_tcp:listen(0, [{ifaddr, {local, <<0, Name108/binary>>}}])) end),
     p("path_toolong", fun() ->
         Long = list_to_binary(lists:duplicate(200, $p)),
-        gen_tcp:listen(0, [{ifaddr, {local, Long}}]) end),
+        admit(gen_tcp:listen(0, [{ifaddr, {local, Long}}])) end),
     p("udp_open_toolong", fun() ->
         Long = list_to_binary(lists:duplicate(200, $p)),
-        gen_udp:open(0, [{ifaddr, {local, Long}}]) end),
+        admit(gen_udp:open(0, [{ifaddr, {local, Long}}])) end),
     p("connect_missing_dir",
-      fun() -> gen_tcp:connect({local, <<"/no/such/dir/dream.sock">>}, 0, [], 500) end),
+      fun() -> admit(gen_tcp:connect({local, <<"/no/such/dir/dream.sock">>}, 0, [], 500)) end),
     p("connect_missing_abstract",
-      fun() -> gen_tcp:connect({local, <<0, "dream-abstract-nobody">>}, 0, [], 500) end),
+      fun() -> admit(gen_tcp:connect({local, <<0, "dream-abstract-nobody">>}, 0, [], 500)) end),
     halt(0).
+
+%% The error-oriented cases expect a failure. If an engine ever admits the
+%% socket, close it and report a plain `ok` -- an admitted handle is neither
+%% printable (a port renders with a node-unique id) nor leakable into the
+%% probes that follow.
+admit({ok, S}) -> _ = gen_tcp:close(S), ok;
+admit(Other) -> Other.
 
 p(Tag, F) ->
     R = try F() catch Cl:E -> {caught, Cl, E} end,
@@ -111,28 +118,40 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("LANG", "C.UTF-8")
         .output()
         .expect("spawn uds abstract driver");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| {
-            l.split_once('|').is_some_and(|(tag, _)| {
-                !tag.is_empty()
-                    && tag
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            })
-        })
-        .map(|l| l.to_string())
-        .collect()
+    result_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The number of `p/2` probes the driver prints.
 const PROBE_LINES: usize = 16;
 
+/// The exact rows the pinned OTP emits, in driver order. Pinned literally so an
+/// OTP-side shift fails the sanity gate loudly instead of silently moving the
+/// baseline the DREAM comparison targets.
+const OTP_ROWS: [&str; PROBE_LINES] = [
+    "listen_sockname|{ok,{local,<<0,100,114,101,97,109,45,97,98,115,116,114,97,99,116,45,115,116,114,101,97,109>>}}",
+    "client_sockname|{ok,{local,<<>>}}",
+    "accepted_peername|{ok,{local,<<>>}}",
+    "send|ok",
+    "recv|{ok,<<\"abstract-stream\">>}",
+    "listen_dup|{error,eaddrinuse}",
+    "udp_sockname|{ok,{local,<<0,100,114,101,97,109,45,97,98,115,116,114,97,99,116,45,100,103,114,97,109,45,97>>}}",
+    "udp_send|ok",
+    "udp_recv|{ok,{{local,<<0,100,114,101,97,109,45,97,98,115,116,114,97,99,116,45,100,103,114,97,109,45,97>>},0,<<\"abstract-dgram\">>}}",
+    "udp_send_unbound|{error,econnrefused}",
+    "abstract_107|ok",
+    "abstract_108|{error,einval}",
+    "path_toolong|{error,einval}",
+    "udp_open_toolong|{error,einval}",
+    "connect_missing_dir|{error,enoent}",
+    "connect_missing_abstract|{error,econnrefused}",
+];
+
 /// Classic Unix-domain sockets over Linux abstract addresses, and the reasons
 /// the Unix-domain address paths report, are byte-identical on DREAM
 /// (`dreamvm escript`) and the pinned OTP (`escript`). A divergence means DREAM
 /// either cannot express the abstract address (the original defect:
-/// `{error, closed}` on every line) or names a failure differently from
+/// `{error, closed}` on every line), reports a different send, receive or
+/// duplicate-bind outcome, or names a failure differently from
 /// `erl_errno_id`.
 #[test]
 fn dream_uds_abstract_addresses_match_otp() {
@@ -143,12 +162,12 @@ fn dream_uds_abstract_addresses_match_otp() {
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(
-        otp_lines.len(),
-        PROBE_LINES,
-        "sanity: pinned OTP uds-abstract driver emitted {} lines (want \
-         {PROBE_LINES}); the driver likely failed before completing -- \
+        otp_lines, OTP_ROWS,
+        "sanity: pinned OTP uds-abstract driver emitted {} of {} expected rows; \
+         the driver likely failed before completing or the pinned OTP shifted -- \
          output:\n{}",
         otp_lines.len(),
+        PROBE_LINES,
         otp_lines.join("\n")
     );
 

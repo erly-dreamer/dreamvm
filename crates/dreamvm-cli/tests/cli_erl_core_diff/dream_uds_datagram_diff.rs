@@ -29,7 +29,7 @@ use crate::support;
 use std::path::Path;
 use std::process::Command;
 
-use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, result_lines, tool_bin};
 
 /// The Unix-domain-datagram driver. Fixed socket paths keep the `sockname` /
 /// peer-address terms identical across the OTP and DREAM runs (both delete them
@@ -53,7 +53,7 @@ main(_) ->
     p("recv_a", fun() -> gen_udp:recv(SA, 0, 2000) end),
     gen_udp:close(SA),
     gen_udp:close(SB),
-    file:delete(PA), file:delete(PB),
+    true = file:delete(PA), true = file:delete(PB),
     halt(0).
 
 p(Tag, F) ->
@@ -77,19 +77,22 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
         .env("LANG", "C.UTF-8")
         .output()
         .expect("spawn uds datagram driver");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| {
-            l.split_once('|').is_some_and(|(tag, _)| {
-                !tag.is_empty()
-                    && tag
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            })
-        })
-        .map(|l| l.to_string())
-        .collect()
+    result_lines(&String::from_utf8_lossy(&out.stdout))
 }
+
+/// The exact rows the pinned OTP emits, in driver order: both socket opens
+/// succeed, both sends are accepted, and each recv carries the sender's
+/// abstract-free `{local, Path}` peer address and the sent payload. Pinned
+/// literally so an OTP-side shift fails the sanity gate loudly instead of
+/// silently moving the baseline the DREAM comparison targets.
+const OTP_ROWS: [&str; 6] = [
+    "sockname_a|{ok,{local,<<\"/tmp/dream_uds_dgram_a.sock\">>}}",
+    "sockname_b|{ok,{local,<<\"/tmp/dream_uds_dgram_b.sock\">>}}",
+    "send_a_to_b|ok",
+    "recv_b|{ok,{{local,<<\"/tmp/dream_uds_dgram_a.sock\">>},0,<<\"hello-dgram\">>}}",
+    "send_b_to_a|ok",
+    "recv_a|{ok,{{local,<<\"/tmp/dream_uds_dgram_b.sock\">>},0,<<\"reply-dgram\">>}}",
+];
 
 /// Classic `gen_udp` over a `{local, Path}` Unix-domain datagram socket produces
 /// byte-identical results on DREAM (`dreamvm escript`) and the pinned OTP
@@ -107,11 +110,12 @@ fn dream_uds_datagram_matches_otp() {
 
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert_eq!(
+        otp_lines, OTP_ROWS,
+        "sanity: pinned OTP uds-datagram driver emitted {} of {} expected rows; \
+         the driver likely failed before completing or the pinned OTP shifted -- \
+         output:\n{}",
         otp_lines.len(),
-        6,
-        "sanity: pinned OTP uds-datagram driver emitted {} lines (want 6); the \
-         driver likely failed before completing -- output:\n{}",
-        otp_lines.len(),
+        OTP_ROWS.len(),
         otp_lines.join("\n")
     );
 
