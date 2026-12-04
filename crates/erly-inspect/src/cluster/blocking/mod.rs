@@ -3,7 +3,10 @@
 //! Connect to a remote BEAM node over the Erlang distribution protocol and
 //! query its live state: processes, applications, ETS tables, system info,
 //! memory, supervision trees, loaded code, and the distribution layer itself.
-//! Each method is a synchronous round-trip that returns a typed reply.
+//! Methods are synchronous; round-trip counts vary by operation. Most verbs
+//! perform one RPC round-trip; `system_info` performs one round-trip per
+//! requested key, while `ets_info` reads every selected field from a single
+//! round-trip.
 //!
 //! ## Quick start
 //!
@@ -57,7 +60,8 @@
 //! - **Process verbs**: `process_list`, `process_info`, `registered`,
 //!   `whereis`, `is_alive`.
 //! - **Application verbs**: `which_applications`, `loaded_applications`,
-//!   `supervision_tree`, `application_master`, `count_children`.
+//!   `supervision_tree`, `application_master`, `application_master_child`,
+//!   `count_children`.
 //! - **ETS verbs**: `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`,
 //!   `ets_first_keys`.
 //! - **System verbs**: `system_info`, `memory`, `statistics`, `nodes`,
@@ -71,10 +75,10 @@
 //! - `close` - shuts down the connection.
 //! - `set_timeout` - per-RPC timeout control.
 //!
-//! The codec types are re-exported so you do not need a separate
-//! `erly_inspect::cluster` dependency for the common cases.
+//! The codec types are re-exported so callers of this module need not
+//! name `erly_inspect::cluster` for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
 //! - `erly_inspect::cluster` - the sans-io codec. Use directly if you drive your own
 //!   transport.
@@ -100,7 +104,7 @@ pub use crate::deps::erly_erldist_blocking::Adapter;
 // `DistConnection` is the default adapter of `ClusterClient<A>`, so a
 // caller storing the value `connect` returns has to spell it;
 // `DistBlockingError` and `NodeDownReason` are carried by
-// `ClusterClientError::{Connect, Session, NodeDown}`.
+// `ClusterClientError::{Connect, Cluster, NodeDown}`.
 pub use crate::deps::erly_erldist::{
     DFlags, HandshakeIdentity, HandshakeRole, NodeDownReason, PeerInfo,
 };

@@ -59,10 +59,10 @@
 //!
 //! **Types and errors**: [`ReplyParser`] (the one-shot decoder),
 //! [`ClusterError`] (encode-side), [`ReplyParseError`] (decode-side),
-//! [`SessionError`] (drive-loop). Re-exports from the delegated codecs
-//! (`erly-process-info`, `erly-system-info`, `erly-app-runtime`,
-//! `erly-code`, `erly-net-kernel`, `erly-global`) live in each
-//! submodule.
+//! [`SessionError`] (drive-loop). Re-exports from the delegated codec
+//! modules (`crate::process_info`, `crate::system_info`,
+//! `crate::app_runtime`, `crate::code`, `crate::net_kernel`,
+//! `crate::global`) live in each submodule.
 //!
 //! ## Related crates
 //!

@@ -86,11 +86,13 @@
 //! ## Runtime stance
 //!
 //! Tokio. The client holds the dist adapter and RPC correlation state
-//! behind a `tokio::sync::Mutex`; each `async` method drives a single
-//! round-trip inline and takes `&self`, so the handle is reused across
-//! calls. Concurrent calls on one client serialize on the mutex. Methods
-//! return a typed error on timeout, node-down, or an unexpected reply
-//! shape. Default per-call timeout is 5s; override with `set_timeout`.
+//! behind a `tokio::sync::Mutex`; each `async` method drives its round
+//! trips inline and takes `&self`, so the handle is reused across calls.
+//! Most verbs are a single round-trip; `ets_first_keys` sends a companion
+//! probe before its query. Concurrent calls on one client serialize on
+//! the mutex. Methods return a typed error on timeout, node-down, or an
+//! unexpected reply shape. Default per-call timeout is 5s; override with
+//! `set_timeout`.
 pub mod client;
 pub mod error;
 

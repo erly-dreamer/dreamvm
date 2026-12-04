@@ -43,9 +43,10 @@ fn extract_process_count(
 /// holds no per-peer cache. The worker creates a fresh `Rpc` on each
 /// (re)connect and resets it on reconnect automatically.
 ///
-/// `FleetSession<'a, A>: !Sync` because it borrows the pool mutably. A
-/// caller wanting concurrent surveys wraps the pool itself with
-/// `Mutex<Pool<A>>` and rebuilds a `FleetSession` per access.
+/// A `FleetSession` takes exclusive (`&mut`) access to the pool for its
+/// lifetime; there is no shared-reference API. A caller wanting concurrent
+/// surveys wraps the pool itself with `Mutex<Pool<A>>` and rebuilds a
+/// `FleetSession` per access.
 pub struct FleetSession<'a, A: crate::deps::erly_erldist::Adapter + Send + 'static> {
     pool: &'a mut Pool<A>,
 }

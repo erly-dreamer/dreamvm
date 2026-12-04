@@ -76,10 +76,10 @@
 //! out. There is no async runtime, no logging, and no caching: outcomes are
 //! typed values the caller folds into their own event loop.
 //!
-//! [`FleetSession`] borrows the pool mutably and is `!Sync`; a caller that
-//! wants concurrent surveys wraps the pool in `Mutex<Pool<A>>` and rebuilds a
-//! [`FleetSession`] per access. The surface is read-only; fleet-wide mutation
-//! is out of scope.
+//! [`FleetSession`] holds exclusive (`&mut`) access to the pool for its
+//! lifetime; a caller that wants concurrent surveys wraps the pool in
+//! `Mutex<Pool<A>>` and rebuilds a [`FleetSession`] per access. The surface
+//! is read-only; fleet-wide mutation is out of scope.
 mod error;
 mod fingerprint;
 mod partition;

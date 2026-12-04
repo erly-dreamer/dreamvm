@@ -4,10 +4,11 @@
 //! - `code:all_loaded/0` (loaded modules and their source locations)
 //! - `code:module_status/0` (bulk module status)
 //!
-//! Delegates to `erly-code` for envelope encoding and reply decoding so the
-//! code BIF wire shape lives in one place. Maps `CodeError` onto
-//! `ReplyParseError` via the same `TermDescription`-translating pattern used
-//! by `cluster::system` and `cluster::app`.
+//! Delegates envelope encoding and reply decoding to the crate-local
+//! `crate::code` module so the code BIF wire shape lives in one place.
+//! Maps `CodeError` onto `ReplyParseError` via the same
+//! `TermDescription`-translating pattern used by `cluster::system` and
+//! `cluster::app`.
 
 use crate::code::{
     CodeError, encode_all_loaded_call, encode_module_status_all_call, encode_which_call,
@@ -25,17 +26,17 @@ use crate::cluster::{
 /// One entry from `code:all_loaded/0`.
 ///
 /// Re-exported from `erly_inspect::code` so callers of `erly_inspect::cluster` need not
-/// depend on `erly-code` directly.
+/// name the codec module directly.
 pub use crate::code::ModuleEntry;
 
 /// Where a module's object code lives.
 ///
-/// Re-exported from `erly-code`.
+/// Re-exported from `erly_inspect::code`.
 pub use crate::code::ModuleSource;
 
 /// The status returned by `code:module_status/0`.
 ///
-/// Re-exported from `erly-code`.
+/// Re-exported from `erly_inspect::code`.
 pub use crate::code::ModuleStatus;
 
 /// Build a request for `code:all_loaded/0`.
@@ -83,9 +84,9 @@ pub fn module_status_all(
 /// is on the peer's code path (an absolute file path, `Preloaded`, or
 /// `CoverCompiled`), or `None` when the code server replies `non_existing`.
 ///
-/// Delegates its wire shape to `erly-code`'s `encode_which_call` /
-/// `parse_which_reply` (the same layer-4 codec as `all_loaded` and
-/// `module_status_all`). The internal companion-presence probe
+/// Delegates its wire shape to the crate-local `crate::code` codec's
+/// `encode_which_call` / `parse_which_reply` (the same codec module as
+/// `all_loaded` and `module_status_all`). The internal companion-presence probe
 /// (`Session::ets_first_keys`) issues the same `code:which/1` call; this is the
 /// public per-module verb a cluster-survey tool reaches for alongside
 /// `all_loaded` and `module_status_all`.
@@ -102,7 +103,7 @@ pub fn which(
     Ok((id, msg, parser))
 }
 
-/// Map `erly-code`'s sans-io codec error onto cluster's `ReplyParseError`.
+/// Map the `crate::code` sans-io codec error onto cluster's `ReplyParseError`.
 ///
 /// Preserves the typed `TermDescription` from the source error rather than
 /// collapsing everything to `TermDescription::Other`. Mirrors the pattern

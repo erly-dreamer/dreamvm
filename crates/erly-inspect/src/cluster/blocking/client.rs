@@ -60,12 +60,14 @@ where
 {
     /// Build a `ClusterClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple clients or
-    /// wiring a non-default transport (TLS, custom). Bypasses
-    /// [`connect`](Self::connect) when the caller already holds an
-    /// authenticated `(adapter, rpc, peer_info)` triple and wants to chain
-    /// several clients on a single connection without re-running the EPMD
-    /// lookup and dist handshake.
+    /// Wires a non-default transport (TLS, custom), or attaches a client
+    /// to an already-authenticated `(adapter, rpc, peer_info)` triple
+    /// without re-running the EPMD lookup and dist handshake. The client
+    /// takes ownership of all three parts: `close` (or drop) consumes the
+    /// adapter, and the client itself is not `Clone`. Sharing one
+    /// connection across several clients is the adapter's job: clone or
+    /// wrap the adapter (for example behind `Arc`, if it supports it)
+    /// before handing it here, keeping a handle for the next client.
     ///
     /// The `peer_info` value is part of that caller-supplied authenticated
     /// triple. Generic [`Adapter`] implementations do not expose peer
@@ -116,7 +118,10 @@ where
     /// [`connect`](Self::connect): a freshly opened dist connection can
     /// surface a one-shot `NodeDown` race (the peer's first tick has not
     /// settled), and a probe call absorbs that race before the real query
-    /// runs.
+    /// runs. The client makes a single readiness attempt and never retries:
+    /// once a call records a close, later calls short-circuit with the
+    /// cached `NodeDown`, so after a failed probe, reconnect (build a new
+    /// client) rather than re-probing on the same one.
     pub fn probe(&mut self) -> Result<Atom, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
@@ -226,6 +231,12 @@ where
     }
 
     /// Call `application_master:get_child/1` for an application master.
+    ///
+    /// Returns `Ok(None)` when the peer reports the requested child
+    /// unavailable (the monitored call answers `error`: the application
+    /// master is down or terminating, or its top supervisor is not
+    /// alive). That absence is distinct from an `Err`, which covers RPC,
+    /// timeout, and decode failures.
     pub fn application_master_child(
         &mut self,
         master: Pid,
