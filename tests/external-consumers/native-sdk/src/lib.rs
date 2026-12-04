@@ -1815,11 +1815,11 @@ mod tests {
         assert!(EvalError::VmStopped.source().is_none());
 
         let boot = BootError::Runtime {
-            source: SchedulerRuntimeError::SchedulerBootStopped,
+            source: SchedulerRuntimeError::ThreadSpawn("no thread".to_owned()),
         };
         assert!(matches!(
             crate::runtime_boot_source(&boot),
-            Some(SchedulerRuntimeError::SchedulerBootStopped)
+            Some(SchedulerRuntimeError::ThreadSpawn(_))
         ));
         assert!(
             boot.source()
