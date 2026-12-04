@@ -1,4 +1,4 @@
-# erly-relup test fixtures
+# erly-release relup test fixtures
 
 ETF-encoded `.relup` terms for the real-fixture round-trip tests.
 

@@ -159,10 +159,16 @@ fn parse_versioned_entry(
 
     let from_or_to = parse_version_match(vsn_term, side)?;
 
+    // The selector is already parsed here, so name it: "which entry has a
+    // malformed instruction list" is the first thing a reader needs.
+    let selector = match &from_or_to {
+        VersionMatch::Exact(v) => v.0.clone(),
+        VersionMatch::Regex(r) => String::from_utf8_lossy(&r.0).into_owned(),
+    };
     let instructions = erly_etf::into_list(instructions_term).map_err(|_| {
         AppupError::MalformedInstructionList {
             side,
-            detail: "instruction list must be a proper list".to_string(),
+            detail: format!("entry {selector}: instruction list must be a proper list"),
         }
     })?;
     let instructions = instructions

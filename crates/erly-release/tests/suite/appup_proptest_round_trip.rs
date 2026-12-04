@@ -1,18 +1,18 @@
-//! Property tests: `print_instruction -> from_term(parsed) == original`.
+//! Property tests: `instruction_to_term -> from_term == original`, plus
+//! printer smoke checks.
 //!
-//! For every `Instruction` variant, generate a random instance, pretty-print
-//! it as source-level Erlang, parse that Erlang through OTP's term parser
-//! (via our ETF round-trip), and assert structural equality with the original.
+//! For every `Instruction` variant, generate a random instance, convert it
+//! to the `Term` the parser would have consumed, wrap it in a minimal appup,
+//! and assert that `from_term` reproduces the original value. Each generated
+//! instruction is also printed (`print_instruction`) and checked for
+//! non-empty ASCII output; selected concrete cases additionally re-parse the
+//! printed source and compare terms (`test_print_parse_bare_atom_instructions`,
+//! `test_print_appup_with_downgrades`, and the regression suite).
 //!
-//! We use the ETF encoder + decoder to simulate what OTP would produce.
-//! `print_instruction` emits source-level Erlang; we scan it through our
-//! own "eval Erlang literal" step by building the equivalent `Term` directly
-//! (which is exactly what the `print_instruction` output represents).
-//!
-//! The cleaner approach is: generate a random `Instruction`, convert it to
-//! a `Term` (the inverse of parsing), print_instruction(instr), then call
-//! from_term on the hand-built Term, and assert equality. This ensures the
-//! printer emits a term that round-trips through the parser.
+//! `print_instruction` emits source-level Erlang; the term the tests hand to
+//! `from_term` is built directly with the ETF constructors, which is exactly
+//! what the printed output represents -- this keeps the parse leg independent
+//! of the print leg.
 
 use erly_etf::Term;
 use erly_release::appup::{
@@ -32,6 +32,9 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
+/// Build a charlist `Term` from `s`. Callers pass ASCII only: the string is
+/// mapped byte by byte into small integers, which equals codepoint-by-codepoint
+/// construction exactly in the ASCII domain.
 fn charlist_term(s: &str) -> Term {
     let elements: Vec<Term> = s.bytes().map(Term::SmallInteger).collect();
     if elements.is_empty() {
@@ -316,9 +319,11 @@ fn arb_change() -> impl Strategy<Value = Change> {
     prop_oneof![
         Just(Change::Soft),
         arb_atom().prop_map(|a| Change::Advanced(Term::Atom(a))),
-        // extra can be any simple Term; list and nil shapes exercise the
-        // advanced-extra round-trip path (previously under-covered).
+        // extra can be any term; these shapes exercise the advanced-extra
+        // round-trip path across the simple term families (previously
+        // under-covered).
         Just(Change::Advanced(Term::Nil)),
+        (0u8..=100).prop_map(|n| Change::Advanced(Term::SmallInteger(n))),
         arb_atom_vec().prop_map(|atoms| {
             let elems: Vec<Term> = atoms.into_iter().map(Term::Atom).collect();
             Change::Advanced(if elems.is_empty() {
@@ -329,6 +334,10 @@ fn arb_change() -> impl Strategy<Value = Change> {
                     tail: Box::new(Term::Nil),
                 }
             })
+        }),
+        // A tuple payload carrying an atom and an integer.
+        (arb_atom(), 0u8..=100u8).prop_map(|(a, n)| {
+            Change::Advanced(Term::Tuple(vec![Term::Atom(a), Term::SmallInteger(n)]))
         }),
     ]
 }
@@ -350,47 +359,21 @@ fn arb_update() -> impl Strategy<Value = Instruction> {
         arb_purge_kind(),
         arb_purge_kind(),
         arb_atom_vec(),
-        any::<bool>(),
     )
         .prop_map(
-            |(
-                module,
-                mod_type,
-                timeout,
-                change,
-                pre_purge,
-                post_purge,
-                dep_modules,
-                supervisor,
-            )| {
+            |(module, mod_type, timeout, change, pre_purge, post_purge, dep_modules)| {
+                // The round trip emits the fully-explicit 8-tuple wire form,
+                // so every field combination is generated as-is; the
+                // supervisor shorthand and its canonical field values are
+                // covered by the short-form property below.
                 Instruction::Update(UpdateInstruction {
                     module,
-                    mod_type: if supervisor {
-                        ModType::Static
-                    } else {
-                        mod_type
-                    },
-                    timeout: if supervisor {
-                        SuspendTimeout::Default
-                    } else {
-                        timeout
-                    },
-                    change: if supervisor {
-                        Change::Advanced(Term::Nil)
-                    } else {
-                        change
-                    },
-                    pre_purge: if supervisor {
-                        PurgeKind::BrutalPurge
-                    } else {
-                        pre_purge
-                    },
-                    post_purge: if supervisor {
-                        PurgeKind::BrutalPurge
-                    } else {
-                        post_purge
-                    },
-                    dep_modules: if supervisor { vec![] } else { dep_modules },
+                    mod_type,
+                    timeout,
+                    change,
+                    pre_purge,
+                    post_purge,
+                    dep_modules,
                 })
             },
         )
@@ -537,23 +520,33 @@ fn arb_instruction() -> impl Strategy<Value = Instruction> {
         arb_atom_vec().prop_map(Instruction::Stop),
         // start
         arb_atom_vec().prop_map(Instruction::Start),
-        // sync_nodes (explicit)
-        (arb_atom(), arb_atom_vec()).prop_map(|(id_atom, nodes)| Instruction::SyncNodes {
-            id: Term::Atom(id_atom),
+        // sync_nodes (explicit): the id slot is `term()`, so both atom and
+        // integer identifiers are generated.
+        prop_oneof![
+            arb_atom().prop_map(Term::Atom),
+            (0u8..=100u8).prop_map(Term::SmallInteger),
+        ]
+        .prop_flat_map(|id| (Just(id), arb_atom_vec()))
+        .prop_map(|(id, nodes)| Instruction::SyncNodes {
+            id,
             nodes: SyncNodesSource::Explicit(nodes),
         }),
-        // sync_nodes (mfa)
-        (arb_atom(), arb_atom(), arb_atom()).prop_map(|(id_atom, m, f)| {
-            Instruction::SyncNodes {
-                id: Term::Atom(id_atom),
-                nodes: SyncNodesSource::Mfa {
-                    module: m,
-                    function: f,
-                    args: vec![],
-                },
-            }
+        // sync_nodes (mfa): the id slot varies and the MFA argument list
+        // is generated 0..=3 atoms (opaque identifiers).
+        prop_oneof![
+            arb_atom().prop_map(Term::Atom),
+            (0u8..=100u8).prop_map(Term::SmallInteger),
+        ]
+        .prop_flat_map(|id| (Just(id), arb_atom(), arb_atom(), arb_atom_vec()))
+        .prop_map(|(id, m, f, arg_atoms)| Instruction::SyncNodes {
+            id,
+            nodes: SyncNodesSource::Mfa {
+                module: m,
+                function: f,
+                args: arg_atoms.into_iter().map(Term::Atom).collect(),
+            },
         }),
-        // apply -- with non-empty args (previously always empty)
+        // apply -- arguments of length 0..=3 atoms (previously always empty)
         (arb_atom(), arb_atom(), arb_atom_vec()).prop_map(|(module, function, arg_atoms)| {
             let args: Vec<Term> = arg_atoms.into_iter().map(Term::Atom).collect();
             Instruction::Apply {
@@ -678,6 +671,13 @@ fn test_print_appup_round_trip() {
         printed.contains("restart_new_emulator"),
         "missing instruction: {printed}"
     );
+    // The printed file must re-parse to the exact typed value.
+    let reparsed =
+        erly_release::appup::from_source_bytes(printed.as_bytes()).expect("printed appup parses");
+    assert_eq!(
+        reparsed, appup,
+        "print -> parse diverged; printed:\n{printed}"
+    );
 }
 
 #[test]
@@ -744,6 +744,12 @@ fn test_print_appup_version_regex() {
         printed.is_ascii(),
         "printed regex appup is not ASCII: {printed:?}"
     );
+    let reparsed_printable = erly_release::appup::from_source_bytes(printed.as_bytes())
+        .expect("printed regex appup parses");
+    assert_eq!(
+        reparsed_printable, appup_printable,
+        "printable regex bytes must survive print -> parse; printed:\n{printed}"
+    );
 
     // Non-printable byte (0x01) -- exercises the \xNN escape branch.
     let nonprintable_regex = vec![b'^', 0x01, b'$'];
@@ -763,6 +769,13 @@ fn test_print_appup_version_regex() {
     assert!(
         printed_np.is_ascii(),
         "printed non-printable regex appup is not ASCII: {printed_np:?}"
+    );
+    // The complete decoded regex bytes must survive the round trip.
+    let reparsed_np = erly_release::appup::from_source_bytes(printed_np.as_bytes())
+        .expect("printed non-printable regex appup parses");
+    assert_eq!(
+        reparsed_np, appup_nonprintable,
+        "non-printable regex bytes must survive print -> parse; printed:\n{printed_np}"
     );
 }
 
@@ -892,12 +905,14 @@ fn parse_single(term: Term) -> Instruction {
 }
 
 proptest! {
-    /// Short-form round-trip: for each instruction kind, generate a random
-    /// short-form wire term and verify `from_term` produces the expected struct.
-    /// This exercises parse paths that `prop_instruction_round_trip` skips
-    /// because `instruction_to_term` always emits the fully-explicit form.
+    /// Short-form parse check: for each instruction kind, generate a random
+    /// short-form wire term and verify `from_term` normalises it to the
+    /// expected struct with defaults filled in. This is a parse-and-defaults
+    /// property, not a print/re-parse round trip, and it exercises parse
+    /// paths that `prop_instruction_round_trip` skips because
+    /// `instruction_to_term` always emits the fully-explicit form.
     #[test]
-    fn prop_short_form_round_trip(
+    fn prop_short_form_parses_to_expected_defaults(
         module in arb_atom(),
         change in arb_change(),
         pre_purge in arb_purge_kind(),
@@ -1044,13 +1059,22 @@ proptest! {
                 });
                 prop_assert_eq!(&dm2, &dm2_expected, "delete_module 2-tuple mismatch");
 
-                // code_change 2-tuple (defaults to CodeChangeMode::Up)
+                // code_change 2-tuple (defaults to CodeChangeMode::Up);
+                // empty and populated target lists both pin the default mode.
                 let cc2 = parse_single(code_change_2tuple(&[]));
                 let cc2_expected = Instruction::CodeChange {
                     mode: CodeChangeMode::Up,
                     targets: vec![],
                 };
                 prop_assert_eq!(&cc2, &cc2_expected, "code_change 2-tuple mismatch");
+
+                let cc2_targets = [(module.clone(), Term::Nil)];
+                let cc2p = parse_single(code_change_2tuple(&cc2_targets));
+                let cc2p_expected = Instruction::CodeChange {
+                    mode: CodeChangeMode::Up,
+                    targets: vec![(module.clone(), Term::Nil)],
+                };
+                prop_assert_eq!(&cc2p, &cc2p_expected, "code_change 2-tuple targets mismatch");
             }
         }
     }

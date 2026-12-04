@@ -92,7 +92,7 @@ impl Release<'_> {
     /// -- OTP writes `.boot` files as ETF (`systools_make.erl` calls
     /// `file:write_file(BootFile, term_to_binary(Script))`).  Parse failures
     /// surface as [`ReleaseError::BootScript`] carrying the typed
-    /// `erly-boot-script` error.
+    /// `boot_script` error.
     ///
     /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
@@ -113,7 +113,7 @@ impl Release<'_> {
     /// [`Self::script_bytes`] are parsed by composing
     /// [`erly_etf::consult::parse_term`] (source text -> `Term`) with
     /// [`crate::boot_script::from_term`].  Parse failures surface as
-    /// [`ReleaseError::BootScript`] carrying the typed `erly-boot-script` error;
+    /// [`ReleaseError::BootScript`] carrying the typed `boot_script` error;
     /// source-text lexing failures surface as [`ReleaseError::SourceParse`].
     ///
     /// `systools:make_tar` does NOT ship `.script` files -- only the binary

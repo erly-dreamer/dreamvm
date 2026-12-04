@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-use super::error::AppResourceError;
-use super::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
+use super::error::{AppResourceError, TermDescription};
+use super::types::{App, MaxLimit, ModCallback, StartPhase, Vsn, is_reserved_key};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -18,9 +18,11 @@ use super::types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 
 /// Parse a `erly_etf::Term` into a typed [`App`].
 ///
-/// The input must be the single term from an Erlang `.app` or `.app.src`
-/// file as produced by `file:consult/1`: a 3-tuple
-/// `{application, Name, Properties}`.
+/// The input must be the single application term from an Erlang `.app` or
+/// `.app.src` file: a 3-tuple `{application, Name, Properties}`.
+/// `file:consult/1` returns `{ok, Terms}`; OTP requires exactly one term in
+/// that list and passes it forward, so extract it from `{ok, [Application]}`
+/// (or decode the term from ETF) before calling here.
 ///
 /// Takes ownership so the parser can move the property values it keeps
 /// rather than deep-copying them: `env` values, `start_phases` args, the
@@ -56,7 +58,9 @@ pub fn from_term(term: Term) -> Result<App, AppResourceError> {
     let name_term = tuple.next().expect("3-tuple has a second element");
     let props_term = tuple.next().expect("3-tuple has a third element");
 
-    // Second element: the application name atom.
+    // Second element: the application name atom. `Atom` clone is one
+    // refcount bump (`Term` has a manual `Drop`, so there is no cheaper
+    // owned extraction; see `erly_etf::term_shape`'s `into_*` coverage note).
     let name = match &name_term {
         Term::Atom(a) => a.clone(),
         other => {
@@ -88,6 +92,11 @@ pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError> {
 // ---------------------------------------------------------------------------
 // Property walker
 // ---------------------------------------------------------------------------
+
+/// Diagnostic for a string slot that is neither a charlist nor a UTF-8
+/// binary, the two shapes [`parse_charlist`] accepts.
+const CHARLIST_SHAPE_DETAIL: &str =
+    "expected a charlist (list of integer codepoints) or a UTF-8 binary";
 
 fn parse_properties(name: Atom, props: Vec<Term>) -> Result<App, AppResourceError> {
     let mut description: Option<String> = None;
@@ -131,19 +140,19 @@ fn parse_properties(name: Atom, props: Vec<Term>) -> Result<App, AppResourceErro
         match key.as_str() {
             "description" if seen.insert("description") => {
                 let s =
-                    parse_charlist(&val).ok_or_else(|| AppResourceError::PropertyValueShape {
+                    parse_charlist(&val).map_err(|got| AppResourceError::PropertyValueShape {
                         property: "description",
-                        detail: "expected a charlist (list of integer codepoints)",
-                        got: erly_etf::describe_term(&val),
+                        detail: CHARLIST_SHAPE_DETAIL,
+                        got,
                     })?;
                 description = Some(s);
             }
             "id" if seen.insert("id") => {
                 let s =
-                    parse_charlist(&val).ok_or_else(|| AppResourceError::PropertyValueShape {
+                    parse_charlist(&val).map_err(|got| AppResourceError::PropertyValueShape {
                         property: "id",
-                        detail: "expected a charlist (list of integer codepoints)",
-                        got: erly_etf::describe_term(&val),
+                        detail: CHARLIST_SHAPE_DETAIL,
+                        got,
                     })?;
                 id = Some(s);
             }
@@ -200,20 +209,9 @@ fn parse_properties(name: Atom, props: Vec<Term>) -> Result<App, AppResourceErro
             "runtime_dependencies" if seen.insert("runtime_dependencies") => {
                 runtime_dependencies = parse_charlist_list(&val, "runtime_dependencies")?;
             }
-            "description"
-            | "id"
-            | "vsn"
-            | "modules"
-            | "registered"
-            | "applications"
-            | "optional_applications"
-            | "env"
-            | "mod"
-            | "start_phases"
-            | "included_applications"
-            | "maxP"
-            | "maxT"
-            | "runtime_dependencies" => {}
+            // A recognised property repeated after its first occurrence:
+            // first value wins, later duplicates are dropped.
+            name if is_reserved_key(name) => {}
             _ => {
                 other.push((key, val));
             }
@@ -258,7 +256,7 @@ fn parse_properties(name: Atom, props: Vec<Term>) -> Result<App, AppResourceErro
 /// Consumes the value: `Vsn::VcsTagged` carries the `Args` slot through
 /// unchanged, and that is an arbitrary term.
 fn parse_vsn(mut val: Term) -> Result<Vsn, AppResourceError> {
-    if let Some(s) = parse_charlist(&val) {
+    if let Ok(s) = parse_charlist(&val) {
         return Ok(Vsn::Literal(s));
     }
     // Three-way dispatch where only one arm consumes, so `into_tuple`
@@ -267,10 +265,15 @@ fn parse_vsn(mut val: Term) -> Result<Vsn, AppResourceError> {
         Term::Atom(a) => return Ok(Vsn::Vcs(a.clone())),
         Term::Tuple(elems) if elems.len() == 2 => std::mem::take(elems).into_iter(),
         other => {
+            // The charlist attempt above already failed on this term, so
+            // the decoder's error is the most specific description: the
+            // offending element for a list, else the term itself.
             return Err(AppResourceError::PropertyValueShape {
                 property: "vsn",
-                detail: "expected charlist, atom, or `{Vcs, Args}` tuple",
-                got: erly_etf::describe_term(other),
+                detail: "expected a charlist, a UTF-8 binary, an atom, or `{Vcs, Args}` tuple",
+                got: parse_charlist(other)
+                    .err()
+                    .unwrap_or_else(|| erly_etf::describe_term(other)),
             });
         }
     };
@@ -288,33 +291,32 @@ fn parse_vsn(mut val: Term) -> Result<Vsn, AppResourceError> {
         }
     };
     match head.as_str() {
-        "cmd" => parse_charlist(&args)
-            .map(Vsn::Cmd)
-            .ok_or(AppResourceError::PropertyValueShape {
+        "cmd" => parse_charlist(&args).map(Vsn::Cmd).map_err(|got| {
+            AppResourceError::PropertyValueShape {
                 property: "vsn",
-                detail: "expected charlist as second element of `{cmd, _}`",
-                got: erly_etf::describe_term(&args),
-            }),
-        "file" => {
-            parse_charlist(&args)
-                .map(Vsn::File)
-                .ok_or(AppResourceError::PropertyValueShape {
-                    property: "vsn",
-                    detail: "expected charlist as second element of `{file, _}`",
-                    got: erly_etf::describe_term(&args),
-                })
-        }
+                detail: "expected charlist or UTF-8 binary as second element of `{cmd, _}`",
+                got,
+            }
+        }),
+        "file" => parse_charlist(&args).map(Vsn::File).map_err(|got| {
+            AppResourceError::PropertyValueShape {
+                property: "vsn",
+                detail: "expected charlist or UTF-8 binary as second element of `{file, _}`",
+                got,
+            }
+        }),
         _ => Ok(Vsn::VcsTagged { vcs: head, args }),
     }
 }
 
 /// Parse an atom list property: `[Atom, ...]`.
 fn parse_atom_list(val: &Term, property: &'static str) -> Result<Vec<Atom>, AppResourceError> {
-    let items = as_proper_list(val).ok_or_else(|| AppResourceError::PropertyValueShape {
-        property,
-        detail: "expected a proper list",
-        got: erly_etf::describe_term(val),
-    })?;
+    let items =
+        erly_etf::expect_list_ref(val).map_err(|got| AppResourceError::PropertyValueShape {
+            property,
+            detail: "expected a proper list",
+            got,
+        })?;
 
     items
         .iter()
@@ -481,19 +483,20 @@ fn parse_charlist_list(
     val: &Term,
     property: &'static str,
 ) -> Result<Vec<String>, AppResourceError> {
-    let items = as_proper_list(val).ok_or_else(|| AppResourceError::PropertyValueShape {
-        property,
-        detail: "expected a proper list",
-        got: erly_etf::describe_term(val),
-    })?;
+    let items =
+        erly_etf::expect_list_ref(val).map_err(|got| AppResourceError::PropertyValueShape {
+            property,
+            detail: "expected a proper list",
+            got,
+        })?;
 
     items
         .iter()
         .map(|item| {
-            parse_charlist(item).ok_or_else(|| AppResourceError::PropertyValueShape {
+            parse_charlist(item).map_err(|got| AppResourceError::PropertyValueShape {
                 property,
-                detail: "expected charlist string in list",
-                got: erly_etf::describe_term(item),
+                detail: "expected charlist or UTF-8 binary string in list",
+                got,
             })
         })
         .collect()
@@ -503,33 +506,14 @@ fn parse_charlist_list(
 // Low-level helpers
 // ---------------------------------------------------------------------------
 
-/// Interpret a `Term` as a proper list and return its elements as a slice.
-/// Returns `None` for improper lists and non-list terms.
-///
-/// A `Term::List` already stores its elements contiguously, so the slice
-/// borrows them in place rather than collecting a `Vec` of references --
-/// this runs once per property list on every `.app` parse.
-pub(crate) fn as_proper_list(term: &Term) -> Option<&[Term]> {
-    match term {
-        Term::Nil => Some(&[]),
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return None;
-            }
-            Some(elements)
-        }
-        _ => None,
-    }
-}
-
 /// Decode an Erlang charlist (proper list of integer codepoints) or an ETF
-/// binary into a Rust `String`. Returns `None` if the term is not a valid
-/// charlist or UTF-8 binary.
+/// binary into a Rust `String`.
 ///
 /// Delegates to `erly_etf::decode_string`, the workspace's charlist decoder.
-/// The typed `TermDescription` it carries is dropped here because every
-/// caller re-describes the offending term into its own
-/// `PropertyValueShape { property, got }`, which names the property too.
-pub(crate) fn parse_charlist(term: &Term) -> Option<String> {
-    erly_etf::decode_string(term).ok()
+/// The typed `TermDescription` it carries is passed through so a caller's
+/// `PropertyValueShape { got }` names the offending element when a charlist
+/// holds an invalid codepoint, and the offending outer term for any other
+/// shape mismatch.
+pub(crate) fn parse_charlist(term: &Term) -> Result<String, TermDescription> {
+    erly_etf::decode_string(term)
 }

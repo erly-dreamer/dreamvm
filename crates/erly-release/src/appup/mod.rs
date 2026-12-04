@@ -36,9 +36,12 @@
 //! ## Background
 //!
 //! Erlang/OTP supports hot code upgrade: a running system can move from
-//! one application version to another without restarting. The
-//! `release_handler` walks an `.appup` file's instruction list to drive
-//! that transition. The file holds one Erlang term,
+//! one application version to another without restarting. `systools` reads
+//! each application's `.appup` file when it constructs a release upgrade
+//! script (`systools_relup:get_script_from_appup/5`); the `release_handler`
+//! then evaluates that script's instruction list during release
+//! installation, and OTP also provides paths for testing a single
+//! application's upgrade directly. The file holds one Erlang term,
 //! `{Vsn, [{UpFromVsn, Instructions}], [{DownToVsn, Instructions}]}`,
 //! where the second element is the upgrade script and the third is the
 //! rollback script.
@@ -74,7 +77,12 @@
 //!
 //! The parser does not execute regex version patterns: a
 //! [`VersionMatch::Regex`] carries the raw pattern bytes, and tool builders
-//! pick their own regex engine. Source order is preserved in `upgrades`
+//! pick their own regex engine. OTP's own matcher
+//! (`systools_relup:appup_search_for_version/2`) walks entries in source
+//! order and accepts a regex only when its first capture equals the
+//! complete version string, compiled in Unicode mode; engines other than
+//! `re` need that acceptance rule reproduced for OTP-compatible matching.
+//! Source order is preserved in `upgrades`
 //! and `downgrades`; OTP matches versions with a linear walk, so
 //! reordering entries changes matcher behaviour for overlapping patterns.
 

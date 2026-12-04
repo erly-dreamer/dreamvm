@@ -209,7 +209,7 @@ pub enum ReleaseError {
     },
 
     /// A typed [`crate::Release::boot`] or [`crate::Release::script`] accessor
-    /// failed to parse the boot-script bytes via `erly-boot-script`.
+    /// failed to parse the boot-script bytes via `boot_script`.
     ///
     /// The typed [`crate::boot_script::BootScriptError`] is preserved so callers
     /// can inspect the structured failure (ETF decode, source-text parse, or

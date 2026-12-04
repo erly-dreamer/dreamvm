@@ -1,6 +1,6 @@
-// probe() tests for erly-boot-script.
+// probe() tests for erly_release::boot_script.
 //
-// ADR 0018: erly-boot-script::probe must return true for .boot bytes and
+// ADR 0018: boot_script::probe must return true for .boot bytes and
 // false for all other ETF-family formats. This is the load-bearing
 // mutual-exclusion test.
 //

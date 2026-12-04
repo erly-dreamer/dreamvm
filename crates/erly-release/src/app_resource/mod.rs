@@ -5,13 +5,14 @@
 //! [`erly_etf::Term`] or raw source bytes), validates its structure, and
 //! returns a typed [`App`] value with each property decoded into a named
 //! field. Unrecognized vendor-specific properties flow into [`App::other`]
-//! so callers receive the full source without lossy projection.
+//! verbatim, so unknown keys survive without loss; recognized keys are
+//! normalized, so a repeated known property keeps its first value and the
+//! later duplicates are dropped.
 //!
 //! ## Quick start
 //!
 //! ```
-//! use erly_release::app_resource::from_source_bytes;
-//! use erly_symbols::Atom;
+//! use erly_release::app_resource::{from_source_bytes, Atom};
 //!
 //! let src = b"\
 //! {application, my_app,
@@ -102,9 +103,11 @@ pub use types::{App, MaxLimit, ModCallback, StartPhase, Vsn};
 
 /// Parse a [`erly_etf::Term`] into a typed [`App`].
 ///
-/// The input must be the single term from an Erlang `.app` or `.app.src`
-/// file: a 3-tuple `{application, Name, Properties}` as produced by
-/// `file:consult/1` (or re-encoded as ETF for offline consumption). All
+/// The input must be the single application term from an Erlang `.app` or
+/// `.app.src` file: a 3-tuple `{application, Name, Properties}`.
+/// `file:consult/1` returns `{ok, Terms}`; OTP requires exactly one term in
+/// that list and passes it forward, so extract it from `{ok, [Application]}`
+/// (or decode the term from ETF) before calling here. All
 /// recognised property keys are decoded into typed fields; unrecognised
 /// keys flow into [`App::other`] in source order.
 ///

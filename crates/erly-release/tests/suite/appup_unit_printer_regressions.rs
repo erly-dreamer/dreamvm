@@ -215,8 +215,50 @@ fn render_wide_bignum_round_trips() {
         rendered.contains("2147483648"),
         "wide bignum should render as a decimal; got:\n{rendered}"
     );
-    parse_term(format!("{rendered}.").as_bytes())
+    let reparsed = parse_term(format!("{rendered}.").as_bytes())
         .unwrap_or_else(|e| panic!("wide bignum rendering does not re-parse: {e}\n{rendered}"));
+    // The decoded numeric value must land back in the apply argument list
+    // unchanged (2147483648 exceeds `i32`, so it re-parses as a `BigInt`).
+    let expected = parse_term(b"{apply, {m, f, [2147483648]}}.").unwrap();
+    assert_eq!(
+        reparsed, expected,
+        "wide bignum value changed across the round trip:\n{rendered}"
+    );
+}
+
+#[test]
+fn render_quoting_sensitive_names_round_trip() {
+    // Atoms that need quoting (uppercase, space, leading digit, an Erlang
+    // reserved word) print single-quoted per `push_atom_name` and must
+    // parse back to the same atom values.
+    use erly_release::appup::{
+        Appup, Change, ModType, PurgeKind, SuspendTimeout, UpdateInstruction, Version,
+        VersionMatch, VersionedInstructions,
+    };
+    for name in ["Foo Bar", "end", "123abc"] {
+        let appup = Appup {
+            current_vsn: Version("2.0".to_string()),
+            upgrades: vec![VersionedInstructions {
+                from_or_to: VersionMatch::Exact(Version("1.0".to_string())),
+                instructions: vec![Instruction::Update(UpdateInstruction {
+                    module: sym(name),
+                    mod_type: ModType::Dynamic,
+                    timeout: SuspendTimeout::Default,
+                    change: Change::Soft,
+                    pre_purge: PurgeKind::BrutalPurge,
+                    post_purge: PurgeKind::BrutalPurge,
+                    dep_modules: vec![],
+                })],
+            }],
+            downgrades: vec![],
+        };
+        let printed = print_appup(&appup);
+        assert_eq!(
+            from_source_bytes(printed.as_bytes()).unwrap(),
+            appup,
+            "quoting-sensitive name {name:?} changed across print -> parse; printed:\n{printed}"
+        );
+    }
 }
 
 #[test]

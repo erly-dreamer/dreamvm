@@ -2,7 +2,8 @@
 //!
 //! Each test constructs a minimal top-level appup term containing the
 //! instruction under test and asserts the produced `Instruction` shape.
-//! Covers all 7 arities of `update` and every other instruction variant.
+//! Covers all eight documented `update` wire forms (spread over six tuple
+//! arities: 2, 3, 4, 6, 7, 8) and every other instruction variant.
 
 use erly_etf::Term;
 use erly_release::appup::{
@@ -61,7 +62,18 @@ fn appup_with_upgrade(instr: Term) -> Term {
 
 fn first_upgrade(term: Term) -> Instruction {
     let appup = from_term(term).expect("parse failed");
-    appup.upgrades[0].instructions[0].clone()
+    assert_eq!(
+        appup.upgrades.len(),
+        1,
+        "expected exactly one upgrade entry"
+    );
+    let entry = &appup.upgrades[0];
+    assert_eq!(
+        entry.instructions.len(),
+        1,
+        "expected exactly one instruction in the entry"
+    );
+    entry.instructions[0].clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -99,7 +111,7 @@ fn test_reboot() {
 }
 
 // ---------------------------------------------------------------------------
-// update -- all seven wire forms
+// update -- all eight wire forms (six tuple arities)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -616,14 +628,22 @@ fn test_resume() {
 fn test_stop() {
     let t = appup_with_upgrade(tuple(vec![atom("stop"), proper_list(vec![atom("mymod")])]));
     let instr = first_upgrade(t);
-    assert!(matches!(instr, Instruction::Stop(_)));
+    assert_eq!(
+        instr,
+        Instruction::Stop(vec![sym("mymod")]),
+        "stop must carry its module list"
+    );
 }
 
 #[test]
 fn test_start() {
     let t = appup_with_upgrade(tuple(vec![atom("start"), proper_list(vec![atom("mymod")])]));
     let instr = first_upgrade(t);
-    assert!(matches!(instr, Instruction::Start(_)));
+    assert_eq!(
+        instr,
+        Instruction::Start(vec![sym("mymod")]),
+        "start must carry its module list"
+    );
 }
 
 // ---------------------------------------------------------------------------

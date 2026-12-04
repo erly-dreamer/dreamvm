@@ -2,7 +2,7 @@
 
 use erly_etf::{EtfFloat, Term};
 use erly_release::app_resource::{
-    AppResourceError, MaxLimit, Vsn, from_source_bytes, from_term, render,
+    AppResourceError, MaxLimit, TermDescription, Vsn, from_source_bytes, from_term, render,
 };
 use erly_symbols::Atom;
 
@@ -75,38 +75,47 @@ fn kv(key: &str, val: Term) -> Term {
 #[test]
 fn err_not_application_tuple_bare_atom() {
     let term = atom("whatever");
-    assert!(matches!(
-        from_term(term),
-        Err(AppResourceError::NotApplicationTuple { .. })
-    ));
+    match from_term(term) {
+        Err(AppResourceError::NotApplicationTuple { got }) => {
+            assert_eq!(got, TermDescription::Atom("whatever".to_string()));
+        }
+        other => panic!("expected NotApplicationTuple, got {other:?}"),
+    }
 }
 
 #[test]
 fn err_not_application_tuple_wrong_arity() {
     let term = tuple(vec![atom("application"), atom("foo")]);
-    assert!(matches!(
-        from_term(term),
-        Err(AppResourceError::NotApplicationTuple { .. })
-    ));
+    match from_term(term) {
+        Err(AppResourceError::NotApplicationTuple { got }) => {
+            assert_eq!(got, TermDescription::Tuple(2));
+        }
+        other => panic!("expected NotApplicationTuple, got {other:?}"),
+    }
 }
 
 #[test]
 fn err_not_application_tuple_wrong_tag() {
-    // First element is not the atom `application`.
+    // First element is not the atom `application`; the diagnostic
+    // describes the whole 3-tuple that was rejected.
     let term = tuple(vec![atom("release"), atom("foo"), nil()]);
-    assert!(matches!(
-        from_term(term),
-        Err(AppResourceError::NotApplicationTuple { .. })
-    ));
+    match from_term(term) {
+        Err(AppResourceError::NotApplicationTuple { got }) => {
+            assert_eq!(got, TermDescription::Tuple(3));
+        }
+        other => panic!("expected NotApplicationTuple, got {other:?}"),
+    }
 }
 
 #[test]
 fn err_not_application_tuple_integer_tag() {
     let term = tuple(vec![Term::SmallInteger(1), atom("foo"), nil()]);
-    assert!(matches!(
-        from_term(term),
-        Err(AppResourceError::NotApplicationTuple { .. })
-    ));
+    match from_term(term) {
+        Err(AppResourceError::NotApplicationTuple { got }) => {
+            assert_eq!(got, TermDescription::Tuple(3));
+        }
+        other => panic!("expected NotApplicationTuple, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -240,10 +249,18 @@ fn err_env_duplicate_parameter_rejected() {
 
 #[test]
 fn err_modules_not_list() {
-    let term = app_tuple("foo", vec![kv("modules", charlist("not_a_list"))]);
+    // The outer container is an atom, not a list: the value-shape error
+    // must reject the container itself.
+    let term = app_tuple("foo", vec![kv("modules", atom("not_a_list"))]);
     match from_term(term) {
-        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+        Err(AppResourceError::PropertyValueShape {
+            property,
+            detail,
+            got,
+        }) => {
             assert_eq!(property, "modules");
+            assert_eq!(detail, "expected a proper list");
+            assert_eq!(got, TermDescription::Atom("not_a_list".to_string()));
         }
         other => panic!("expected PropertyValueShape for modules, got {other:?}"),
     }
@@ -251,6 +268,7 @@ fn err_modules_not_list() {
 
 #[test]
 fn err_modules_non_atom_element() {
+    // A proper list whose element is not an atom.
     let bad_list = Term::List {
         elements: vec![Term::SmallInteger(99)],
         tail: Box::new(nil()),
@@ -268,10 +286,56 @@ fn err_modules_non_atom_element() {
 fn err_description_not_charlist() {
     let term = app_tuple("foo", vec![kv("description", atom("not_a_string"))]);
     match from_term(term) {
-        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+        Err(AppResourceError::PropertyValueShape {
+            property, detail, ..
+        }) => {
             assert_eq!(property, "description");
+            // Both accepted shapes are named: the helper also accepts a
+            // UTF-8 binary.
+            assert_eq!(
+                detail,
+                "expected a charlist (list of integer codepoints) or a UTF-8 binary"
+            );
         }
         other => panic!("expected PropertyValueShape for description, got {other:?}"),
+    }
+}
+
+#[test]
+fn happy_description_utf8_binary() {
+    // The string decoder accepts a UTF-8 binary alongside a charlist;
+    // pin that accepted representation.
+    let term = app_tuple(
+        "foo",
+        vec![kv("description", Term::Binary(b"a test app".to_vec()))],
+    );
+    let app = from_term(term).expect("binary description parses");
+    assert_eq!(app.description, Some("a test app".to_string()));
+}
+
+#[test]
+fn err_description_bad_charlist_element_names_the_element() {
+    // A charlist holding a non-codepoint element is rejected, and the
+    // error's `got` names the offending element, not the outer list.
+    let bad_list = Term::List {
+        elements: vec![Term::SmallInteger(104), Term::Integer(-1)],
+        tail: Box::new(nil()),
+    };
+    let term = app_tuple("foo", vec![kv("description", bad_list)]);
+    match from_term(term) {
+        Err(AppResourceError::PropertyValueShape {
+            property,
+            detail,
+            got,
+        }) => {
+            assert_eq!(property, "description");
+            assert_eq!(
+                detail,
+                "expected a charlist (list of integer codepoints) or a UTF-8 binary"
+            );
+            assert_eq!(got, TermDescription::Integer(-1));
+        }
+        other => panic!("expected PropertyValueShape, got {other:?}"),
     }
 }
 
@@ -317,8 +381,18 @@ fn err_source_parse_garbage() {
     let result = from_source_bytes(b"this is not valid erlang !@#$");
     match result {
         Err(AppResourceError::SourceParse { source }) => {
-            // The typed ParseError renders a non-empty diagnostic and
-            // remains inspectable rather than being flattened to a string.
+            // The typed ParseError stays inspectable rather than being
+            // flattened to a string: the position (1-indexed) and the
+            // failure kind are preserved.
+            assert_eq!(source.line, 1, "garbage is rejected on its first line");
+            assert!(
+                matches!(
+                    source.kind,
+                    erly_etf::consult::ParseErrorKind::UnexpectedToken { ref found, .. }
+                        if found == "!"
+                ),
+                "expected UnexpectedToken for the `!` character, got {source:?}"
+            );
             assert!(
                 !source.to_string().is_empty(),
                 "SourceParse source must render a non-empty diagnostic"
@@ -367,6 +441,27 @@ fn duplicate_recognised_properties_keep_the_first_value() {
             (Atom::from_utf8(b"vendor").unwrap(), Term::SmallInteger(2)),
         ]
     );
+}
+
+#[test]
+fn err_recognised_duplicate_bad_first_value_rejected() {
+    // First-value wins applies to accepted values only: a repeated
+    // recognised property whose first value has the wrong shape still
+    // fails the parse. The parser does not scan ahead for a well-shaped
+    // later duplicate.
+    let term = app_tuple(
+        "foo",
+        vec![
+            kv("description", atom("bad_shape")),
+            kv("description", charlist("good")),
+        ],
+    );
+    match from_term(term) {
+        Err(AppResourceError::PropertyValueShape { property, .. }) => {
+            assert_eq!(property, "description");
+        }
+        other => panic!("expected PropertyValueShape for bad first description, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +632,14 @@ fn happy_applications() {
     );
     let app = from_term(term).expect("applications parses");
     assert_eq!(app.applications.len(), 2);
+    assert_eq!(
+        app.applications
+            .iter()
+            .map(Atom::as_str)
+            .collect::<Vec<_>>(),
+        ["kernel", "stdlib"],
+        "dependency identities and source order must be preserved"
+    );
 }
 
 #[test]
@@ -579,15 +682,17 @@ fn float_round_trips_with_decimal_point() {
     );
 
     let reparsed = from_source_bytes(rendered.as_bytes()).expect("re-parse must succeed");
-    let got_floats: Vec<f64> = reparsed
+    // Compare complete environment pairs: keys and float values, with any
+    // non-float entry rejected instead of silently filtered away.
+    let pairs: Vec<(&str, f64)> = reparsed
         .env
         .iter()
-        .filter_map(|(_, t)| match t {
-            Term::Float(ef) => Some(ef.value()),
-            _ => None,
+        .map(|(k, t)| match t {
+            Term::Float(ef) => (k.as_str(), ef.value()),
+            other => panic!("expected a float env value, got {other:?}"),
         })
         .collect();
-    assert_eq!(got_floats, vec![1.0, -42.0]);
+    assert_eq!(pairs, vec![("ratio", 1.0), ("offset", -42.0)]);
 }
 
 #[test]
@@ -634,6 +739,7 @@ fn happy_env_proplist() {
     let app = from_term(term).expect("env proplist parses");
     assert_eq!(app.env.len(), 1);
     assert_eq!(app.env[0].0.as_str(), "log_level");
+    assert_eq!(app.env[0].1, atom("info"), "env value must be preserved");
 }
 
 #[test]
@@ -707,6 +813,11 @@ fn happy_other_property() {
     let app = from_term(term).expect("other property parses");
     assert_eq!(app.other.len(), 1);
     assert_eq!(app.other[0].0.as_str(), "licenses");
+    assert_eq!(
+        app.other[0].1,
+        atom_list(&["apache2"]),
+        "unknown property value must be preserved"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -718,11 +829,20 @@ fn minimal_invalid_fixture_triggers_property_value_shape() {
     let bytes = include_bytes!("../fixtures/minimal_invalid.app.src");
     let err = from_source_bytes(bytes).expect_err("invalid fixture must fail");
     match err {
-        AppResourceError::PropertyValueShape { property, .. } => {
+        AppResourceError::PropertyValueShape {
+            property,
+            detail,
+            got,
+        } => {
             assert_eq!(
                 property, "modules",
                 "expected modules to be the bad property"
             );
+            // The fixture's `modules` slot is a charlist: a proper list of
+            // integers, so the element check is what fires, naming the
+            // first offending element (`n` = 110).
+            assert_eq!(detail, "expected atom in list");
+            assert_eq!(got, TermDescription::Integer(110));
         }
         other => panic!("expected PropertyValueShape, got {other:?}"),
     }
@@ -1112,6 +1232,8 @@ fn start_phases_integer_args() {
     let term = app_tuple("foo", vec![kv("start_phases", phases_list)]);
     let app = from_term(term).expect("start_phases with integer args must parse");
     let phases = app.start_phases.expect("start_phases should be Some");
+    assert_eq!(phases.len(), 1);
+    assert_eq!(phases[0].phase.as_str(), "init");
     assert_eq!(phases[0].args, Term::SmallInteger(42));
 }
 

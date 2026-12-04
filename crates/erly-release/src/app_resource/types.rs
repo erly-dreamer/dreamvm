@@ -15,8 +15,8 @@ use erly_symbols::Atom;
 /// Corresponds to the single `{application, Name, Properties}` 3-tuple
 /// every OTP application carries. Typed fields cover every property in the
 /// canonical OTP property catalogue; unrecognized properties flow into
-/// `other` so the source is preserved without loss even for vendor-specific
-/// keys.
+/// `other` verbatim. Recognition is normalized, not lossless: a repeated
+/// known property keeps its first value and later duplicates are dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct App {
     /// Application name atom (the `Name` in the 3-tuple).
@@ -41,15 +41,21 @@ pub struct App {
     pub modules: Vec<Atom>,
 
     /// Globally registered names the application's processes expect to claim.
-    /// Used by the release_handler to detect name collisions across applications.
+    /// `systools` checks these for collisions across applications when it
+    /// builds a release (`duplicate_register` diagnostics in
+    /// `systools_make`).
     pub registered: Vec<Atom>,
 
     /// Other applications this application depends on at start time. Order
     /// is preserved (start order matters for release_handler).
     pub applications: Vec<Atom>,
 
-    /// Applications this application optionally depends on. Started if
-    /// available; no error if missing.
+    /// Applications this application optionally depends on. OTP starts only
+    /// the applications listed in `applications`; an entry that is *also*
+    /// named in `optional_applications` is skipped instead of failing the
+    /// start when it cannot be loaded (missing on disk). Listing an
+    /// application here without naming it in `applications` does not start
+    /// it (kernel `application.erl`, `enqueue_or_start/5`).
     pub optional_applications: Vec<Atom>,
 
     /// Application environment as a key/value list. Values are arbitrary
@@ -356,6 +362,24 @@ pub(super) fn is_reserved_key(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn to_packed_term_materializes_missing_scalar_defaults() {
+        // `{application, foo, []}.` omits description, vsn, id, maxT and
+        // maxP; the packed form fills each with its OTP default and the
+        // reparse must surface the materialized values.
+        let parsed =
+            crate::app_resource::from_source_bytes(b"{application, foo, []}.").expect("parse");
+        let reparsed = crate::app_resource::from_term(parsed.to_packed_term()).expect("reparse");
+        assert_eq!(reparsed.description, Some(String::new()));
+        assert_eq!(
+            reparsed.vsn,
+            Some(crate::app_resource::Vsn::Literal(String::new()))
+        );
+        assert_eq!(reparsed.id, Some(String::new()));
+        assert_eq!(reparsed.max_p, Some(super::MaxLimit::Infinity));
+        assert_eq!(reparsed.max_t, Some(super::MaxLimit::Infinity));
+    }
+
     #[test]
     fn to_packed_term_preserves_start_phases_and_roundtrips() {
         let src = br#"{application, sample_app,

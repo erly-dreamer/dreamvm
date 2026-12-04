@@ -1,4 +1,4 @@
-//! Error types for `erly-boot-script`.
+//! Error types for `erly_release::boot_script`.
 //!
 //! All variants surface structural problems in the input term or bytes.
 //! `DecodeBytes` carries a byte-boundary parse failure from `erly-etf`
@@ -15,6 +15,10 @@ pub use erly_etf::TermDescription;
 pub enum BootScriptError {
     /// Top-level term is not the canonical
     /// `{script, {Name, Vsn}, Instructions}` 3-tuple.
+    ///
+    /// `got` describes the whole input term when it is not a 3-tuple, and
+    /// the 3-tuple's first element when that element is not the atom
+    /// `script`.
     #[error(
         "top-level term is not the canonical {{script, {{Name, Vsn}}, Instructions}} 3-tuple: {got}"
     )]

@@ -1,9 +1,11 @@
 //! Test the `from_source_bytes` entry point composed with the `erly_etf::consult` parser.
 //!
 //! Each test parses a hand-written `.appup` source-text input and asserts
-//! the resulting `Appup` shape matches what `from_term` produces from the
-//! equivalent ETF. This is the primary sweep validation that
-//! `from_source_bytes` correctly composes the two layers.
+//! the resulting `Appup` shape: version selectors, instruction variants,
+//! and materialised defaults. This is the primary sweep validation that
+//! `from_source_bytes` correctly composes the two layers (source-text
+//! parse, then typed appup shape validation). ETF-decoded ingress of the
+//! frozen fixture corpus is a separate suite (`appup_realfixture.rs`).
 
 use erly_release::appup::{Appup, AppupError, Instruction, from_source_bytes};
 use erly_symbols::Atom;
@@ -38,13 +40,36 @@ fn parses_handcrafted_high_level_appup_source() {
 "#;
     let appup: Appup = from_source_bytes(src.as_bytes()).expect("source parses");
     assert_eq!(appup.current_vsn.0, "2.0");
+    assert_eq!(appup.upgrades.len(), 1);
+    assert_eq!(appup.downgrades.len(), 1);
+
+    // Upgrade entry: all three operations, in source order.
     let up0 = &appup.upgrades[0].instructions;
     assert_eq!(up0.len(), 3);
-    if let Instruction::Update(u) = &up0[0] {
-        assert_eq!(u.module, Atom::known("gen_server_mod"));
-    } else {
+    let Instruction::Update(u) = &up0[0] else {
         panic!("expected Update, got {:?}", up0[0]);
-    }
+    };
+    assert_eq!(u.module, Atom::known("gen_server_mod"));
+    let Instruction::LoadModule(l) = &up0[1] else {
+        panic!("expected LoadModule, got {:?}", up0[1]);
+    };
+    assert_eq!(l.module, Atom::known("helper_mod"));
+    let Instruction::AddApplication(a) = &up0[2] else {
+        panic!("expected AddApplication, got {:?}", up0[2]);
+    };
+    assert_eq!(a.application, Atom::known("my_new_app"));
+
+    // Downgrade entry: both operations.
+    let dn0 = &appup.downgrades[0].instructions;
+    assert_eq!(dn0.len(), 2);
+    let Instruction::Update(u) = &dn0[0] else {
+        panic!("expected Update, got {:?}", dn0[0]);
+    };
+    assert_eq!(u.module, Atom::known("gen_server_mod"));
+    let Instruction::LoadModule(l) = &dn0[1] else {
+        panic!("expected LoadModule, got {:?}", dn0[1]);
+    };
+    assert_eq!(l.module, Atom::known("helper_mod"));
 }
 
 #[test]

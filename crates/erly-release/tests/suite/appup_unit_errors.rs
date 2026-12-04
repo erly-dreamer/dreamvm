@@ -1,8 +1,10 @@
-//! Unit tests: one constructed term per `AppupError` variant.
+//! Unit tests: one constructed term per term-ingress `AppupError` variant.
 //!
 //! Each test asserts that the specific error variant fires on a
-//! hand-crafted malformed input. The goal is that every variant
-//! has at least one test that reaches it.
+//! hand-crafted malformed input. The goal is that every variant reachable
+//! from a constructed `Term` has at least one test that reaches it here;
+//! `SourceParse` belongs to source-text ingress and is covered by the
+//! source-bytes suite.
 
 use erly_etf::Term;
 use erly_release::appup::{AppupError, ToplevelDetail, VersionSide, from_term};
@@ -105,6 +107,12 @@ fn test_malformed_toplevel_upgrades_not_list() {
             }
         ),
         "expected UpgradesNotList, got {err:?}"
+    );
+    // The diagnostic states the proper-list requirement, matching the
+    // nested instruction-list wording.
+    assert!(
+        err.to_string().contains("is not a proper list"),
+        "expected 'proper list' in the diagnostic, got: {err}"
     );
 }
 
@@ -225,7 +233,7 @@ fn test_unknown_tuple_tag() {
 
 #[test]
 fn test_unsupported_update_5tuple() {
-    // 5-tuple `update` is not a valid arity (valid: 2, 3, 4, 6, 7, 8).
+    // 5-tuple `update` is not a supported arity (supported: 2, 3, 4, 6, 7, 8).
     let err = from_term(valid_appup(tuple(vec![
         atom("update"),
         atom("mod"),
@@ -234,19 +242,27 @@ fn test_unsupported_update_5tuple() {
         atom("brutal_purge"),
     ])))
     .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            AppupError::UnsupportedInstructionShape { ref tag, actual_arity: 5, .. }
-            if tag == "update"
-        ),
-        "expected UnsupportedInstructionShape for 5-tuple update, got {err:?}"
-    );
+    match &err {
+        AppupError::UnsupportedInstructionShape {
+            tag,
+            expected_arities,
+            actual_arity,
+        } => {
+            assert_eq!(tag, "update");
+            assert_eq!(*actual_arity, 5);
+            assert_eq!(
+                expected_arities,
+                &[2, 3, 4, 6, 7, 8],
+                "the reported supported-arity set must cover every accepted update form"
+            );
+        }
+        other => panic!("expected UnsupportedInstructionShape for 5-tuple update, got {other:?}"),
+    }
 }
 
 #[test]
 fn test_unsupported_load_module_arity() {
-    // 4-tuple `load_module` is not valid (valid: 2, 3, 5).
+    // 4-tuple `load_module` is not supported (supported: 2, 3, 5).
     let err = from_term(valid_appup(tuple(vec![
         atom("load_module"),
         atom("mod"),
@@ -254,14 +270,24 @@ fn test_unsupported_load_module_arity() {
         atom("brutal_purge"),
     ])))
     .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            AppupError::UnsupportedInstructionShape { ref tag, actual_arity: 4, .. }
-            if tag == "load_module"
-        ),
-        "expected UnsupportedInstructionShape for 4-tuple load_module, got {err:?}"
-    );
+    match &err {
+        AppupError::UnsupportedInstructionShape {
+            tag,
+            expected_arities,
+            actual_arity,
+        } => {
+            assert_eq!(tag, "load_module");
+            assert_eq!(*actual_arity, 4);
+            assert_eq!(
+                expected_arities,
+                &[2, 3, 5],
+                "the reported supported-arity set must cover every accepted load_module form"
+            );
+        }
+        other => {
+            panic!("expected UnsupportedInstructionShape for 4-tuple load_module, got {other:?}")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -454,6 +480,12 @@ fn test_etf_shape_mismatch_instruction_not_atom_or_tuple() {
         matches!(err, AppupError::EtfShapeMismatch { .. }),
         "expected EtfShapeMismatch, got {err:?}"
     );
+    // The diagnostic describes the term shape without framing it as an
+    // ETF-decoding problem: the same error fires for consult-parsed source.
+    assert!(
+        err.to_string().starts_with("term shape mismatch:"),
+        "expected 'term shape mismatch' diagnostic, got: {err}"
+    );
 }
 
 #[test]
@@ -542,23 +574,30 @@ fn test_bad_timeout_integer_negative() {
 fn test_malformed_instruction_list_up_side() {
     // The second slot of a versioned entry is an atom, not a list.
     // The version slot is valid; the error must be MalformedInstructionList,
-    // NOT MalformedVersionMatch.
+    // NOT MalformedVersionMatch, and its detail must name the entry's
+    // version selector so the reader knows which entry failed.
     let err = from_term(tuple(vec![
         charlist("1.0"),
         proper_list(vec![tuple(vec![charlist("0.9"), atom("not_a_list")])]),
         Term::Nil,
     ]))
     .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            AppupError::MalformedInstructionList {
-                side: VersionSide::Up,
-                ..
-            }
-        ),
-        "expected MalformedInstructionList Up, got {err:?}"
-    );
+    match &err {
+        AppupError::MalformedInstructionList {
+            side: VersionSide::Up,
+            detail,
+        } => {
+            assert!(
+                detail.contains("0.9"),
+                "detail must name the entry selector, got: {detail:?}"
+            );
+            assert!(
+                detail.contains("proper list"),
+                "detail must state the proper-list requirement, got: {detail:?}"
+            );
+        }
+        other => panic!("expected MalformedInstructionList Up, got {other:?}"),
+    }
 }
 
 #[test]

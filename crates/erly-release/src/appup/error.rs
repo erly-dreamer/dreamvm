@@ -16,9 +16,11 @@ pub enum AppupError {
         detail: ToplevelDetail,
     },
 
-    /// A version-match entry (`UpFromVsn` or `DownToVsn`) could not be
-    /// parsed as a string (exact version) or binary (regex). This variant
-    /// is specifically about the version-match slot, not the instruction list.
+    /// A versioned entry (`UpFromVsn` or `DownToVsn`) could not be read:
+    /// either the entry is not a `{Vsn, Instructions}` 2-tuple, or its
+    /// version-match slot is neither a string (exact version) nor a binary
+    /// (regex). This variant is specifically about the entry tuple and its
+    /// version-match slot, not the instruction list.
     #[error("malformed version match ({side}): {detail}")]
     MalformedVersionMatch {
         /// Which side of the appup (upgrades or downgrades) contained the error.
@@ -32,13 +34,14 @@ pub enum AppupError {
     MalformedInstructionList {
         /// Which side of the appup (upgrades or downgrades).
         side: VersionSide,
-        /// Human-readable description.
+        /// Human-readable description; includes the entry's version selector.
         detail: String,
     },
 
     /// The instruction list contained a tuple whose tag atom is not
-    /// recognised by this implementation. Callers may choose to skip
-    /// and continue or fail hard.
+    /// recognised by this implementation. [`super::from_term`] fails the
+    /// whole descriptor on the first such tag: there is no partial parse
+    /// that skips unknown instructions and returns the rest.
     #[error("unknown instruction tag: {tag:?}")]
     UnknownInstructionTag {
         /// The atom at position 0 of the tuple (or the bare atom itself).
@@ -53,9 +56,11 @@ pub enum AppupError {
     UnsupportedInstructionShape {
         /// The instruction tag.
         tag: String,
-        /// Every arity that would make the instruction valid. Some appup
-        /// instructions accept more than one tuple shape, so all valid
-        /// arities are reported.
+        /// Every tuple arity this implementation supports for the
+        /// instruction. Some appup instructions accept more than one tuple
+        /// shape, so all supported arities are reported. A supported arity
+        /// can still be rejected later by per-field validation (see
+        /// [`AppupError::BadInstructionField`]).
         expected_arities: &'static [u8],
         /// The actual tuple arity received.
         actual_arity: usize,
@@ -75,7 +80,11 @@ pub enum AppupError {
 
     /// The input term had a different shape than expected at some
     /// structural position (e.g. expected a tuple, found an integer).
-    #[error("ETF shape mismatch: expected {expected}, found {found}")]
+    ///
+    /// This is a term-shape error, independent of how the term arrived:
+    /// it fires the same way whether the input was decoded from ETF bytes
+    /// or parsed from `.appup` source text.
+    #[error("term shape mismatch: expected {expected}, found {found}")]
     EtfShapeMismatch {
         /// Description of the expected shape.
         expected: &'static str,
@@ -126,10 +135,10 @@ impl std::fmt::Display for ToplevelDetail {
                 write!(f, "current version (element 1) is not a string")
             }
             ToplevelDetail::UpgradesNotList => {
-                write!(f, "upgrades (element 2) is not a list")
+                write!(f, "upgrades (element 2) is not a proper list")
             }
             ToplevelDetail::DowngradesNotList => {
-                write!(f, "downgrades (element 3) is not a list")
+                write!(f, "downgrades (element 3) is not a proper list")
             }
         }
     }

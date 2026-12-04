@@ -258,12 +258,16 @@ fn decode_multi_arg_mfa() {
     let term = script_term("test", "1.0", insts);
     let script = from_term(term).unwrap();
 
-    if let Instruction::Apply(mfa) = &script.instructions[0] {
-        assert_eq!(mfa.args.len(), 3);
-        assert_eq!(mfa.args[0], Term::SmallInteger(42));
-    } else {
-        panic!("expected Apply instruction");
-    }
+    // The complete MFA identity and the full ordered argument vector must
+    // survive the decode.
+    assert_eq!(
+        script.instructions,
+        vec![Instruction::Apply(ApplyMfa {
+            module: Atom::known("user_drv"),
+            function: Atom::known("start"),
+            args: vec![Term::SmallInteger(42), atom_term("foo"), Term::Nil],
+        })]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -272,8 +276,10 @@ fn decode_multi_arg_mfa() {
 
 #[test]
 fn decode_unicode_name() {
-    // Build "cafe\u{0301}" (cafe + combining acute = caf\u{00e9}) as
-    // a list of Integer codepoints for the non-ASCII one.
+    // Build "cafe\u{0301}" -- the DECOMPOSED form of café: 'c','a','f','e'
+    // followed by U+0301 (combining acute). This is a codepoint-sequence
+    // preservation check; the decoder must not normalize it to the
+    // precomposed U+00E9 scalar.
     let elements: Vec<Term> = "cafe\u{0301}"
         .chars()
         .map(|c| {
@@ -299,11 +305,17 @@ fn decode_unicode_name() {
 }
 
 // ---------------------------------------------------------------------------
-// STRING_EXT vs LIST_EXT equivalence for path entries
+// Integer-codepoint list encodings of path entries decode identically
 // ---------------------------------------------------------------------------
 
 #[test]
-fn decode_path_string_ext_same_as_list_ext() {
+fn decode_path_smallint_list_same_as_integer_list() {
+    // Term-level equivalence: a path entry built as a list of
+    // `SmallInteger` codepoints (the term shape ETF `STRING_EXT` normalises
+    // to in erly-etf) must decode the same as the equivalent list of
+    // `Integer` codepoints (the other valid wire shape). Wire-level
+    // STRING_EXT/LIST_EXT decoding belongs to erly-etf; this checks the
+    // decoder's behaviour over the two decoded term shapes.
     let path_str = "$ROOT/lib/kernel/ebin";
 
     // SmallInteger list (what STRING_EXT normalises to in erly-etf)
@@ -428,7 +440,18 @@ fn error_instructions_not_list() {
         atom_term("not_a_list"),
     ]);
     let err = from_term(term).unwrap_err();
-    assert!(matches!(err, BootScriptError::InstructionsNotList { .. }));
+    match err {
+        BootScriptError::InstructionsNotList { got } => {
+            // The sibling identifier error cases pin their captured
+            // descriptions; the instruction-list case pins its own.
+            assert_eq!(
+                got,
+                erly_etf::TermDescription::Atom("not_a_list".to_string()),
+                "expected the offending atom in `got`, got {got}"
+            );
+        }
+        other => panic!("expected InstructionsNotList, got {other:?}"),
+    }
 }
 
 #[test]

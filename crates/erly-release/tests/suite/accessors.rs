@@ -2,8 +2,8 @@
 //!
 //! Walks the committed fixture tarballs and parses the boot-script (`.boot`
 //! ETF and `.script` source), `relup`, and `.app` byte slices through the
-//! typed accessors that compose the ready sibling parsers (`erly-boot-script`,
-//! `erly-relup`, `erly-app-resource`).
+//! typed accessors that compose the ready parsers (`boot_script`, `relup`,
+//! `app_resource`).
 //!
 //! The comprehensive fixture ships all four artefacts; the minimal fixture
 //! ships none of the release-level ones, exercising the `None` arms.

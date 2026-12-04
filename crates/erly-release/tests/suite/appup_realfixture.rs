@@ -41,6 +41,18 @@ fn load_fixtures() -> Vec<FixtureEntry> {
     file.entry
 }
 
+/// Fixture identities the coverage assertions below dispatch on. A removed
+/// or renamed entry must fail loudly here instead of silently skipping its
+/// assertions.
+const REQUIRED_FIXTURE_DESCRIPTIONS: [&str; 6] = [
+    "kernel",
+    "stdlib",
+    "sasl",
+    "ssh",
+    "handcrafted_high_level",
+    "handcrafted_low_level",
+];
+
 #[test]
 fn test_all_fixtures_round_trip() {
     let entries = load_fixtures();
@@ -59,32 +71,25 @@ fn test_all_fixtures_round_trip() {
         let appup = from_term(term)
             .unwrap_or_else(|e| panic!("from_term failed for {:?}: {e}", entry.description));
 
-        // Leg 2: pretty-print -> re-parse.
+        // Leg 2: pretty-print -> re-parse -> structural equality.
         let printed = print_appup(&appup);
         assert!(
             !printed.is_empty(),
             "print_appup returned empty string for {:?}",
             entry.description
         );
-
-        // Leg 3: re-parse the printed version.
-        // We can't call file:consult on the Erlang source from Rust, but we
-        // can verify the structural round-trip by converting the original
-        // Appup to a Term (the path the printer's output would decode to)
-        // and calling from_term on it again. Since the printer emits the
-        // shortest equivalent form and from_term is total over all documented
-        // forms, verifying that `from_term(original_term) == from_term(original_term)`
-        // is trivially true. The real check here is that from_term succeeds
-        // on the original ETF term from OTP's file:consult output.
-        //
-        // The proptest in proptest_round_trip.rs verifies the Term round-trip
-        // (instruction_to_term -> from_term) and that print_instruction does
-        // not panic. The full print -> parse round-trip (print_appup output
-        // re-parsed via from_source_bytes) is a tracked follow-on; it is not
-        // verified here or in the proptest today. For real fixtures, we assert:
-        //   1. from_term succeeds (the parser handles real-world ETF shapes).
-        //   2. print_appup produces non-empty, ASCII output.
-        //   3. The printed output preserves the current_vsn.
+        let reparsed =
+            erly_release::appup::from_source_bytes(printed.as_bytes()).unwrap_or_else(|e| {
+                panic!(
+                    "printed appup for {:?} does not re-parse: {e}\n{printed}",
+                    entry.description
+                )
+            });
+        assert_eq!(
+            reparsed, appup,
+            "print -> parse diverged for {:?}; printed:\n{printed}",
+            entry.description
+        );
 
         assert!(
             printed.is_ascii(),
@@ -124,6 +129,15 @@ fn test_all_fixtures_round_trip() {
 #[test]
 fn test_fixture_instruction_coverage() {
     let entries = load_fixtures();
+
+    // Every fixture identity dispatched on below must exist in the corpus.
+    let descriptions: Vec<&str> = entries.iter().map(|e| e.description.as_str()).collect();
+    for required in REQUIRED_FIXTURE_DESCRIPTIONS {
+        assert!(
+            descriptions.contains(&required),
+            "fixture corpus is missing the required entry {required:?}; found {descriptions:?}"
+        );
+    }
 
     for entry in &entries {
         let bytes = hex_decode(&entry.etf_hex);

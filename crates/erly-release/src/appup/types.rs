@@ -250,12 +250,22 @@ pub enum Change {
     Advanced(Term),
 }
 
-/// What to do with processes running old code before/after a module load.
+/// What to do with processes running the old code, both before the new
+/// code loads (`pre_purge`) and after it has loaded (`post_purge`). The
+/// same policy plays a different role in each slot (OTP
+/// `release_handler_1`):
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeKind {
-    /// Kill processes running old code. Default.
+    /// Kill processes running old code. As a pre-purge this always
+    /// succeeds (any old-code process is killed before the load); as a
+    /// post-purge the old code is purged after the load, killing whatever
+    /// still runs it. Default.
     BrutalPurge,
-    /// Surface `{error, {old_processes, Mod}}` instead of killing.
+    /// As a pre-purge: fail the script evaluation with
+    /// `{error, {old_processes, Mod}}` when any process still runs the
+    /// module's old code, instead of killing them. As a post-purge: leave
+    /// processes that still run the old code alive and keep the old code
+    /// (the module is tracked as unpurged).
     SoftPurge,
 }
 

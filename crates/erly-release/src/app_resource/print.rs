@@ -4,9 +4,17 @@
 //! parse back. The output is a single period-terminated Erlang term suitable
 //! for writing to a `.app` or `.app.src` file.
 //!
-//! Contract: structural equivalence after re-parse (`from_source_bytes`
-//! on the output equals the input `App`), not byte-for-byte reproduction
-//! of any OTP-generated file.
+//! Contract: for an [`App`] parsed from `.app` source (or re-parsed from
+//! this renderer's own output), rendering and re-parsing with
+//! `from_source_bytes` reproduces the value. This is structural equivalence,
+//! not byte-for-byte reproduction of any OTP-generated file. Manually
+//! constructed values get the same normalization and validation as parse:
+//! reserved keys misplaced into `other` are dropped in favour of their
+//! typed fields, and a directive-shaped `Vsn` value (a `VcsTagged` head of
+//! `cmd` or `file`) re-parses as its typed counterpart instead of itself,
+//! so constructed values that no parse could produce are not promised to
+//! round-trip. Runtime-only payloads render as `@@...@@` invalid-syntax
+//! placeholders so they fail loudly instead of silently changing value.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
