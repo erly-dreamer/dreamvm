@@ -138,6 +138,15 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    /// Reads a fixed-width byte array. Only a truncated snapshot can fail;
+    /// `take` already guarantees the requested length.
+    #[inline]
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| "truncated module snapshot".to_owned())
+    }
+
     #[inline]
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
@@ -975,6 +984,8 @@ fn encode_type_table(w: &mut Writer, lazy_tt: &crate::type_table::LazyTypeTable)
     });
 }
 
+/// Decodes the optional type-table suffix. An absent suffix (no remaining
+/// bytes) decodes as an empty table; the current writer always emits one.
 fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::LazyTypeTable, String> {
     if r.remaining() == 0 {
         return Ok(crate::type_table::LazyTypeTable::empty());
@@ -1139,6 +1150,11 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::LazyTypeTa
 /// Supply all three inputs from the same boot image. Metadata refers to PCs
 /// in `insns` and to VM-relative coordinates in `literal_pool`. The caller
 /// supplies this association.
+///
+/// The decoder performs framing validation only. Cross-table references
+/// (PCs, literal indices, atom ids), `x_regs_needed`, and the per-function
+/// JIT slot count (capped at the function-table length, minimum one slot)
+/// are trusted from that same image.
 pub fn decode_module_meta(
     insns: CodeSlice<Insn>,
     meta_bytes: &[u8],
@@ -1693,15 +1709,9 @@ pub fn decode_module_meta(
         });
     }
 
-    let md5: [u8; 16] = r
-        .take(16)?
-        .try_into()
-        .map_err(|_| "md5 length".to_owned())?;
+    let md5: [u8; 16] = r.array()?;
     let fun_entry_id = r.u32()?;
-    let raw_sha256: [u8; 32] = r
-        .take(32)?
-        .try_into()
-        .map_err(|_| "sha256 length".to_owned())?;
+    let raw_sha256: [u8; 32] = r.array()?;
     let attributes_lit = RawWord(r.u64()?);
     let compile_info_lit = RawWord(r.u64()?);
     let has_debug_table = r.bool()?;
@@ -1796,6 +1806,12 @@ pub fn decode_module_meta(
     let ic_count = r.u32()? as usize;
     let x_regs_needed = r.u32()?;
     let type_table = decode_type_table(&mut r)?;
+    if r.remaining() != 0 {
+        return Err(format!(
+            "{} trailing bytes after module snapshot metadata",
+            r.remaining()
+        ));
+    }
 
     Ok(CodeModule {
         name_atom,
@@ -1976,6 +1992,22 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_rejects_trailing_metadata_bytes() {
+        let module = CodeModule::new(1, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0);
+        let mut meta = encode_module_meta(&module);
+        decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).unwrap();
+
+        meta.extend_from_slice(&[0xAB; 3]);
+        let error = decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone())
+            .err()
+            .expect("trailing bytes after the type-table suffix must be refused");
+        assert!(
+            error.contains("trailing bytes"),
+            "expected the trailing-bytes error, got: {error}"
+        );
+    }
+
+    #[test]
     fn snapshot_writer_checks_scalar_widths() {
         if usize::BITS <= u32::BITS {
             return;
@@ -2097,6 +2129,9 @@ pub struct CodeServerRestoreInput<'a> {
 }
 
 impl CodeServerRestoreInput<'_> {
+    /// Builds the restored literal pool by consuming this input's literal
+    /// words and block data. The transfer is one-shot: a later call observes
+    /// an empty source and builds an empty pool.
     pub fn build_literal_pool(&mut self) -> Arc<LiteralPool> {
         let src = core::mem::replace(
             &mut self.literal_source,
