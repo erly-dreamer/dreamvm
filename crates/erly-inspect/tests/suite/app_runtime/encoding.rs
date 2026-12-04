@@ -189,6 +189,12 @@ fn get_all_key_args_is_list_with_app_atom() {
     assert_eq!(elems[0], atom_term("sasl"));
 }
 
+#[test]
+fn get_all_key_label() {
+    let env = encode_get_all_key_call(Atom::known("stdlib"));
+    assert_eq!(env.label, "application:get_all_key");
+}
+
 // ---------------------------------------------------------------------------
 // get_application -- pid form (regression)
 // ---------------------------------------------------------------------------
@@ -252,6 +258,7 @@ fn check_get_key(key: ApplicationKey, expected_wire_atom: &str) {
     let env = encode_get_key_call(Atom::known("kernel"), key);
     assert_eq!(env.module.as_str(), "application");
     assert_eq!(env.function.as_str(), "get_key");
+    assert_eq!(env.label, "application:get_key");
     let elems = extract_list_elements(&env.args);
     assert_eq!(
         elems.len(),
@@ -425,6 +432,8 @@ fn ensure_started_module_function_and_args() {
 #[test]
 fn ensure_started_with_type_args_carry_restart_type() {
     let env = encode_ensure_started_with_type_call(Atom::known("kernel"), RestartType::Transient);
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "ensure_started");
     assert_eq!(env.label, "application:ensure_started/2");
     let args = extract_list_elements(&env.args);
     assert_eq!(args, &[atom_term("kernel"), atom_term("transient")]);
@@ -457,6 +466,18 @@ fn ensure_all_started_many_apps_is_proper_list() {
 }
 
 #[test]
+fn ensure_all_started_empty_many_apps_is_canonical_nil() {
+    let env = encode_ensure_all_started_call(AppsArg::Many(vec![]));
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 1);
+    assert!(
+        matches!(args[0], Term::Nil),
+        "empty Many -> canonical Nil apps list, got {:?}",
+        args[0]
+    );
+}
+
+#[test]
 fn ensure_all_started_with_type_args() {
     let env = encode_ensure_all_started_with_type_call(
         AppsArg::One(Atom::known("kernel")),
@@ -482,6 +503,25 @@ fn ensure_all_started_with_mode_args() {
             atom_term("kernel"),
             atom_term("temporary"),
             atom_term("concurrent")
+        ]
+    );
+}
+
+#[test]
+fn ensure_all_started_with_serial_mode_args() {
+    let env = encode_ensure_all_started_with_mode_call(
+        AppsArg::One(Atom::known("kernel")),
+        RestartType::Temporary,
+        StartMode::Serial,
+    );
+    assert_eq!(env.label, "application:ensure_all_started/3");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(
+        args,
+        &[
+            atom_term("kernel"),
+            atom_term("temporary"),
+            atom_term("serial")
         ]
     );
 }
@@ -528,9 +568,16 @@ fn set_env_config_shape() {
     let Term::Tuple(entry) = &config[0] else {
         panic!("expected {{App, Env}} tuple, got {:?}", config[0]);
     };
+    assert_eq!(entry.len(), 2, "{{App, Env}} tuple arity 2");
     assert_eq!(entry[0], atom_term("kernel"));
     let env_pairs = extract_list_elements(&entry[1]);
     assert_eq!(env_pairs.len(), 1);
+    let Term::Tuple(pair) = &env_pairs[0] else {
+        panic!("expected {{Key, Value}} tuple, got {:?}", env_pairs[0]);
+    };
+    assert_eq!(pair.len(), 2, "{{Key, Value}} tuple arity 2");
+    assert_eq!(pair[0], atom_term("logger_level"));
+    assert_eq!(pair[1], atom_term("debug"));
 }
 
 #[test]
@@ -551,10 +598,14 @@ fn set_env_config_moves_nested_values_into_envelope() {
     let Term::Tuple(pair) = &env_pairs[0] else {
         panic!("expected {{Key, Value}} tuple");
     };
+    assert_eq!(pair.len(), 2, "{{Key, Value}} tuple arity 2");
+    assert_eq!(pair[0], atom_term("payload"));
     let Term::Binary(encoded) = &pair[1] else {
         panic!("expected binary environment value");
     };
-    assert_eq!(encoded.as_ptr(), original_ptr);
+    assert_eq!(encoded.as_ptr(), original_ptr, "value must move, not copy");
+    assert_eq!(encoded.len(), 1024);
+    assert!(encoded.iter().all(|b| *b == 7));
 }
 
 #[test]
@@ -575,11 +626,13 @@ fn set_env_with_opts_carries_opts() {
     let Term::Tuple(timeout_pair) = &opts[0] else {
         panic!("expected {{timeout, _}} tuple");
     };
+    assert_eq!(timeout_pair.len(), 2, "option tuple arity 2");
     assert_eq!(timeout_pair[0], atom_term("timeout"));
     assert_eq!(timeout_pair[1], Term::Integer(1000));
     let Term::Tuple(persistent_pair) = &opts[1] else {
         panic!("expected {{persistent, _}} tuple");
     };
+    assert_eq!(persistent_pair.len(), 2, "option tuple arity 2");
     assert_eq!(persistent_pair[0], atom_term("persistent"));
     assert_eq!(persistent_pair[1], atom_term("true"));
 }
