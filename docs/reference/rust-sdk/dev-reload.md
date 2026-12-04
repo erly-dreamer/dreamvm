@@ -200,9 +200,11 @@ reload across `dylib_gen` generations under the same development-only rules:
 ## `dreamvm:code_info/0,1` (`DreamVM.code_info/0,1`) contract
 
 `dreamvm:code_info/0` (`DreamVM.code_info/0`) and `dreamvm:code_info/1`
-(`DreamVM.code_info/1`) inspect code and reload state in under `200`
-microseconds by reading atomic slot and registry snapshots. They do not send
-`sys:get_state/2` messages or block running processes.
+(`DreamVM.code_info/1`) inspect code and reload state by reading published slot
+and registry snapshots under short read locks; they do not send
+`sys:get_state/2` messages. No wall-clock budget applies: the one-module detail
+that reports `old` code takes each scheduler shard's slot-table read lock and
+walks that shard's slots, so its cost scales with the shard count.
 
 - `dreamvm:code_info()` returns a map with keys:
   - `dev_reload`: `true` or `false`

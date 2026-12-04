@@ -3,11 +3,11 @@
 //! `dreamvm:code_info/0,1`: live code-generation, native `dylib_gen`, lingering `old`-code PID,
 //! and `layout_hash` diagnostics (`ADR 0066`).
 //!
-//! `dreamvm:code_info/0,1` never invokes `sys:get_state/2` or blocks running actors; it reads
+//! `dreamvm:code_info/0,1` never invokes `sys:get_state/2` or sends actor RPCs; it reads
 //! published [`CodeServer`], [`PidSlotDirectory`], [`CoreBifRegistry`], and [`dreamvm_resources`]
-//! snapshots directly — short read locks on those tables, no actor RPCs. Its cost is not flat:
-//! the one-module detail with `old` code runs a lingering-process scan that takes a read lock
-//! per scheduler shard and visits that shard's reserved slots. No wall-clock budget is
+//! snapshots directly, under short read locks on those tables. Its cost is not flat: the
+//! one-module detail with `old` code runs a lingering-process scan that takes each scheduler
+//! shard's slot-table read lock and walks that shard's every slot. No wall-clock budget is
 //! asserted here.
 
 use dreamvm_bif_macro::bif;

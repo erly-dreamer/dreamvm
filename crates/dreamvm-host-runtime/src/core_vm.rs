@@ -3289,9 +3289,10 @@ impl VmIsolate {
     /// when `io_lib` is available on the code path.
     ///
     /// Returns `Ok(None)` — telling the caller to use its own display fallback —
-    /// when `io_lib` is absent, for the trivial terms this host prints directly
-    /// (integers and `nil`), or when either scheduled call does not produce the
-    /// expected value shape (a non-`Value` outcome, or a non-binary result).
+    /// when `io_lib` (or its `format/2` export) is absent, for the trivial terms
+    /// this host prints directly (integers and `nil`), or when either scheduled
+    /// call does not produce the expected value shape (a non-`Value` outcome, or
+    /// a non-binary result).
     #[doc(hidden)]
     pub fn format_term_pretty(
         &mut self,

@@ -2056,15 +2056,14 @@ impl UnifiedEnvOverrides {
         )?;
 
         let max_memory = if let Some(raw) = text("DREAMVM_MAX_MEMORY")? {
-            let bs = ByteSize::parse(&raw).map_err(|cause| {
-                UnifiedConfigError::InvalidSettingCause {
+            let bs =
+                ByteSize::parse(&raw).map_err(|cause| UnifiedConfigError::InvalidSettingCause {
                     field: "DREAMVM_MAX_MEMORY".to_owned(),
                     value: raw,
                     expected: "a non-negative byte integer or `<count><unit>` with unit \
                                B, KiB, MiB, GiB, TiB, KB, MB, GB, or TB",
                     cause,
-                }
-            })?;
+                })?;
             Some((bs, "DREAMVM_MAX_MEMORY"))
         } else {
             None

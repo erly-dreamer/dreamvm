@@ -401,10 +401,12 @@ fn prepend_path(environment: &EnvStore, directory: &Path) -> Result<(), ChildCom
 
 /// Whether every adjacent command entry resolves to the exact executable.
 ///
-/// Only an adjacent symlink layout matches: each entry's canonical path must
-/// equal the canonical executable path. An equivalent copied or hard-linked
-/// twin has its own canonical path and does not match, so such a layout falls
-/// through to private staging.
+/// Each adjacent entry's canonical path must equal the canonical executable
+/// path: a symlink to the executable matches, and so does an entry that is
+/// the executable's own file (its basename living in that directory, with no
+/// link at all). An equivalent copied or hard-linked twin has its own
+/// canonical path and does not match, so such a layout falls through to
+/// private staging.
 fn command_directory_targets(
     directory: &Path,
     executable: &Path,
