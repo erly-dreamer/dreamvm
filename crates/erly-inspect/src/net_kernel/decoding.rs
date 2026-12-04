@@ -104,7 +104,13 @@ pub fn parse_nodename_reply(
 /// as `NetKernelError::DecodeState` so future OTP versions that add new
 /// variants do not produce a panic or silent truncation. A non-atom value
 /// for the free-form `name` atom is a structural mismatch and surfaces as
-/// `NetKernelError::UnexpectedReply`.
+/// `NetKernelError::UnexpectedReply` carrying the whole reply map.
+///
+/// The map is read directly from the caller-supplied `Term`, so repeated
+/// known keys resolve to their first occurrence (via the shared
+/// `etf_map_get_atom_strict` lookup). ETF decoding never produces duplicate
+/// map keys, so stock OTP replies are unaffected; this only defines the
+/// policy for a caller-built `Term::Map`.
 ///
 /// Reference: `lib/kernel/src/net_kernel.erl::get_state/0` lines 328-339;
 /// `handle_call(get_state, ...)` lines 1322-1343;
@@ -192,16 +198,12 @@ pub fn parse_get_state_reply(
         Ok(Some(name)) => name,
         Ok(None) => return Err(NetKernelError::MissingStateKey { call, key: "name" }),
         Err(_) => {
-            let term = pairs
-                .iter()
-                .find_map(|(k, v)| match k {
-                    Term::Atom(a) if a.as_str() == "name" => Some(v.clone()),
-                    _ => None,
-                })
-                .expect("etf_map_get_atom_strict only errors when key is present");
+            // The map was taken out of `term` above, so the whole received
+            // reply is reconstructed for the error payload (`UnexpectedReply`
+            // documents its `term` field as the reply as received).
             return Err(NetKernelError::UnexpectedReply {
                 call,
-                term: Box::new(term),
+                term: Box::new(Term::Map(pairs)),
             });
         }
     };
@@ -383,14 +385,15 @@ pub fn parse_allowed_reply(
         }
     }
 
-    // Decode the node list. Term::Nil is the empty list; Term::List is a
-    // proper (or improper) list. OTP returns a proper list; we accept both.
+    // Decode the node list. OTP returns a proper list (`State#state.allowed`);
+    // an improper tail would silently truncate the published allow-list, so
+    // it is rejected rather than accepted.
     let nodes = match &fields[1] {
         Term::Nil => {
             // {ok, []} -- open: no restriction.
             return Ok(AllowedNodes::Open);
         }
-        Term::List { elements, .. } => elements,
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => elements,
         _ => {
             return Err(NetKernelError::UnexpectedReply {
                 call,

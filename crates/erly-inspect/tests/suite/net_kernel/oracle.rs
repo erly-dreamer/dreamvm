@@ -30,9 +30,52 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Every captured `(bif, peer, extra)` scenario the oracle must cover.
+/// The dispatcher only iterates the rows that are present, so a fixture
+/// that loses rows must fail here instead of silently narrowing coverage;
+/// requiring the bif names alone would let one retained row stand in for
+/// all of a decoder's peer and extra variants.
+const REQUIRED_SCENARIOS: &[(&str, &str, &str)] = &[
+    ("nodename", "dist_peer", "-"),
+    ("nodename", "nodist_peer", "-"),
+    ("get_state", "dist_peer", "-"),
+    ("get_state", "nodist_peer", "-"),
+    ("get_net_ticktime", "dist_peer", "-"),
+    ("get_net_ticktime", "nodist_peer", "-"),
+    ("allowed", "dist_peer", "-"),
+    ("allowed", "dist_peer", "allowed_restricted"),
+    ("allowed", "nodist_peer", "-"),
+    ("dflag_unicode_io", "dist_peer", "-"),
+    ("dflag_unicode_io", "nodist_peer", "-"),
+    ("set_net_ticktime", "dist_peer", "60:60"),
+    ("set_net_ticktime", "dist_peer", "65:5"),
+    ("set_net_ticktime", "dist_peer", "70:5"),
+    ("set_net_ticktime", "nodist_peer", "-"),
+    ("allow", "dist_peer", "-"),
+    ("allow", "dist_peer", "invalid"),
+    ("allow", "nodist_peer", "-"),
+];
+
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
     assert!(!parsed.entry.is_empty(), "oracle has at least one entry");
+    let observed: std::collections::HashSet<(&str, &str, &str)> = parsed
+        .entry
+        .iter()
+        .map(|entry| {
+            (
+                entry.bif.as_str(),
+                entry.peer.as_str(),
+                entry.extra.as_str(),
+            )
+        })
+        .collect();
+    for scenario in REQUIRED_SCENARIOS {
+        assert!(
+            observed.contains(scenario),
+            "oracle is missing the captured scenario {scenario:?}"
+        );
+    }
     parsed.entry
 }
 

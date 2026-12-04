@@ -47,12 +47,15 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
 
 /// Generate a node name term: either a non-`ignored` atom (Named) or the
 /// atom `ignored` (Ignored). The named path covers any atom that is not
-/// the sentinel.
+/// the sentinel; the regex alone admits `ignored`, so the generator
+/// filters it explicitly.
 fn arb_nodename() -> impl Strategy<Value = NodenameOutcome> {
     prop_oneof![
         // Named: any atom that is not `ignored`.
         proptest::string::string_regex("[a-z][a-z0-9_]{0,15}")
             .expect("valid regex")
+            .prop_filter("exclude the reserved `ignored` sentinel", |s| s
+                != "ignored")
             .prop_map(|s| NodenameOutcome::Named(s.parse::<Atom>().expect("atom"))),
         // Ignored: the sentinel.
         Just(NodenameOutcome::Ignored),

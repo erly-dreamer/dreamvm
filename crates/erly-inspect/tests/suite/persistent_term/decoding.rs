@@ -29,9 +29,20 @@ fn info_map(count: u64, memory: u64) -> Term {
 fn integer_term(n: u64) -> Term {
     if n <= u8::MAX as u64 {
         Term::SmallInteger(n as u8)
+    } else if n <= i32::MAX as u64 {
+        Term::Integer(n as i32)
     } else {
-        // Term::Integer holds i32; clamp to i32::MAX for large test values.
-        Term::Integer(n.min(i32::MAX as u64) as i32)
+        // Exact representation for wide values: a positive BigInt
+        // (SMALL_BIG_EXT form), so the fixture never clamps a requested
+        // value. Matches the net_kernel suite's `u64_to_term` helper.
+        let mut digits = n.to_le_bytes().to_vec();
+        while digits.len() > 1 && digits.last() == Some(&0) {
+            digits.pop();
+        }
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits,
+        })
     }
 }
 
@@ -636,6 +647,20 @@ fn info_large_memory_value() {
     ]);
     let info = parse_info_reply(reply, INFO).expect("info");
     assert_eq!(info.memory, large);
+}
+
+#[test]
+fn info_wide_integer_value_represented_exactly() {
+    // integer_term must represent values above i32::MAX exactly (as a
+    // positive BigInt), not clamp them to i32::MAX: the decoded memory
+    // count would otherwise disagree with the fixture value.
+    let wide: u64 = (i32::MAX as u64) + 1234;
+    let reply = Term::Map(vec![
+        (atom_term("count"), integer_term(10)),
+        (atom_term("memory"), integer_term(wide)),
+    ]);
+    let info = parse_info_reply(reply, INFO).expect("info");
+    assert_eq!(info.memory, wide);
 }
 
 #[test]

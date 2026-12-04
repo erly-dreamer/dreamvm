@@ -639,7 +639,11 @@ fn decode_stack_frame_arity(
         Term::SmallInteger(n) => Ok(StackFrameArity::Arity(*n)),
         Term::Integer(n) if *n >= 0 && *n <= 255 => Ok(StackFrameArity::Arity(*n as u8)),
         Term::Nil => Ok(StackFrameArity::Args(Vec::new())),
-        Term::List { elements, .. } => Ok(StackFrameArity::Args(elements.clone())),
+        // A truncated arglist would silently lose captured argument terms,
+        // so the list must be proper.
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            Ok(StackFrameArity::Args(elements.clone()))
+        }
         other => Err(decode_error(Item::CurrentStacktrace, other, call)),
     }
 }
@@ -680,6 +684,12 @@ fn decode_mfa_with_location(
 }
 
 /// `[{file, F}, {line, L}]` or `[]` location info.
+///
+/// A repeated field keeps its last value; stock OTP emits each field once.
+/// Line `0` is accepted: OTP emits `{location, File, 0}` location data for
+/// secondary-file instructions (verified against OTP 29.1.2 with an
+/// assembled module carrying `{location,"included.erl",0}`), so rejecting
+/// it would drop OTP-produced line information.
 fn decode_location_info(
     t: &Term,
     item: &Item,
@@ -855,7 +865,13 @@ fn decode_garbage_collection(
                 // the max-heap-size map schema here. `erl_bif_info.c:2072-2091`
                 // uses `erts_max_heap_size_map()` unconditionally for the GC
                 // proplist sub-key; all supported OTP versions return a map here.
-                gc.max_heap_size = Some(v.clone());
+                // A non-map value is a malformed reply, not an opaque term to
+                // carry through.
+                if matches!(v, Term::Map(_)) {
+                    gc.max_heap_size = Some(v.clone());
+                } else {
+                    return Err(decode_error(Item::GarbageCollection, v, call));
+                }
             }
             _ => {
                 gc.extra.push((k, v.clone()));
@@ -929,6 +945,13 @@ fn decode_suspending(t: &Term, call: &'static str) -> Result<Vec<Suspending>, Pr
 
 /// `max_heap_size`: `#{size => N, kill => bool, error_logger => bool,
 ///   include_shared_binaries => bool}`.
+///
+/// OTP constructs this reply map with exactly these four keys
+/// (`erts_max_heap_size_map()`, `erts/emulator/beam/erl_gc.c:3804-3820`), so
+/// absent keys do not occur in stock replies; a caller-built `Term::Map`
+/// that omits a key decodes to that key's zero default, and a repeated known
+/// key keeps its last value. ETF decoding never produces duplicate map keys,
+/// so both policies only define direct-Term calls.
 fn decode_max_heap_size(t: &Term, call: &'static str) -> Result<MaxHeapSize, ProcessInfoError> {
     let pairs = match t {
         Term::Map(pairs) => pairs,

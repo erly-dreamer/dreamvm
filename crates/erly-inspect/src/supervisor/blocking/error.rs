@@ -103,8 +103,10 @@ pub enum SupervisorClientError {
     },
 
     /// A child-mutating BIF (`restart_child`, `terminate_child`,
-    /// `delete_child`) returned a documented `{error, Reason}` per
-    /// its type spec. Mirrors `SupervisorError::ChildMutationFailed`.
+    /// `delete_child`) or the `which_child` query returned a documented
+    /// `{error, Reason}`; for `which_child` this covers the implemented
+    /// `simple_one_for_one` strategy refusal (`supervisor.erl:1182-1185`).
+    /// Mirrors `SupervisorError::ChildMutationFailed`.
     #[error("{call} failed: {reason:?}")]
     ChildMutationFailed {
         /// The remote call.

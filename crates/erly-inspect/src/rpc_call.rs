@@ -29,6 +29,11 @@ pub trait RpcCall {
 }
 
 /// Convert a wire [`erly_dist::rpc::RpcEnvelope`] into an [`RpcEnvelope`].
+///
+/// The input envelope is built by this crate's own `encode()` descriptors,
+/// whose args are always `Term::Nil` or a proper list, so the conversion
+/// moves the element vector without re-validating list extent: an improper
+/// tail or a non-list container cannot be produced by current callers.
 pub(crate) fn from_wire_envelope(env: crate::deps::erly_rpc::RpcEnvelope) -> RpcEnvelope {
     let mut args_term = env.args;
     let args = match &mut args_term {

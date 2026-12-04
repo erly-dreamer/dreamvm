@@ -95,6 +95,22 @@ fn which_child_not_found_returns_none() {
 }
 
 #[test]
+fn which_child_simple_one_for_one_is_typed_strategy_error() {
+    // A simple_one_for_one supervisor answers a non-pid Id with
+    // {error, simple_one_for_one} (supervisor.erl handle_call arm at
+    // lines 1182-1185). That documented strategy error must not surface
+    // as a wire-shape mismatch.
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("simple_one_for_one")]);
+    match parse_which_child_reply(reply, WHICH_CHILD) {
+        Err(SupervisorError::ChildMutationFailed { call, reason }) => {
+            assert_eq!(call, WHICH_CHILD);
+            assert_eq!(reason, ChildMutationReason::SimpleOneForOne);
+        }
+        other => panic!("expected ChildMutationFailed(SimpleOneForOne), got {other:?}"),
+    }
+}
+
+#[test]
 fn which_child_malformed_child_is_decode_child() {
     let reply = Term::Tuple(vec![
         atom_term("ok"),
@@ -382,6 +398,44 @@ fn which_children_unexpected_reply_carries_the_bad_term() {
     }
 }
 
+#[test]
+fn which_children_improper_list_is_unexpected_reply() {
+    // An improper tail would silently drop child entries, so the reply
+    // must be a complete proper list.
+    let entry = child_tuple(
+        atom_term("id"),
+        pid_term(),
+        "worker",
+        proper_list(vec![atom_term("my_mod")]),
+    );
+    let reply = Term::List {
+        elements: vec![entry],
+        tail: Box::new(atom_term("tail")),
+    };
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper children list, got {err:?}"
+    );
+}
+
+#[test]
+fn which_children_improper_modules_list_is_decode_child() {
+    // A truncated static modules list would misreport the callback module
+    // set, so an improper tail is rejected for the entry.
+    let bad_modules = Term::List {
+        elements: vec![atom_term("my_mod")],
+        tail: Box::new(atom_term("tail")),
+    };
+    let entry = child_tuple(atom_term("id"), pid_term(), "worker", bad_modules);
+    let reply = proper_list(vec![entry]);
+    let err = parse_which_children_reply(reply, WHICH_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::DecodeChild { .. }),
+        "expected DecodeChild for improper modules list, got {err:?}"
+    );
+}
+
 // ===========================================================================
 // count_children
 // ===========================================================================
@@ -501,6 +555,21 @@ fn count_children_nil_reply_surfaces_missing_keys() {
     let reply = Term::Nil;
     let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
     assert!(matches!(err, SupervisorError::MissingCountKey { .. }));
+}
+
+#[test]
+fn count_children_improper_list_is_unexpected_reply() {
+    // An improper tail could hide a counter entry, so the reply must be a
+    // complete proper list.
+    let reply = Term::List {
+        elements: vec![count_pair("specs", 1)],
+        tail: Box::new(atom_term("tail")),
+    };
+    let err = parse_count_children_reply(reply, COUNT_CHILDREN).expect_err("should fail");
+    assert!(
+        matches!(err, SupervisorError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper count list, got {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

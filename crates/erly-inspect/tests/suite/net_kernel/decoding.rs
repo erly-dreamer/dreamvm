@@ -241,7 +241,20 @@ fn get_state_non_atom_name_value_is_unexpected_reply() {
         (atom_term("name_domain"), atom_term("shortnames")),
     ]);
     let err = parse_get_state_reply(reply, GET_STATE).expect_err("should fail");
-    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+    match err {
+        NetKernelError::UnexpectedReply { term, .. } => {
+            // The error payload documents the reply as received: the whole
+            // map, not just the offending field value.
+            let expected = Term::Map(vec![
+                (atom_term("started"), atom_term("static")),
+                (atom_term("name"), Term::SmallInteger(42)),
+                (atom_term("name_type"), atom_term("static")),
+                (atom_term("name_domain"), atom_term("shortnames")),
+            ]);
+            assert_eq!(*term, expected, "error must carry the whole reply map");
+        }
+        other => panic!("expected UnexpectedReply, got {other:?}"),
+    }
 }
 
 #[test]
@@ -560,6 +573,24 @@ fn allowed_non_atom_in_node_list_is_unexpected_reply() {
     assert!(
         matches!(err, NetKernelError::UnexpectedReply { .. }),
         "expected UnexpectedReply for non-atom in node list, got {err:?}"
+    );
+}
+
+#[test]
+fn allowed_improper_node_list_is_unexpected_reply() {
+    // {ok, ['a@host' | tail]}: an improper tail would silently truncate
+    // the published allow-list, so the decoder must reject the whole reply.
+    let reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::List {
+            elements: vec![atom_term("a@host")],
+            tail: Box::new(atom_term("tail")),
+        },
+    ]);
+    let err = parse_allowed_reply(reply, ALLOWED).expect_err("should fail");
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply for improper node list, got {err:?}"
     );
 }
 

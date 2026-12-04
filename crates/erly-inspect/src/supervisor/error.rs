@@ -94,10 +94,13 @@ pub enum SupervisorError {
     },
 
     /// A child-mutating BIF (`restart_child`, `terminate_child`,
-    /// `delete_child`) returned a documented `{error, Reason}` per its
-    /// type spec. The `reason` carries the typed reason atom (or a
-    /// forward-compatible `Other(Term)` if OTP returns a shape this
-    /// crate has not modelled).
+    /// `delete_child`) or the `which_child` query returned a documented
+    /// `{error, Reason}`. For `which_child` this is the strategy refusal a
+    /// simple_one_for_one supervisor implements for a non-pid id
+    /// (`{error, simple_one_for_one}`, `supervisor.erl` handle_call arm at
+    /// lines 1182-1185; the spec at line 800 lists only `not_found`). The
+    /// `reason` carries the typed reason atom (or a forward-compatible
+    /// `Other(Term)` if OTP returns a shape this crate has not modelled).
     ///
     /// This variant is for documented OTP failure modes -- it is NOT a
     /// decode failure. Wire-shape mismatches still surface as

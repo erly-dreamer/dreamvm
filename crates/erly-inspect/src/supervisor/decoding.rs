@@ -62,7 +62,11 @@ pub fn parse_which_children_reply(
     }
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => std::mem::take(elements),
+        // An improper tail would silently drop child entries, so the reply
+        // must be a complete proper list.
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         _ => {
             return Err(SupervisorError::UnexpectedReply {
                 call,
@@ -82,6 +86,12 @@ pub fn parse_which_children_reply(
 /// Maps `{ok, {Id, Child, Type, Modules}}` to `Some(ChildInfo)` and
 /// `{error, not_found}` to `None`. The child tuple uses the same typed
 /// representation as [`parse_which_children_reply`].
+///
+/// A simple_one_for_one supervisor answers a non-pid `Id` with
+/// `{error, simple_one_for_one}` (`supervisor.erl` handle_call arm at
+/// lines 1182-1185); that documented strategy error surfaces as
+/// `SupervisorError::ChildMutationFailed` with
+/// [`ChildMutationReason::SimpleOneForOne`], not as a wire-shape mismatch.
 ///
 /// This query is available on OTP 28 and later.
 pub fn parse_which_child_reply(
@@ -107,6 +117,16 @@ pub fn parse_which_child_reply(
                 && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "not_found") =>
         {
             Ok(None)
+        }
+        Term::Tuple(fields)
+            if fields.len() == 2
+                && matches!(&fields[0], Term::Atom(atom) if atom.as_str() == "error")
+                && matches!(&fields[1], Term::Atom(atom) if atom.as_str() == "simple_one_for_one") =>
+        {
+            Err(SupervisorError::ChildMutationFailed {
+                call,
+                reason: ChildMutationReason::SimpleOneForOne,
+            })
         }
         _ => Err(SupervisorError::UnexpectedReply {
             call,
@@ -210,7 +230,9 @@ fn decode_child_modules(
     match modules {
         Term::Atom(a) if a.as_str() == "dynamic" => Ok(ChildModules::Dynamic),
         Term::Nil => Ok(ChildModules::Static(vec![])),
-        Term::List { elements, .. } => {
+        // A truncated static list would misreport the callback module set,
+        // so the list must be proper.
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
             let mut atoms = Vec::with_capacity(elements.len());
             for elem in elements {
                 match elem {
@@ -264,7 +286,11 @@ pub fn parse_count_children_reply(
         });
     }
     let elements = match &mut term {
-        Term::List { elements, .. } => std::mem::take(elements),
+        // An improper tail could hide a counter entry, so the reply must be
+        // a complete proper list.
+        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
+            std::mem::take(elements)
+        }
         // OTP never returns an empty list for `count_children` (always 4
         // entries), but handle it so the right error is `MissingCountKey`
         // rather than `UnexpectedReply`.

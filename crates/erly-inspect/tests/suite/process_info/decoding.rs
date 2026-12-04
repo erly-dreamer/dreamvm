@@ -875,6 +875,30 @@ fn garbage_collection_bad_shape() {
     ));
 }
 
+#[test]
+fn garbage_collection_non_map_max_heap_size_is_decode_item() {
+    // OTP builds the GC proplist's `max_heap_size` sub-key with
+    // `erts_max_heap_size_map()` (erl_bif_info.c:2072-2091), so it is always
+    // a map. A non-map value is a malformed reply, not an opaque term to
+    // carry through.
+    let entries = Term::List {
+        elements: vec![Term::Tuple(vec![
+            atom_term("max_heap_size"),
+            Term::SmallInteger(0),
+        ])],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = proplist_reply("garbage_collection", entries);
+    let err = query_one(Item::GarbageCollection, reply).unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::GarbageCollection,
+            ..
+        }
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // group_leader
 // ---------------------------------------------------------------------------
@@ -1410,6 +1434,34 @@ fn current_location_bad_shape() {
 }
 
 #[test]
+fn current_location_line_zero_is_accepted() {
+    // OTP emits `{location, File, 0}` location data for secondary-file
+    // instructions: an assembled module carrying
+    // `{location,"included.erl",0}` makes OTP 29.1.2 return
+    // `[{file,"included.erl"},{line,0}]` from both `current_location` and
+    // `current_stacktrace`. Line 0 is OTP-produced data, so the decoder
+    // must accept it rather than reject the reply.
+    let location = proper_list(vec![
+        Term::Tuple(vec![
+            atom_term("file"),
+            Term::Binary(b"included.erl".to_vec()),
+        ]),
+        Term::Tuple(vec![atom_term("line"), Term::SmallInteger(0)]),
+    ]);
+    let mfa = Term::Tuple(vec![
+        atom_term("module"),
+        atom_term("function"),
+        Term::SmallInteger(1),
+        location,
+    ]);
+    let reply = proplist_reply("current_location", mfa);
+    let info = query_one(Item::CurrentLocation, reply).expect("line 0 decodes");
+    let cl = info.current_location.expect("current_location populated");
+    assert_eq!(cl.file.as_deref(), Some("included.erl"));
+    assert_eq!(cl.line, Some(0));
+}
+
+#[test]
 fn current_location_bad_nested_line_reports_current_location() {
     let location = proper_list(vec![Term::Tuple(vec![
         atom_term("line"),
@@ -1514,6 +1566,33 @@ fn current_stacktrace_with_arglist_frame() {
         }
         other => panic!("expected Args, got {other:?}"),
     }
+}
+
+#[test]
+fn current_stacktrace_improper_arglist_is_decode_item() {
+    // A truncated arglist would silently lose captured argument terms, so
+    // an improper tail in the third frame slot is rejected.
+    let frame = Term::Tuple(vec![
+        atom_term("erlang"),
+        atom_term("error"),
+        Term::List {
+            elements: vec![atom_term("boom")],
+            tail: Box::new(atom_term("tail")),
+        },
+        Term::Nil,
+    ]);
+    let err = query_one(
+        Item::CurrentStacktrace,
+        proplist_reply("current_stacktrace", proper_list(vec![frame])),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ProcessInfoError::DecodeItem {
+            item: Item::CurrentStacktrace,
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -12,6 +12,7 @@
 //! | `id`        | mandatory       | `child_id()`  | line 343                   |
 //! | `start`     | mandatory       | `mfargs()`    | line 350                   |
 //! | `restart`   | `permanent`     | `restart()`   | line 447                   |
+//! | `significant` | `false`       | `significant()` | lines 413, 2207-2215    |
 //! | `shutdown`  | `5000` (worker) | `shutdown()`  | lines 2181-2185           |
 //! | `type`      | `worker`        | `worker()`    | line 447                   |
 //! | `modules`   | `[M]`           | `modules()`   | line 448                   |
@@ -67,6 +68,15 @@ pub struct ChildSpec {
     /// When `None`, OTP applies its default `permanent`
     /// (`supervisor.erl` line 447: `-define(default_child_spec, #{restart => permanent, ...})`).
     pub restart: Option<Restart>,
+    /// Optional significance flag for the supervisor's automatic
+    /// self-shutdown (`significant() :: boolean()`).
+    ///
+    /// When `None`, OTP applies its default `false`
+    /// (`supervisor.erl` line 413; the `check_childspec` validation at
+    /// lines 2207-2215 only accepts a significant child whose restart type
+    /// is `transient` or `temporary` and whose supervisor has an
+    /// `auto_shutdown` policy that uses significance).
+    pub significant: Option<bool>,
     /// Optional shutdown strategy.
     ///
     /// When `None`, OTP applies `5000` for workers and `infinity` for
@@ -94,6 +104,7 @@ impl ChildSpec {
             id,
             start,
             restart: None,
+            significant: None,
             shutdown: None,
             child_type: None,
             modules: None,
@@ -103,6 +114,12 @@ impl ChildSpec {
     /// Set the restart type.
     pub fn with_restart(mut self, restart: Restart) -> Self {
         self.restart = Some(restart);
+        self
+    }
+
+    /// Set the significance flag for automatic supervisor self-shutdown.
+    pub fn with_significant(mut self, significant: bool) -> Self {
+        self.significant = Some(significant);
         self
     }
 
@@ -130,7 +147,7 @@ impl ChildSpec {
     /// the map. OTP fills in its defaults for absent optional keys in
     /// `do_check_childspec/2` (`supervisor.erl` lines 2156-2193).
     pub fn encode(&self) -> Term {
-        let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(6);
+        let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(7);
 
         // id => Id
         pairs.push((atom_term("id"), self.id.clone()));
@@ -141,6 +158,14 @@ impl ChildSpec {
         // restart => permanent | transient | temporary
         if let Some(ref r) = self.restart {
             pairs.push((atom_term("restart"), r.encode()));
+        }
+
+        // significant => true | false
+        if let Some(sig) = self.significant {
+            pairs.push((
+                atom_term("significant"),
+                atom_term(if sig { "true" } else { "false" }),
+            ));
         }
 
         // shutdown => brutal_kill | non_neg_integer() | infinity

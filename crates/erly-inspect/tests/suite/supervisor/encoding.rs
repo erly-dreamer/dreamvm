@@ -453,6 +453,40 @@ fn child_spec_full_encodes_all_six_fields() {
     );
 }
 
+/// `significant` encodes as the atom `true` / `false` and is omitted when
+/// unset (OTP applies `false` in `do_check_childspec/2`).
+#[test]
+fn child_spec_significant_encodes_boolean_atom() {
+    let spec = ChildSpec::new(atom_term("sig_worker"), make_start("m", "f"))
+        .with_restart(Restart::Temporary)
+        .with_significant(true);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "significant"),
+        Some(&atom_term("true")),
+        "significant => true must encode as the atom `true`"
+    );
+
+    let spec =
+        ChildSpec::new(atom_term("plain_worker"), make_start("m", "f")).with_significant(false);
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert_eq!(
+        find_map_value(pairs, "significant"),
+        Some(&atom_term("false")),
+        "significant => false must encode as the atom `false`"
+    );
+
+    let spec = ChildSpec::new(atom_term("unset_worker"), make_start("m", "f"));
+    let encoded = spec.encode();
+    let pairs = extract_map_pairs(&encoded);
+    assert!(
+        find_map_value(pairs, "significant").is_none(),
+        "unset significant must be omitted so OTP applies its default"
+    );
+}
+
 /// Restart::Permanent encodes as the atom `permanent`.
 #[test]
 fn child_spec_restart_permanent() {

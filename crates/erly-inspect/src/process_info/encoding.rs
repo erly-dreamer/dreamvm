@@ -90,10 +90,14 @@ pub fn encode_processes_call() -> RpcEnvelope {
 ///
 /// `N` is typed `u16` (max 65535) rather than a wider integer: OTP's
 /// documented valid range tops out at 10000 (`erlang.erl` line 8259's
-/// prose, not the `-spec`'s unbounded `non_neg_integer()`), and `u16`
-/// covers that range with margin while staying infallible to encode (no
-/// `BigInt` fallback needed, unlike `erly-system-info`'s `u32` flag
-/// values which can legitimately exceed `i32::MAX`).
+/// prose, not the `-spec`'s unbounded `non_neg_integer()`; the BIF itself
+/// rejects `N > 10000` with `badarg`, `erts/emulator/beam/bif.c:1910-1911`),
+/// and `u16` covers that range with margin while staying infallible to
+/// encode (no `BigInt` fallback needed, unlike `erly-system-info`'s `u32`
+/// flag values which can legitimately exceed `i32::MAX`). A value above
+/// `10000` encodes fine but always fails on the peer: it surfaces as a
+/// `{badrpc, {'EXIT', {badarg, _}}}` envelope, decoded as
+/// [`crate::process_info::ProcessInfoError::BadRpc`].
 ///
 /// **`Pid` must be local to the node executing the call.** OTP's
 /// `process_flag/3` doc states "Failure: `badarg` if `Pid` is not a
