@@ -456,17 +456,15 @@ fn resolve_by_scanning_top_level(
 /// lexicographically smallest entry wins and selection stays deterministic.
 fn top_level_ebin_entry(zip: &CachedContainer, filename: &str) -> Option<String> {
     let target_suffix = format!("/ebin/{filename}");
-    let mut matches: Vec<&str> = zip
-        .file_names()
+    zip.file_names()
         .filter(|name| {
             let Some(prefix) = name.strip_suffix(&target_suffix) else {
                 return false;
             };
             !prefix.contains('/')
         })
-        .collect();
-    matches.sort_unstable();
-    matches.into_iter().next().map(str::to_owned)
+        .min()
+        .map(str::to_owned)
 }
 
 /// Attempt to resolve an arbitrary verbatim filename from a code-path entry
@@ -508,9 +506,14 @@ pub(crate) fn where_is_file_in_archive(
     // Confirm the entry by name before reporting it, matching the direct
     // arm's metadata policy: `where_is_file` reports a path, not contents, so
     // an unreadable payload must not turn an existing entry into a miss.
+    // A name that is a directory prefix (any entry under `<entry>/`) also
+    // counts, as OTP's archive file-info fold does.
+    let with_separator = format!("{entry}/");
     let exists = cache
         .with_container(&archive, |zip| {
-            Ok(zip.file_names().any(|name| name == entry.as_str()))
+            Ok(zip
+                .file_names()
+                .any(|name| name == entry.as_str() || name.starts_with(&with_separator)))
         })
         .ok()
         .flatten()
@@ -666,19 +669,42 @@ pub(crate) mod tests {
 
     #[test]
     fn a_multi_top_dir_archive_selects_the_smallest_ebin_entry_deterministically() {
-        let ez_bytes = make_ez_bytes_from_entries(&[
-            ("zeta-app/ebin/dup.beam", b"ZETA"),
-            ("alpha-app/ebin/dup.beam", b"ALPHA"),
-        ]);
+        // Enough ordered candidates that a first-match selection reliably
+        // misses the lexicographic minimum.
+        let candidates: Vec<(String, &[u8])> = (0..32)
+            .map(|i| (format!("dir-{i:02}/ebin/dup.beam"), b"BEAM".as_slice()))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = candidates
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), *bytes))
+            .collect();
+        let expected: Vec<String> = candidates.iter().map(|(name, _)| name.clone()).collect();
+        let expected = expected.iter().min().unwrap().clone();
+
+        let ez_bytes = make_ez_bytes_from_entries(&entries);
         let (_tmp, archive) = written_archive("multi.ez", ez_bytes);
         let cache = ArchiveCache::default();
         let resolved = resolve_module_from_archive_entry(&cache, &archive, "dup")
             .expect("typed resolution")
             .expect("module present");
-        assert_eq!(resolved.filename, archive.join("alpha-app/ebin/dup.beam"));
+        assert_eq!(resolved.filename, archive.join(&expected));
         assert_eq!(
             where_is_file_in_archive(&cache, &archive, "dup.beam"),
-            Some(archive.join("alpha-app/ebin/dup.beam"))
+            Some(archive.join(&expected))
+        );
+    }
+
+    #[test]
+    fn where_is_file_reports_a_prefixed_entry_also_when_it_is_a_directory() {
+        // OTP's archive file-info fold resolves `demo/ebin/assets` through the
+        // `demo/ebin/assets/item` entry beneath it.
+        let ez_bytes = make_ez_bytes_from_entries(&[("demo/ebin/assets/item", b"ASSET")]);
+        let (_tmp, archive) = written_archive("demo.ez", ez_bytes);
+        let cache = ArchiveCache::default();
+        let virtual_dir = archive.join("demo/ebin");
+        assert_eq!(
+            where_is_file_in_archive(&cache, &virtual_dir, "assets"),
+            Some(archive.join("demo/ebin/assets"))
         );
     }
 

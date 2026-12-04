@@ -345,8 +345,9 @@ impl RuntimeBundle {
     ///
     /// Installation is additive: it never removes or reorders prior entries,
     /// so installing a different bundle over an already-installed one retains
-    /// the previous bundle's paths and archive handles. Compose a fresh
-    /// [`CodePath`] when a bundle replacement is intended.
+    /// the previous bundle's paths. Archive handles with the same root are
+    /// replaced in place rather than duplicated. Compose a fresh [`CodePath`]
+    /// when a full bundle replacement is intended.
     pub fn install(&self, path: &mut CodePath) {
         self.applications.append_code_paths(path);
         if let Some(otp) = &self.otp {
