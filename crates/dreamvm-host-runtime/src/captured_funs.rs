@@ -75,7 +75,9 @@ pub enum CallbackError {
     /// Raises `error:{host_error, OpAtom, DetailBin}` from a Rust host I/O failure.
     #[error("host error in {op}: {detail}")]
     Host {
-        /// Short operation tag.
+        /// Short operation tag. Interned as an atom when the error is raised into
+        /// the VM; a name the atom table rejects falls back to `host` there, while
+        /// the Rust display string always keeps the original tag.
         op: &'static str,
         /// Human-readable error detail.
         detail: String,
@@ -220,40 +222,12 @@ impl CallbackError {
                 error_info_module: None,
             };
         }
+        // `into_callable_result` produces only `Raised` and `Closed`: a VM that
+        // stopped between construction and invocation lands here.
         match self.into_callable_result(&mut temp, inner) {
             NativeCallableResult::Raised { class_atom, reason } => AsyncFunOutcome::Raised {
                 class_atom,
                 reason: DetachedTerm::from_owner(&mut temp, reason),
-                stacktrace: None,
-                error_info_module: None,
-            },
-            NativeCallableResult::Busy => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(inner.atoms.intern("callback_busy"))),
-                stacktrace: None,
-                error_info_module: None,
-            },
-            NativeCallableResult::Consumed => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(
-                    inner.atoms.intern("callback_consumed"),
-                )),
-                stacktrace: None,
-                error_info_module: None,
-            },
-            NativeCallableResult::Poisoned => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(
-                    inner.atoms.intern("callback_poisoned"),
-                )),
-                stacktrace: None,
-                error_info_module: None,
-            },
-            NativeCallableResult::Unavailable => AsyncFunOutcome::Raised {
-                class_atom: ATOM_ERROR,
-                reason: DetachedTerm::immediate(RawWord::atom(
-                    inner.atoms.intern("callback_unavailable"),
-                )),
                 stacktrace: None,
                 error_info_module: None,
             },
@@ -303,8 +277,9 @@ impl<T: BeamEncode> IntoCallbackReturn<T> for Result<T, EvalError> {
     }
 }
 
-/// Argument tuple grammar decoded directly from a BEAM turn (`()` through 8-tuples, plus
-/// dynamic `Vec<OwnedTerm>` for runtime arities `0..=255`).
+/// Argument tuple grammar decoded directly from a BEAM turn. The built-in
+/// implementations are `()` through 8-tuples, plus dynamic `Vec<OwnedTerm>` for
+/// runtime arities `0..=255`; foreign crates may add their own.
 pub trait FunArgs: Sized + Send + 'static {
     /// Compile-time arity (`Some(0..=8)`), or `None` for runtime-sized `Vec<OwnedTerm>`.
     const STATIC_ARITY: Option<u8>;
@@ -518,7 +493,12 @@ impl<Args, Out> Fun<Args, Out> {
         self.callable.arity()
     }
 
-    /// 128-bit unique identifier of this native closure.
+    /// 128-bit unique identifier of this native closure: this runtime's cold
+    /// table id in the high 64 bits and a process-wide counter in the low
+    /// bits, so it is unique within this VM process but not across runtimes.
+    /// A copy encoded into another VM's table receives a fresh identifier
+    /// there, and ETF transport carries the callable handle alongside this
+    /// value rather than relying on it globally.
     #[must_use]
     pub fn uniq(&self) -> u128 {
         self.callable.uniq()
@@ -533,7 +513,9 @@ impl<Args, Out> Fun<Args, Out> {
     }
 
     /// Type-erases `Fun<Args, Out>` into `Fun<Vec<OwnedTerm>, OwnedTerm>` so heterogeneous
-    /// closures can be stored in collections or passed dynamically.
+    /// closures can be stored in collections or passed dynamically. Only the Rust handle
+    /// types change; the underlying callable still decodes arguments through its original
+    /// `Args` contract.
     #[must_use]
     pub fn erase(self) -> Fun<Vec<OwnedTerm>, OwnedTerm> {
         Fun {
@@ -547,6 +529,12 @@ impl<Args, Out> Fun<Args, Out> {
 impl<Args, Out> BeamEncode for Fun<Args, Out> {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
         let mod_atom_w = sink.intern_atom_str(NATIVE_FUN_MODULE_NAME)?;
+        // A `TermSink` must intern the module name as an atom word; module id 0
+        // below only defends against a custom sink that violates that contract.
+        debug_assert!(
+            mod_atom_w.as_atom().is_some(),
+            "intern_atom_str must return an atom word"
+        );
         let mod_atom = mod_atom_w.as_atom().unwrap_or(0);
         let arity = self.callable.arity();
         let cold_ref = self.cold.clone();
@@ -1872,6 +1860,10 @@ impl Node {
     /// Encodes any [`BeamEncode`] value (including [`Fun`] closures and [`dreamvm_resources::Resource`]
     /// handles) into a VM-bound [`OwnedTerm`] preserving this node's atom, resource, and node tables.
     ///
+    /// A [`Fun`] whose captures belong to a different VM's cold table encodes as
+    /// an unavailable stand-in that raises `error:callback_unavailable` when
+    /// called from that VM; same-table closures keep their live callable.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreEncodeError`] if `value` fails encoding (such as a non-finite float).
@@ -1926,9 +1918,18 @@ impl Node {
 
     /// Creates a shared stateless/immutable BEAM-callable Rust closure (`Fn + Send + Sync + 'static`).
     ///
+    /// Reflection (`fun_info(F, pid)`) attributes this closure to a fixed
+    /// placeholder pid (`0.1.0`): host-created callbacks have no creating BEAM
+    /// process. The `AsyncCtx`/`ServiceContext` constructors attribute to their
+    /// owning process instead, and [`Self::fun_async`] runs on the invoking
+    /// actor's pid — creator attribution is separate from the actor that
+    /// executes a callback body.
+    ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
+    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
     pub fn fun<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -1979,7 +1980,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
+    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
     pub fn fun_async<Args, Out, R, F, Fut>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2016,7 +2019,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
+    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
     pub fn fun_mut<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2042,12 +2047,16 @@ impl Node {
     }
 
     /// Creates a single-shot `FnOnce + Send + 'static` BEAM-callable Rust closure.
-    /// Wrong arity (`badarity`) and argument decode failures (`badarg`) reject *before*
-    /// claiming the body; once admitted, subsequent calls raise `error:callback_consumed`.
+    /// Wrong arity (`badarity`, rejected by the dispatcher before the callable is
+    /// reached) and argument decode failures (`badarg`) reject *before* claiming the
+    /// body; a later call whose arity and arguments are accepted finds the body spent
+    /// and raises `error:callback_consumed`.
     ///
     /// # Errors
     ///
-    /// Returns [`CallbackError::VmStopped`] if the VM has stopped.
+    /// Returns [`CallbackError::VmStopped`] if the VM has stopped, or
+    /// [`CallbackError::ArityOutOfRange`] when `Args::STATIC_ARITY` is absent
+    /// (only the dynamic `Vec<OwnedTerm>` argument form has one).
     pub fn fun_once<Args, Out, R, F>(&self, f: F) -> Result<Fun<Args, Out>, CallbackError>
     where
         Args: FunArgs,
@@ -2072,13 +2081,17 @@ impl Node {
         Ok(Fun::from_parts(cold, callable))
     }
 
-    /// Runs `body` with a [`CallbackScope`] whose closures can borrow local stack variables
-    /// for `'scope` (`100%` `#![forbid(unsafe_code)]`). On return or unwind, admission is
-    /// fenced and active calls drain before borrowed locals go out of scope; escaped BEAM
-    /// copies remain valid terms that raise `error:callback_closed` if called later.
+    /// Runs `body` on the calling thread with a [`CallbackScope`] whose closures can borrow
+    /// local stack variables for `'scope` (`100%` `#![forbid(unsafe_code)]`). On return or
+    /// unwind, admission is fenced and active calls drain before borrowed locals go out of
+    /// scope; escaped BEAM copies remain valid terms that raise `error:callback_closed`
+    /// if called later.
     ///
-    /// Each call runs on its own thread. A scoped fun runs one call at a time: a call
-    /// made while its previous call is still running raises `error:callback_busy`.
+    /// Each call runs on its own worker thread, admitted by a coordinator thread this
+    /// method spawns; the method returns only after that coordinator has joined, so
+    /// every admitted call has drained by then. A scoped fun runs one call at a time:
+    /// a call made while its previous call is still running raises
+    /// `error:callback_busy`.
     pub fn with_callback_scope<'scope, T>(
         &self,
         body: impl FnOnce(&CallbackScope<'scope>) -> T,
