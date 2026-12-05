@@ -3,7 +3,9 @@
 //! [`Encode`] ([`BeamEncode`]) writes Rust values directly into a monomorphic
 //! [`TermSink`] (`BifCtxSink`, `HeapMutSink`, or `DetachedTermSlab`). [`Decode`] ([`BeamDecode`]) reads values directly from
 //! a `'turn`-branded [`TurnDecoder`] with `FlatMapFieldCache` 1-slot inline
-//! caching and zero-copy `&'turn str` / `&'turn [u8]` binary borrows.
+//! caching, zero-copy `&'turn str` / `&'turn [u8]` borrows from directly
+//! borrowable binary backing, and scratch pinning (which allocates on first
+//! use) for inline and shifted binaries.
 //!
 //! Application code normally accesses this codec through `dreamvm`.
 

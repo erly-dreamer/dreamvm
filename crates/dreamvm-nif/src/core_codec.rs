@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Direct zero-AST `BeamEncode` and zero-allocation `BeamDecode<'turn>` over
-//! `dreamvm-core-word`, `dreamvm-core-heap`, and `dreamvm-core-bif`.
+//! Direct zero-AST `BeamEncode` over `dreamvm-core-word`, `dreamvm-core-heap`,
+//! and `dreamvm-core-bif`, with a matching `BeamDecode<'turn>`. Borrowed
+//! shapes (`&str`, `&[u8]`) are zero-copy only when the binary's backing is
+//! directly borrowable (an off-heap `RefcBin`); inline and shifted binaries
+//! are pinned into [`TurnByteScratch`], which allocates pages on first use.
+//! Decoding allocates only where the Rust output itself owns memory
+//! (`String`, `Vec`, `BigInt`, `OwnedTerm`).
 //!
 //! Unlike recipe-based intermediate staging, [`BeamEncode`] writes Rust values
 //! directly into a concrete monomorphic [`TermSink`]:
@@ -20,7 +25,9 @@
 //! - [`FlatMapFieldCache`] 1-slot keys-tuple field-offset inline caching
 //!   with automatic `HAMT` fallback for maps larger than 32 keys, and
 //! - zero-copy `&'turn [u8]` / `&'turn str` borrows from off-heap `RefcBin`
-//!   buffers paired with [`TurnByteScratch`] for inline `<= 64`-byte `HeapBin`s.
+//!   buffers, with [`TurnByteScratch`] pinning (allocating on first use) for
+//!   inline `<= 64`-byte `HeapBin`s, owned literal slices, and sub-binaries
+//!   shifted to a bit offset.
 
 use core::cell::{Cell, OnceCell, RefCell};
 use core::fmt;
@@ -178,7 +185,14 @@ impl fmt::Display for CoreDecodeError {
     }
 }
 
-impl std::error::Error for CoreDecodeError {}
+impl std::error::Error for CoreDecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Resource(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 impl From<ResourceError> for CoreDecodeError {
     fn from(err: ResourceError) -> Self {
@@ -238,8 +252,13 @@ impl CachedAtomKey {
     }
 
     /// Intern `self.name` into `atoms`, caching `(atoms.table_id(), atom_id)` in a
-    /// single tear-free 64-bit atomic word so repeat calls resolve in `O(1)` (`1`
-    /// comparison) without locking or slice materialization.
+    /// single tear-free 64-bit atomic word so repeat calls on the same table
+    /// resolve in `O(1)` (`1` comparison) without locking or slice
+    /// materialization. Bootstrap atoms (`ok`, `error`, `true`, `false`,
+    /// `undefined`) resolve directly without the cache, and a table whose id is
+    /// `0` or exceeds `u32` resolves through checked lookup without storing an
+    /// entry. `_vm_atom_domain` is currently ignored: cache identity is the
+    /// atom table id.
     ///
     /// # Errors
     ///
@@ -282,8 +301,13 @@ impl CachedAtomKey {
         Ok(id)
     }
 
-    /// Look up `self.name` in `atoms` **without interning** new atoms, hitting a
-    /// single 64-bit atomic load once populated for `atoms.table_id()`.
+    /// Look up `self.name` in `atoms` **without interning** new atoms.
+    /// Bootstrap atoms return their predefined ID before any table lookup;
+    /// otherwise the fast path is a single 64-bit atomic load that hits only
+    /// when the slot is populated for the requested `atoms.table_id()`.
+    /// Tables whose id is `0` or exceeds `u32` resolve through the table
+    /// without the cache. `_vm_atom_domain` is currently ignored: cache
+    /// identity is the atom table id.
     #[inline]
     #[must_use]
     pub fn lookup_existing(&self, atoms: &AtomTable, _vm_atom_domain: u32) -> Option<u32> {
@@ -494,7 +518,7 @@ impl<T> ScratchPages<T> {
     }
 
     #[inline]
-    fn next_slot(&self, first_slots: usize) -> Option<&OnceCell<T>> {
+    fn next_slot(&self, first_slots: usize) -> &OnceCell<T> {
         let idx = self.count.get();
         self.count.set(idx + 1);
         // Pages before page `k` hold `first_slots * (2^k - 1)` slots in total.
@@ -505,14 +529,22 @@ impl<T> ScratchPages<T> {
                 OriginAlloc::new(),
             )
         });
-        let page_cell = dir.get(page_idx)?;
-        let page = page_cell.get_or_init(|| {
-            let slots = first_slots << page_idx;
-            let mut vec = Vec::with_capacity_in(slots, OriginAlloc::new());
-            vec.resize_with(slots, OnceCell::new);
-            vec.into_boxed_slice()
-        });
+        // The page directory holds `SCRATCH_MAX_PAGES` geometrically growing
+        // pages: `first_slots * (2^SCRATCH_MAX_PAGES - 1)` slots in total, so
+        // the 64-byte small arena tops out near 512 GiB of pinned payload.
+        // Exhausting the directory panics in `TurnByteScratch::pin_inline`;
+        // a miss is a framework invariant breach, not an empty-byte condition.
+        let page = dir
+            .get(page_idx)
+            .expect("scratch page index within the page directory")
+            .get_or_init(|| {
+                let slots = first_slots << page_idx;
+                let mut vec = Vec::with_capacity_in(slots, OriginAlloc::new());
+                vec.resize_with(slots, OnceCell::new);
+                vec.into_boxed_slice()
+            });
         page.get(idx - first_slots * ((1usize << page_idx) - 1))
+            .expect("slot index within the page extent")
     }
 }
 
@@ -555,8 +587,11 @@ pub struct DecodeFailure {
     /// Exact returned BEAM term, preserved so callers can log, inspect, or
     /// fallback-decode without re-running a side-effecting BEAM function.
     pub raw_term: OwnedTerm,
-    /// Bounded field/index path from the root value to the failing element
+    /// Field/index path from the root value to the failing element
     /// (for example `".items[3].price"`, or `""` when the root value failed).
+    /// Decoders retain at most the 16 segments nearest the leaf, prefixing
+    /// `...` when outer segments were dropped; retained segment names are
+    /// spelled in full, so the formatted string carries no byte bound.
     pub path: String,
     /// Human-readable description of the leaf term that failed to decode
     /// (for example `"atom 'nil'"` or `"integer 42"`).
@@ -580,7 +615,8 @@ impl DecodeFailure {
         self.raw_term
     }
 
-    /// Bounded field/index path (`".items[3].price"`, or `""` at root).
+    /// Field/index path (`".items[3].price"`, or `""` at root). At most the 16
+    /// segments nearest the leaf are retained; `...` marks dropped outer segments.
     #[inline]
     #[must_use]
     pub fn path(&self) -> &str {
@@ -618,9 +654,9 @@ impl DecodeFailure {
 impl fmt::Display for DecodeFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.error {
-            CoreDecodeError::WrongType { expected, .. } => {
+            CoreDecodeError::WrongType { expected, actual } => {
                 let got = if self.observed.is_empty() {
-                    "unexpected term"
+                    actual
                 } else {
                     self.observed.as_str()
                 };
@@ -655,11 +691,13 @@ impl std::error::Error for DecodeFailure {
 }
 
 /// Append-only `'turn`-scoped byte scratch arena (`OriginAlloc<Binary>`) used
-/// when decoding inline `<= 64`-byte `HDR_HEAP_BIN` values into borrowed
-/// `&'turn [u8]` or `&'turn str` slices, plus zero-happy-path-cost error path tracking.
-///
-/// Off-heap `RefcBin` values (`> 64` bytes) bypass this arena completely and
-/// borrow directly from [`TurnRead::bins`] with zero copies and zero allocations.
+/// when decoding binary values into borrowed `&'turn [u8]` or `&'turn str`
+/// slices whose backing cannot be borrowed directly: inline `<= 64`-byte
+/// `HDR_HEAP_BIN`s, owned literal slices, and sub-binaries shifted to a bit
+/// offset. Off-heap `RefcBin` values bypass this arena and borrow directly
+/// from [`TurnRead::bins`] with zero copies and zero allocations. Pages
+/// allocate lazily on first non-empty pin, and error-path tracking adds zero
+/// happy-path cost.
 pub struct TurnByteScratch {
     small: ScratchPages<[u8; ON_HEAP_BIN_LIMIT]>,
     large: ScratchPages<Box<[u8], OriginAlloc<Binary>>>,
@@ -684,8 +722,10 @@ impl fmt::Debug for TurnByteScratch {
 }
 
 impl TurnByteScratch {
-    /// Create an empty, zero-allocation scratch arena. Pages allocate lazily
-    /// only if an inline `HeapBin` is decoded as a borrowed slice.
+    /// Create an empty scratch arena that allocates nothing until first use.
+    /// Pages allocate lazily, only when a borrowed decode pins bytes: an
+    /// inline `HeapBin` slice, an owned literal slice, or a sub-binary
+    /// shifted to a bit offset.
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
@@ -698,7 +738,9 @@ impl TurnByteScratch {
         }
     }
 
-    /// Pin an inline `<= 64`-byte buffer for the lifetime of `&self`.
+    /// Pin `bytes` for the lifetime of `&self`: an inline `<= 64`-byte buffer is
+    /// copied into the small page arena, while a larger slice is copied into the
+    /// large page arena (whose pages allocate on first use).
     pub fn pin_inline(&self, bytes: &[u8]) -> &[u8] {
         if bytes.is_empty() {
             return &[];
@@ -711,11 +753,9 @@ impl TurnByteScratch {
         if let Some(dst) = buf.get_mut(..len) {
             dst.copy_from_slice(bytes);
         }
-        let Some(slot) = self.small.next_slot(SCRATCH_SMALL_FIRST_SLOTS) else {
-            return &[];
-        };
+        let slot = self.small.next_slot(SCRATCH_SMALL_FIRST_SLOTS);
         let stored = slot.get_or_init(|| buf);
-        stored.get(..len).unwrap_or(&[])
+        &stored[..len]
     }
 
     fn pin_large(&self, bytes: &[u8]) -> &[u8] {
@@ -723,9 +763,7 @@ impl TurnByteScratch {
             Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
         vec.extend_from_slice(bytes);
         let boxed = vec.into_boxed_slice();
-        let Some(slot) = self.large.next_slot(SCRATCH_LARGE_FIRST_SLOTS) else {
-            return &[];
-        };
+        let slot = self.large.next_slot(SCRATCH_LARGE_FIRST_SLOTS);
         slot.get_or_init(|| boxed).as_ref()
     }
 }
@@ -784,6 +822,10 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
     }
 
     /// Attach VM-owned `Arc` handles so decoded [`OwnedTerm`] values retain full VM table context.
+    ///
+    /// The retained handles and the decoder's active views (the atom table given
+    /// to [`TurnDecoder::new`], and any [`TurnDecoder::with_node_table`] table)
+    /// must describe the same VM context; nothing here ties them together.
     #[inline(always)]
     #[must_use]
     pub const fn with_vm_arcs(
@@ -844,7 +886,9 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
         self.nodes.unwrap_or_else(|| fallback_node_table())
     }
 
-    /// Set a non-zero VM atom-table domain ID enabling single-load [`CachedAtomKey`] hits.
+    /// Record a VM atom-table domain ID that [`CachedAtomKey`] methods accept
+    /// alongside the atom table. The cache itself keys entries on
+    /// `atoms.table_id()`, so the value does not change hit behavior today.
     #[inline(always)]
     #[must_use]
     pub const fn with_vm_atom_domain(mut self, domain: u32) -> Self {
@@ -1115,6 +1159,18 @@ fn describe_word_kind<'a, 'turn>(
     if raw.as_port().is_some() {
         return "port";
     }
+    if (raw.0 & TAG_MASK) == TAG_BOXED
+        && let Some(&hdr) = read.space_slice(raw.0).get(raw.ptr_index())
+    {
+        match hdr.0 & HDR_SUBTAG_MASK {
+            HDR_FLATMAP | HDR_HAMT_NODE => return "map",
+            HDR_LOCAL_REF | HDR_COLD_HANDLE => return "reference",
+            HDR_EXTERNAL_ID => return "external identity",
+            HDR_CLOSURE => return "fun",
+            HDR_NATIVE_REC => return "record",
+            _ => {}
+        }
+    }
     if read.as_float(word).is_some() {
         return "float";
     }
@@ -1217,7 +1273,9 @@ pub trait TermSink {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreEncodeError::AtomTooLong`] if `name` exceeds 255 characters.
+    /// Returns [`CoreEncodeError::AtomTooLong`] if `name` exceeds 255 characters,
+    /// or [`CoreEncodeError::SystemLimit`] if the checked interning fails for any
+    /// other reason (such as atom-table overflow).
     #[inline]
     fn intern_atom_str(&mut self, name: &str) -> Result<RawWord, CoreEncodeError> {
         intern_atom_checked(self.atoms(), name).map_err(|e| match e {
@@ -1323,6 +1381,10 @@ pub trait TermSink {
 
     /// Encode a bit-level BEAM bitstring (`bits_in_last_byte` in `1..=8`, or `0` when `bytes` is empty).
     ///
+    /// The default implementation writes only whole-byte payloads; a partial
+    /// final byte reports [`CoreEncodeError::InlineCapacityExceeded`], and a sink
+    /// that can hold bitstrings overrides this.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreEncodeError::SystemLimit`] if `bits_in_last_byte` is outside
@@ -1348,6 +1410,10 @@ pub trait TermSink {
 
     /// Encode an external `fun M:F/A` reference (`CLOSURE_FLAG_EXT_FUN`).
     ///
+    /// The default implementation does not support export funs and always
+    /// returns [`CoreEncodeError::InlineCapacityExceeded`]; a sink that can hold
+    /// them overrides this.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
@@ -1361,6 +1427,10 @@ pub trait TermSink {
     }
 
     /// Encode a wire `NEW_FUN_EXT` closure (`CLOSURE_FLAG_WIRE_FUN` / `CLOSURE_FLAG_NATIVE_FUN`).
+    ///
+    /// The default implementation does not support wire funs and always returns
+    /// [`CoreEncodeError::InlineCapacityExceeded`]; a sink that can hold
+    /// closures overrides this.
     ///
     /// # Errors
     ///
@@ -1382,6 +1452,11 @@ pub trait TermSink {
 
     /// Encode an OTP 29 native record (`HDR_NATIVE_REC`) whose `field_atoms[i]`
     /// names `vals[i]`.
+    ///
+    /// The default implementation does not support native records: it validates
+    /// the length contract and then returns
+    /// [`CoreEncodeError::InlineCapacityExceeded`]; a sink that can hold them
+    /// overrides this.
     ///
     /// # Errors
     ///
@@ -1660,7 +1735,8 @@ impl<'a, 'h> HeapMutSink<'a, 'h> {
         self
     }
 
-    /// Set the VM atom-table domain ID (`0` when unset).
+    /// Record a VM atom-table domain ID passed to [`CachedAtomKey`] calls
+    /// (`0` when unset). The cache itself keys entries on the atom table id.
     #[inline(always)]
     #[must_use]
     pub fn with_vm_atom_domain(mut self, domain: u32) -> Self {
@@ -2190,6 +2266,15 @@ pub type BifEnv<'ctx, 'call, 'vm> = CoreBifEnv<'ctx, 'call, 'vm>;
 
 /// Encode `value` directly into a live [`BifCtx<'call>`] young heap.
 ///
+/// The sink carries no cold resource table and no node identity. Without
+/// [`BifCtxSink::with_local_node`], local identities encode against
+/// `"nonode@nohost"`; without [`BifCtxSink::with_node_table`], remote
+/// identities intern their own node and creation in a process-wide fallback
+/// node table. When the caller needs the VM's tables, attach them through
+/// [`BifCtxSink::with_shared_cold_table`], [`BifCtxSink::with_node_table`],
+/// and [`BifCtxSink::with_local_node`], or use the environment-aware
+/// [`BifEnvDecode::encode`], which attaches them from a [`CoreBifEnv`].
+///
 /// # Errors
 ///
 /// Returns [`CoreEncodeError`] if encoding `value` fails.
@@ -2230,6 +2315,15 @@ pub trait BifEnvDecode<'call> {
         T: BeamEncode;
 }
 
+/// The `(local node atom, creation)` registered on `atoms`' node table, when present.
+fn env_local_node_info(atoms: &AtomTable) -> Option<(Atom, u32)> {
+    atoms.node_table()?.local().and_then(|(name, creation)| {
+        Atom::from_utf8(name.as_bytes())
+            .ok()
+            .map(|atom| (atom, creation))
+    })
+}
+
 impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
     fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
     where
@@ -2237,13 +2331,7 @@ impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
     {
         let read = self.turn_read();
         let scratch = TurnByteScratch::new();
-        let local_info = self
-            .atoms
-            .node_table()
-            .and_then(|nodes| nodes.local())
-            .and_then(|(name, creation)| {
-                Atom::from_utf8(name.as_bytes()).ok().map(|a| (a, creation))
-            });
+        let local_info = env_local_node_info(self.atoms);
         let mut decoder =
             TurnDecoder::new(&read, self.atoms, &scratch).with_shared_cold_table(self.resources);
         if let Some(nodes) = self.atoms.node_table() {
@@ -2259,13 +2347,7 @@ impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
     where
         T: BeamEncode,
     {
-        let local_info = self
-            .atoms
-            .node_table()
-            .and_then(|nodes| nodes.local())
-            .and_then(|(name, creation)| {
-                Atom::from_utf8(name.as_bytes()).ok().map(|a| (a, creation))
-            });
+        let local_info = env_local_node_info(self.atoms);
         let mut sink = BifCtxSink::new(self.ctx, self.atoms).with_shared_cold_table(self.resources);
         if let Some(nodes) = self.atoms.node_table() {
             sink = sink.with_node_table(nodes);
@@ -2278,8 +2360,11 @@ impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
 }
 
 /// Relocate a fresh single-space `RegionOwner` (`SPACE_YOUNG`) in place into a
-/// self-contained `SPACE_DETACHED` [`DetachedTermSlab`] without re-walking or
-/// copying heap words.
+/// self-contained `SPACE_DETACHED` [`DetachedTermSlab`]. The young words move
+/// into the slab unchanged, and one linear pass over the initialized prefix
+/// rewrites each internal `SPACE_YOUNG` pointer in place; no per-term graph
+/// walk from the root and no word copying happen. An immediate root is stored
+/// as-is.
 ///
 /// # Errors
 ///
@@ -2315,11 +2400,13 @@ pub fn owner_into_detached_slab(
 }
 
 /// Copy a `SPACE_DETACHED` [`DetachedTermSlab`] into a target [`HeapMut`] (`SPACE_YOUNG`
-/// or `OverflowScratch`) in a single linear pass, supporting all OTP 29 boxed layouts.
+/// or `OverflowScratch`), supporting all OTP 29 boxed layouts.
 ///
-/// Every word is placed and checked before anything is published, so an error
-/// leaves `dst`'s allocation top, overflow, binaries, byte accounting and cold
-/// custody unchanged.
+/// The slab words are bulk-copied, one object walk relocates every internal
+/// pointer, and the collected refc-binary headers are then resolved and
+/// patched. Every word is placed and checked before anything is published, so
+/// an error leaves `dst`'s allocation top, overflow, binaries, byte accounting
+/// and cold custody unchanged.
 ///
 /// # Errors
 ///
@@ -2545,8 +2632,12 @@ pub trait BeamEncode {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError>;
 }
 
-/// Direct zero-allocation decoder reading a Rust value from a `'a`-borrowed,
-/// `'turn`-branded [`TurnDecoder`].
+/// Direct decoder reading a Rust value from a `'a`-borrowed, `'turn`-branded
+/// [`TurnDecoder`]. Borrowed shapes (`&'a str`, `&'a [u8]`) are zero-copy when
+/// the binary's backing is directly borrowable (an off-heap `RefcBin`);
+/// inline and shifted binaries pin bytes into [`TurnByteScratch`], which
+/// allocates pages on first use. Implementations whose Rust output owns
+/// memory (`String`, `Vec<T>`, `BigInt`, `OwnedTerm`) allocate that output.
 pub trait BeamDecode<'a>: Sized {
     /// Decode `Self` from `word` inside `dec`.
     ///
@@ -2661,7 +2752,7 @@ fn decode_i128_any<'a, 'turn>(
     }
     let Some(view) = read_bigint_view(dec.read, word) else {
         return Err(CoreDecodeError::WrongType {
-            expected: "integer",
+            expected: "i128",
             actual: describe_word_kind(dec.read, word),
         });
     };
@@ -2697,7 +2788,7 @@ fn decode_u128_any<'a, 'turn>(
     }
     let Some(view) = read_bigint_view(dec.read, word) else {
         return Err(CoreDecodeError::WrongType {
-            expected: "integer",
+            expected: "u128",
             actual: describe_word_kind(dec.read, word),
         });
     };
@@ -2942,7 +3033,7 @@ impl<'a> BeamDecode<'a> for &'a str {
 impl BeamEncode for String {
     #[inline]
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
-        sink.write_binary(self.as_bytes())
+        self.as_str().encode_beam(sink)
     }
 }
 

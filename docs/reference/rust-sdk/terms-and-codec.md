@@ -48,7 +48,7 @@ enums, and request protocols, start with
 | `String`, `&str` (`Decode`) | UTF-8 binary |
 | `Bytes`, `&[u8]` (`Decode`) | whole-byte binary |
 | `Vec<T>` | proper list (improper tails fail decode; `Vec<u8>` requires `#[term(byte_list)]`) |
-| `()` | empty tuple `{}` (distinct from `:nil` and `:ok`) |
+| `()` | encodes as empty tuple `{}`; `Decode` accepts `{}` or the atom `:ok` (distinct from `:nil`) |
 | `(A, ...)` | tuple (`Encode` and `Decode` arities `1..=16`) |
 | `Option<T>` (standalone) | `T` or the atom `nil` (`Some(vec![])` remains `[]`, distinct from `nil`) |
 | `HashMap<K, V, S>`, `BTreeMap<K, V>` | map (`Encode` and `Decode`) |

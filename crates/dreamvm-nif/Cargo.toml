@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
-description = "Typed owned value codec for the native boundary"
+description = "Typed owned and turn-borrowed value codec for the native BEAM boundary"
 
 [features]
 default = ["derive"]
