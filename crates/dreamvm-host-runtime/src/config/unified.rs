@@ -4632,7 +4632,9 @@ pub fn load_and_resolve_unified(
 /// Discovered project layout in an existing directory for `dreamvm init`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedProjectLayout {
-    /// Discovered project/application name.
+    /// Discovered project/application name. Falls back to the directory name
+    /// (with `-` replaced by `_`) when the manifest is unreadable or carries no
+    /// extractable package name.
     pub name: String,
     /// Recommended `[project] runtime`.
     pub runtime: ProjectRuntime,
@@ -4665,6 +4667,10 @@ fn extract_toml_package_name(src: &str, section: Option<&str>) -> Option<String>
 
 /// Auto-detect Mix (`mix.exs`), Gleam (`gleam.toml`), rebar3 (`rebar.config`), and Cargo
 /// (`./Cargo.toml`, `./native/Cargo.toml`) manifests in `project_root`.
+///
+/// When several BEAM manifests are present, the first match in `mix.exs` >
+/// `gleam.toml` > `rebar.config` order wins; the root `Cargo.toml` is only
+/// consulted when no BEAM manifest exists.
 #[must_use]
 pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
     let fallback_name = project_root
