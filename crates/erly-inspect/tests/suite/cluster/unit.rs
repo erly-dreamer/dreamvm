@@ -678,18 +678,15 @@ fn which_applications_charlist_description() {
 
 #[test]
 fn which_applications_accepts_unicode_codepoints_above_latin1() {
-    // After delegating cluster::app to erly-app-runtime's decoder
-    // (cluster-consolidation chunk 1), charlists may carry any valid
-    // Unicode codepoint, not just Latin-1 (bytes 0-255). The previous
-    // local decoder restricted charlist elements to that byte range,
-    // which was a latent bug -- Erlang `string() :: [char()]` permits
-    // any codepoint. This test pins the upgraded behaviour so the next
-    // refactor cannot silently regress it.
+    // Erlang `string() :: [char()]` permits any valid Unicode codepoint,
+    // so a description charlist may carry codepoints above Latin-1
+    // (bytes 0-255) as well as Latin-1 bytes. This test pins that the
+    // decoder accepts a non-Latin-1 codepoint rather than restricting
+    // charlist elements to a byte range.
     let mut rpc = test_rpc();
     let (_, _, parser) =
         erly_inspect::cluster::app::which_applications(&mut rpc).expect("which_apps");
     // Charlist with one codepoint above Latin-1: U+4E2D '中'.
-    // (The previous local decoder rejected any element > 0xFF.)
     let desc_chars = vec![
         Term::SmallInteger(b't'),
         Term::SmallInteger(b'e'),
@@ -757,10 +754,15 @@ fn supervision_tree_parses_children() {
     let reply = make_list(vec![child]);
     let result = parser.parse(reply).expect("parse supervision_tree");
     assert_eq!(result.children.len(), 1);
+    assert_eq!(result.children[0].id, int(1), "child id must round-trip");
     assert_eq!(result.children[0].state, ChildState::Running(pid));
     assert_eq!(result.children[0].kind, ChildKind::Worker);
     match &result.children[0].modules {
-        ChildModules::Static(mods) => assert_eq!(mods.len(), 1),
+        ChildModules::Static(mods) => assert_eq!(
+            mods.as_slice(),
+            &[Atom::known("some_module")],
+            "the module list must round-trip"
+        ),
         ChildModules::Dynamic => panic!("expected static modules, got Dynamic"),
     }
 }
@@ -788,23 +790,27 @@ fn supervision_tree_child_restarting() {
     );
 }
 
-/// `supervisor:which_children/1` against a `simple_one_for_one` supervisor
-/// returns the atom `dynamic` for the 4th tuple element (`supervisor.erl`
-/// type `modules() :: [module()] | 'dynamic'`). The parser must preserve
-/// the distinction between `ChildModules::Dynamic` and
-/// `ChildModules::Static(vec![])`: the former signals "modules determined
-/// at runtime," the latter "explicitly empty module list." Collapsing
-/// both to an empty Vec drops a semantically distinct state that
-/// hot-code-reload safety analysis depends on.
+/// `supervisor:which_children/1` reports each child's `modules()` value
+/// from its child spec (`supervisor.erl`
+/// `modules() :: [module()] | 'dynamic'`), independent of the supervisor
+/// strategy. The parser must preserve the distinction between
+/// `ChildModules::Dynamic` and `ChildModules::Static(vec![])`: the
+/// former signals "modules determined at runtime," the latter
+/// "explicitly empty module list." Collapsing both to an empty Vec drops
+/// a semantically distinct state that hot-code-reload safety analysis
+/// depends on.
 #[test]
 fn supervision_tree_simple_one_for_one_dynamic_modules() {
     use erly_inspect::cluster::app::ChildModules;
     let mut rpc = test_rpc();
     let root = SupervisorRef::Name(Atom::known("simple_sup"));
     let (_, _, parser) =
-        erly_inspect::cluster::app::supervision_tree(&mut rpc, root).expect("sup_tree");
+        erly_inspect::cluster::app::supervision_tree(&mut rpc, root.clone()).expect("sup_tree");
     let pid = test_pid();
-    // simple_one_for_one shape: Modules = 'dynamic'.
+    // Selected module-spec value: the 'dynamic' variant. The id is a
+    // synthetic term; real `simple_one_for_one` supervisors report the
+    // child id as `undefined` (supervisor.erl `which_children/1` simple
+    // path), which this fixture does not need to model.
     let child = tuple4(
         Term::Atom(Atom::known("worker_id")),
         Term::Pid(pid),
@@ -817,12 +823,35 @@ fn supervision_tree_simple_one_for_one_dynamic_modules() {
     assert_eq!(result.children[0].modules, ChildModules::Dynamic);
     // Static-empty must NOT match Dynamic: pin the discrimination.
     assert_ne!(result.children[0].modules, ChildModules::Static(Vec::new()));
+
+    // Control: an actually empty module list on the wire parses to the
+    // static-empty variant, not to Dynamic.
+    let static_empty = tuple4(
+        Term::Atom(Atom::known("empty_modules_id")),
+        Term::Pid(test_pid()),
+        Term::Atom(Atom::known("worker")),
+        Term::Nil,
+    );
+    let (_, _, parser) =
+        erly_inspect::cluster::app::supervision_tree(&mut rpc, root.clone()).expect("sup_tree");
+    let reply = make_list(vec![static_empty]);
+    let result = parser.parse(reply).expect("parse static-empty modules");
+    assert_eq!(
+        result.children[0].modules,
+        ChildModules::Static(Vec::new()),
+        "an empty module list must parse to Static(vec![])"
+    );
+    assert_ne!(result.children[0].modules, ChildModules::Dynamic);
 }
 
 /// All three `Child` field shapes from `supervisor:which_children/1` must
 /// decode to the correct `ChildState` variant. A single reply carrying
 /// one child per shape exercises the full tri-state: `Running(Pid)`,
-/// `Restarting`, and `Undefined` (supervisor.erl `child()` type line 343).
+/// `Restarting`, and `Undefined` (the `which_children/1` result shape
+/// `{Id, Pid | restarting | undefined, Type, Modules}`,
+/// `lib/stdlib/src/supervisor.erl`; the `child()` record itself only
+/// carries pid-or-undefined, the `restarting` sentinel is added by the
+/// result contract).
 #[test]
 fn supervision_tree_child_pid_state_all_three_shapes() {
     use erly_inspect::cluster::app::ChildModules;
@@ -875,13 +904,17 @@ fn supervision_tree_child_bad_type_returns_error() {
     );
     let reply = make_list(vec![child]);
     let err = parser.parse(reply).expect_err("bad child type should fail");
-    assert!(matches!(
-        err,
-        ReplyParseError::UnexpectedShape {
-            context: "which_children type",
-            ..
+    match err {
+        ReplyParseError::UnexpectedShape { context, got } => {
+            assert_eq!(context, "which_children type");
+            assert_eq!(
+                got,
+                TermDescription::Atom("not_a_type".to_owned()),
+                "the rejected type atom must be described"
+            );
         }
-    ));
+        other => panic!("expected UnexpectedShape for bad child type, got {other:?}"),
+    }
 }
 
 #[test]
@@ -933,23 +966,28 @@ fn count_children_missing_counter_names_the_field() {
         parser
     };
 
-    // workers key is absent -- must fail naming the missing counter.
-    let reply = make_list(vec![
-        tuple2(Term::Atom(Atom::known("specs")), int(4)),
-        tuple2(Term::Atom(Atom::known("active")), int(3)),
-        tuple2(Term::Atom(Atom::known("supervisors")), int(1)),
-    ]);
-    let err = make_parser(&mut rpc)
-        .parse(reply)
-        .expect_err("missing workers counter should fail");
-    assert_eq!(
-        err,
-        ReplyParseError::MissingField {
-            context: "count_children reply",
-            field: "workers",
-        },
-        "the missing counter must be named"
-    );
+    // Each single omission keeps the other three counters present, so the
+    // reply fails naming exactly the missing counter.
+    let counters = ["specs", "active", "supervisors", "workers"];
+    for omitted in counters {
+        let kept: Vec<_> = counters
+            .iter()
+            .filter(|name| **name != omitted)
+            .map(|name| tuple2(Term::Atom(Atom::known(name)), int(1)))
+            .collect();
+        let reply = make_list(kept);
+        let err = make_parser(&mut rpc)
+            .parse(reply)
+            .expect_err("a missing counter should fail");
+        assert_eq!(
+            err,
+            ReplyParseError::MissingField {
+                context: "count_children reply",
+                field: omitted,
+            },
+            "the missing counter must be named"
+        );
+    }
 
     // Multiple absent counters: the first missing one in check order
     // (specs, active, supervisors, workers) is named.
@@ -1076,9 +1114,11 @@ fn application_master_parser_classifies_badrpc() {
 fn application_master_child_parses_root_pid() {
     let mut rpc = test_rpc();
     let master = test_pid();
+    // A root pid distinct from the master, so the assertion below proves
+    // the reply's pid was decoded rather than echoed from the request.
+    let root = Pid::new(Atom::known("erly@host"), 1, 0, 2);
     let (_, _, parser) =
         erly_inspect::cluster::app::application_master_child(&mut rpc, master).expect("get_child");
-    let root = test_pid();
     // Reply shape: {RootSupervisorPid, AppCallbackModule}
     let reply = tuple2(Term::Pid(root.clone()), Term::Atom(Atom::known("app_mod")));
     let result = parser.parse(reply).expect("parse get_child root pid");
@@ -1714,6 +1754,24 @@ fn system_info_parses_string_value() {
 }
 
 #[test]
+fn system_info_parses_charlist_value() {
+    // The shape real OTP emits: `erlang:system_info(otp_release)` returns a
+    // character list (`erts/emulator/beam/erl_bif_info.c` builds the stock
+    // release as a string). Pinned OTP encodes it as ETF `STRING_EXT`
+    // (tag 107; `term_to_binary("29")` yields `[131,107,0,2,50,57]`), which
+    // the Rust decoder represents as a list of small integers
+    // (`erly-etf`'s `Term::List`). The binary carrier above stays as
+    // accepted compatibility coverage.
+    let mut rpc = test_rpc();
+    let (_, _, parser) =
+        erly_inspect::cluster::system::system_info(&mut rpc, SystemInfoKey::OtpRelease)
+            .expect("system_info");
+    let reply = make_list("29".bytes().map(Term::SmallInteger).collect());
+    let result = parser.parse(reply).expect("parse otp_release charlist");
+    assert_eq!(result, SystemInfoValue::String("29".to_owned()));
+}
+
+#[test]
 fn system_info_parses_integer_value() {
     let mut rpc = test_rpc();
     let (_, _, parser) =
@@ -1831,7 +1889,10 @@ fn statistics_io_parses_nested_tuples() {
 }
 
 #[test]
-fn decoded_system_info_value_description_retains_wire_shape() {
+fn decoded_system_info_value_description_matches_decoded_value() {
+    // Descriptions characterize the decoded value, not the raw wire carrier
+    // it arrived in: a string value describes as a list regardless of
+    // whether the wire carried a charlist or a binary.
     assert_eq!(
         describe_system_info_value(&SystemInfoValue::Boolean(false)),
         TermDescription::Atom("false".to_owned())
@@ -2030,7 +2091,7 @@ fn nodes_connected_reuses_nodes_parser() {
 fn nodes_rejects_invalid_node_name() {
     let mut rpc = test_rpc();
     let (_, _, parser) = erly_inspect::cluster::system::nodes(&mut rpc).expect("nodes");
-    // Atom "noat" doesn't contain "@" so it's not a valid node name.
+    // Atom "not_a_nodename" doesn't contain "@" so it's not a valid node name.
     let reply = make_list(vec![Term::Atom(Atom::known("not_a_nodename"))]);
     let err = parser.parse(reply).expect_err("bad node name should fail");
     assert!(matches!(
