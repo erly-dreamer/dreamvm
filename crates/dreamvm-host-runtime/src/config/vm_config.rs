@@ -296,8 +296,14 @@ pub struct NativeConfig {
 /// convention (`relx` calls it "overlay variables"). The `{}` braces are
 /// required; bare `$VAR` is NOT substituted (ambiguous in hostnames).
 pub fn substitute_env_vars(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    substitute_env_vars_with(s, |var_name| std::env::var(var_name).ok())
+}
+
+/// [`substitute_env_vars`] over a caller-supplied lookup, so tests can control
+/// the expansion source instead of the ambient process environment.
+fn substitute_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
     while let Some(dollar) = rest.find("${") {
         // Emit everything before `${` verbatim (UTF-8 safe: `find` operates on
         // char boundaries, and `${` is pure ASCII so the slice is valid).
@@ -305,10 +311,10 @@ pub fn substitute_env_vars(s: &str) -> String {
         let after_open = &rest[dollar + 2..]; // skip `${`
         if let Some(close) = after_open.find('}') {
             let var_name = &after_open[..close];
-            match std::env::var(var_name) {
-                Ok(val) => out.push_str(&val),
+            match lookup(var_name) {
+                Some(val) => out.push_str(&val),
                 // Unknown var: preserve the literal `${VAR}`.
-                Err(_) => {
+                None => {
                     out.push_str("${");
                     out.push_str(var_name);
                     out.push('}');
@@ -966,7 +972,7 @@ pub struct DistConfig {
     /// carries the cert/key/CA PEM paths and verify posture as plain data; the
     /// daemon's distribution bring-up builds the TLS transport from it.
     pub tls: Option<DistTlsParams>,
-    /// The EPMD daemon address (`[node] epmd = "host:port"`; `--epmd-address`).
+    /// The EPMD daemon address (`[node] epmd = "ip:port"`; `--epmd-address`).
     /// `None` (the default) selects the standard `127.0.0.1:4369`, matching
     /// OTP's `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` defaults. A non-default value
     /// lets a node register with a private EPMD on an ephemeral port, which
@@ -1841,8 +1847,8 @@ pub(crate) struct DistTable {
     /// `mutual` when the cert/key/CA are present.
     pub tls_verify: Option<String>,
     /// `epmd = "127.0.0.1:4369"`, the EPMD daemon address. A bare `"host"`
-    /// (no `:port`) is rejected at parse time; supply `host:port`. Absent
-    /// selects the standard `127.0.0.1:4369`.
+    /// (no `:port`) is rejected at parse time; supply an `ip:port` socket
+    /// address. Absent selects the standard `127.0.0.1:4369`.
     pub epmd: Option<String>,
     /// `epmd_mode = "auto" | "embedded" | "external"`, whether to embed the
     /// in-process EPMD daemon. Absent selects `auto`. An unrecognised value is
@@ -1876,7 +1882,7 @@ pub enum ConfigError {
     #[error("dreamvm.toml [crashdump]: format must be \"text\", \"cbor\", or \"both\", got {0:?}")]
     BadCrashdumpFormat(String),
     /// `[observability] health_bind` did not parse as a socket address.
-    #[error("dreamvm.toml [observability]: health_bind must be a \"host:port\" address, got {0:?}")]
+    #[error("dreamvm.toml [observability]: health_bind must be an \"ip:port\" address, got {0:?}")]
     BadHealthAddress(String),
     /// `[vm] schedulers` was outside DREAM's supported range.
     #[error("dreamvm.toml [vm]: schedulers must be between 1 and 1024, got {0}")]
@@ -1918,8 +1924,8 @@ pub enum ConfigError {
     /// `[node.tls] verify` was neither `mutual` nor `server`.
     #[error("tls verify must be \"mutual\" or \"server\", got {0:?}")]
     BadTlsVerify(String),
-    /// EPMD address did not parse as a `host:port` socket address.
-    #[error("epmd must be a \"host:port\" address, got {0:?}")]
+    /// EPMD address did not parse as an `ip:port` socket address.
+    #[error("epmd must be an \"ip:port\" address, got {0:?}")]
     BadEpmdAddress(String),
     /// `epmd_mode` was not one of the recognised variants.
     #[error(
@@ -2041,7 +2047,7 @@ impl DreamToml {
             }
             _ => return Err(ConfigError::IncompleteTls),
         }
-        // Validate the EPMD address shape eagerly so a typo'd `host:port` is a
+        // Validate the EPMD address shape eagerly so a typo'd socket address is a
         // parse-time error, not a surprise fall-back to the default at boot.
         if let Some(epmd) = &parsed.dist.epmd
             && parse_epmd_address(epmd).is_none()
@@ -2101,7 +2107,7 @@ fn is_log_format(value: &str) -> bool {
 }
 
 /// Parse a `[dist] epmd` string into a [`SocketAddr`]. Returns `None` for a
-/// value that is not a `host:port` address (the caller maps that to
+/// value that is not an `ip:port` socket address (the caller maps that to
 /// [`ConfigError::BadEpmdAddress`]).
 fn parse_epmd_address(s: &str) -> Option<SocketAddr> {
     s.parse().ok()
@@ -2168,7 +2174,7 @@ pub struct EnvOverrides {
     /// OTP reads these to locate the EPMD daemon. `ERL_EPMD_ADDRESS` sets the
     /// single raw IPv4 or IPv6 address (default `127.0.0.1`);
     /// `ERL_EPMD_PORT` sets the port independently (default 4369). When present,
-    /// the resolved `host:port` overrides `dreamvm.toml [node] epmd` at the
+    /// the resolved `ip:port` overrides `dreamvm.toml [node] epmd` at the
     /// environment rung.
     pub epmd_address: Option<String>,
     /// `ERL_DIST_PORT` -> bypass EPMD and use this port for distribution.
@@ -2194,7 +2200,8 @@ pub struct EnvOverrides {
     pub heart_command: Option<String>,
     /// `DREAMVM_HEALTH_BIND` -> health probe bind address.
     ///
-    /// A `host:port` string. When set, the health probe listener is enabled
+    /// An `ip:port` socket address, parsed as a numeric `SocketAddr` (no DNS
+    /// lookup). When set, the health probe listener is enabled
     /// on the specified address (implies `enabled = true`). Takes precedence
     /// over `dreamvm.toml [observability] health_bind` at the environment rung.
     ///
@@ -2308,7 +2315,7 @@ impl EnvOverrides {
     /// `ERL_EPMD_PORT` does not parse as the expected integer type;
     /// `ERL_EPMD_ADDRESS` is not a single raw IPv4 or IPv6 address;
     /// `RELEASE_DISTRIBUTION` is not `name`, `sname`, or `none`;
-    /// `DREAMVM_HEALTH_BIND` does not parse as a `host:port` socket address;
+    /// `DREAMVM_HEALTH_BIND` does not parse as an `ip:port` socket address;
     /// or `DREAMVM_COOKIE_MODE` /
     /// `DREAMVM_EPMD_MODE` does not match a recognized mode name.
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -2361,7 +2368,7 @@ impl EnvOverrides {
 
         let epmd_address = if let Some(raw) = env_text(&get, "DREAMVM_EPMD_ADDRESS")? {
             raw.parse::<SocketAddr>()
-                .map_err(|_| bad_env("DREAMVM_EPMD_ADDRESS", &raw, "a host:port socket address"))?;
+                .map_err(|_| bad_env("DREAMVM_EPMD_ADDRESS", &raw, "an ip:port socket address"))?;
             Some(raw)
         } else {
             let epmd_host = env_text(&get, "ERL_EPMD_ADDRESS")?;
@@ -2414,7 +2421,7 @@ impl EnvOverrides {
             return Err(bad_env(
                 "DREAMVM_HEALTH_BIND",
                 value,
-                "a host:port socket address",
+                "an ip:port socket address",
             ));
         }
 
@@ -2561,7 +2568,7 @@ pub struct CliOverrides {
     pub cookie: Option<String>,
     /// `--log-level` -> primary log level.
     pub log_level: Option<String>,
-    /// `--epmd-address`, the EPMD daemon `host:port`. Highest precedence;
+    /// `--epmd-address`, the EPMD daemon `ip:port`. Highest precedence;
     /// beats the `dreamvm.toml [node] epmd`. A bad value is dropped at resolve
     /// time (the file value, then the default, then takes over); the CLI
     /// layer surfaces the parse error before it reaches here.
@@ -2581,7 +2588,7 @@ pub struct CliOverrides {
     /// a typed field so the code-loading gate can consult it without re-parsing
     /// `init_args` strings at dispatch time.
     pub boot_mode: Option<BootMode>,
-    /// `--healthz-addr <host:port>` -> health probe bind address. Highest
+    /// `--healthz-addr <ip:port>` -> health probe bind address. Highest
     /// precedence for the health probe (beats `DREAMVM_HEALTH_BIND` and
     /// `dreamvm.toml [observability] health_bind`). `None` means the flag was absent.
     /// When set, the health probe is implicitly enabled.
@@ -3218,36 +3225,33 @@ mod tests {
 
     #[test]
     fn substitute_env_vars_replaces_known_var() {
-        // Use HOME which is guaranteed to be set in the test environment.
-        // The test asserts that the result is NOT the literal `${HOME}` (i.e.
-        // substitution happened) without knowing the exact value.
-        let raw = "prefix-${HOME}-suffix";
-        let result = substitute_env_vars(raw);
-        // If HOME is set, the substitution happened and the result has no `${`.
-        if std::env::var("HOME").is_ok() {
-            assert!(
-                !result.contains("${HOME}"),
-                "HOME should have been substituted"
-            );
-            assert!(result.starts_with("prefix-"));
-            assert!(result.ends_with("-suffix"));
+        // HOME is exported in every normal test environment; a stripped
+        // environment only changes which branch asserts, never skips it.
+        let result = substitute_env_vars("prefix-${HOME}-suffix");
+        match std::env::var("HOME") {
+            Ok(home) => assert_eq!(result, format!("prefix-{home}-suffix")),
+            Err(_) => assert_eq!(result, "prefix-${HOME}-suffix"),
         }
     }
 
     #[test]
     fn substitute_env_vars_known_var_produces_correct_value() {
-        // Use PATH (always set) and verify the substituted value matches.
-        if let Ok(path_val) = std::env::var("PATH") {
-            let result = substitute_env_vars("before-${PATH}-after");
-            let expected = format!("before-{path_val}-after");
-            assert_eq!(result, expected);
+        // PATH is exported in every normal test environment; a stripped
+        // environment only changes which branch asserts, never skips it.
+        let result = substitute_env_vars("before-${PATH}-after");
+        match std::env::var("PATH") {
+            Ok(path_val) => assert_eq!(result, format!("before-{path_val}-after")),
+            Err(_) => assert_eq!(result, "before-${PATH}-after"),
         }
     }
 
     #[test]
     fn substitute_env_vars_unknown_var_stays_literal() {
-        // An unset var must remain as the literal ${VAR}, never empty.
-        let result = substitute_env_vars("myapp-${_DREAM_DEFINITELY_NOT_SET_XYZ}@host");
+        // An unset var must remain as the literal ${VAR}, never empty. The
+        // controlled lookup pins the unset-ness instead of assuming the
+        // ambient environment omits the name.
+        let result =
+            substitute_env_vars_with("myapp-${_DREAM_DEFINITELY_NOT_SET_XYZ}@host", |_| None);
         assert_eq!(result, "myapp-${_DREAM_DEFINITELY_NOT_SET_XYZ}@host");
     }
 
@@ -3258,8 +3262,9 @@ mod tests {
 
     #[test]
     fn substitute_env_vars_multiple_unknown_refs() {
-        // When multiple unknown vars appear, all stay literal.
-        let result = substitute_env_vars("${_UNSET_A}@${_UNSET_B}");
+        // When multiple unknown vars appear, all stay literal; the controlled
+        // lookup pins both names as unset.
+        let result = substitute_env_vars_with("${_UNSET_A}@${_UNSET_B}", |_| None);
         assert_eq!(result, "${_UNSET_A}@${_UNSET_B}");
     }
 
@@ -3315,7 +3320,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_otp_faithful() {
+    fn vm_defaults_pin_the_builtin_fields() {
         let cfg = VmConfig::default();
         assert_eq!(cfg.node, None);
         assert_eq!(cfg.cookie, None);
@@ -3420,10 +3425,18 @@ mod tests {
         let parsed = DreamToml::parse(toml).expect("parses");
         assert_eq!(parsed.node.as_deref(), Some("dream@host"));
         assert_eq!(parsed.cookie.as_deref(), Some("s3cret"));
-        assert_eq!(parsed.code.paths.len(), 2);
+        assert_eq!(
+            parsed.code.paths,
+            ["lib/foo/ebin", "lib/bar/ebin"].map(PathBuf::from),
+            "code paths parse in order"
+        );
         assert_eq!(parsed.logging.level.as_deref(), Some("debug"));
         assert_eq!(parsed.logging.ring_capacity, Some(4096));
         assert_eq!(parsed.crashdump.enabled, Some(false));
+        assert_eq!(
+            parsed.crashdump.path,
+            Some(PathBuf::from("/var/log/dream.dump"))
+        );
         assert_eq!(parsed.scheduler.schedulers, Some(8));
         assert_eq!(parsed.dist.port_min, Some(9100));
         assert_eq!(parsed.dist.port_max, Some(9200));
@@ -3588,7 +3601,7 @@ mod tests {
     }
 
     #[test]
-    fn no_dist_section_means_plaintext_dist() {
+    fn no_dist_section_resolves_to_unconfigured_tls() {
         let cfg = resolve(
             &CliOverrides::default(),
             &EnvOverrides::default(),

@@ -48,7 +48,8 @@
 //! 1. CLI flags (`--schedulers`, `--log-level`, `--name`, ...).
 //! 2. Recognized environment variables (`DREAMVM_LOG_LEVEL`, `DREAMVM_MAX_MEMORY`, `DREAMVM_NODE`, ...).
 //! 3. External runtime file (`--config <path>` or `DREAMVM_CONFIG=<path>`).
-//! 4. Local override (`dreamvm.local.toml` in `dev` / `run`; ignored in `build` and `--locked`).
+//! 4. Local override (`dreamvm.local.toml` in `dev`, `run`, `test`, and unlocked
+//!    `daemon`; ignored in `build` and under `--locked`).
 //! 5. Matching `[targets.<triple_or_family>]` tables in `dreamvm.toml`.
 //! 6. Active `[profiles.<profile>]` table in `dreamvm.toml` (`--profile` > `DREAMVM_PROFILE` >
 //!    subcommand default).

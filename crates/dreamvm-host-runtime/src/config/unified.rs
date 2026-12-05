@@ -80,6 +80,9 @@ pub struct ByteSize(pub u64);
 impl ByteSize {
     /// Parse a human-friendly byte quantity (`"2GiB"`, `"50MiB"`, `"64KiB"`, `"10MB"`, `"4096"`).
     ///
+    /// Underscores in the numeric part are stripped before parsing, so
+    /// `"1_000_000"` and `"2_GiB"` parse like their plain forms.
+    ///
     /// # Errors
     ///
     /// Returns an error message when `raw` is empty, contains a malformed number or unknown unit,
@@ -179,6 +182,9 @@ impl DurationSpec {
     }
 
     /// Parse `"10s"`, `"500ms"`, `"2m"`, `"1h"`, or integer seconds `"30"`.
+    ///
+    /// Like [`ByteSize::parse`], underscores in the numeric part are stripped
+    /// before parsing (`"1_000ms"`).
     ///
     /// # Errors
     ///
@@ -3182,16 +3188,15 @@ pub struct UnifiedResolveInputs {
     pub host_target: Option<String>,
 }
 
-struct ScopedLayer<'a> {
+struct ScopedLayer {
     overlay: ConfigOverlay,
     rung: ConfigRung,
-    _marker: core::marker::PhantomData<&'a ()>,
 }
 
 fn pick_layered<T: Clone, F: Fn(&ConfigOverlay) -> Option<T>>(
     cli_val: Option<T>,
     env_val: Option<(T, &'static str)>,
-    layers: &[ScopedLayer<'_>],
+    layers: &[ScopedLayer],
     extract: F,
     default_val: T,
 ) -> (T, ConfigRung) {
@@ -3262,6 +3267,12 @@ fn substitute_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) 
 
 /// Resolve all 8 configuration rungs deterministically into [`ResolvedDreamConfig`].
 ///
+/// `${VAR}` interpolation of the `[node]` name and cookie values consults the
+/// live process environment at resolution time; recognized environment
+/// overrides expand instead through the caller-supplied lookup when their
+/// [`UnifiedEnvOverrides`] is built, so those values arrive with the input
+/// carrier.
+///
 /// # Errors
 ///
 /// Returns [`UnifiedConfigError`] if cross-layer TLS or log-rotation settings are incomplete.
@@ -3310,7 +3321,7 @@ pub fn resolve_unified(
     // 5. Base dreamvm.toml matching [targets.<target>]
     // 6. Base dreamvm.toml active [profiles.<profile>]
     // 7. Base dreamvm.toml base tables
-    let mut layers: Vec<ScopedLayer<'_>> = Vec::new();
+    let mut layers: Vec<ScopedLayer> = Vec::new();
 
     if let Some((rt_path, rt_doc)) = &inputs.runtime_file {
         let rt_rung = ConfigRung::RuntimeFile(rt_path.clone());
@@ -3318,20 +3329,17 @@ pub fn resolve_unified(
             layers.push(ScopedLayer {
                 overlay: ov,
                 rung: rt_rung.clone(),
-                _marker: core::marker::PhantomData,
             });
         }
         if let Some(prof_ov) = rt_doc.profiles.get(&active_profile) {
             layers.push(ScopedLayer {
                 overlay: prof_ov.clone(),
                 rung: rt_rung.clone(),
-                _marker: core::marker::PhantomData,
             });
         }
         layers.push(ScopedLayer {
             overlay: rt_doc.base_overlay(),
             rung: rt_rung,
-            _marker: core::marker::PhantomData,
         });
     }
 
@@ -3342,20 +3350,17 @@ pub fn resolve_unified(
             layers.push(ScopedLayer {
                 overlay: ov,
                 rung: ConfigRung::LocalFile,
-                _marker: core::marker::PhantomData,
             });
         }
         if let Some(prof_ov) = local_doc.profiles.get(&active_profile) {
             layers.push(ScopedLayer {
                 overlay: prof_ov.clone(),
                 rung: ConfigRung::LocalFile,
-                _marker: core::marker::PhantomData,
             });
         }
         layers.push(ScopedLayer {
             overlay: local_doc.base_overlay(),
             rung: ConfigRung::LocalFile,
-            _marker: core::marker::PhantomData,
         });
     }
 
@@ -3363,23 +3368,17 @@ pub fn resolve_unified(
         for (_, _, ov, rung) in matching_target_layers(base_doc, &active_target, |k| {
             ConfigRung::Target(k.to_owned())
         }) {
-            layers.push(ScopedLayer {
-                overlay: ov,
-                rung,
-                _marker: core::marker::PhantomData,
-            });
+            layers.push(ScopedLayer { overlay: ov, rung });
         }
         if let Some(prof_ov) = base_doc.profiles.get(&active_profile) {
             layers.push(ScopedLayer {
                 overlay: prof_ov.clone(),
                 rung: ConfigRung::Profile(active_profile.clone()),
-                _marker: core::marker::PhantomData,
             });
         }
         layers.push(ScopedLayer {
             overlay: base_doc.base_overlay(),
             rung: ConfigRung::BaseFile,
-            _marker: core::marker::PhantomData,
         });
     }
 
