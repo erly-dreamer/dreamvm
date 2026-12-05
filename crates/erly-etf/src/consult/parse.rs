@@ -204,7 +204,7 @@ impl<'a> Parser<'a> {
             }
             Some(t) => {
                 let (line, col) = (t.line, t.col);
-                let found = format!("{:?}", t.kind);
+                let found = found_token(&t.kind);
                 Err(ParseError {
                     line,
                     col,
@@ -421,7 +421,8 @@ impl<'a> Parser<'a> {
             TokenKind::Integer(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_integer_str(raw, t.line, t.col)
+        let (line, col) = numeric_error_pos(t);
+        parse_integer_str(raw, line, col)
     }
 
     fn parse_negative_integer_token(&mut self) -> Result<Term, ParseError> {
@@ -430,7 +431,8 @@ impl<'a> Parser<'a> {
             TokenKind::NegativeInteger(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_integer_str(raw, t.line, t.col)
+        let (line, col) = numeric_error_pos(t);
+        parse_integer_str(raw, line, col)
     }
 
     fn parse_float_token(&mut self) -> Result<Term, ParseError> {
@@ -439,7 +441,8 @@ impl<'a> Parser<'a> {
             TokenKind::Float(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_float_str(raw, t.line, t.col)
+        let (line, col) = numeric_error_pos(t);
+        parse_float_str(raw, line, col)
     }
 
     fn parse_negative_float_token(&mut self) -> Result<Term, ParseError> {
@@ -448,7 +451,8 @@ impl<'a> Parser<'a> {
             TokenKind::NegativeFloat(s) => s.as_str(),
             _ => unreachable!(),
         };
-        parse_float_str(raw, t.line, t.col)
+        let (line, col) = numeric_error_pos(t);
+        parse_float_str(raw, line, col)
     }
 
     // -----------------------------------------------------------------------
@@ -651,7 +655,7 @@ impl<'a> Parser<'a> {
             }
             Some(t) => {
                 let (l, c) = (t.line, t.col);
-                let found = format!("{:?}", t.kind);
+                let found = found_token(&t.kind);
                 Err(ParseError {
                     line: l,
                     col: c,
@@ -768,7 +772,7 @@ impl<'a> Parser<'a> {
             }
             Some(t) => {
                 let (l, c) = (t.line, t.col);
-                let found = format!("{:?}", t.kind);
+                let found = found_token(&t.kind);
                 Err(ParseError {
                     line: l,
                     col: c,
@@ -879,19 +883,20 @@ impl<'a> Parser<'a> {
             }
             Some(TokenKind::Integer(_) | TokenKind::NegativeInteger(_)) => {
                 let t = self.advance().unwrap();
-                let (line, col) = (t.line, t.col);
                 let raw = match &t.kind {
                     TokenKind::Integer(s) | TokenKind::NegativeInteger(s) => s.as_str(),
                     _ => unreachable!(),
                 };
-                segment_integer(raw, line, col)?
+                let (err_line, err_col) = numeric_error_pos(t);
+                segment_integer(raw, err_line, err_col)?
             }
             Some(TokenKind::Float(_) | TokenKind::NegativeFloat(_)) => {
                 let t = self.advance().unwrap();
                 let (TokenKind::Float(raw) | TokenKind::NegativeFloat(raw)) = &t.kind else {
                     unreachable!();
                 };
-                let value = parse_float_value(raw, t.line, t.col)?.value();
+                let (err_line, err_col) = numeric_error_pos(t);
+                let value = parse_float_value(raw, err_line, err_col)?.value();
                 SegValue::Float {
                     value,
                     line: t.line,
@@ -1205,7 +1210,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(t) => {
                     let (l, c) = (t.line, t.col);
-                    let found = format!("{:?}", t.kind);
+                    let found = found_token(&t.kind);
                     return Err(ParseError {
                         line: l,
                         col: c,
@@ -1244,7 +1249,7 @@ impl<'a> Parser<'a> {
             }
             Some(t) => {
                 let (l, c) = (t.line, t.col);
-                let found = format!("{:?}", t.kind);
+                let found = found_token(&t.kind);
                 Err(ParseError {
                     line: l,
                     col: c,
@@ -2152,6 +2157,39 @@ fn emit_utf(
 }
 
 /// An integer segment value: `i128` when it fits, else arbitrary precision.
+/// A short description of the token in an `UnexpectedToken` `found` field.
+///
+/// Literal tokens are named by their kind without copying the value, so a
+/// diagnostic stays small however large the literal is; punctuation and
+/// keyword tokens carry no payload and keep their token names.
+fn found_token(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Atom(_) => "atom".to_string(),
+        TokenKind::QuotedAtom(_) => "quoted atom".to_string(),
+        TokenKind::Integer(_) => "integer literal".to_string(),
+        TokenKind::NegativeInteger(_) => "negative integer literal".to_string(),
+        TokenKind::Float(_) => "float literal".to_string(),
+        TokenKind::NegativeFloat(_) => "negative float literal".to_string(),
+        TokenKind::StringLit(_) => "string literal".to_string(),
+        TokenKind::CharLit(_) => "char literal".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The position a numeric conversion failure on `t` is reported at.
+///
+/// A fused negative token (`-2#2`) records the sign's column, but OTP
+/// scans `-` as its own punctuation token and blames the digits where its
+/// scan failed (`erl_scan:string("-2#2.", {1,1})` answers
+/// `{illegal,integer}` at `{1,2}` on OTP 29.1.2), so the digits start one
+/// column in. Plain tokens report at their own start.
+fn numeric_error_pos(t: &Token) -> (u32, u32) {
+    match t.kind {
+        TokenKind::NegativeInteger(_) | TokenKind::NegativeFloat(_) => (t.line, t.col + 1),
+        _ => (t.line, t.col),
+    }
+}
+
 fn segment_integer<'a>(raw: &str, line: u32, col: u32) -> Result<SegValue<'a>, ParseError> {
     let parsed = split_integer_text(raw, line, col)?;
     match parse_integer_i128(parsed) {
@@ -2226,12 +2264,13 @@ pub(crate) fn term_from_i128(value: i128) -> Term {
     }
 }
 
-/// Convert a [`NumBigInt`] whose magnitude exceeds `i128` into a wire-shape
-/// [`BigInt`] (base-256 little-endian sign-magnitude). Both callers reach
-/// here only after [`parse_integer_i128`] reported an `i128` overflow, so no
-/// narrowing back to `SmallInteger` / `Integer` is attempted; this mirrors
-/// the variant OTP uses on the wire (`SMALL_BIG_EXT` / `LARGE_BIG_EXT`) for
-/// magnitudes of that width.
+/// Convert a [`NumBigInt`] that surfaced from `i128` overflow during
+/// integer parsing into a wire-shape [`BigInt`] (base-256 little-endian
+/// sign-magnitude). The sole caller reaches here only after
+/// [`parse_integer_i128`] reported the overflow, so no narrowing back to
+/// `SmallInteger` / `Integer` is attempted; this mirrors the variant OTP
+/// uses on the wire (`SMALL_BIG_EXT` / `LARGE_BIG_EXT`) for magnitudes of
+/// that width.
 fn term_from_num_bigint(value: &NumBigInt) -> Term {
     let (num_sign, digits) = value.to_bytes_le();
     let sign = match num_sign {

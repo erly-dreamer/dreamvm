@@ -36,8 +36,8 @@
 //! matches what `erl_call` would have shipped.
 //!
 //! If you are parsing a `.app`, `.rel`, or `.appup` file instead, use
-//! [`crate::consult`]: the `file:consult/1` dialect it parses is richer
-//! and the two grammars diverge in both directions.
+//! `crate::consult` (the `consult` feature): the `file:consult/1` dialect
+//! it parses is richer and the two grammars diverge in both directions.
 //!
 //! ## Main entry points
 //!
@@ -59,9 +59,9 @@
 //!   `erly-etf` directly.
 //! - [`erly_symbols`] - provides the [`Atom`](erly_symbols::Atom)
 //!   carried by `Term::Atom`.
-//! - [`crate::consult`] - parses the standard `file:consult/1` Erlang
-//!   term syntax. A different grammar; use it for `.app`, `.rel`, and
-//!   `.appup` files.
+//! - `crate::consult` (the `consult` feature) - parses the standard
+//!   `file:consult/1` Erlang term syntax. A different grammar; use it
+//!   for `.app`, `.rel`, and `.appup` files.
 //!
 //! ## Runtime stance and limitations
 //!

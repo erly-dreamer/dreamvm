@@ -28,7 +28,7 @@ use crate::{BigInt, Sign};
 /// A [`Term`] the consult parser cannot re-parse prints either as the
 /// quoted atom `'<unsupported>'` (a `Pid`, `Port`, `Reference`, or
 /// `NewFun`) or as display-only syntax a term file cannot carry (a
-/// `NativeRecord` prints as a `records:create/3` call expression, which
+/// `NativeRecord` prints as a `records:create/4` call expression, which
 /// the parser rejects as expression syntax). The round-trip contract
 /// covers parser-producible values only.
 pub fn print_term(term: &Term) -> String {
@@ -40,7 +40,7 @@ pub fn print_term(term: &Term) -> String {
 /// Print zero or more terms, each followed by `.\n`.
 ///
 /// Like [`print_term`], a term the consult parser cannot re-parse prints
-/// as `'<unsupported>'` or as display-only `records:create/3` syntax.
+/// as `'<unsupported>'` or as display-only `records:create/4` syntax.
 pub fn print_terms(terms: &[Term]) -> String {
     let mut out = String::new();
     for t in terms {
