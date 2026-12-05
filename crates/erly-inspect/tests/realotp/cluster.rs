@@ -58,6 +58,36 @@ fn warmed_dist_session(
         .expect("warmed Session within budget")
 }
 
+/// Issue one raw RPC call and return the decoded reply term.
+///
+/// Drives the `(conn, rpc)` pair directly (no codec, no `Session`) so
+/// tests can cross-check a decoded result against OTP's own answer.
+fn raw_rpc(
+    conn: &mut erly_dist::blocking::DistConnection,
+    rpc: &mut Rpc,
+    module: Atom,
+    function: Atom,
+    args: Term,
+    timeout: Duration,
+) -> Term {
+    let (id, msg) = rpc.call(module, function, args);
+    conn.send(msg).expect("send");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!rem.is_zero(), "timeout waiting for raw rpc reply");
+        let events = conn
+            .poll(rem.min(Duration::from_millis(200)))
+            .expect("poll");
+        for event in events {
+            rpc.on_event(event);
+        }
+        if let Status::Ready(reply) = rpc.poll(id) {
+            return reply;
+        }
+    }
+}
+
 /// Load `erly_companion` onto the peer node via `code:load_binary/3`.
 ///
 /// Issues the RPC directly (no anchor machinery) so the realotp tests for
@@ -554,15 +584,16 @@ fn codec_delegated_session_verbs_against_real_otp() {
         .globally_registered_names(timeout)
         .expect("globally_registered_names");
 
-    // global:whereis_name(init) -- `init` is not a globally-registered name
-    // in a vanilla OTP node; should return None.
+    // global:whereis_name(init): `init` is locally registered but not a
+    // globally-registered name in a vanilla OTP node, so the resolution is
+    // `undefined` -> None.
     let pid = session
         .whereis_globally(Term::Atom(Atom::known("init")), timeout)
         .expect("whereis_globally");
-    // We don't assert the specific value (None vs Some) because `init` might
-    // be registered globally in some fixture configurations. Just assert the
-    // call succeeds.
-    let _ = pid;
+    assert!(
+        pid.is_none(),
+        "global:whereis_name(init) should be undefined on a vanilla node, got: {pid:?}"
+    );
 }
 
 /// Test `ets_first_keys` against a real OTP node with the companion loaded.
@@ -638,10 +669,22 @@ fn ets_first_keys_against_real_otp_with_companion() {
     let keys = session
         .ets_first_keys(table, 5, timeout)
         .expect("ets_first_keys");
-    // `ac_tab` has at least one entry (the kernel application entry).
+    // `ac_tab` has at least one entry (the kernel application entry), the
+    // bounded sample never exceeds the requested limit, and OTP's
+    // `$end_of_table` traversal sentinel never leaks into the keys.
     assert!(
         !keys.is_empty(),
         "ac_tab should have at least one key, got: {keys:?}"
+    );
+    assert!(
+        keys.len() <= 5,
+        "ets_first_keys(5) must not return more than the requested bound, got: {keys:?}"
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|k| matches!(k, Term::Atom(a) if a.as_str() == "$end_of_table")),
+        "the $end_of_table sentinel must not surface as a key, got: {keys:?}"
     );
 }
 
@@ -684,12 +727,25 @@ fn ets_fixation_against_real_otp() {
         .expect("ets_fixed");
     assert_eq!(fixed, Some(true), "erly_fix_tab should be fixed");
 
+    // The holder's identity is independently known from its registered
+    // name, so the fixation entry must be that exact process.
+    let holder = session
+        .whereis(Atom::known("erly_fix_holder"), timeout)
+        .expect("whereis erly_fix_holder");
+    let Some(erly_inspect::cluster::process::WhereisTarget::Pid(holder_pid)) = holder else {
+        panic!("erly_fix_holder should resolve to a pid, got {holder:?}");
+    };
+
     let fixation = session
         .ets_fixation(fixed_tab, timeout)
         .expect("ets_fixation");
     match fixation {
         Some(erly_inspect::cluster::ets::EtsFixation::Fixed { holders, .. }) => {
             assert_eq!(holders.len(), 1, "exactly one holder, got: {holders:?}");
+            assert_eq!(
+                holders[0].0, holder_pid,
+                "the holder must be the registered erly_fix_holder process, got: {holders:?}"
+            );
             assert!(
                 holders[0].1 >= 1,
                 "refcount should be >= 1, got: {holders:?}"
@@ -764,10 +820,37 @@ fn whereis_resolves_a_registered_port() {
     let target = session
         .whereis(Atom::known("erly_whereis_port"), timeout)
         .expect("whereis registered port");
-    match target {
-        Some(WhereisTarget::Port(_)) => {} // success
-        other => panic!("expected WhereisTarget::Port, got {other:?}"),
-    }
+    let Some(WhereisTarget::Port(port)) = target else {
+        panic!("expected WhereisTarget::Port, got {target:?}");
+    };
+
+    // Identity check: feed the decoded port back to OTP and confirm it is
+    // the port registered under the fixture's name. The single-item form
+    // `erlang:port_info/2` returns the `{Item, Info}` tuple
+    // (`erts/preloaded/src/erlang.erl` `port_info/2` spec).
+    let mut reply = raw_rpc(
+        &mut conn,
+        &mut rpc,
+        Atom::known("erlang"),
+        Atom::known("port_info"),
+        Term::List {
+            elements: vec![Term::Port(port), Term::Atom(Atom::known("registered_name"))],
+            tail: Box::new(Term::Nil),
+        },
+        timeout,
+    );
+    let fields = match &mut reply {
+        Term::Tuple(fields) if fields.len() == 2 => fields,
+        other => panic!("expected a port_info property tuple, got: {other:?}"),
+    };
+    assert!(
+        matches!(&fields[0], Term::Atom(a) if a.as_str() == "registered_name"),
+        "expected a registered_name property, got: {fields:?}"
+    );
+    assert!(
+        matches!(&fields[1], Term::Atom(a) if a.as_str() == "erly_whereis_port"),
+        "the resolved port must be registered as erly_whereis_port, got: {fields:?}"
+    );
 }
 
 // Coverage boundary: `supervision_tree` for a `simple_one_for_one`
