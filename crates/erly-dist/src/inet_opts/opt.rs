@@ -113,16 +113,19 @@ pub struct Linger {
 
 /// A single typed inet socket option.
 ///
-/// Each variant models one `{Name, Value}` option tuple accepted by
-/// `inet:setopts/2` (and therefore `net_kernel:setopts/2`). Encode a
-/// value with [`InetOpt::to_term`]; decode one with
-/// [`InetOpt::from_term`]. Encode and decode round-trip: for every
-/// value `x`, `InetOpt::from_term(&x.to_term()) == Ok(x)`.
+/// Each variant models the term shape of one `{Name, Value}` option
+/// tuple from the `inet:setopts/2` option vocabulary. This type only
+/// converts terms: whether a particular socket accepts the option (and
+/// any OTP range check beyond the field's Rust type) is decided by the
+/// node that applies it. Encode a value with [`InetOpt::to_term`];
+/// decode one with [`InetOpt::from_term`]. Encode and decode
+/// round-trip: for every value `x`,
+/// `InetOpt::from_term(&x.to_term()) == Ok(x)`.
 ///
 /// The modeled set is the common gen_tcp / gen_udp option core plus the
 /// IP-level scalar flags from OTP's `prim_inet.erl::type_opt_1/1`.
 /// Exotic or rare options (raw socket opts, multicast membership, netns,
-/// bind-to-device, SCTP) are deferred -- see `erly-dist` crate docs.
+/// bind-to-device, SCTP) are not modeled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InetOpt {
     /// `{active, ...}` -- delivery mode.
@@ -417,13 +420,11 @@ fn pos_int_term(n: u32) -> Term {
     } else if let Ok(i) = i32::try_from(n) {
         Term::Integer(i)
     } else {
-        let mut digits = n.to_le_bytes().to_vec();
-        while digits.len() > 1 && digits.last() == Some(&0) {
-            digits.pop();
-        }
+        // `n > i32::MAX`, so its top byte is non-zero: all four bytes
+        // are significant.
         Term::BigInt(BigInt {
             sign: Sign::Positive,
-            digits,
+            digits: n.to_le_bytes().to_vec(),
         })
     }
 }
@@ -632,15 +633,7 @@ fn decode_send_timeout(t: &Term) -> Result<SendTimeout, InetOptError> {
             got: describe_term(t),
         });
     }
-    let v = integer_value(t).ok_or_else(|| InetOptError::BadValue {
-        option: "send_timeout",
-        got: describe_term(t),
-    })?;
-    let ms = u32::try_from(v).map_err(|_| InetOptError::ValueOutOfRange {
-        option: "send_timeout",
-        value: v,
-    })?;
-    Ok(SendTimeout::Millis(ms))
+    decode_u32("send_timeout", t).map(SendTimeout::Millis)
 }
 
 fn decode_linger(t: &Term) -> Result<Linger, InetOptError> {
@@ -652,13 +645,6 @@ fn decode_linger(t: &Term) -> Result<Linger, InetOptError> {
         option: "linger",
         got,
     })?;
-    let secs = integer_value(&elems[1]).ok_or_else(|| InetOptError::BadValue {
-        option: "linger",
-        got: describe_term(&elems[1]),
-    })?;
-    let seconds = u32::try_from(secs).map_err(|_| InetOptError::ValueOutOfRange {
-        option: "linger",
-        value: secs,
-    })?;
+    let seconds = decode_u32("linger", &elems[1])?;
     Ok(Linger { on, seconds })
 }

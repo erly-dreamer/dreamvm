@@ -2,14 +2,15 @@
 //!
 //! Erlang's `gen_tcp` / `gen_udp` / `inet` API carries socket options
 //! as `{Name, Value}` tuples in a proper list -- for example
-//! `[{active, once}, {nodelay, true}, {packet, 4}]`. This crate models
+//! `[{active, once}, {nodelay, true}, {packet, 4}]`. This module models
 //! the common core of that option set as typed Rust values and encodes
 //! / decodes them to and from [`erly_etf::Term`].
 //!
-//! It exists so that a distribution entry point's `setopts/2` (and any future
-//! socket-option-carrying BIF codec) has a typed argument to draw from
-//! instead of hand-rolling option tuples inline. Nothing in the
-//! workspace modeled inet options before this crate.
+//! It is a term codec only: it does not open sockets or decide whether
+//! a given socket will accept an option. Callers that build a remote
+//! `net_kernel:setopts/2` call (for example `erly-inspect`'s
+//! `net_kernel` encoder) take a typed option list from here instead of
+//! hand-rolling option tuples.
 //!
 //! ## Quick start
 //!
@@ -36,11 +37,10 @@
 //!   [`opts_from_term`] never coerce or fabricate: an unknown option
 //!   name, a wrong-shaped value, or an out-of-range integer surfaces as
 //!   a typed [`InetOptError`] carrying an [`erly_etf::TermDescription`]
-//!   (or the offending integer). See `CONTRIBUTING.md` (resilience
-//!   discipline).
+//!   (or the offending integer).
 //! - **Round-trips.** For every typed value `x`,
 //!   `InetOpt::from_term(&x.to_term()) == Ok(x)`. Verified by property
-//!   test in `tests/round_trip.rs`.
+//!   test in the crate's `tests/suite/inet_opts_round_trip.rs`.
 //!
 //! ## Scope
 //!
@@ -57,7 +57,8 @@
 //! `low_msgq_watermark`, `keepcnt`, `keepidle`, `keepintvl`, `header`,
 //! `read_packets`, and `user_timeout`. Exotic / rare options (raw
 //! socket opts, multicast membership, netns, bind-to-device, SCTP) are
-//! deferred honestly -- see `erly-dist` crate docs.
+//! not modeled; their tuples fail decode with
+//! [`InetOptError::UnknownOption`].
 //!
 //! Reference: OTP `erts/preloaded/src/prim_inet.erl::type_opt_1/1`
 //! (the per-option value-type table) and

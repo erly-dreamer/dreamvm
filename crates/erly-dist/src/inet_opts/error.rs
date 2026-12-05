@@ -2,10 +2,8 @@
 //!
 //! Decode fails loud: an unrecognised option name, a wrong-shaped
 //! value, or an out-of-range integer surfaces as a typed
-//! [`InetOptError`] rather than a coerced or fabricated value. This
-//! follows the no-fabrication discipline in
-//! `CONTRIBUTING.md` -- the argument "OTP never sends
-//! this today" does not license silently keeping going.
+//! [`InetOptError`] rather than a coerced or fabricated value, even
+//! for shapes OTP does not currently send.
 
 pub use erly_etf::TermDescription;
 
