@@ -92,7 +92,7 @@ input_hex = "1f81018102aabbcc"
 expected_etf_hex = "83680377026f6b6d000000071f81018102aabb6d00000001cc"
 
 [[cases]]
-name = "asn1_indefinite_invalid"
+name = "asn1_indefinite_header_only"
 ptype = "asn1"
 input_hex = "30800000"
 expected_etf_hex = "83680377026f6b6d0000000230806d000000020000"
@@ -152,7 +152,7 @@ input_hex = "8005010301aabbcc"
 expected_etf_hex = "83680377026f6b6805770773736c5f746c736a61166802610361016d00000008010000040301aabb6d00000001cc"
 
 [[cases]]
-name = "ssl_tls_invalid_type"
+name = "ssl_tls_unknown_content_type_ok"
 ptype = "ssl_tls"
 input_hex = "000303000100"
 expected_etf_hex = "83680377026f6b6805770773736c5f746c736a61006802610361036d00000001006d00000000"

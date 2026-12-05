@@ -102,11 +102,41 @@ fn packet_value_to_term(val: PacketValue, input: &[u8]) -> Term {
 #[test]
 fn decode_packet_matches_pinned_otp_oracle() {
     let oracle: OracleFile = toml::from_str(ORACLE_TOML).expect("valid packet_oracle.toml");
-    assert!(!oracle.otp_version.is_empty());
+    // Presence check: the header must name its OTP producer; fixture
+    // lineage and capture history live in the file header itself.
+    assert!(
+        !oracle.otp_version.is_empty(),
+        "packet oracle must record its OTP producer version"
+    );
     assert!(
         oracle.cases.len() >= 30,
         "expected comprehensive oracle coverage across all 15 grammars"
     );
+    // Every grammar must appear, so a future corpus edit cannot silently
+    // drop one while the total count stays past the floor.
+    const ALL_GRAMMARS: [&str; 15] = [
+        "0",
+        "1",
+        "2",
+        "4",
+        "asn1",
+        "sunrm",
+        "cdr",
+        "fcgi",
+        "tpkt",
+        "ssl_tls",
+        "line",
+        "http",
+        "http_bin",
+        "httph",
+        "httph_bin",
+    ];
+    for grammar in ALL_GRAMMARS {
+        assert!(
+            oracle.cases.iter().any(|case| case.ptype == grammar),
+            "packet oracle has no case for grammar {grammar:?}"
+        );
+    }
 
     for case in &oracle.cases {
         let ptype = parse_ptype(&case.ptype);
