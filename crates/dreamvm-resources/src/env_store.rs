@@ -156,8 +156,15 @@ mod tests {
     #[test]
     fn fresh_store_samples_host_environment() {
         let store = EnvStore::from_host();
-        let host_path = std::env::var_os("PATH").expect("host environment has PATH");
-        assert_eq!(store.get("PATH"), Some(host_path));
+        // Compare the whole snapshot so the test holds on any host, with or
+        // without any particular variable (for example `env -u PATH`).
+        let mut host: Vec<_> = std::env::vars_os().collect();
+        host.sort_unstable();
+        assert_eq!(
+            store.snapshot(),
+            host,
+            "the sampled store must hold exactly the host environment"
+        );
     }
 
     #[cfg(unix)]
