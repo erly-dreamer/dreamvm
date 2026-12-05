@@ -33,9 +33,10 @@ use erly_release::config::SysConfig;
 /// the launcher's merged preboot view; values stay untouched
 /// [`erly_etf::Term`]s so the collection path stays free of ETS writes and of
 /// `dreamvm-core-heap` terms. Consumers borrow values straight out of the
-/// slice (see [`kernel_env_value`]); OTP's boot owns the real `ac_tab`
-/// contents (`application_controller:init/2` creates the table and writes
-/// `{env, App, Key}` entries; runtime `set_env_l/2` writes follow the AC).
+/// slice (see [`kernel_env_value`]); OTP's application controller owns the
+/// real `ac_tab` contents (`application_controller:init/2` creates the table
+/// and writes `{env, App, Key}` entries, and it keeps owning them across
+/// runtime `application:set_env` calls).
 pub type EnvTuple = (String, erly_etf::Term, erly_etf::Term);
 
 /// Collect env tuples from a `.app` resource's `{env, [...]}` section.
