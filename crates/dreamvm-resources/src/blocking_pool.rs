@@ -276,16 +276,20 @@ impl<T> Future for FallbackTask<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(result) = inner.result.take() {
-            Poll::Ready(result)
-        } else {
-            // Re-polls from the same task keep the registered waker instead of
-            // cloning and dropping an equivalent one on every pending poll.
-            match &inner.waker {
-                Some(waker) if waker.will_wake(context.waker()) => {}
-                _ => inner.waker = Some(context.waker().clone()),
-            }
-            Poll::Pending
+            return Poll::Ready(result);
         }
+        // Re-polls from the same task keep the registered waker instead of
+        // cloning and dropping an equivalent one on every pending poll. A
+        // displaced waker moves out under the lock and drops only after the
+        // lock is released: its destructor may acquire the same task-state
+        // lock.
+        let displaced = match &inner.waker {
+            Some(waker) if waker.will_wake(context.waker()) => None,
+            _ => inner.waker.replace(context.waker().clone()),
+        };
+        drop(inner);
+        drop(displaced);
+        Poll::Pending
     }
 }
 
@@ -553,6 +557,56 @@ mod tests {
             FallbackBlockingPool::new(worker_count, queue_capacity).expect("fallback pool"),
         ));
         accounting
+    }
+
+    /// A waker that completes its job when woken; its final clone acquires
+    /// the task-state lock while it drops. A repoll that displaces it must
+    /// release that lock first: dropping the waker under the poll mutex
+    /// deadlocks this same-thread relock.
+    struct DropTakesTaskStateLock(Arc<FallbackTaskState<u32>>);
+
+    impl Wake for DropTakesTaskStateLock {
+        fn wake(self: Arc<Self>) {
+            self.0.complete(Ok(0));
+        }
+    }
+
+    impl Drop for DropTakesTaskStateLock {
+        fn drop(&mut self) {
+            let _guard = self
+                .0
+                .inner
+                .lock()
+                .expect("task-state lock free at waker drop");
+        }
+    }
+
+    #[test]
+    fn repoll_drops_the_displaced_waker_outside_the_task_state_lock() {
+        use std::future::Future;
+
+        let state = Arc::new(FallbackTaskState::new());
+        let mut task = FallbackTask {
+            state: Arc::clone(&state),
+        };
+
+        // Register the self-locking waker, then drop the test's clone so the
+        // registered waker holds the last one.
+        let registered = Waker::from(Arc::new(DropTakesTaskStateLock(Arc::clone(&state))));
+        let mut context = Context::from_waker(&registered);
+        assert!(matches!(
+            Pin::new(&mut task).poll(&mut context),
+            Poll::Pending
+        ));
+        drop(registered);
+
+        // A repoll from a different task displaces the registered waker; the
+        // displaced waker's final clone must drop after the lock releases.
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut task).poll(&mut context),
+            Poll::Pending
+        ));
     }
 
     #[test]
