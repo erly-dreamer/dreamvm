@@ -2290,11 +2290,13 @@ fn capture_standard_boot_snapshot(
         }
     };
     vm.configure_code_path(code_path.clone());
-    if vm.preload_boot_support_modules().is_err() {
+    if let Err(err) = vm.preload_boot_support_modules() {
+        tracing::debug!(error = %err, "snapshot capture: boot support preload failed");
         return None;
     }
     for &(mod_name, bytes) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES {
-        if vm.load_bytes(bytes, mod_name).is_err() {
+        if let Err(err) = vm.load_bytes(bytes, mod_name) {
+            tracing::debug!(error = %err, module = mod_name, "snapshot capture: support module load failed");
             return None;
         }
     }
@@ -2312,12 +2314,23 @@ fn capture_standard_boot_snapshot(
         prewarm_module_list_parallel(&vm, &code_path, SNAPSHOT_ELIXIR_EVAL_MODULES);
     }
     vm.enable_real_time_clock();
-    if vm.boot_through_init(capture_boot_args).is_err() {
+    if let Err(err) = vm.boot_through_init(capture_boot_args) {
+        tracing::debug!(error = %err, "snapshot capture: boot through init failed");
         return None;
     }
     match vm.run_scheduled_etf("dreamvm_boot", "await_snapshot_ready", &[]) {
         Ok(dreamvm_host_runtime::core_vm::ExecOutcome::Value(_)) => {}
-        _ => return None,
+        Ok(outcome) => {
+            tracing::debug!(
+                ?outcome,
+                "snapshot capture: boot barrier did not report ready"
+            );
+            return None;
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "snapshot capture: boot barrier call failed");
+            return None;
+        }
     }
     match vm.capture_snapshot_before_listen() {
         Ok(image) => Some(image),

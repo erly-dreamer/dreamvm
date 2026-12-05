@@ -1537,10 +1537,20 @@ mod shim_cache_tests {
 
         let cache_meta = std::fs::symlink_metadata(&cache_dir).expect("cache meta");
         assert_eq!(cache_meta.mode() & 0o077, 0);
-        // The published tree shares the cache's privacy: the shims
-        // directory is owner-only too.
+        // The published tree shares the cache's privacy: the shims directory,
+        // the published root, and its bin directory are owner-only and owned
+        // by the invoking user, exactly what the production verifier
+        // requires before trusting the cached shims.
         let shims_meta = std::fs::symlink_metadata(cache_dir.join("shims")).expect("shims meta");
         assert_eq!(shims_meta.mode() & 0o077, 0);
+        let bin_dir = &worker_bin_dirs[0];
+        let bin_meta = std::fs::symlink_metadata(bin_dir).expect("published bin meta");
+        assert_eq!(bin_meta.mode() & 0o077, 0);
+        assert_eq!(bin_meta.uid(), uid);
+        let root_meta = std::fs::symlink_metadata(bin_dir.parent().expect("published root"))
+            .expect("root meta");
+        assert_eq!(root_meta.mode() & 0o077, 0);
+        assert_eq!(root_meta.uid(), uid);
 
         // Removing a non-`erl` shim (`elixir`) must invalidate cache hit and repair it.
         let env =

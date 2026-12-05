@@ -8,8 +8,9 @@ use dreamvm_alloc::AccountingContext;
 
 /// Keep an original VM scope through future polling and cancellation.
 ///
-/// The scope ends before a pending poll returns. A standalone probe retains
-/// no VM allocation owner.
+/// The scope ends before a pending poll returns. A standalone probe (`None`)
+/// installs no allocation owner of its own: construction, polling, and drop
+/// run under whatever scope is ambient.
 pub(crate) struct AccountedFuture<F> {
     future: Option<Pin<Box<F>>>,
     context: Option<AccountingContext>,

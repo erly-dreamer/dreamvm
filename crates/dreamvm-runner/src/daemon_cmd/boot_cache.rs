@@ -1031,10 +1031,21 @@ mod tests {
         let dir = tmp.path().join("u1000");
         ensure_private_dir(&dir).expect("create private dir");
 
-        for i in 0..10 {
+        // Seed ten entries whose modification times run opposite to their
+        // file names, so the assertion distinguishes mtime-ordered eviction
+        // from a filename sort.
+        for i in 0..10u64 {
             let p = dir.join(format!("entry_{i:02}.snap"));
             write_bytes_atomic(&dir, &p, b"stub").expect("write entry");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let modified = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(60 * (9 - i) + 1);
+            let handle = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .expect("open entry to set its modification time");
+            handle
+                .set_modified(modified)
+                .expect("set explicit modification time");
         }
 
         let keep = dir.join("entry_09.snap");
@@ -1043,9 +1054,22 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("snap"))
+            .map(|e| e.path())
             .collect();
         assert!(remaining.len() <= MAX_BOOT_CACHE_ENTRIES);
         assert!(keep.exists());
+        // The oldest modification times go first even though they carry the
+        // largest file names: the keep file plus the seven newest-mtime
+        // seeded entries survive.
+        for i in 0..10u64 {
+            let entry = dir.join(format!("entry_{i:02}.snap"));
+            let survives = matches!(i, 0..=6 | 9);
+            assert_eq!(
+                entry.exists(),
+                survives,
+                "entry_{i:02} retention contradicts oldest-first eviction"
+            );
+        }
     }
 
     #[test]
