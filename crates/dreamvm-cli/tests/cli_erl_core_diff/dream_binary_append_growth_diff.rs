@@ -8,7 +8,8 @@
 //!   `referenced_byte_size(B) <= 4 * byte_size(B) + 512`;
 //! - `growth_steps` increases sublinearly (logarithmically, `O(log N)`) across
 //!   doubling input sizes;
-//! - `system_info(port_limit) >= 65536`;
+//! - `system_info(process_limit) == 1048576` (the `+P` this probe boots with)
+//!   and `system_info(port_limit) >= 65536`;
 //! - failed appends (`badarg`, EEP-54 error info, fail-label branches) never
 //!   corrupt the source binary and preserve exact error/CRC semantics.
 
@@ -283,7 +284,8 @@ main() ->
     io:format("fail_branch   -> ~0p~n", [{BranchVal =:= not_integer,
                                            byte_size(A300) =:= 300,
                                            binary:referenced_byte_size(A300) >= 300,
-                                           binary:referenced_byte_size(A300) =< 4 * (300 + 625) + 512}]),
+                                           binary:referenced_byte_size(A300) =< 4 * (300 + 625) + 512,
+                                           A300 =:= active_bytes(300)}]),
     io:format("init_hints    -> ~0p~n", [InitHintsOk]),
     io:format("value         -> ~0p~n",
               [begin
@@ -364,7 +366,13 @@ fn parse_verdicts(text: &str) -> BTreeMap<String, String> {
             let (k, v) = line.split_once("->")?;
             Some((k.trim().to_owned(), v.trim().to_owned()))
         })
-        .collect()
+        .fold(BTreeMap::new(), |mut map, (key, value)| {
+            assert!(
+                map.insert(key.clone(), value).is_none(),
+                "duplicate verdict key {key:?}; the sanity map must cover each row exactly once"
+            );
+            map
+        })
 }
 
 #[test]
@@ -451,7 +459,7 @@ fn dream_binary_append_growth_matches_otp_geometric_contract() {
         ("zero_checkbad", "true"),
         ("zero_privbad", "[badarg,badarg,badarg]"),
         ("utf_sizing", "true"),
-        ("fail_branch", "{true,true,true,true}"),
+        ("fail_branch", "{true,true,true,true,true}"),
         ("init_hints", "true"),
         (
             "eep_resident",
@@ -479,6 +487,7 @@ fn dream_binary_append_growth_matches_otp_geometric_contract() {
         support::verdicts(&dream, "->"),
         oracle_verdicts,
         "DREAM's writable-binary growth contract diverged from OTP.\n\
-         DREAM raw output:\n{dream}"
+         --- DREAM raw output ---\n{dream}\n\
+         --- OTP raw output ---\n{oracle}"
     );
 }

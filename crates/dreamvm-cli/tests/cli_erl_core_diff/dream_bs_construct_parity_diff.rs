@@ -27,11 +27,19 @@
 //!
 //! ## Why this shape
 //!
-//! The reduction assertions are lower bounds, not equalities: OTP's own figure
-//! includes whatever the surrounding loop spent, and DREAM's instruction mix
-//! differs. What must hold is the ORDER OF MAGNITUDE -- thousands, not
-//! single digits -- because the defect was a constant charge. The bound used
-//! here is the one `bs_construct_SUITE:reductions` itself asserts.
+//! The large-input reduction assertions are lower bounds, not equalities:
+//! OTP's own figure includes whatever the surrounding loop spent, and DREAM's
+//! instruction mix differs. What must hold is the ORDER OF MAGNITUDE:
+//! thousands, not single digits, because the defect was a constant charge.
+//! The bound used here is the one `bs_construct_SUITE:reductions` itself
+//! asserts. One assertion runs the other way: `reds_small` is a strict UPPER
+//! bound, requiring a short append to stay under 100 reductions so the
+//! literal materialization beside it cannot be billed to the append.
+//!
+//! Every reduction figure is local accounting: `reds/1` reads this process's
+//! own `reductions` counter around the operation, on a freshly scheduled
+//! process, so it measures the charge of the operation itself rather than any
+//! global scheduler total.
 //!
 //! `id/1` defeats constant folding throughout: the compiler evaluates a literal
 //! oversized segment at compile time and reports the error from a different
@@ -52,8 +60,12 @@ const PROBE_SRC: &str = r#"-module(dream_bs_construct_probe).
 
 id(I) -> I.
 
-%% The cause tuple OTP's `format_bs_fail` puts in the top frame's error_info,
-%% plus the rendered message, so a divergence in either shows up.
+%% The cause tuple the top frame's error_info carries, plus the message the
+%% error_info's own {module, function} formatter renders for a rebuilt frame
+%% holding that cause, so a divergence in either shows up. The faulting
+%% process's original frame identity is not part of this projection; the
+%% rendered-error inventory with the real frames lives in
+%% dream_binary_module_parity_diff.
 ei(Fun) ->
     try Fun() of
         V -> {ok, V}

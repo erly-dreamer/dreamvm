@@ -1,5 +1,5 @@
 //! Differential sweep of runtime binary-construction error messages on DREAM
-//! vs the pinned OTP + Elixir 1.20.2.
+//! vs the pinned OTP + Elixir (the versions `mise.toml` selects).
 //!
 //! When a `<<...>>` segment is given a value of the wrong type, a bad size, a
 //! sub-byte source, or a source shorter than the segment, C BEAM raises a
@@ -19,13 +19,16 @@
 //! The fix (`dreamvm-core-exec`'s `bs_create_bin` dispatch +
 //! `dreamvm-core-heap`'s binary builder) attaches the `cause` tuple; since DREAM runs OTP's own
 //! `erl_erts_errors.beam`, the formatter then produces the message byte-for-
-//! byte with C BEAM. This battery pins that contract across every cause shape:
-//! the segment `Type` atom (integer / binary / float / utf8 / utf16 / utf32),
-//! the `Error` atom (type / size / unit / short), the offending `Value`, and
-//! -- critically -- the source-level segment number, which the compiler bakes
-//! into each segment and which survives literal-segment merging
-//! (`<<"prefix", 1, 2, X::binary>>` reports segment 4 for a bad `X` even though
-//! the merged bytecode holds only two segments).
+//! byte with C BEAM. This battery pins that rendered message across every
+//! cause shape: each row keeps `Exception.message/1` text, not the cause
+//! tuple itself, so the segment `Type` atom (integer / binary / float / utf8 /
+//! utf16 / utf32), the `Error` atom (type / size / unit / short), the
+//! offending `Value`, and the source-level segment number are each witnessed
+//! through the text the formatter renders. The source-level segment number
+//! survives literal-segment merging: `<<"prefix", 1, 2, X::binary>>` reports
+//! segment 4 for a bad `X` even though the merged bytecode holds only two
+//! segments. (Structural `cause` assertions live separately in
+//! `dream_bs_construct_parity_diff`.)
 //!
 //! ## Runtime
 //!

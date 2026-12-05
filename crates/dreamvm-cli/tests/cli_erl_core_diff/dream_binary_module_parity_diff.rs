@@ -44,8 +44,10 @@
 //!
 //! The `error_info` half is driven as an ENUMERATION rather than a hand-picked
 //! sample: the probe replays every `binary:*` call `binary_module_SUITE`'s own
-//! `error_info/1` list covers and prints, per call, whether the raised
-//! exception carries the marker. Fixing one map and declaring the row closed is
+//! `error_info/1` list covers and prints, per call, the rendered exception,
+//! normalized to one line and pruned to the faulting `binary` frame, so a
+//! missing or wrongly-named marker surfaces as a changed `*** argument N`
+//! line. Fixing one map and declaring the row closed is
 //! exactly the failure mode this shape prevents -- 27 of the 70 calls diverged,
 //! and it took the whole list to see that they fell into exactly nine
 //! functions.
@@ -171,6 +173,8 @@ compiled_pattern_tags() ->
     io:format("recompile -> ~p~n", [Try(fun() -> binary:compile_pattern({bm,BM}) end)]),
     io:format("compiled_in_list -> ~p~n", [Try(fun() -> binary:match(<<1,2,3>>, [{bm,BM}]) end)]).
 
+%% The exception class (and a bare-atom reason tag); the fully rendered
+%% messages are compared separately by render/2 below.
 class({R,_}) -> R;
 class(R) -> R.
 
