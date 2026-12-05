@@ -558,9 +558,10 @@ impl<'a> ParsedBeam<'a> {
     /// Decoded `Dbgi` chunk, or `None` if absent.
     ///
     /// The chunk is a `term_to_binary({debug_info_v1, Backend, Data})`
-    /// blob, except when encrypted (starts with a zero byte) or empty
-    /// (compiled with `+strip` / `no_debug_info`). See [`crate::DebugInfo`]
-    /// for the full dispatch tree.
+    /// blob, except when encrypted (starts with a zero byte) or empty.
+    /// Without the `debug_info` option the compiler still writes the
+    /// envelope, with abstract code `none`. See [`crate::DebugInfo`] for
+    /// the full dispatch tree.
     pub fn dbgi(&self) -> Option<Result<crate::chunk::DebugInfo, BeamError>> {
         self.chunk(b"Dbgi").map(|c| decode_dbgi(c.data))
     }
@@ -568,8 +569,8 @@ impl<'a> ParsedBeam<'a> {
     /// Decoded version-0 `Line` chunk, or `None` if absent or unsupported.
     ///
     /// Whether a `Line` chunk is present depends on the compiler option set,
-    /// not on `+no_debug_info`. `+no_debug_info` (also written as
-    /// `no_debug_info`) strips the `Dbgi` chunk; it does not control `Line`.
+    /// not on the `debug_info` option, which only controls whether the `Dbgi`
+    /// chunk carries abstract code.
     /// The `slim` option (OTP 25+) omits `Line` as part of its size-optimised
     /// output. Modules compiled without any line-number options include a
     /// `Line` chunk; modules built with `+slim` do not.
@@ -601,8 +602,10 @@ impl<'a> ParsedBeam<'a> {
 
     /// Decoded `LitT` (literal table) chunk, or `None` if absent.
     ///
-    /// Both the OTP-27-and-earlier zlib-compressed form and the OTP-28+
-    /// uncompressed form are handled transparently. The leading `u32` word
+    /// Both the zlib-compressed form (written by OTP 27 and earlier, and by
+    /// the current compiler under `compressed_literals`) and the
+    /// uncompressed form (the OTP 28+ default) are handled transparently.
+    /// The leading `u32` word
     /// is the discriminant: `0` means uncompressed; any other value is the
     /// original-byte-size header for the compressed body.
     ///

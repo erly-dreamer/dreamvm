@@ -8,7 +8,7 @@
 //! atom references resolve to AtomTableMalformed.
 
 use crate::error::BeamError;
-use erly_etf::Term;
+use erly_etf::{Term, TermDescription, describe_term, expect_atom, into_tuple};
 use erly_symbols::Atom;
 
 /// Read a big-endian `u32` at `bytes[offset..offset+4]`. Caller
@@ -130,33 +130,39 @@ pub struct LineTable {
 /// Decoded `Dbgi` chunk.
 ///
 /// Backend selection is structural; this crate does not call into
-/// the named backend module. Encrypted debug info is surfaced as
-/// the [`DebugInfo::Encrypted`] variant; key handling and
-/// decryption are the caller's responsibility.
+/// the named backend module. The decoder validates the
+/// `{debug_info_v1, Backend, Data}` envelope and, for the recognised
+/// backends, the outer tuple shape of `Data`; the payload terms inside
+/// are returned as decoded without further validation. Encrypted debug
+/// info is surfaced as the [`DebugInfo::Encrypted`] variant; key
+/// handling and decryption are the caller's responsibility.
 #[derive(Debug, Clone)]
 pub enum DebugInfo {
     /// `Backend = erl_abstract_code`. `Data = {AbstractCode,
     /// CompileOpts}`.
     Erlang {
-        /// Abstract code form list.
+        /// Abstract code as decoded: conventionally the abstract form
+        /// list, or the atom `none` when the module was compiled without
+        /// `debug_info`. Not validated.
         abstract_code: Term,
-        /// Compile-option keyword list.
+        /// Compile options as decoded (conventionally a list). Not
+        /// validated.
         compile_opts: Term,
     },
-    /// `Backend = :elixir_erl`. `Data = {Version, Map, Specs}` where
-    /// `Version` is typically `:elixir_v1` for current Elixir releases.
+    /// `Backend = :elixir_erl`, `Data = {:elixir_v1, Map, Specs}`.
     ///
-    /// The version atom is stored explicitly so callers can branch
-    /// on future Elixir debug-info versions without needing a crate
-    /// update. An unrecognised version atom falls through to
-    /// [`DebugInfo::Other`] rather than erroring, preserving forward
-    /// compatibility.
+    /// Only the `:elixir_v1` version decodes to this variant. Any other
+    /// version atom decodes to [`DebugInfo::Other`] with the whole
+    /// `{Version, Map, Specs}` tuple as its `data`, so callers can still
+    /// inspect a future version without a crate update.
     Elixir {
-        /// Debug-info format version atom (e.g. `:elixir_v1`).
+        /// Debug-info format version atom (always `:elixir_v1`).
         version: Atom,
-        /// Module metadata map.
+        /// Module metadata as decoded (conventionally a map). Not
+        /// validated.
         metadata: Term,
-        /// Type / callback list.
+        /// Types and callbacks as decoded (conventionally a list). Not
+        /// validated.
         specs: Term,
     },
     /// Backend we don't have a structural decoder for. Caller can
@@ -176,8 +182,11 @@ pub enum DebugInfo {
         /// Ciphertext bytes.
         payload: Vec<u8>,
     },
-    /// Empty `Dbgi` chunk: compiled with `+strip` or without
-    /// `debug_info`.
+    /// `Dbgi` chunk present with an empty payload. The OTP compiler
+    /// does not write one (without `debug_info` it still writes an
+    /// envelope whose abstract code is `none`, and `beam_lib:strip/1`
+    /// removes the chunk entirely), so this reflects whatever tool
+    /// produced the file.
     Empty,
 }
 
@@ -351,7 +360,8 @@ fn decode_beam_tag_value(data: &[u8], pos: usize) -> Option<(u8, u64, usize, usi
         Some((tag, value, 0, pos + 2))
     } else if b & 0xF8 == 0xF8 {
         // Huge form: 0xF8 | tag. Values this large don't appear in line
-        // tables; reject so callers get a clean error.
+        // tables; reject so callers get a clean error (`decode_line` tells
+        // this apart from truncation by the leading byte).
         None
     } else {
         // N-byte form: bits 7-5 = (Num - 2), so Num = ((b >> 5) & 0x07) + 2.
@@ -456,11 +466,17 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
     let mut items_read = 0usize;
     while items_read < num_lines {
         let (tag, value, payload_width, next_pos) =
-            decode_beam_tag_value(data, pos).ok_or_else(|| BeamError::UnexpectedTermShape {
-                chunk: *b"Line",
-                detail: format!(
-                    "Line stream truncated at offset {pos} while reading entry {items_read}"
-                ),
+            decode_beam_tag_value(data, pos).ok_or_else(|| {
+                let cause = match data.get(pos) {
+                    Some(b) if b & 0xF8 == 0xF8 => "unsupported huge-form tagged value",
+                    _ => "truncated tagged value",
+                };
+                BeamError::UnexpectedTermShape {
+                    chunk: *b"Line",
+                    detail: format!(
+                        "Line stream: {cause} at offset {pos} while reading entry {items_read}"
+                    ),
+                }
             })?;
 
         match tag {
@@ -547,8 +563,8 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
     }
 
     // Decode the fname entries.
-    // Pre-allocation cap: each fname is at least 3 bytes (2-byte length + 1 byte minimum).
-    let fname_cap = num_fnames.min((data.len().saturating_sub(pos)) / 3);
+    // Pre-allocation cap: each fname is at least its 2-byte length prefix.
+    let fname_cap = num_fnames.min((data.len().saturating_sub(pos)) / 2);
     let mut files: Vec<String> = Vec::with_capacity(fname_cap);
 
     for i in 0..num_fnames {
@@ -625,11 +641,13 @@ pub(crate) fn decode_line(data: &[u8]) -> Result<Option<LineTable>, BeamError> {
 /// <<MarkerOrSize:32, Body/binary>>
 /// ```
 ///
-/// - `MarkerOrSize == 0` (OTP 28+): `Body` is the literal table directly
-///   (uncompressed form).
-/// - `MarkerOrSize != 0` (OTP 27 and earlier): `Body` is a zlib-compressed
-///   blob; `MarkerOrSize` is the *original* byte size used for a sanity
-///   check after decompression.
+/// - `MarkerOrSize == 0`: `Body` is the literal table directly
+///   (uncompressed form, the OTP 28+ compiler default).
+/// - `MarkerOrSize != 0`: `Body` is a zlib-compressed blob;
+///   `MarkerOrSize` is the *original* byte size used for a sanity check
+///   after decompression. OTP 27 and earlier always wrote this form, and
+///   the current compiler still does under its `compressed_literals`
+///   option (implied by `r27` and `r26`).
 ///
 /// The literal table itself is:
 /// ```text
@@ -651,10 +669,10 @@ pub(crate) fn decode_litt(data: &[u8]) -> Result<Vec<Term>, BeamError> {
     let marker_or_size = be_u32(data, 0);
 
     if marker_or_size == 0 {
-        // OTP 28+ uncompressed: literal table starts at offset 4.
+        // Uncompressed: literal table starts at offset 4.
         decode_literal_table(&data[4..])
     } else {
-        // OTP 27 and earlier: zlib-compressed body. Two layers of
+        // zlib-compressed body. Two layers of
         // defense against a zlib-bomb DoS:
         //   1. Reject markers above MAX_LITERAL_TABLE_SIZE up front --
         //      prevents the worst-case Vec::with_capacity allocation.
@@ -805,7 +823,7 @@ pub(crate) fn decode_etf_blob(chunk_id: [u8; 4], data: &[u8]) -> Result<Term, Be
 ///
 /// Decision tree:
 ///
-/// 1. Empty payload -> [`DebugInfo::Empty`] (compiled with `+strip`).
+/// 1. Empty payload -> [`DebugInfo::Empty`].
 /// 2. `data[0] == 0` -> encrypted form; next byte is mode-name length.
 /// 3. Otherwise -> ETF tuple `{debug_info_v1, Backend, Data}`.
 ///
@@ -854,130 +872,66 @@ pub(crate) fn decode_dbgi(data: &[u8]) -> Result<DebugInfo, BeamError> {
         chunk: *b"Dbgi",
         source,
     })?;
-
+    // Shape errors name a bounded description of the offending term
+    // (`tuple/4`, `list(12)`, ...) rather than formatting the whole
+    // decoded subtree, which can be an entire module's abstract code.
+    let shape_error = |expected: &str, got: TermDescription| BeamError::UnexpectedTermShape {
+        chunk: *b"Dbgi",
+        detail: format!("expected {expected}, got {got}"),
+    };
     // Top-level must be a 3-tuple {debug_info_v1, Backend, Data}.
-    let elems = match &term {
-        Term::Tuple(elems) => elems,
-        _ => {
-            return Err(BeamError::UnexpectedTermShape {
-                chunk: *b"Dbgi",
-                detail: format!("expected tuple, got {term:?}"),
-            });
-        }
-    };
-
-    if elems.len() != 3 {
-        return Err(BeamError::UnexpectedTermShape {
-            chunk: *b"Dbgi",
-            detail: format!("expected 3-tuple, got {}-tuple", elems.len()),
-        });
+    let [marker, backend, data_term] = take_tuple(term)
+        .map_err(|got| shape_error("3-tuple {debug_info_v1, Backend, Data}", got))?;
+    if !matches!(&marker, Term::Atom(a) if a.as_str() == "debug_info_v1") {
+        return Err(shape_error(
+            "atom debug_info_v1 at position 0",
+            describe_term(&marker),
+        ));
     }
+    let backend =
+        expect_atom(&backend).map_err(|got| shape_error("atom backend at position 1", got))?;
 
-    // Position 0: atom `debug_info_v1`.
-    match &elems[0] {
-        Term::Atom(a) if a.as_str() == "debug_info_v1" => {}
-        _ => {
-            return Err(BeamError::UnexpectedTermShape {
-                chunk: *b"Dbgi",
-                detail: format!(
-                    "expected atom debug_info_v1 at position 0, got {:?}",
-                    elems[0]
-                ),
-            });
-        }
-    }
-
-    // Position 1: backend atom.
-    let backend_atom = match &elems[1] {
-        Term::Atom(a) => a.clone(),
-        _ => {
-            return Err(BeamError::UnexpectedTermShape {
-                chunk: *b"Dbgi",
-                detail: format!("expected atom backend at position 1, got {:?}", elems[1]),
-            });
-        }
-    };
-
-    // Borrow `elems[2]` rather than cloning the whole subtree up front:
-    // the dispatch arms only keep the leaf sub-terms, so cloning the
-    // entire data term and then extracting from the clone copies the
-    // tree twice. For a 100KB Dbgi blob with a deeply nested abstract
-    // code tree this matters.
-    let data_term = &elems[2];
-
-    match backend_atom.as_str() {
+    match backend.as_str() {
         "erl_abstract_code" => {
-            // Data should be a 2-tuple {AbstractCode, CompileOpts}.
-            match data_term {
-                Term::Tuple(inner) if inner.len() == 2 => Ok(DebugInfo::Erlang {
-                    abstract_code: inner[0].clone(),
-                    compile_opts: inner[1].clone(),
-                }),
-                _ => Err(BeamError::UnexpectedTermShape {
-                    chunk: *b"Dbgi",
-                    detail: format!(
-                        "erl_abstract_code: expected 2-tuple {{AbstractCode, CompileOpts}}, got {data_term:?}"
-                    ),
-                }),
-            }
+            let [abstract_code, compile_opts] = take_tuple(data_term).map_err(|got| {
+                shape_error("erl_abstract_code 2-tuple {AbstractCode, CompileOpts}", got)
+            })?;
+            Ok(DebugInfo::Erlang {
+                abstract_code,
+                compile_opts,
+            })
         }
+        // `elixir_v1` decodes to `DebugInfo::Elixir`; any other version
+        // atom keeps the raw data as `DebugInfo::Other`.
         "elixir_erl" => {
-            // Data should be a 3-tuple {VersionAtom, Map, Specs}.
-            // Recognised: {:elixir_v1, Map, Specs} -> DebugInfo::Elixir.
-            // Unrecognised version atom -> DebugInfo::Other for forward compat.
-            match data_term {
-                Term::Tuple(inner) if inner.len() == 3 => {
-                    match &inner[0] {
-                        Term::Atom(version_atom) if version_atom.as_str() == "elixir_v1" => {
-                            // `inner` is already the destructured Vec from the
-                            // enclosing `Term::Tuple(inner) if inner.len() == 3`
-                            // guard. Clone each child directly rather than
-                            // cloning the entire parent tuple and re-matching.
-                            let version_term = inner[0].clone();
-                            let metadata = inner[1].clone();
-                            let specs = inner[2].clone();
-                            let version = match &version_term {
-                                Term::Atom(a) => a.clone(),
-                                _ => unreachable!(
-                                    "inner.len()==3 + outer guard matched \
-                                     Term::Atom(\"elixir_v1\"); inner[0] is an Atom"
-                                ),
-                            };
-                            Ok(DebugInfo::Elixir {
-                                version,
-                                metadata,
-                                specs,
-                            })
-                        }
-                        Term::Atom(_) => {
-                            // Unrecognised version atom -- forward-compat: treat as Other.
-                            Ok(DebugInfo::Other {
-                                backend: backend_atom.clone(),
-                                data: data_term.clone(),
-                            })
-                        }
-                        _ => Err(BeamError::UnexpectedTermShape {
-                            chunk: *b"Dbgi",
-                            detail: format!(
-                                "elixir_erl: expected atom at position 0 of data tuple, got {:?}",
-                                inner[0]
-                            ),
-                        }),
-                    }
-                }
-                _ => Err(BeamError::UnexpectedTermShape {
-                    chunk: *b"Dbgi",
-                    detail: format!(
-                        "elixir_erl: expected 3-tuple {{Version, Map, Specs}}, got {data_term:?}"
-                    ),
-                }),
+            let [version, metadata, specs] = take_tuple(data_term)
+                .map_err(|got| shape_error("elixir_erl 3-tuple {Version, Map, Specs}", got))?;
+            let version = expect_atom(&version)
+                .map_err(|got| shape_error("elixir_erl version atom at position 0", got))?;
+            if version.as_str() == "elixir_v1" {
+                Ok(DebugInfo::Elixir {
+                    version,
+                    metadata,
+                    specs,
+                })
+            } else {
+                Ok(DebugInfo::Other {
+                    backend,
+                    data: Term::Tuple(vec![Term::Atom(version), metadata, specs]),
+                })
             }
         }
-        _other => Ok(DebugInfo::Other {
-            backend: backend_atom.clone(),
-            data: data_term.clone(),
+        _ => Ok(DebugInfo::Other {
+            backend,
+            data: data_term,
         }),
     }
+}
+
+/// Move the elements out of an owned `N`-tuple term.
+fn take_tuple<const N: usize>(term: Term) -> Result<[Term; N], TermDescription> {
+    let elems = into_tuple(term, N)?;
+    Ok(<[Term; N]>::try_from(elems).unwrap_or_else(|_| unreachable!("into_tuple checked arity")))
 }
 
 #[cfg(test)]
