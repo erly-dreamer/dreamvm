@@ -310,8 +310,7 @@ fn run_rebar3_producer(
         .with_package_cache(package_cache, ProducerPackageManager::Rebar3)
         .with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
-    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3")?;
-    result?;
+    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "rebar3", result)?;
 
     discover_application_graph(
         &project.join("_build").join(&producer.profile).join("lib"),
@@ -352,8 +351,7 @@ fn run_gleam_producer(
         .with_package_cache(package_cache, ProducerPackageManager::Gleam)
         .with_path(producer_path);
     let result = run_producer_command(&command, producer.timeout_seconds);
-    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam")?;
-    result?;
+    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Gleam", result)?;
 
     discover_application_graph(
         &project.join("build/erlang-shipment"),
@@ -401,8 +399,7 @@ fn run_mix_producer(
                 .with_package_cache(package_cache, ProducerPackageManager::Mix)
                 .with_path(producer_path);
         let deps_result = run_producer_command(&deps, producer.timeout_seconds);
-        ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
-        deps_result?;
+        ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix", deps_result)?;
     }
 
     let mut compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"])
@@ -414,8 +411,7 @@ fn run_mix_producer(
         compile = compile.with_env("ERL_AFLAGS", aflags);
     }
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);
-    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
-    compile_result?;
+    ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix", compile_result)?;
 
     discover_mix_applications(&workspace.build_path, normalized_root)
 }
@@ -441,17 +437,43 @@ fn resolve_project(
             project.display()
         ))
     })?;
-    if !project.join(marker).is_file() {
-        return Err(BuildError::BadProducer(format!(
-            "{label} project {} has no {marker}",
-            project.display()
-        )));
+    let marker_path = project.join(marker);
+    match std::fs::metadata(&marker_path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(BuildError::BadProducer(format!(
+                "{label} project {} has no {marker}",
+                project.display()
+            )));
+        }
+        Err(error) => {
+            return Err(BuildError::BadProducer(format!(
+                "cannot inspect the {marker} of {label} project {}: {error}",
+                project.display()
+            )));
+        }
+        Ok(_) => {
+            return Err(BuildError::BadProducer(format!(
+                "{label} project {} has no {marker}",
+                project.display()
+            )));
+        }
     }
     Ok(project)
 }
 
+/// The largest lock snapshot a producer check will read, in bytes. Real
+/// `mix.lock`, `rebar.lock`, and Gleam `manifest.toml` files are far smaller;
+/// the bound keeps a pathological lock from being slurped once as the baseline
+/// and again on every re-read.
+const PRODUCER_LOCK_SNAPSHOT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_optional_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
+    match read_bounded_file(
+        path,
+        PRODUCER_LOCK_SNAPSHOT_LIMIT_BYTES,
+        "lock snapshot limit",
+    ) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -471,17 +493,38 @@ fn ensure_lock_unchanged(
     path: &Path,
     before: Option<&[u8]>,
     label: &str,
+    producer_result: Result<(), BuildError>,
 ) -> Result<(), BuildError> {
-    let after = read_optional_file(path).map_err(|error| {
-        BuildError::BadProducer(format!("cannot re-read {}: {error}", path.display()))
-    })?;
-    if after.as_deref() != before {
-        return Err(BuildError::BadProducer(format!(
-            "{label} changed {}; review or restore the lock, then rebuild",
-            path.display(),
-        )));
+    // A failed re-read is combined with the producer outcome exactly like a
+    // changed lock: the captured command output stays the primary diagnostic.
+    let after = match read_optional_file(path) {
+        Ok(after) => after,
+        Err(error) => {
+            let reread =
+                BuildError::BadProducer(format!("cannot re-read {}: {error}", path.display()));
+            return match producer_result {
+                Err(producer_error) => Err(BuildError::BadProducer(format!(
+                    "{producer_error}\nwhile the command above ran, {reread}"
+                ))),
+                Ok(()) => Err(reread),
+            };
+        }
+    };
+    if after.as_deref() == before {
+        return producer_result;
     }
-    Ok(())
+    let lock_changed = format!(
+        "{label} changed {}; review or restore the lock, then rebuild",
+        path.display(),
+    );
+    match producer_result {
+        // The captured producer failure (with its command output) explains why
+        // the lock moved, so it stays the primary diagnostic.
+        Err(producer_error) => Err(BuildError::BadProducer(format!(
+            "{producer_error}\nwhile the command above ran, the {lock_changed}"
+        ))),
+        Ok(()) => Err(BuildError::BadProducer(lock_changed)),
+    }
 }
 
 #[cfg(test)]

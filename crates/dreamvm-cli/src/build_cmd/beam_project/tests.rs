@@ -978,8 +978,109 @@ fn mix_lock_snapshot_detects_mutation() {
     let lock = project.path().join("mix.lock");
     std::fs::write(&lock, b"%{}\n").unwrap();
     let before = std::fs::read(&lock).unwrap();
-    ensure_lock_unchanged(&lock, Some(&before), "Mix").unwrap();
+    ensure_lock_unchanged(&lock, Some(&before), "Mix", Ok(())).unwrap();
     std::fs::write(&lock, b"%{changed: true}\n").unwrap();
-    let error = ensure_lock_unchanged(&lock, Some(&before), "Mix").unwrap_err();
+    let error = ensure_lock_unchanged(&lock, Some(&before), "Mix", Ok(())).unwrap_err();
     assert!(error.to_string().contains("restore the lock"));
+}
+
+/// A producer that both failed and disturbed its lock reports the captured
+/// command failure first: a changed lock and a failed re-read are appended to
+/// it, never promoted above the command's own output.
+#[test]
+fn a_changed_lock_keeps_the_producer_failure_as_the_primary_error() {
+    let project = tempfile::tempdir().unwrap();
+    let lock = project.path().join("mix.lock");
+    std::fs::write(&lock, b"%{}\n").unwrap();
+    let before = std::fs::read(&lock).unwrap();
+    let producer_error =
+        BuildError::BadProducer("`mix compile` failed with 2\nstdout:\nboom".into());
+    std::fs::write(&lock, b"%{changed: true}\n").unwrap();
+    let error = ensure_lock_unchanged(&lock, Some(&before), "Mix", Err(producer_error))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`mix compile` failed with 2"), "{error}");
+    assert!(error.contains("stdout:\nboom"), "{error}");
+    assert!(
+        error.contains("while the command above ran, the Mix changed"),
+        "{error}"
+    );
+    assert!(error.contains("restore the lock"), "{error}");
+
+    // A rebar3 producer that failed (`producer witness` on stderr, exit 23)
+    // while its lock became unreadable (the file was replaced by a directory)
+    // still reports the command failure first, with the re-read appended.
+    let dir_lock = project.path().join("rebar.lock");
+    std::fs::create_dir(&dir_lock).unwrap();
+    let producer_error = BuildError::BadProducer(
+        "`rebar3 compile` failed with 23\nstderr:\nproducer witness".into(),
+    );
+    let error = ensure_lock_unchanged(&dir_lock, None, "rebar3", Err(producer_error))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("failed with 23"), "{error}");
+    assert!(error.contains("producer witness"), "{error}");
+    assert!(error.contains("cannot re-read"), "{error}");
+    assert!(error.contains("Is a directory"), "{error}");
+    let producer_seen = error.find("producer witness").expect("producer failure");
+    let reread_seen = error.find("cannot re-read").expect("re-read failure");
+    assert!(
+        producer_seen < reread_seen,
+        "the producer failure must stay primary: {error}"
+    );
+
+    // A successful producer over an unreadable lock reports only the re-read.
+    let error = ensure_lock_unchanged(&dir_lock, None, "rebar3", Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot re-read"), "{error}");
+    assert!(error.contains("Is a directory"), "{error}");
+
+    // An unchanged lock propagates the producer failure verbatim.
+    std::fs::write(&lock, b"%{}\n").unwrap();
+    let producer_error = BuildError::BadProducer("`mix compile` failed with 2".into());
+    let error = ensure_lock_unchanged(&lock, Some(&before), "Mix", Err(producer_error))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        BuildError::BadProducer("`mix compile` failed with 2".into()).to_string()
+    );
+}
+
+/// A marker whose path cannot be inspected (here: a regular file named as one
+/// of its parent components) is diagnosed as an inspection failure rather
+/// than reported as missing.
+#[cfg(unix)]
+#[test]
+fn an_uninspectable_project_marker_is_not_reported_as_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("proj");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("blocker"), b"").unwrap();
+
+    let missing = resolve_project(root.path(), Path::new("proj"), "Mix", "gone.exs")
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("has no gone.exs"), "{missing}");
+
+    let uninspectable =
+        resolve_project(root.path(), Path::new("proj"), "Mix", "blocker/marker.exs")
+            .unwrap_err()
+            .to_string();
+    assert!(uninspectable.contains("cannot inspect"), "{uninspectable}");
+    assert!(!uninspectable.contains("has no"), "{uninspectable}");
+}
+
+/// A lock over the snapshot bound fails its read with a clear size message
+/// instead of being slurped whole for comparison.
+#[test]
+fn an_oversize_lock_refuses_its_snapshot_read() {
+    let project = tempfile::tempdir().unwrap();
+    let lock = project.path().join("mix.lock");
+    let oversize = vec![b'%'; 16 * 1024 * 1024 + 1];
+    std::fs::write(&lock, &oversize).unwrap();
+    let error = read_lock(&lock, "Mix").unwrap_err().to_string();
+    assert!(error.contains("lock snapshot limit"), "{error}");
+    assert!(error.contains("mix.lock"), "{error}");
 }

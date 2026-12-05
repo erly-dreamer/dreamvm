@@ -103,7 +103,9 @@ Each `[[project.beam_projects]]` entry resolves `project` and path-qualified
 (`timeout_seconds`, default `1800` seconds / 30 minutes) across dependency
 inspection, fetch, and compile. On Unix, timed-out commands terminate their
 entire process group; captured `stdout` and `stderr` retain up to `1 MiB` per
-stream (head + tail with exact omitted-byte counts).
+stream (head + tail with exact omitted-byte counts). The lock snapshots taken
+before and after each producer step read at most `16 MiB`; a larger lock file
+fails its snapshot read.
 
 - **Mix (`kind = "mix"`):** Runs `mix deps --all`, `mix deps.get --check-locked`
   (when dependencies exist, requiring an unchanged `mix.lock`), and
