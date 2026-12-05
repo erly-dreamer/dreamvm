@@ -370,7 +370,8 @@ dyn_added() -> 10.
         .expect("second call after dev BIF upsert");
     assert_eq!(after, 777);
 
-    // Retire the process-wide dev registration so the fixture leaves no custody.
+    // Retire the crate's dev rows: dispatch stops resolving them, but the
+    // registry keeps the slot and still reports the crate's generation.
     let outcome = CoreBifRegistry::retire_dev_bifs("neg_ic_crate", 2);
     assert_eq!(outcome.retired, [("neg_ic_probe", "dyn_added", 0)]);
     assert!(outcome.kept.is_empty());
