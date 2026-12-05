@@ -2,10 +2,9 @@
 
 // Criterion benchmarks for Atom: construction, clone, hash, and equality.
 //
-// Representative lengths (per scope doc performance budget):
-//   short  -- "gen_server"   (10 bytes / 10 chars)
-//   medium -- 50 ascii chars
-//   long   -- 250 ascii chars (near the 255-char OTP cap)
+// Input lengths (repeated ASCII characters unless the label says otherwise):
+//   short: 10 chars, medium: 50 chars, long: 250 chars (near the 255-char
+//   OTP cap)
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -76,7 +75,7 @@ fn bench_eq_equal(c: &mut Criterion) {
     let mut g = c.benchmark_group("atom/eq_equal");
     for (label, len) in [("short_10", 10), ("medium_50", 50), ("long_250", 250)] {
         let a = make_atom(len);
-        let b = make_atom(len); // different Arc, same content
+        let b = make_atom(len); // independently constructed, same content
         g.bench_with_input(
             BenchmarkId::new("eq_equal", label),
             &(a, b),
