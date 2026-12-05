@@ -34,7 +34,8 @@ fn synthetic_4096_key_identical_full_hash_collision_path_copy_and_gc_promotion()
 
         // Insert 4,096 distinct keys under ONE identical 64-bit hash, forcing a 13-level
         // single-child bitmap spine terminating in a 4,096-entry `HDR_HAMT_NODE` collision
-        // node (`is_hamt_collision`).
+        // node (`is_hamt_collision`). Single fixed-hash contract: construction and every
+        // lookup below pass this same synthetic hash.
         for i in 0..ENTRIES {
             let key = RawWord::small(i as i64);
             let val = RawWord::small((i as i64) + 10_000);
@@ -163,9 +164,11 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
         // Small Young heap (32 words) forces `OverflowScratch` spill during map promotion.
         let mut owner = RegionOwner::with_capacity(32, 256);
 
-        // 1. Multi-depth hash prefix collisions sharing 1, 3, and 12 of the 13 five-bit
-        //    routing fields, plus a full 64-bit collision (all 13 fields equal -> inline
-        //    collision node)
+        // 1. Insert keys under distinct synthetic hashes and a full 64-bit collision.
+        //    A collision displaces the existing leaf under the incoming key's hash, so
+        //    only the fully-shared pair (keys 5 and 6, inserted last under one identical
+        //    hash) is asserted to resolve: lookups carrying a key's original hash can
+        //    miss after it was displaced.
         let (mut root, ov1) = owner
             .with_heap_mut(|heap| {
                 let mut h = alloc_empty_hamt_raw(heap);

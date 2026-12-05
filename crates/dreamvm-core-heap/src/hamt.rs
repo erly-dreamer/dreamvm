@@ -52,7 +52,8 @@ const HAMT_MAX_LEVEL: usize = 13;
 /// Max words after `hdr` in any CHAMP bitmap node: `[size?, meta, 32 * (k, v)]` = `66` words.
 const CHAMP_MAX_BODY_WORDS: usize = 2 + 2 * HAMT_FANOUT;
 
-/// The most child steps from a trie's head to a leaf: 13 bitmap levels plus a collision node.
+/// The most trie nodes on one head-to-leaf path: 13 bitmap nodes plus a terminal collision
+/// node (`13` child edges).
 pub const HAMT_MAX_PATH: usize = 14;
 
 const HAMT_COLLISION_FLAG: u64 = 1 << 7;
@@ -69,7 +70,7 @@ const COLLISION_META_TAG: i64 = COLLISION_META_KIND << 32;
 
 /// Encodes a CHAMP head or inner `HDR_HAMT_NODE` header word.
 ///
-/// Pure-data nodes (`nodemap == 0`, >85% of inner nodes) omit the `meta` word completely
+/// Pure-data nodes (`nodemap == 0`) omit the `meta` word completely
 /// (`payload_len = 2 * popcnt(datamap)`). Branch nodes (`nodemap != 0`) store `champ_meta_word`
 /// at `payload[0]` (`payload_len = 1 + 2 * popcnt(datamap) + popcnt(nodemap)`).
 #[inline(always)]
@@ -922,8 +923,9 @@ pub fn hamt_get<'a, 'turn>(
         .map(BrandWord::from_raw_unchecked_brand)
 }
 
-/// Exact key equality: word identity short-circuits immediates, tuples, and conses; anything
-/// else compares by `=:=` once either side is boxed.
+/// Exact key equality: equal words win immediately (immediates and the same boxed
+/// coordinate twice); distinct boxed keys, including tuples and conses, compare
+/// structurally by `=:=`.
 #[inline(always)]
 fn hamt_keys_eq(
     read: &TurnRead<'_, '_>,
@@ -1185,6 +1187,11 @@ impl HamtWalk {
     }
 
     /// Resumes a walk at the encoded `u128` `path` in `root`.
+    ///
+    /// Reads only the fields down to the pair the walk settles on: the 13 five-bit slot
+    /// fields, then, on a level-13 collision bucket, one full `u32` step. Path bits above
+    /// the settled pair are ignored, so a path recorded for an earlier (shallower) leaf
+    /// keeps resolving to that leaf.
     pub fn at_path(
         heap: &HeapMut<'_>,
         root: RawWord,
@@ -1224,7 +1231,8 @@ impl HamtWalk {
         }
     }
 
-    /// Encodes the walk's settled position as a compact `u128` path.
+    /// Encodes the walk's settled position as a compact `u128` path. Bits above the
+    /// settled pair's fields stay zero; [`Self::at_path`] ignores them.
     #[must_use]
     pub fn path(&self) -> Option<u128> {
         let mut path = 0u128;
@@ -1366,10 +1374,12 @@ pub fn hamt_insert_raw(
 
 /// Insert entry allowing explicit `custom_hash` for deterministic collision-bucket testing.
 ///
-/// `custom_hash` routes the key's leaf placement and is carried down as the forced leaf hash
-/// for a displaced pair, so the caller owns routing consistency: every later lookup or removal
-/// on such a trie must pass the same hash via [`hamt_get_in_heap_with_hash`], and the trie is
-/// not routable by [`dream_map_hash64`], which is what production maps hash keys with.
+/// Single fixed-hash contract: every key in such a trie is inserted under one caller-chosen
+/// hash, and a collision displaces the existing leaf under that same incoming hash, so only
+/// lookups that pass the identical synthetic hash via [`hamt_get_in_heap_with_hash`] resolve
+/// (a trie built with several distinct synthetic hashes is only partially routable). The
+/// synthetic hash exists only on this insert and lookup seam: operations that hash for
+/// themselves, such as [`hamt_remove_raw`], route by [`dream_map_hash64`] and will miss.
 pub fn hamt_insert_with_custom_hash_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -1651,6 +1661,9 @@ fn hamt_insert_collision(
 }
 
 /// `Map#{Key := Value}` on a large map: `None` when no key is `=:=` to `key`.
+///
+/// Like [`hamt_insert_raw`], assumes `root` is a canonical trie this module produced;
+/// raw callers must supply canonical graphs.
 pub fn hamt_update_existing_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -1789,6 +1802,11 @@ fn hamt_update_existing_collision(
 }
 
 /// Path-copying removal of the key `=:=` to `key` from a large map: `None` when absent.
+///
+/// Like [`hamt_insert_raw`], assumes `root` is a canonical trie this module produced.
+/// Raw removal leaves demotion to its caller: a trie that empties or drops to a single
+/// surviving pair reports [`HeapErr::BadMap`] instead of rebuilding a smaller map (see
+/// [`hamt_take_raw`] for the demoting entry).
 pub fn hamt_remove_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -1806,6 +1824,9 @@ pub fn hamt_remove_raw(
 /// Removes the key `=:=` to `key` from a large map and returns the new map and the removed
 /// value, ordering mixed keys in term order when a `33`-entry trie demotes to a `32`-key
 /// `FlatMap`.
+///
+/// Assumes `root` is a canonical trie this module produced; above the demotion boundary
+/// it delegates to [`hamt_remove_raw`]'s path-copying removal.
 pub fn hamt_take_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&dreamvm_core_word::AtomTable>,
@@ -2157,7 +2178,6 @@ pub struct HamtBulk {
     same_hash: Vec<u32>,
     tasks: Vec<BulkTask>,
     started: bool,
-    finished: bool,
     leaves: u64,
 }
 
@@ -2236,14 +2256,14 @@ impl HamtBulk {
     /// The distinct pairs collected, in first-seen order. Only meaningful during collection:
     /// [`Self::build`]'s partitioning reorders the entry list, so call this before `build`.
     pub fn pairs<'r>(
-        &self,
+        &'r self,
         roots: &'r [RawWord],
         base: usize,
     ) -> impl Iterator<Item = (RawWord, RawWord)> + 'r {
-        let pairs: Vec<usize> = self.entries.iter().map(|e| e.pair as usize).collect();
-        pairs
-            .into_iter()
-            .map(move |p| (roots[base + 2 * p], roots[base + 2 * p + 1]))
+        self.entries.iter().map(move |e| {
+            let off = base + 2 * e.pair as usize;
+            (roots[off], roots[off + 1])
+        })
     }
 
     /// Builds the 32-way CHAMP trie bottom-up in bounded slices of `units` work.
@@ -2269,10 +2289,6 @@ impl HamtBulk {
                 end: self.entries.len(),
             });
         }
-        debug_assert!(
-            !self.finished,
-            "build already completed; a second call would pop the root again"
-        );
         let results = base + 2 * self.entries.len();
         let mut spent = 0u64;
         let mut kvs_buf = [RawWord::nil(); 2 * HAMT_FANOUT];
@@ -2488,7 +2504,6 @@ impl HamtBulk {
         }
         self.scratch.clear();
         debug_assert_eq!(roots.len(), results + 1);
-        self.finished = true;
         Ok(roots.pop())
     }
 

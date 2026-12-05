@@ -302,11 +302,12 @@ pub mod clock {
     /// or [`monotonic_elapsed_duration`] on `RealDriver`), in that precedence order.
     ///
     /// Under an active [`ClockEntropyRealm`] this delegates to [`monotonic_time_ns`], so in
-    /// the `DeterministicSim` mode every observation advances the realm's clock by `step_ns`;
-    /// `Host` and `Coarsened` realms sample the host clock without advancing anything, and
-    /// a `Coarsened` realm quantizes the sample. Cloning a realm shares its `current_ns`,
-    /// entropy, and last-now atomics, so assigning samples to concurrent callers depends on
-    /// driver order, not on per-caller isolation.
+    /// the `DeterministicSim` mode every observation advances the realm's clock by `step_ns`.
+    /// `Host` and `Coarsened` realms read an active legacy virtual clock
+    /// ([`enter_virtual_clock_ns`]) first and fall back to the host clock; neither realm
+    /// advances anything, and a `Coarsened` realm quantizes whichever source it reads.
+    /// Cloning a realm shares its `current_ns`, entropy, and last-now atomics, so assigning
+    /// samples to concurrent callers depends on driver order, not on per-caller isolation.
     #[inline]
     pub fn elapsed_monotonic_ns() -> u128 {
         if HAS_CLOCK_REALM.with(Cell::get) {
