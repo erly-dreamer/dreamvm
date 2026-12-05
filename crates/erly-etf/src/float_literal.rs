@@ -1,18 +1,24 @@
 //! Rendering an [`EtfFloat`] as Erlang source text.
 //!
-//! ETF is a binary format, so this module is the one place in the crate
-//! that reaches for source syntax. It lives here because the rendering
+//! ETF is a binary format, so a float leaves this crate either as wire
+//! bytes or as Erlang source text; this module owns the shared
+//! source-syntax rendering rule. It lives here because the rendering
 //! rule leans on an invariant that only [`EtfFloat`] carries: the value
 //! is finite, so the renderer never has to decide what `inf` or `NaN`
-//! would look like as an Erlang literal (nothing does -- Erlang has no
+//! would look like as an Erlang literal (nothing does; Erlang has no
 //! syntax for either).
 //!
-//! Every pretty-printer in the workspace that emits a float literal
-//! calls [`push_float_literal`]: `erly-release` (`appup`, `relup`,
-//! `app_resource`) and `erly-syntax` (`erl_ast`). This mirrors how atom
-//! quoting lives once in `erly_symbols::push_atom_name` per ADR 0004.
+//! The workspace's Erlang-source printers that emit a float literal
+//! call [`push_float_literal`]: `erly-release` (`.appup`, `.relup`,
+//! `.app` source) and `erly-syntax` (`erl_ast`). Dialect renderers that
+//! reproduce other tools' float text keep their own formats
+//! (`consult`'s round-trip-exact `{:.17e}` and `ei_print`'s C printf
+//! `%f`). This mirrors how atom quoting lives once in
+//! `erly_symbols::push_atom_name` per ADR 0004.
 
-use alloc::string::{String, ToString as _};
+use alloc::string::String;
+
+use core::fmt::Write as _;
 
 use crate::term::EtfFloat;
 
@@ -68,7 +74,7 @@ use crate::term::EtfFloat;
 /// ```
 pub fn push_float_literal(out: &mut String, value: EtfFloat) {
     let start = out.len();
-    out.push_str(&value.value().to_string());
+    let _ = write!(out, "{}", value.value());
     if !out[start..].contains('.') {
         out.push_str(".0");
     }
@@ -108,10 +114,11 @@ mod tests {
         assert_eq!(render(1e-10), "0.0000000001");
     }
 
-    /// The guard the doc comment rests on: `Display` never reaches for
-    /// exponent notation, at any magnitude a finite `f64` can hold. If
-    /// this ever changes, the `'.'`-only check silently starts emitting
-    /// literals Erlang's scanner rejects.
+    /// Sampled guard for the doc comment's claim that `Display` never
+    /// reaches exponent notation: the extremes a finite `f64` can hold
+    /// (`MAX`, `MIN`, smallest positive, smallest subnormal) plus round
+    /// magnitudes. If `Display` ever changes, the `'.'`-only check
+    /// silently starts emitting literals Erlang's scanner rejects.
     #[test]
     fn display_never_emits_exponent_notation() {
         for v in [
