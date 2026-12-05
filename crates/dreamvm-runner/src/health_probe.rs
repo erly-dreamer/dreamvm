@@ -24,9 +24,11 @@
 //! path. It does not parse headers, query strings, or request bodies -- this
 //! is a k8s probe target, not a general HTTP server. A request that does not
 //! fit the two-route model gets a 404. The parser is intentionally minimal:
-//! it reads up to 4 KiB, finds the first line, splits on space, and checks
-//! the path prefix. Malformed requests are silently dropped (the connection
-//! is closed without a response). Each accepted connection is handled on a
+//! it reads up to 4 KiB once, finds the first line, splits on spaces, and
+//! matches the exact path. A connection that closes or errors before a
+//! readable first line arrives is dropped without a response; anything
+//! readable is answered (invalid UTF-8 simply fails the route match and gets
+//! a 404). Each accepted connection is handled on a
 //! dedicated `tokio::spawn` task so a slow probe (e.g. a stuck curl) does not
 //! block the listener loop.
 //!
@@ -112,7 +114,18 @@ pub async fn serve(
     context: Option<AccountingContext>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
-    let bound = listener.local_addr().unwrap_or(bind_addr);
+    serve_on(listener, ready, context).await
+}
+
+/// Serve the health probe on an already-bound listener until the task is
+/// cancelled. Split from [`serve`] so tests can drive the production accept
+/// loop on an ephemeral port they control.
+async fn serve_on(
+    listener: TcpListener,
+    ready: ReadyFlag,
+    context: Option<AccountingContext>,
+) -> std::io::Result<()> {
+    let bound = listener.local_addr()?;
     tracing::info!(
         bind = %bound,
         "health probe listening (GET /healthz, GET /readyz)"
@@ -141,11 +154,14 @@ pub async fn serve(
 /// (e.g. `GET /readyz HTTP/1.1\r\nHost: ...\r\n\r\n` is under 100 bytes).
 /// We only care about the first line (method + path); headers are ignored.
 async fn handle_connection(mut stream: TcpStream, ready: ReadyFlag) {
-    // Read up to 4 KiB; stop early once we see \n (end of the request line).
+    // One read of up to 4 KiB. Whatever arrives is the request head: the
+    // request line ends at the first `\n` when one is present, and a read
+    // that stops short of a newline (e.g. `GET /hea`) still parses as far as
+    // it got.
     let mut buf = [0u8; 4096];
     let n = match stream.read(&mut buf).await {
         Ok(n) if n > 0 => n,
-        _ => return, // connection closed or error; drop silently
+        _ => return, // zero-byte read or read error: nothing to route
     };
     let raw = &buf[..n];
 
@@ -219,7 +235,8 @@ mod tests {
     use tokio::net::TcpStream;
 
     /// Bind the probe on an ephemeral port, return the actual bound address
-    /// and the ready flag.
+    /// and the ready flag. Drives the production accept loop via
+    /// [`serve_on`], so the tests exercise the listener path they assert on.
     async fn start_probe() -> (SocketAddr, ReadyFlag) {
         let ready = ReadyFlag::new();
         let ready_clone = ready.clone();
@@ -227,41 +244,40 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
 
-        // Spawn the serve loop but drive it from the already-bound listener
-        // so the test controls the port.
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let r = ready_clone.clone();
-                tokio::spawn(handle_connection(stream, r));
-            }
-        });
+        tokio::spawn(serve_on(listener, ready_clone, None));
 
         (addr, ready)
     }
 
+    /// One probe exchange, bounded so a stalled leg fails this test with a
+    /// name instead of hanging until the test-runner cap.
     async fn get(addr: SocketAddr, path: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect(addr).await.expect("connect");
-        let request = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", path);
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .expect("write request");
-        stream.shutdown().await.ok();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let request = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", path);
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("write request");
+            stream.shutdown().await.ok();
 
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .await
-            .expect("read response");
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .await
+                .expect("read response");
 
-        // Parse the status code from the first line.
-        let status: u16 = response
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        (status, response)
+            // Parse the status code from the first line.
+            let status: u16 = response
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (status, response)
+        })
+        .await
+        .expect("probe exchange timed out")
     }
 
     #[tokio::test]

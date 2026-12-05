@@ -61,6 +61,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resolve_dir_refuses_a_regular_file_as_not_a_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("plain-file");
+        std::fs::write(&file, b"bytes").unwrap();
+
+        let error = super::resolve_dir(Some(&file)).unwrap_err();
+        assert!(
+            error.contains("not a directory") && error.contains(&file.display().to_string()),
+            "a regular file must be named as a wrong-kind entry: {error}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn create_symlink_detects_correct_existing() {
@@ -1333,13 +1346,18 @@ fn owner_marker_path(directory: &Path, name: &str) -> PathBuf {
 fn resolve_dir(arg: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(d) = arg {
         // Explicit directory: it must already exist (we do not create it;
-        // that is the installer's job).
-        if d.is_dir() {
-            return d
+        // that is the installer's job). Metadata distinguishes a missing
+        // directory from a wrong-kind entry and from an unreadable path.
+        return match std::fs::metadata(d) {
+            Ok(meta) if meta.is_dir() => d
                 .canonicalize()
-                .map_err(|error| format!("cannot resolve {}: {error}", d.display()));
-        }
-        return Err(format!("directory does not exist: {}", d.display()));
+                .map_err(|error| format!("cannot resolve {}: {error}", d.display())),
+            Ok(_) => Err(format!("not a directory: {}", d.display())),
+            Err(error) => Err(format!(
+                "cannot use directory {} (does it exist?): {error}",
+                d.display()
+            )),
+        };
     }
 
     // Default: the directory of the running binary.
