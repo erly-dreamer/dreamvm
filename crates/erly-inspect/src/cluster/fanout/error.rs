@@ -11,10 +11,12 @@ use erly_etf::Term;
 /// from single-answer aggregation
 /// helpers (`whereis_anywhere`, `partition_view`).
 ///
-/// Each variant preserves the typed source so callers can distinguish
-/// retryable failures (`Timeout`, `NodeDown`) from fatal ones (`BadRpc`,
-/// `BadReply`) programmatically, without string-matching on a flattened
-/// message.
+/// Each variant preserves the typed source so callers can classify failures
+/// programmatically (e.g. tell a transport timeout from a malformed reply or
+/// a `{badrpc, Reason}` envelope) without string-matching on a flattened
+/// message. The variants carry the cause; whether a given failure warrants a
+/// retry is the caller's decision, since it depends on the operation and the
+/// retained reason.
 #[derive(Debug)]
 pub enum FleetError {
     /// An error building the cluster RPC request (encode side, invalid
@@ -51,17 +53,19 @@ pub enum FleetError {
         /// Captured dist-layer close reason, if any.
         reason: Option<NodeDownReason>,
     },
-    /// The peer left the pool between the start-of-call `Up` snapshot and
-    /// dispatch (it was removed, or its worker exited mid-call).
+    /// The pool lost the peer's outcome: it was removed before dispatch,
+    /// or its worker exited mid-call and dropped the reply channel.
     ///
     /// This is pool-level churn, distinct from [`FleetError::NodeDown`] (a
     /// dist-layer disconnect detected *during* an in-flight RPC, which may
     /// carry a `NodeDownReason`). A caller chasing `PeerGone` by tuning
-    /// per-peer timeouts is chasing the wrong signal: the peer was already
-    /// gone before the call was sent. Mirrors
+    /// per-peer timeouts is chasing the wrong signal. Because the two
+    /// custody outcomes (removed pre-dispatch vs mid-call worker loss)
+    /// surface identically, this variant does not establish whether the
+    /// per-peer closure ever ran. Mirrors
     /// `erly_dist::pool::blocking::FanOutError::PeerGone`.
     PeerGone {
-        /// The peer that had left the pool before dispatch.
+        /// The peer whose outcome the pool lost.
         node: erly_symbols::NodeName,
     },
     /// The pool had zero peers in `Up` state at survey start. Distinguishes
@@ -83,9 +87,10 @@ impl fmt::Display for FleetError {
             Self::NodeDown { reason: None } => {
                 write!(f, "node down: pending RPC id became unknown")
             }
-            Self::PeerGone { node } => {
-                write!(f, "peer {node} left the pool before dispatch")
-            }
+            Self::PeerGone { node } => write!(
+                f,
+                "peer {node} was lost by the pool before its outcome was attributed"
+            ),
             Self::NoPeers => write!(f, "no peers in Up state at survey start"),
         }
     }

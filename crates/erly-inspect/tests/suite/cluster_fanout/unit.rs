@@ -79,8 +79,12 @@ fn fleet_result_is_complete_false_with_skipped() {
 
 #[test]
 fn fleet_result_empty_is_not_complete() {
-    // A vacuously-empty result (no peers in scope at all) is not complete --
-    // "every registered peer was contacted" is false when zero peers were in scope.
+    // A vacuously-empty result (no peers in scope at all) is not complete.
+    // Completeness demands positive evidence that at least one peer
+    // answered cleanly, so a zero-peer survey reports "no data" rather
+    // than vacuously satisfying "every peer answered". (The crate makes
+    // the nonempty requirement explicit rather than relying on the
+    // universal quantifier, which would be vacuously true here.)
     let r: FleetResult<u32> = make_fleet_result(vec![], vec![], vec![]);
     assert!(!r.is_complete());
     assert_eq!(r.success_count(), 0);
@@ -99,9 +103,15 @@ fn fleet_result_mixed_buckets() {
         vec![("n2@127.0.0.1", FleetError::Adapter(io_err))],
         vec!["n3@127.0.0.1"],
     );
-    // Total peer count = 1 + 1 + 1 = 3
+    // Each bucket must independently hold exactly its own peer: the sum
+    // alone cannot catch a peer landing in two buckets or in none.
     assert!(!r.is_complete());
-    assert_eq!(r.success_count() + r.failure_count() + r.skipped.len(), 3);
+    assert_eq!(r.success_count(), 1);
+    assert_eq!(r.failure_count(), 1);
+    assert_eq!(r.skipped.len(), 1);
+    assert_eq!(r.successes[0].0.as_str(), "n1@127.0.0.1");
+    assert_eq!(r.failures[0].0.as_str(), "n2@127.0.0.1");
+    assert_eq!(r.skipped[0].0.as_str(), "n3@127.0.0.1");
 }
 
 proptest! {
@@ -157,9 +167,19 @@ fn fleet_error_bad_reply_display() {
             got: TermDescription::Atom("undefined".to_owned()),
         },
     };
+    // The display must carry the whole diagnostic chain: the fleet-level
+    // classification, the full parse context, and the retained offending
+    // value.
     let s = e.to_string();
     assert!(s.contains("reply parse error"), "got: {s}");
-    assert!(s.contains("system_info"), "got: {s}");
+    assert!(
+        s.contains("system_info(process_count)"),
+        "full context must survive flattening, got: {s}"
+    );
+    assert!(
+        s.contains("undefined"),
+        "the rejected value description must survive flattening, got: {s}"
+    );
 }
 
 #[test]
@@ -205,7 +225,7 @@ fn fleet_error_peer_gone_display() {
         node: node("gone@127.0.0.1"),
     };
     let s = e.to_string();
-    assert!(s.contains("left the pool"), "got: {s}");
+    assert!(s.contains("lost by the pool"), "got: {s}");
     assert!(s.contains("gone@127.0.0.1"), "got: {s}");
 }
 
@@ -218,12 +238,13 @@ fn fleet_error_no_peers_display() {
 
 #[test]
 fn fleet_error_peer_gone_is_distinct_from_node_down() {
-    // Pool-level churn (`PeerGone`: peer left the pool before dispatch) is a
-    // different failure kind from a dist-layer mid-call disconnect
-    // (`NodeDown`, which may carry a `NodeDownReason`). Before this fix,
-    // `FanOutError::PeerGone` was collapsed into `NodeDown { reason: None }`,
-    // erasing the distinction. A consumer must be able to tell them apart:
-    // chasing `PeerGone` with per-peer-timeout tuning is the wrong signal.
+    // Pool-level churn (`PeerGone`: the pool lost the peer before any
+    // outcome could be attributed to its call) is a different failure kind
+    // from a dist-layer mid-call disconnect (`NodeDown`, which may carry a
+    // `NodeDownReason`). A consumer must be able to tell them apart
+    // programmatically: chasing `PeerGone` with per-peer-timeout tuning is
+    // the wrong signal. The assertions pin both the variant separation and
+    // its observable Display effect.
     let peer_gone = FleetError::PeerGone {
         node: node("churned@127.0.0.1"),
     };
@@ -240,13 +261,21 @@ fn fleet_error_peer_gone_is_distinct_from_node_down() {
         "PeerGone must not be confusable with NodeDown"
     );
     assert!(matches!(node_down, FleetError::NodeDown { .. }));
+    assert_ne!(
+        peer_gone.to_string(),
+        node_down.to_string(),
+        "PeerGone and NodeDown must render as distinct failures"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // FleetError typed discrimination
 //
-// Demonstrates that consumers can distinguish retryable from fatal failures
-// programmatically, without string-matching on a flattened message.
+// Demonstrates that consumers can classify failures programmatically,
+// without string-matching on a flattened message. The retry/fatal split
+// below is one example caller policy: the error variants carry the typed
+// cause, and whether a cause warrants a retry is the caller's decision
+// (e.g. `BadRpc` retains its reason term for exactly that judgment).
 // This is the load-bearing resilience guarantee introduced by the typed
 // variants (resilience discipline, `CONTRIBUTING.md`: errors are values, source chain
 // preserved).
@@ -256,7 +285,8 @@ fn fleet_error_peer_gone_is_distinct_from_node_down() {
 fn fleet_error_typed_discrimination_timeout_vs_bad_rpc() {
     // A consumer deciding whether to retry a failed peer can distinguish
     // a transient timeout from a definitive {badrpc, Reason} without
-    // parsing any string.
+    // parsing any string. The predicates below are one example caller
+    // policy, not a prescription shipped by this crate.
     let timeout_err = FleetError::Timeout;
     let bad_rpc_err = FleetError::BadRpc(Term::Atom(
         Atom::from_utf8(b"noconnection").expect("valid atom"),
@@ -358,8 +388,9 @@ fn build_partition_view(raw: Vec<(&str, Vec<&str>)>) -> PartitionView {
 #[test]
 fn partition_view_healthy_three_nodes() {
     // All three nodes agree on the same two peers.
-    // OTP semantics: `erlang:nodes()` returns *other* nodes, not self
-    // (erlang.erl:11525-11533: `nodes() -> nodes(visible)`).
+    // OTP semantics: `erlang:nodes()` returns *other* visible nodes, not
+    // self (documented in `erts/preloaded/src/erlang.erl` as equivalent to
+    // `nodes(visible)`; the preloaded entry is a NIF stub).
     // So n1 sees [n2, n3]; n2 sees [n1, n3]; n3 sees [n1, n2].
     // `PartitionView::compute` normalises each observer's view by inserting
     // the observer into its own view before computing the derived sets, so a
@@ -650,10 +681,10 @@ fn partition_view_compute_carries_no_outcomes() {
 fn partition_view_with_outcomes_preserves_unreachable_and_skipped() {
     // The consensus computation runs over the answering peers; the peers that
     // failed to answer (`unreachable`) and were not dispatched to (`skipped`)
-    // are carried verbatim, NOT folded into the consensus. This is the F-0001
-    // / F-0002 guarantee: a consumer can tell "node did not answer" from
-    // "node sees a different cluster." Reverting to `compute(views_only)`
-    // would drop both sets and present a falsely-confident consensus.
+    // are carried verbatim, NOT folded into the consensus: a consumer can
+    // tell "node did not answer" from "node sees a different cluster."
+    // Reverting to `compute(views_only)` would drop both sets and present a
+    // falsely-confident consensus.
     let n1 = node("n1@127.0.0.1");
     let n2 = node("n2@127.0.0.1");
     let unreachable_node = node("n3@127.0.0.1");
