@@ -18,12 +18,14 @@
 //!   output.
 //! * **stderr** carries the usage text, the `erl_call: ...` diagnostics, and the
 //!   `-v` / `-d` flag dump, byte for byte -- including OTP's own `manchine` and
-//!   `combinated` typos, which are part of the text a test compares.
+//!   `combinated` typos, which are part of the text a test compares. Like OTP's,
+//!   the `-v` / `-d` output echoes the `-c` cookie in plain text.
 //! * **exit status** is load-bearing. `0` for success, for `-?`, for a
 //!   conflicting flag combination, and for `-q` against a node that is already
 //!   gone; `1` for a usage error or a failed connect; `255` for a `-a` argument
 //!   that will not parse or whose call never reached the peer (OTP calls
-//!   `exit(-1)`); and death by `SIGALRM` when `-timeout` expires.
+//!   `exit(-1)`); and death by `SIGALRM` when `-timeout` expires. `alarm(2)`
+//!   exists only on Unix, so elsewhere `-timeout` is refused with exit `1`.
 //!
 //! ## The flags this entry refuses
 //!
@@ -58,6 +60,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use erly_dist::AsyncAdapter;
 use erly_dist::rpc::{GenServerTarget, LocalCaller, Rpc, Status};
 use erly_dist::tokio::{
     AliveResolution, ConnectOptions, DFlag, DFlags, DistConnection, HandshakeIdentity,
@@ -91,14 +94,10 @@ const POLL_SLICE: Duration = Duration::from_millis(100);
 // ---------------------------------------------------------------------------
 
 /// The parsed command line, mirroring `erl_call.c`'s `struct call_flags`.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 struct Flags {
     /// `-s`: start a node if the target is not already running.
     startp: bool,
-    /// `-c` was given. OTP distinguishes this from a non-empty cookie: without
-    /// `-c` the cookie pointer is reset to NULL and `ei` reads
-    /// `~/.erlang.cookie` instead.
-    cookiep: bool,
     /// `-m`: read an Erlang module from stdin, write it to the peer, compile it.
     modp: bool,
     /// `-e`: evaluate stdin as Erlang expressions.
@@ -122,7 +121,8 @@ struct Flags {
     port: Option<u16>,
     /// The host part of `-address`, when it carried one.
     hostname: Option<String>,
-    /// `-c COOKIE`.
+    /// `-c COOKIE`, or `None` when `-c` was not given and `ei` falls back to
+    /// `$HOME/.erlang.cookie`. An empty `-c ''` is still `Some`.
     cookie: Option<String>,
     /// `-sname` / `-name` / `-n` target.
     node: Option<String>,
@@ -297,10 +297,7 @@ fn parse(progname: &str, args: &[String]) -> Parsed {
                             return Parsed::Stop(usage_arg(progname, &format!("{arg} ")));
                         };
                         match letter {
-                            b'c' => {
-                                flags.cookiep = true;
-                                flags.cookie = Some(value.clone());
-                            }
+                            b'c' => flags.cookie = Some(value.clone()),
                             b'n' => {
                                 flags.node = Some(value.clone());
                                 flags.use_long_name = true;
@@ -332,16 +329,14 @@ fn parse(progname: &str, args: &[String]) -> Parsed {
         return Parsed::Stop(ExitCode::SUCCESS);
     }
 
-    // `ei` only consults the `-c` value when `-c` was actually given; otherwise
-    // it falls back to `~/.erlang.cookie` (erl_call.c:429).
-    if !flags.cookiep {
-        flags.cookie = None;
-    }
     Parsed::Go(Box::new(flags))
 }
 
 /// C `strtol(s, NULL, 10)`: leading space, an optional sign, then as many
-/// digits as parse. No digits means 0, and trailing junk is ignored.
+/// digits as parse. No digits means 0, and trailing junk is ignored. Overflow
+/// saturates at `i64::MAX` before the sign is applied, so the result stays in
+/// `-i64::MAX..=i64::MAX`; the `-address` and `-timeout` range checks reject
+/// either end.
 fn strtol(text: &str) -> i64 {
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -527,8 +522,12 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         (None, None) => unreachable!("run() rejects a command line with no target"),
     };
 
-    // `-address` never resolves a name, so only the named form can fail here.
-    if flags.port.is_none() && !host_resolves(&peer_host) {
+    // OTP resolves the target host for both forms before connecting
+    // (erl_call.c:509), except this host itself: when its own name does not
+    // resolve, OTP falls back to localhost and skips the check (erl_call.c:456,
+    // 502). A host that does resolve passes either way, so only another host
+    // is checked.
+    if peer_host != this_host && !host_resolves(&peer_host) {
         eprintln!("erl_call: can't ei_gethostbyname({peer_host})");
         return 1;
     }
@@ -553,6 +552,8 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
                     return 0;
                 }
                 match flags.port {
+                    // OTP prints the host as given, empty when it defaulted to
+                    // this one (erl_call.c:550).
                     Some(port) => eprintln!(
                         "erl_call: failed to connect to node with address \"{}:{port}\"",
                         flags.hostname.as_deref().unwrap_or("")
@@ -648,10 +649,10 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
         //
         // One rule lives here rather than in the shared scanner. `ei_format`
         // reads `~` as a format directive that consumes a C vararg, and
-        // `erl_call` calls it with none, so *any* tilde -- inside a quoted
-        // string as much as bare -- makes the parse fail. `erly-ei-term`
-        // models the term grammar, not the directive escape, so the check is
-        // applied before handing it the text.
+        // `erl_call` calls it with none, so *any* tilde, inside a quoted
+        // string as much as bare, makes the parse fail. `erly_etf`'s
+        // `ei_term` parser models the term grammar, not the directive escape,
+        // so the check is applied before handing it the text.
         let parsed = if args_text.contains('~') {
             Err(())
         } else {
@@ -815,9 +816,10 @@ async fn dial(
         // `-address` names a distribution port, not a node, so there is no
         // EPMD step and the peer's node name is unknown until it announces
         // itself mid-handshake. OTP's `ei_connect_host_port` simply never
-        // checks the name; erly's initiator always does, so the name is
-        // learned from the mismatch the first attempt raises and the dial is
-        // repeated with it. Two connects, one observable outcome.
+        // checks the name; erly's initiator always does. So the first attempt
+        // is a probe under a placeholder name: its handshake fails on the name
+        // mismatch, which reports the peer's real name, and a second, separate
+        // connection dials with that name. The peer sees both attempts.
         Some(port) => {
             let address = resolve_address(peer_host, port).ok_or(())?;
             let probe =
@@ -876,12 +878,12 @@ fn peer_name_from_mismatch(error: &erly_dist::tokio::DistTokioError) -> Option<S
 /// resolver returns first would hand back a link-local IPv6 address on a
 /// dual-stack host and refuse the connection against a node listening on IPv4.
 fn resolve_address(host: &str, port: u16) -> Option<SocketAddr> {
-    let candidates: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    candidates
-        .iter()
-        .find(|address| address.is_ipv4())
-        .or_else(|| candidates.first())
-        .copied()
+    let mut candidates = (host, port).to_socket_addrs().ok()?;
+    let first = candidates.next()?;
+    if first.is_ipv4() {
+        return Some(first);
+    }
+    Some(candidates.find(SocketAddr::is_ipv4).unwrap_or(first))
 }
 
 /// Encode an `erl_call` RPC module or function name using OTP `ei_x_encode_atom`
@@ -964,8 +966,7 @@ impl Session {
             .rpc
             .gen_server_call(GenServerTarget::Named(Atom::known("rex")), request);
 
-        self.connection.enqueue(request).map_err(|_| ())?;
-        self.flush().await?;
+        self.connection.send(request).await.map_err(|_| ())?;
 
         loop {
             let events = self
@@ -978,39 +979,25 @@ impl Session {
                 // node, not a reply, so it must be taken before the state
                 // machine sees it (which would discard it).
                 if fetch_stdout && let Some(bytes) = rex_stdout_payload(&event) {
-                    let _ = stdout.write_all(truncate_c_stdout(&bytes));
+                    let _ = stdout.write_all(truncate_c_stdout(bytes));
                     let _ = stdout.flush();
                     continue;
                 }
                 self.rpc.on_event(event);
             }
+            // A close drains every pending call, so `poll` then reports
+            // `Unknown`.
             match self.rpc.poll(pending) {
                 Status::Ready(term) => return Ok(term),
                 Status::Pending => {}
                 Status::Unknown => return Err(()),
             }
-            // A close resolves every pending call; `poll` reports `Unknown`
-            // after that, so the loop above already returned.
-            if self.rpc.close_reason().is_some() {
-                return Err(());
-            }
-        }
-    }
-
-    /// Push the queued request onto the socket.
-    async fn flush(&mut self) -> Result<(), ()> {
-        loop {
-            self.connection.try_flush().map_err(|_| ())?;
-            if self.connection.pending_write_bytes() == 0 {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 }
 
 /// The binary from a `{rex_stdout, Binary}` message, if this event is one.
-fn rex_stdout_payload(event: &erly_dist::tokio::DistEvent) -> Option<Vec<u8>> {
+fn rex_stdout_payload(event: &erly_dist::tokio::DistEvent) -> Option<&[u8]> {
     use erly_dist::tokio::{DistEvent, DistMessage};
     let message = match event {
         DistEvent::Message(message) => message.as_ref(),
@@ -1035,9 +1022,7 @@ fn rex_stdout_payload(event: &erly_dist::tokio::DistEvent) -> Option<Vec<u8>> {
         return None;
     };
     match elements.as_slice() {
-        [Term::Atom(tag), Term::Binary(bytes)] if tag.as_str() == "rex_stdout" => {
-            Some(bytes.clone())
-        }
+        [Term::Atom(tag), Term::Binary(bytes)] if tag.as_str() == "rex_stdout" => Some(bytes),
         _ => None,
     }
 }
@@ -1112,10 +1097,11 @@ fn start_node(flags: &Flags, alive: &str, cookie: &str) -> Result<(), i32> {
     );
     // `do_connect` passes the cookie through as extra `erl` arguments
     // (erl_call.c:827).
-    if flags.cookiep {
+    if flags.cookie.is_some() {
         command.push_str(&format!(" -setcookie {cookie}"));
     }
 
+    // OTP echoes the whole command, `-setcookie` included (erl_call.c:1527).
     if flags.verbosep {
         eprintln!("erl_call: sh -c {command}");
     }
@@ -1276,8 +1262,17 @@ mod tests {
         let Parsed::Go(flags) = parse("erl_call", &args) else {
             panic!("a bare -sname must parse");
         };
-        assert!(!flags.cookiep);
         assert!(flags.cookie.is_none());
+
+        // An empty `-c ''` is still an explicit cookie.
+        let args: Vec<String> = ["-sname", "node", "-c", ""]
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect();
+        let Parsed::Go(flags) = parse("erl_call", &args) else {
+            panic!("-c with an empty value must parse");
+        };
+        assert_eq!(flags.cookie.as_deref(), Some(""));
     }
 
     #[test]
@@ -1352,7 +1347,6 @@ mod tests {
             .expect("tokio runtime");
 
         let flags = Flags {
-            cookiep: true,
             cookie: Some(cookie.to_owned()),
             node: Some(unique.clone()),
             fetch_stdout: true,

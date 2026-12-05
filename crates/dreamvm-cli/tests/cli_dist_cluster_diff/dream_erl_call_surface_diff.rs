@@ -256,6 +256,18 @@ fn probe_matrix(
         "connect/address-unused-port".into(),
         run(&["-address", "1", "-c", COOKIE, "-a", "erlang node []"]),
     );
+    // An explicit host is resolved before any connect attempt.
+    seen.insert(
+        "connect/address-unresolvable-host".into(),
+        run(&[
+            "-address",
+            "dreamec-no-such-host.invalid:1",
+            "-c",
+            COOKIE,
+            "-a",
+            "erlang node []",
+        ]),
+    );
 
     // --- applying functions ----------------------------------------------
     // Exercise bare default `c17@host` client naming once here; all other
