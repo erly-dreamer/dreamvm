@@ -37,18 +37,14 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn app_ebin(otp_root: &Path, prefix: &str) -> Option<PathBuf> {
-    let lib_dir = otp_root.join("lib");
-    let read = std::fs::read_dir(&lib_dir).ok()?;
-    read.filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(prefix))
-        })
-        .map(|p| p.join("ebin"))
-        .filter(|p| p.is_dir())
+/// The position of the `lib/<prefix>*` app's `ebin` in the sorted, validated
+/// OTP ebin list, so the selection cannot depend on directory enumeration.
+fn codec_ebin_position(ebins: &[PathBuf], prefix: &str) -> Option<usize> {
+    ebins.iter().position(|p| {
+        p.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+    })
 }
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str, extra_includes: &[&Path]) {
@@ -75,13 +71,14 @@ pub fn run_probe_hex(probe: Probe) {
     };
     let erlc = support::otp_executable(&otp_root, "erlc");
     let mut ebins = support::otp_ebin_dirs(&otp_root);
-    let Some(codec_ebin) = app_ebin(&otp_root, probe.codec_app_prefix) else {
+    let Some(codec_position) = codec_ebin_position(&ebins, probe.codec_app_prefix) else {
         eprintln!(
             "SKIP: codec app ebin (lib/{}*) not found",
             probe.codec_app_prefix
         );
         return;
     };
+    let codec_ebin = ebins.remove(codec_position);
 
     let tmp = tempfile::Builder::new()
         .prefix(&format!("dreamvm-{}-", probe.tag))
@@ -96,7 +93,9 @@ pub fn run_probe_hex(probe: Probe) {
     };
     compile(&erlc, dir, probe.module, probe.driver_src, &includes);
 
-    ebins.push(codec_ebin);
+    // The selected codec app ebin leads the path so another installed version
+    // of the same app cannot shadow it (earlier directories win).
+    ebins.insert(0, codec_ebin);
     ebins.push(dir.to_path_buf());
 
     let mut vm = VmIsolate::new();

@@ -241,15 +241,16 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(compile_mix_project_builds_a_rebar3_dependency_offline)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# Every test in embedded_application_boot holds one or two live VMs booted from
-# embedded OTP or Elixir bytes, which in a debug build is tens of seconds of
-# real work apiece. Run side by side they are each other's load, and that is not
-# hypothetical: with all of them running concurrently,
-# elixir_profile_boot_is_isolated_per_vm (which boots TWO Elixir VMs by itself)
-# failed on its own compile while another boot test ran beside it, and the same
-# two passed when they did not overlap. Serialising the binary is the
-# semantically correct answer -- none of these tests measures concurrency -- and
-# the two trivial ones in it cost 0.02s each, so the group is nearly free.
+# Every test in embedded_application_boot boots one or two live VMs, and the
+# profile tests package OTP or Elixir lib trees whose debug-build boots are
+# tens of seconds of real work apiece. Run side by side they are each other's
+# load, and that is not hypothetical: with all of them running concurrently,
+# beam_bytes_boots_are_isolated_per_vm (which boots TWO VMs by itself) failed
+# on its own compile while another boot test ran beside it, and the same two
+# passed when they did not overlap. Serialising the binary is the semantically
+# correct answer: none of these tests measures concurrency, and the plain
+# .beam and minimal-profile boots cost a fraction of a second, so the group is
+# nearly free.
 [test-groups.embedded-vm-boots]
 max-threads = 1
 
@@ -267,14 +268,6 @@ test-group = 'embedded-vm-boots'
 [[profile.default.overrides]]
 filter = 'package(dreamvm-cli) | package(dreamvm-host-runtime) | package(dreamvm) | package(dreamvm-acceptance)'
 test-group = 'cli-subprocesses'
-
-# That same boot work puts elixir_profile_boot_is_isolated_per_vm near the
-# default cap on an IDLE host: measured 111s, dominated by its two
-# embedded-Elixir VM boots. Under 2x the 180s cap with nothing else happening
-# is not a margin. 60s x 6 covers it without hiding a genuine wedge.
-[[profile.default.overrides]]
-filter = 'test(elixir_profile_boot_is_isolated_per_vm)'
-slow-timeout = { period = "60s", terminate-after = 6 }
 
 # closing_a_tls_socket_ends_its_receives_like_otp runs eight close/recv shapes,
 # each in its OWN VM invocation on both engines, because batching them into one

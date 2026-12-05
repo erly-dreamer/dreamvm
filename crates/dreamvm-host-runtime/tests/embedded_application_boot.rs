@@ -159,6 +159,8 @@ fn the_elixir_profile_also_starts_elixir() {
     let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(runtime))
         .expect("start VM with the elixir profile");
     let running = running_applications(&vm);
+    assert!(running.iter().any(|a| a == "kernel"), "{running:?}");
+    assert!(running.iter().any(|a| a == "stdlib"), "{running:?}");
     assert!(running.iter().any(|a| a == "elixir"), "{running:?}");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
@@ -181,7 +183,7 @@ fn the_minimal_profile_starts_nothing() {
 }
 
 #[test]
-fn elixir_profile_boot_is_isolated_per_vm() {
+fn beam_bytes_boots_are_isolated_per_vm() {
     // One module name, `iso_probe`, whose `val/0` answers 101 in one and 202 in
     // the other.
     let bytes_a = dreamvm_test_support::fixtures::fixture_bytes("iso_probe_a").to_vec();

@@ -10,5 +10,6 @@ mod trybuild_support;
 #[test]
 fn home_specific_options_do_not_leak_between_specs() {
     let tests = trybuild_support::new_test_cases();
-    tests.compile_fail("tests/ui/process_spec/*.rs");
+    tests.compile_fail("tests/ui/process_spec/async_stack_size.rs");
+    tests.compile_fail("tests/ui/process_spec/thread_stack_size.rs");
 }

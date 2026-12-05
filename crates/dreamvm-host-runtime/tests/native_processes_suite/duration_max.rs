@@ -1,5 +1,5 @@
-//! A timeout too long for the clock waits without end, as `infinity` does, rather
-//! than panicking on `Instant + Duration` overflow.
+//! A timeout too long for the clock is accepted and completes without the
+//! `Instant + Duration` overflow panic, as the `infinity` paths do.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -133,9 +133,14 @@ fn calls_evals_receives_timers_and_waits_accept_duration_max() {
             Ok(())
         }))
         .expect("short-lived process");
-    short
+    let reason = short
         .wait_timeout_blocking(FOREVER)
-        .expect("wait returns once the process exits");
+        .expect("the oversized wait resolves without overflow or timeout");
+    assert!(
+        matches!(reason.as_atom(), Some(a) if a == atom("ok") || a == atom("noproc")),
+        "the wait reports the exit reason, or `noproc` when the wait installed \
+         after the process already exited: {reason:?}",
+    );
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
