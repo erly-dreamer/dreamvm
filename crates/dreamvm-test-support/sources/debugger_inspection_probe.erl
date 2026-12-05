@@ -38,9 +38,9 @@ ready(Pid) ->
     receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
     wait_status(Pid, waiting).
 
-%% Code is an opaque next-instruction coordinate. Its concrete address is
-%% engine-specific. Preserve its equality, positivity and distinct frame roles;
-%% compare every function, line, slot and frame ordinal without normalization.
+%% Code is an opaque, engine-specific next-instruction coordinate: check its
+%% equality, positivity and per-frame distinctness (a fixture rule checked on
+%% pinned OTP, not an OTP guarantee). Compare the rest without normalization.
 frame_shape(Frames) ->
     Codes = [Code || {_, _, #{code := Code}} <- Frames],
     true = lists:all(fun(Code) -> is_integer(Code) andalso Code > 0 end, Codes),

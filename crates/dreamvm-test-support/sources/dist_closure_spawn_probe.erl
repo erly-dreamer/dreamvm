@@ -175,11 +175,11 @@ print_dynamic_identity(LocalShortName, PeerNode) ->
     GlobalName = {dyn_id_probe, LocalShortName},
     yes = global:register_name(GlobalName, self()),
     ok = global:sync(),
-    GlobalResolved = global:whereis_name(GlobalName) =:= self(),
+    GlobalResolvedLocally = global:whereis_name(GlobalName) =:= self(),
     PrePid ! stop,
     io:format(
         "dyn_identity|~w~n",
-        [{PreAlive, PreNode, PreRetagged, NodeOrder, InitOrder, InitOrder =:= NodeOrder, GlobalResolved}]
+        [{PreAlive, PreNode, PreRetagged, NodeOrder, InitOrder, InitOrder =:= NodeOrder, GlobalResolvedLocally}]
     ),
     ok.
 

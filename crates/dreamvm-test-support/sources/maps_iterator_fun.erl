@@ -10,7 +10,10 @@
 %% maps HO BIF table (the atom-Order forms ordered/reversed/undefined stay
 %% on the regular maps:iterator/2 BIF). Without the routing, the call hits
 %% the non-HO BIF, which has no process context to evaluate the comparator
-%% and raises badarg -- so a green walk here proves the routing.
+%% and raises badarg. A green `descending/1` walk (keys 3, 2, 1) proves the
+%% comparator is honored: dropping the fun would leave the default ascending
+%% key order, which `descending/1` rejects (`ascending/1` alone would not;
+%% its expected 1, 2, 3 order matches the default).
 %%
 %% Each function walks the resulting iterator with maps:next/1 and returns
 %% the key list in visit order, so the comparator's ordering is observable

@@ -38,17 +38,22 @@ ets_deep() ->
     lists:foreach(fun(I) -> ets:insert(T, {I, I * 10}) end, lists:seq(1, 5)),
     R = ets:foldl(fun({K, V}, Acc) -> deep_store(K, V, Acc) end, #acc{}, T),
     ets:delete(T),
+    %% The count field travels the same deep calls as the items; pin it so a
+    %% lost or duplicated accumulator update fails here, not just in items.
+    5 = R#acc.n,
     R#acc.items.
 
 lists_deep() ->
     L = lists:map(fun(I) -> {I, I * 10} end, lists:seq(1, 5)),
     R = lists:foldl(fun({K, V}, Acc) -> deep_store(K, V, Acc) end, #acc{}, L),
+    5 = R#acc.n,
     R#acc.items.
 
 direct_deep() ->
     A0 = #acc{},
     A1 = deep_store(1, 10, A0),
     A2 = deep_store(2, 20, A1),
+    2 = A2#acc.n,
     A2#acc.items.
 
 %% The exact dialyzer-codeserver shape: ets:foldl threading a real `dict`

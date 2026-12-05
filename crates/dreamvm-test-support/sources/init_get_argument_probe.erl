@@ -36,26 +36,28 @@ queued_queries() ->
              end}],
     Workers = [{Tag, spawn(fun() -> Parent ! {init_result, self(), Tag, Call()} end), Request}
                || {Tag, Request, Call} <- Jobs],
-    try
-        Mode = await_queries(Init, Workers, 5000),
-        true = erlang:resume_process(Init),
-        case Mode of
-            queued ->
-                [Argument, Arguments, Plain, BadFlag, RawArgument, RawPlain] =
-                    [receive {init_result, Pid, Tag, Value} -> Value
-                     after 5000 -> erlang:error({missing_init_reply, Tag}) end
-                     || {Tag, Pid, _} <- Workers],
-                Expected = {ok, [["alpha", "beta"], ["gamma"]]},
-                {init_query_owner, queued,
-                 Argument =:= Expected andalso RawArgument =:= Expected andalso
-                 lists:keyfind(dream_probe, 1, Arguments) =:= {dream_probe, ["alpha", "beta"]} andalso
-                 Plain =:= ["plain_alpha", "plain_beta"] andalso
-                 RawPlain =:= [<<"plain_alpha">>, <<"plain_beta">>] andalso
-                 BadFlag =:= error};
-            Early -> {init_query_owner, Early, false}
-        end
+    Mode = try
+        await_queries(Init, Workers, 5000)
     after
-        try erlang:resume_process(Init) catch error:badarg -> ok end
+        %% The only resume. It must run on every path: on the queued path so
+        %% init answers the queued requests and the workers can reply, and on
+        %% a raise so a failed admission cannot leave init suspended forever.
+        true = erlang:resume_process(Init)
+    end,
+    case Mode of
+        queued ->
+            [Argument, Arguments, Plain, BadFlag, RawArgument, RawPlain] =
+                [receive {init_result, Pid, Tag, Value} -> Value
+                 after 5000 -> erlang:error({missing_init_reply, Tag}) end
+                 || {Tag, Pid, _} <- Workers],
+            Expected = {ok, [["alpha", "beta"], ["gamma"]]},
+            {init_query_owner, queued,
+             Argument =:= Expected andalso RawArgument =:= Expected andalso
+             lists:keyfind(dream_probe, 1, Arguments) =:= {dream_probe, ["alpha", "beta"]} andalso
+             Plain =:= ["plain_alpha", "plain_beta"] andalso
+             RawPlain =:= [<<"plain_alpha">>, <<"plain_beta">>] andalso
+             BadFlag =:= error};
+        Early -> {init_query_owner, Early, false}
     end.
 
 %% Polls the suspended init's mailbox until every worker's request is queued.

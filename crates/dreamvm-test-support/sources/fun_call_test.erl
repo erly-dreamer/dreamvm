@@ -5,7 +5,7 @@
 %%   make_fun_env/1       -- make_fun3: capture a variable in env, invoke it.
 %%   call_local_fun/1     -- call_fun: store a fun in a variable, call it.
 %%   compose/2            -- call_fun2: higher-order; apply a fun to a value.
-%%   apply_local/2        -- apply opcode: erlang:apply/3 lowered to apply.
+%%   apply_local/2        -- erlang:apply/2 with a fun target (call_ext_only).
 %%   badfun_raises/0      -- error:badfun raised when non-fun is called.
 %%   apply_nonfun/0       -- erlang:apply/2 with a non-fun -> error:{badfun, _}.
 %%   apply_badarity/0     -- erlang:apply/2 with a wrong-arity fun -> error:{badarity, _}.
@@ -42,14 +42,16 @@ compose(F, V) ->
     F(V).
 
 %% apply_local/2
-%% Uses erlang:apply/3 to call a function in this module by name.
-%% The compiler emits the apply opcode for apply/2 with a local fun.
+%% Uses erlang:apply/2 to call a fun with a runtime argument list.
+%% The compiler emits call_ext_only to erlang:apply/2 (the call ends the
+%% function); the apply opcode is apply/3's lowering, not this one.
 apply_local(Fun, Args) ->
     erlang:apply(Fun, Args).
 
 %% badfun_raises/0
 %% Calling a non-fun should raise error:{badfun, NotAFun}.
-%% Returns the caught exception class and reason.
+%% The catch pattern asserts the exact class and reason and returns the
+%% `badfun_caught` marker (apply_nonfun/0 below returns the pair itself).
 badfun_raises() ->
     try
         NotAFun = 42,

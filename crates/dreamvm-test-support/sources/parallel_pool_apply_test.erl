@@ -13,11 +13,15 @@
 %% Exports mirror the real shape at several fidelities:
 %%   run/0        -- the full coordinator/worker pool shape (WorkF held
 %%                   in the worker's env, applied to a closure delivered
-%%                   over a message).
-%%   run_catch/0  -- run/0 but the worker catches + reports class/reason.
-%%   apply2/0     -- `fun erlang:apply/2` applied cross-process to a
-%%                   string-capturing closure (no env-held WorkF).
-%%   direct/0     -- the closure applied directly cross-process (control).
+%%                   over a message). Runtime apply witness: the task
+%%                   closure arrives in a message, so the compiler cannot
+%%                   fold the apply.
+%%   run_catch/0  -- run/0 but the worker catches + reports class/reason;
+%%                   the other runtime apply witness.
+%%   apply2/0     -- folded result control (its spawned body sends a
+%%                   compile-time literal; see the comment at apply2/0).
+%%   direct/0     -- folded result control with the call spelled out as
+%%                   erlang:apply/2; compiles to the same literal send.
 -module(parallel_pool_apply_test).
 -export([run/0, run_catch/0, apply2/0, direct/0]).
 
@@ -61,6 +65,10 @@ worker_catch(Parent, F, Args) ->
             Parent ! {result, R}
     end.
 
+%% Folded result control: pinned OTP 29.1.2 compiles this spawned body to a
+%% send of the literal {res,{ok,"/tmp/cmp-dream2"}}, so it checks the result
+%% shape only, with no runtime apply. The runtime apply witnesses are
+%% run/0 and run_catch/0, where the task closure arrives in a message.
 apply2() ->
     AppDir = "/tmp/cmp-dream2",
     Parent = self(),
@@ -71,6 +79,8 @@ apply2() ->
     end),
     receive {res, R} -> R after 5000 -> timeout end.
 
+%% Control: the same result through an explicit erlang:apply/2 call, which
+%% the compiler folds to the identical literal send as apply2/0.
 direct() ->
     AppDir = "/tmp/cmp-dream2",
     Parent = self(),

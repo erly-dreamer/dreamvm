@@ -281,7 +281,10 @@ prune(M, [{M,_,_,_} = Top|_]) -> [Top];
 prune(_, Stk) -> Stk.
 
 %% An opaque identity prints differently on every run of ONE engine, so it
-%% cannot take part in a cross-engine diff. Nothing else is normalised.
+%% cannot take part in a cross-engine diff. scrub/1 replaces only those
+%% identities. The one other normalisation lives in render/3 above: it
+%% rewraps the `~p` line breaks (whose width shifts with the printed
+%% identity length) into single-line output before scrubbing.
 scrub(Bin) ->
     Refs = re:replace(Bin, "#Ref<[0-9.]+>", "#Ref", [global, unicode, {return, binary}]),
     re:replace(Refs, "<[0-9]+\\.[0-9]+\\.[0-9]+>", "#Pid",

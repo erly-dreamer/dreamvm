@@ -44,8 +44,8 @@
     math_erfc_bits/1,
     ftrunc/0,
     ftrunc_neg/0,
-    fround_half_even_2/0,
-    fround_half_even_3/0,
+    fround_half_away_2/0,
+    fround_half_away_3/0,
     ffloat_of_7/0,
     neg_zero_exact_eq/0,
     neg_zero_arith_eq/0,
@@ -104,11 +104,13 @@ ftrunc() -> trunc(3.7).
 ftrunc_neg() -> trunc(-3.7).
 
 %% round/1 uses round-half-away-from-zero. round(2.5) = 3, round(3.5) = 4.
-fround_half_even_2() -> round(2.5).
-fround_half_even_3() -> round(3.5).
+fround_half_away_2() -> round(2.5).
+fround_half_away_3() -> round(3.5).
 
-%% float/1 converts an integer to a float; comparing exact-equal to a float
-%% literal proves the conversion ran. 7 -> 7.0.
+%% float/1 converts an integer to a float, and =:= distinguishes floats from
+%% integers, so passing pins the 7 -> 7.0 value contract. Like the other
+%% nullary exports this is constant-folded by the compiler: it drives no
+%% fconv opcode; fconv_int/1 is the runtime-conversion witness.
 ffloat_of_7() -> float(7) =:= 7.0.
 
 %% -0.0 =:= +0.0 is false (=:= distinguishes the sign of zero on floats).

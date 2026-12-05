@@ -192,8 +192,9 @@ direct_generation() ->
 %% A holder owns exactly one fun of the requested kind and answers `call`
 %% requests with the result of invoking it. `local` captures the generation
 %% current when the holder started; `external` captures no generation at all.
-%% The holder itself never runs target-module code, so it is only ever a
-%% DORMANT reference.
+%% Between requests the holder parks in holder_loop/1, its own module's code,
+%% so the old-code scan observes it only as a DORMANT reference; the captured
+%% fun itself runs only while answering a `call`.
 start_holder(Kind) ->
     Pid = spawn(?MODULE, holder, [Kind, self()]),
     receive

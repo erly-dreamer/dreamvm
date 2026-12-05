@@ -8,12 +8,15 @@
 %% calls in a loop from a native process, so the same committed bytes back the
 %% pinned-OTP contract and the Rust-side evidence.
 %%
-%% The targets are deliberately not micro-benchmarks. `sum_to/1` allocates and
-%% collects, `work/1` runs long enough to be preempted, `recv_then_reply/1`
-%% suspends in a receive, and `echo_loop/0` is a long-lived served process
-%% used as the "real served-process call" control. ADR 0045 requires identity,
-%% dictionary and mailbox to survive every one of those transitions, so an
-%% apply that only ever runs a leaf function proves nothing.
+%% The targets are deliberately not micro-benchmarks. `collect/1` allocates
+%% and folds a real list (so a collection can land mid-apply) and
+%% `gc_then_self/0` forces one explicitly; `sum_to/1` is the scalar arithmetic
+%% helper `work/1` burns, and `work/1` itself runs long enough to be
+%% preempted. `recv_then_reply/1` suspends in a receive, and `echo_loop/0` is
+%% a long-lived served process used as the "real served-process call" control.
+%% ADR 0045 requires identity, dictionary and mailbox to survive every one of
+%% those transitions, so an apply that only ever runs a leaf function proves
+%% nothing.
 %%
 %% OTP 29.0.5 authority:
 %%   erts/emulator/beam/erl_bif_op.c   erlang:yield/0 -> a voluntary
@@ -287,8 +290,13 @@ nested_fun_bridge(_Resource) -> erlang:error(native_only).
 nested_fun_second_bridge(_Resource) ->
     convergence_apply_mailbox:take_wait_started(nested_fun_release).
 
-%% The stock oracle enters the same closure directly. Rust resource handles
-%% are an additive host boundary, not an OTP term representation.
+%% The stock oracle enters the same closure directly, with the release already
+%% queued, so it pins the VALUE shape: caller identity, captured data, both
+%% bridge entries and the started marker. A pre-queued release means this
+%% control cannot show the closure parking mid-callback; a suspension
+%% witness needs a caller that holds the release until the started marker
+%% arrives. Rust resource handles are an additive host boundary, not an OTP
+%% term representation.
 nested_fun_control() ->
     Fun = cached_policy_fun(),
     put(cached_policy_resource, stock_control),

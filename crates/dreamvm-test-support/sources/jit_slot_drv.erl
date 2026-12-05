@@ -11,8 +11,9 @@
 %% calls into `jit_slot_callee:mix/2`. (The `try_jit_ext_leaf` routing named
 %% by earlier revisions of this comment is retired; Git history has it.)
 %%
-%% run(N) = sum(hot(k) for k in 1..N); every value stays fixnum (hot's result
-%% is masked to 14 bits by the callee).
+%% run(N) = sum(hot(k) for k in 1..N). hot's result is masked to 14 bits by
+%% the callee, but the running sum itself is unmasked; the configured
+%% benchmark ranges are what keep it far inside fixnum range.
 -module(jit_slot_drv).
 -export([run/1]).
 

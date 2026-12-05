@@ -6,11 +6,13 @@
 %% dialyzer PLT build (DT-4) and the analysis read path (DT-3):
 %%   ets_dict_to_dict(Table) ->
 %%       ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end, dict:new(), Table).
-%% In the real codeserver this conversion sits in its OWN function, so the
-%% `ets:foldl` is in TAIL position relative to a caller (`get_contracts`,
-%% `finalize_*`), which the compiler lowers to `call_ext_only`.
+%% In the real codeserver this conversion sits in its OWN function and the
+%% `ets:foldl` is that function's tail call, which the compiler lowers to
+%% `call_ext_last` (the helper itself is called normally by `get_contracts`
+%% and `finalize_*`).
 %%
-%% Pre-fix the `call_ext_only` ETS HO-BIF dispatch arm hand-rolled the
+%% Pre-fix the tail external-call HO-BIF arm (the loaded `call_ext_only`
+%% form of `call_ext_last`) hand-rolled the
 %% closure-entry frame handling: it popped the `APPLY_FUN_RETURN_SENTINEL` that
 %% `setup_closure_entry` had just pushed and mistook it for the caller frame,
 %% setting `resume_ip = closure_entry_ip`. On fold completion the sentinel
@@ -20,8 +22,9 @@
 %% never re-pushed the sentinel. The fix routes the arm through the shared
 %% `ho_tail_apply_fun_call` helper (identical to the lists/maps tail arms).
 %%
-%% `via_wrapper/1` is the FAILING shape: the fold lives in `edd/1`, tail-called
-%% from `via_wrapper/1`, so the fold's caller chain is exactly the codeserver's.
+%% `via_wrapper/1` is the FAILING shape: the fold lives in `ets_dict_to_dict/1`
+%% as that function's tail call (`call_ext_last`), reached from `via_wrapper/1`
+%% by a normal call that continues with `ets:delete` and `dict:to_list`.
 %% `inline/1` runs the identical fold INLINE (always passed) and guards the fix
 %% from over-reach -- the inline path never hit the buggy tail arm.
 %%
@@ -31,8 +34,9 @@
 -module(ets_foldl_tail_call_resume_test).
 -export([via_wrapper/1, inline/1]).
 
-%% The fold in its OWN function, reached by a TAIL call from via_wrapper/1.
-%% Mirrors dialyzer_codeserver:ets_dict_to_dict/1 exactly.
+%% The fold in its OWN function, as that function's TAIL call (lowered to
+%% `call_ext_last`). via_wrapper/1 invokes it with a normal call and continues
+%% after it. Mirrors dialyzer_codeserver:ets_dict_to_dict/1 exactly.
 ets_dict_to_dict(Table) ->
     ets:foldl(fun({K, V}, Dict) -> dict:store(K, V, Dict) end, dict:new(), Table).
 

@@ -8,7 +8,8 @@
 %% closure with env_len=1 (capturing Map).
 %%
 %% Exports:
-%%   foldl_captures_one/2 -- 2-arity fun, env_len 1; sums list and adds env.
+%%   foldl_captures_one/2: 2-arity fun, env_len 1; sums the list with each
+%%     element multiplied by the captured env (Multiplier) first.
 %%   foldl_captures_map/0 -- 2-arity fun whose env is a map (the erl_features
 %%     shape); folds a list of keys looking up each one.
 -module(foldl_closure_env_test).

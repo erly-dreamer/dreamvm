@@ -973,16 +973,16 @@ args = []
 expected_value = "-3"
 
 [[entries]]
-name = "float_fround_half_even_2"
+name = "float_fround_half_away_2"
 fixture = "float_arith"
-function = "fround_half_even_2"
+function = "fround_half_away_2"
 args = []
 expected_value = "3"
 
 [[entries]]
-name = "float_fround_half_even_3"
+name = "float_fround_half_away_3"
 fixture = "float_arith"
-function = "fround_half_even_3"
+function = "fround_half_away_3"
 args = []
 expected_value = "4"
 

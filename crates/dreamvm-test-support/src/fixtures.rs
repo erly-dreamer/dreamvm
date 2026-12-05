@@ -721,9 +721,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Required by the json_decode_unicode fixture in the interp oracle.
     "otp/json",
     // OTP `uri_string` (RFC 3986; pure Erlang, stdlib). Required by the
-    // uri_string_differential fixture in the interp oracle. Its pure-Erlang deps
-    // (string, unicode, binary, proplists) ship alongside; the BIF-backed callees
-    // (erlang, lists, maps) resolve natively.
+    // uri_string_differential fixture in the interp oracle. Its pure-Erlang
+    // deps ship alongside: string, unicode, binary, proplists, plus those
+    // modules' own pure-Erlang callees unicode_util (via string) and sets
+    // (via proplists). The BIF-backed callees (erlang, lists, maps) resolve
+    // natively.
     "otp/uri_string",
     "otp/string",
     "otp/unicode",

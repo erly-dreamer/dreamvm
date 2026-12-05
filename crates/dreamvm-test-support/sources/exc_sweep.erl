@@ -8,7 +8,9 @@
 %% The triggering operation lives in a named helper (`*_boom`,
 %% `fc_target/1`, ...) so the top frame's function name is stable and
 %% unambiguous -- never the catcher. This mirrors OTP's behaviour exactly;
-%% the oracle was captured live on OTP 29.0.1 (see exc_stacktrace_sweep.rs).
+%% the oracle was captured live on OTP 29.0.1 (see the
+%% suite_02_exc_stacktrace_sweep suite in
+%% crates/dreamvm-core-jit/tests/interp_bucket_a_suites_otp29.rs).
 %%
 %% OTP source for the top-frame rule: erts/emulator/beam/beam_common.c
 %% (save_stacktrace / build_stacktrace). BIF-raised errors name

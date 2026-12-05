@@ -2,7 +2,7 @@
 %%
 %% Each exported function corresponds to one oracle entry: it calls the HO BIF
 %% with a concrete fun and returns the OTP-canonical result. The caller
-%% (crates/dreamvm/tests/ho_bif_oracle.rs) loads this module plus
+%% (crates/dreamvm-host-runtime/tests/ho_bif_oracle.rs) loads this module plus
 %% otp/lists.beam and otp/maps.beam, runs each function, and asserts DREAM's
 %% output matches the expected value documented here.
 %%

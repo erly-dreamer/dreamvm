@@ -375,7 +375,10 @@ bit_size_tail_3(<<_:5, Tail/bitstring>>) -> erlang:bit_size(Tail).
 bit_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:bit_size(Tail).
 
 %% A rejected bit_size/1 guard follows its GcBif1 fail label without
-%% materializing the expression form's badarg terminal.
+%% materializing the expression form's badarg terminal. The `not_bitstring`
+%% tag covers EVERY guard failure: non-bitstrings and bitstrings of any
+%% size other than nine bits alike; only `nine_bits` distinguishes the
+%% passing exact-size branch.
 bit_size_guard(Value) when bit_size(Value) =:= 9 -> nine_bits;
 bit_size_guard(_) -> not_bitstring.
 
@@ -1564,6 +1567,10 @@ tail_map_put(Key, Value, Map) ->
 tail_map_update(Key, Value, Map) ->
     maps:update(Key, Value, Map).
 
+%% Precondition: Key must already exist in Map. The third element reads the
+%% untouched original map with the badmatch-raising `#{Key := _} = Map`
+%% pattern in get_key/2 to prove the put and update left it alone, so a
+%% fresh-key insertion is not observable here.
 tail_map_bif_replay(Map, Key) ->
     Put = tail_map_put(Key, first, Map),
     Updated = tail_map_update(Key, second, Put),

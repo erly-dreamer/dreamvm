@@ -71,8 +71,13 @@ oracle() ->
     {receive_events(Server), send_events(Server), named_send_events(Server),
      parked_receive(Parked)}.
 
-%% gen:do_call/4: a monitor alias tags the request. The target's message
-%% sent before its reply arrives first.
+%% gen:do_call/4: a monitor alias tags the request. The target sends
+%% {before_reply, N} before replying, so the reply cannot legitimately be
+%% queued before the marker. One receive matches both messages: receive
+%% consumes whichever matching message was queued first, so a reply-first
+%% mailbox is rejected instead of accepted by a receive that only looked
+%% for the reply. After the marker, await the reply. The send order itself
+%% is pinned by send_events/1, whose traced send sequence carries it.
 call(Target, N) ->
     call(Target, N, self()).
 
@@ -82,12 +87,15 @@ call(Target, N, Caller) ->
     Tag = [alias | Mref],
     erlang:send(Target, {'$gen_call', {self(), Tag}, Request}, [noconnect]),
     receive
-        {Tag, Reply} ->
-            erlang:demonitor(Mref, [flush]),
+        {before_reply, N} ->
             receive
-                {before_reply, N} -> {Tag, Reply}
-            after 0 -> exit({reply_overtook_send, N})
+                {Tag, Reply} ->
+                    erlang:demonitor(Mref, [flush]),
+                    {Tag, Reply};
+                {'DOWN', Mref, _, _, Reason} -> exit(Reason)
+            after 5000 -> exit({reply_timeout, Request})
             end;
+        {Tag, _Reply} -> exit({reply_before_marker, N});
         {'DOWN', Mref, _, _, Reason} -> exit(Reason)
     after 5000 -> exit({call_timeout, Request})
     end.

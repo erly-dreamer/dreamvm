@@ -53,9 +53,10 @@ classify(X) when is_atom(X) -> atom;
 classify(_) -> other.
 
 %% Strict variant: no catch-all clause. A non-integer, non-atom argument
-%% raises error:function_clause instead of being silently classified `other`,
-%% which is what exposes a guard-evaluation bug (the catch-all in classify/1
-%% masks the difference between "guard failed" and "guard succeeded wrongly").
+%% raises error:function_clause instead of being classified `other`. A guard
+%% that succeeds WRONGLY is distinguishable in classify/1 already (the typed
+%% tags differ from the catch-all's `other`), so the strict variant exists to
+%% make even the all-guards-failed case loud rather than silently `other`.
 classify_strict(X) when is_integer(X) -> integer;
 classify_strict(X) when is_atom(X) -> atom.
 

@@ -106,11 +106,17 @@ surface() ->
 lifecycle() ->
     Directory = probe_directory(),
     Self = self(),
+    FairPidFile = filename:join(Directory, "fair.shell.pid"),
     {Fair, FairRef} = spawn_monitor(fun() ->
         Self ! fair_entered,
-        Self ! {fair_result, os:cmd("sleep 1")}
+        Self ! {fair_result,
+                os:cmd("echo $$ > '" ++ FairPidFile ++ "'; sleep 1")}
     end),
     receive fair_entered -> ok after 2000 -> error(no_fair_entry) end,
+    %% The shell is observably up before the timed receive below, so
+    %% scheduler_progress cannot fire while the worker is still on its way
+    %% into os:cmd: the 200 ms window covers a caller parked inside it.
+    true = wait_file(FairPidFile, 100),
     Progress = receive
                    {fair_result, _} -> command_finished
                after 200 ->
@@ -156,11 +162,15 @@ lifecycle() ->
     emit(shell_reaped, string:trim(Ps) =:= []),
     file:delete(PidFile),
     file:delete(Witness),
+    file:delete(FairPidFile),
     ok.
 
 cap(Tag, Command, Size) ->
     Started = erlang:monotonic_time(millisecond),
     Out = os:cmd(Command, #{max_size => Size}),
+    %% The infinite loop prints only runs of $x, so pinning the exact capped
+    %% prefix pins what the bounded read returned, not just its length.
+    Out = lists:duplicate(Size, $x),
     emit(list_to_atom("cap_" ++ atom_to_list(Tag)), length(Out)),
     emit(list_to_atom("cap_" ++ atom_to_list(Tag) ++ "_prompt"),
          erlang:monotonic_time(millisecond) - Started < 2000).
