@@ -189,12 +189,14 @@ fn ts_language_for(lang: Language) -> Option<tree_sitter::Language> {
 /// Parse `source` with the grammar for `language` and return the live
 /// tree-sitter tree only, skipping the [`ParsedSource`] mirrors (source
 /// copy, rowan green tree, kind strings, diagnostics) that tree-only
-/// consumers do not read. Crate-internal convenience for the scanners.
+/// consumers do not read. Crate-internal convenience for the Elixir
+/// scanners.
 ///
 /// # Panics
 ///
 /// Panics under the same documented precondition violations as
 /// [`parse_with_options`].
+#[cfg(feature = "elixir")]
 pub(crate) fn parse_tree(language: Language, source: &str) -> tree_sitter::Tree {
     check_source_len(source.len());
     let ts_lang = ts_language_for(language)

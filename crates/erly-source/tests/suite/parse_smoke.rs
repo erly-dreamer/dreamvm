@@ -1,7 +1,11 @@
 //! Smoke tests: each fixture parses without errors, and the green tree has
 //! a sensible root and non-zero node count.
 
-use erly_source::{ByteRange, Language, LineColumn, LineMap, SyntaxNode, parse};
+#[cfg(any(feature = "erlang", feature = "elixir", feature = "gleam"))]
+use erly_source::Language;
+#[cfg(feature = "erlang")]
+use erly_source::{ByteRange, LineColumn, LineMap};
+use erly_source::{SyntaxNode, parse};
 
 fn legacy_owned_kind_sequence(tree: &tree_sitter::Tree, source: &str) -> Vec<String> {
     fn emit_gap(start: usize, end: usize, kinds: &mut Vec<String>) {
@@ -34,6 +38,7 @@ fn legacy_owned_kind_sequence(tree: &tree_sitter::Tree, source: &str) -> Vec<Str
     kinds
 }
 
+#[cfg(any(feature = "erlang", feature = "elixir", feature = "gleam"))]
 fn smoke(language: Language, source: &str) {
     let parsed = parse(language, source);
     assert!(

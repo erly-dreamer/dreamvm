@@ -1,13 +1,16 @@
 #![allow(missing_docs)]
 
 mod byte_range;
+#[cfg(any(feature = "erlang", feature = "elixir", feature = "gleam"))]
 mod determinism;
+#[cfg(any(feature = "erlang", feature = "gleam"))]
 mod error_snippet;
 #[cfg(feature = "erlang")]
 mod incremental;
 mod language_detect;
 mod line_map;
 mod parse_smoke;
+#[cfg(any(feature = "erlang", feature = "elixir", feature = "gleam"))]
 mod roundtrip;
 
 #[cfg(feature = "elixir")]
