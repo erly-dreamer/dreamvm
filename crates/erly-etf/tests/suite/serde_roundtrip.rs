@@ -44,11 +44,29 @@ fn bitbinary_roundtrip() {
 
 #[test]
 fn bitbinary_deserialize_rejects_invalid_bits() {
-    // bits_in_last_byte = 9 is out of range.
+    // bits_in_last_byte = 9 is out of range for a non-empty buffer.
     let json = r#"{"bytes":[255,128],"bits_in_last_byte":9}"#;
     let result = serde_json::from_str::<BitBinary>(json);
     assert!(
         result.is_err(),
         "BitBinary should reject bits_in_last_byte = 9"
     );
+    // bits_in_last_byte = 0 is only valid for the empty bitstring.
+    let json = r#"{"bytes":[255],"bits_in_last_byte":0}"#;
+    let result = serde_json::from_str::<BitBinary>(json);
+    assert!(
+        result.is_err(),
+        "BitBinary should reject bits_in_last_byte = 0 on a non-empty buffer"
+    );
+    // An empty buffer cannot carry significant bits.
+    let json = r#"{"bytes":[],"bits_in_last_byte":1}"#;
+    let result = serde_json::from_str::<BitBinary>(json);
+    assert!(
+        result.is_err(),
+        "BitBinary should reject bits on an empty buffer"
+    );
+    // The full-byte boundary stays valid.
+    let json = r#"{"bytes":[255],"bits_in_last_byte":8}"#;
+    let bb: BitBinary = serde_json::from_str(json).expect("full byte is valid");
+    assert_eq!(bb, BitBinary::new(vec![255], 8).unwrap());
 }

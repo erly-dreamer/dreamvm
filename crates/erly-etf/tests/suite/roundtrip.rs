@@ -31,11 +31,11 @@ fn arb_atom() -> impl Strategy<Value = Atom> {
 }
 
 fn arb_atom_any_len() -> impl Strategy<Value = Atom> {
-    // Covers the short (SMALL_ATOM_UTF8_EXT) and, rarely, the long (ATOM_UTF8_EXT)
-    // path. UTF-8 byte length <= 255 uses the short tag.
-    // We do not need > 255 bytes here since atom names are capped at 255 chars
-    // and ASCII chars are 1 byte each -- ATOM_UTF8_EXT fires only for > 255-byte
-    // atoms, which are impossible with OTP's 255-codepoint cap on ASCII content.
+    // Covers the short (SMALL_ATOM_UTF8_EXT) path only. UTF-8 byte length
+    // <= 255 uses the short tag. We do not need > 255 bytes here since atom
+    // names are capped at 255 chars and ASCII chars are 1 byte each, so
+    // ATOM_UTF8_EXT fires only for > 255-byte atoms, which are impossible
+    // with OTP's 255-codepoint cap on ASCII content.
     // We still test the boundary via atoms exactly 255 chars long.
     prop_oneof![
         arb_atom(),
@@ -76,11 +76,12 @@ fn arb_float() -> impl Strategy<Value = Term> {
     prop_oneof![
         Just(Term::Float(EtfFloat::try_from(0.0_f64).unwrap())),
         Just(Term::Float(EtfFloat::try_from(-0.0_f64).unwrap())),
-        // Generate floats from bit patterns with a finite exponent range
-        // (exponent != all-1s avoids NaN/Inf bit patterns).
+        // Generate floats from random bit patterns kept finite (exponent
+        // != all-1s avoids NaN/Inf) while covering both signs and every
+        // finite exponent field, subnormals included.
         any::<u64>().prop_map(|bits| {
-            // Force a finite exponent range (not all-1s) to avoid NaN/Inf.
-            let bits = bits & 0x7FEF_FFFF_FFFF_FFFF;
+            let exponent = ((bits >> 52) & 0x7ff).min(0x7fe);
+            let bits = (bits & 0x800f_ffff_ffff_ffff) | (exponent << 52);
             Term::Float(EtfFloat::try_from(f64::from_bits(bits)).unwrap())
         }),
     ]
@@ -482,8 +483,8 @@ fn roundtrip_native_record() {
 fn roundtrip_integer_in_small_range() {
     // Term::Integer(n) where n is in 0..=255 encodes as INTEGER_EXT (tag 98),
     // not SMALL_INTEGER_EXT (tag 97). The round-trip must produce Term::Integer,
-    // not Term::SmallInteger. The arb_integer strategy in proptest intentionally
-    // excluded this range, so this spot-check covers it explicitly.
+    // not Term::SmallInteger. The arb_integer strategy draws the full i32
+    // domain; these spot-checks pin the boundary values explicitly.
     for n in [0i32, 1, 127, 255] {
         let term = Term::Integer(n);
         let encoded = encode_with_prefix(&term);
