@@ -442,9 +442,13 @@ pub struct KeyedRows<A> {
 impl<A> KeyedRows<A> {
     /// Validate row count and unique keys before exposing the collection.
     ///
+    /// The constructor ceiling is the default [`crate::Limits::rows`] cap
+    /// (1024); a scoped reader instead uses the lower of its phase cap and
+    /// that default.
+    ///
     /// # Errors
-    /// Returns [`ViewError::DuplicateKey`] for repeated row identity, [`ViewError::LimitExceeded`] for excess rows,
-    /// or [`ViewError::AllocationRefused`].
+    /// Returns [`ViewError::DuplicateKey`] for repeated row identity, [`ViewError::LimitExceeded`]
+    /// past that ceiling, or [`ViewError::AllocationRefused`].
     pub fn new(rows: Vec<(RowKey, A)>) -> Result<Self, ViewError> {
         if rows.len() > crate::Limits::default().rows {
             return Err(ViewError::LimitExceeded);
