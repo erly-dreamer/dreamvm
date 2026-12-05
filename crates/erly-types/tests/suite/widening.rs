@@ -103,6 +103,58 @@ fn set_size_limit_uncapped_keeps_large_union_explicit() {
     );
 }
 
+/// Duplicate atom-literal operands are one distinct member: a union of
+/// the same literal many times stays explicit even under a one-member
+/// cap, matching the documented distinct-literal counting.
+#[test]
+fn set_size_limit_counts_distinct_literals_not_operand_positions() {
+    let params = WideningParams {
+        set_size_limit: 1,
+        ..uncapped()
+    };
+    let ctx = TypeCtx::with_widening(params);
+
+    // One distinct literal, repeated: a one-member set, no widening.
+    let ok = ctx.atom_lit(Atom::known("ok"));
+    let repeated = ctx.union(vec![ok; 33]);
+    assert_ne!(
+        repeated,
+        ctx.atom_any(),
+        "33 copies of one literal are one distinct member and must not widen"
+    );
+    assert_eq!(repeated, ok);
+}
+
+/// The convergence knobs are caller-union policy: a user union of two
+/// distinct literals above a one-member cap widens to `atom()`, but the
+/// fixed `boolean()` builtin keeps its exact two-literal shape.
+#[test]
+fn set_size_limit_widens_user_unions_but_not_the_boolean_builtin() {
+    let params = WideningParams {
+        set_size_limit: 1,
+        ..uncapped()
+    };
+    let ctx = TypeCtx::with_widening(params);
+    let t = ctx.atom_lit(Atom::known("true"));
+    let f = ctx.atom_lit(Atom::known("false"));
+
+    assert_eq!(
+        ctx.union(vec![t, f]),
+        ctx.atom_any(),
+        "two distinct literals over a one-member cap widen a user union"
+    );
+    assert_ne!(
+        ctx.boolean(),
+        ctx.atom_any(),
+        "the boolean() builtin must not inherit caller union widening"
+    );
+    assert_eq!(
+        ctx.boolean(),
+        ops::sup(&ctx, t, f),
+        "boolean() stays exactly true | false"
+    );
+}
+
 // --- tuple_arity_widen ----------------------------------------------------
 
 /// 17 tuples with distinct arities (1..=17) under `tuple_arity_widen = 16`
@@ -339,6 +391,45 @@ fn expand_limit_bounds_large_construction() {
         "uncapped sup is precise, not any()"
     );
     assert_ne!(precise, generous_ctx.none(), "uncapped sup is non-empty");
+}
+
+/// The leaf emptiness query is bounded like `sup` / `inf`: its nested
+/// BDD work (here, the per-component tuple merge) charges the shared
+/// counter, and once that counter passes the cap the wrapper returns the
+/// conservative "not provably empty" instead of trusting an answer
+/// decided over budget.
+#[test]
+fn expand_limit_bounds_the_leaf_emptiness_query() {
+    let params = WideningParams {
+        expand_limit: 4,
+        ..uncapped()
+    };
+    let ctx = TypeCtx::with_widening(params);
+    let uncapped_ctx = TypeCtx::with_widening(uncapped());
+
+    // Eight components with one empty member: the tuple merge loop
+    // charges one apply visit per component before its emptiness check
+    // fires, so the leaf decides "empty" only after the counter passed
+    // the cap of four. The other components are distinct literals so
+    // each merge visit is uncached work.
+    let build = |ctx: &TypeCtx| {
+        let mut components: Vec<erly_types::Type> = (0..8)
+            .map(|i| ctx.atom_lit(format!("c_{i}").parse::<Atom>().unwrap()))
+            .collect();
+        components[3] = ctx.none();
+        ctx.tuple(components)
+    };
+    let capped_t = build(&ctx);
+    let uncapped_t = build(&uncapped_ctx);
+
+    assert!(
+        ops::is_empty(&uncapped_ctx, uncapped_t),
+        "the tuple is genuinely empty when the walk is uncapped"
+    );
+    assert!(
+        !ops::is_empty(&ctx, capped_t),
+        "an over-budget leaf query stays conservative (not provably empty)"
+    );
 }
 
 /// The subtype / emptiness paths now establish a top-level `BddOpScope`, so

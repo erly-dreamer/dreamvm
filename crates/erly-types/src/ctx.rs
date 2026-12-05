@@ -477,11 +477,15 @@ impl TypeCtx {
         self.positive_atom(AtomKind::AtomAny)
     }
 
-    /// `boolean()` = `true | false`.
+    /// `boolean()` = `true | false`. A fixed builtin: the two literals
+    /// join through the raw apply op so caller-configured union widening
+    /// cannot broaden it (a ctx with `set_size_limit == 1` widens
+    /// caller unions of two distinct literals to `atom()`, but must
+    /// still observe exactly the two-literal boolean).
     pub fn boolean(&self) -> Type {
         let t = self.atom_lit(Atom::from_utf8(b"true").expect("static atom"));
         let f = self.atom_lit(Atom::from_utf8(b"false").expect("static atom"));
-        self.union_pair(t, f)
+        crate::ops::sup(self, t, f)
     }
 
     /// A specific integer range.
@@ -780,9 +784,9 @@ impl TypeCtx {
             many if many.len() <= 8 => {
                 let params = self.widening();
                 let within_atom_cap =
-                    params.set_size_limit == 0 || many.len() as u32 <= params.set_size_limit;
-                let within_tuple_cap =
-                    params.tuple_arity_widen == 0 || many.len() as u32 <= params.tuple_arity_widen;
+                    params.set_size_limit == 0 || many.len() <= params.set_size_limit as usize;
+                let within_tuple_cap = params.tuple_arity_widen == 0
+                    || many.len() <= params.tuple_arity_widen as usize;
                 if within_atom_cap && within_tuple_cap {
                     let none = self.none();
                     let mut buf = [none; 8];
@@ -1140,7 +1144,11 @@ mod tests {
         // With a nil-admitting terminator, the empty list joins the
         // maybe form through `term` itself.
         let maybe_nil_term = ctx.maybe_improper_list(atom, ctx.empty_list());
-        assert!(crate::ops::is_subtype(&ctx, ctx.empty_list(), maybe_nil_term));
+        assert!(crate::ops::is_subtype(
+            &ctx,
+            ctx.empty_list(),
+            maybe_nil_term
+        ));
     }
 
     fn reduce_in_place_with_trace(values: &[u32]) -> (Type, Vec<(Type, Type)>, usize, usize) {

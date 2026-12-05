@@ -4,15 +4,36 @@
 //! solver) keeps fixpoint iteration terminating on growing types. The
 //! five knobs:
 //!
-//! - `set_size_limit`: union-of-singletons size at which we collapse to
-//!   the covering kind (e.g. a 33-element atom union becomes `atom()`).
-//! - `tuple_arity_widen`: when tuple types in a union span more distinct
-//!   arities, collapse to the general `tuple()`.
-//! - `expand_depth`: max depth of recursive user-type unfolding.
-//! - `expand_limit`: max BDD-node count during a single lattice op.
+//! - `set_size_limit`: distinct-atom-literal count at which a union's
+//!   immediate singleton operands collapse to the covering kind `atom()`
+//!   (e.g. a 33-distinct-literal union becomes `atom()`). `0` disables
+//!   the collapse.
+//! - `tuple_arity_widen`: distinct tuple arities at which a union's
+//!   immediate fixed-arity tuple operands collapse to the general
+//!   `tuple()`. `0` disables the collapse.
+//! - `expand_depth`: max depth of recursive user-type unfolding. `0` is
+//!   uncapped.
+//! - `expand_limit`: max BDD-apply work budget (charged per uncached
+//!   recursive apply visit) for a single lattice operation. `0` is
+//!   uncapped.
 //! - `solver_iteration_limit`: max fixpoint iterations before a
 //!   caller's solver widens. Carried for the caller; the lattice does
-//!   not run a solver.
+//!   not run a solver and assigns no zero-policy here.
+//!
+//! Operand scope of the convergence knobs: the pre-reduction pass sees
+//! only the *immediate* operands of one n-ary [`TypeCtx::union`] call —
+//! it inspects each operand's BDD root, skips compound shapes, and
+//! retains operands that were already joined into a union before the
+//! call. A collection of singleton atoms split across nested `union`
+//! calls can therefore stay explicit where one flat call of the same
+//! members would widen.
+//!
+//! Scope of the budget knob: every standalone binary `sup` / `inf` /
+//! subtype / emptiness entry owns its counter for the duration of that
+//! call, resetting on entry and drop. An n-ary union / intersection
+//! reduces through repeated binary calls, so its budget applies per
+//! binary step, not cumulatively; a nested call under an already-owning
+//! operation shares that operation's counter.
 //!
 //! These knobs are configuration the [`TypeCtx`] is built with
 //! ([`TypeCtx::with_widening`]); the expand-depth / expand-limit knobs are
@@ -28,15 +49,20 @@ use crate::kind::AtomKind;
 /// Five-knob widening configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WideningParams {
-    /// Maximum finite set cardinality before widening.
+    /// Maximum distinct atom-literal operands in one union before the
+    /// atom singleton operands collapse to `atom()`. `0` disables the
+    /// collapse.
     pub set_size_limit: u32,
-    /// Maximum distinct tuple arity variants before widening.
+    /// Maximum distinct tuple arity variants in one union before the
+    /// tuple operands collapse to `tuple()`. `0` disables the collapse.
     pub tuple_arity_widen: u32,
-    /// Maximum recursive type unfolding depth.
+    /// Maximum recursive type unfolding depth. `0` is uncapped.
     pub expand_depth: u32,
-    /// Maximum total BDD nodes allocated during expansion.
+    /// Maximum BDD-apply work budget for a single lattice operation,
+    /// charged per uncached recursive apply visit. `0` is uncapped.
     pub expand_limit: u32,
-    /// Solver fixed-point iteration budget.
+    /// Solver fixed-point iteration budget. Carried for the caller; the
+    /// lattice does not run a solver.
     pub solver_iteration_limit: u32,
 }
 
@@ -134,10 +160,10 @@ impl Drop for ExpandDepthGuard<'_> {
     }
 }
 
-/// Bump the per-op BDD-node-count counter. Called from `bdd_and` /
-/// `bdd_or` for each new branch decision so the top-level guard can decide
+/// Bump the per-op BDD work counter. Called from `bdd_and` / `bdd_or`
+/// for each uncached recursive visit so the top-level guard can decide
 /// when the `expand_limit` cap is tripped. No-op when the cap is `0`
-/// (uncapped), which avoids touching the cell on the common path.
+/// (uncapped), which avoids touching the cell entirely.
 pub(crate) fn bump_node_count(ctx: &TypeCtx) {
     if ctx.widening().expand_limit == 0 {
         return;
@@ -187,12 +213,18 @@ impl<'ctx> BddOpScope<'ctx> {
     /// `true` when the configured `expand_limit` has been exceeded by the
     /// in-flight op. Callers honour by returning a conservative `any()`.
     pub(crate) fn over_limit(&self) -> bool {
-        let cap = self.ctx.widening().expand_limit;
-        if cap == 0 {
-            return false;
-        }
-        self.ctx.bdd_node_count.get() > cap
+        over_node_budget(self.ctx)
     }
+}
+
+/// `true` when the shared in-flight op counter has exceeded the
+/// configured `expand_limit` cap (`false` unconditionally when the cap
+/// is `0`, uncapped). Recursive apply walkers consult this to stop
+/// expanding past the budget; the enclosing op's wrapper discards the
+/// over-budget result.
+pub(crate) fn over_node_budget(ctx: &TypeCtx) -> bool {
+    let cap = ctx.widening().expand_limit;
+    cap != 0 && ctx.bdd_node_count.get() > cap
 }
 
 impl Drop for BddOpScope<'_> {
@@ -218,28 +250,41 @@ impl Drop for BddOpScope<'_> {
 
 /// Pre-reduction widening for the input to [`TypeCtx::union`]. Returns the
 /// (possibly modified) input vector ready for the balanced reducer.
+///
+/// Only the kind whose cap is active is classified, and the atom-literal
+/// count is the number of *distinct* literals (bare positive branches of
+/// the same atom intern to one handle, so handle equality is literal
+/// equality), matching the documented "more distinct atom literals"
+/// contract.
 pub(crate) fn widen_union_inputs(ctx: &TypeCtx, types: Vec<Type>) -> Vec<Type> {
     let params = ctx.widening();
     if params.set_size_limit == 0 && params.tuple_arity_widen == 0 {
         return types;
     }
 
+    let classify_atoms = params.set_size_limit != 0;
+    let classify_tuples = params.tuple_arity_widen != 0;
     let mut atom_lit_indices: Vec<usize> = Vec::new();
     let mut tuple_arity_indices: Vec<(usize, usize)> = Vec::new();
     for (i, t) in types.iter().enumerate() {
         match singleton_classify(ctx, *t) {
-            Some(SingletonKind::AtomLit) => atom_lit_indices.push(i),
-            Some(SingletonKind::Tuple(arity)) => tuple_arity_indices.push((i, arity)),
+            Some(SingletonKind::AtomLit) if classify_atoms => atom_lit_indices.push(i),
+            Some(SingletonKind::Tuple(arity)) if classify_tuples => {
+                tuple_arity_indices.push((i, arity))
+            }
             _ => {}
         }
     }
 
-    let widen_atoms =
-        params.set_size_limit != 0 && atom_lit_indices.len() as u32 > params.set_size_limit;
+    let widen_atoms = classify_atoms && {
+        let distinct: std::collections::HashSet<Type> =
+            atom_lit_indices.iter().map(|&i| types[i]).collect();
+        distinct.len() > params.set_size_limit as usize
+    };
     let distinct_arities: std::collections::BTreeSet<usize> =
         tuple_arity_indices.iter().map(|(_, a)| *a).collect();
     let widen_tuples =
-        params.tuple_arity_widen != 0 && distinct_arities.len() as u32 > params.tuple_arity_widen;
+        classify_tuples && distinct_arities.len() > params.tuple_arity_widen as usize;
 
     if !widen_atoms && !widen_tuples {
         return types;
@@ -277,10 +322,10 @@ pub(crate) fn widen_union_inputs(ctx: &TypeCtx, types: Vec<Type>) -> Vec<Type> {
 /// constructors that would otherwise allocate a temporary `Vec`.
 ///
 /// With two inputs, convergence widening can only fire when the
-/// configured limit is one: either both inputs are atom literals, or
-/// they are fixed tuples of two distinct arities. This preserves the
-/// n-ary entry point's exact counting semantics, including duplicate
-/// atom-literal operands.
+/// configured limit is one: two *distinct* atom literals, or fixed
+/// tuples of two distinct arities. This preserves the n-ary entry
+/// point's distinct-literal counting semantics: repeated operands form
+/// a one-member set and stay explicit.
 pub(crate) fn widen_union_pair(ctx: &TypeCtx, a: Type, b: Type) -> Option<Type> {
     let params = ctx.widening();
     if params.set_size_limit != 1 && params.tuple_arity_widen != 1 {
@@ -290,6 +335,7 @@ pub(crate) fn widen_union_pair(ctx: &TypeCtx, a: Type, b: Type) -> Option<Type> 
     let b_kind = singleton_classify(ctx, b);
 
     if params.set_size_limit == 1
+        && a != b
         && a_kind == Some(SingletonKind::AtomLit)
         && b_kind == Some(SingletonKind::AtomLit)
     {

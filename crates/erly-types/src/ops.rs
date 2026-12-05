@@ -35,8 +35,9 @@ use crate::ctx::{BinOp, Type, TypeCtx};
 use crate::kind::AtomKind;
 
 /// Type union: `sup(A, B)` is the smallest type containing all values of
-/// `A` and all values of `B`. An operation that exceeds its BDD budget
-/// returns `any()` without caching the fallback.
+/// `A` and all values of `B`. The recursive apply walk stops expanding
+/// once its work passes the configured `expand_limit` budget; an
+/// operation over budget returns `any()` without caching the fallback.
 pub fn sup(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     if let Some(hit) = ctx.computed_bin_get(BinOp::Or, a, b) {
         return hit;
@@ -54,8 +55,9 @@ pub fn sup(ctx: &TypeCtx, a: Type, b: Type) -> Type {
 }
 
 /// Type intersection: `inf(A, B)` contains exactly the values that are in
-/// both `A` and `B`. An operation that exceeds its BDD budget returns
-/// `any()` without caching the fallback.
+/// both `A` and `B`. The recursive apply walk stops expanding once its
+/// work passes the configured `expand_limit` budget; an operation over
+/// budget returns `any()` without caching the fallback.
 pub fn inf(ctx: &TypeCtx, a: Type, b: Type) -> Type {
     if let Some(hit) = ctx.computed_bin_get(BinOp::And, a, b) {
         return hit;
@@ -153,10 +155,11 @@ pub fn is_subtype(ctx: &TypeCtx, a: Type, b: Type) -> bool {
 /// In-module opaques are substituted with their bodies up front before
 /// the emptiness walk; out-of-module opaques keep their nominal reference
 /// while their arguments are still traversed. The BDD budget is checked
-/// on entry and again after the substitution; past the limit the check
-/// returns the conservative `false` (not provably empty) without
-/// caching. The walk itself charges its constructions against the same
-/// counter and returns its decided answer directly.
+/// on entry, after the substitution, and again after the leaf walk; past
+/// the limit the check returns the conservative `false` (not provably
+/// empty) without caching. The walk charges its constructions against
+/// the same counter, and the recursive apply walkers stop expanding once
+/// the counter passes the cap.
 pub fn is_empty_in(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -> bool {
     // The emptiness walk merges map shapes and resolves bodies, both of
     // which construct BDDs (`bdd_and`). Establish a top-level `BddOpScope`
@@ -176,7 +179,16 @@ pub fn is_empty_in(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -
     if scope.over_limit() {
         return false;
     }
-    bdd::leaf::is_empty_bdd(ctx, t, current_module)
+    let decided = bdd::leaf::is_empty_bdd(ctx, t, current_module);
+    // The leaf walk performs nested BDD work of its own (map merging,
+    // function subset decisions, improper-list unfolds). Recheck the
+    // counter before trusting the decided answer: past the budget the
+    // op stays conservative ("not provably empty"), matching the
+    // `sup` / `inf` wrappers, and the answer is not cached anywhere.
+    if scope.over_limit() {
+        return false;
+    }
+    decided
 }
 
 /// Emptiness check. Thin wrapper over [`is_empty_in`] with no in-module
