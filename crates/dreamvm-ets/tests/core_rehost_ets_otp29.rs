@@ -1736,6 +1736,8 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
         io:format("uc4_short_def=~p~n", [Call(update_counter, [TE, k1, {3, 5}, {short}])]),
         io:format("ue3_miss_badspec=~p~n", [Call(update_element, [TE, no_k, not_spec])]),
         io:format("ue4_short_def=~p~n", [Call(update_element, [TE, k1, {3, 5}, {short}])]),
+        io:format("uc_nil_def_row=~p~n", [apply(M, lookup, [TE, def_k])]),
+        io:format("short_def_k1_row=~p~n", [apply(M, lookup, [TE, k1])]),
 
         %% 5. ets:new option precedence, decentralized_counters, silent 2-tuple {heir, Pid}
         TOpt1 = apply(M, new, [o1, [ordered_set, set, public, protected, {write_concurrency, true}]]),
@@ -1779,7 +1781,7 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let otp_vals = parse_otp_transcript(&stdout, 24);
+    let otp_vals = parse_otp_transcript(&stdout, 26);
 
     let mut vm = TestVm::new();
     let p = pid(1);
@@ -1971,6 +1973,18 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
         Err(BifErr::BadArg)
     );
     assert_eq!(otp_vals["ue4_short_def"], "{error,badarg}");
+    // The empty-op default call inserts its default row, and the rejected
+    // short-default calls leave the existing row untouched.
+    let def_row = vm
+        .call(p, "lookup", 2, |_, a| vec![t_ue, atom(a, "def_k")])
+        .unwrap();
+    assert_eq!(vm.decode(def_row), otp_vals["uc_nil_def_row"]);
+    assert_eq!(otp_vals["uc_nil_def_row"], "[{tag,def_k,99}]");
+    let k1_row = vm
+        .call(p, "lookup", 2, |_, a| vec![t_ue, atom(a, "k1")])
+        .unwrap();
+    assert_eq!(vm.decode(k1_row), otp_vals["short_def_k1_row"]);
+    assert_eq!(otp_vals["short_def_k1_row"], "[{val,k1,10}]");
 
     // 5. ets:new option precedence, decentralized_counters, silent 2-tuple {heir, Pid}
     let t_opt1 = vm
@@ -2388,6 +2402,55 @@ fn compiled_match_spec_lives_exactly_as_long_as_its_terms() {
     );
 }
 
+/// Creates a table with `{keypos, 2}` through `env`, reads its `keypos` with
+/// `info/2`, and deletes it. Atoms are interned in `atoms`, the VM's own table,
+/// where `keypos` gets an ID that `other_atoms` resolves differently, so an env
+/// carrying another VM's atom table fails here.
+fn assert_info_resolves_through_vm_atoms(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    atoms: &AtomTable,
+    other_atoms: &AtomTable,
+) {
+    for i in 0..8 {
+        atoms.intern(&format!("vm_local_padding_{i}"));
+    }
+    let keypos = atoms.intern("keypos");
+    assert_ne!(
+        other_atoms.resolve(keypos).as_deref(),
+        Some("keypos"),
+        "the probe needs an atom ID the other VM resolves differently"
+    );
+    let kp = env
+        .ctx
+        .heap
+        .alloc_tuple2(RawWord::atom(keypos), RawWord::small(2));
+    let opts = list(&mut env.ctx.heap, &[atom(atoms, "set"), kp]);
+    let tab = (lookup_compat_bif("new", 2).func)(
+        env,
+        &[
+            BifVal::from_raw_unchecked_call(atom(atoms, "local_probe")),
+            BifVal::from_raw_unchecked_call(opts),
+        ],
+    )
+    .into_result()
+    .expect("new in the current VM")
+    .raw();
+    let got = (lookup_compat_bif("info", 2).func)(
+        env,
+        &[
+            BifVal::from_raw_unchecked_call(tab),
+            BifVal::from_raw_unchecked_call(RawWord::atom(keypos)),
+        ],
+    )
+    .into_result()
+    .expect("info(Tab, keypos) in the current VM")
+    .raw();
+    assert_eq!(got, RawWord::small(2));
+    (lookup_compat_bif("delete", 1).func)(env, &[BifVal::from_raw_unchecked_call(tab)])
+        .into_result()
+        .expect("delete in the current VM");
+}
+
 #[test]
 fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
     let _mem_write_guard = TEST_MEM_RWLOCK
@@ -2417,18 +2480,26 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
         reg_a.set_host_hooks(dreamvm_ets::registry::CoreEtsHostHooks {
             is_alive: Some(Arc::new(|_| true)),
             on_transfer: Some(Arc::new(move |tr| {
-                transfers_sink.lock().unwrap().push(tr.recipient);
+                transfers_sink.lock().unwrap().push((
+                    tr.recipient,
+                    tr.previous_owner,
+                    tr.named_table,
+                    tr.tid_ref_id,
+                    tr.data.root,
+                ));
             })),
             on_self_message: None,
             scheduler_count: 2,
         });
-        let reg_b = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+        // Each VM owns its own atom table, as separate VMs do.
+        let atoms_b = Arc::new(AtomTable::with_bootstrap());
+        let reg_b = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms_b)));
 
         let guard_a = bind_core_ets_registry(&stub_a, Arc::clone(&reg_a));
         let guard_b = bind_core_ets_registry(&stub_b, Arc::clone(&reg_b));
 
         let mut region = RegionOwner::with_capacity(4096, 1024);
-        let tab_a = region
+        let (tab_a, tab_a_ref_id) = region
             .with_bif_ctx(|ctx| {
                 // Create table in VM A via compat BIF (populates lazy TLS cache for stub_a).
                 let mut env_a = CoreBifEnv::with_defaults(ctx, owner, &atoms, &stub_a);
@@ -2495,9 +2566,13 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                 )
                 .into_result()
                 .expect("give_away in A");
+                let tab_a_ref_id = reg_a
+                    .resolve_table(&env_a.ctx.heap, tab_a)
+                    .expect("A resolves its own table")
+                    .tid_ref_id();
 
                 // Switch to VM B on the same thread: lazy TLS must refresh cleanly.
-                let mut env_b = CoreBifEnv::with_defaults(env_a.ctx, owner, &atoms, &stub_b);
+                let mut env_b = CoreBifEnv::with_defaults(env_a.ctx, owner, &atoms_b, &stub_b);
                 let all_b = (compat_all.func)(&mut env_b, &[])
                     .into_result()
                     .expect("all in B")
@@ -2518,12 +2593,18 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                     stale_b.is_err(),
                     "VM B must not resolve VM A's table handle"
                 );
-                tab_a
+                assert_info_resolves_through_vm_atoms(&mut env_b, &atoms_b, &atoms);
+                (tab_a, tab_a_ref_id)
             })
             .unwrap()
             .0;
 
-        assert_eq!(*transfers.lock().unwrap(), vec![recipient]);
+        // One transfer of A's anonymous table from its owner to the recipient,
+        // carrying the gift.
+        assert_eq!(
+            *transfers.lock().unwrap(),
+            vec![(recipient, owner, false, tab_a_ref_id, RawWord::small(42))]
+        );
 
         // Unbind VM A and VM B, keeping `reg_a` alive across VM C's lookup so
         // the cached `Weak<CoreEtsTable>` can still upgrade and only the
@@ -2533,7 +2614,8 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
         drop(reg_b);
 
         // Rebind a fresh VM C onto stub_a's exact address: epoch bump must invalidate stale TLS!
-        let reg_c = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+        let atoms_c = Arc::new(AtomTable::with_bootstrap());
+        let reg_c = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms_c)));
         // Hold only a `Weak` view of VM C's registry: after the worker drops
         // C's binding guard and its own Arc below, an upgrade must fail. That
         // directly disproves a strong one-slot registry cache in the TLS.
@@ -2541,7 +2623,7 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
         let guard_c = bind_core_ets_registry(&stub_a, Arc::clone(&reg_c));
         region
             .with_bif_ctx(|ctx| {
-                let mut env_c = CoreBifEnv::with_defaults(ctx, owner, &atoms, &stub_a);
+                let mut env_c = CoreBifEnv::with_defaults(ctx, owner, &atoms_c, &stub_a);
                 let all_c = (compat_all.func)(&mut env_c, &[])
                     .into_result()
                     .expect("all in C")
@@ -2561,6 +2643,7 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
                     stale_c.is_err(),
                     "rebound VM C must not resolve A's live-but-unbound table handle"
                 );
+                assert_info_resolves_through_vm_atoms(&mut env_c, &atoms_c, &atoms);
             })
             .unwrap();
         // Now drop `reg_a`. Observe the allocation category INSIDE the worker,
