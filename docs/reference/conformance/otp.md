@@ -312,7 +312,7 @@ register classification, exactly as a divergence does.
 
 - `dream` stopped: **out-of-memory**, after 1 case(s).
 
-**ADDRESS.** DREAM aborted due to unbounded resident set growth exceeding the 16 GiB memory ceiling after recovering 1 case (`apply_last`). The suite exercises deep BEAM instruction dispatch, large code generation, and recursive apply chains; unbounded allocation during execution indicates a VM memory leak or unbound allocation path in BEAM execution to address.
+**ADDRESS.** DREAM was killed after its sampled resident set crossed the 16 GiB memory ceiling, having recovered 1 case (`init_per_suite`). The suite exercises deep BEAM instruction dispatch, large code generation, and recursive apply chains. The ceiling event records where the run stopped, not a diagnosis: whether allocation was still growing, and which path owned it, remain to be determined by a dedicated investigation.
 ### `binary_SUITE.erl`
 
 `erts/emulator/test/binary_SUITE.erl`
@@ -747,21 +747,21 @@ still needs proof either way.
 
 `erts/emulator/test/bif_SUITE.erl`
 
-- **`display_string`** - ADDRESS. erlang:display_string/1 returns ok instead of true or the expected return value.
+- **`display_string`** - ADDRESS. DREAM's erlang:display_string(atom) did not raise badarg as OTP's does, so the case's try body fell through to its literal `ok` (bif_SUITE.erl line 118) and the expected {error,badarg} match failed with {badmatch,ok}. The recorded `ok` is the test's sentinel, not an observed BIF return value.
 - **`doctests`** - ADDRESS. ct_doctest module documentation test evaluation reports formatting or evaluation errors in bif_SUITE.
 - **`erl_crash_dump_bytes`** - ADDRESS. Crash dump byte generation and file reading fails with enoent when reading dump output file from disk.
 - **`erlang_halt`** - OUT-OF-DOMAIN. Calls erts_debug:set_internal_state(broken_halt, ...) to trigger broken halt states in C-BEAM. erts_debug internal crash simulation state is C-BEAM internal debug observability under ADR 0016.
-- **`error_stacktrace`** - ADDRESS. Stacktrace formatting discrepancy for dynamic apply on constant expressions (apply_const_last).
-- **`error_stacktrace_during_call_trace`** - ADDRESS. Stacktrace formatting discrepancy for dynamic apply during active call tracing.
+- **`error_stacktrace`** - ADDRESS. Structural stacktrace-shape divergence for dynamic apply on constant expressions (apply_const_last): the spawned process's captured {'DOWN'} reason carries a frame list that fails the case's exact expected-frame pattern match (bif_SUITE.erl:1216-1218; the leading do_error_2 frame in the {badmatch, ...} payload cites the erlang:apply raise site at bif_SUITE.erl:1267). A frame-list construction difference, not rendered formatting.
+- **`error_stacktrace_during_call_trace`** - ADDRESS. Structural stacktrace-shape divergence for dynamic apply during active call tracing: the same {badmatch, ...} frame-list mismatch as `error_stacktrace`, recorded under the trace_pattern-enabled variant.
 - **`external_fun_apply3`** - ADDRESS. Peer node connection cleanup leak during external fun apply verification.
 - **`fixed_apply_badarg`** - ADDRESS. Exception representation and stacktrace formatting discrepancy on fixed arity apply with badarg.
-- **`group_leader_prio`** - ADDRESS. Timeout during group leader priority modification and test server framework notification.
+- **`group_leader_prio`** - ADDRESS. Timeout in the Common Test error-notification path (ct_util:call via ct_framework:error_notification). The recorded stack does not reach the case's own group-leader priority operation, so that operation's outcome is unknown from this record.
 - **`group_leader_prio_dirty`** - ADDRESS. Undef error when invoking dirty scheduler group leader priority function.
 - **`halt_flush_timeout`** - ADDRESS. Timeout waiting for halt flush completion during emulator shutdown sequence.
 - **`is_builtin`** - ADDRESS. Peer node connection cleanup leak during built-in function check verification across nodes.
 - **`is_integer_3_test`** - ADDRESS. Peer node connection cleanup leak during integer check verification across nodes.
 - **`is_process_alive_signal_from`** - ADDRESS. erlang:process_flag(scheduler, 1) raises badarg when setting scheduler affinity to test process alive signals.
-- **`min_max`** - ADDRESS. Error info formatting fails with badarg on erlang:hd([]) during min/max error info evaluation.
+- **`min_max`** - ADDRESS. The case crashes with badarg on `erlang:hd(erlang:ports())` (bif_SUITE.erl line 720), its port-inventory prerequisite, before any min/max assertion runs: DREAM's port list was empty at that point. No error-info formatting is involved in the recorded failure.
 - **`node_1`** - ADDRESS. Function clause on lists:last([]) during node name list evaluation.
 - **`shadow_comments`** - ADDRESS. Comment extraction from Erlang source files fails with enoent due to missing test source file path in test environment.
 - **`t_binary_to_atom`** - ADDRESS. erlang:binary_to_atom/1 with a large binary raises badarg rather than system_limit when exceeding atom length limits.
@@ -772,7 +772,7 @@ still needs proof either way.
 `erts/emulator/test/big_SUITE.erl`
 
 - **`system_limit`** - ADDRESS. erlang:system_info(max_integer) raises badarg on DREAM because max_integer is an unhandled system_info query key.
-- **`toobig`** - ADDRESS. Bignum formatting in io_lib_format:build_limited times out when rendering extremely large bignums exceeding system limits.
+- **`toobig`** - ADDRESS. Timeout in io_lib_format:build_limited while the Common Test error-notification path formats this case's failure reason (io_lib:format via ct_framework:error_notification). The retained stack does not identify the value being formatted, and the case operation's own outcome is unknown from this record.
 
 ### `bs_bit_binaries_SUITE.erl`
 
