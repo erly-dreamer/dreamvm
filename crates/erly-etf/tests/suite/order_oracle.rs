@@ -342,7 +342,8 @@ impl<'a> Parser<'a> {
 }
 
 /// Build the integer `Term` variant the ETF encoder would pick for a
-/// value; `text` is used for magnitudes beyond `i128`.
+/// value; `text` is the original decimal literal, used verbatim by
+/// `big_term` for magnitudes outside the narrower integer variants.
 fn int_term(v: i128, text: &str) -> Term {
     if (0..=255).contains(&v) {
         Term::SmallInteger(v as u8)

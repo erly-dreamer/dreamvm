@@ -79,6 +79,9 @@ fn unlimited_compound_continuations_preserve_exact_order() {
 
 #[test]
 fn unlimited_write_print_and_negative_explicit_depth_fit_on_a_small_stack() {
+    // wrap_mixed builds single-entry maps, so the `~k` comparisons here
+    // exercise sorted traversal of the map frame paths on a small stack;
+    // multi-key key ordering has its own oracle coverage.
     std::thread::Builder::new()
         .name("deep-io-lib-unlimited".into())
         .stack_size(128 * 1024)
