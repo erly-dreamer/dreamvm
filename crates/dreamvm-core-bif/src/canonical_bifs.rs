@@ -6,7 +6,8 @@
 //! stdlib functions natively (e.g. `erlang:binary_to_integer/1`,
 //! `unicode:characters_to_binary/1`, `lists:reverse/1`) that C BEAM implements
 //! in Erlang. Those are not builtins for the purposes of `is_builtin/3`, even
-//! though DREAM serves them from `BIF_REGISTRY`.
+//! though DREAM serves them from the native `CoreBifRegistry` (`CORE_BIF_TABLE`
+//! and its contributed tables).
 //!
 //! ## OTP semantics (the authority)
 //!
