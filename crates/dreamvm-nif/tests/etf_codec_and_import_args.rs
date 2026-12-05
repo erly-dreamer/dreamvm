@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+use dreamvm_core_word::{ATOM_TRUE, AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CachedAtomKey, HeapMutSink, OwnedTerm, TurnByteScratch, TurnDecoder,
 };
@@ -62,13 +62,13 @@ fn cached_atom_key_caches_by_atom_table_id_without_manual_domain() {
 
     assert_eq!(KEY.lookup_existing(&atoms_a, 0), None);
     let id_a = KEY.intern(&atoms_a, 0).expect("intern in A");
-    assert_eq!(KEY.intern(&atoms_a, 0).expect("cached hit in A"), id_a);
+    assert_eq!(KEY.intern(&atoms_a, 0).expect("repeat intern in A"), id_a);
     assert_eq!(KEY.lookup_existing(&atoms_a, 0), Some(id_a));
 
     assert_eq!(KEY.lookup_existing(&atoms_b, 0), None);
     let id_b = KEY.intern(&atoms_b, 0).expect("intern in B");
     assert_ne!(id_a, id_b);
-    assert_eq!(KEY.intern(&atoms_b, 0).expect("cached hit in B"), id_b);
+    assert_eq!(KEY.intern(&atoms_b, 0).expect("repeat intern in B"), id_b);
     assert_eq!(KEY.lookup_existing(&atoms_b, 0), Some(id_b));
     assert_eq!(KEY.lookup_existing(&atoms_a, 0), Some(id_a));
 }
@@ -157,8 +157,10 @@ fn erly_etf_term_roundtrips_all_seventeen_variants_and_deep_nesting() {
     ]);
 
     let decoded = roundtrip_etf_term(&complex, &atoms, &resources, &nodes, &local_node, creation);
-    // Maps reorder keys into canonical BEAM order on heap; compare via OwnedTerm `=:=`
-    // and verify exact non-map structural equality.
+    // Maps reorder keys into canonical BEAM order on heap, so equality between
+    // the original and the decoded term is judged by OwnedTerm `=:=` (exact
+    // term equality over canonical encodings), not by `Term` AST equality;
+    // the deep-tuple round trip below still compares the AST directly.
     let orig_owned = OwnedTerm::encode(&complex).expect("owned encode");
     let dec_owned = OwnedTerm::encode(&decoded).expect("owned encode decoded");
     assert_eq!(orig_owned, dec_owned);
@@ -186,9 +188,17 @@ fn import_arg_pack_inlines_immediates_and_packs_compounds_in_one_slab() {
     imm_builder.push(&Atom::known("fast")).expect("push atom");
     let imm_pack = imm_builder.finish().expect("finish inline pack");
     assert_eq!(imm_pack.len(), 3);
-    assert!(
-        imm_pack.inline_immediates().is_some(),
-        "<= 8 immediate args must require zero slab allocations"
+    let fast_id = atoms.lookup("fast").expect("atom interned");
+    assert_eq!(
+        imm_pack
+            .inline_immediates()
+            .expect("<= 8 immediate args stay inline without a detached slab"),
+        &[
+            RawWord::small(42),
+            RawWord::atom(ATOM_TRUE),
+            RawWord::atom(fast_id),
+        ],
+        "inline argument words must keep their values and order"
     );
 
     let mut comp_builder =
@@ -208,6 +218,21 @@ fn import_arg_pack_inlines_immediates_and_packs_compounds_in_one_slab() {
         .materialize_onto(&mut owner)
         .expect("materialize onto owner");
     assert_eq!(roots.len(), 2);
+    let [first, second] = roots.as_slice() else {
+        panic!("two materialized argument roots expected");
+    };
+    owner
+        .with_turn_read(*first, |read, first_bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch);
+            let binary: Bytes = dec.decode(first_bw).expect("decode first argument");
+            assert_eq!(binary.as_slice(), b"payload");
+            let byte_list: ByteList = dec
+                .decode(read.brand(*second))
+                .expect("decode second argument");
+            assert_eq!(byte_list.as_slice(), b"abc");
+        })
+        .expect("turn read available");
 }
 
 #[test]
