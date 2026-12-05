@@ -233,9 +233,10 @@ fn unsupported_major_version() {
 
 #[test]
 fn malformed_trailer_atom_not_end_of_table() {
-    // The trailer list's head is 'not_end_of_table' instead of '$end_of_table'.
-    // The parser does not recognise this as a trailer and treats it as an object.
-    // Since extended_info is non-empty, it will then raise MissingTrailer.
+    // The trailer list's head is 'not_end_of_table' instead of '$end_of_table',
+    // so the parser does not recognise the item as a trailer. With
+    // extended_info non-empty a real trailer is required, so the parse
+    // raises MissingTrailer.
     let header = Term::Tuple(vec![
         kv("name", atom("test_table")),
         kv("type", atom("set")),
@@ -258,13 +259,34 @@ fn malformed_trailer_atom_not_end_of_table() {
         elements: vec![atom("not_end_of_table"), Term::Nil],
         tail: Box::new(Term::Nil),
     };
-    let bytes = multi_item_file(&header, &[bad_trailer]);
+    let bytes = multi_item_file(&header, std::slice::from_ref(&bad_trailer));
     let err = parse(&bytes).unwrap_err();
-    // The bad item is not recognised as a trailer, and extended_info is
-    // non-empty, so the missing real trailer surfaces as MissingTrailer.
     assert!(
         matches!(err, EtsSnapshotError::MissingTrailer { .. }),
         "expected MissingTrailer, got: {err:?}"
+    );
+
+    // The same item against a header with empty extended_info: no
+    // trailer is required, and the unrecognised item is returned as an
+    // object row, verbatim and in file order.
+    let header_no_ei = Term::Tuple(vec![
+        kv("name", atom("test_table")),
+        kv("type", atom("set")),
+        kv("protection", atom("protected")),
+        kv("named_table", atom("true")),
+        kv("keypos", Term::SmallInteger(1)),
+        kv("size", Term::SmallInteger(0)),
+        kv("major_version", Term::SmallInteger(1)),
+        kv("minor_version", Term::SmallInteger(0)),
+        kv("extended_info", Term::Nil),
+    ]);
+    let bytes = multi_item_file(&header_no_ei, std::slice::from_ref(&bad_trailer));
+    let snap = parse(&bytes).expect("parses when no trailer is required");
+    assert_eq!(snap.trailer(), None);
+    assert_eq!(
+        snap.objects(),
+        [bad_trailer].as_slice(),
+        "the wrong-sentinel item must be retained as an object"
     );
 }
 
@@ -404,12 +426,19 @@ fn happy_path_duplicate_bag_table() {
         kv("minor_version", Term::SmallInteger(0)),
         kv("extended_info", Term::Nil),
     ]);
-    let bytes = single_item_file(&header);
+    // Two byte-identical rows: a duplicate_bag keeps duplicates, so
+    // deduplicating identical rows would drop the second copy here.
+    let row = Term::Tuple(vec![atom("value"), Term::SmallInteger(1)]);
+    let bytes = multi_item_file(&header, &[row.clone(), row.clone()]);
     let snap = parse(&bytes).expect("parses");
     assert_eq!(snap.header().kind, EtsKind::DuplicateBag);
     assert_eq!(snap.header().protection, EtsProtection::Private);
     assert_eq!(snap.header().keypos, 2);
-    assert_eq!(snap.objects().len(), 0);
+    assert_eq!(
+        snap.objects(),
+        [row.clone(), row].as_slice(),
+        "both byte-identical rows must come back, in file order"
+    );
 }
 
 #[test]
