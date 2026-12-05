@@ -134,7 +134,8 @@ fn compile_fixture_module(
 }
 
 /// Compile covworker.erl with `+line_coverage` so the same `.beam` works
-/// for all three native modes. Both files are written to `tmpdir`.
+/// for all four native modes (Function, FunctionCounters, Line,
+/// LineCounters). Both files are written to `tmpdir`.
 fn prepare_covworker(tmpdir: &str) -> Result<(), String> {
     compile_fixture_module(
         tmpdir,

@@ -1,12 +1,60 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
+use erly_dist::rpc::{LocalCaller, Rpc, Status};
+use erly_etf::Term;
 use erly_inspect::code::blocking::{
     AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeClient, CodeClientError,
     CodeMode, DebugInfo, DocOutcome, ModuleSource, ModuleStatus, PathCache, PathNameOrDir,
     PurgeResult, SoftPurgeResult,
 };
 use erly_symbols::Atom;
+
+/// Query `erlang:check_old_code/1` on the peer through a raw dist RPC,
+/// independent of the code codec under test: the purge verbs below must
+/// be observed to remove the old generation, not merely acknowledge it.
+fn check_old_code(fixture: &OtpFixture, module: Atom) -> bool {
+    let local = fixture.local_identity("codeoldcode");
+    let peer = fixture.peer_node_name();
+    let mut conn =
+        erly_dist::blocking::connect(&local, &peer, fixture.cookie(), &fixture.connect_options())
+            .expect("raw connect for check_old_code");
+    let caller = LocalCaller::try_from(&local).expect("local caller identity");
+    let mut rpc = Rpc::new(caller, false);
+    let (id, msg) = rpc.call(
+        Atom::known("erlang"),
+        Atom::known("check_old_code"),
+        Term::List {
+            elements: vec![Term::Atom(module)],
+            tail: Box::new(Term::Nil),
+        },
+    );
+    conn.send(msg).expect("send check_old_code");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timeout waiting for check_old_code reply");
+        let events = conn
+            .poll(rem.min(Duration::from_millis(200)))
+            .expect("poll check_old_code");
+        for event in events {
+            rpc.on_event(event);
+        }
+        while let Some(out) = rpc.take_outbound() {
+            conn.send(out).expect("send check_old_code outbound");
+        }
+        if let Status::Ready(reply) = rpc.poll(id) {
+            match &reply {
+                Term::Atom(a) => match a.as_str() {
+                    "true" => return true,
+                    "false" => return false,
+                    other => panic!("check_old_code answered a non-boolean atom: {other}"),
+                },
+                other => panic!("check_old_code reply was not an atom: {other:?}"),
+            }
+        }
+    }
+}
 
 fn connect_to_fixture(fixture: &OtpFixture) -> CodeClient {
     let client_name = crate::unique_client_name("codeclient");
@@ -275,6 +323,12 @@ fn code_live_advanced_inspection_against_real_otp() {
             AtomicLoadErrorReason::NoFile
         )])
     );
+    // `code:clash/0` fails on the peer because its `io:format` output cannot
+    // be delivered through the dist-forwarded group leader, so the reply is
+    // a `{badrpc, {'EXIT', {terminated, _}}}` envelope. The reason term is
+    // an io-forwarding artifact of this transport (it would change if the
+    // local node answered remote io requests), so the smoke pins the
+    // envelope category and call label, not the reason.
     assert!(matches!(
         live.clash(),
         Err(CodeClientError::BadRpc {
@@ -379,31 +433,33 @@ hello() -> world.
         "first-load purge should have did_kill=false (no processes to kill)"
     );
 
-    // -- soft_purge round trip: load a second module, reload it, then soft_purge --
-    //
-    // The second compile_and_load triggers "replace old code with new code" in
-    // the code server, leaving the first version as "old". Then soft_purge
-    // removes the old version (since no process has a reference to it in the
-    // test node). Expected: Purged.
-    let trivial_source_v2 = r#"-module(erly_code_test_soft).
+    // soft_purge and purge against one real old generation. Both verbs
+    // share one module name and its two compiled versions:
+    // loading v2 turns the loaded v1 into the "old" generation, reloading
+    // the current v2 binary recreates that old slot for the second verb,
+    // and `check_old_code` proves the slot is occupied before each purge
+    // and empty after it. Neither purge kills anyone (no process holds a
+    // reference to the old code in this fixture), so both report
+    // no-kill success while actually removing the old code.
+    let soft_v1_source = r#"-module(erly_code_test_soft).
 -export([hello/0]).
 hello() -> world_v1.
 "#;
     let soft_module = fixture
-        .compile_and_load(trivial_source_v2)
+        .compile_and_load(soft_v1_source)
         .expect("compile_and_load soft module v1");
-
-    // Reload the same module source (same module name). This makes the code
-    // server keep the first version as "old" while the new version becomes
-    // "current".
-    let trivial_source_v2b = r#"-module(erly_code_test_soft).
+    let soft_v2_source = r#"-module(erly_code_test_soft).
 -export([hello/0]).
 hello() -> world_v2.
 "#;
-    let _soft_module_v2 = fixture
-        .compile_and_load(trivial_source_v2b)
+    fixture
+        .compile_and_load(soft_v2_source)
         .expect("compile_and_load soft module v2 (reload)");
 
+    assert!(
+        check_old_code(&fixture, soft_module.clone()),
+        "reloading the module must leave the first version as old code"
+    );
     let soft_result = live.soft_purge(&soft_module).expect("soft_purge");
     eprintln!("soft_purge result: {soft_result:?}");
     // No processes in this test node hold a reference to the old version.
@@ -411,6 +467,33 @@ hello() -> world_v2.
         soft_result,
         SoftPurgeResult::Purged,
         "soft_purge should succeed when no processes use the old version"
+    );
+    assert!(
+        !check_old_code(&fixture, soft_module.clone()),
+        "a soft_purge that reports Purged must have removed the old code"
+    );
+
+    // Re-load the current binary so the code server retires it into the
+    // old slot again; the hard purge then has a real old generation to
+    // remove, separating the no-holder acknowledgement above from a purge
+    // that actually removes one.
+    fixture
+        .compile_and_load(soft_v2_source)
+        .expect("compile_and_load soft module v2 again (recreate old code)");
+    assert!(
+        check_old_code(&fixture, soft_module.clone()),
+        "re-loading the current binary must make it the old generation"
+    );
+    let reloaded_purge = live.purge(&soft_module).expect("purge after reload");
+    eprintln!("purge after reload: {reloaded_purge:?}");
+    assert_eq!(
+        reloaded_purge,
+        PurgeResult { did_kill: false },
+        "purging a real old generation with no holders must succeed without killing"
+    );
+    assert!(
+        !check_old_code(&fixture, soft_module),
+        "purge must remove the old generation on the peer"
     );
 
     live.close();

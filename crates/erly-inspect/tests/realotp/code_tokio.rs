@@ -139,6 +139,8 @@ async fn code_tokio_methods_round_trip_against_real_otp() {
         .await
         .expect("get_object_code")
         .expect("code object exists");
+    assert_eq!(object.module, Atom::known("code"));
+    assert!(object.filename.ends_with("/code.beam"));
     assert_eq!(
         client
             .module_md5(&object.binary)
