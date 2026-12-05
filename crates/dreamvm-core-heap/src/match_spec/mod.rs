@@ -841,47 +841,34 @@ fn lower_ir_guard(expr: &Expr, consts: &DetachedRow, bound_mask: u32, depth: usi
             }
         }
         Expr::AndAlso(items) if !items.is_empty() => {
-            match items
-                .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
-                .collect::<Option<Vec<_>>>()
-            {
-                Some(gs) => MsIrGuard::AndAlso(gs),
-                None => MsIrGuard::FallbackInterp,
-            }
+            lower_ir_group(items, consts, bound_mask, depth, MsIrGuard::AndAlso)
         }
         Expr::OrElse(items) if !items.is_empty() => {
-            match items
-                .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
-                .collect::<Option<Vec<_>>>()
-            {
-                Some(gs) => MsIrGuard::OrElse(gs),
-                None => MsIrGuard::FallbackInterp,
-            }
+            lower_ir_group(items, consts, bound_mask, depth, MsIrGuard::OrElse)
         }
         Expr::And(items) if !items.is_empty() => {
-            match items
-                .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
-                .collect::<Option<Vec<_>>>()
-            {
-                Some(gs) => MsIrGuard::And(gs),
-                None => MsIrGuard::FallbackInterp,
-            }
+            lower_ir_group(items, consts, bound_mask, depth, MsIrGuard::And)
         }
         Expr::Or(items) if !items.is_empty() => {
-            match items
-                .iter()
-                .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
-                .collect::<Option<Vec<_>>>()
-            {
-                Some(gs) => MsIrGuard::Or(gs),
-                None => MsIrGuard::FallbackInterp,
-            }
+            lower_ir_group(items, consts, bound_mask, depth, MsIrGuard::Or)
         }
         _ => MsIrGuard::FallbackInterp,
     }
+}
+
+/// A boolean group whose every operand lowers natively, or the interpreter fallback.
+fn lower_ir_group(
+    items: &[Expr],
+    consts: &DetachedRow,
+    bound_mask: u32,
+    depth: usize,
+    group: fn(Vec<MsIrGuard>) -> MsIrGuard,
+) -> MsIrGuard {
+    items
+        .iter()
+        .map(|e| lower_ir_guard_strict(e, consts, bound_mask, depth))
+        .collect::<Option<Vec<_>>>()
+        .map_or(MsIrGuard::FallbackInterp, group)
 }
 
 fn lower_ir_guard_strict(
@@ -897,7 +884,8 @@ fn lower_ir_guard_strict(
         && *w != RawWord::atom(ATOM_TRUE)
         && *w != RawWord::atom(ATOM_FALSE)
     {
-        // Non-boolean literal inside `not`/`andalso`/`orelse`/`and`/`or` raises `Fail`!
+        // A non-boolean literal operand fails the guard. Any non-boolean word does
+        // that under `OperandBool`, so the literal lowers to a fixed one.
         return Some(MsIrGuard::OperandBool(MsIrOperand::Imm(
             RawWord::EMPTY_TUPLE,
         )));
@@ -1121,12 +1109,16 @@ pub fn test(
         if !against.is_nil() && heap.ptr_tag(against) != Some(TAG_CONS) {
             return Err(TestError::BadArg);
         }
-        let (items, _) = list_items(&*heap, against);
-        let mut list = RawWord::nil();
-        for &item in items.iter().rev() {
-            list = heap.alloc_cons(item, list);
+        if list_length(&*heap, against).1.is_nil() {
+            against
+        } else {
+            let (items, _) = list_items(&*heap, against);
+            let mut list = RawWord::nil();
+            for &item in items.iter().rev() {
+                list = heap.alloc_cons(item, list);
+            }
+            list
         }
-        list
     } else {
         against
     };
@@ -1166,25 +1158,22 @@ pub fn test(
         Stop::Unsupported(what) => TestError::Unsupported(what),
         Stop::Fail => TestError::BadArg,
     })?;
-    let (value, mut flags) = match &matched {
-        Some(m) => (
-            run::copy_out(&row, &program, &scratch, m.value, heap),
-            Vec::new(),
-        ),
-        None => (RawWord::atom(ATOM_FALSE), Vec::new()),
-    };
-    if let Some(m) = &matched {
-        if m.return_trace {
-            flags.push(RawWord::atom(atoms.intern("return_trace")));
-        }
-        if m.exception_trace {
-            flags.push(RawWord::atom(atoms.intern("exception_trace")));
-        }
-    }
     let mut flag_list = RawWord::nil();
-    for &f in flags.iter().rev() {
-        flag_list = heap.alloc_cons(f, flag_list);
-    }
+    let value = match &matched {
+        Some(m) => {
+            // Built last to first: `return_trace` leads when both are set.
+            if m.exception_trace {
+                let flag = RawWord::atom(atoms.intern("exception_trace"));
+                flag_list = heap.alloc_cons(flag, flag_list);
+            }
+            if m.return_trace {
+                let flag = RawWord::atom(atoms.intern("return_trace"));
+                flag_list = heap.alloc_cons(flag, flag_list);
+            }
+            run::copy_out(&row, &program, &scratch, m.value, heap)
+        }
+        None => RawWord::atom(ATOM_FALSE),
+    };
     // OTP 29 raises no warnings.
     Ok(heap.alloc_tuple(&[
         RawWord::atom(atoms.intern("ok")),
@@ -1217,6 +1206,17 @@ pub(crate) fn tuple_elems<'a, S: TermSource<'a>>(src: S, w: RawWord) -> Option<V
     let tail = src.object_tail(w, TAG_TUPLE)?;
     let arity = RawWord::header_payload(tail.first()?.0);
     tail.get(1..=arity).map(<[RawWord]>::to_vec)
+}
+
+/// The number of cells in the list at `w`, and whatever ends it.
+pub(crate) fn list_length<'a, S: TermSource<'a>>(src: S, w: RawWord) -> (usize, RawWord) {
+    let mut len = 0;
+    let mut cur = w;
+    while let Some(cell) = src.object_tail(cur, TAG_CONS).and_then(|c| c.get(..2)) {
+        len += 1;
+        cur = cell[1];
+    }
+    (len, cur)
 }
 
 /// The elements of the list at `w`, and whatever ends it.

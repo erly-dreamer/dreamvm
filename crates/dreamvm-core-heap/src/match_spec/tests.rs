@@ -413,3 +413,43 @@ fn match_object_patterns_deeper_than_the_spec_bound_are_refused() {
         })
         .unwrap();
 }
+
+#[test]
+fn trace_test_matches_an_improper_argument_list_by_its_prefix_and_orders_flags() {
+    // OTP 29.1.2: `erlang:match_spec_test([a|b],
+    //   [{[a], [], [{exception_trace}, {return_trace}]}], trace)`
+    // returns `{ok, true, [return_trace, exception_trace], []}`.
+    let atoms = AtomTable::new();
+    let host = LocalProcess {
+        self_pid: RawWord::NIL,
+        node: 0,
+    };
+    RegionOwner::with_capacity(256, 0)
+        .with_heap_mut(|heap| {
+            let a = atom(&atoms, "a");
+            let against = heap.alloc_cons(a, atom(&atoms, "b"));
+            let head = heap.alloc_cons(a, RawWord::NIL);
+            let exception = heap.alloc_tuple(&[atom(&atoms, "exception_trace")]);
+            let ret = heap.alloc_tuple(&[atom(&atoms, "return_trace")]);
+            let body = heap.alloc_cons(ret, RawWord::NIL);
+            let body = heap.alloc_cons(exception, body);
+            let clause = heap.alloc_tuple(&[head, RawWord::NIL, body]);
+            let source = heap.alloc_cons(clause, RawWord::NIL);
+            let result = test(heap, &atoms, &host, against, source, atom(&atoms, "trace")).unwrap();
+            let fields = tuple_elems(&*heap, result).unwrap();
+            assert_eq!(fields[0], atom(&atoms, "ok"));
+            assert_eq!(fields[1], RawWord::atom(dreamvm_core_word::ATOM_TRUE));
+            assert_eq!(
+                list_items(&*heap, fields[2]),
+                (
+                    vec![
+                        atom(&atoms, "return_trace"),
+                        atom(&atoms, "exception_trace")
+                    ],
+                    RawWord::NIL
+                )
+            );
+            assert_eq!(fields[3], RawWord::NIL);
+        })
+        .unwrap();
+}

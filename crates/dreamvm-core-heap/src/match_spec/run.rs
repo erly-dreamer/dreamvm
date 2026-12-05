@@ -9,9 +9,10 @@
 //!
 //! Values the code builds live in a scratch area addressed as `SPACE_YOUNG`;
 //! the subject and the program's constants keep their own spaces, so a value
-//! can point into any of the three. The rare map and `binary_part/2,3` values
-//! are built with the heap's own builders in a private heap and copied into the
-//! scratch area.
+//! can point into any of the three. Maps, and `binary_part/2,3` or
+//! `{process_dump}` binaries too large for an on-heap binary, are built with the
+//! heap's own builders in a private heap and copied into the scratch area;
+//! smaller binaries are written to the scratch area directly.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -32,8 +33,8 @@ use super::compile::{
     Program, ProgramSimdReject, SimdHeadPrefix,
 };
 use super::lint::Dialect;
-use super::list_items;
 use super::{Host, SeqToken, TraceAnswer, TraceChange, TraceFlagItem};
+use super::{list_items, list_length};
 use crate::bigint::OwnedBigInt;
 use crate::cold_resources::ColdRef;
 use crate::compare::extract_bitstring;
@@ -92,6 +93,18 @@ impl Scratch {
         self.words.clear();
         self.bins.clear();
         self.cold.clear();
+    }
+
+    /// The current extent of each area, for [`Self::truncate`].
+    fn mark(&self) -> [usize; 3] {
+        [self.words.len(), self.bins.len(), self.cold.len()]
+    }
+
+    /// Drops everything added since `mark`.
+    fn truncate(&mut self, [words, bins, cold]: [usize; 3]) {
+        self.words.truncate(words);
+        self.bins.truncate(bins);
+        self.cold.truncate(cold);
     }
 
     fn cons(&mut self, h: RawWord, t: RawWord) -> RawWord {
@@ -262,6 +275,7 @@ impl Run<'_> {
             ) {
                 continue;
             }
+            let mark = scratch.mark();
             let mut state = State {
                 run: self,
                 bindings,
@@ -278,6 +292,8 @@ impl Run<'_> {
                     exception_trace: state.exception_trace,
                 }));
             }
+            // Only guards ran, and nothing they built outlives the clause.
+            scratch.truncate(mark);
         }
         Ok(None)
     }
@@ -435,8 +451,9 @@ impl State<'_, '_> {
                 self.eval(last)
             }
             Expr::Call(bif, args) => {
-                // A guard BIF takes at most three arguments.
+                // `Bif::lookup` admits no guard BIF of more than three arguments.
                 let mut values = [RawWord::nil(); 3];
+                debug_assert!(args.len() <= values.len());
                 for (slot, e) in values.iter_mut().zip(args).rev() {
                     *slot = self.eval(e)?;
                 }
@@ -597,8 +614,9 @@ impl State<'_, '_> {
                 }
                 Ok(boolean(true))
             }
-            // `matchSilent`: `true` or `false` sets the session's silent flag; any other
-            // value changes nothing, and `match_spec_test/3` ignores it.
+            // `matchSilent`: `true` or `false` asks the host to set the session's
+            // silent flag; any other value changes nothing. The action is `true`
+            // whatever the host answers, and the `match_spec_test/3` host ignores it.
             Form::Silent => {
                 let v = self.eval(&args[0])?;
                 let on = match v.as_atom() {
@@ -968,9 +986,9 @@ impl State<'_, '_> {
                 Ok(if bif == Bif::Hd { cell[0] } else { cell[1] })
             }
             Bif::Length => {
-                let (items, tail) = list_items(self.src(), x);
+                let (len, tail) = list_length(self.src(), x);
                 if tail.is_nil() {
-                    Ok(RawWord::small(items.len() as i64))
+                    Ok(RawWord::small(len as i64))
                 } else {
                     Err(Bad::Error)
                 }
@@ -1150,8 +1168,10 @@ impl State<'_, '_> {
                 (Some(a), Some(b)) => Ok(boolean(a != b)),
                 _ => Err(Bad::Error),
             },
-            // DREAM keeps no trace control word, so it reads as OTP's initial `0`,
-            // and `set_tcw` only validates its argument.
+            // The match-spec host does not reach the node's trace control word
+            // (which `erlang:system_flag/2` and `erlang:system_info/1` keep), so
+            // `get_tcw` reads `0` and `set_tcw` only validates its argument. This
+            // is a recorded parity gap.
             Bif::GetTcw => Ok(RawWord::small(0)),
             Bif::SetTcw => match self.int(x).map(|n| n.to_num().to_u32()) {
                 Some(Some(_)) => Ok(RawWord::small(0)),
@@ -1280,7 +1300,8 @@ const TRACE_FLAGS: &[&str] = &[
     "ports",
 ];
 
-/// Most bits `bsl` will produce before the call is refused as a system limit.
+/// Most bits a match-spec `bsl` produces. A larger result fails the call: the
+/// guard fails, or a body expression yields `'EXIT'`.
 const MAX_SHIFT_BITS: u64 = 1 << 26;
 
 /// `bsl` and `bsr`: a negative shift goes the other way, and zero shifted any
@@ -1609,10 +1630,12 @@ fn match_fast_tuple_head(
     true
 }
 
+/// The plan builder numbers fast variables below the program's slot count, which
+/// [`match_fast_clause`] keeps within `FAST_MAX_SLOTS`.
 #[inline(always)]
 fn resolve_fast_op(op: FastOperand, bindings: &[RawWord; FAST_MAX_SLOTS]) -> RawWord {
     match op {
-        FastOperand::Var(s) => bindings.get(s as usize).copied().unwrap_or(RawWord::nil()),
+        FastOperand::Var(s) => bindings[s as usize],
         FastOperand::Const(w) => w,
     }
 }
@@ -1934,4 +1957,43 @@ pub(crate) fn try_fast_eval_to_heap(
         }
     };
     Some(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CompiledMatchSpec, LocalProcess, ScanState};
+    use super::*;
+    use crate::region::RegionOwner;
+
+    #[test]
+    fn a_clause_whose_guard_fails_releases_what_the_guard_built() {
+        let atoms = AtomTable::new();
+        let var = RawWord::atom(atoms.intern("$1"));
+        let host = LocalProcess {
+            self_pid: RawWord::NIL,
+            node: 0,
+        };
+        RegionOwner::with_capacity(256, 0)
+            .with_heap_mut(|heap| {
+                // [{'$1', [{'==', {{'$1'}}, x}], [x]}, {'$1', [], [true]}]
+                let x = RawWord::atom(atoms.intern("x"));
+                let built = heap.alloc_tuple(&[var]);
+                let escaped = heap.alloc_tuple(&[built]);
+                let eq = heap.alloc_tuple(&[RawWord::atom(atoms.intern("==")), escaped, x]);
+                let guards = heap.alloc_cons(eq, RawWord::NIL);
+                let body = heap.alloc_cons(x, RawWord::NIL);
+                let first = heap.alloc_tuple(&[var, guards, body]);
+                let body = heap.alloc_cons(RawWord::atom(ATOM_TRUE), RawWord::NIL);
+                let second = heap.alloc_tuple(&[var, RawWord::NIL, body]);
+                let tail = heap.alloc_cons(second, RawWord::NIL);
+                let source = heap.alloc_cons(first, tail);
+                let spec = CompiledMatchSpec::compile_from_heap(heap, &atoms, source).unwrap();
+                let row = DetachedRow::from_heap_mut(heap, RawWord::small(5)).unwrap();
+                let mut state = ScanState::new();
+                let matched = spec.run_row(&row, &mut state, Some(&atoms), &host).unwrap();
+                assert_eq!(matched.value, RawWord::atom(ATOM_TRUE));
+                assert_eq!(state.scratch.mark(), [0, 0, 0]);
+            })
+            .unwrap();
+    }
 }
