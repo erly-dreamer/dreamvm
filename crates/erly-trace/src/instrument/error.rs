@@ -15,9 +15,15 @@ pub enum InstrumentError {
         detail: String,
     },
 
-    /// The BIF returned `{error, not_enabled}`: the requested
-    /// allocator types were not enabled when the scan ran. Enable
-    /// them and retry.
+    /// `instrument:allocations` / `instrument:carriers` returned
+    /// `{error, not_enabled}`. OTP returns this tag from those
+    /// functions whenever their scan gathers zero messages: the
+    /// requested allocator types were not enabled when the scan ran,
+    /// or the request's allocator/scheduler selection matched nothing
+    /// (`lib/runtime_tools/src/instrument.erl`, `alloc_hist_receive/4`
+    /// and `carrier_info_receive/3` both fail on a zero message count).
+    /// Enabling the allocator types and retrying helps only in the
+    /// first case; a selection that matches nothing fails again.
     #[error("instrument BIF returned {{error, not_enabled}}")]
     NotEnabled,
 

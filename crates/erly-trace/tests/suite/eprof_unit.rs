@@ -418,7 +418,13 @@ fn invalid_hex_escape_surfaces_typed_error() {
         0,
     );
     match parse(&text) {
-        Err(EprofError::InvalidMfa { .. }) => {}
+        Err(EprofError::InvalidMfa { line, value }) => {
+            assert_eq!(line, 5, "the MFA row occupies line 5");
+            assert!(
+                value.contains(r"\x{ZZZ}"),
+                "diagnostic must carry the malformed escape: {value:?}"
+            );
+        }
         other => panic!("expected InvalidMfa, got {other:?}"),
     }
 }
@@ -434,7 +440,13 @@ fn out_of_range_hex_escape_surfaces_typed_error() {
         0,
     );
     match parse(&text) {
-        Err(EprofError::InvalidMfa { .. }) => {}
+        Err(EprofError::InvalidMfa { line, value }) => {
+            assert_eq!(line, 5, "the MFA row occupies line 5");
+            assert!(
+                value.contains(r"\x{12FFFFFF}"),
+                "diagnostic must carry the out-of-range escape: {value:?}"
+            );
+        }
         other => panic!("expected InvalidMfa, got {other:?}"),
     }
 }
@@ -493,11 +505,20 @@ fn eprofpid_with_node_from_parsed_data() {
 
 #[test]
 fn io_error_for_missing_file() {
-    use std::path::PathBuf;
-    let path = PathBuf::from("/nonexistent/erly-eprof-missing-fixture.log");
+    // A member of a fresh temp directory is test-owned and certainly
+    // absent, unlike a fixed absolute path outside the workspace.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("erly-eprof-missing-fixture.log");
     let err = erly_trace::eprof::open(&path).expect_err("expected Io error for missing file");
     match err {
-        EprofError::Io { path: p, .. } => assert_eq!(p, path),
+        EprofError::Io { path: p, source } => {
+            assert_eq!(p, path);
+            assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::NotFound,
+                "expected NotFound, got {source}"
+            );
+        }
         other => panic!("expected Io, got {other:?}"),
     }
 }
@@ -729,7 +750,11 @@ fn negative_float_pct_accepted() {
     );
     let analysis = parse(&text).unwrap();
     let row = &analysis.processes()[0].rows()[0];
-    assert!(row.pct < 0.0, "expected negative pct, got {}", row.pct);
+    assert_eq!(
+        row.pct, -0.01,
+        "expected the fixture's -0.01 decoded exactly, got {}",
+        row.pct
+    );
 }
 
 #[test]
@@ -804,13 +829,18 @@ fn zero_time_row() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn mfa_to_string() {
-    use erly_symbols::{Atom, Mfa};
-    let mfa = Mfa {
-        module: Atom::from_utf8(b"lists").unwrap(),
-        function: Atom::from_utf8(b"sum").unwrap(),
-        arity: 2,
-    };
+fn mfa_display_on_parsed_row() {
+    // The canonical `module:function/arity` display, checked on an Mfa
+    // obtained through the eprof parser rather than a hand-built value.
+    let text = make_procs_block(
+        "<0.84.0>",
+        "100.00",
+        "lists:sum/2  5  1.00  10  [2.00]\n",
+        1,
+        0,
+    );
+    let analysis = parse(&text).unwrap();
+    let mfa = &analysis.processes()[0].rows()[0].mfa;
     assert_eq!(mfa.to_string(), "lists:sum/2");
 }
 

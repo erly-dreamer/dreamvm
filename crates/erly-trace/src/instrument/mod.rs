@@ -65,8 +65,11 @@
 //! - [`AllocationOrigin`] - the origin of an allocation set: a named
 //!   atom, mfa, pid, or port.
 //! - [`InstrumentError`] - typed errors. [`InstrumentError::NotEnabled`]
-//!   is surfaced distinctly when the BIF returned `{error, not_enabled}`
-//!   so a caller can enable the requested allocator types and retry.
+//!   is surfaced distinctly when `instrument:allocations` or
+//!   `instrument:carriers` returned `{error, not_enabled}`:
+//!   OTP's tag for a scan that gathered zero messages, either because
+//!   the requested allocator types were not enabled or because the
+//!   request selected no allocator/scheduler pair.
 //!
 //! ## Related crates
 //!
@@ -125,8 +128,8 @@ pub use erly_symbols::{Atom, Pid, Port};
 /// # Errors
 ///
 /// - [`InstrumentError::Etf`] if the bytes are not valid ETF.
-/// - [`InstrumentError::NotEnabled`] if the BIF returned
-///   `{error, not_enabled}`.
+/// - [`InstrumentError::NotEnabled`] if `instrument:allocations`
+///   returned `{error, not_enabled}`.
 /// - [`InstrumentError::InvalidShape`] if the decoded term does not
 ///   match the allocations envelope or one of the inner shapes.
 /// - [`InstrumentError::InvalidInteger`] if a numeric field is
@@ -148,8 +151,8 @@ pub fn parse_allocations_bytes(bytes: &[u8]) -> Result<Allocations, InstrumentEr
 ///
 /// # Errors
 ///
-/// - [`InstrumentError::NotEnabled`] if the BIF returned
-///   `{error, not_enabled}`.
+/// - [`InstrumentError::NotEnabled`] if `instrument:allocations`
+///   returned `{error, not_enabled}`.
 /// - [`InstrumentError::InvalidShape`] if the term does not match the
 ///   allocations envelope or one of the inner shapes.
 /// - [`InstrumentError::InvalidInteger`] if a numeric field is
@@ -168,8 +171,8 @@ pub fn parse_allocations_term(term: erly_etf::Term) -> Result<Allocations, Instr
 /// # Errors
 ///
 /// - [`InstrumentError::Etf`] if the bytes are not valid ETF.
-/// - [`InstrumentError::NotEnabled`] if the BIF returned
-///   `{error, not_enabled}`.
+/// - [`InstrumentError::NotEnabled`] if `instrument:carriers`
+///   returned `{error, not_enabled}`.
 /// - [`InstrumentError::InvalidShape`] if the decoded term does not
 ///   match the carriers envelope or one of the inner shapes.
 /// - [`InstrumentError::InvalidInteger`] if a numeric field is
@@ -189,8 +192,8 @@ pub fn parse_carriers_bytes(bytes: &[u8]) -> Result<Carriers, InstrumentError> {
 ///
 /// # Errors
 ///
-/// - [`InstrumentError::NotEnabled`] if the BIF returned
-///   `{error, not_enabled}`.
+/// - [`InstrumentError::NotEnabled`] if `instrument:carriers`
+///   returned `{error, not_enabled}`.
 /// - [`InstrumentError::InvalidShape`] if the term does not match the
 ///   carriers envelope or one of the inner shapes.
 /// - [`InstrumentError::InvalidInteger`] if a numeric field is
