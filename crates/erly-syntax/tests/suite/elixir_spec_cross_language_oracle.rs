@@ -1,7 +1,7 @@
 //! ADR 0008 cross-language differential oracle: assert that
-//! `erly-elixir-spec::parse` and `erly-spec::from_forms` produce
-//! structurally identical `FunctionType` / `TypeExpr` for the shared
-//! declarations in the companion fixture modules.
+//! `erly_syntax::elixir_spec::parse` and `erly_syntax::spec::from_forms`
+//! produce structurally identical `FunctionType` / `TypeExpr` for the
+//! shared declarations in the companion fixture modules.
 //!
 //! Two fixture modules carry the same spec / type / callback content:
 //!   - `Elixir.ErlyElixirSpecSample.beam`  (compiled from `elixir_spec_sample.ex`)
@@ -19,11 +19,15 @@
 //!     (`T0`, `T1`, ...) before comparison (Elixir uses lowercase `:a`,
 //!     Erlang uses uppercase `:A`; the grammar is the same).
 //!
-//! The oracle is regenerated with `cargo xtask gen-elixir-spec-oracle`.
+//! The fixtures are committed bytes; this suite runs offline as plain
+//! `#[test]`s whenever the `elixir` feature is enabled.
 //!
-//! This test is the validation of the core premise: Elixir specs are
-//! Erlang absform, so one parser handles both. A failure here means the
-//! adapter is not correctly routing Elixir forms through the shared parser.
+//! Both producers agree or disagree as a pair: a failure here means the
+//! two producers (the Elixir Dbgi adapter and the Erlang absform decoder)
+//! produce different structure for the same declaration. The shared type
+//! grammar itself, the committed fixture bytes, and the annos/variables
+//! normalisation below are all part of what a mismatch can implicate, so
+//! agreement alone cannot isolate which one.
 
 use std::collections::HashMap;
 
@@ -58,7 +62,7 @@ fn load_elixir_spec_db() -> erly_syntax::spec::SpecDb {
             .expect("parse_module must succeed on elixir fixture"),
         other => panic!("expected DebugInfo::Elixir, got {other:?}"),
     };
-    erly_syntax::elixir_spec::parse(&dbgi).expect("erly-elixir-spec::parse must succeed")
+    erly_syntax::elixir_spec::parse(&dbgi).expect("elixir_spec::parse must succeed")
 }
 
 fn load_erlang_spec_db() -> erly_syntax::spec::SpecDb {
@@ -76,8 +80,7 @@ fn load_erlang_spec_db() -> erly_syntax::spec::SpecDb {
     let module =
         erly_syntax::erl_ast::parse_forms(abstract_code).expect("parse_forms must succeed");
     let module_ref = erly_symbols::ModuleRef::Erlang(module.name.clone());
-    erly_syntax::spec::from_forms(module_ref, module.forms)
-        .expect("erly-spec::from_forms must succeed")
+    erly_syntax::spec::from_forms(module_ref, module.forms).expect("spec::from_forms must succeed")
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +257,7 @@ fn normalise_function_type(ft: &FunctionType) -> FunctionType {
 }
 
 // ---------------------------------------------------------------------------
-// Oracle tests (realotp; OtpFixture self-skip pattern via #[test])
+// Oracle tests (offline: committed fixture bytes, plain #[test])
 // ---------------------------------------------------------------------------
 
 /// Assert that the Elixir and Erlang SpecDbs contain the same spec
@@ -306,10 +309,10 @@ fn elixir_and_erlang_specs_are_structurally_identical() {
     }
 }
 
-/// Assert that the Elixir and Erlang SpecDbs contain the same type bodies
-/// (anno-erased, var-normalised) for the shared types.
+/// Assert that the Elixir and Erlang SpecDbs agree on each shared type's
+/// declaration kind and anno-erased, var-normalised body.
 #[test]
-fn elixir_and_erlang_types_are_structurally_identical() {
+fn elixir_and_erlang_types_match_in_kind_and_body() {
     let ex_db = load_elixir_spec_db();
     let erl_db = load_erlang_spec_db();
 
