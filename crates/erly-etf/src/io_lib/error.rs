@@ -108,8 +108,10 @@ pub enum IoLibError {
         node: String,
     },
 
-    /// A numeric modifier (field width / precision via `*`, or an explicit
-    /// `~Nc` repeat count) required an integer argument but got another type.
+    /// A dynamic field-width or precision value (the `*` modifier)
+    /// required an integer argument but got another type. Literal
+    /// counts spelled out in the format string (`~5c`) are not
+    /// arguments and never surface here.
     #[error("modifier `*` requires an integer argument, got {got}")]
     BadModifierArgument {
         /// Description of the non-integer argument.

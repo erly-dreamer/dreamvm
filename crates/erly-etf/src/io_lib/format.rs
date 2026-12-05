@@ -340,6 +340,7 @@ impl RenderedChardata {
 /// Binaries and all other non-list leaves remain exact terms; proper nested
 /// lists disappear into the surrounding flat list, and improper list tails
 /// are typed errors rather than silently becoming ordinary elements.
+///
 fn flatten_rendered_list(value: Term, out: &mut Vec<Term>) -> Result<(), IoLibError> {
     enum Work {
         Element(Term),
@@ -1123,7 +1124,9 @@ fn render_radix(n: i64, base: u32, lowercase: bool) -> String {
     while v > 0 {
         let digit = (v % u128::from(base)) as u32;
         let ch = std::char::from_digit(digit, base).unwrap();
-        // integer_to_list/2 emits uppercase; cond_lowercase lowercases.
+        // `char::from_digit` yields lowercase digits; raise them unless the
+        // lowercase variant was requested, matching `integer_to_list/2`'s
+        // uppercase output (OTP lowercases afterwards via `cond_lowercase`).
         buf.push(if lowercase {
             ch
         } else {
@@ -1368,7 +1371,8 @@ fn push_term_pad(
     spec: &Spec<'_>,
 ) -> Result<(), IoLibError> {
     if len > p {
-        // Overflow: P pad chars (the `chars($*, P)` -- `*` overflow marker).
+        // Overflow: the field keeps `chars($*, P)`, P `*` overflow-marker
+        // characters, plus `F - P` pad characters around them per the adjust.
         let pad_count = checked_field_difference(f, p, spec.control)?;
         push_adjusted_repeated_char(out, '*', p, pad_count, &spec.pad, spec.adjust);
     } else {
@@ -1624,9 +1628,10 @@ fn take_arg<'a>(
     Ok(a)
 }
 
-/// Extract a bounded integer control value (the modifier `*`, pad character,
-/// or depth). Data integers for `~c` and radix directives must not use this
-/// narrowing path.
+/// Extract a bounded integer control value (the dynamic `*` field value,
+/// or a `~W`/`~P` depth). Data integers for `~c` and radix directives must
+/// not use this narrowing path; the pad character stays a `Term` and is
+/// handled at the padding site.
 fn int_arg(arg: &Term, control: char) -> Result<i64, IoLibError> {
     match arg {
         Term::SmallInteger(v) => Ok(i64::from(*v)),

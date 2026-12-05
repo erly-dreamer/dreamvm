@@ -12,7 +12,8 @@
 //!
 //! - **fixed precision** (`~e`/`~f`/`~g` with an explicit precision): matches
 //!   OTP's `io_lib_format:fwrite_e`/`fwrite_f`/`fwrite_g` over the
-//!   20-significant-digit form (`float_to_list(F)` = `%.20e`). Rust's
+//!   `%.20e` full form (`float_to_list(F)`: one leading digit plus 20
+//!   fractional digits, 21 significant in total). Rust's
 //!   `{:.20e}` produces the identical mantissa digits, so `float_data`
 //!   parses that into `(digits, exponent)` and the `float_e`/`float_f`
 //!   rounding helpers match `io_lib_format` observable formatting.
@@ -49,7 +50,9 @@ impl<const N: usize> fmt::Write for StackBuffer<N> {
 }
 
 /// `io_lib_format:fwrite_g/1`: the shortest round-trip form
-/// (`float_to_list(F, [short])`). Used by `~w`, `~p`, and `~g` default.
+/// (`float_to_list(F, [short])`). Used by `~w` and `~p` term rendering;
+/// the `~g` control's no-precision default is the precision-6
+/// [`float_g`] path below instead.
 ///
 /// `f` is always finite: every `f64` reaching this path comes from
 /// `EtfFloat::value()`, and `EtfFloat` is a validated identity type whose
@@ -191,8 +194,9 @@ fn split_scientific(s: &str) -> (String, i32) {
 // ---------------------------------------------------------------------------
 
 /// `io_lib_format:float_data/1`: returns `(digits, exponent)` where `digits`
-/// is the 20-significant-digit string from `float_to_list(F)` (full form,
-/// i.e. `%.20e`) and `exponent` is the decimal exponent **plus one** (OTP's
+/// is the `%.20e` full form from `float_to_list(F)` (one leading digit plus
+/// 20 fractional digits, point stripped, 21 significant digits in total)
+/// and `exponent` is the decimal exponent **plus one** (OTP's
 /// `list_to_integer(E) + 1`).
 fn float_data(abs: f64) -> (Vec<u8>, i32) {
     // Rust `{:.20e}` matches OTP's `%.20e` mantissa digits exactly.
