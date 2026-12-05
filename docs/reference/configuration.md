@@ -202,7 +202,8 @@ explicit CLI flags (`--seeds`, `--seed`, `--nodes`, `--schedulers`,
 
 Duration fields accept integer seconds or unit-suffixed strings (`"500ms"`,
 `"10s"`, `"2m"`, `"1h"`). Byte-size fields accept integer bytes or human unit
-strings (`"64KiB"`, `"512MiB"`, `"2GiB"`, `"10MB"`).
+strings (`"64KiB"`, `"512MiB"`, `"2GiB"`, `"10MB"`). Both parsers strip
+underscores from the numeric part before parsing (`"1_000ms"`, `"2_GiB"`).
 
 Several `[vm]` and `[limits]` settings are resolved into
 `dreamvm config effective` for host/SDK configuration consumers while
@@ -368,7 +369,7 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
 - A `[project]` table (including a profile's or target's) cannot set both `beam`
   and `beam_projects`, even `beam_projects = []`.
 - `[node]` `port_range` requires `min <= max`; `[node] epmd` must be a valid
-  `host:port` socket address.
+  `ip:port` socket address (numeric, no DNS lookup).
 - `[node.tls]` requires `cert`, `key`, and `ca` together; `verify` must be
   `"mutual"` or `"server"` and is invalid without the three PEM paths.
 - `[node] cookie_mode` must be `"auto-mint"`, `"warn-if-missing"`, or
