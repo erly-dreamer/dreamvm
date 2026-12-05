@@ -20,14 +20,14 @@
 //!   containing the raw indented text (indentation NOT stripped by tree-sitter;
 //!   we do it per Elixir's rule).
 
-use crate::{ByteRange, Language, parse, span::check_source_len};
-
 use crate::exdoc::types::{AttributeBody, AttributeName, DocAttribute, DocAttributes};
+use crate::parse::parse_tree;
+use crate::{ByteRange, Language, span::check_source_len};
 
 /// Extract all ExDoc module-attribute calls from Elixir `source` text.
 ///
-/// Parses `source` via `crate::parse(Language::Elixir, source)`, walks
-/// the resulting tree for `unary_operator` nodes whose inner `call` identifier
+/// Parses `source` with the tree-sitter Elixir grammar, walks the resulting
+/// tree for `unary_operator` nodes whose inner `call` identifier
 /// is one of `doc`, `moduledoc`, `typedoc`, `spec`, and returns a [`DocAttributes`]
 /// with one [`DocAttribute`] per matching node, in source order.
 ///
@@ -35,9 +35,9 @@ use crate::exdoc::types::{AttributeBody, AttributeName, DocAttribute, DocAttribu
 /// `MISSING` nodes but the walk still surfaces any complete attribute calls that
 /// were recovered. Empty source returns empty `DocAttributes`.
 pub fn extract_docs(source: &str) -> DocAttributes {
-    let parsed = parse(Language::Elixir, source);
+    let tree = parse_tree(Language::Elixir, source);
     let mut attributes: Vec<DocAttribute> = Vec::new();
-    walk_node(parsed.tree.root_node(), source, &mut attributes);
+    walk_node(tree.root_node(), source, &mut attributes);
     DocAttributes { attributes }
 }
 
@@ -46,22 +46,15 @@ pub fn extract_docs(source: &str) -> DocAttributes {
 ///
 /// A byte prefilter rejects files without candidate spellings. Candidate
 /// files use a bare tree-sitter parse and early-return walk, avoiding the
-/// green tree, parse diagnostics, and kind-string storage built by
-/// [`extract_docs`].
+/// green tree, parse diagnostics, and kind-string storage built by the
+/// crate's full [`crate::parse`] result.
 pub fn probe(source: &str) -> bool {
     check_source_len(source.len());
     if !has_probe_candidate(source) {
         return false;
     }
 
-    let mut parser = tree_sitter::Parser::new();
-    let language = tree_sitter_elixir::LANGUAGE.into();
-    parser
-        .set_language(&language)
-        .expect("tree-sitter-elixir language must load");
-    let Some(tree) = parser.parse(source, None) else {
-        return false;
-    };
+    let tree = parse_tree(Language::Elixir, source);
     probe_node(tree.root_node(), source)
 }
 
@@ -219,8 +212,11 @@ fn classify_argument(arg: tree_sitter::Node<'_>, source: &str) -> AttributeBody 
 /// Elixir's rule. The indentation of the closing delimiter determines how many
 /// leading horizontal-space characters are stripped from each content line.
 ///
-/// The `quoted_content` node's text contains the raw source bytes between the
-/// delimiters, including `\n` escapes as literal two-character sequences.
+/// The body comes from the source slice between the opening and closing
+/// delimiter tokens, not from one node's text: an escape such as `\n`
+/// splits the inner text into separate `quoted_content` nodes around an
+/// `escape_sequence` node, and the delimiter-based slice keeps every byte
+/// in its original spelling, escapes included.
 fn extract_string_body(string_node: tree_sitter::Node<'_>, source: &str) -> String {
     // Collect the raw inner bytes between delimiters, preserving escape_sequence
     // bytes verbatim as documented on `AttributeBody::String`.

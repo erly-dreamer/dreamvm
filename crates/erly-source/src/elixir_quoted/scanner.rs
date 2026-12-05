@@ -59,25 +59,25 @@
 //! `def f(a, b \\ 0)` -> each `binary_operator` with `\\` in the args list counts as one
 //! named child (arity 2, syntactic).
 
-use crate::{ByteRange, Language, parse, span::check_source_len};
-
 use crate::elixir_quoted::types::{
     AliasCall, ElixirSource, FunctionDef, FunctionKind, ImportCall, ModuleDef, ModuleName,
     RequireCall, TopLevelForm, UseCall, Visibility,
 };
+use crate::parse::parse_tree;
+use crate::{ByteRange, Language, span::check_source_len};
 
 /// Extract structural elements from Elixir `source` text.
 ///
-/// Parses `source` via `crate::parse(Language::Elixir, source)`, walks
-/// the resulting tree, and returns an [`ElixirSource`] containing all
-/// recognisable module definitions and top-level forms in source order.
+/// Parses `source` with the tree-sitter Elixir grammar, walks the resulting
+/// tree, and returns an [`ElixirSource`] containing all recognisable module
+/// definitions and top-level forms in source order.
 ///
 /// The function is total: parse errors cause tree-sitter to insert `ERROR` /
 /// `MISSING` nodes but the walk still surfaces any complete structural elements
 /// that were recovered. Empty source returns an empty [`ElixirSource`].
 pub fn extract(source: &str) -> ElixirSource {
-    let parsed = parse(Language::Elixir, source);
-    let root = parsed.tree.root_node();
+    let tree = parse_tree(Language::Elixir, source);
+    let root = tree.root_node();
     let mut modules = Vec::new();
     let mut top_level = Vec::new();
     walk_top_level(root, source, &mut modules, &mut top_level);
@@ -90,7 +90,7 @@ pub fn extract(source: &str) -> ElixirSource {
 /// A byte prefilter rejects files without the `defmodule` spelling.
 /// Candidate files use a bare tree-sitter parse and early-return walk,
 /// avoiding the green tree, parse diagnostics, and kind strings built by
-/// [`extract`].
+/// the crate's full [`crate::parse`] result.
 ///
 /// A positive probe is a cheap prefilter, not a guarantee: [`extract`]
 /// additionally requires a recognisable body (`do` block or `do:` value)
@@ -101,14 +101,7 @@ pub fn probe(source: &str) -> bool {
         return false;
     }
 
-    let mut parser = tree_sitter::Parser::new();
-    let language = tree_sitter_elixir::LANGUAGE.into();
-    parser
-        .set_language(&language)
-        .expect("tree-sitter-elixir language must load");
-    let Some(tree) = parser.parse(source, None) else {
-        return false;
-    };
+    let tree = parse_tree(Language::Elixir, source);
     probe_node(tree.root_node(), source)
 }
 
@@ -178,42 +171,27 @@ fn try_extract_module(call: tree_sitter::Node<'_>, source: &str) -> Option<Modul
         parts: alias_parts(name_text),
     };
 
-    let mut functions = Vec::new();
-    let mut use_calls = Vec::new();
-    let mut import_calls = Vec::new();
-    let mut alias_calls = Vec::new();
-    let mut require_calls = Vec::new();
-    let mut nested = Vec::new();
+    let mut body = ModuleBody::default();
 
     // Long-form (`do ... end`) carries a `do_block`; short-form (`do: body`)
     // carries the body as the value of the `do:` keyword pair instead.
     let body_span = if let Some(do_block) = call_do_block(call) {
-        walk_module_body(
-            do_block,
-            source,
-            &mut functions,
-            &mut use_calls,
-            &mut import_calls,
-            &mut alias_calls,
-            &mut require_calls,
-            &mut nested,
-        );
+        walk_module_body(do_block, source, &mut body);
         do_block_body_span(do_block)
     } else {
-        let body = keyword_value(arguments, source, "do")?;
-        walk_short_form_body(
-            body,
-            source,
-            &mut functions,
-            &mut use_calls,
-            &mut import_calls,
-            &mut alias_calls,
-            &mut require_calls,
-            &mut nested,
-        );
-        byte_range(body)
+        let body_value = keyword_value(arguments, source, "do")?;
+        walk_short_form_body(body_value, source, &mut body);
+        byte_range(body_value)
     };
 
+    let ModuleBody {
+        functions,
+        use_calls,
+        import_calls,
+        alias_calls,
+        require_calls,
+        nested,
+    } = body;
     Some(ModuleDef {
         name,
         span: byte_range(call),
@@ -229,30 +207,22 @@ fn try_extract_module(call: tree_sitter::Node<'_>, source: &str) -> Option<Modul
     })
 }
 
+/// The module-body collectors threaded through a `defmodule` walk.
+#[derive(Default)]
+struct ModuleBody {
+    functions: Vec<FunctionDef>,
+    use_calls: Vec<UseCall>,
+    import_calls: Vec<ImportCall>,
+    alias_calls: Vec<AliasCall>,
+    require_calls: Vec<RequireCall>,
+    nested: Vec<ModuleDef>,
+}
+
 /// Walk the children of a `do_block` node to extract module body elements.
-#[allow(clippy::too_many_arguments)]
-fn walk_module_body(
-    do_block: tree_sitter::Node<'_>,
-    source: &str,
-    functions: &mut Vec<FunctionDef>,
-    use_calls: &mut Vec<UseCall>,
-    import_calls: &mut Vec<ImportCall>,
-    alias_calls: &mut Vec<AliasCall>,
-    require_calls: &mut Vec<RequireCall>,
-    nested: &mut Vec<ModuleDef>,
-) {
+fn walk_module_body(do_block: tree_sitter::Node<'_>, source: &str, body: &mut ModuleBody) {
     let mut cursor = do_block.walk();
     for child in do_block.named_children(&mut cursor) {
-        dispatch_form(
-            child,
-            source,
-            functions,
-            use_calls,
-            import_calls,
-            alias_calls,
-            require_calls,
-            nested,
-        );
+        dispatch_form(child, source, body);
     }
 }
 
@@ -263,58 +233,20 @@ fn walk_module_body(
 /// node when the body is parenthesised with multiple forms
 /// (`defmodule Foo, do: (use X; def y, do: 1)`). A `block`'s named children
 /// are the body forms; any other node is treated as a single form.
-#[allow(clippy::too_many_arguments)]
-fn walk_short_form_body(
-    body: tree_sitter::Node<'_>,
-    source: &str,
-    functions: &mut Vec<FunctionDef>,
-    use_calls: &mut Vec<UseCall>,
-    import_calls: &mut Vec<ImportCall>,
-    alias_calls: &mut Vec<AliasCall>,
-    require_calls: &mut Vec<RequireCall>,
-    nested: &mut Vec<ModuleDef>,
-) {
-    if body.kind() == "block" {
-        let mut cursor = body.walk();
-        for child in body.named_children(&mut cursor) {
-            dispatch_form(
-                child,
-                source,
-                functions,
-                use_calls,
-                import_calls,
-                alias_calls,
-                require_calls,
-                nested,
-            );
+fn walk_short_form_body(body_value: tree_sitter::Node<'_>, source: &str, body: &mut ModuleBody) {
+    if body_value.kind() == "block" {
+        let mut cursor = body_value.walk();
+        for child in body_value.named_children(&mut cursor) {
+            dispatch_form(child, source, body);
         }
     } else {
-        dispatch_form(
-            body,
-            source,
-            functions,
-            use_calls,
-            import_calls,
-            alias_calls,
-            require_calls,
-            nested,
-        );
+        dispatch_form(body_value, source, body);
     }
 }
 
 /// Dispatch a single module-body form node, appending to the relevant
 /// collector. Non-`call` nodes and unrecognised call identifiers are ignored.
-#[allow(clippy::too_many_arguments)]
-fn dispatch_form(
-    form: tree_sitter::Node<'_>,
-    source: &str,
-    functions: &mut Vec<FunctionDef>,
-    use_calls: &mut Vec<UseCall>,
-    import_calls: &mut Vec<ImportCall>,
-    alias_calls: &mut Vec<AliasCall>,
-    require_calls: &mut Vec<RequireCall>,
-    nested: &mut Vec<ModuleDef>,
-) {
+fn dispatch_form(form: tree_sitter::Node<'_>, source: &str, body: &mut ModuleBody) {
     if form.kind() != "call" {
         return;
     }
@@ -324,27 +256,27 @@ fn dispatch_form(
     match ident {
         "defmodule" => {
             if let Some(m) = try_extract_module(form, source) {
-                nested.push(m);
+                body.nested.push(m);
             }
         }
         "def" | "defp" | "defmacro" | "defmacrop" | "defguard" | "defguardp" => {
             if let Some(f) = try_extract_function(form, source) {
-                functions.push(f);
+                body.functions.push(f);
             }
         }
         "use" => {
             if let Some(u) = try_extract_use(form, source) {
-                use_calls.push(u);
+                body.use_calls.push(u);
             }
         }
         "import" => {
-            extract_import(form, source, import_calls);
+            extract_import(form, source, &mut body.import_calls);
         }
         "alias" => {
-            extract_alias(form, source, alias_calls);
+            extract_alias(form, source, &mut body.alias_calls);
         }
         "require" => {
-            extract_require(form, source, require_calls);
+            extract_require(form, source, &mut body.require_calls);
         }
         _ => {}
     }
@@ -442,7 +374,7 @@ fn try_extract_function(call: tree_sitter::Node<'_>, source: &str) -> Option<Fun
     // name/arity extraction above.
     let head_span = byte_range(first_arg);
 
-    // body_span and body_range: present only for do_block forms.
+    // body_span: present only for do_block forms.
     let do_block_opt = call_do_block(call);
     let body_span = do_block_opt.map(do_block_body_span);
 

@@ -29,8 +29,8 @@
 //! Elixir source organises around `defmodule` blocks. Inside each module,
 //! `def`/`defp`/`defmacro`/`defmacrop`/`defguard`/`defguardp` define functions
 //! and macros, while `use`, `import`, `alias`, and `require` establish module
-//! relationships. This module walks the tree-sitter parse of the source
-//! (via `crate::parse`) and lifts those structural forms into typed records.
+//! relationships. This module walks the tree-sitter parse of the source and
+//! lifts those structural forms into typed records.
 //!
 //! It is a structural scanner, not a typed expression-tree decoder: function
 //! bodies surface as byte ranges, not as a typed expression AST. The

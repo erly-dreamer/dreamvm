@@ -140,10 +140,6 @@ pub fn parse_with_options(
     check_source_len(source.len());
     let ts_lang = ts_language_for(language)
         .expect("erly-source compiled without the grammar feature required for this Language");
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&ts_lang)
-        .expect("tree-sitter grammar failed to load: this is a link-time invariant violation");
 
     // Offer the previous tree for reuse only when it came from the same
     // grammar; tree-sitter's incremental path never checks producer
@@ -152,9 +148,7 @@ pub fn parse_with_options(
         .previous_tree
         .as_ref()
         .filter(|tree| *tree.language() == ts_lang);
-    let tree = parser
-        .parse(source, prev)
-        .expect("tree-sitter produced no tree: this should not happen for any input");
+    let tree = parse_with_language(&ts_lang, source, prev);
 
     let errors = collect_errors(tree.root_node(), source);
     let (green, kind_strings) = build_green_tree(tree.root_node(), source);
@@ -190,6 +184,41 @@ fn ts_language_for(lang: Language) -> Option<tree_sitter::Language> {
         #[cfg(not(feature = "gleam"))]
         Language::Gleam => None,
     }
+}
+
+/// Parse `source` with the grammar for `language` and return the live
+/// tree-sitter tree only, skipping the [`ParsedSource`] mirrors (source
+/// copy, rowan green tree, kind strings, diagnostics) that tree-only
+/// consumers do not read. Crate-internal convenience for the scanners.
+///
+/// # Panics
+///
+/// Panics under the same documented precondition violations as
+/// [`parse_with_options`].
+pub(crate) fn parse_tree(language: Language, source: &str) -> tree_sitter::Tree {
+    check_source_len(source.len());
+    let ts_lang = ts_language_for(language)
+        .expect("erly-source compiled without the grammar feature required for this Language");
+    parse_with_language(&ts_lang, source, None)
+}
+
+/// Drive a tree-sitter parser over `source`, sharing the documented
+/// precondition contracts of [`parse_with_options`].
+fn parse_with_language(
+    ts_lang: &tree_sitter::Language,
+    source: &str,
+    previous: Option<&tree_sitter::Tree>,
+) -> tree_sitter::Tree {
+    let mut parser = tree_sitter::Parser::new();
+    // `set_language` is where tree-sitter runs its ABI compatibility check.
+    // Every grammar this crate links is compiled in, so a rejection would be
+    // a build-configuration bug, not a runtime failure mode.
+    parser
+        .set_language(ts_lang)
+        .expect("tree-sitter rejected the statically linked grammar at set_language");
+    parser
+        .parse(source, previous)
+        .expect("tree-sitter produced no tree: this should not happen for any input")
 }
 
 /// Walk the tree-sitter tree and collect all `ERROR` and `MISSING` nodes.

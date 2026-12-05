@@ -62,8 +62,8 @@
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads. The input is a `&str` and
-//! the output is owned typed data, built on `crate::parse(Language::Elixir, ...)`
-//! and carrying [`ByteRange`] spans into the scanned source.
+//! the output is owned typed data, built on a tree-sitter parse of the
+//! source and carrying [`ByteRange`] spans into it.
 //!
 //! What this module does not do:
 //!
