@@ -1,11 +1,12 @@
 # identity_order_oracle.toml -- committed differential oracle for
 # erly_symbols PID and port ordering.
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-identity-order-oracle
-#
-# OTP release: 29
-# Probe:       crates/xtask/oracles/identity-order/probe.erl
+# This is a committed capture: no in-tree generator regenerates it.
+# Every row below was verified against the pinned Erlang/OTP 29.1.2
+# (mise.toml) by comparing `A =< B` on terms built from the
+# NEW_PID_EXT (tag 88) and V4_PORT_EXT (tag 120) binaries with the
+# recorded fields. To change a row, compare the same ordering on a
+# live node from the pinned toolchain and record what OTP returned.
 #
 # `left` and `right` carry node,id,serial,creation for pids and
 # node,id,creation for ports.

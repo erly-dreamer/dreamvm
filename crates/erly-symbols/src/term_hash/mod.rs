@@ -7,11 +7,16 @@
 //! owned interchange type.
 //!
 //! The hash functions match OTP 29 observable `erlang:phash2/1,2` and
-//! legacy `erlang:phash/2` outputs; the underlying 32-bit block-mixing
-//! primitive (`mix` / [`block_hash`]) implements Bob Jenkins's 1996
-//! public-domain `lookup2` algorithm. Compound values are walked with
-//! explicit work stacks, so term depth consumes heap space rather than the
-//! Rust call stack.
+//! legacy `erlang:phash/2` outputs over the portable term domain. Native
+//! records are the one family callers must plan for: hashing a
+//! multi-field record requires the source's VM atom-table order
+//! ([`RecordValueOrder`]; empty and single-field records accept
+//! definition order), and the streaming legacy core refuses
+//! native-record events it walks itself ([`HashError::LegacyNativeRecord`]). The underlying 32-bit
+//! block-mixing primitive (`mix` / [`block_hash`]) implements Bob
+//! Jenkins's 1996 public-domain `lookup2` algorithm. Compound values are
+//! walked with explicit work stacks, so term depth consumes heap space
+//! rather than the Rust call stack.
 
 use alloc::borrow::Cow;
 use alloc::vec;
@@ -92,11 +97,11 @@ pub enum TermView<'a, N> {
     Atom(&'a [u8]),
     /// The empty list.
     Nil,
-    /// A process identifier; only the numeric id participates in OTP hashes.
+    /// A process identifier; the portable hash folds only the numeric id.
     Pid(u32),
-    /// A port identifier.
+    /// A port identifier; the portable hash folds the full 64-bit id.
     Port(u64),
-    /// A reference; only its first id word participates in OTP hashes.
+    /// A reference; the portable hash folds only the first id word.
     Reference(u32),
     /// A tuple with the supplied arity.
     Tuple {
@@ -214,7 +219,10 @@ pub struct HashOutcome {
 /// The associated [`Node`](TermSource::Node) should be a small `Copy` handle,
 /// normally a reference or a reference-plus-index cursor. The hash engine
 /// stores these handles on its explicit work stack and never clones the
-/// source's term graph.
+/// source's term graph. It re-projects nodes during traversal and follows
+/// list tails until a terminal shape, so implementors must expose a
+/// finite, stable graph: the same node projects to the same view for the
+/// duration of one hash call, and every chain of child handles terminates.
 pub trait TermSource<'a> {
     /// A borrowed handle to one term node.
     type Node: Copy;
@@ -399,8 +407,9 @@ const BLOCK_HASH_BYTES_PER_ITER: usize = 12;
 ///
 /// Full 12-byte blocks are loaded directly as three little-endian `u32` words
 /// without per-byte staging; only sub-12-byte chunk remainders touch the
-/// internal stack buffer. Used both internally for binary/list portable
-/// hashing and externally by `LOCAL_EXT` (`tag 121`) wire frames.
+/// internal stack buffer. Used internally for binary and bitstring portable
+/// hashing (list elements fold through their own packed-byte loops) and
+/// externally by `LOCAL_EXT` (`tag 121`) wire frames.
 #[derive(Debug, Clone, Copy)]
 pub struct SelectedBlockHash {
     total_len: usize,
@@ -1680,12 +1689,13 @@ mod tests {
         short.push(b"abc");
         assert_eq!(short.finish(), None);
 
-        // Multi-iovec final tail reproduces OTP's `erts_iov_block_hash` rule.
+        // Multi-iovec final tail reproduces OTP's `erts_iov_block_hash` rule:
+        // the supplied last-segment length (2) bounds the tail ladder over
+        // the buffered bytes ("abcde" -> tail "ab"), while `total_len` still
+        // folds all five bytes into `c`.
         let mut split_tail = SelectedBlockHash::new(99, 5);
         split_tail.push(b"abc");
         split_tail.push(b"de");
-        let mut manual = SelectedBlockHash::new(99, 5);
-        manual.push(b"ab\0\0\0");
         assert_eq!(
             split_tail.finish_with_last_iov_segment_len(Some(2)),
             Some({

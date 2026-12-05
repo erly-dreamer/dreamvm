@@ -1689,6 +1689,7 @@ mod tests {
     };
 
     use super::*;
+    use std::vec;
 
     struct OracleSource;
 

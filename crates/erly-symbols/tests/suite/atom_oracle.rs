@@ -88,18 +88,41 @@ fn fields_to_entry(fields: std::collections::HashMap<String, String>) -> OracleE
 }
 
 /// Decode a hex string to bytes.  Panics on odd-length or non-hex input.
+///
+/// Digits are validated as ASCII hex before pairing, so a stray
+/// character such as `+` reaches this helper's diagnostic instead of
+/// `from_str_radix`, which accepts a leading sign (`"+f"` parses as 15).
 fn from_hex(s: &str) -> Vec<u8> {
     if s.is_empty() {
         return Vec::new();
     }
+    let bytes = s.as_bytes();
     assert!(
-        s.len().is_multiple_of(2),
+        bytes.len().is_multiple_of(2),
         "oracle hex string has odd length: {s:?}"
     );
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("oracle contains non-hex character"))
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[hi, lo]| (hex_digit(hi) << 4) | hex_digit(lo))
         .collect()
+}
+
+/// One ASCII hex digit's value; panics naming the offending character.
+fn hex_digit(b: u8) -> u8 {
+    match (b as char).to_digit(16) {
+        Some(digit) => digit as u8,
+        None => panic!("oracle hex contains a non-hex character: {:?}", b as char),
+    }
+}
+
+#[test]
+#[should_panic(expected = "non-hex")]
+fn from_hex_rejects_non_hex_characters() {
+    // `from_str_radix` would parse `"+f"` as a signed value; the
+    // digit validation must reject it instead.
+    from_hex("+f");
 }
 
 // ---------------------------------------------------------------------------
