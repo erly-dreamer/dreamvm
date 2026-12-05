@@ -55,10 +55,15 @@ pub enum BootScriptError {
     /// An instruction's payload has the wrong shape for its tag
     /// (e.g. `primLoad` payload is not a list of atoms;
     /// `kernelProcess` MFA is not a 3-tuple).
-    #[error("instruction `{tag}` has wrong payload shape: {got}")]
+    #[error("instruction `{tag}` has wrong payload shape ({field}): {got}")]
     InstructionShape {
         /// The instruction tag whose payload was rejected.
         tag: &'static str,
+        /// The payload slot that was rejected, when one is identifiable
+        /// (`tag`, `payload`, `entry`, `server`, `mfa`, `mfa module`,
+        /// `mfa function`, `mfa args`); `instruction` for a term that is
+        /// not an instruction tuple at all.
+        field: &'static str,
         /// Description of the actual payload shape.
         got: TermDescription,
     },

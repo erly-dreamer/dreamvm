@@ -93,14 +93,15 @@ fn decode_identifier(mut term: Term) -> Result<(String, String), BootScriptError
     let name_term = it.next().unwrap();
     let vsn_term = it.next().unwrap();
 
-    let name = extract_string(&name_term).ok_or_else(|| BootScriptError::BadIdentifier {
-        detail: "Name slot is not a string (expected list-of-codepoints or binary)",
-        got: erly_etf::describe_term(&name_term),
-    })?;
+    let name =
+        erly_etf::decode_string(&name_term).map_err(|got| BootScriptError::BadIdentifier {
+            detail: "Name slot is not a string (expected list-of-codepoints or binary)",
+            got,
+        })?;
 
-    let vsn = extract_string(&vsn_term).ok_or_else(|| BootScriptError::BadIdentifier {
+    let vsn = erly_etf::decode_string(&vsn_term).map_err(|got| BootScriptError::BadIdentifier {
         detail: "Vsn slot is not a string (expected list-of-codepoints or binary)",
-        got: erly_etf::describe_term(&vsn_term),
+        got,
     })?;
 
     Ok((name, vsn))
@@ -118,6 +119,7 @@ fn decode_instruction(mut term: Term) -> Result<Instruction, BootScriptError> {
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: "<instruction>",
+                field: "instruction",
                 got: describe_term(other),
             });
         }
@@ -128,6 +130,7 @@ fn decode_instruction(mut term: Term) -> Result<Instruction, BootScriptError> {
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: "<instruction>",
+                field: "tag",
                 got: describe_term(other),
             });
         }
@@ -149,6 +152,7 @@ fn decode_pre_loaded(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
     if elems.len() != 2 {
         return Err(BootScriptError::InstructionShape {
             tag: "preLoaded",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
@@ -160,6 +164,7 @@ fn decode_progress(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
     if elems.len() != 2 {
         return Err(BootScriptError::InstructionShape {
             tag: "progress",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
@@ -173,12 +178,16 @@ fn decode_path(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
     if elems.len() != 2 {
         return Err(BootScriptError::InstructionShape {
             tag: "path",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
     let payload = elems.into_iter().nth(1).unwrap();
-    let items = erly_etf::into_list(payload)
-        .map_err(|got| BootScriptError::InstructionShape { tag: "path", got })?;
+    let items = erly_etf::into_list(payload).map_err(|got| BootScriptError::InstructionShape {
+        tag: "path",
+        field: "payload",
+        got,
+    })?;
 
     let paths = items
         .into_iter()
@@ -189,10 +198,13 @@ fn decode_path(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
             // conventional. Normalize to the string form at this
             // boundary, exactly as OTP does.
             Term::Atom(a) => Ok(a.as_str().to_owned()),
-            other => extract_string(other).ok_or_else(|| BootScriptError::InstructionShape {
-                tag: "path",
-                got: describe_term(other),
-            }),
+            other => {
+                erly_etf::decode_string(other).map_err(|got| BootScriptError::InstructionShape {
+                    tag: "path",
+                    field: "entry",
+                    got,
+                })
+            }
         })
         .collect::<Result<Vec<String>, BootScriptError>>()?;
 
@@ -203,6 +215,7 @@ fn decode_prim_load(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
     if elems.len() != 2 {
         return Err(BootScriptError::InstructionShape {
             tag: "primLoad",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
@@ -214,6 +227,7 @@ fn decode_kernel_load_completed(elems: Vec<Term>) -> Result<Instruction, BootScr
     if elems.len() != 1 {
         return Err(BootScriptError::InstructionShape {
             tag: "kernel_load_completed",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
@@ -225,6 +239,7 @@ fn decode_kernel_process(elems: Vec<Term>) -> Result<Instruction, BootScriptErro
     if elems.len() != 3 {
         return Err(BootScriptError::InstructionShape {
             tag: "kernelProcess",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
@@ -237,6 +252,7 @@ fn decode_kernel_process(elems: Vec<Term>) -> Result<Instruction, BootScriptErro
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: "kernelProcess",
+                field: "server",
                 got: describe_term(other),
             });
         }
@@ -252,6 +268,7 @@ fn decode_apply(elems: Vec<Term>) -> Result<Instruction, BootScriptError> {
     if elems.len() != 2 {
         return Err(BootScriptError::InstructionShape {
             tag: "apply",
+            field: "payload",
             got: describe_term(&Term::Tuple(elems)),
         });
     }
@@ -270,6 +287,7 @@ fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptE
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: ctx,
+                field: "mfa",
                 got: describe_term(other),
             });
         }
@@ -285,6 +303,7 @@ fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptE
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: ctx,
+                field: "mfa module",
                 got: describe_term(other),
             });
         }
@@ -295,13 +314,17 @@ fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptE
         other => {
             return Err(BootScriptError::InstructionShape {
                 tag: ctx,
+                field: "mfa function",
                 got: describe_term(other),
             });
         }
     };
 
-    let args = erly_etf::into_list(a_term)
-        .map_err(|got| BootScriptError::InstructionShape { tag: ctx, got })?;
+    let args = erly_etf::into_list(a_term).map_err(|got| BootScriptError::InstructionShape {
+        tag: ctx,
+        field: "mfa args",
+        got,
+    })?;
 
     Ok(ApplyMfa {
         module,
@@ -315,8 +338,11 @@ fn decode_mfa(mut term: Term, ctx: &'static str) -> Result<ApplyMfa, BootScriptE
 // ---------------------------------------------------------------------------
 
 fn decode_atom_list(term: Term, ctx: &'static str) -> Result<Vec<Atom>, BootScriptError> {
-    let items = erly_etf::into_list(term)
-        .map_err(|got| BootScriptError::InstructionShape { tag: ctx, got })?;
+    let items = erly_etf::into_list(term).map_err(|got| BootScriptError::InstructionShape {
+        tag: ctx,
+        field: "payload",
+        got,
+    })?;
 
     items
         .into_iter()
@@ -324,36 +350,9 @@ fn decode_atom_list(term: Term, ctx: &'static str) -> Result<Vec<Atom>, BootScri
             Term::Atom(a) => Ok(a.clone()),
             other => Err(BootScriptError::InstructionShape {
                 tag: ctx,
+                field: "entry",
                 got: describe_term(other),
             }),
         })
         .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Low-level helpers
-// ---------------------------------------------------------------------------
-
-/// Decode an Erlang string from a `Term`.
-///
-/// OTP's ETF decoder normalises `STRING_EXT` (tag 107) to a
-/// `LIST_EXT` of `SmallInteger` byte values (see `erly-etf`'s
-/// `Term::List` doc comment). So "string" extraction must handle:
-///
-/// - `Term::Nil`: the empty string.
-/// - `Term::List { elements, tail: Nil }` where each element is
-///   `SmallInteger(b)` (ASCII byte) or `Integer(cp)` (Unicode codepoint).
-/// - `Term::Binary(bytes)`: UTF-8 encoded binary; `systools` does not
-///   emit binaries for name/vsn slots but the shape is accepted for
-///   robustness.
-///
-/// Codepoints that are not valid Unicode scalar values (> U+10FFFF or
-/// surrogate range U+D800..=U+DFFF) return `None`.
-///
-/// Delegates to `erly_etf::decode_string`, the workspace's charlist decoder,
-/// which implements exactly this contract. The typed `TermDescription` it
-/// carries is dropped here because every caller re-describes the offending
-/// term into its own `BadIdentifier { detail, got }` / `InstructionShape`.
-pub(crate) fn extract_string(term: &Term) -> Option<String> {
-    erly_etf::decode_string(term).ok()
 }

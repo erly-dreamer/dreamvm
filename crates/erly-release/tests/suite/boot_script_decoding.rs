@@ -472,7 +472,10 @@ fn error_instruction_shape_prim_load_not_list() {
     ])];
     let term = script_term("t", "1", insts);
     let err = from_term(term).unwrap_err();
-    assert!(matches!(err, BootScriptError::InstructionShape { tag, .. } if tag == "primLoad"));
+    assert!(
+        matches!(err, BootScriptError::InstructionShape { tag, field: "payload", .. } if tag == "primLoad"),
+        "primLoad payload failure must name the payload slot: {err}"
+    );
 }
 
 #[test]
@@ -484,7 +487,36 @@ fn error_instruction_shape_kernel_process_wrong_arity() {
     ])];
     let term = script_term("t", "1", insts);
     let err = from_term(term).unwrap_err();
-    assert!(matches!(err, BootScriptError::InstructionShape { tag, .. } if tag == "kernelProcess"));
+    assert!(
+        matches!(err, BootScriptError::InstructionShape { tag, field: "payload", .. } if tag == "kernelProcess"),
+        "kernelProcess arity failure must name the payload slot: {err}"
+    );
+}
+
+/// An MFA-internal failure must carry the failing field role alongside the
+/// instruction tag, so `{apply, {42, start, []}}` reports the module slot
+/// rather than a bare payload shape.
+#[test]
+fn error_instruction_shape_names_the_mfa_field() {
+    let mfa = Term::Tuple(vec![
+        Term::SmallInteger(42),
+        atom_term("start"),
+        list_term(vec![atom_term("normal")]),
+    ]);
+    let insts = vec![Term::Tuple(vec![atom_term("apply"), mfa])];
+    let term = script_term("t", "1", insts);
+    let err = from_term(term).unwrap_err();
+    match err {
+        BootScriptError::InstructionShape { tag, field, got } => {
+            assert_eq!(tag, "apply", "instruction tag carried");
+            assert_eq!(field, "mfa module", "failing MFA slot named");
+            assert!(
+                matches!(got, erly_etf::TermDescription::Integer(42)),
+                "offending term described, got {got}"
+            );
+        }
+        other => panic!("expected InstructionShape, got {other:?}"),
+    }
 }
 
 #[test]

@@ -81,8 +81,8 @@ fn encode_mfa(mfa: &ApplyMfa) -> Term {
 /// Encode a Rust `String` as an Erlang string term.
 ///
 /// Produces a `Term::List` of `SmallInteger` / `Integer` codepoints,
-/// which `extract_string` in the decoder will accept back. The empty
-/// string produces `Term::Nil`.
+/// which `erly_etf::decode_string` (the decoder's string reader)
+/// accepts back. The empty string produces `Term::Nil`.
 ///
 /// This encoding matches what `erly-etf`'s decoder produces for
 /// `STRING_EXT` (list of SmallInteger bytes for ASCII) and for
