@@ -2041,13 +2041,19 @@ pub(crate) fn cmd_run(
         );
     }
 
-    let boot_args = daemon_cmd::run_boot_args(
+    let boot_args = match daemon_cmd::run_boot_args(
         &code_sources.bundle,
         vm_config.toolchain_otp_root.as_deref(),
         &code_sources.pa,
         &vm_config.code_paths,
         &code_sources.pz,
-    );
+    ) {
+        Ok(boot_args) => boot_args,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(err.exit_code());
+        }
+    };
     let mut code_path = build_code_path(code_sources.pa, vm_config.code_paths.clone());
     let pz = code_sources.pz;
 

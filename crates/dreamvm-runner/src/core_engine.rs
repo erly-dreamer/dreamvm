@@ -897,7 +897,13 @@ fn run_cmd_on_core_vm_inner(
     });
     if !has_kernel_ebin {
         let (otp_ebins, embedded_otp, _) =
-            daemon_cmd::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle);
+            match daemon_cmd::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle) {
+                Ok(inventory) => inventory,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(err.exit_code());
+                }
+            };
         if !otp_ebins.is_empty() {
             code_path.add_paths(otp_ebins);
         }

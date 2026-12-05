@@ -41,7 +41,7 @@ pub(crate) use core_daemon::{
     resolve_run_vm_settings, run_boot_args,
 };
 #[cfg(feature = "cli")]
-use core_daemon::{discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source_opt};
+use core_daemon::{discover_otp_root_auto, resolve_otp_source_opt};
 use erlexec::{
     compat_flag_support, dispatch_erlexec_man, erl_shim_halts_before_shell,
     expand_args_file_in_erl_flags, extract_erlexec_frontend_flags, terminal_s_missing_module,
@@ -551,37 +551,30 @@ pub(crate) fn run_as_erl_tool_with_bundle(
     run_with_bundle_and_launch_state(args, launch_state, bundle)
 }
 
+/// OTP `ebin` directories, the embedded OTP archive, and the on-disk OTP root.
+#[cfg(feature = "cli")]
+type OtpInventory = (Vec<PathBuf>, Option<EmbeddedArchive>, Option<PathBuf>);
+
 /// Discover OTP `ebin` directories (including `erts-*/ebin` when on disk) and optional
 /// embedded OTP archive for [`dreamvm_host_runtime::VmIsolate`].
+///
+/// # Errors
+///
+/// Returns a load error naming the directory when the selected on-disk root
+/// or its `lib` directory cannot be listed, rather than a partial inventory.
 #[cfg(feature = "cli")]
 pub(crate) fn discover_otp_ebins_for_core_vm(
     otp_root: Option<&str>,
     config_otp_root: Option<&Path>,
     bundle: &RuntimeBundle,
-) -> (Vec<PathBuf>, Option<EmbeddedArchive>, Option<PathBuf>) {
+) -> Result<OtpInventory, DaemonError> {
     let source = resolve_otp_source_opt(otp_root, config_otp_root, bundle)
         .ok()
         .or_else(|| discover_otp_root_auto().map(OtpSource::OnDisk));
-    match source {
+    Ok(match source {
         Some(OtpSource::OnDisk(root)) => {
-            let mut ebins = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                let mut erts_ebins: Vec<PathBuf> = entries
-                    .filter_map(Result::ok)
-                    .filter(|e| {
-                        e.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.starts_with("erts-"))
-                    })
-                    .map(|e| e.path().join("ebin"))
-                    .filter(|p| p.is_dir())
-                    .collect();
-                erts_ebins.sort();
-                ebins.extend(erts_ebins);
-            }
-            if let Some(lib_ebins) = otp_lib_ebins_on_disk(&root) {
-                ebins.extend(lib_ebins);
-            }
+            let mut ebins = ebin_dirs_in(&root, |name| name.starts_with("erts-"))?;
+            ebins.extend(ebin_dirs_in(&root.join("lib"), |_| true)?);
             (ebins, None, Some(root))
         }
         Some(OtpSource::Embedded(embedded)) => {
@@ -589,7 +582,27 @@ pub(crate) fn discover_otp_ebins_for_core_vm(
             (ebins, Some(embedded), None)
         }
         None => (Vec::new(), None, None),
+    })
+}
+
+/// The sorted `<entry>/ebin` directories of the `dir` entries `select` names.
+#[cfg(feature = "cli")]
+fn ebin_dirs_in(dir: &Path, select: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>, DaemonError> {
+    let read_error = |error: std::io::Error| {
+        DaemonError::load(format!("cannot list {}: {error}", dir.display()))
+    };
+    let mut ebins = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        if entry.file_name().to_str().is_some_and(&select) {
+            let ebin = entry.path().join("ebin");
+            if ebin.is_dir() {
+                ebins.push(ebin);
+            }
+        }
     }
+    ebins.sort();
+    Ok(ebins)
 }
 
 /// A daemon-startup failure: an exit code + a human-readable diagnostic.
@@ -862,6 +875,36 @@ fn install_fatal_panic_hook(crashdump: &dreamvm_host_runtime::config::CrashdumpC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selected root whose `lib` is reachable but which cannot itself be
+    /// listed is a load error naming the root, not a partial inventory.
+    #[cfg(all(unix, feature = "cli"))]
+    #[test]
+    fn unlistable_otp_root_is_an_inventory_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("otp");
+        for app in ["kernel-10.0", "stdlib-7.0"] {
+            std::fs::create_dir_all(root.join("lib").join(app).join("ebin")).unwrap();
+        }
+        let root_text = root.to_str().unwrap().to_owned();
+        let bundle = RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default());
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let result = discover_otp_ebins_for_core_vm(Some(&root_text), None, &bundle);
+        let listable = std::fs::read_dir(&root).is_ok();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A privileged user can still list the root; only judge the unprivileged case.
+        if listable {
+            return;
+        }
+        let Err(error) = result else {
+            panic!("an unlistable root must not yield an inventory");
+        };
+        assert_eq!(error.exit_code(), EXIT_LOAD_ERROR);
+        assert!(error.to_string().contains(&root_text), "{error}");
+    }
 
     const REFUSED_PREPARATION_CHILD_ENV: &str = "DREAMVM_RUNNER_TEST_REFUSED_PREPARATION";
 

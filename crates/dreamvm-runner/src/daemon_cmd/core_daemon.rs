@@ -1285,13 +1285,13 @@ pub(crate) fn run_boot_args(
     pa: &[PathBuf],
     code_paths: &[PathBuf],
     pz: &[PathBuf],
-) -> Option<Vec<String>> {
+) -> Result<Option<Vec<String>>, DaemonError> {
     let (_, embedded, on_disk) =
-        super::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle);
+        super::discover_otp_ebins_for_core_vm(None, config_otp_root, bundle)?;
     let root = match (embedded, on_disk) {
         (Some(_), _) => EMBEDDED_OTP_ROOT.to_owned(),
         (None, Some(root)) => root.to_string_lossy().into_owned(),
-        (None, None) => return None,
+        (None, None) => return Ok(None),
     };
     let bindir = boot_bindir(&root, bundle).to_string_lossy().into_owned();
     let path_text = |dir: &PathBuf| dir.to_string_lossy().into_owned();
@@ -1323,7 +1323,7 @@ pub(crate) fn run_boot_args(
         "dreamvm_boot".to_owned(),
         "run_entry".to_owned(),
     ]);
-    Some(boot_args)
+    Ok(Some(boot_args))
 }
 
 /// The `-pa` groups that put `dreamvm.toml` `[project] code_paths` and an assembled executable's
