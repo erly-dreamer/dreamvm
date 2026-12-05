@@ -1,6 +1,8 @@
-// Unit tests for erly-ei-term, as documentation of the ei_format
-// dialect's quirks. The differential oracle (tests/oracle.rs) is the
-// authority on byte/term parity against real libei; these tests pin the
+// Unit tests for the ei_format term parser, as documentation of the
+// dialect's quirks. The differential oracle (tests/suite/
+// ei_term_oracle.rs, driven by tests/fixtures/ei_term_oracle.toml) is
+// the authority on term parity against real libei; it compares parsed
+// terms structurally rather than byte-for-byte. These tests pin the
 // behaviours that make this dialect notably different from standard
 // Erlang term syntax, plus every reachable ParseErrorKind.
 
@@ -176,10 +178,11 @@ fn float_prefix_matches_longest_parsable_prefix() {
     // shorter or longer prefix gives a different number (or an error).
     const ALPHABET: &[u8] = b"+-.eE01";
 
-    fn longest_parsable(s: &str) -> Option<f64> {
+    fn longest_parsable(s: &str) -> Option<u64> {
         (0..=s.len())
             .rev()
             .find_map(|end| s[..end].parse::<f64>().ok())
+            .map(|v| v.to_bits())
     }
 
     /// Mirror of `pdigit`'s scan loop: is this input one it hands to
@@ -208,16 +211,17 @@ fn float_prefix_matches_longest_parsable_prefix() {
         dotp
     }
 
-    fn parsed_by_scanner(s: &str) -> Option<f64> {
+    fn parsed_by_scanner(s: &str) -> Option<u64> {
         // Drive the scanner the way pdigit does. It only enters on
-        // `[+-]?<digit>`, so feed it through the public API and read back the
-        // value; inputs it will not accept are skipped by the caller.
+        // `[+-]?<digit>`, so feed it through the public API and read back
+        // the value; inputs it will not accept are skipped by the caller.
+        // A float-path input must come back as `Term::Float`, and the
+        // comparison is on raw bits so a sign-of-zero difference cannot
+        // hide behind f64 equality.
         match parse_term(s.as_bytes()) {
             Ok(p) => match p.term {
-                Term::Float(f) => Some(f64::from(f)),
-                Term::SmallInteger(n) => Some(f64::from(n)),
-                Term::Integer(n) => Some(f64::from(n)),
-                _ => None,
+                Term::Float(f) => Some(f64::from(f).to_bits()),
+                other => panic!("float-path input {s:?} produced {other:?}"),
             },
             Err(_) => None,
         }
@@ -268,11 +272,13 @@ fn float_prefix_scan_is_not_quadratic() {
     // 300 KB input took 2.7 s in a debug build; the forward scan is a single
     // pass, milliseconds at any of these sizes.
     //
-    // The bound is a `terminate-after` override on this binary in
-    // `.config/nextest.toml`, not a wall clock in here. An in-test clock can
-    // only be read once the parse has already returned, so it bounds nothing
-    // -- a quadratic regression runs to completion first and only then
-    // fails. The harness bound actually terminates.
+    // The bound is the workspace default nextest slow-timeout
+    // (`.config/nextest.toml`: 60s warning periods, terminated after the
+    // third), which applies to every test without a scoped override,
+    // including this one. An in-test clock can only be read once the parse
+    // has already returned, so it bounds nothing: a quadratic regression
+    // runs to completion first and only then fails. The harness bound
+    // actually terminates.
     let n = 300_000;
     let src = format!("1.{}e{}", "1".repeat(n), "+".repeat(n));
     let p = parse_term(src.as_bytes()).expect("mantissa parses, exponent is trailing");
