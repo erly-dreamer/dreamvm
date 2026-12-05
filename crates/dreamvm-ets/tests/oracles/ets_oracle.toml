@@ -14,8 +14,9 @@
 # - erts/emulator/beam/erl_db_tree.c (AVL backend for ordered_set)
 # - lib/stdlib/src/ets.erl (user-facing module)
 #
-# Each entry carries a `bif` field naming the ETS operation, a
-# `description`, and an `otp_verification` script (runnable verbatim in
+# Each entry carries a `bif` label grouping it by the ETS operation or
+# scenario under test (labels such as `new_bag` or `first_empty` name a
+# scenario, not a BIF), a `description`, and an `otp_verification` script (runnable verbatim in
 # the pinned erl; it is the human-readable witness for the committed
 # value). Entries with `otp_expr` are re-driven from OTP on every
 # `cargo xtask gen-ets-oracle`; curated entries are read through.
@@ -273,12 +274,10 @@ otp_verification = """
 T = ets:new(ot, [ordered_set, public]),
 ets:insert(T, {1, a}),
 ets:insert(T, {2, b}),
-1 = ets:first(T),
-2 = ets:next(T, 1),
-'$end_of_table' = ets:next(T, 2).
+{1, 2, '$end_of_table'} = {ets:first(T), ets:next(T, 1), ets:next(T, 2)}.
 """
-expected_value = "'$end_of_table'"
-otp_expr = "(fun() -> T=ets:new(ot,[ordered_set,public]), ets:insert(T,{1,a}), ets:insert(T,{2,b}), ets:next(T,2) end)()"
+expected_value = "{1,2,'$end_of_table'}"
+otp_expr = "(fun() -> T=ets:new(ot,[ordered_set,public]), ets:insert(T,{1,a}), ets:insert(T,{2,b}), {ets:first(T), ets:next(T,1), ets:next(T,2)} end)()"
 
 [[entries]]
 name = "first_on_empty_table"
@@ -307,10 +306,11 @@ otp_expr = "(fun() -> T=ets:new(e,[set,public]), ets:first(T) end)()"
 # Hash-table iteration order is unspecified in both VMs, so every projection
 # here is order-independent: a count, a sorted/usorted key set, or a boolean.
 #
-# The properties matter to DREAM specifically because its hash backend is an
-# indexed map whose erase moves an unrelated key (see
-# `crates/dreamvm-ets/src/table.rs`, `TableBackend::Hash`). That is permitted on
-# an unsafe traversal and NOT permitted on these.
+# DREAM's hash storage has its own layout, so these entries pin the safe-case
+# guarantees rather than any slot order: whatever a delete or insert does to
+# that layout, a safe traversal must visit every key present for the whole
+# walk exactly once. Keys inserted or deleted during the walk may or may not
+# be visited (see the safe_fixtable/2 doc in `ets.erl`).
 # ---------------------------------------------------------------------------
 
 [[entries]]
@@ -420,18 +420,18 @@ T = ets:new(t, [set, public]),
 true = ets:safe_fixtable(T, true),
 ets:delete(T, 3),
 During = {ets:lookup(T, 3), ets:member(T, 3), ets:info(T, size),
-          length(ets:select(T, [{{'$1', '_'}, [], ['$1']}]))},
+          lists:sort(ets:select(T, [{{'$1', '_'}, [], ['$1']}]))},
 true = ets:safe_fixtable(T, false),
 After = {ets:lookup(T, 3), ets:member(T, 3), ets:info(T, size)},
-{{[], false, 9, 9}, {[], false, 9}} = {During, After}.
+{{[], false, 9, [1, 2, 4, 5, 6, 7, 8, 9, 10]}, {[], false, 9}} = {During, After}.
 """
-expected_value = "{{[],false,9,9},{[],false,9}}"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,10)], ets:safe_fixtable(T,true), ets:delete(T,3), During={ets:lookup(T,3), ets:member(T,3), ets:info(T,size), length(ets:select(T,[{{'$1','_'},[],['$1']}]))}, ets:safe_fixtable(T,false), After={ets:lookup(T,3), ets:member(T,3), ets:info(T,size)}, {During, After} end)()"
+expected_value = "{{[],false,9,[1,2,4,5,6,7,8,9,10]},{[],false,9}}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- lists:seq(1,10)], ets:safe_fixtable(T,true), ets:delete(T,3), During={ets:lookup(T,3), ets:member(T,3), ets:info(T,size), lists:sort(ets:select(T,[{{'$1','_'},[],['$1']}]))}, ets:safe_fixtable(T,false), After={ets:lookup(T,3), ets:member(T,3), ets:info(T,size)}, {During, After} end)()"
 
 [[entries]]
 name = "fixed_hash_reinserting_a_deleted_key_makes_it_live_again"
 bif = "safe_fixtable"
-description = "safe_fixtable/2: re-inserting a key deleted under a fix restores it in place, and the walk sees it once"
+description = "safe_fixtable/2: re-inserting a key deleted under a fix makes it live again with the new object, and the walk sees it exactly once"
 otp_verification = """
 T = ets:new(t, [set, public]),
 [ets:insert(T, {K, K}) || K <- lists:seq(1, 10)],
@@ -474,21 +474,21 @@ otp_expr = "(fun() -> T=ets:new(t,[set,public]), [ets:insert(T,{K,K}) || K <- li
 #   T = ets:new(t, [set, public]).
 #   ets:insert(T, {1, a}).
 #   ets:insert(T, {2, b}).
-#   2 = length(ets:tab2list(T)).
+#   [{1, a}, {2, b}] = lists:sort(ets:tab2list(T)).
 # ---------------------------------------------------------------------------
 
 [[entries]]
-name = "tab2list_length"
+name = "tab2list_returns_every_object"
 bif = "tab2list"
-description = "tab2list/1 returns a list of all objects"
+description = "tab2list/1 returns every object (sorted here: set order is unspecified)"
 otp_verification = """
 T = ets:new(t, [set, public]),
 ets:insert(T, {t1, a}),
 ets:insert(T, {t2, b}),
-2 = length(ets:tab2list(T)).
+[{t1, a}, {t2, b}] = lists:sort(ets:tab2list(T)).
 """
-expected_value = "2"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,{t1,a}), ets:insert(T,{t2,b}), length(ets:tab2list(T)) end)()"
+expected_value = "[{t1,a},{t2,b}]"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,{t1,a}), ets:insert(T,{t2,b}), lists:sort(ets:tab2list(T)) end)()"
 
 # ---------------------------------------------------------------------------
 # ets:info/2
@@ -586,8 +586,8 @@ ets:insert(T, {Big, big}),
 ets:insert(T, {notint, nope}),
 [{Big, big}] = ets:select(T, [{{'$1','_'}, [{is_integer, '$1'}], ['$_']}]).
 """
-expected_value = "1"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), Big=1 bsl 65, ets:insert(T,{Big,big}), ets:insert(T,{notint,nope}), length(ets:select(T,[{{'$1','_'},[{is_integer,'$1'}],['$_']}])) end)()"
+expected_value = "[{36893488147419103232,big}]"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), Big=1 bsl 65, ets:insert(T,{Big,big}), ets:insert(T,{notint,nope}), ets:select(T,[{{'$1','_'},[{is_integer,'$1'}],['$_']}]) end)()"
 
 [[entries]]
 name = "select_is_number_guard_matches_bignum"
@@ -600,8 +600,8 @@ ets:insert(T, {Big, big}),
 ets:insert(T, {notnum, nope}),
 [{Big, big}] = ets:select(T, [{{'$1','_'}, [{is_number, '$1'}], ['$_']}]).
 """
-expected_value = "1"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), Big=1 bsl 65, ets:insert(T,{Big,big}), ets:insert(T,{notnum,nope}), length(ets:select(T,[{{'$1','_'},[{is_number,'$1'}],['$_']}])) end)()"
+expected_value = "[{36893488147419103232,big}]"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), Big=1 bsl 65, ets:insert(T,{Big,big}), ets:insert(T,{notnum,nope}), ets:select(T,[{{'$1','_'},[{is_number,'$1'}],['$_']}]) end)()"
 
 # `is_record/3` in match-spec guards: the 4-element tuple form
 # {is_record, E, Tag, Size}. guard_tab[] carries ONLY the arity-3 entry
@@ -616,13 +616,11 @@ description = "select/2 with {is_record,'$1',Tag,Size} guard: exact arity + tag"
 otp_verification = """
 T = ets:new(t, [set, public]),
 ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
-[{foo,1,2}] = ets:select(T, [{'$1', [{is_record, '$1', foo, 3}], ['$1']}]),
-[] = ets:select(T, [{'$1', [{is_record, '$1', foo, 2}], ['$1']}]),
-[{baz}] = ets:select(T, [{'$1', [{is_record, '$1', baz, 1}], ['$1']}]),
-[] = ets:select(T, [{'$1', [{is_record, '$1', foo, bar}], ['$1']}]).
+S = fun(Tag, Size) -> ets:select(T, [{'$1', [{is_record, '$1', Tag, Size}], ['$1']}]) end,
+{[{foo,1,2}], [], [{baz}], []} = {S(foo, 3), S(foo, 2), S(baz, 1), S(foo, bar)}.
 """
-expected_value = "[{foo,1,2}]"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), ets:select(T,[{'$1',[{is_record,'$1',foo,3}],['$1']}]) end)()"
+expected_value = "{[{foo,1,2}],[],[{baz}],[]}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), S=fun(Tag,Size) -> ets:select(T,[{'$1',[{is_record,'$1',Tag,Size}],['$1']}]) end, {S(foo,3), S(foo,2), S(baz,1), S(foo,bar)} end)()"
 
 # There is NO is_record/2 in guard_tab[]: the 3-element guard form raises
 # badarg from ets:select, while the call form erlang:is_record/2 exists and
@@ -651,11 +649,11 @@ description = "runtime badarg in is_record/3 guard args is guard-fail, not an er
 otp_verification = """
 T = ets:new(t, [set, public]),
 ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
-[] = ets:select(T, [{'$1', [{is_record, '$1', 42, 3}], ['$1']}]),
-[] = ets:select(T, [{'$1', [{is_record, '$1', foo, 3.0}], ['$1']}]).
+S = fun(Tag, Size) -> ets:select(T, [{'$1', [{is_record, '$1', Tag, Size}], ['$1']}]) end,
+{[], []} = {S(42, 3), S(foo, 3.0)}.
 """
-expected_value = "[]"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), ets:select(T,[{'$1',[{is_record,'$1',42,3}],['$1']}]) end)()"
+expected_value = "{[],[]}"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), S=fun(Tag,Size) -> ets:select(T,[{'$1',[{is_record,'$1',Tag,Size}],['$1']}]) end, {S(42,3), S(foo,3.0)} end)()"
 
 # ---------------------------------------------------------------------------
 # Guard BIFs in BODY position (the DBIF_ALL lift)
@@ -679,14 +677,16 @@ description = "type tests in select body position return booleans per row (DBIF_
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
-[false,false,true] = ets:select(T, [{'$1', [], [{is_record, '$1', foo, 3}]}]),
-[true,true,true] = ets:select(T, [{'$1', [], [{is_atom, {element, 1, '$1'}}]}]),
-[true] = ets:select(T, [{{'_', '$2', '_'}, [], [{is_integer, '$2'}]}]),
-[true,true,true] = ets:select(T, [{'$1', [], [{is_tuple, '$1'}]}]),
-[false,false,false] = ets:select(T, [{'$1', [], [{is_list, '$1'}]}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[false,false,true], [true,true,true], [true], [true,true,true], [false,false,false]} =
+    {S([{'$1', [], [{is_record, '$1', foo, 3}]}]),
+     S([{'$1', [], [{is_atom, {element, 1, '$1'}}]}]),
+     S([{{'_', '$2', '_'}, [], [{is_integer, '$2'}]}]),
+     S([{'$1', [], [{is_tuple, '$1'}]}]),
+     S([{'$1', [], [{is_list, '$1'}]}])}.
 """
-expected_value = "[false,false,true]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), ets:select(T,[{'$1',[],[{is_record,'$1',foo,3}]}]) end)()"
+expected_value = "{[false,false,true],[true,true,true],[true],[true,true,true],[false,false,false]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), S=fun(MS) -> ets:select(T,MS) end, {S([{'$1',[],[{is_record,'$1',foo,3}]}]), S([{'$1',[],[{is_atom,{element,1,'$1'}}]}]), S([{{'_','$2','_'},[],[{is_integer,'$2'}]}]), S([{'$1',[],[{is_tuple,'$1'}]}]), S([{'$1',[],[{is_list,'$1'}]}])} end)()"
 
 [[entries]]
 name = "select_body_comparisons_return_booleans"
@@ -695,13 +695,16 @@ description = "comparison operators in select body position return booleans; ari
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
-[true] = ets:select(T, [{{foo, '_', '_'}, [], [{'==', {element, 1, '$_'}, foo}]}]),
-[false,false,false] = ets:select(T, [{'$1', [], [{'=:=', 1, 1.0}]}]),
-[true,true,true] = ets:select(T, [{'$1', [], [{'<', 1, {element, 1, '$1'}}]}]),
-[true] = ets:select(T, [{{'_', '$2', '_'}, [], [{'>=', '$2', 1}]}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[true], [true,true,true], [false,false,false], [true,true,true], [true]} =
+    {S([{{foo, '_', '_'}, [], [{'==', {element, 1, '$_'}, foo}]}]),
+     S([{'$1', [], [{'==', 1, 1.0}]}]),
+     S([{'$1', [], [{'=:=', 1, 1.0}]}]),
+     S([{'$1', [], [{'<', 1, {element, 1, '$1'}}]}]),
+     S([{{'_', '$2', '_'}, [], [{'>=', '$2', 1}]}])}.
 """
-expected_value = "[true]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), ets:select(T,[{{foo,'_','_'},[],[{'==',{element,1,'$_'},foo}]}]) end)()"
+expected_value = "{[true],[true,true,true],[false,false,false],[true,true,true],[true]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), S=fun(MS) -> ets:select(T,MS) end, {S([{{foo,'_','_'},[],[{'==',{element,1,'$_'},foo}]}]), S([{'$1',[],[{'==',1,1.0}]}]), S([{'$1',[],[{'=:=',1,1.0}]}]), S([{'$1',[],[{'<',1,{element,1,'$1'}}]}]), S([{{'_','$2','_'},[],[{'>=','$2',1}]}])} end)()"
 
 [[entries]]
 name = "select_body_logical_forms_return_booleans"
@@ -710,16 +713,15 @@ description = "not/andalso/orelse/xor in select body position return booleans pe
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
-[true,true,true] = ets:select(T, [{'$1', [], [{'not', {is_atom, '$1'}}]}]),
-[false,false,true] = ets:select(T,
-    [{'$1', [], [{'andalso', {is_tuple, '$1'}, {is_record, '$1', foo, 3}}]}]),
-[false,true,true] = ets:select(T,
-    [{'$1', [], [{'orelse', {is_record, '$1', foo, 3}, {is_record, '$1', baz, 1}}]}]),
-[true,false,true] = ets:select(T,
-    [{'$1', [], [{'xor', {is_record, '$1', foo, 3}, {is_record, '$1', bar, 2}}]}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[true,true,true], [false,false,true], [false,true,true], [true,false,true]} =
+    {S([{'$1', [], [{'not', {is_atom, '$1'}}]}]),
+     S([{'$1', [], [{'andalso', {is_tuple, '$1'}, {is_record, '$1', foo, 3}}]}]),
+     S([{'$1', [], [{'orelse', {is_record, '$1', foo, 3}, {is_record, '$1', baz, 1}}]}]),
+     S([{'$1', [], [{'xor', {is_record, '$1', foo, 3}, {is_record, '$1', bar, 2}}]}])}.
 """
-expected_value = "[false,false,true]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), ets:select(T,[{'$1',[],[{'andalso',{is_tuple,'$1'},{is_record,'$1',foo,3}}]}]) end)()"
+expected_value = "{[true,true,true],[false,false,true],[false,true,true],[true,false,true]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), S=fun(MS) -> ets:select(T,MS) end, {S([{'$1',[],[{'not',{is_atom,'$1'}}]}]), S([{'$1',[],[{'andalso',{is_tuple,'$1'},{is_record,'$1',foo,3}}]}]), S([{'$1',[],[{'orelse',{is_record,'$1',foo,3},{is_record,'$1',baz,1}}]}]), S([{'$1',[],[{'xor',{is_record,'$1',foo,3},{is_record,'$1',bar,2}}]}])} end)()"
 
 [[entries]]
 name = "select_body_value_bifs_unchanged"
@@ -728,13 +730,15 @@ description = "value BIFs (element/tuple_size/size) stay body-legal; boolean for
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{foo, 1, 2}, {bar, 1}, {baz}]),
-[bar,baz,foo] = ets:select(T, [{'$1', [], [{element, 1, '$1'}]}]),
-[2,1,3] = ets:select(T, [{'$1', [], [{tuple_size, '$1'}]}]),
-[2,1,3] = ets:select(T, [{'$1', [], [{size, '$1'}]}]),
-[true,true,true] = ets:select(T, [{'$1', [{'==', {is_tuple, '$1'}, true}], [true]}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[bar,baz,foo], [2,1,3], [2,1,3], [true,true,true]} =
+    {S([{'$1', [], [{element, 1, '$1'}]}]),
+     S([{'$1', [], [{tuple_size, '$1'}]}]),
+     S([{'$1', [], [{size, '$1'}]}]),
+     S([{'$1', [{'==', {is_tuple, '$1'}, true}], [true]}])}.
 """
-expected_value = "[bar,baz,foo]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), ets:select(T,[{'$1',[],[{element,1,'$1'}]}]) end)()"
+expected_value = "{[bar,baz,foo],[2,1,3],[2,1,3],[true,true,true]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{foo,1,2},{bar,1},{baz}]), S=fun(MS) -> ets:select(T,MS) end, {S([{'$1',[],[{element,1,'$1'}]}]), S([{'$1',[],[{tuple_size,'$1'}]}]), S([{'$1',[],[{size,'$1'}]}]), S([{'$1',[{'==',{is_tuple,'$1'},true}],[true]}])} end)()"
 
 # ---------------------------------------------------------------------------
 # Match-spec truth semantics: matchTrue exactness, strict and/or, expression
@@ -761,15 +765,16 @@ description = "a guard element must evaluate to exactly 'true' (matchTrue); no t
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'+', 1, 1}], ['$2']}]),
-[true, false, 5, [1, 2]] = ets:select(T, [{{'$1', '$2'}, [true], ['$2']}]),
-[] = ets:select(T, [{{'$1', '$2'}, [5], ['$2']}]),
-[true] = ets:select(T, [{{'$1', '$2'}, ['$2'], ['$2']}]),
-[true, false, 5, [1, 2]] =
-    ets:select(T, [{{'$1', '$2'}, [{hd, {const, [true]}}], ['$2']}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[], [true,false,5,[1,2]], [], [true], [true,false,5,[1,2]]} =
+    {S([{{'$1', '$2'}, [{'+', 1, 1}], ['$2']}]),
+     S([{{'$1', '$2'}, [true], ['$2']}]),
+     S([{{'$1', '$2'}, [5], ['$2']}]),
+     S([{{'$1', '$2'}, ['$2'], ['$2']}]),
+     S([{{'$1', '$2'}, [{hd, {const, [true]}}], ['$2']}])}.
 """
-expected_value = "[]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), ets:select(T,[{{'$1','$2'},[{'+',1,1}],['$2']}]) end)()"
+expected_value = "{[],[true,false,5,[1,2]],[],[true],[true,false,5,[1,2]]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), S=fun(MS) -> ets:select(T,MS) end, {S([{{'$1','$2'},[{'+',1,1}],['$2']}]), S([{{'$1','$2'},[true],['$2']}]), S([{{'$1','$2'},[5],['$2']}]), S([{{'$1','$2'},['$2'],['$2']}]), S([{{'$1','$2'},[{hd,{const,[true]}}],['$2']}])} end)()"
 
 [[entries]]
 name = "select_guard_not_operand_is_expression_strict_boolean"
@@ -790,14 +795,16 @@ description = "and/or evaluate ALL operands and FAIL the guard on any non-boolea
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'and', true, 5}], ['$2']}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'and', false, 5}], ['$2']}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'or', true, 5}], ['$2']}]),
-[] = ets:select(T, [{'$1', [{'or', {is_tuple, '$1'}, {hd, '$1'}}], ['$1']}]),
-[true] = ets:select(T, [{{'$1', '$2'}, [{'and', '$2', true}], ['$2']}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[], [], [], [], [true]} =
+    {S([{{'$1', '$2'}, [{'and', true, 5}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'and', false, 5}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'or', true, 5}], ['$2']}]),
+     S([{'$1', [{'or', {is_tuple, '$1'}, {hd, '$1'}}], ['$1']}]),
+     S([{{'$1', '$2'}, [{'and', '$2', true}], ['$2']}])}.
 """
-expected_value = "[]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), ets:select(T,[{{'$1','$2'},[{'and',true,5}],['$2']}]) end)()"
+expected_value = "{[],[],[],[],[true]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), S=fun(MS) -> ets:select(T,MS) end, {S([{{'$1','$2'},[{'and',true,5}],['$2']}]), S([{{'$1','$2'},[{'and',false,5}],['$2']}]), S([{{'$1','$2'},[{'or',true,5}],['$2']}]), S([{'$1',[{'or',{is_tuple,'$1'},{hd,'$1'}}],['$1']}]), S([{{'$1','$2'},[{'and','$2',true}],['$2']}])} end)()"
 
 [[entries]]
 name = "select_guard_and_or_are_variadic"
@@ -806,15 +813,16 @@ description = "and/or accept 1+ operands; zero operands raises badarg at compile
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
-[true, false, 5, [1, 2]] =
-    ets:select(T, [{{'$1', '$2'}, [{'and', true, true, true}], ['$2']}]),
-[true, false, 5, [1, 2]] = ets:select(T, [{{'$1', '$2'}, [{'and', true}], ['$2']}]),
-[true, false, 5, [1, 2]] =
-    ets:select(T, [{{'$1', '$2'}, [{'or', false, false, true}], ['$2']}]),
-{'EXIT', {badarg, _}} = (catch ets:select(T, [{{'$1', '$2'}, [{'and'}], ['$2']}])).
+S = fun(MS) -> ets:select(T, MS) end,
+B = fun(MS) -> try ets:select(T, MS) catch error:badarg -> badarg end end,
+{[true,false,5,[1,2]], [true,false,5,[1,2]], [true,false,5,[1,2]], badarg} =
+    {S([{{'$1', '$2'}, [{'and', true, true, true}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'and', true}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'or', false, false, true}], ['$2']}]),
+     B([{{'$1', '$2'}, [{'and'}], ['$2']}])}.
 """
-expected_value = "[true,false,5,[1,2]]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), ets:select(T,[{{'$1','$2'},[{'and',true,true,true}],['$2']}]) end)()"
+expected_value = "{[true,false,5,[1,2]],[true,false,5,[1,2]],[true,false,5,[1,2]],badarg}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), S=fun(MS) -> ets:select(T,MS) end, B=fun(MS) -> try ets:select(T,MS) catch error:badarg -> badarg end end, {S([{{'$1','$2'},[{'and',true,true,true}],['$2']}]), S([{{'$1','$2'},[{'and',true}],['$2']}]), S([{{'$1','$2'},[{'or',false,false,true}],['$2']}]), B([{{'$1','$2'},[{'and'}],['$2']}])} end)()"
 
 [[entries]]
 name = "select_guard_andalso_orelse_short_circuit_strict_nonlast"
@@ -823,15 +831,16 @@ description = "andalso/orelse short-circuit on exact booleans; a non-boolean non
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'andalso', false, {hd, '$2'}}], ['$2']}]),
-[true, false, 5, [1, 2]] =
-    ets:select(T, [{{'$1', '$2'}, [{'orelse', true, {hd, '$2'}}], ['$2']}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'andalso', 5, true}], ['$2']}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'andalso', true, 5}], ['$2']}]),
-[] = ets:select(T, [{{'$1', '$2'}, [{'andthen', true, 5}], ['$2']}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[], [true,false,5,[1,2]], [], [], []} =
+    {S([{{'$1', '$2'}, [{'andalso', false, {hd, '$2'}}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'orelse', true, {hd, '$2'}}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'andalso', 5, true}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'andalso', true, 5}], ['$2']}]),
+     S([{{'$1', '$2'}, [{'andthen', true, 5}], ['$2']}])}.
 """
-expected_value = "[]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), ets:select(T,[{{'$1','$2'},[{'andalso',false,{hd,'$2'}}],['$2']}]) end)()"
+expected_value = "{[],[true,false,5,[1,2]],[],[],[]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), S=fun(MS) -> ets:select(T,MS) end, {S([{{'$1','$2'},[{'andalso',false,{hd,'$2'}}],['$2']}]), S([{{'$1','$2'},[{'orelse',true,{hd,'$2'}}],['$2']}]), S([{{'$1','$2'},[{'andalso',5,true}],['$2']}]), S([{{'$1','$2'},[{'andalso',true,5}],['$2']}]), S([{{'$1','$2'},[{'andthen',true,5}],['$2']}])} end)()"
 
 [[entries]]
 name = "select_body_andalso_orelse_last_operand_passthrough"
@@ -840,15 +849,17 @@ description = "in body position the last andalso/orelse operand's raw value is t
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
-[5, 5, 5, 5] = ets:select(T, [{{'$1', '$2'}, [], [{'andalso', true, 5}]}]),
-[5, 5, 5, 5] = ets:select(T, [{{'$1', '$2'}, [], [{'orelse', false, 5}]}]),
-[false, false, false, false] = ets:select(T, [{{'$1', '$2'}, [], [{'andalso', false, 5}]}]),
-[true, true, true, true] = ets:select(T, [{{'$1', '$2'}, [], [{'orelse', true, 5}]}]),
-[42, 42, 42, 42] = ets:select(T, [{{'$1', '$2'}, [], [{'andalso', true, true, 42}]}]),
-[false, false, false, false] = ets:select(T, [{{'$1', '$2'}, [], [{'orelse', false}]}]).
+S = fun(MS) -> ets:select(T, MS) end,
+{[5,5,5,5], [5,5,5,5], [false,false,false,false], [true,true,true,true], [42,42,42,42], [false,false,false,false]} =
+    {S([{{'$1', '$2'}, [], [{'andalso', true, 5}]}]),
+     S([{{'$1', '$2'}, [], [{'orelse', false, 5}]}]),
+     S([{{'$1', '$2'}, [], [{'andalso', false, 5}]}]),
+     S([{{'$1', '$2'}, [], [{'orelse', true, 5}]}]),
+     S([{{'$1', '$2'}, [], [{'andalso', true, true, 42}]}]),
+     S([{{'$1', '$2'}, [], [{'orelse', false}]}])}.
 """
-expected_value = "[5,5,5,5]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), ets:select(T,[{{'$1','$2'},[],[{'andalso',true,5}]}]) end)()"
+expected_value = "{[5,5,5,5],[5,5,5,5],[false,false,false,false],[true,true,true,true],[42,42,42,42],[false,false,false,false]}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), S=fun(MS) -> ets:select(T,MS) end, {S([{{'$1','$2'},[],[{'andalso',true,5}]}]), S([{{'$1','$2'},[],[{'orelse',false,5}]}]), S([{{'$1','$2'},[],[{'andalso',false,5}]}]), S([{{'$1','$2'},[],[{'orelse',true,5}]}]), S([{{'$1','$2'},[],[{'andalso',true,true,42}]}]), S([{{'$1','$2'},[],[{'orelse',false}]}])} end)()"
 
 [[entries]]
 name = "select_guard_xor_strict_boolean_arity_2"
@@ -857,12 +868,14 @@ description = "xor takes exactly 2 expression operands; non-boolean is guard-fai
 otp_verification = """
 T = ets:new(t, [ordered_set, public]),
 ets:insert(T, [{k1, true}, {k2, false}, {k3, 5}, {k4, [1, 2]}]),
-[false] = ets:select(T, [{{'$1', '$2'}, [{'xor', '$2', true}], ['$2']}]),
-{'EXIT', {badarg, _}} =
-    (catch ets:select(T, [{{'$1', '$2'}, [{'xor', true, false, false}], ['$2']}])).
+S = fun(MS) -> ets:select(T, MS) end,
+B = fun(MS) -> try ets:select(T, MS) catch error:badarg -> badarg end end,
+{[false], badarg} =
+    {S([{{'$1', '$2'}, [{'xor', '$2', true}], ['$2']}]),
+     B([{{'$1', '$2'}, [{'xor', true, false, false}], ['$2']}])}.
 """
-expected_value = "[false]"
-otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), ets:select(T,[{{'$1','$2'},[{'xor','$2',true}],['$2']}]) end)()"
+expected_value = "{[false],badarg}"
+otp_expr = "(fun() -> T=ets:new(t,[ordered_set,public]), ets:insert(T,[{k1,true},{k2,false},{k3,5},{k4,[1,2]}]), S=fun(MS) -> ets:select(T,MS) end, B=fun(MS) -> try ets:select(T,MS) catch error:badarg -> badarg end end, {S([{{'$1','$2'},[{'xor','$2',true}],['$2']}]), B([{{'$1','$2'},[{'xor',true,false,false}],['$2']}])} end)()"
 
 # ---------------------------------------------------------------------------
 # Match-spec list construction in expr position (dmc_list)
@@ -966,12 +979,13 @@ otp_verification = """
 T = ets:new(f, [ordered_set, public]),
 [ets:insert(T, {N, N*10}) || N <- lists:seq(1,5)],
 MS = [{'_',[],['$_']}],
-{[{1,10},{2,20}], C1} = ets:select(T, MS, 2),
-{[{3,30},{4,40}], C2} = ets:select(C1),
-{[{5,50}], '$end_of_table'} = ets:select(C2).
+{B1, C1} = ets:select(T, MS, 2),
+{B2, C2} = ets:select(C1),
+{[{1,10},{2,20}], [{3,30},{4,40}], {[{5,50}], '$end_of_table'}} =
+    {B1, B2, ets:select(C2)}.
 """
-expected_value = "[{1,10},{2,20}]"
-otp_expr = "(fun() -> T=ets:new(f,[ordered_set,public]), [ets:insert(T,{N,N*10})||N<-lists:seq(1,5)], {B,_}=ets:select(T,[{'_',[],['$_']}],2), B end)()"
+expected_value = "{[{1,10},{2,20}],[{3,30},{4,40}],{[{5,50}],'$end_of_table'}}"
+otp_expr = "(fun() -> T=ets:new(f,[ordered_set,public]), [ets:insert(T,{N,N*10})||N<-lists:seq(1,5)], {B1,C1}=ets:select(T,[{'_',[],['$_']}],2), {B2,C2}=ets:select(C1), {B1, B2, ets:select(C2)} end)()"
 
 [[entries]]
 name = "select3_limit_ge_size_then_end_of_table"
@@ -981,11 +995,10 @@ otp_verification = """
 T = ets:new(f, [ordered_set, public]),
 [ets:insert(T, {N, N*10}) || N <- lists:seq(1,4)],
 {B, C} = ets:select(T, [{'_',[],['$_']}], 10),
-4 = length(B),
-'$end_of_table' = ets:select(C).
+{[{1,10},{2,20},{3,30},{4,40}], '$end_of_table'} = {B, ets:select(C)}.
 """
-expected_value = "'$end_of_table'"
-otp_expr = "(fun() -> T=ets:new(f,[ordered_set,public]), [ets:insert(T,{N,N*10})||N<-lists:seq(1,4)], {_,C}=ets:select(T,[{'_',[],['$_']}],10), ets:select(C) end)()"
+expected_value = "{[{1,10},{2,20},{3,30},{4,40}],'$end_of_table'}"
+otp_expr = "(fun() -> T=ets:new(f,[ordered_set,public]), [ets:insert(T,{N,N*10})||N<-lists:seq(1,4)], {B,C}=ets:select(T,[{'_',[],['$_']}],10), {B, ets:select(C)} end)()"
 
 [[entries]]
 name = "select3_no_match_returns_end_of_table"
@@ -1013,11 +1026,12 @@ otp_expr = "(fun() -> T=ets:new(e,[set,public]), ets:select(T,[{'_',[],['$_']}],
 [[entries]]
 name = "select3_nonpositive_limit_raises_badarg"
 bif = "select3_badarg"
-description = "select/3 with Limit < 1 raises error:badarg"
+description = "select/3 with Limit < 1 (0 and -1 here) raises error:badarg"
 otp_verification = """
 T = ets:new(f, [ordered_set, public]),
-ok = try ets:select(T, [{'_',[],['$_']}], 0), error
-     catch error:badarg -> ok end.
+Sel = fun(Limit) -> try ets:select(T, [{'_',[],['$_']}], Limit), error
+                    catch error:badarg -> ok end end,
+{ok, ok} = {Sel(0), Sel(-1)}.
 """
 expected_exception = "error:badarg"
 
@@ -1046,9 +1060,9 @@ expected_value = "[{{topic2,p2,k2},m2,{{nodeb,222},0}}]"
 otp_expr = "(fun() -> T=ets:new(values,[ordered_set,public]), RepA={nodea,111}, RepB={nodeb,222}, ets:insert(T,{{topic1,p1,k1},m1,{RepA,0}}), ets:insert(T,{{topic2,p2,k2},m2,{RepB,0}}), MS=[{{'_','_',{'$1','_'}},[{'not',{'=:=','$1',{RepA}}}],['$_']}], ets:select(T,MS) end)()"
 
 [[entries]]
-name = "select_tracker_tracked_values_or_guard_body_tuple"
+name = "select_tracker_tracked_values_negated_guard_body_tuple"
 bif = "select"
-description = "select/2 with Tracker tracked_values/3 shape: not/or guard + [{{'$1','$2'}}] body tuple"
+description = "select/2 with Tracker tracked_values/3 shape: {'not',{'=:=',...}} guard + [{{'$1','$2'}}] body tuple"
 otp_verification = """
 T = ets:new(values, [ordered_set, public]),
 RepA = {nodea, 111}, RepB = {nodeb, 222},
@@ -1083,39 +1097,42 @@ otp_verification = """
 T = ets:new(values, [ordered_set, public]),
 ets:insert(T, {{topicX, pidX, keyX}, m1, c1}),
 ets:insert(T, {{topicY, pidY, keyY}, m2, c2}),
-1 = ets:select_delete(T, [{{{topicX, pidX, keyX}, '_', '_'}, [], [true]}]),
-[] = ets:lookup(T, {topicX, pidX, keyX}),
-1 = length(ets:tab2list(T)).
+{1, [], [{{topicY, pidY, keyY}, m2, c2}]} =
+    {ets:select_delete(T, [{{{topicX, pidX, keyX}, '_', '_'}, [], [true]}]),
+     ets:lookup(T, {topicX, pidX, keyX}),
+     ets:tab2list(T)}.
 """
-expected_value = "1"
-otp_expr = "(fun() -> T=ets:new(values,[ordered_set,public]), ets:insert(T,{{topicX,pidX,keyX},m1,c1}), ets:insert(T,{{topicY,pidY,keyY},m2,c2}), ets:select_delete(T,[{{{topicX,pidX,keyX},'_','_'},[],[true]}]) end)()"
+expected_value = "{1,[],[{{topicY,pidY,keyY},m2,c2}]}"
+otp_expr = "(fun() -> T=ets:new(values,[ordered_set,public]), ets:insert(T,{{topicX,pidX,keyX},m1,c1}), ets:insert(T,{{topicY,pidY,keyY},m2,c2}), N=ets:select_delete(T,[{{{topicX,pidX,keyX},'_','_'},[],[true]}]), {N, ets:lookup(T,{topicX,pidX,keyX}), ets:tab2list(T)} end)()"
 
 [[entries]]
 name = "select_delete_false_body_deletes_nothing"
 bif = "select_delete"
-description = "select_delete/2 with a non-true body deletes nothing (count 0)"
+description = "select_delete/2 deletes nothing when the body is not exactly true (false and ok here): counts 0 and the row stays"
 otp_verification = """
 T = ets:new(v, [ordered_set, public]),
 ets:insert(T, {1, a}),
-0 = ets:select_delete(T, [{'_', [], [false]}]),
-1 = length(ets:tab2list(T)).
+{0, 0, [{1, a}]} = {ets:select_delete(T, [{'_', [], [false]}]),
+                    ets:select_delete(T, [{'_', [], [ok]}]),
+                    ets:tab2list(T)}.
 """
-expected_value = "0"
-otp_expr = "(fun() -> T=ets:new(v,[ordered_set,public]), ets:insert(T,{1,a}), ets:select_delete(T,[{'_',[],[false]}]) end)()"
+expected_value = "{0,0,[{1,a}]}"
+otp_expr = "(fun() -> T=ets:new(v,[ordered_set,public]), ets:insert(T,{1,a}), F=ets:select_delete(T,[{'_',[],[false]}]), O=ets:select_delete(T,[{'_',[],[ok]}]), {F, O, ets:tab2list(T)} end)()"
 
 [[entries]]
 name = "select_delete_pids_spec_duplicate_bag"
 bif = "select_delete"
-description = "select_delete/2 on a duplicate_bag pids table (Tracker pids spec)"
+description = "select_delete/2 on a duplicate_bag pids table (Tracker pids spec) deletes every duplicate of the matched object"
 otp_verification = """
 T = ets:new(pids, [duplicate_bag, public]),
 ets:insert(T, {pidA, topicX, keyX}),
+ets:insert(T, {pidA, topicX, keyX}),
 ets:insert(T, {pidB, topicY, keyY}),
-1 = ets:select_delete(T, [{{pidA, '_', '_'}, [], [true]}]),
-[{pidB, topicY, keyY}] = ets:tab2list(T).
+{2, [{pidB, topicY, keyY}]} =
+    {ets:select_delete(T, [{{pidA, '_', '_'}, [], [true]}]), ets:tab2list(T)}.
 """
-expected_value = "1"
-otp_expr = "(fun() -> T=ets:new(pids,[duplicate_bag,public]), ets:insert(T,{pidA,topicX,keyX}), ets:insert(T,{pidB,topicY,keyY}), ets:select_delete(T,[{{pidA,'_','_'},[],[true]}]) end)()"
+expected_value = "{2,[{pidB,topicY,keyY}]}"
+otp_expr = "(fun() -> T=ets:new(pids,[duplicate_bag,public]), ets:insert(T,{pidA,topicX,keyX}), ets:insert(T,{pidA,topicX,keyX}), ets:insert(T,{pidB,topicY,keyY}), N=ets:select_delete(T,[{{pidA,'_','_'},[],[true]}]), {N, ets:tab2list(T)} end)()"
 
 # ---------------------------------------------------------------------------
 # ets:match_delete/2 -- delete all objects matching a pattern; returns true.
@@ -1135,11 +1152,10 @@ T = ets:new(pids, [duplicate_bag, public]),
 ets:insert(T, {pidA, t1, k1}),
 ets:insert(T, {pidA, t2, k2}),
 ets:insert(T, {pidB, t3, k3}),
-true = ets:match_delete(T, {pidA, '_', '_'}),
-[{pidB, t3, k3}] = ets:tab2list(T).
+{true, [{pidB, t3, k3}]} = {ets:match_delete(T, {pidA, '_', '_'}), ets:tab2list(T)}.
 """
-expected_value = "true"
-otp_expr = "(fun() -> T=ets:new(pids,[duplicate_bag,public]), ets:insert(T,{pidA,t1,k1}), ets:insert(T,{pidA,t2,k2}), ets:insert(T,{pidB,t3,k3}), ets:match_delete(T,{pidA,'_','_'}) end)()"
+expected_value = "{true,[{pidB,t3,k3}]}"
+otp_expr = "(fun() -> T=ets:new(pids,[duplicate_bag,public]), ets:insert(T,{pidA,t1,k1}), ets:insert(T,{pidA,t2,k2}), ets:insert(T,{pidB,t3,k3}), R=ets:match_delete(T,{pidA,'_','_'}), {R, ets:tab2list(T)} end)()"
 
 # ---------------------------------------------------------------------------
 # Guard equality operators: == is ARITHMETIC (number-coercing), =:= is EXACT.
@@ -1650,9 +1666,9 @@ expected_value = "3"
 otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:update_counter(T,42,3,{42,0}) end)()"
 
 [[entries]]
-name = "update_counter_int_overflow_promotes_to_bigint"
+name = "update_counter_past_i64_max_returns_exact_integer"
 bif = "update_counter"
-description = "update_counter/3: i64::MAX + 1 overflows and produces a bigint result"
+description = "update_counter/3: incrementing 2^63 - 1 by 1 returns the exact integer 2^63"
 otp_verification = """
 Max = 9223372036854775807,
 T = ets:new(t, [set, public]),
@@ -1727,13 +1743,13 @@ otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,{1,10}), ets:inser
 [[entries]]
 name = "foldl_empty_table_returns_acc0"
 bif = "foldl"
-description = "foldl/3: empty table returns Acc0 unchanged"
+description = "foldl/3: empty table returns Acc0 without calling the fun"
 otp_verification = """
 T = ets:new(t, [set, public]),
-seed = ets:foldl(fun(_, A) -> A end, seed, T).
+seed = ets:foldl(fun(_, _) -> called end, seed, T).
 """
 expected_value = "seed"
-otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:foldl(fun(_,A) -> A end, seed, T) end)()"
+otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:foldl(fun(_,_) -> called end, seed, T) end)()"
 
 # ---------------------------------------------------------------------------
 # ets:foldr/3 -- right fold over table
