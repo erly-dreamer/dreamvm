@@ -6,7 +6,7 @@
 //! out-of-range index) to locate the fault; the structural variants
 //! (`MalformedFunctionStructure`, `MalformedFunT`,
 //! `MalformedDebugChunk`, `MalformedCompileInfo`) describe the fault
-//! in words instead.
+//! in words instead; `MalformedDebugChunk` adds the payload offset.
 
 use std::fmt;
 
@@ -43,7 +43,8 @@ pub enum DisasmError {
     },
     /// The opcode stream ended in the middle of an operand or a
     /// multi-byte length; `needed` further bytes were expected at
-    /// `offset` (relative to the start of the opcode stream).
+    /// `offset`, relative to the slice the reader started on: the opcode
+    /// stream for `Code`, the whole payload for `DbgB`.
     Truncated {
         /// Byte offset into the opcode stream where the truncated
         /// read started.
@@ -153,9 +154,10 @@ pub enum DisasmError {
         /// The import index referenced.
         index: u64,
     },
-    /// A `bs_put_string` / `bs_match_string` operand named a `StrT`
-    /// slice (`offset..offset+len`) that ran past the end of the
-    /// string table.
+    /// A `bs_put_string` / `bs_match_string` operand or a `bs_create_bin`
+    /// `string` segment named a `StrT` slice (`offset..offset+len`)
+    /// that ran past the end of the string table or whose end is not
+    /// representable as a byte offset.
     StringRangeOutOfRange {
         /// Start offset into `StrT`.
         offset: u64,
@@ -198,6 +200,9 @@ pub enum DisasmError {
     MalformedDebugChunk {
         /// Description of the rejected record or operand.
         what: &'static str,
+        /// Byte offset in the DbgB payload where the rejected record,
+        /// operand or header field starts.
+        offset: usize,
     },
     /// The `Type` chunk was present with a version this decoder does
     /// not understand.
@@ -336,7 +341,9 @@ impl fmt::Display for DisasmError {
             DisasmError::TypeIndexOutOfRange { index } => {
                 write!(f, "type index {index} out of range")
             }
-            DisasmError::MalformedDebugChunk { what } => write!(f, "malformed DbgB chunk: {what}"),
+            DisasmError::MalformedDebugChunk { what, offset } => {
+                write!(f, "malformed DbgB chunk: {what} at offset {offset}")
+            }
             DisasmError::MalformedFunT { what } => write!(f, "malformed FunT chunk: {what}"),
             DisasmError::UnsupportedTypeChunkVersion { version } => {
                 write!(f, "unsupported Type chunk version {version}")

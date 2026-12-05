@@ -5,12 +5,15 @@
 //! This module decodes one operand at a time from a byte cursor; the
 //! instruction layer just asks for `arity` operands in a row.
 //!
-//! The decoder carries the module's atom and literal tables so the
-//! table-only resolutions (`a`-tag atoms, `z=4` literals, `z=0`
-//! floats, fp-registers, alloc-lists, inline lists) complete in this
-//! one pass. The *positional* resolutions that need opcode knowledge
-//! (import / string / lambda indices) stay [`Operand::U`] here and are
-//! upgraded by the per-opcode resolve pass (see `resolve.rs`).
+//! Inline forms (integers, registers, labels, `z=0` floats,
+//! fp-registers, alloc-lists, operand lists) decode directly from the
+//! byte stream. The decoder also carries the module's atom, literal and
+//! type tables, so the table lookups that need no opcode knowledge
+//! (`a`-tag atoms, `z=4` literals, `z=5` type annotations) complete in
+//! this same pass. The *positional* resolutions that need opcode
+//! knowledge (import / string / lambda indices) stay [`Operand::U`]
+//! here and are upgraded by the per-opcode resolve pass (see
+//! `resolve.rs`).
 //!
 //! Tag numbering (`beam_opcodes.hrl`): u=0, i=1, a=2, x=3, y=4, f=5,
 //! h=6, z=7.
@@ -61,11 +64,14 @@ pub enum Operand {
     /// `i` tag: inline signed integer literal that fits [`i64`].
     Integer(i64),
     /// `i` tag: inline signed integer literal whose full-precision value
-    /// exceeds [`i64`]. The compact-term `i` encoding is arbitrary
-    /// precision (`beam_asm:encode/2` emits any integer inline via
-    /// `to_bytes` / `negative_to_bytes`; `beam_disasm:decode_int`
-    /// reconstructs it via `build_arg` / `decode_negative`), so a value
-    /// beyond `i64` is a legitimate operand, not corruption. It is
+    /// exceeds [`i64`]. The compact-term `i` encoding can carry any
+    /// precision (`beam_asm:encode/2` writes it via `to_bytes` /
+    /// `negative_to_bytes`; `beam_disasm:decode_int` reconstructs it via
+    /// `build_arg` / `decode_negative`). The current compiler emits
+    /// integers inline only while their magnitude is below `2^128` and
+    /// moves larger ones to the literal table (`beam_asm:encode_arg/2`),
+    /// so values in `i64..2^128` occur in compiler output, and a value
+    /// beyond that is still a legitimate encoding, not corruption. It is
     /// carried as the canonical [`BigInt`] wire shape (sign + little-
     /// endian base-256 digits) rather than truncated. Values that fit
     /// `i64` always stay [`Operand::Integer`]; this variant only appears
@@ -73,7 +79,8 @@ pub enum Operand {
     /// case and `BigInteger` for the spill.
     BigInteger(BigInt),
     /// `a` tag: atom-table reference, resolved to its [`Atom`].
-    /// `None` is the nil atom (index 0).
+    /// `None` is index 0, which names no atom: the compiler encodes the
+    /// empty list `[]` (nil) this way.
     Atom(Option<Atom>),
     /// `x` tag: X register.
     XReg(u32),
@@ -81,7 +88,8 @@ pub enum Operand {
     YReg(u32),
     /// `f` tag: code label. 0 is the "no fail label" sentinel.
     Label(u32),
-    /// `h` tag: character (Unicode codepoint).
+    /// `h` tag: character operand, carried as the raw unsigned value.
+    /// Not checked to be a Unicode scalar value.
     Char(u32),
     /// `z=0`: IEEE-754 float (legacy; modern code uses `LitT`).
     Float(f64),
@@ -103,7 +111,9 @@ pub enum Operand {
     /// `z=5`: type-annotated register. The annotation is resolved
     /// through the `Type` chunk while retaining the raw table index.
     TypedReg {
-        /// The annotated register (an `x`/`y`/`fr` operand).
+        /// The annotated register as decoded. The compiler emits an
+        /// `x` or `y` register here, and the OTP loader accepts only
+        /// those; this tooling view does not enforce that.
         reg: Box<Operand>,
         /// Raw index into the `Type` chunk.
         type_index: u32,
@@ -196,9 +206,10 @@ pub struct Lambda {
 /// A forward cursor over the opcode byte stream, carrying the tables
 /// the table-only resolutions need.
 ///
-/// Offsets are relative to the start of the opcode stream (byte 20 of
-/// the `Code` chunk), so error offsets point at the operand the way a
-/// reader counting from the first instruction would.
+/// Offsets are relative to the start of the slice the caller passes to
+/// [`Cursor::new`]. For `Code` that is the opcode stream after the
+/// sub-header, so error offsets count from the first instruction; other
+/// callers (such as the `DbgB` validator) pass their own payload slice.
 pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -261,19 +272,16 @@ impl<'a> Cursor<'a> {
         Ok(b)
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], DisasmError> {
-        let end = self.pos.checked_add(n).ok_or(DisasmError::Truncated {
-            offset: self.pos,
-            needed: n,
-        })?;
-        if end > self.bytes.len() {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], DisasmError> {
+        let remaining = self.bytes.len() - self.pos;
+        if n > remaining {
             return Err(DisasmError::Truncated {
                 offset: self.pos,
-                needed: end - self.bytes.len(),
+                needed: n - remaining,
             });
         }
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
+        let slice = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
         Ok(slice)
     }
 
@@ -311,10 +319,11 @@ impl<'a> Cursor<'a> {
         labels: u32,
         types: Option<u32>,
     ) -> Result<DebugOperand<'a>, DisasmError> {
+        let start = self.pos;
         let bad = || DisasmError::MalformedDebugChunk {
             what: "invalid compact debug operand",
+            offset: start,
         };
-        let start = self.pos;
         let byte = self.next_byte()?;
         let tag = byte & 7;
         if tag != 7 {
@@ -446,10 +455,12 @@ impl<'a> Cursor<'a> {
     }
 
     fn decode_debug_u(&mut self, position: &'static str) -> Result<u64, DisasmError> {
+        let start = self.pos;
         let value = self.decode_nested_u(position)?;
         if value > i64::MAX as u64 {
             return Err(DisasmError::MalformedDebugChunk {
                 what: "overflowing unsigned operand",
+                offset: start,
             });
         }
         Ok(value)
@@ -474,8 +485,9 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Resolve an `a`-tag atom index. Index 0 is the nil atom; nonzero
-    /// indexes the 1-based atom table. Mirrors the `{a,0} -> nil` /
+    /// Resolve an `a`-tag atom index. Index 0 names no atom (the empty-list
+    /// sentinel); nonzero indexes the 1-based atom table. Mirrors the
+    /// `{a,0} -> nil` /
     /// `{a,I} -> {atom, lookup(I)}` split in `beam_disasm.erl`.
     fn resolve_atom(&self, index: u64) -> Result<Operand, DisasmError> {
         if index == 0 {
@@ -767,13 +779,13 @@ impl IntValue<'_> {
             IntValue::Wide {
                 bytes,
                 negative: true,
-            } => match Self::be_twos_complement_to_i64(bytes) {
-                Some(value) => Operand::Integer(value),
-                None => {
-                    let magnitude = twos_complement_magnitude_be(bytes);
-                    Operand::BigInteger(be_bytes_to_bigint(Sign::Negative, &magnitude))
+            } => {
+                let bytes = trim_sign_extension(bytes);
+                match Self::be_twos_complement_to_i64(bytes) {
+                    Some(value) => Operand::Integer(value),
+                    None => Operand::BigInteger(negative_be_bytes_to_bigint(bytes)),
                 }
-            },
+            }
         }
     }
 
@@ -795,14 +807,9 @@ impl IntValue<'_> {
         Some(v)
     }
 
-    /// Interpret a negative big-endian two's-complement value as `i64`.
-    ///
-    /// Redundant `0xff` sign-extension bytes are ignored, so wide encodings
-    /// of small negatives stay on the scalar path.
-    fn be_twos_complement_to_i64(mut bytes: &[u8]) -> Option<i64> {
-        while bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0x80 != 0 {
-            bytes = &bytes[1..];
-        }
+    /// Interpret a negative big-endian two's-complement value, already
+    /// trimmed by [`trim_sign_extension`], as `i64`.
+    fn be_twos_complement_to_i64(bytes: &[u8]) -> Option<i64> {
         if bytes.len() > 8 {
             return None;
         }
@@ -827,33 +834,52 @@ fn narrow_u32(value: u64, position: &'static str, offset: usize) -> Result<u32, 
 /// Build the canonical [`BigInt`] wire shape from a big-endian magnitude.
 ///
 /// `erly-etf`'s `BigInt::digits` are little-endian base-256, so the
-/// big-endian wire bytes are reversed; leading-zero (i.e. trailing,
-/// post-reversal) digits are trimmed so the value is canonical.
+/// big-endian wire bytes are reversed after skipping leading zero bytes,
+/// which keeps the value canonical.
 fn be_bytes_to_bigint(sign: Sign, be_magnitude: &[u8]) -> BigInt {
-    let mut digits: Vec<u8> = be_magnitude.iter().rev().copied().collect();
-    while digits.last() == Some(&0) {
-        digits.pop();
-    }
+    let significant = be_magnitude
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(be_magnitude.len());
+    let digits = be_magnitude[significant..].iter().rev().copied().collect();
     BigInt { sign, digits }
 }
 
-/// Magnitude of a negative two's-complement big-endian integer.
-///
-/// Given the declared-width value bytes of a negative `i` operand
-/// (`F > 127`), the absolute value is `2^(8*len) - N`, which equals the
-/// two's-complement negation `(~N) + 1`. Returns the big-endian
-/// magnitude bytes.
-fn twos_complement_magnitude_be(be_bytes: &[u8]) -> Vec<u8> {
-    let mut mag: Vec<u8> = be_bytes.iter().map(|&b| !b).collect();
-    // Add one, propagating carry from the least-significant (last) byte.
-    for byte in mag.iter_mut().rev() {
-        let (next, carry) = byte.overflowing_add(1);
-        *byte = next;
-        if !carry {
-            break;
-        }
+/// Drop redundant leading `0xff` sign-extension bytes from a big-endian
+/// two's-complement value, so wide encodings of small negatives stay on the
+/// scalar path and wider ones never build digits for the padding.
+fn trim_sign_extension(mut bytes: &[u8]) -> &[u8] {
+    while bytes.len() > 1 && bytes[0] == 0xff && bytes[1] & 0x80 != 0 {
+        bytes = &bytes[1..];
     }
-    mag
+    bytes
+}
+
+/// Build the canonical negative [`BigInt`] from the declared-width bytes
+/// of a negative `i` operand (big-endian two's complement).
+///
+/// The absolute value is `2^(8*len) - N`, the two's-complement negation
+/// `(~N) + 1`. It is computed least-significant byte first, straight into
+/// the little-endian digit order; the high digits that come from `0xFF`
+/// sign extension end up zero and are trimmed.
+fn negative_be_bytes_to_bigint(be_bytes: &[u8]) -> BigInt {
+    let mut carry = true;
+    let mut digits: Vec<u8> = be_bytes
+        .iter()
+        .rev()
+        .map(|&byte| {
+            let (digit, overflow) = (!byte).overflowing_add(u8::from(carry));
+            carry = overflow;
+            digit
+        })
+        .collect();
+    while digits.last() == Some(&0) {
+        digits.pop();
+    }
+    BigInt {
+        sign: Sign::Negative,
+        digits,
+    }
 }
 
 #[cfg(test)]
@@ -890,9 +916,16 @@ mod tests {
         }
     }
 
+    /// Decode exactly one operand that spans all of `bytes`.
     fn decode_one(bytes: &[u8]) -> Operand {
         let mut c = cursor(bytes, &[], &[]);
-        c.decode_operand().expect("operand should decode")
+        let operand = c.decode_operand().expect("operand should decode");
+        assert!(
+            c.is_empty(),
+            "operand left {} trailing byte(s)",
+            bytes.len() - c.pos
+        );
+        operand
     }
 
     // Build a tag byte for a 4-bit value: NNNN:0:TTT.
@@ -920,10 +953,10 @@ mod tests {
 
     #[test]
     fn eleven_bit_u_value_is_two_bytes() {
-        // u=0, value 1000 = beam_asm:encode(1,1000) shape [105,232]
-        // but for tag u: first byte NNN:01:000 with next byte.
-        // 1000 = 0b011_1110_1000. High 3 bits (0b011) go into bits 5-7,
-        // low 8 bits (0xE8) into the next byte.
+        // u=0, value 1000 in the 11-bit form NNN:01:000, B1 (bytes
+        // [0x68, 0xE8]). 1000 = 0b011_1110_1000: the high 3 bits (0b011)
+        // go into bits 5-7 of the first byte, the low 8 bits (0xE8) into
+        // the next byte.
         let b0 = ((0b011u8) << 5) | 0b0_1000; // NNN=011, 01, TTT=000
         let b1 = 0xE8;
         assert_eq!(decode_one(&[b0, b1]), Operand::U(1000));
@@ -1032,10 +1065,11 @@ mod tests {
 
     #[test]
     fn negative_inline_integer_beyond_i64_is_bigint() {
-        // i=1, n=7, 9 value bytes, all 0xFF except a leading 0x80 sign
-        // byte: two's complement of a value whose magnitude is 2^71 (well
-        // beyond i64). High bit set => negative. Expect a negative
-        // BigInt carrying the magnitude, not a typed error.
+        // i=1, n=7, 9 value bytes: a leading 0x80 sign byte followed by
+        // eight 0x00 bytes, the two's complement of a value whose
+        // magnitude is 2^71 (well beyond i64). High bit set => negative.
+        // Expect a negative BigInt carrying the magnitude, not a typed
+        // error.
         //
         // Bytes 0x80,0x00*8 as a 9-byte two's-complement integer:
         // magnitude = 2^72 - 0x80<<64 = 2^72 - 2^71 = 2^71.
@@ -1055,8 +1089,8 @@ mod tests {
     }
 
     #[test]
-    fn atom_index_zero_is_nil() {
-        // a=2, value 0 => nil atom.
+    fn atom_index_zero_is_empty_list_sentinel() {
+        // a=2, value 0 => index 0, which names no atom.
         assert_eq!(decode_one(&[tag4(2, 0)]), Operand::Atom(None));
     }
 
@@ -1205,10 +1239,33 @@ mod tests {
         else {
             panic!("typed register")
         };
+        use crate::disasm::types::BeamTypeKind::*;
         assert_eq!(*reg, Operand::XReg(0));
         assert_eq!(type_index, 15);
-        assert_eq!(typ.kinds.len(), 13);
-        assert!(typ.numeric_range.is_none());
+        // The fallback is the unconstrained `any` type: every kind once,
+        // no numeric range, and the tooling unit of a multi-kind type.
+        assert_eq!(
+            typ,
+            BeamType {
+                kinds: vec![
+                    Atom,
+                    Bitstring,
+                    Cons,
+                    Float,
+                    Fun,
+                    Integer,
+                    Map,
+                    Nil,
+                    Pid,
+                    Port,
+                    Reference,
+                    Tuple,
+                    NativeRecord,
+                ],
+                numeric_range: None,
+                bitstring_unit: Some(1),
+            }
+        );
         let mut checked = Cursor::new(&bytes, &[], &[], TypeTable::Checked(&[]));
         assert!(matches!(
             checked.decode_operand(),
@@ -1249,7 +1306,43 @@ mod tests {
         let mut c = cursor(&bytes, &[], &[]);
         assert!(matches!(
             c.decode_operand(),
-            Err(DisasmError::Truncated { .. })
+            Err(DisasmError::Truncated {
+                offset: 1,
+                needed: 1
+            })
+        ));
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn truncated_huge_declared_width_reports_missing_bytes() {
+        // u=0, n=7 with a nested length of `usize::MAX - 9`, so the value
+        // claims `usize::MAX` bytes: its end offset is not representable.
+        // Two bytes remain after the length, so the shortfall is still
+        // reported in missing bytes, as for any other truncation.
+        let mut bytes = vec![0b111_11_000, 0b110_11_000];
+        bytes.extend_from_slice(&(usize::MAX as u64 - 9).to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        let mut c = cursor(&bytes, &[], &[]);
+        let needed = usize::MAX - 2;
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::Truncated { offset: 10, needed: n }) if n == needed
+        ));
+    }
+
+    #[test]
+    fn truncated_fixed_width_read_reports_missing_bytes() {
+        // z=0 float promises 8 bytes; only 3 follow the tag byte, so
+        // the read starting at offset 1 is 5 bytes short.
+        let bytes = [0b0000_0_111, 0, 0, 0];
+        let mut c = cursor(&bytes, &[], &[]);
+        assert!(matches!(
+            c.decode_operand(),
+            Err(DisasmError::Truncated {
+                offset: 1,
+                needed: 5
+            })
         ));
     }
 

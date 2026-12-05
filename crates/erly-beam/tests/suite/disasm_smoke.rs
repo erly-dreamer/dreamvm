@@ -561,6 +561,16 @@ fn executable_debug_records_preserve_unknown_entries_and_validate_known_roles() 
         Err(erly_beam::disasm::DisasmError::MalformedDebugChunk { .. })
     ));
     // A literal index must exist even in an otherwise ignored record.
-    let invalid = payload(&[4, 0x30, 0x17, 0x20, 0x47, 0xF8, 0xFF, 0x10]);
-    assert!(executable_structure(&with_debug(&invalid)).is_err());
+    let invalid = payload(&[4, 0x30, 0x17, 0x20, 0x47, 0x08, 0xFF, 0x10]);
+    // The error reports the literal operand's start in the DbgB payload:
+    // 12 header bytes, 3 frame bytes, then call opcode, kind, list marker
+    // and count.
+    let error = executable_structure(&with_debug(&invalid)).expect_err("literal index 255");
+    assert!(
+        matches!(
+            error,
+            erly_beam::disasm::DisasmError::MalformedDebugChunk { offset: 19, .. }
+        ),
+        "got: {error}"
+    );
 }

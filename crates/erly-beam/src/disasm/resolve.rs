@@ -1,9 +1,10 @@
 //! The resolve pass: positional operand upgrades that need opcode
 //! knowledge, plus `FunT` decode and `line` location attachment.
 //!
-//! The table-only resolutions (atoms, literals, floats, fp-registers,
-//! alloc-lists, lists) already happened in the operand decoder. What
-//! remains needs to know *which operand position* of *which opcode*
+//! The operand decoder already decoded the inline forms (floats,
+//! fp-registers, alloc-lists, lists) and resolved the opcode-independent
+//! table lookups (atoms, literals, type annotations). What remains needs
+//! to know *which operand position* of *which opcode*
 //! carries an import / string / lambda index. Those positions follow
 //! `beam_disasm.erl`'s `resolve_inst` clauses.
 

@@ -93,8 +93,8 @@ fn validate_lambdas(bytes: &[u8], atoms: usize, labels: u32) -> Result<(), Disas
     Ok(())
 }
 
-fn debug_error(what: &'static str) -> DisasmError {
-    DisasmError::MalformedDebugChunk { what }
+fn debug_error(what: &'static str, offset: usize) -> DisasmError {
+    DisasmError::MalformedDebugChunk { what, offset }
 }
 
 fn validate_debug(
@@ -105,30 +105,32 @@ fn validate_debug(
     bytes: &[u8],
 ) -> Result<(), DisasmError> {
     if bytes.len() < 4 {
-        return Err(debug_error("missing version"));
+        return Err(debug_error("missing version", 0));
     }
     if word(bytes, 0) != 1 {
         return Ok(());
     }
     if bytes.len() < 12 {
-        return Err(debug_error("missing record counts"));
+        return Err(debug_error("missing record counts", 4));
     }
     let mut frames = word(bytes, 4);
     let mut terms = word(bytes, 8);
     if frames > i32::MAX as u32 || terms > i32::MAX as u32 {
-        return Err(debug_error("negative record count"));
+        return Err(debug_error("negative record count", 4));
     }
-    let mut cursor = Cursor::new(&bytes[12..], beam.atoms(), literals, TypeTable::Any);
+    let mut cursor = Cursor::new(bytes, beam.atoms(), literals, TypeTable::Any);
+    cursor.take(12)?;
     let mut last = i32::MAX as u64;
     while frames > 0 || terms > 0 {
-        if cursor.read_opcode()?.0 != 4 {
-            return Err(debug_error("record is not call/2"));
+        let (opcode, at) = cursor.read_opcode()?;
+        if opcode != 4 {
+            return Err(debug_error("record is not call/2", at));
         }
         let DebugOperand::U(kind) = cursor.decode_debug_operand(labels, types)? else {
-            return Err(debug_error("invalid record kind"));
+            return Err(debug_error("invalid record kind", at));
         };
         if kind > i32::MAX as u64 {
-            return Err(debug_error("record kind exceeds signed word"));
+            return Err(debug_error("record kind exceeds signed word", at));
         }
         let value = cursor.decode_debug_operand(labels, types)?;
         if kind == 0 {
@@ -138,54 +140,54 @@ fn validate_debug(
             let value = if let DebugOperand::List(count) = value {
                 let mut remaining = count;
                 while remaining > 0 {
-                    read_debug_argument(&mut cursor, &mut remaining, labels, types)?;
+                    read_debug_argument(&mut cursor, &mut remaining, labels, types, at)?;
                 }
                 DebugOperand::U(count)
             } else {
                 value
             };
             if frames == 0 {
-                return Err(debug_error("excess frame record"));
+                return Err(debug_error("excess frame record", at));
             }
             match value {
                 DebugOperand::U(size) if size <= i32::MAX as u64 => {}
                 DebugOperand::Atom(None) => {}
                 DebugOperand::Atom(Some(atom)) if atom.as_str() == "entry" => {}
-                _ => return Err(debug_error("invalid frame size")),
+                _ => return Err(debug_error("invalid frame size", at)),
             }
             frames -= 1;
             last = 0;
             continue;
         }
         if kind < last {
-            return Err(debug_error("record kinds out of order"));
+            return Err(debug_error("record kinds out of order", at));
         }
         last = kind;
         let (count, expanded) = match value {
             DebugOperand::List(count) => (count, true),
             DebugOperand::U(count) => (count, false),
-            _ => return Err(debug_error("invalid record argument count")),
+            _ => return Err(debug_error("invalid record argument count", at)),
         };
         if count > u64::from(terms) {
-            return Err(debug_error("record exceeds term count"));
+            return Err(debug_error("record exceeds term count", at));
         }
         // A plain count has no encoded trailing operands in a call/2. It is
         // useful only for zero terms; nonempty records use the list extension.
         if count > 0 && !expanded {
-            return Err(debug_error("missing record operands"));
+            return Err(debug_error("missing record operands", at));
         }
         terms -= count as u32;
         if kind == 1 && count % 2 != 0 {
-            return Err(debug_error("unpaired variable mapping"));
+            return Err(debug_error("unpaired variable mapping", at));
         }
         let mut expected = 0_u64;
         let mut remaining = count;
         let mut index = 0;
         while remaining > 0 {
-            let operand = read_debug_argument(&mut cursor, &mut remaining, labels, types)?;
+            let operand = read_debug_argument(&mut cursor, &mut remaining, labels, types, at)?;
             if index < count {
                 match kind {
-                    1 => validate_variable(operand, index % 2 == 0)?,
+                    1 => validate_variable(operand, index % 2 == 0, at)?,
                     2 => match operand {
                         DebugOperand::U(arity) if expected == 0 && arity <= 511 => {
                             expected = if arity > 255 { 1 } else { 2 };
@@ -194,7 +196,7 @@ fn validate_debug(
                         DebugOperand::Literal { binary: true } => {
                             expected = expected.saturating_sub(1)
                         }
-                        _ => return Err(debug_error("invalid call record")),
+                        _ => return Err(debug_error("invalid call record", at)),
                     },
                     _ => {}
                 }
@@ -202,7 +204,7 @@ fn validate_debug(
             index += 1;
         }
         if kind == 2 && expected != 0 {
-            return Err(debug_error("incomplete call record"));
+            return Err(debug_error("incomplete call record", at));
         }
     }
     // Like ERTS, consumed declared records do not require chunk exhaustion.
@@ -216,12 +218,13 @@ fn read_debug_argument<'a>(
     remaining: &mut u64,
     labels: u32,
     types: Option<u32>,
+    at: usize,
 ) -> Result<DebugOperand<'a>, DisasmError> {
     let operand = cursor.decode_debug_operand(labels, types)?;
     *remaining -= 1;
     if let DebugOperand::List(extra) = operand {
         if *remaining != 0 {
-            return Err(debug_error("nonfinal operand list"));
+            return Err(debug_error("nonfinal operand list", at));
         }
         *remaining = extra;
         Ok(DebugOperand::U(extra))
@@ -230,7 +233,7 @@ fn read_debug_argument<'a>(
     }
 }
 
-fn validate_variable(operand: DebugOperand<'_>, name: bool) -> Result<(), DisasmError> {
+fn validate_variable(operand: DebugOperand<'_>, name: bool, at: usize) -> Result<(), DisasmError> {
     let valid = if name {
         matches!(
             operand,
@@ -248,6 +251,6 @@ fn validate_variable(operand: DebugOperand<'_>, name: bool) -> Result<(), Disasm
     if valid {
         Ok(())
     } else {
-        Err(debug_error("invalid variable mapping"))
+        Err(debug_error("invalid variable mapping", at))
     }
 }
