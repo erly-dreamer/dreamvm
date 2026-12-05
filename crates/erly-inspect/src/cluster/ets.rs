@@ -4,7 +4,7 @@
 //! - `ets:all/0` (list all ETS tables)
 //! - `ets:info/1` (full info proplist for a table)
 //! - `erly_companion:ets_first_keys/2` (first N keys from a table;
-//!   requires the companion module to be loaded on the peer)
+//!   requires the companion module to be available on the peer)
 //!
 //! Note: `ets:info/2` takes a single key. To avoid N round trips for N keys,
 //! this submodule calls `ets:info/1` (returns the full proplist) and
@@ -630,10 +630,13 @@ fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
 ///
 /// # Companion requirement
 ///
-/// The `erly_companion` module must be loaded on the peer node before
-/// calling this verb. The [`Session::ets_first_keys`](crate::cluster::Session::ets_first_keys) ergonomics layer
-/// performs a `code:which/1` probe before issuing the call and surfaces
-/// [`ClusterError::CompanionRequired`] when the module is absent.
+/// The call invokes the `erly_companion:ets_first_keys/2` export on the
+/// peer, so that module must be available there; on a peer without it the
+/// remote call fails with `{badrpc, {'EXIT', {undef, ...}}}`. The
+/// [`Session::ets_first_keys`](crate::cluster::Session::ets_first_keys)
+/// ergonomics layer probes with `code:which/1` first and surfaces
+/// [`ClusterError::CompanionRequired`] when the peer's code server replies
+/// `non_existing`.
 ///
 /// Reference: the `erly_companion:ets_first_keys/2` function provided by
 /// the `erly-beam` companion module.

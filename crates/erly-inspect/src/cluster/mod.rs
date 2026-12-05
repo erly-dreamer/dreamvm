@@ -71,8 +71,8 @@
 //!   replies over a TCP connection without managing the adapter
 //!   yourself.
 //! - `erly_inspect::cluster::tokio` - async tokio sibling.
-//! - `erly-dist` - the sans-io RPC state machine this crate builds on.
-//! - `erly-dist` - the distribution protocol codec and the
+//! - `erly_dist::rpc` - the sans-io RPC state machine this crate builds on.
+//! - `erly_dist` - the distribution protocol codec and the
 //!   [`Adapter`] trait.
 //!
 //! ## Runtime stance and limitations
@@ -134,9 +134,9 @@ pub use erly_symbols::{Atom, NodeName, NodeNameError, Pid, Port, Ref};
 ///
 /// The inner function is `Box<dyn FnOnce(Term) -> ...>` so each verb can
 /// capture per-call state (e.g. the requested key list for proplist parsing)
-/// without a per-verb concrete type explosion.
-/// `Box<dyn FnOnce>` is appropriate at this perf budget: the crate's own
-/// work is microseconds, dwarfed by the RPC round trip.
+/// without a per-verb concrete type explosion. One boxed closure per verb
+/// call (constructed once, consumed once, off any hot loop) keeps that
+/// flexibility without a measured cost to justify erasing it.
 pub struct ReplyParser<T> {
     parse_fn: Box<dyn FnOnce(erly_etf::Term) -> Result<T, ReplyParseError> + Send + Sync + 'static>,
 }
@@ -397,6 +397,13 @@ impl<'a, A: Adapter> Session<'a, A> {
     }
 
     /// Call `erlang:is_process_alive/1` for `pid`.
+    ///
+    /// The call runs on the peer, so `pid` must identify a process on the
+    /// peer node: a pid from another node fails as a remote error (OTP's
+    /// `{badrpc, {'EXIT', {badarg, _}}}` envelope, mapped to
+    /// [`SessionError::BadRpc`]), and a pid from a previous incarnation of
+    /// the peer reports `false`. The result never describes a process on
+    /// the caller's own node.
     pub fn is_alive(
         &mut self,
         pid: erly_symbols::Pid,
@@ -685,7 +692,10 @@ impl<'a, A: Adapter> Session<'a, A> {
 
     /// Call `code:all_loaded/0`.
     ///
-    /// Returns a list of all loaded modules with their source locations.
+    /// Returns a list of all loaded modules with the location of each
+    /// module's loaded object code: a file path, `preloaded`, or
+    /// `cover_compiled` (OTP's `loaded_filename()`), not the module's
+    /// source-tree location.
     pub fn code_all_loaded(
         &mut self,
         timeout: Duration,
@@ -728,10 +738,13 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Call `erly_companion:ets_first_keys/2` to retrieve up to `max` keys
     /// from `table` in traversal order.
     ///
-    /// Requires the `erly_companion` module to be loaded on the peer node
-    /// (e.g. via `erly_inspect::anchor`). Probes with `code:which(erly_companion)`
-    /// first; surfaces [`ClusterError::CompanionRequired`] when the module
-    /// is absent.
+    /// Requires the `erly_companion` module to be resolvable on the peer
+    /// (e.g. loaded via `erly_inspect::anchor`). Probes with
+    /// `code:which(erly_companion)` first: a peer resolves a module that is
+    /// loaded *or* merely present on its code path, so a passing probe
+    /// establishes discoverability, not the loaded module's version or
+    /// exported surface. Surfaces [`ClusterError::CompanionRequired`] when
+    /// the peer's code server replies `non_existing`.
     ///
     /// Keys are returned as raw `Term` values because ETS keys are arbitrary
     /// Erlang terms. The traversal never accumulates OTP's `$end_of_table`
@@ -840,11 +853,15 @@ impl<'a, A: Adapter> Session<'a, A> {
     // Private helpers
     // -------------------------------------------------------------------
 
-    /// Probe that a companion module is loaded on the peer node.
+    /// Probe that the peer can resolve a companion module.
     ///
-    /// Issues `code:which(module)` and returns `Ok(())` when the peer has the
-    /// module loaded. Returns `Err(SessionError::Cluster(CompanionRequired))`
-    /// when `code:which` replies `non_existing`.
+    /// Issues `code:which(module)` and returns `Ok(())` when the peer can
+    /// resolve the module: loaded, or found on its code path (`code:which/1`
+    /// searches the code path when the module is not loaded,
+    /// `lib/kernel/src/code.erl::which/1`). Returns
+    /// `Err(SessionError::Cluster(CompanionRequired))` when `code:which`
+    /// replies `non_existing`. A passing probe does not by itself
+    /// establish the loaded module's version or exported surface.
     ///
     /// Takes an absolute `deadline` rather than a `Duration` so callers
     /// composing a probe with a follow-up call (e.g. `ets_first_keys`) can

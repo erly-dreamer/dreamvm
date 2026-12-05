@@ -291,6 +291,15 @@ fn parse_whereis(t: Term) -> Result<Option<WhereisTarget>, ReplyParseError> {
 }
 
 /// Build a request for `erlang:is_process_alive/1`.
+///
+/// The call executes on the peer, so `pid` must identify a process on the
+/// peer node (the BIF's documented contract: "`Pid` must refer to a process
+/// at the local node", `erts/preloaded/src/erlang.erl`). A pid belonging to
+/// any other node makes the remote call fail: OTP surfaces the
+/// `{badrpc, {'EXIT', {badarg, _}}}` envelope, which this parser maps to
+/// [`ReplyParseError::BadRpc`], and a pid from a previous incarnation of
+/// the peer reports `false`. Neither outcome describes a process on the
+/// caller's own node.
 pub fn is_alive(
     rpc: &mut Rpc,
     pid: Pid,

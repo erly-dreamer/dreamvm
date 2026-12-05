@@ -1,8 +1,14 @@
 //! Low-level ETF `Term` destructuring helpers shared across submodules.
 //!
-//! Every function here takes a `&Term` reference and either extracts the
-//! requested inner value or returns `ReplyParseError`. Functions are
-//! intentionally small and single-purpose so submodule parsers stay readable.
+//! Two contracts live here. The primitive extractors take a `&Term`
+//! reference and either extract the requested inner value or return
+//! `ReplyParseError`. The `{badrpc, Reason}` envelope helpers
+//! (`is_badrpc`, `take_badrpc_reason`, `badrpc_error`) instead classify a
+//! well-formed reply and return `Option`, leaving the caller free to treat
+//! a badrpc as a distinct outcome rather than a decode failure;
+//! `take_badrpc_reason` consumes the reason out of an owned `&mut Term`.
+//! Functions are intentionally small and single-purpose so submodule
+//! parsers stay readable.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};

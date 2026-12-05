@@ -179,6 +179,11 @@ where
     }
 
     /// Call `erlang:is_process_alive/1` for `pid`.
+    ///
+    /// The call runs on the connected peer, so `pid` must identify a process
+    /// on that peer: a pid from another node fails as a remote error (the
+    /// `{badrpc, {'EXIT', {badarg, _}}}` envelope), and a pid from a
+    /// previous incarnation of the peer reports `false`.
     pub fn is_alive(&mut self, pid: Pid) -> Result<bool, ClusterClientError> {
         let mut session = Session::new(&mut self.rpc, &mut self.adapter);
         session
@@ -350,11 +355,16 @@ where
     /// Call `erly_companion:ets_first_keys/2` to retrieve up to `max` keys
     /// from `table` in traversal order.
     ///
-    /// Requires the `erly_companion` module to be loaded on the peer node
-    /// (e.g. via `erly_inspect::anchor`). Probes with `code:which(erly_companion)`
-    /// first; surfaces `Cluster { source:
-    /// SessionError::Cluster(CompanionRequired), .. }`
-    /// when the module is absent.
+    /// Requires the `erly_companion` module to be resolvable on the peer
+    /// (e.g. loaded via `erly_inspect::anchor`). Probes with
+    /// `code:which(erly_companion)` first: a peer resolves a module that is
+    /// loaded *or* merely present on its code path, so a passing probe
+    /// establishes discoverability, not the loaded module's version or
+    /// exported surface. Surfaces `Cluster { source:
+    /// SessionError::Cluster(CompanionRequired), .. }` when the peer's
+    /// code server replies `non_existing`. See
+    /// [`Session::ets_first_keys`](crate::cluster::Session::ets_first_keys)
+    /// for the full contract.
     pub fn ets_first_keys(
         &mut self,
         table: ets::EtsTableId,
