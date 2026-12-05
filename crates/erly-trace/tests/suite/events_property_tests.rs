@@ -1,5 +1,9 @@
-//! Property tests: `frames` + `parse_event` are total -- they never panic on
-//! any input. All error cases surface as `Err(TraceError)`.
+//! Sampled property tests for the event readers. The invariant under
+//! test is totality: `frames`, `events`, and `parse_event` must never
+//! panic, and every failure must surface as `Err(TraceError)`. The
+//! generators sample bounded inputs, so each run is evidence for the
+//! sampled cases, not exhaustive proof of the invariant; the fixture
+//! and unit tests pin the accepted shapes on constructed inputs.
 
 use erly_etf::decode_with_prefix;
 use erly_trace::events::{Frame, events, frames, parse_event};

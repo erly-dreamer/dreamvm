@@ -1,7 +1,9 @@
 //! Differential oracle test for erly-trace's event reader.
 //!
 //! Loads the committed oracle file and asserts that our parser's
-//! output matches the OTP-extracted fields for each fixture.
+//! summary output matches the OTP-extracted values recorded for each
+//! fixture: frame count, total dropped messages, timestamp presence,
+//! and the set of decoded event tags.
 //!
 //! Per ADR 0008: the oracle is committed and tests run against it; OTP is
 //! only needed to re-capture the oracle when a fixture workload changes.
@@ -12,7 +14,6 @@
 //! frames the decoder must reject, pin the OTP-established skip count
 //! per fixture instead of defaulting to success.
 
-use erly_trace::events::TraceError;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -71,9 +72,9 @@ fn check_entry(entry: &OracleEntry) {
     let mut decoded_count = 0u64;
     // Every committed fixture frame decodes and projects successfully
     // (see the module comment); the count below must stay 0. A frame
-    // that fails ETF decode or typed projection here is a regression:
-    // the tag set, drop sum, and timestamp bit cannot detect a frame
-    // that silently stops projecting.
+    // that fails ETF decode here is a regression: the tag set, drop
+    // sum, and timestamp bit cannot detect a frame that silently stops
+    // projecting. A typed-projection failure panics in the match below.
     let mut skipped_count = 0u64;
     // Accumulates the *sum* of dropped-message counts across all drop sources:
     // Op==1 frames carry a count N in the header, and in-band {drop, N} terms
@@ -101,12 +102,11 @@ fn check_entry(entry: &OracleEntry) {
                         continue;
                     }
                 };
+                // `parse_event` takes an already-decoded `Term`, so its
+                // only failure mode here is typed projection; the ETF
+                // decode boundary is the `decode_with_prefix` call above.
                 let ev = match erly_trace::events::parse_event(term) {
                     Ok(e) => e,
-                    Err(TraceError::Etf(_)) => {
-                        skipped_count += 1;
-                        continue;
-                    }
                     Err(e) => panic!("parse_event error in {}: {e}", entry.fixture),
                 };
                 decoded_count += 1;

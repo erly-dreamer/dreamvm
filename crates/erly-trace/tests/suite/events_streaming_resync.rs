@@ -1,15 +1,21 @@
 //! Tests for the streaming resync iterator (`iter_frames` / `event_stream`).
 //!
 //! The resync path is not differentially testable against OTP (OTP's reader
-//! halts on framing error); all fixtures here are constructed inputs.
+//! halts on framing error). The framing controls use constructed inputs; the
+//! clean-fixture control additionally runs the committed `basic-procs.trc`
+//! capture through the recovering event iterator.
 //!
-//! Four shapes exercised:
+//! Shapes exercised:
 //! 1. Truncated frame at end of input.
 //! 2. Corrupt-middle (junk bytes between two valid frames).
-//! 3. All-zeros region with no valid Op bytes.
+//! 3. Unknown op byte with no resync candidate.
 //! 4. A clean file yields no Corruption markers.
+//! 5. Unknown op byte followed by a valid drop frame (resync).
+//! 6. Truncated body followed by a valid drop frame (resync).
 
-use erly_trace::events::{Frame, StreamItem, TraceError, event_stream, iter_frames};
+use erly_trace::events::{
+    Frame, StreamItem, TermDescription, TraceError, TraceEvent, event_stream, iter_frames,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers: build minimal valid frames
@@ -59,12 +65,8 @@ fn iter_frames_truncated_at_end_yields_error() {
 
     let items: Vec<_> = iter_frames(&data).collect();
 
-    // We expect two Event(Drop) items, then either Error or Corruption.
-    assert!(
-        items.len() >= 2,
-        "expected at least 2 items, got {}",
-        items.len()
-    );
+    // Exactly two Event(Drop) items, then the terminal framing error.
+    assert_eq!(items.len(), 3, "expected exactly 3 items, got {items:?}");
     assert!(matches!(
         items[0],
         StreamItem::Event(Frame::Drop { dropped: 1 })
@@ -74,14 +76,15 @@ fn iter_frames_truncated_at_end_yields_error() {
         StreamItem::Event(Frame::Drop { dropped: 2 })
     ));
 
-    // The last item must be an Error (truncated header, no resync candidate).
+    // The last item is the truncated-header error with the 3 leftover
+    // bytes as `remaining`; no resync candidate exists behind it.
     let last = items.last().unwrap();
     assert!(
         matches!(
             last,
-            StreamItem::Error(TraceError::TruncatedFrameHeader { .. })
+            StreamItem::Error(TraceError::TruncatedFrameHeader { remaining: 3 })
         ),
-        "expected Error(TruncatedFrameHeader), got {last:?}"
+        "expected Error(TruncatedFrameHeader {{ remaining: 3 }}), got {last:?}"
     );
 }
 
@@ -94,22 +97,31 @@ fn event_stream_truncated_at_end_yields_error() {
 
     let items: Vec<_> = event_stream(&data).collect();
 
-    // The term frame decodes to StreamItem::Error(Etf | UnknownTraceShape)
-    // because the ETF body is a bare atom, not a tuple. The iterator then hits
-    // the truncated header.
-    let error_count = items
-        .iter()
-        .filter(|i| matches!(i, StreamItem::Error(_)))
-        .count();
-    assert!(error_count >= 1, "expected at least one Error item");
-
-    // No Corruption items expected: there is no valid frame after the truncated header.
-    for item in &items {
-        assert!(
-            !matches!(item, StreamItem::Corruption { .. }),
-            "unexpected Corruption in truncated-at-end stream: {item:?}"
-        );
-    }
+    // The term frame decodes as ETF (a bare atom is valid ETF), so the
+    // first item is the typed projection rejecting the non-tuple shape:
+    // Error(UnknownTraceShape). The iterator then hits the truncated
+    // header, which is terminal (no resync candidate): a second
+    // Error(TruncatedFrameHeader). No Corruption items exist because
+    // there is no valid frame after the truncated header.
+    assert_eq!(items.len(), 2, "expected exactly 2 items: {items:?}");
+    assert!(
+        matches!(
+            &items[0],
+            StreamItem::Error(TraceError::UnknownTraceShape {
+                term: TermDescription::Atom(a),
+            }) if a == "ok"
+        ),
+        "expected Error(UnknownTraceShape(atom `ok`)), got {:#?}",
+        items[0]
+    );
+    assert!(
+        matches!(
+            &items[1],
+            StreamItem::Error(TraceError::TruncatedFrameHeader { remaining: 2 })
+        ),
+        "expected Error(TruncatedFrameHeader {{ remaining: 2 }}), got {:#?}",
+        items[1]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -123,19 +135,16 @@ fn iter_frames_corrupt_middle_yields_corruption_then_resumes() {
     // After the junk the resync scanner should find Drop(99).
 
     let mut data = drop_frame(1);
-    // 8 bytes of junk that cannot be mistaken for a valid frame header.
-    // 0x02 is not a valid op byte.  Size 0x02020202 = 33686018 > 16 MiB so
-    // even if 0x01 appeared in the right spot it would fail the size check.
+    // 8 bytes of junk. The recovery scanner's candidate test starts
+    // with the op byte (0x00 or 0x01); none of these bytes is either,
+    // so no offset inside the junk can become a candidate and the
+    // scanner walks to the Drop(99) header behind it.
     data.extend_from_slice(&[0xFF, 0x02, 0x02, 0x02, 0x02, 0xFF, 0xFF, 0xFF]);
     data.extend(drop_frame(99));
 
     let items: Vec<_> = iter_frames(&data).collect();
 
-    assert!(
-        items.len() >= 3,
-        "expected at least 3 items, got {}: {items:?}",
-        items.len()
-    );
+    assert_eq!(items.len(), 3, "expected exactly 3 items: {items:?}");
 
     // First item: Drop(1).
     assert!(
@@ -144,29 +153,28 @@ fn iter_frames_corrupt_middle_yields_corruption_then_resumes() {
         items[0]
     );
 
-    // Find the Corruption item.
-    let corruption_idx = items
-        .iter()
-        .position(|i| matches!(i, StreamItem::Corruption { .. }))
-        .expect("expected a Corruption item");
-    assert_eq!(corruption_idx, 1, "Corruption should be the second item");
-
-    // The Corruption item should have non-zero bytes_skipped (we skipped junk).
-    match &items[corruption_idx] {
-        StreamItem::Corruption { bytes_skipped, .. } => {
-            assert!(*bytes_skipped > 0, "expected non-zero bytes_skipped");
+    // Second item: the Corruption marker. The main scanner failed on
+    // the 0xFF op byte; the resync walked the 8 junk bytes to reach
+    // the Drop(99) header.
+    match &items[1] {
+        StreamItem::Corruption {
+            bytes_skipped,
+            cause,
+        } => {
+            assert_eq!(*bytes_skipped, 8, "expected the 8 junk bytes skipped");
+            assert!(
+                matches!(cause, TraceError::UnknownFrameOp { op: 0xFF }),
+                "expected cause UnknownFrameOp {{ op: 0xFF }}, got {cause:?}"
+            );
         }
         other => panic!("expected Corruption, got {other:?}"),
     }
 
-    // After Corruption: Drop(99) should resume.
-    let after_corruption = &items[corruption_idx + 1..];
-    let drop99 = after_corruption
-        .iter()
-        .any(|i| matches!(i, StreamItem::Event(Frame::Drop { dropped: 99 })));
+    // Third item: Drop(99) resumed.
     assert!(
-        drop99,
-        "expected Drop(99) to resume after Corruption; remaining: {after_corruption:?}"
+        matches!(items[2], StreamItem::Event(Frame::Drop { dropped: 99 })),
+        "items[2]: {:#?}",
+        items[2]
     );
 }
 
@@ -178,14 +186,14 @@ fn iter_frames_corrupt_middle_yields_corruption_then_resumes() {
 fn iter_frames_no_resync_candidate_yields_error() {
     // Construct a scenario where the resync scanner finds no valid candidate.
     //
-    // Layout: [0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00]
-    //          ^^^^  ^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    //          bad   these look like     4 body bytes, none start 0x83
-    //          op    Op=0/size=4 frame   so ETF probe fails
-    //
-    // When the scanner hits the unknown op byte (0x02), it sets scan_start=0.
-    // At p=1: Op=0x00, size=4, body_end = 1+5+4 = 10 > len(9): body-fits fails.
-    // No valid candidate before end-of-input: yields Error, not Corruption.
+    // The unknown op byte (0x02) sets scan_start=0. The scan probes
+    // every offset inside the nine bytes and accepts nothing: each
+    // candidate header declares a body longer than what is left after
+    // its own five bytes (offset 1 declares a 0x0400-byte body against
+    // the three trailing bytes; the later shifted offsets declare
+    // larger bodies, and the last one declares none), so no offset
+    // survives the extent and version checks. No valid candidate
+    // before end-of-input: yields Error, not Corruption.
     let data: Vec<u8> = vec![0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00];
 
     let items: Vec<_> = iter_frames(&data).collect();
@@ -215,12 +223,6 @@ fn iter_frames_valid_input_no_corruption() {
     let items: Vec<_> = iter_frames(&data).collect();
 
     assert_eq!(items.len(), 3, "expected exactly 3 items: {items:?}");
-    for item in &items {
-        assert!(
-            matches!(item, StreamItem::Event(_)),
-            "unexpected non-Event item in clean stream: {item:?}"
-        );
-    }
 
     // Spot-check the dropped counts.
     assert!(matches!(
@@ -239,46 +241,60 @@ fn iter_frames_valid_input_no_corruption() {
 
 #[test]
 fn event_stream_clean_fixture_no_corruption() {
-    // The existing basic-procs.trc fixture: all events should decode cleanly.
-    // (Some may yield Error if they are trace_ts events that use future tags,
-    // but none should yield Corruption.)
+    // The committed basic-procs.trc capture through the recovering
+    // typed-event iterator. The oracle pins 11 frames for this file
+    // with no dropped messages and only trace tags, so the stream
+    // must yield all 11 items and each must be a clean Trace event:
+    // stopping early, surfacing an Error, or reporting Corruption all
+    // fail here.
     let bytes = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/events/basic-procs.trc"
     ))
     .expect("fixture readable");
 
-    for item in event_stream(&bytes) {
+    let items: Vec<_> = event_stream(&bytes).collect();
+    assert_eq!(
+        items.len(),
+        11,
+        "oracle pins 11 frames for basic-procs.trc: {items:?}"
+    );
+    for item in &items {
         assert!(
-            !matches!(item, StreamItem::Corruption { .. }),
-            "unexpected Corruption in clean fixture: {item:?}"
+            matches!(item, StreamItem::Event(TraceEvent::Trace(_))),
+            "expected a clean Trace event, got {item:?}"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// 5. Op==0 frame with ETF body that looks like a valid frame header inside it
+// 5. Unknown op byte followed by a valid drop frame (resync)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn iter_frames_corrupt_op_byte_resyncs_to_next_drop() {
     // A single byte with op=0x02 (unknown), then a valid Drop(7) frame.
-    // The scanner should skip the bad byte and find Drop(7).
+    // The scanner skips the bad byte and finds Drop(7) at offset 1
+    // (op=0x01; the word is a drop count, so no body or ETF probe is
+    // needed). bytes_skipped = 1 - 0 = 1.
     let mut data = vec![0x02u8]; // 1 junk byte
     data.extend(drop_frame(7));
 
     let items: Vec<_> = iter_frames(&data).collect();
 
-    assert!(items.len() >= 2, "expected at least 2 items: {items:?}");
+    assert_eq!(items.len(), 2, "expected exactly 2 items: {items:?}");
 
     // First item: Corruption (scanner found Drop(7) after 1 bad byte).
-    // Actually the bad byte is the op byte; the scan starts from that position.
-    // The 0x02 is not 0x00 or 0x01, so the scanner skips it (p+=1) and finds
-    // the start of Drop(7) at offset 1 (op=0x01, size=7 which is <=16MiB,
-    // op==1 so no body/ETF probe needed). bytes_skipped = 1 - 0 = 1.
     match &items[0] {
-        StreamItem::Corruption { bytes_skipped, .. } => {
+        StreamItem::Corruption {
+            bytes_skipped,
+            cause,
+        } => {
             assert_eq!(*bytes_skipped, 1, "expected 1 byte skipped");
+            assert!(
+                matches!(cause, TraceError::UnknownFrameOp { op: 0x02 }),
+                "expected cause UnknownFrameOp {{ op: 0x02 }}, got {cause:?}"
+            );
         }
         other => panic!("expected Corruption as first item, got {other:?}"),
     }
@@ -306,31 +322,35 @@ fn iter_frames_truncated_body_resyncs_to_next_drop() {
 
     let items: Vec<_> = iter_frames(&data).collect();
 
-    // Expect: Corruption (skipped 7 bytes), then Drop(5).
+    // Expect exactly: Corruption (skipped 7 bytes), then Drop(5).
     // scan_start is at position 0 (beginning of the bad frame); the scanner
-    // should find Drop(5) at position 7 (5-byte truncated frame header + 2
-    // body bytes).
-    let corruption_pos = items
-        .iter()
-        .position(|i| matches!(i, StreamItem::Corruption { .. }))
-        .expect("expected a Corruption item");
-
-    match &items[corruption_pos] {
-        StreamItem::Corruption { bytes_skipped, .. } => {
+    // walks offsets 0..6 (extent failures, over-cap size words, non-op
+    // bytes) and accepts the Drop(5) header at position 7. The cause is
+    // the original framing error: 20 declared body bytes, 7 remaining.
+    assert_eq!(items.len(), 2, "expected exactly 2 items: {items:?}");
+    match &items[0] {
+        StreamItem::Corruption {
+            bytes_skipped,
+            cause,
+        } => {
+            assert_eq!(*bytes_skipped, 7, "expected the 7 truncated bytes skipped");
             assert!(
-                *bytes_skipped > 0,
-                "bytes_skipped should be > 0 when scanner had to advance"
+                matches!(
+                    cause,
+                    TraceError::TruncatedFrameBody {
+                        declared_size: 20,
+                        remaining: 7
+                    }
+                ),
+                "expected cause TruncatedFrameBody {{ declared_size: 20, remaining: 7 }}, got {cause:?}"
             );
         }
         other => panic!("expected Corruption, got {other:?}"),
     }
-
-    let drop5_found = items
-        .iter()
-        .any(|i| matches!(i, StreamItem::Event(Frame::Drop { dropped: 5 })));
     assert!(
-        drop5_found,
-        "expected Drop(5) after resync; items: {items:?}"
+        matches!(items[1], StreamItem::Event(Frame::Drop { dropped: 5 })),
+        "expected Drop(5) after resync, got {:#?}",
+        items[1]
     );
 }
 
