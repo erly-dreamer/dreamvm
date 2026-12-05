@@ -1,4 +1,4 @@
-//! Parse error types for `erly-erl-term`.
+//! Parse error types for the consult parser.
 //!
 //! Every public error carries a source position (`line`, `col`, both 1-indexed)
 //! and a typed [`ParseErrorKind`] so callers can branch on the failure mode

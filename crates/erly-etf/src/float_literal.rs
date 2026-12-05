@@ -42,9 +42,10 @@ use crate::term::EtfFloat;
 /// there is no `'e'` case to guard.
 ///
 /// Sign of zero survives. `-0.0` renders as `-0.0`, which Erlang scans as
-/// a `'-'` token applied to `{float, _, 0.0}`; both `erl_eval` and
-/// `erly-erl-term` fold the prefix minus into the float and preserve the
-/// sign bit. Note that a *syntax-tree* consumer sees the unary operator
+/// a `'-'` token applied to `{float, _, 0.0}`; both `erl_eval` and this
+/// crate's consult parser fold the prefix minus into the float and
+/// preserve the sign bit. Note that a *syntax-tree* consumer sees the
+/// unary operator
 /// rather than a float literal, because Erlang has no negative literals;
 /// that asymmetry is inherent to the language, not to this rendering.
 ///

@@ -10,8 +10,9 @@
 //! canonical map-equality semantics for cross-representation
 //! comparison.
 //!
-//! Output is ASCII; atoms are quoted per `erl_scan` rules when
-//! necessary. The printer does not aim for byte-for-byte equality
+//! Output is UTF-8 Erlang source text; atoms are quoted per `erl_scan`
+//! rules when necessary, and non-ASCII atom names that may stay bare are
+//! emitted as-is. The printer does not aim for byte-for-byte equality
 //! with `io:format("~p", [T])` or `erl_pp`; it aims for round-trip
 //! correctness through this crate's parser.
 
@@ -24,9 +25,12 @@ use crate::{BigInt, Sign};
 ///
 /// The output is a valid Erlang term expression without a trailing period.
 ///
-/// A [`Term`] the parser cannot produce (a `Pid`, `Port`, `Reference`, or
-/// `NewFun`) prints as the quoted atom `'<unsupported>'`; the round-trip
-/// contract covers parser-producible values only.
+/// A [`Term`] the consult parser cannot re-parse prints either as the
+/// quoted atom `'<unsupported>'` (a `Pid`, `Port`, `Reference`, or
+/// `NewFun`) or as display-only syntax a term file cannot carry (a
+/// `NativeRecord` prints as a `records:create/3` call expression, which
+/// the parser rejects as expression syntax). The round-trip contract
+/// covers parser-producible values only.
 pub fn print_term(term: &Term) -> String {
     let mut out = String::new();
     write_term(term, &mut out);
@@ -35,8 +39,8 @@ pub fn print_term(term: &Term) -> String {
 
 /// Print zero or more terms, each followed by `.\n`.
 ///
-/// Like [`print_term`], a runtime-only term (a `Pid`, `Port`, `Reference`,
-/// or `NewFun`) prints as `'<unsupported>'`.
+/// Like [`print_term`], a term the consult parser cannot re-parse prints
+/// as `'<unsupported>'` or as display-only `records:create/3` syntax.
 pub fn print_terms(terms: &[Term]) -> String {
     let mut out = String::new();
     for t in terms {
@@ -185,10 +189,10 @@ fn write_bigint(b: &BigInt, out: &mut String) {
         out.push('-');
     }
     if digits.len() > 16 {
-        // Beyond u128: emit hex-encoded digits. These cannot round-trip
-        // through the decimal parser, but they are outside the i128
-        // value space this crate models, so the fallback is acceptable
-        // (the BigInt was constructed externally). The high zero trim
+        // Beyond u128: emit hex-encoded digits in based notation. The
+        // parser reads `16#...` back as an arbitrary-precision integer, so
+        // wide magnitudes round-trip too; the decimal route above stays the
+        // default because it is the form readers expect. The high zero trim
         // above keeps the leading hex byte significant.
         out.push_str("16#");
         for d in digits.iter().rev() {
@@ -208,11 +212,13 @@ fn write_bigint(b: &BigInt, out: &mut String) {
 }
 
 fn write_float(f: f64, out: &mut String) {
-    // Fixed-precision scientific notation: `{:.17e}` emits 17 fractional
-    // digits in `e` form (e.g. `3.14000000000000012e0`). 17 significant
-    // decimal digits is the round-trip-exact width for an IEEE 754 double,
-    // and the `e` form is accepted by our lexer's float path. This is not
-    // a shortest-representation (Ryu-style) form -- it is deliberately
+    // Fixed-precision scientific notation: `{:.17e}` emits 17 digits after
+    // the point, so a nonzero mantissa carries 18 significant digits with
+    // its leading digit (e.g. `3.14000000000000012e0`). 17 significant
+    // decimal digits is already enough to identify any IEEE 754 double, so
+    // the extra digit keeps the round-trip exact with margin. The `e` form
+    // is accepted by our lexer's float path. This is not a
+    // shortest-representation (Ryu-style) form; it is deliberately
     // full-precision so every f64 survives the print -> parse cycle.
     let _ = write!(out, "{f:.17e}");
 }
@@ -220,9 +226,11 @@ fn write_float(f: f64, out: &mut String) {
 fn write_printable_charlist(elements: &[Term], tail: &Term, out: &mut String) -> bool {
     // Charlist heuristic: proper list where every element is a SmallInteger
     // in the printable ASCII range (32..=126, plus \t and \n, excluding " and \)
-    // -> emit as a double-quoted string for readability and round-trip.
-    // Values 127..=255 are NOT included because printing them as raw chars
-    // would break round-trip (they need octal escapes to parse back correctly).
+    // -> emit as a double-quoted string for readability. The ASCII-only
+    // selection is a formatting policy, not a round-trip requirement:
+    // codepoints 127..=255 would also round-trip as raw characters, but
+    // they print through the bracketed list form instead so string output
+    // stays printable ASCII.
     if matches!(tail, Term::Nil) && !elements.is_empty() {
         let all_printable = elements.iter().all(|e| {
             if let Term::SmallInteger(b) = e {
@@ -267,9 +275,11 @@ fn write_binary(bytes: &[u8], out: &mut String) {
 ///
 /// The leading full bytes print as decimal byte segments; the final byte's
 /// `bits_in_last_byte` significant bits (its most-significant positions)
-/// print as `Value:N`, mirroring how OTP's shell renders a bitstring and
-/// round-tripping back through [`super::parse_term`]. A `bits_in_last_byte`
-/// of 8 means the buffer is byte-aligned and every byte is a full segment.
+/// print as `Value:N`, mirroring how OTP's shell renders a bitstring. The
+/// output is an expression without a terminator, so it re-parses through
+/// [`super::parse_term`] only with a period appended; a `bits_in_last_byte`
+/// of 8 means the buffer is byte-aligned and every byte is a full segment,
+/// and that shape parses back as a plain [`Term::Binary`].
 fn write_bitbinary(bb: &crate::BitBinary, out: &mut String) {
     let bytes = bb.bytes();
     let bits = bb.bits_in_last_byte();
