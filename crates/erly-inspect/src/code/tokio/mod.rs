@@ -61,9 +61,10 @@
 //!   `where_is_file`, `is_loaded`, `get_object_code`, `get_doc`,
 //!   `get_doc_with_sources`, `modified_modules`, `get_debug_info`,
 //!   `module_md5`, `get_chunk`, `clash`.
-//! - **Mutation methods** (all `async`): `purge` (kills processes still
-//!   running old code), `soft_purge` (refuses to purge when a process is
-//!   still on the old version; returns `SoftPurgeResult::BlockedByProcess`),
+//! - **Mutation methods** (all `async`): `purge` (kills processes holding a
+//!   direct reference to the old code), `soft_purge` (refuses to purge while
+//!   a process still holds such a reference; returns
+//!   `SoftPurgeResult::BlockedByProcess`),
 //!   `add_path` / `add_patha` / `add_pathz`, bulk `add_paths` /
 //!   `add_pathsa` / `add_pathsz`, `del_path` / `del_paths`, `set_path`,
 //!   `replace_path` / `replace_path_cache`, `clear_cache`, `load_file`,

@@ -114,7 +114,8 @@ pub enum ModuleStatus {
 ///
 /// OTP returns `true` if any process needed to be killed during the purge,
 /// `false` otherwise. Both branches are success; `did_kill` tells the caller
-/// whether processes running old code were terminated.
+/// whether processes holding a direct reference to the old code were
+/// terminated.
 ///
 /// The canonical pair `{WasOld, DidKill}` is produced by
 /// `erts_code_purger:purge/1` (see `erts/preloaded/src/erts_code_purger.erl:105-110`),
@@ -128,9 +129,10 @@ pub enum ModuleStatus {
 /// `erts/preloaded/src/erts_code_purger.erl:105-110`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurgeResult {
-    /// `true` when at least one process executing old code was killed during
-    /// the purge; `false` when no processes needed to be killed (either no
-    /// old code existed, or no processes were holding references to it).
+    /// `true` when at least one process lingering in old code (holding a
+    /// direct reference to it) was killed during the purge; `false` when no
+    /// processes needed to be killed (either no old code existed, or no
+    /// processes were holding references to it).
     pub did_kill: bool,
 }
 
@@ -144,8 +146,9 @@ pub struct PurgeResult {
 /// meanings to the caller and must NOT be collapsed into a single `Ok(bool)`.
 ///
 /// - `Purged` -- OTP returned `true`; the old code has been removed.
-/// - `BlockedByProcess` -- OTP returned `false`; at least one process is
-///   still executing the old version and the purge was declined. This is
+/// - `BlockedByProcess` -- OTP returned `false`; at least one process
+///   still lingers in the old version (holds a direct reference to it) and
+///   the purge was declined. This is
 ///   NOT an error -- it is a meaningful signal that the caller may need to
 ///   retry, wait, or take corrective action. Coercing it to an error would
 ///   hide information the caller needs.

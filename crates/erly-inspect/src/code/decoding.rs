@@ -206,7 +206,8 @@ pub fn parse_module_status_reply(mut term: Term) -> Result<ModuleStatus, CodeErr
 /// OTP returns `true` if any process needed to be killed during the purge,
 /// `false` otherwise. Both are success: the decoder returns
 /// `PurgeResult { did_kill: bool }`. The caller can inspect `did_kill` to
-/// know whether processes running old code were terminated.
+/// know whether processes holding a direct reference to the old code were
+/// terminated.
 ///
 /// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
 /// `lib/kernel/src/code_server.erl:1202-1204` (discards `WasOld`, surfaces

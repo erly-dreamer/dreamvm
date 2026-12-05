@@ -200,11 +200,13 @@ impl<A: Adapter> CodeClient<A> {
     /// Query `code:purge(Module)`.
     ///
     /// **DESTRUCTIVE.** Removes old (replaced) code for `Module`. Any
-    /// process still executing old code is killed by the VM. Use
+    /// process lingering in old code is killed by the VM; since OTP 20 a
+    /// process lingers when it holds a direct reference to the old code,
+    /// which includes but is not limited to still executing it. Use
     /// `soft_purge` if you want to avoid killing processes.
     ///
     /// Returns `PurgeResult { did_kill: true }` when at least one process
-    /// running old code was killed during the purge;
+    /// lingering in old code was killed during the purge;
     /// `PurgeResult { did_kill: false }` when no processes needed to be
     /// killed. Both are success.
     ///
@@ -220,7 +222,7 @@ impl<A: Adapter> CodeClient<A> {
     /// Query `code:soft_purge(Module)`.
     ///
     /// **DESTRUCTIVE, but safe.** Removes old code for `Module` only if no
-    /// process is currently executing it.
+    /// process lingers in it (holds a direct reference to the old code).
     ///
     /// Returns:
     /// - `Ok(SoftPurgeResult::Purged)` -- the purge succeeded; old code is
@@ -241,9 +243,11 @@ impl<A: Adapter> CodeClient<A> {
     /// Query `code:module_status/0` -- the bulk form.
     ///
     /// Returns the status (`NotLoaded | Loaded | Modified | Removed`) for
-    /// every module the code server tracks, in one RPC. The list is
-    /// non-empty in practice -- preloaded modules alone produce dozens of
-    /// entries. Order is unspecified.
+    /// each module the peer currently has loaded (the code server samples
+    /// its `all_loaded/0` set), in one RPC. `NotLoaded` appears only when a
+    /// module is unloaded concurrently between that snapshot and its status
+    /// check. The list is non-empty in practice (preloaded modules alone
+    /// produce dozens of entries). Order is unspecified.
     ///
     /// Reference: `lib/kernel/src/code.erl` `code:module_status/0` (bulk form).
     pub fn module_status_all(&mut self) -> Result<Vec<(Atom, ModuleStatus)>, CodeClientError> {
@@ -576,8 +580,10 @@ impl<A: Adapter> CodeClient<A> {
     /// Call `code:ensure_loaded(Module)`.
     ///
     /// **Destructive (conditionally).** Loads `module` like `load_file/1`
-    /// unless it is already loaded. Returns `{error, embedded}` on a peer
-    /// in `embedded` mode.
+    /// unless it is already loaded; an already-loaded module returns
+    /// `{module, Module}` in every code-server mode. `{error, embedded}` is
+    /// returned only for a not-yet-loaded module on a peer in `embedded`
+    /// mode.
     ///
     /// Reference: `lib/kernel/src/code.erl:581`.
     pub fn ensure_loaded(&mut self, module: &Atom) -> Result<LoadOutcome, CodeClientError> {

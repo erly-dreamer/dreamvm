@@ -228,13 +228,14 @@ pub fn encode_clear_cache_call() -> RpcEnvelope {
 
 /// Encode a `code:purge(Module)` envelope.
 ///
-/// **Destructive.** Removes old code for `Module`. Any process still
-/// executing old code is killed. Returns `true` if any process needed to
+/// **Destructive.** Removes old code for `Module`. Any process lingering
+/// in old code is killed (since OTP 20, lingering means holding a direct
+/// reference to the old code). Returns `true` if any process needed to
 /// be killed during the purge; `false` otherwise.
 ///
 /// The decoder surfaces this as `PurgeResult { did_kill: bool }`; both
 /// `true` and `false` are success -- the caller is told whether processes
-/// running old code were terminated.
+/// lingering in old code were terminated.
 ///
 /// Reference: `lib/kernel/src/code.erl` `purge/1` -doc;
 /// `lib/kernel/src/code_server.erl:1202-1204`.
@@ -250,7 +251,8 @@ pub fn encode_purge_call(module: &Atom) -> RpcEnvelope {
 /// Encode a `code:soft_purge(Module)` envelope.
 ///
 /// **Destructive, but safe.** Removes old code for `Module` only if no
-/// process is still executing it. Returns `true` when the purge succeeded
+/// process lingers in it (holds a direct reference to the old code).
+/// Returns `true` when the purge succeeded
 /// (`SoftPurgeResult::Purged`), or `false` when at least one process is
 /// still using the old version (`SoftPurgeResult::BlockedByProcess`).
 ///
@@ -623,9 +625,10 @@ pub fn encode_load_binary_call(
 
 /// Encode a `code:ensure_loaded(Module)` envelope.
 ///
-/// Loads `Module` like `load_file/1`, unless it is already loaded. In
-/// `embedded` mode, returns `{error, embedded}` instead of loading on
-/// demand.
+/// Loads `Module` like `load_file/1`, unless it is already loaded (an
+/// already-loaded module returns `{module, Module}` in every code-server
+/// mode). For a not-yet-loaded module, `embedded` mode returns
+/// `{error, embedded}` instead of loading on demand.
 ///
 /// Reference: `lib/kernel/src/code.erl:581` (`ensure_loaded/1`).
 pub fn encode_ensure_loaded_call(module: &Atom) -> RpcEnvelope {
