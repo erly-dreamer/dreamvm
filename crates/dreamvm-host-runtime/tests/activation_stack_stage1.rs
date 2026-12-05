@@ -4,7 +4,7 @@
 //! settle-and-rebase `call_memory` profiling, and `erl_debugger` interleaved frames.
 
 #![forbid(unsafe_code)]
-#![cfg(feature = "beam-std")]
+#![cfg(all(feature = "beam-std", feature = "fiber", feature = "tokio"))]
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;

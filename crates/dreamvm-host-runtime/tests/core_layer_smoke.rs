@@ -1,6 +1,7 @@
 //! Smoke test for the lower `core_host` VM and process-home layer across both
 //! `actors` and default `full` feature sets.
 
+#![cfg(feature = "runtime-base")]
 #![forbid(unsafe_code)]
 
 use std::time::Duration;

@@ -2,7 +2,7 @@
 //! snapshots (`PrevalidatedBootImage`, `OldSpace::StaticBorrowed`, `.rodata` codegen, and
 //! `VmIsolate::from_snapshot`).
 
-#![cfg(feature = "beam-std")]
+#![cfg(all(feature = "beam-std", feature = "jit"))]
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;

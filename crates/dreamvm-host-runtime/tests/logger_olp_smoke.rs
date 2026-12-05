@@ -15,7 +15,7 @@
 //!    - `persistent_term:put/2` + `persistent_term:get/2`
 //!    - `process_flag(message_queue_data, off_heap)` and `process_flag(priority, high)`
 
-#![cfg(feature = "logging")]
+#![cfg(all(feature = "logging", feature = "beam-core"))]
 
 use std::sync::Arc;
 

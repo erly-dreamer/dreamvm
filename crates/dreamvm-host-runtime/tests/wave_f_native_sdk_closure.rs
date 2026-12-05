@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
-#![cfg(feature = "beam-std")]
+#![cfg(all(feature = "beam-std", feature = "fiber", feature = "tokio"))]
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};

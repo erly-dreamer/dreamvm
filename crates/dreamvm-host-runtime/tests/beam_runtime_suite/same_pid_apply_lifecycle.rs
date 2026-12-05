@@ -3,24 +3,33 @@
 //! process, a kill or `max_heap_size` kill ends it without resuming Rust, and
 //! a VM stop retires what the process held exactly once.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+#[cfg(feature = "tokio")]
+use std::sync::mpsc;
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_word::RawWord;
+#[cfg(feature = "tokio")]
+use dreamvm_host_runtime::ProcessSpec;
+#[cfg(feature = "tokio")]
 use dreamvm_host_runtime::raw_gen_server::{self, EtfTerm};
 use dreamvm_host_runtime::{
-    CallError, Delivery, DownObject, HandleCall, NoMessage, Node, ProcessHandle, ProcessSpec,
-    ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig,
-    atom,
+    CallError, HandleCall, NoMessage, Node, ProcessHandle, ServiceContext, ServiceSpec,
+    ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
 };
+#[cfg(feature = "tokio")]
+use dreamvm_host_runtime::{Delivery, DownObject};
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
 };
 use dreamvm_nif::imports::ImportError;
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 use dreamvm_resources::NifResource;
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CoreResource};
 use erly_symbols::{Atom, Pid};
 
@@ -40,6 +49,8 @@ fn boot() -> Vm {
     .expect("VM boots")
 }
 
+/// The async apply paths answer on a tokio executor.
+#[cfg(feature = "tokio")]
 fn caller() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -98,6 +109,7 @@ fn wait_until_runs(node: &Node, pid: &Pid, module: &str, function: &str) {
 
 /// A watcher that monitors the pid it is sent, acknowledges it, reports when
 /// `recv_then_reply` runs there, and then reports the `DOWN` reason.
+#[cfg(feature = "tokio")]
 fn watcher(node: &Node) -> (Pid, mpsc::Receiver<&'static str>, mpsc::Receiver<String>) {
     let (running_tx, running) = mpsc::channel();
     let (down_tx, down) = mpsc::channel();
@@ -132,6 +144,7 @@ fn watcher(node: &Node) -> (Pid, mpsc::Receiver<&'static str>, mpsc::Receiver<St
 
 /// Polls `running` from the caller's executor until it reports. A closed
 /// channel means the watcher died before the apply ran; that is a failure.
+#[cfg(feature = "tokio")]
 async fn until(running: &mpsc::Receiver<&'static str>) {
     loop {
         match running.try_recv() {
@@ -147,6 +160,7 @@ async fn until(running: &mpsc::Receiver<&'static str>) {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn dropping_a_body_while_its_apply_runs_kills_the_process() {
     let vm = boot();
     let node = vm.node().clone();
@@ -166,6 +180,7 @@ fn dropping_a_body_while_its_apply_runs_kills_the_process() {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn abandoning_a_running_apply_kills_the_process() {
     let vm = boot();
     let node = vm.node().clone();
@@ -187,6 +202,7 @@ fn abandoning_a_running_apply_kills_the_process() {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn an_apply_dropped_before_it_starts_never_runs() {
     let vm = boot();
     let (tx, rx) = mpsc::channel();
@@ -224,6 +240,7 @@ fn an_apply_dropped_before_it_starts_never_runs() {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn a_caught_apply_does_not_catch_a_max_heap_kill() {
     let vm = boot();
     let (tx, rx) = mpsc::channel();
@@ -257,6 +274,7 @@ fn a_caught_apply_does_not_catch_a_max_heap_kill() {
 }
 
 /// Monitors `process`, sends it `message`, and returns its `DOWN` reason.
+#[cfg(feature = "tokio")]
 fn down_reason_after(node: &Node, process: &ProcessHandle, message: Atom) -> String {
     let target = process.pid().clone();
     caller()
@@ -273,10 +291,13 @@ fn down_reason_after(node: &Node, process: &ProcessHandle, message: Atom) -> Str
         .expect("watcher body")
 }
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 struct OwnerDown(Arc<AtomicUsize>);
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 static OWNER_DOWN_LIVE: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 impl NifResource for OwnerDown {
     const RESOURCE_NAME: &'static str = "same_pid_apply_lifecycle::owner_down";
 
@@ -285,6 +306,7 @@ impl NifResource for OwnerDown {
     }
 }
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 impl CoreOnOwnerDown for OwnerDown {
     fn on_owner_down(&self, _owner: Pid) {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -292,6 +314,7 @@ impl CoreOnOwnerDown for OwnerDown {
 }
 
 #[test]
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 fn a_vm_stop_during_an_apply_retires_each_home_once() {
     // async: the process's resource owner goes down once.
     let vm = boot();
@@ -355,6 +378,7 @@ fn a_vm_stop_during_an_apply_retires_each_home_once() {
 }
 
 #[test]
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 fn a_fiber_that_panics_after_an_apply_retires_on_its_thread() {
     let vm = boot();
     let node = vm.node().clone();
@@ -396,8 +420,10 @@ fn a_fiber_that_panics_after_an_apply_retires_on_its_thread() {
 }
 
 /// Reports the thread that created it and the thread that drops it.
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 struct OnDrop(ThreadId, mpsc::Sender<(ThreadId, ThreadId)>);
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 impl Drop for OnDrop {
     fn drop(&mut self) {
         let _ = self.1.send((self.0, std::thread::current().id()));
@@ -657,8 +683,10 @@ fn a_caller_timeout_leaves_the_service_apply_running() {
 }
 
 /// A raw service that answers `wait` from a same-pid import.
+#[cfg(feature = "tokio")]
 struct RawSuspender;
 
+#[cfg(feature = "tokio")]
 impl raw_gen_server::GenServer for RawSuspender {
     type State = ();
 
@@ -699,6 +727,7 @@ impl raw_gen_server::GenServer for RawSuspender {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn a_raw_call_keeps_its_exact_reply_tag_across_an_import() {
     let vm = boot();
     let node = vm.node().clone();
@@ -734,6 +763,7 @@ fn a_raw_call_keeps_its_exact_reply_tag_across_an_import() {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn overlapping_same_pid_applies_queue_and_return_distinct_results() {
     let vm = Vm::start_blocking(
         VmConfig::new()

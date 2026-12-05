@@ -254,12 +254,20 @@ mod single_link_tests {
             }
         }
         // `#[bif]` functions and hand-written registrations alike.
-        for mfa in [
+        #[cfg(feature = "grains")]
+        let expected = vec![
             ("__dreamvm_host", "__bif_register_type__", 3),
             ("dreamvm", "snapshot", 1),
             ("dreamvm", "top", 0),
             ("__dreamvm_host", "start_native_child", 6),
-        ] {
+        ];
+        #[cfg(not(feature = "grains"))]
+        let expected = vec![
+            ("dreamvm", "snapshot", 1),
+            ("dreamvm", "top", 0),
+            ("__dreamvm_host", "start_native_child", 6),
+        ];
+        for mfa in expected {
             assert_eq!(seen.get(&mfa), Some(&1), "{mfa:?} registered once");
         }
         let twice: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).collect();

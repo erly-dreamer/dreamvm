@@ -8,6 +8,7 @@ mod bounded_eval_and_initial_call;
 mod compile_and_load;
 mod distribution_seams;
 mod dreamvm_native_get_state;
+#[cfg(feature = "fiber")]
 mod embed_runtime_compile;
 mod eval_errors;
 mod global_beam_names;

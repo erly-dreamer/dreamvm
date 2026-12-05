@@ -131,6 +131,7 @@ fn a_process_traps_a_signal_into_its_mailbox() {
 
 /// Runs in its own process under nextest, so it owns the signals alone.
 #[test]
+#[cfg(feature = "fiber")]
 fn a_fiber_traps_a_signal_into_its_mailbox() {
     let vm = Vm::start_blocking(VmConfig::new().os_signals(true)).expect("owning VM boots");
     let (tx, rx) = mpsc::channel();
@@ -160,6 +161,7 @@ fn a_fiber_traps_a_signal_into_its_mailbox() {
 }
 
 #[test]
+#[cfg(feature = "fiber")]
 fn a_fiber_on_a_vm_without_signals_cannot_trap() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let (tx, rx) = mpsc::channel();

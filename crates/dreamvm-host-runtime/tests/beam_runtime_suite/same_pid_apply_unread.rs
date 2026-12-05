@@ -92,6 +92,7 @@ fn expect_seen(rx: &mpsc::Receiver<Seen>, home: &str) {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn an_async_apply_receives_mail_the_home_set_aside() {
     let vm = vm();
     let (tx, rx) = mpsc::channel();
@@ -140,6 +141,7 @@ fn a_thread_apply_receives_mail_the_home_set_aside() {
 }
 
 #[test]
+#[cfg(feature = "fiber")]
 fn a_fiber_apply_receives_mail_the_home_set_aside() {
     let vm = vm();
     let (tx, rx) = mpsc::channel();

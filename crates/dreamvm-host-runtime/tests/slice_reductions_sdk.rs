@@ -1,6 +1,7 @@
 //! Integration tests for SDK `VmConfig::slice_reductions`, `.cooperative_scheduling()`,
 //! and live `Node::set_slice_reductions` / `Node::slice_budget_handle`.
 
+#![cfg(feature = "runtime-base")]
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;

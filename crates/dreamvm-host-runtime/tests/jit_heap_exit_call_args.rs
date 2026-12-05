@@ -2,7 +2,7 @@
 //! and collection, in the interpreter and with the tiered Cranelift backend
 //! enabled.
 
-#![cfg(feature = "beam-std")]
+#![cfg(all(feature = "beam-std", feature = "jit"))]
 
 use dreamvm_host_runtime::core_vm::{CodePath, CoreJitBackend, VmIsolate};
 use dreamvm_test_toolchain::OtpInstallation;

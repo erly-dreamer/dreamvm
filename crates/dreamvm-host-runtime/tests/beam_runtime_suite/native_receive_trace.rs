@@ -6,12 +6,15 @@
 //! what pinned OTP emits for a stock gen_server. `otp_reference_passes_the_
 //! trace_contract` runs the same checks under pinned `erl`.
 
+#[cfg(feature = "tokio")]
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(feature = "fiber")]
+use dreamvm_host_runtime::Dest;
 use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, EtfTerm, GenServer};
 use dreamvm_host_runtime::{
-    Delivery, Dest, EvalError, HandleCall, NoMessage, ProcessDest, ProcessHandle, ProcessSpec,
+    Delivery, EvalError, HandleCall, NoMessage, ProcessDest, ProcessHandle, ProcessSpec,
     ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig,
     atom,
 };
@@ -45,6 +48,7 @@ impl TraceReq {
     }
 
     /// [`Self::caller`] for a fiber.
+    #[cfg(feature = "fiber")]
     fn fiber_caller(&self) -> Dest {
         match self.caller.as_atom() {
             Some(name) => Dest::from(name.as_str()),
@@ -131,6 +135,7 @@ fn otp_reference_passes_the_trace_contract() {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn async_home_is_traced_like_a_beam_process() {
     let vm = boot();
     let target = vm
@@ -167,6 +172,7 @@ fn thread_home_is_traced_like_a_beam_process() {
 }
 
 #[test]
+#[cfg(feature = "fiber")]
 fn fiber_home_is_traced_like_a_beam_process() {
     let vm = boot();
     let target = vm
@@ -256,6 +262,7 @@ fn raw_gen_server_is_traced_like_a_beam_process() {
 
 /// A body that never reads its mailbox until the test releases it.
 #[test]
+#[cfg(feature = "tokio")]
 fn messages_to_a_home_that_is_not_receiving_are_traced_when_queued() {
     let vm = boot();
     let (release_async, async_released) = tokio::sync::oneshot::channel::<()>();
@@ -283,6 +290,7 @@ fn messages_to_a_home_that_is_not_receiving_are_traced_when_queued() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+#[cfg(feature = "tokio")]
 const BUDGET_PROBE: &str = r#"-module(home_send_budget).
 -export([check/1]).
 
@@ -304,6 +312,7 @@ check(Home) ->
 "#;
 
 #[test]
+#[cfg(feature = "tokio")]
 fn home_send_budget_counts_each_session_event_of_one_send() {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let dir = tempfile::tempdir().expect("scratch code directory");

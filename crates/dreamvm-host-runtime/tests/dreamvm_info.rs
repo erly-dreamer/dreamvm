@@ -139,6 +139,7 @@ fn blocking_pool_info_counts_the_thread_homes_that_hold_permits() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+#[cfg(feature = "fiber")]
 fn probe_with<A: dreamvm_nif::core_codec::BeamEncode>(vm: &Vm, function: &str, arg: &A) -> String {
     vm.node()
         .eval_blocking(
@@ -151,6 +152,7 @@ fn probe_with<A: dreamvm_nif::core_codec::BeamEncode>(vm: &Vm, function: &str, a
 }
 
 #[test]
+#[cfg(feature = "fiber")]
 fn native_info_describes_native_processes() {
     let vm = boot();
     let node = vm.node();

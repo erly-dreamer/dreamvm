@@ -1,15 +1,23 @@
 //! A same-pid apply resolves `M:F(Args)` as `erlang:apply/3` does: loaded
 //! exports, BIF exports, `error_handler` autoload of an unloaded module, and
 //! `undef` with OTP's stack shape otherwise.
+//!
+//! Every case runs its apply inside a fiber or async home, so the whole file
+//! needs one of those features.
 
+#![cfg(any(feature = "fiber", feature = "tokio"))]
+
+#[cfg(feature = "fiber")]
 use std::sync::mpsc;
 use std::time::Duration;
 
-use dreamvm_host_runtime::{
-    Delivery, DownObject, EvalError, FiberApplyError, ProcessSpec, ShutdownOutcome, Vm, VmConfig,
-    atom,
-};
+#[cfg(feature = "fiber")]
+use dreamvm_host_runtime::FiberApplyError;
+#[cfg(feature = "tokio")]
+use dreamvm_host_runtime::{Delivery, DownObject, EvalError};
+use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom};
 use dreamvm_nif::core_codec::OwnedTerm;
+#[cfg(feature = "tokio")]
 use erly_symbols::Atom;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,6 +29,7 @@ fn otp_vm() -> Vm {
         .expect("VM boots with OTP on the code path")
 }
 
+#[cfg(feature = "tokio")]
 fn caller() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -29,12 +38,14 @@ fn caller() -> tokio::runtime::Runtime {
 }
 
 /// `true` when `err` is `error:undef`.
+#[cfg(feature = "tokio")]
 fn is_undef(err: &EvalError) -> bool {
     matches!(err, EvalError::Raised { class, reason, .. }
         if class.to_string() == "error" && reason.as_atom() == Some(atom("undef")))
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn async_apply_resolves_bifs_unloaded_modules_and_undef() {
     let vm = otp_vm();
     let node = vm.node().clone();
@@ -86,6 +97,7 @@ fn async_apply_resolves_bifs_unloaded_modules_and_undef() {
 }
 
 #[test]
+#[cfg(feature = "tokio")]
 fn an_uncaught_undef_exits_with_the_call_on_the_stack() {
     let vm = otp_vm();
     let node = vm.node().clone();
@@ -131,6 +143,7 @@ fn an_uncaught_undef_exits_with_the_call_on_the_stack() {
 }
 
 #[test]
+#[cfg(feature = "fiber")]
 fn fiber_apply_resolves_bifs_unloaded_modules_and_undef() {
     let vm = otp_vm();
     let (tx, rx) = mpsc::channel();

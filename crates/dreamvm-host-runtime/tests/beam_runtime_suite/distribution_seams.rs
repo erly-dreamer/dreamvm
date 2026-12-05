@@ -119,6 +119,7 @@ fn installed_subsystem_hooks_see_process_exits_and_install_once() {
 /// addressed by name: a `Pid` value taken before the change names the previous
 /// incarnation.
 #[test]
+#[cfg(feature = "fiber")]
 fn fiber_and_thread_homes_read_the_adopted_creation_live() {
     use dreamvm_host_runtime::{Delivery, atom};
     use erly_symbols::Pid;

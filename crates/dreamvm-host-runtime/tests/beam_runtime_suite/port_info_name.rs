@@ -1,5 +1,7 @@
 //! `erlang:port_info/1,2` reports a port's registered name, as OTP does.
 
+#![cfg(feature = "ports")]
+
 use std::time::Duration;
 
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig, atom};

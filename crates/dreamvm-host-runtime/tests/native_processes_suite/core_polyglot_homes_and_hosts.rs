@@ -21,7 +21,6 @@ use dreamvm_core_actor::GenCallFrom;
 use dreamvm_core_word::RawWord;
 #[cfg(feature = "beam-std")]
 use dreamvm_host_runtime::EvalError;
-#[cfg(feature = "tokio")]
 use dreamvm_host_runtime::core_host::CoreAsyncCtx;
 use dreamvm_host_runtime::core_host::{
     CoreCallReply, CoreCastAction, CoreDeferredReply, CoreFiberCoroutine, CoreFiberCtx,

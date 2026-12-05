@@ -1,14 +1,17 @@
 //! Bounded BEAM evaluation (`EntryBudget`, `BoundedEvalError`) and descriptive
 //! `process_info(Pid, initial_call)` MFAs across host-runtime process homes.
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use dreamvm_host_runtime::{BoundedEvalError, EntryBudget, ShutdownOutcome, Vm, VmConfig};
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 use dreamvm_host_runtime::{
-    BoundedEvalError, Child, Delivery, EntryBudget, HandleCall, NoMessage, ProcessSpec,
-    ServiceContext, ServiceSpec, ShutdownOutcome, SupervisorSpec, TypedCallReply, TypedGenServer,
-    Vm, VmConfig,
+    Child, Delivery, HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec,
+    SupervisorSpec, TypedCallReply, TypedGenServer,
 };
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 use dreamvm_nif::{BeamDecode as Decode, BeamEncode as Encode, Request};
 use erly_symbols::{Atom, Pid};
 
@@ -73,19 +76,24 @@ await_host_wake() ->
     receive wake -> 88 after 60000 -> timeout end.
 ";
 
+/// A typed service whose `initial_call` the probe reads.
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 #[derive(Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(i64)]
 struct Ping(i64);
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 struct ProbeSvc;
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 impl TypedGenServer for ProbeSvc {
     type Calls = Ping;
     type Cast = NoMessage;
     type Info = NoMessage;
 }
 
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 impl HandleCall<Ping> for ProbeSvc {
     fn handle_call(
         &mut self,
@@ -298,7 +306,9 @@ fn eval_bounded_charges_the_wait_a_host_message_ends() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// Names the `initial_call` of every home, so requires all of them.
 #[test]
+#[cfg(all(feature = "fiber", feature = "tokio"))]
 fn every_host_process_home_and_eval_runner_answers_descriptive_initial_call() {
     let vm = boot_with_probe();
     let node = vm.node();

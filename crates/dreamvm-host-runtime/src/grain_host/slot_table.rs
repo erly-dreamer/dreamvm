@@ -408,7 +408,7 @@ impl GrainSlotTable {
     }
 
     /// Returns `true` when `key` is currently reserved by an active purge.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn is_purging(&self, key: &GrainKey) -> bool {
         let shard = self
             .shard_for(key)

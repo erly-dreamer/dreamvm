@@ -708,6 +708,8 @@ pub(crate) enum ReadyWait<'w, 'f> {
     #[cfg(feature = "fiber")]
     Fiber {
         fiber: &'w mut Fiber<'f>,
+        /// Only the Tokio `block_on` path reads the node, for its wake handle.
+        #[cfg(feature = "tokio")]
         node: &'w Node,
         /// `EXIT`s and `$gen_call`s that arrive meanwhile, kept for the supervisor loop.
         stashed: &'w mut SupStashed,
@@ -7970,12 +7972,14 @@ impl SupHost for Fiber<'_> {
 
     fn with_ready_wait<R>(
         &mut self,
-        node: &Node,
+        #[cfg(feature = "tokio")] node: &Node,
+        #[cfg(not(feature = "tokio"))] _node: &Node,
         stashed: &mut SupStashed,
         f: impl FnOnce(&mut ReadyWait<'_, '_>) -> R,
     ) -> R {
         f(&mut ReadyWait::Fiber {
             fiber: self,
+            #[cfg(feature = "tokio")]
             node,
             stashed,
         })

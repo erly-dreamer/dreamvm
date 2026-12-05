@@ -1,5 +1,9 @@
 //! Two VMs in one process keep separate `os:*` environments, and each VM's
 //! children start from its own table rather than the host process's.
+//!
+//! `os:cmd/1` drives the child-environment half, so the file needs `ports`.
+
+#![cfg(feature = "ports")]
 
 use std::time::Duration;
 

@@ -1,5 +1,7 @@
 //! Consolidated `dreamvm-host-runtime` native-processes integration suite.
 
+#![cfg(feature = "runtime-base")]
+
 mod async_effect_cancellation;
 #[cfg(feature = "tokio")]
 mod async_service_init;
@@ -8,6 +10,7 @@ mod async_tokio_context;
 mod core_polyglot_homes_and_hosts;
 mod duration_max;
 mod environment_config;
+#[cfg(feature = "fiber")]
 mod native_home_semantics;
 mod node_dest;
 mod process_effects;
