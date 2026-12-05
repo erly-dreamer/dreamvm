@@ -970,6 +970,11 @@ fn mix_discovery_rejects_an_executable_port_behind_a_priv_link() {
         .unwrap_err();
     assert!(error.to_string().contains("unsupported native asset"));
     assert!(error.to_string().contains("worker"));
+    assert_eq!(
+        std::fs::read_dir(normalized.path()).unwrap().count(),
+        0,
+        "a refused application must not leave normalized output behind"
+    );
 }
 
 #[test]

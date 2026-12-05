@@ -1,4 +1,12 @@
-//! Child language tools launched by BEAM code return to the generated binary.
+//! A generated Elixir runtime serves its bundled language tools itself.
+//!
+//! Direct launches: the binary answers Mix help as `<binary> mix --help`,
+//! `<binary> mix -h` and through a `mix` basename link, and runs `elixir -S
+//! mix`, `iex -S mix` and `erl` with an empty host PATH.
+//!
+//! Nested launches: child tools that BEAM code starts (`mix cmd`, a Mix alias
+//! running a nested `mix run`, ports) resolve back to the generated binary
+//! rather than to a host installation.
 
 mod support;
 
@@ -8,7 +16,7 @@ use std::time::Duration;
 
 use support::{TempDir, dream_bin, elixir_root, tempdir, tool_bin};
 
-fn build_elixir_application() -> (TempDir, PathBuf) {
+fn build_elixir_runtime() -> (TempDir, PathBuf) {
     let workspace = tempdir("child-tools-build");
     let manifest = workspace.join("dreamvm.toml");
     let output = workspace.join("dist/guide");
@@ -64,6 +72,7 @@ fn write_alias_project(project: &Path) -> PathBuf {
       case File.read_link(path) do
         {:ok, link} -> Path.expand(link, Path.dirname(path))
         {:error, :einval} -> path
+        {:error, reason} -> raise("cannot inspect #{path}: #{inspect(reason)}")
       end
 
     File.write!(
@@ -176,7 +185,7 @@ fn generated_tool(
 #[test]
 #[ignore = "assembles an Elixir application and boots nested Mix runtimes"]
 fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
-    let (_build_workspace, built) = build_elixir_application();
+    let (_build_workspace, built) = build_elixir_runtime();
     let runtime = tempdir("child-tools-runtime");
     let binary = runtime.join("guide");
     let empty_path = runtime.join("empty-path");
@@ -191,8 +200,13 @@ fn generated_application_keeps_mix_help_and_child_tools_self_contained() {
         .env("PATH", &empty_path)
         .output()
         .expect("run generated application's Mix help");
-    assert!(namespaced_help.status.success());
-    assert!(namespaced_help.stderr.is_empty());
+    assert!(
+        namespaced_help.status.success() && namespaced_help.stderr.is_empty(),
+        "generated Mix help failed with {}:\nstdout:\n{}\nstderr:\n{}",
+        namespaced_help.status,
+        String::from_utf8_lossy(&namespaced_help.stdout),
+        String::from_utf8_lossy(&namespaced_help.stderr)
+    );
     let namespaced_help_bytes = namespaced_help.stdout;
     let namespaced_help = String::from_utf8_lossy(&namespaced_help_bytes);
     for expected in [
