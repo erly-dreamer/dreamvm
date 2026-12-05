@@ -640,9 +640,13 @@ $ dreamvm doctor --compat
 $ dreamvm doctor --compat --json
 ```
 
-`doctor` checks the embedded runtime, build provenance, archive digests, EPMD,
-distribution cookie, and host services. Add `--mise-toml mise.toml` when
-checking a source-development checkout.
+`doctor` checks the embedded runtime, build provenance, EPMD, distribution
+cookie, and host services. Build provenance compares the digest metadata
+stamped at assembly time against the digests recorded on the embedded OTP and
+Elixir archives, the stamped application names and versions against the
+bundled applications, and the application-bundle digest's presence against
+whether applications are bundled; archive bytes are not re-hashed. Add
+`--mise-toml mise.toml` when checking a source-development checkout.
 
 `doctor --compat` prints the embedded compatibility report: pinned OTP, ERTS,
 Elixir, Gleam, `rebar3`, and Rust versions; active runtime capabilities (`jit`,
