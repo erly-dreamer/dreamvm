@@ -142,9 +142,9 @@ impl Release<'_> {
     /// [`ReleaseError::SysConfig`] carrying the typed `erly_release::config` error.
     ///
     /// The walker maps both `sys.config` and `sys.config.src` to
-    /// [`Self::sys_config_bytes`]; a `.src` file whose `${VAR}` placeholders are
-    /// not yet expanded is not a valid `file:consult/1` term and surfaces as a
-    /// parse error rather than a fabricated value.
+    /// [`Self::sys_config_bytes`] and parses `.src` bytes as-is: a placeholder
+    /// inside a quoted string such as `"${VAR}"` survives as literal text, and
+    /// a template that is not valid Erlang source surfaces as a parse error.
     ///
     /// The parse runs on each call; callers that need the value repeatedly
     /// should cache the result themselves.
@@ -195,7 +195,7 @@ pub struct ApplicationDir<'a> {
     ///
     /// Keys are the module name atoms derived from the filename stem (e.g.
     /// `lists`, `gen_server`). Callers wanting to parse the bytes into a
-    /// typed [`erly_beam::ParsedBeam`] call `ParsedBeam::from_bytes`
+    /// typed [`erly_beam::ParsedBeam`] call `ParsedBeam::parse`
     /// on each value.
     pub beams: BTreeMap<Atom, &'a [u8]>,
     /// Path -> bytes for any `lib/<App>-<Vsn>/` entry that did not match

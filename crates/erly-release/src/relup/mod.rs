@@ -140,8 +140,7 @@ pub use crate::appup::{
 /// -- each script entry's `Descr`, `code_change` extras, `sync_nodes`
 /// ids, and `sync_nodes` / `apply` argument lists are all arbitrary user
 /// terms -- rather than deep-copying each one. Callers who need the input
-/// term afterwards clone before calling. Same contract as
-/// `erly_erl_ast::parse_forms`.
+/// term afterwards clone before calling.
 ///
 /// Errors carry no source positions -- `.relup` terms have none.
 pub fn from_term(term: erly_etf::Term) -> Result<Relup, RelupError> {

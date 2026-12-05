@@ -2,9 +2,9 @@
 //! `$ROOT/releases/RELEASES` registry.
 //!
 //! The `from_tarball_bytes` function (behind `feature = "tarball"`) takes the
-//! raw bytes of a release
-//! tarball (a `.tar.gz` produced by `systools:make_tar/2,3`, by rebar3's
-//! release task, or by Mix release) and returns a typed [`Release`]
+//! decompressed tar bytes of a release tarball (a `.tar.gz` produced by
+//! `systools:make_tar/2,3`, by rebar3's release task, or by Mix release,
+//! passed through `decompress_if_gzip`) and returns a typed [`Release`]
 //! enumerating the applications it contains, their per-application BEAM
 //! modules, the parsed release resource (`.rel`) file, and raw byte slices
 //! into the tarball for the boot script (`.script` / `.boot`), the upgrade
@@ -93,7 +93,7 @@
 //! - [`erly_etf`] - external term format; the [`erly_etf::Term`] that
 //!   [`from_rel_term`] and [`from_releases_term`] accept.
 //! - [`erly_beam`] - parse the raw `.beam` bytes exposed by
-//!   [`ApplicationDir::beams`] via `ParsedBeam::from_bytes`.
+//!   [`ApplicationDir::beams`] via `ParsedBeam::parse`.
 //! - [`boot_script`] - parse the `.boot` / `.script` bytes surfaced by
 //!   [`Release::boot`] / [`Release::script`].
 //! - [`relup`] - parse the `relup` bytes surfaced by [`Release::relup`].

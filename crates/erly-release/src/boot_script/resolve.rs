@@ -26,9 +26,11 @@
 //!   `exit(cannot expand $Var in bootfile)`. We surface it as
 //!   [`ResolveError::UnboundVariable`] rather than panicking.
 //! - There is **no `${VAR}` brace form** and **no mid-string
-//!   substitution**: only a single bare `$Var` prefix. Brace syntax
-//!   and embedded `$` elsewhere in the string are left untouched (and
-//!   for the brace case the "variable" name would include the `{`).
+//!   substitution**: only a single leading `$Var` prefix is expanded.
+//!   The name is everything between the leading `$` and the first
+//!   `/`, taken literally: `${VAR}/rest` looks up `{VAR}` and `$A$B/x`
+//!   looks up `A$B`. A `$` in a path without a leading `$`, or in the
+//!   suffix after the first `/`, is left untouched.
 //! - Variable names are matched **case-sensitively** (OTP keys the
 //!   `Vars` map on the exact binary).
 
@@ -106,13 +108,13 @@ impl BootScript {
     /// `path` instructions against `lookup`, returning the script with
     /// the placeholders expanded.
     ///
-    /// Consumes `self` and rewrites the path strings in place. A real
-    /// `.boot` script is hundreds of instructions, most of them
-    /// [`Instruction::PrimLoad`] and [`Instruction::Apply`] carrying
-    /// arbitrary `Term` trees; taking `&self` meant deep-copying every one
-    /// of them to change the handful that hold a placeholder. A caller that
-    /// needs the unresolved script keeps a clone -- the same contract
-    /// `erly_erl_ast::parse_forms` uses.
+    /// Consumes `self` and rewrites only the path strings that begin with
+    /// `$`. A real `.boot` script is hundreds of instructions, most of
+    /// them [`Instruction::PrimLoad`] module lists and
+    /// [`Instruction::Apply`] calls with `Term` arguments; taking `&self`
+    /// would deep-copy every one of them to change the handful that hold
+    /// a placeholder. A caller that needs the unresolved script keeps a
+    /// clone.
     ///
     /// Only [`Instruction::Path`] entries carry placeholders; every other
     /// instruction passes through untouched. Resolution follows
@@ -153,7 +155,7 @@ impl BootScript {
     {
         for instruction in &mut self.instructions {
             if let Instruction::Path(paths) = instruction {
-                for path in paths.iter_mut() {
+                for path in paths.iter_mut().filter(|p| p.starts_with('$')) {
                     *path = resolve_path(path, &lookup)?;
                 }
             }
@@ -315,7 +317,7 @@ mod tests {
                     // Absolute path passed through unchanged.
                     "/home/me/proj/_build/default/lib/app/ebin".to_string(),
                 ]),
-                // Apply cloned unchanged.
+                // Apply passes through unchanged.
                 Instruction::Apply(ApplyMfa {
                     module: Atom::known("application"),
                     function: Atom::known("start_boot"),
@@ -333,15 +335,18 @@ mod tests {
         let script = BootScript {
             name: "Erlang/OTP".to_string(),
             vsn: "15.2".to_string(),
-            instructions: vec![Instruction::Path(vec![
-                "$ROOT/lib/kernel/ebin".to_string(),
-                "$MISSING/ebin".to_string(),
-            ])],
+            instructions: vec![
+                Instruction::Path(vec![
+                    "$ROOT/lib/kernel/ebin".to_string(),
+                    "$FIRST/ebin".to_string(),
+                ]),
+                Instruction::Path(vec!["$SECOND/ebin".to_string()]),
+            ],
         };
         assert_eq!(
             script.resolve_paths(root_only).unwrap_err(),
             ResolveError::UnboundVariable {
-                var: "MISSING".to_string()
+                var: "FIRST".to_string()
             }
         );
     }

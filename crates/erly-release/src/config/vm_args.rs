@@ -77,7 +77,7 @@ pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
     })?;
 
     let mut flags = Vec::new();
-    for (idx, line) in split_logical_lines(text).into_iter().enumerate() {
+    for (idx, line) in logical_lines(text).enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         // `tokenize_line` already allocated one `String` per token;
         // consume them into the flag rather than cloning each one and
@@ -112,34 +112,9 @@ pub fn parse_vm_args(bytes: &[u8]) -> Result<VmArgs, VmArgsError> {
 /// as ordinary whitespace, so a bare `\r` ends a token (and here, a
 /// logical line) like any other line ending. A `\r\n` pair counts as a
 /// single line ending, not two empty lines.
-fn split_logical_lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                lines.push(&text[start..i]);
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                lines.push(&text[start..i]);
-                i += 1;
-                // Consume a following `\n` so `\r\n` is one line ending.
-                if i < bytes.len() && bytes[i] == b'\n' {
-                    i += 1;
-                }
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    if start < bytes.len() {
-        lines.push(&text[start..]);
-    }
-    lines
+fn logical_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
 }
 
 /// Tokenize one logical line into its flag name and argument tokens,

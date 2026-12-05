@@ -1,7 +1,12 @@
 //! Error types for `erly-release`.
 //!
-//! All variants surface structural problems in the tarball or `.rel` term.
-//! No source positions -- tarball entries have paths, not line numbers.
+//! [`ReleaseError`] covers the tarball walker, `.rel` parsing, the typed
+//! artifact accessors on [`crate::Release`], and the `RELEASES` registry.
+//! A tarball error about a specific entry names that entry's path; gzip,
+//! tar framing, and missing-file errors carry none. Errors from parsing
+//! consulted source text (`.rel`, `RELEASES`) keep the typed
+//! [`erly_etf::consult::ParseError`] with its source position; nested
+//! artifact errors keep their own typed source.
 
 use std::io;
 
@@ -253,10 +258,12 @@ pub enum ReleaseError {
     /// inspect the structured failure (term parse, empty file, trailing term,
     /// bad shape) without string-parsing the message.
     ///
-    /// A `sys.config.src` entry occupies the same `sys_config_bytes` slot; if
-    /// it still contains unexpanded `${VAR}` placeholders (OTP expands these at
-    /// boot via `RELEASE_*` env substitution) it is not a valid `file:consult/1`
-    /// term and surfaces here as a parse error rather than a fabricated value.
+    /// A `sys.config.src` entry occupies the same `sys_config_bytes` slot. OTP
+    /// does not expand it: a release tool outside OTP turns `sys.config.src`
+    /// into the final `sys.config` after unpacking. The `.src` bytes are parsed
+    /// as-is: a placeholder inside a quoted string such as `"${VAR}"` survives
+    /// as literal text, and a template that is not valid Erlang source
+    /// surfaces here as a parse error.
     #[error("sys.config parse failed: {source}")]
     SysConfig {
         /// The structured `sys.config` error.
