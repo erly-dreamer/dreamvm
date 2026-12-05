@@ -1,4 +1,4 @@
-//! Qualification suite for `S6-C` Part 2:
+//! BEAM grain qualification suite:
 //! - BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVM.Grain` (`0` `tokio` required on `beam-core + grains`;
 //!   the Tokio-free witness is the run built with `--no-default-features --features beam-core,grains`,
 //!   under which the gate admits no Tokio; under default features the same cases run with Tokio linked)
@@ -350,9 +350,14 @@ run_base() ->
     %% The passivation that handed its mail on still counts as one.
     true = (maps:get(total_passivations, dreamvm_grain:info()) =:= Passivations + 1),
 
-    %% StatelessWorker pool serves calls cleanly.
-    {worker, WPid, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
-    true = is_pid(WPid),
+    %% StatelessWorker pool starts a distinct worker per call up to its cap of 3!
+    {worker, WPid1, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
+    {worker, WPid2, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
+    {worker, WPid3, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),
+    true = is_pid(WPid1),
+    true = (WPid2 =/= WPid1),
+    true = (WPid3 =/= WPid1),
+    true = (WPid3 =/= WPid2),
     ok.
 "#;
 
@@ -494,7 +499,7 @@ handle_call({buggy_stale_3tuple, PeerId}, _From, StaleS0) ->
     {reply, would_clobber, StaleS0 + 1};
 handle_call({buggy_stale_noreply, PeerId, NotifyPid}, From, StaleS0) ->
     _ = dreamvm_grain:call({reentrant_guard_grain, PeerId}, {bounce_to, <<"A-noreply">>, 6}),
-    NotifyPid ! {from_seen, is_pid(From)},
+    NotifyPid ! {from_seen, From},
     {noreply, StaleS0 + 1}.
 
 handle_continue({after_bounce, InnerVal}, LatestState) ->
@@ -587,20 +592,22 @@ run() ->
     true = (CurR > StartR),
     50 = dreamvm_grain:call({reentrant_guard_grain, <<"A-stale">>}, get),
 
-    %% 5. Stale `{noreply, StaleS0 + 1}` also rejects and preserves `60`!
+    %% 5. Stale `{noreply, StaleS0 + 1}` also rejects and preserves `60`, and the
+    %%    callback observes the invoking process as its `From`!
     Self = self(),
-    {error, {reentrant_state_conflict, _, _}} =
+    {error, {reentrant_state_conflict, NoRepStart, NoRepCur}} =
         dreamvm_grain:call({reentrant_guard_grain, <<"A-noreply">>}, {buggy_stale_noreply, <<"B">>, Self}),
-    receive {from_seen, true} -> ok after 1000 -> erlang:error(missing_from_seen) end,
+    true = (NoRepCur > NoRepStart),
+    receive {from_seen, Caller} when Caller =:= Self -> ok
+            after 1000 -> erlang:error(missing_from_seen) end,
     60 = dreamvm_grain:call({reentrant_guard_grain, <<"A-noreply">>}, get),
 
     %% 6. `reentrancy => interleave`: unrelated caller mutates while outer turn awaits helper ->
     %%    outer stale 3-tuple rejected with `reentrant_state_conflict` and `125` preserved!
-    SlowCaller = spawn_link(fun() ->
+    spawn_link(fun() ->
         Res = dreamvm_grain:call({interleave_guard_grain, <<"I-1">>}, {slow_stale, Self}),
         Self ! {slow_done, Res}
     end),
-    _ = SlowCaller,
     HoldPid = receive {entered_hold, HP} -> HP after 2000 -> erlang:error(no_hold_enter) end,
     125 = dreamvm_grain:call({interleave_guard_grain, <<"I-1">>}, {fast_add, 25}),
     HoldPid ! release_hold,
@@ -703,8 +710,8 @@ handle_call(read_val, _From, S) ->
     {reply, {maps:get(val, S), maps:get(text, S)}}.
 "#;
 
-    let snap_fun_erl = r#"
--module(snap_etf_fun_grain).
+    let snap_identity_erl = r#"
+-module(snap_etf_identity_grain).
 -behaviour(dreamvm_grain).
 -export([activate/2, handle_call/3]).
 
@@ -713,17 +720,17 @@ activate(_Id, fresh) ->
 activate(_Id, {snapshot, S}) ->
     {ok, S}.
 
-handle_call({arm_fun, Factor}, _From, #{creator := C} = S) ->
+handle_call({arm_mul, Factor}, _From, #{creator := C} = S) ->
     Tok = make_ref(),
     {reply, {armed, Tok, C}, S#{mul := Factor, token := Tok}};
-handle_call({apply_fun, Input}, _From, #{mul := M, token := Tok, creator := C}) ->
+handle_call({apply_mul, Input}, _From, #{mul := M, token := Tok, creator := C}) ->
     {reply, {Input * M, Tok, C}}.
 "#;
 
     let driver_erl = r#"
 -module(journal_and_snap_driver).
--export([phase1_live/0, phase2_after_crash_and_passivate/0, phase3_corrupt_check/0,
-         phase4_after_repair/0]).
+-export([phase1_live/0, phase2_replay_after_crash/0, phase2_wake_fast_lane_grain/0,
+         phase2_wake_identity_grain/0, phase3_corrupt_check/0, phase4_after_repair/0]).
 
 phase1_live() ->
     persistent_term:put(ledger_peer_calls, 0),
@@ -736,7 +743,7 @@ phase1_live() ->
         journal_filter => calls_and_reminders_only
     }),
     ok = dreamvm_grain:register_type(snap_fast_grain, #{durability => snapshot}),
-    ok = dreamvm_grain:register_type(snap_etf_fun_grain, #{durability => snapshot}),
+    ok = dreamvm_grain:register_type(snap_etf_identity_grain, #{durability => snapshot}),
 
     %% Deposit 40 with request_id => 999111 -> AuthVal = 45, FeeBonus = 10 -> NewS = 55!
     55 = dreamvm_grain:call(
@@ -758,14 +765,14 @@ phase1_live() ->
     ok = dreamvm_grain:cast({journal_wallet_grain, <<"w-1">>}, {ephemeral_bump, 500}),
     595 = dreamvm_grain:call({journal_wallet_grain, <<"w-1">>}, get),
 
-    %% Populate fast-lane pure-data grain and ETF-fallback fun-carrying grain!
+    %% Populate fast-lane pure-data grain and ETF-fallback identity-bearing grain!
     ok = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, {put_tag, 4242}),
-    {armed, Tok, Creator} = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {arm_fun, 6}),
+    {armed, Tok, Creator} = dreamvm_grain:call({snap_etf_identity_grain, <<"id-1">>}, {arm_mul, 6}),
     true = is_reference(Tok) andalso is_pid(Creator),
-    persistent_term:put(snap_fun_identities, {Tok, Creator}),
+    persistent_term:put(snap_identities, {Tok, Creator}),
     ok.
 
-phase2_after_crash_and_passivate() ->
+phase2_replay_after_crash() ->
     %% Wallet was hard-evicted without passivating:
     %% - Replays journaled calls -> recovers `95` (NOT ephemeral cast `500`!).
     %% - External `effect/2` and outbound `ledger_peer_grain` call MUST NOT re-execute on replay!
@@ -781,12 +788,18 @@ phase2_after_crash_and_passivate() ->
         #{request_id => 999222}
     ),
     ExecsBefore = persistent_term:get(wallet_deposit_execs),
+    ok.
 
-    %% Wake passivated `snap_fast_grain` (FastLane) and `snap_etf_fun_grain` (PortableEtf)!
+%% Woken on its own so the host-wide per-lane restore counters can be sampled
+%% between the two fixture grains' wakes.
+phase2_wake_fast_lane_grain() ->
     {4242, <<"fast-lane-raw-words">>} = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, read_val),
+    ok.
+
+phase2_wake_identity_grain() ->
     %% The restored state holds the very reference and pid it stored.
-    {Tok, Creator} = persistent_term:get(snap_fun_identities),
-    {54, Tok, Creator} = dreamvm_grain:call({snap_etf_fun_grain, <<"fun-1">>}, {apply_fun, 9}),
+    {Tok, Creator} = persistent_term:get(snap_identities),
+    {54, Tok, Creator} = dreamvm_grain:call({snap_etf_identity_grain, <<"id-1">>}, {apply_mul, 9}),
     ok.
 
 phase3_corrupt_check() ->
@@ -811,7 +824,7 @@ phase4_after_repair() ->
             ("ledger_peer_grain", ledger_peer_erl),
             ("journal_wallet_grain", wallet_erl),
             ("snap_fast_grain", snap_grains_erl),
-            ("snap_etf_fun_grain", snap_fun_erl),
+            ("snap_etf_identity_grain", snap_identity_erl),
             ("journal_and_snap_driver", driver_erl),
         ],
     );
@@ -825,29 +838,51 @@ phase4_after_repair() ->
     host.evict_without_passivate_blocking(&wallet_key, Duration::from_secs(2))
         .expect("evict");
 
-    // Gracefully passivate `snap_fast_grain` and `snap_etf_fun_grain` so both write `DREAM_GRAIN_SNAP_V1`!
+    // Gracefully passivate `snap_fast_grain` and `snap_etf_identity_grain` so both write `DREAM_GRAIN_SNAP_V1`!
     let fast_key = GrainKey::from_static("snap_fast_grain", "f-1");
-    let fun_key = GrainKey::from_static("snap_etf_fun_grain", "fun-1");
+    let identity_key = GrainKey::from_static("snap_etf_identity_grain", "id-1");
     host.passivate_grain_blocking(&fast_key, Duration::from_secs(2))
         .expect("passivate fast grain");
-    host.passivate_grain_blocking(&fun_key, Duration::from_secs(2))
-        .expect("passivate fun grain");
+    host.passivate_grain_blocking(&identity_key, Duration::from_secs(2))
+        .expect("passivate identity grain");
 
     let info_before = host.info();
     assert_eval_ok(
         &mut vm,
         "journal_and_snap_driver",
-        "phase2_after_crash_and_passivate",
+        "phase2_replay_after_crash",
     );
-    let info_after = host.info();
-
-    assert!(
-        info_after.fast_lane_restores > info_before.fast_lane_restores,
-        "pure-data BEAM grain must restore via DREAM_GRAIN_SNAP_V1 [RawWord] FastLane"
+    // Each fixture grain's wake is sampled on its own: waking the pure-data
+    // grain moves only the fast-lane counter, and waking the identity-bearing
+    // grain moves only the portable-ETF counter. A swap of the two per-lane
+    // restore counters at the restore site cannot satisfy both wake samples.
+    assert_eval_ok(
+        &mut vm,
+        "journal_and_snap_driver",
+        "phase2_wake_fast_lane_grain",
     );
+    let after_fast = host.info();
     assert!(
-        info_after.etf_fallback_restores > info_before.etf_fallback_restores,
-        "fun/pid BEAM grain must restore via DREAM_GRAIN_SNAP_V1 PortableEtf fallback"
+        after_fast.fast_lane_restores > info_before.fast_lane_restores,
+        "waking the pure-data snapshot grain must count FastLane restores"
+    );
+    assert_eq!(
+        after_fast.etf_fallback_restores, info_before.etf_fallback_restores,
+        "waking the pure-data snapshot grain must not count a portable-ETF restore"
+    );
+    assert_eval_ok(
+        &mut vm,
+        "journal_and_snap_driver",
+        "phase2_wake_identity_grain",
+    );
+    let after_identity = host.info();
+    assert!(
+        after_identity.etf_fallback_restores > after_fast.etf_fallback_restores,
+        "waking the identity-bearing snapshot grain must count portable-ETF restores"
+    );
+    assert_eq!(
+        after_identity.fast_lane_restores, after_fast.fast_lane_restores,
+        "waking the identity-bearing snapshot grain must not count a fast-lane restore"
     );
 
     // Inject a tampered `DREAM_GRAIN_SNAP_V1` record into `default_store` and assert safe error value!
@@ -2061,6 +2096,16 @@ end
             .unwrap();
         // Main copy `100` + minority branch `45` folded via `merge/3` (`WSum + BSum`) = `145`.
         assert_eq!(merged_sum, 145);
+        let merged_nodes: Vec<String> = merged_map
+            .get(&Atom::known("merged_nodes"))
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(
+            merged_nodes,
+            vec![n1.as_str().to_owned()],
+            "the merge must record the branch's origin node"
+        );
         assert!(shared_store.list_branches(&avail_key).unwrap().is_empty());
 
         // --------------------------------------------------------------------
@@ -2086,7 +2131,7 @@ end
             .node()
             .grain_host()
             .set_default_store(Arc::clone(&shared_store));
-        let _: Atom = vm3_reborn
+        let ok_reborn_reg: Atom = vm3_reborn
             .node()
             .eval(
                 "poly_cluster_setup",
@@ -2095,7 +2140,8 @@ end
                 timeout,
             )
             .await
-            .unwrap();
+            .expect("register_all on restarted vm3");
+        assert_eq!(ok_reborn_reg.as_str(), "ok");
         vm3_reborn
             .node()
             .enable_grain_cluster(Arc::clone(vm3_reborn.core_node()), voters.iter().cloned())
