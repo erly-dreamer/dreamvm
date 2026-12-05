@@ -6,6 +6,9 @@
 //! binds it and registers it through the `epmd_module`, so as in OTP no peer
 //! reaches the node before `net_kernel` exists. A boot whose kernel starts no
 //! `net_sup` runs the same sequence from the bare `dreamvm_net_kernel`.
+//! Outbound-only nodes (`dist_listen false`) skip both steps: they start
+//! through [`DistBringup::start_outbound`] with no listener and no EPMD
+//! registration, dialing peers only.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -97,16 +100,19 @@ impl DistBringup {
         Ok(qualified)
     }
 
+    /// The configured EPMD registrar address, or loopback:4369 as in OTP.
+    fn epmd_addr(&self) -> SocketAddr {
+        self.config
+            .dist
+            .epmd
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)))
+    }
+
     /// Starts a node that only dials out (`dist_listen false`): no listener and no
     /// EPMD registration. A node named `undefined@Host` takes its name from the
     /// first peer it connects to.
     fn start_outbound(&self, opts: &NodeStartOptions) -> Result<StartedNode, DaemonError> {
-        let epmd_addr = self
-            .config
-            .dist
-            .epmd
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
-        let mut node = self.configure(opts, epmd_addr)?;
+        let mut node = self.configure(opts, self.epmd_addr())?;
         if node.local_name().name() == "undefined" {
             node = node.with_dynamic_name();
         }
@@ -145,10 +151,7 @@ impl DistBringup {
         needed: bool,
     ) -> Result<(Option<EpmdLease>, SocketAddr), DaemonError> {
         let config = &self.config;
-        let configured_epmd_addr = config
-            .dist
-            .epmd
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+        let configured_epmd_addr = self.epmd_addr();
         let epmd_lease = if !needed || config.dist.erl_dist_port.is_some() {
             None
         } else {
