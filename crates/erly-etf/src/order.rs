@@ -576,6 +576,8 @@ fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
 
 pub(crate) enum IntegerMagnitude<'a> {
     Inline([u8; 8]),
+    /// Borrowed bignum digits, trimmed of high-order zero bytes once at
+    /// construction so [`Self::as_slice`] is a direct projection.
     Borrowed(&'a [u8]),
 }
 
@@ -583,7 +585,7 @@ impl IntegerMagnitude<'_> {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline(bytes) => trim(bytes),
-            Self::Borrowed(bytes) => trim(bytes),
+            Self::Borrowed(bytes) => bytes,
         }
     }
 }
@@ -604,7 +606,7 @@ pub(crate) fn int_sign_mag(t: &Term) -> (bool, IntegerMagnitude<'_>) {
         ),
         Term::BigInt(BigInt { sign, digits }) => (
             matches!(sign, Sign::Negative),
-            IntegerMagnitude::Borrowed(digits),
+            IntegerMagnitude::Borrowed(trim(digits)),
         ),
         _ => unreachable!("int_sign_mag on non-integer term"),
     };
