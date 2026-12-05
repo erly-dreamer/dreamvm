@@ -43,9 +43,10 @@ const FAULT_EXIT: u32 = 1;
 pub struct NativeCompletedRecord {
     /// Terminated actor immediate PID.
     pub pid: RawWord,
-    /// Whether the actor exited normally (`:normal` / `:ok`) vs abnormally.
+    /// Whether the actor completed its final turn (`true`) vs faulted or was
+    /// terminated (`false`).
     pub normal: bool,
-    /// Detached exit reason or return value.
+    /// The completed turn's return value, or the detached exit reason on a fault.
     pub value: DetachedTerm,
 }
 

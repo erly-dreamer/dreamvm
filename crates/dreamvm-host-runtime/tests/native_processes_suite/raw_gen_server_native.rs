@@ -210,9 +210,10 @@ impl Request for Count {
     type Reply = i64;
 }
 
-/// A raw gen_server's demonitor drops a `DOWN` still in flight, as OTP does.
+/// A raw gen_server's demonitor drops a `DOWN` it has not yet delivered, as
+/// OTP does.
 #[test]
-fn a_raw_gen_server_never_receives_a_down_in_flight_at_demonitor() {
+fn a_raw_gen_server_never_receives_a_down_after_demonitor() {
     let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM boots");
     let node = vm.node();
     let victim = node

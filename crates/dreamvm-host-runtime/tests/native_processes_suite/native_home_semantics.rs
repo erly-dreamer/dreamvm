@@ -1291,11 +1291,11 @@ fn a_down_in_flight_at_demonitor_never_arrives() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
-/// A fiber's demonitor drops a `DOWN` still in flight, as the other contexts' does:
-/// it monitors, kills, and demonitors in one turn, before the victim's `DOWN` folds.
+/// A fiber that monitors, kills, and demonitors in one turn receives its
+/// self-sent marker first, and no `DOWN` follows the demonitor.
 #[cfg(feature = "fiber")]
 #[test]
-fn a_fiber_never_receives_a_down_in_flight_at_demonitor() {
+fn a_fiber_never_receives_a_down_after_demonitor() {
     let vm = boot();
     let node = vm.node();
     let victim = node
@@ -1363,10 +1363,10 @@ impl TypedGenServer for InFlightWatcher {
     }
 }
 
-/// A typed service's demonitor drops a `DOWN` still in flight, as the other
-/// contexts' does.
+/// A typed service's demonitor drops a `DOWN` it has not yet delivered, as
+/// the other contexts' does.
 #[test]
-fn a_typed_service_never_receives_a_down_in_flight_at_demonitor() {
+fn a_typed_service_never_receives_a_down_after_demonitor() {
     let vm = boot();
     let node = vm.node();
     let victim = node

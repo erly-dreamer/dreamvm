@@ -4237,8 +4237,7 @@ impl StackfulFiberDriver {
 
 #[cfg(feature = "fiber")]
 impl StackfulFiberDriver {
-    /// `pid` on this VM, or why an effect cannot reach it.
-    /// `link(Pid)` from the fiber process `me`.
+    /// `link(Pid)` from the fiber process `me`, on this VM or a remote one.
     fn fiber_link(&self, me: RawWord, target: &ErlPid) -> Result<(), ProcessEffectError> {
         let target_raw = match effect_target(&self.inner, target)? {
             EffectTarget::Local(raw) => raw,
