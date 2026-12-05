@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Rust extension handlers attached to a VM backend.
 //!
-//! A backend offers each allowed event to every registered [`LogHandler`].
+//! A backend offers every event an emitting caller passed to
+//! [`emit`](crate::logging::backend::emit) to each registered [`LogHandler`].
 //! Handlers run inline and should return quickly. This registry is a DREAM Rust
 //! extension; OTP's `logger:add_handler/3` registry remains inside
 //! `logger.beam` and has its own contract.
@@ -10,11 +11,17 @@ use crate::logging::event::LogEvent;
 
 /// A consumer of log events beyond the default `tracing` bridge.
 ///
-/// Implementors receive every event that passed the primary `allow/2` gate, in
-/// emit order. Handlers must be cheap and non-blocking: they run inline on the
-/// emitting thread (the gen_event-notify analogue), so a slow handler slows the
-/// logging caller, the same back-pressure shape OTP's synchronous handlers
-/// have.
+/// Implementors receive every event an emitting caller passed to `emit`.
+/// Filtering is the caller's choice: callers that want the
+/// [`allow`](crate::logging::backend::allow) gate run it before `emit`, and
+/// `emit` does not re-check it, so an `emit` call reaches handlers at
+/// whatever level the caller passed. Concurrent emissions from different
+/// threads can invoke handlers concurrently. Delivery order is the order
+/// this VM's `emit` calls interleave across its threads, not a global total
+/// order. Handlers must be cheap and non-blocking: they run inline on the
+/// emitting thread (the gen_event-notify analogue), so a slow handler slows
+/// the logging caller, the same back-pressure shape OTP's synchronous
+/// handlers have.
 pub trait LogHandler: Send + Sync + 'static {
     /// A stable identifier used to replace or remove the handler.
     fn id(&self) -> &str;
@@ -119,8 +126,11 @@ mod tests {
         }
     }
 
+    /// Removes a handler whose `Drop` panics; the registry's own guards
+    /// recover a poisoned lock, so what this pins down is that the registry
+    /// stays usable afterwards, including the removed handler's slot.
     #[test]
-    fn a_panicking_handler_drop_does_not_poison_the_registry() {
+    fn a_panicking_handler_drop_leaves_the_registry_usable() {
         let _vm = crate::logging::backend::enter_test_vm();
         add_handler(Box::new(PanicsOnDrop));
         let removal = std::panic::catch_unwind(|| remove_handler("test-handler-panics-on-drop"));

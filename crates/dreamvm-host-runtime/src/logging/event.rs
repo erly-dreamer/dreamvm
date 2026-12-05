@@ -228,7 +228,7 @@ mod tests {
     use erly_symbols::Atom;
 
     #[test]
-    fn encoded_event_keeps_level_message_and_meta() {
+    fn etf_event_projects_level_message_and_meta() {
         let term = EtfTerm::Map(vec![
             (
                 EtfTerm::Atom(Atom::known("level")),
@@ -241,12 +241,18 @@ mod tests {
                     EtfTerm::Binary(b"hello".to_vec()),
                 ]),
             ),
-            (EtfTerm::Atom(Atom::known("meta")), EtfTerm::Map(vec![])),
+            (
+                EtfTerm::Atom(Atom::known("meta")),
+                EtfTerm::Map(vec![(
+                    EtfTerm::Atom(Atom::known("domain")),
+                    list(chars("test"), EtfTerm::Nil),
+                )]),
+            ),
         ]);
         let event = from_etf_event(&term).expect("well-formed event");
         assert_eq!(event.level, Level::Error);
         assert_eq!(event.message, "hello");
-        assert!(event.meta.is_empty());
+        assert_eq!(event.meta, vec![("domain".to_owned(), "test".to_owned())]);
     }
 
     fn chars(text: &str) -> Vec<EtfTerm> {

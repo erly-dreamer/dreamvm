@@ -982,15 +982,30 @@ mod tests {
         assert!(json.contains("\"version\""), "{json}");
         assert!(json.contains("Received SIGUSR1"), "{json}");
         assert!(json.contains("2026-05-29T12:34:56Z"), "{json}");
-        // Per-process fields.
-        assert!(json.contains("acceptance_counter"), "{json}");
-        assert!(json.contains("<0.42.0>"), "{json}");
-        assert!(
-            json.contains("987654") || json.contains("987,654"),
+
+        // Each process entry carries its own fields: the busy process's
+        // reductions sit under its pid, and the sparse sibling renders its
+        // absent optionals as explicit nulls rather than dropping the member.
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let processes = value["processes"].as_array().expect("processes array");
+        assert_eq!(processes.len(), dump.processes.len(), "{json}");
+        assert_eq!(processes[0]["pid"].as_str(), Some("<0.42.0>"), "{json}");
+        assert_eq!(
+            processes[0]["registered_name"].as_str(),
+            Some("acceptance_counter"),
             "{json}"
         );
-        // A null optional renders explicitly (the sparse process's reductions).
-        assert!(json.contains("null"), "{json}");
+        assert_eq!(
+            processes[0]["reductions"].as_u64(),
+            Some(987_654),
+            "the busy process's reductions render under its own entry: {json}"
+        );
+        assert_eq!(
+            processes[1].get("reductions"),
+            Some(&serde_json::Value::Null),
+            "the sparse process's reductions render as an explicit null member, not a dropped key: {json}"
+        );
+
         // Sections.
         assert!(json.contains("presence"), "{json}");
         assert!(json.contains("peer@host"), "{json}");
@@ -1056,8 +1071,16 @@ mod tests {
     #[test]
     fn capture_recent_log_mirrors_the_ring_snapshot() {
         let backend = crate::logging::Backend::default();
+        // Two distinguishable events, one carrying metadata, so the zipped
+        // comparison pins the capture order as well as the projection.
+        backend.emit(LogEvent::new(
+            Level::Warning,
+            "first marker",
+            vec![("mfa".to_string(), "acceptance:loop/1".to_string())],
+        ));
         backend.emit(LogEvent::new(Level::Info, "dump marker", Vec::new()));
         let snapshot = backend.recent_events();
+        assert_eq!(snapshot.len(), 2);
         let mut dump = CrashDump::new("test", "now", "DREAM test");
         dump.capture_recent_log_from(&backend);
 
@@ -1067,6 +1090,13 @@ mod tests {
             assert_eq!(entry.message, event.message);
             assert_eq!(entry.meta, event.meta);
         }
+        // The populated-metadata row survives with its pairs.
+        assert!(
+            dump.recent_log.iter().any(|entry| entry.message == "first marker"
+                && entry.meta == vec![("mfa".to_owned(), "acceptance:loop/1".to_owned())]),
+            "{:?}",
+            dump.recent_log
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1076,12 +1106,14 @@ mod tests {
     /// `crashdump_to_text` emits the mandatory OTP header and terminator.
     ///
     /// The text format is consumed by `crashdump_viewer:start/1`
-    /// (`lib/observer/src/crashdump_viewer.erl`). The parser requires:
+    /// (`lib/observer/src/crashdump_viewer.erl`). The format needs:
     ///
     /// - First line: `=erl_crash_dump:0.5` (the file magic).
     /// - Last content line: `=end` (the `tag_to_atom("end") -> ?ende`
     ///   clause in the parser -- `?ende` is the Erlang macro name; the on-disk
-    ///   text is `=end\n`).
+    ///   text is `=end\n`). `=end` is what marks a dump as complete: a dump
+    ///   missing it still loads, but the viewer flags it as truncated, so
+    ///   every complete dump ends here.
     ///
     /// Sources: `erts/emulator/beam/erl_crash_dump.c::do_crash_dump` (header),
     /// `lib/observer/src/crashdump_viewer.erl::tag_to_atom` (terminator).
@@ -1117,31 +1149,21 @@ mod tests {
         let dump = representative_dump();
         let text = crashdump_to_text(&dump);
 
-        // At least one =proc: section.
-        assert!(
-            text.contains("=proc:"),
-            "text dump must contain at least one =proc: section; got:\n{text}"
-        );
-        // All process pids appear as section headers.
+        // Every process pid appears as its own exact section-header line.
         for proc in &dump.processes {
             let header = format!("=proc:{}", proc.pid);
             assert!(
-                text.contains(&header),
-                "expected {header:?} in text dump; got:\n{text}"
+                text.lines().any(|line| line == header),
+                "expected {header:?} as an exact section line in:\n{text}"
             );
         }
 
-        // At least one =mod: section.
-        assert!(
-            text.contains("=mod:"),
-            "text dump must contain at least one =mod: section; got:\n{text}"
-        );
-        // All module names appear as section headers.
+        // Every module name appears as its own exact section-header line.
         for module in &dump.modules {
             let header = format!("=mod:{}", module.name);
             assert!(
-                text.contains(&header),
-                "expected {header:?} in text dump; got:\n{text}"
+                text.lines().any(|line| line == header),
+                "expected {header:?} as an exact section line in:\n{text}"
             );
         }
     }
@@ -1156,22 +1178,62 @@ mod tests {
         let dump = representative_dump();
         let text = crashdump_to_text(&dump);
 
+        // Every checked value belongs to its owning `=proc:` section, cut at
+        // the next section tag, and is matched as a complete line.
+        let section = |marker: &str| {
+            text.split(marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {marker} section in:\n{text}"))
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        };
+        let has_line = |section: &str, line: &str| section.lines().any(|l| l == line);
+        let busy = section("=proc:<0.42.0>\n");
+        let sparse = section("=proc:<0.43.0>\n");
+
+        assert!(has_line(&busy, "State: Running"), "{busy}");
         // The representative dump has a process with registered_name "acceptance_counter".
-        assert!(text.contains("Name: acceptance_counter"), "{text}");
+        assert!(has_line(&busy, "Name: acceptance_counter"), "{busy}");
         // Spawned as.
-        assert!(text.contains("Spawned as: acceptance:init/1"), "{text}");
+        assert!(has_line(&busy, "Spawned as: acceptance:init/1"), "{busy}");
         // Current call.
-        assert!(text.contains("Current call: acceptance:loop/1"), "{text}");
+        assert!(has_line(&busy, "Current call: acceptance:loop/1"), "{busy}");
         // Message queue length.
-        assert!(text.contains("Message queue length: 3"), "{text}");
+        assert!(has_line(&busy, "Message queue length: 3"), "{busy}");
         // Reductions.
-        assert!(text.contains("Reductions: 987654"), "{text}");
+        assert!(has_line(&busy, "Reductions: 987654"), "{busy}");
         // Stack+heap.
-        assert!(text.contains("Stack+heap: 2584"), "{text}");
+        assert!(has_line(&busy, "Stack+heap: 2584"), "{busy}");
+
         // DREAM does not track old-gen separately, so no `OldHeap:` line is
-        // emitted (the encoder writes it only when an old heap is present;
-        // the reader treats its absence as "no old heap", not an error).
-        assert!(!text.contains("OldHeap:"), "{text}");
+        // emitted anywhere (the encoder writes it only when an old heap is
+        // present; the reader treats its absence as "no old heap", not an
+        // error). The check spans both sections so an `OldHeap:` line on the
+        // sparse sibling cannot hide behind the busy section's absence.
+        for sec in [&busy, &sparse] {
+            assert!(
+                !sec.lines().any(|l| l.starts_with("OldHeap:")),
+                "no OldHeap line may be emitted: {sec}"
+            );
+        }
+
+        // The sparse sibling emits its State but none of its absent optionals.
+        assert!(has_line(&sparse, "State: Waiting"), "{sparse}");
+        for key in [
+            "Name:",
+            "Spawned as:",
+            "Current call:",
+            "Message queue length:",
+            "Reductions:",
+            "Stack+heap:",
+        ] {
+            assert!(
+                !sparse.lines().any(|l| l.starts_with(key)),
+                "sparse section must omit {key}: {sparse}"
+            );
+        }
     }
 
     /// `crashdump_to_text` emits `Current size:` for every `=mod:` section and
@@ -1200,14 +1262,33 @@ mod tests {
         ];
         let text = crashdump_to_text(&dump);
 
-        assert!(text.contains("=mod:mymod"), "{text}");
-        assert!(text.contains("Current size: 8192"), "{text}");
-        assert!(text.contains("Old size: 4096"), "{text}");
-        assert!(text.contains("=mod:nosize"), "{text}");
+        // Each size belongs to its own `=mod:` section, cut at the next tag.
+        let section = |marker: &str| {
+            text.split(marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {marker} section in:\n{text}"))
+                .split('=')
+                .next()
+                .unwrap_or("")
+                .to_owned()
+        };
+        let mymod = section("=mod:mymod\n");
+        // Fields match as complete lines: a duplicate or decorated line does
+        // not satisfy the check.
+        assert!(mymod.lines().any(|l| l == "Current size: 8192"), "{mymod}");
+        assert!(mymod.lines().any(|l| l == "Old size: 4096"), "{mymod}");
+
+        let nosize = section("=mod:nosize\n");
         // nosize has no captured size -> `Current size: 0` (the field is
-        // mandatory in the OTP format). Only `Old size:` stays optional.
-        assert!(text.contains("Current size: 0"), "{text}");
-        let old_size_count = text.matches("Old size:").count();
+        // mandatory in the OTP format). `Old size:` stays optional and is
+        // absent from this section entirely, and the whole text carries the
+        // one `Old size:` line exactly once (mymod's).
+        assert!(nosize.lines().any(|l| l == "Current size: 0"), "{nosize}");
+        assert!(
+            !nosize.lines().any(|l| l.starts_with("Old size:")),
+            "{nosize}"
+        );
+        let old_size_count = text.lines().filter(|l| l.starts_with("Old size:")).count();
         assert_eq!(
             old_size_count, 1,
             "exactly one Old size line (for mymod); got {old_size_count}"
@@ -1287,16 +1368,18 @@ mod tests {
     /// ## What erly-crashdump requires (from its `parse_header` source)
     ///
     /// The header parser at `erly-crashdump/src/parse/header.rs` treats the
-    /// following as mandatory (returns `MissingHeaderField` when absent and the
-    /// dump has an `=end` terminator):
+    /// following as mandatory for a complete dump (returns
+    /// `MissingHeaderField` when absent and the dump has an `=end`
+    /// terminator):
     ///
-    /// - `Slogan:` -- crash reason.
-    /// - `System version:` -- emulator version string.
-    /// - `Atoms: N` -- atom table size; must be a valid u32.
+    /// - the creation-time line (the first body line),
+    /// - `Slogan:` -- crash reason,
+    /// - `System version:` -- emulator version string,
     /// - `Calling Thread:` -- the scheduler/thread that triggered the dump.
     ///
-    /// `crashdump_to_text` always supplies both fields, including an `Atoms: 0`
-    /// fallback when the live atom count is unavailable.
+    /// `Atoms: N` is optional: readers treat its absence as an unknown count,
+    /// so `crashdump_to_text` writes it only when DREAM captured a count and
+    /// never fabricates an `Atoms: 0` line.
     #[cfg(test)]
     mod erly_roundtrip {
         use super::*;
@@ -1354,6 +1437,36 @@ mod tests {
                 .expect("erly-crashdump parses the populated =atoms section");
             let parsed: Vec<&str> = cd.atoms.atoms.iter().map(|a| a.as_str()).collect();
             assert_eq!(parsed, vec!["third", "second", "first"]);
+
+            // A partial capture (fewer rows than the header count) still
+            // renders its rows, in the same descending order.
+            let mut partial = dump_with_atom_count();
+            partial.atom_count = Some(4);
+            partial.atoms = vec!["newer".into(), "older".into()];
+            let partial_text = crashdump_to_text(&partial);
+            let partial_body = partial_text
+                .split("=atoms\n")
+                .nth(1)
+                .expect("the =atoms section is present");
+            let partial_lines: Vec<&str> = partial_body
+                .lines()
+                .take_while(|line| !line.starts_with('='))
+                .collect();
+            assert_eq!(partial_lines, vec!["older", "newer"]);
+            let partial_cd = erly_crashdump::from_bytes(partial_text.as_bytes())
+                .expect("erly-crashdump parses the partial =atoms section");
+            // The header count must stay the declared 4, not shrink to the
+            // two retained rows: OTP Observer numbers the rows from the
+            // declared count down (`crashdump_viewer:get_atoms1/4`), so
+            // writing `Atoms: 2` would misnumber them.
+            assert_eq!(
+                partial_cd.header.atom_count,
+                Some(4),
+                "the partial dump must carry the declared atom count"
+            );
+            let partial_parsed: Vec<&str> =
+                partial_cd.atoms.atoms.iter().map(|a| a.as_str()).collect();
+            assert_eq!(partial_parsed, vec!["older", "newer"]);
         }
 
         /// The full round-trip: `crashdump_to_text` -> `erly_crashdump::from_bytes`.
@@ -1373,14 +1486,20 @@ mod tests {
                 )
             });
 
-            // Header fields that DREAM emits must survive the round-trip.
-            assert!(
-                cd.header.slogan.contains("Received SIGUSR1"),
+            // Header fields that DREAM emits must survive the round-trip
+            // exactly: creation line, slogan, system version, and atom count.
+            assert_eq!(
+                cd.header.created, "2026-06-07T00:00:00Z",
+                "creation line must round-trip; got: {:?}",
+                cd.header.created
+            );
+            assert_eq!(
+                cd.header.slogan, "Received SIGUSR1",
                 "slogan must round-trip; got: {:?}",
                 cd.header.slogan
             );
-            assert!(
-                cd.header.system_version.contains("DREAM 0.5.0"),
+            assert_eq!(
+                cd.header.system_version, "DREAM 0.5.0 [erts-dream] [64-bit]",
                 "system_version must round-trip; got: {:?}",
                 cd.header.system_version
             );
@@ -1458,6 +1577,12 @@ mod tests {
             );
             let proc = &cd.processes.processes[0];
             assert_eq!(
+                format!("<0.{}.{}>", proc.pid.id(), proc.pid.serial()),
+                "<0.1.0>",
+                "the parsed pid must round-trip"
+            );
+            assert_eq!(proc.state, ProcessState::Waiting, "state must round-trip");
+            assert_eq!(
                 proc.registered_name.as_ref().map(|a| a.as_str()),
                 Some("init"),
                 "registered_name must round-trip via erly; got: {:?}",
@@ -1510,8 +1635,12 @@ mod tests {
     // -------------------------------------------------------------------------
 
     /// The producer path -- DREAM's owned [`CrashDump`] mapped through the erly
-    /// builder and `erly_crashdump::encode::encode` -- round-trips: every field
-    /// the reader recovers carries the value DREAM put into the model.
+    /// builder and `erly_crashdump::encode::encode` -- round-trips the fields
+    /// these tests select: for each section (header, processes, modules, ETS,
+    /// distribution, ports, and memory) the reader recovers the checked values
+    /// with what DREAM put into the model. The fence checks selected fields,
+    /// not everything the dump emits; the creation timestamp, for example, is
+    /// written but not compared here.
     ///
     /// This is the regression fence that replaces the old emitter-vs-encoder
     /// comparison. `crashdump_to_text` *is* the encoder now (it builds an
@@ -1562,6 +1691,10 @@ mod tests {
             assert_eq!(mfa.module.as_str(), "acceptance");
             assert_eq!(mfa.function.as_str(), "init");
             assert!(matches!(mfa.args, MfaArgsKind::Arity(1)));
+            let current = p0.current_call.as_ref().expect("current_call survives");
+            assert_eq!(current.module.as_str(), "acceptance");
+            assert_eq!(current.function.as_str(), "loop");
+            assert!(matches!(current.args, MfaArgsKind::Arity(1)));
 
             // Loaded modules: name + current size from DREAM's ModuleInfo.
             assert_eq!(cd.loaded_modules.modules.len(), dump.modules.len());
@@ -1572,13 +1705,18 @@ mod tests {
                 dump.modules[0].current_size_bytes.unwrap()
             );
 
-            // ETS: owner, name, object count, and word count round-trip. The
-            // encoder emits `Words: memory_bytes / 8`, so the recovered word
-            // count (stored back as memory_bytes * 8 by the reader) equals
-            // DREAM's source word count times 8.
+            // ETS: owner, name, type, object count, and word count round-trip.
+            // The encoder emits `Words: <word count>` (saturating) and the
+            // reader multiplies by the 8-byte word size, so the parsed
+            // `memory_bytes` equals DREAM's source word count times 8.
             assert_eq!(cd.ets_tables.tables.len(), dump.ets_tables.len());
             let t = &cd.ets_tables.tables[0];
             let src_ets = &dump.ets_tables[0];
+            assert_eq!(
+                t.owner.as_ref().map(fmt_pid_for_test),
+                Some(src_ets.owner.clone()),
+                "the table owner must round-trip"
+            );
             assert_eq!(
                 t.registered_name.as_ref().map(|a| a.as_str()),
                 Some(src_ets.name.as_str())
@@ -1613,6 +1751,9 @@ mod tests {
             );
             let spawn = &cd.ports.ports[0];
             let src_spawn = &dump.ports[0];
+            // The emitter normalizes port ids to local `#Port<0.N>` shape, so
+            // the source id's node component (`dream@host`) is dropped by
+            // design and only the numeric id survives the round-trip.
             assert_eq!(spawn.port.id(), 3, "port id must round-trip");
             assert_eq!(
                 spawn.connected_pid.as_ref().map(fmt_pid_for_test),
@@ -1628,6 +1769,10 @@ mod tests {
             assert_eq!(
                 spawn.output_bytes, src_spawn.output_bytes,
                 "output bytes must round-trip"
+            );
+            assert_eq!(
+                spawn.queue_bytes, src_spawn.queue_bytes,
+                "queue bytes must round-trip"
             );
             assert!(
                 spawn.state.flags.contains(&PortFlag::Connected),
@@ -1698,15 +1843,20 @@ mod tests {
             });
             let text = crashdump_to_text(&dump);
 
-            // The `=memory` section is present with exactly the reported keys.
-            assert!(text.contains("=memory\n"), "memory section must render");
-            assert!(text.contains("processes: 8192"), "processes line renders");
-            assert!(text.contains("code: 1024"), "code line renders");
-            assert!(
-                !text.contains("total:"),
-                "an untracked key must not render as a fabricated zero:\n{text}"
+            // The `=memory` section renders exactly the reported keys, in the
+            // writer's fixed order, and nothing else.
+            let memory_section: Vec<&str> = text
+                .split("=memory\n")
+                .nth(1)
+                .expect("memory section must render")
+                .lines()
+                .take_while(|line| !line.starts_with('='))
+                .collect();
+            assert_eq!(
+                memory_section,
+                vec!["processes: 8192", "code: 1024"],
+                "the memory section must carry exactly the tracked keys:\n{text}"
             );
-            assert!(!text.contains("system:"), "system must not render");
 
             let cd =
                 erly_crashdump::from_bytes(text.as_bytes()).expect("memory section must parse");
