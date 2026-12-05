@@ -4767,7 +4767,7 @@ pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
     let _ = writeln!(out, "\n[rust]");
     let _ = writeln!(
         out,
-        "# Auto-discovers ./Cargo.toml (Rust-first) or ./native/Cargo.toml (BEAM-first) via `cargo metadata`."
+        "# Auto-discovers ./Cargo.toml (Rust-first) or ./native/Cargo.toml and ./native/service/Cargo.toml (BEAM-first) via `cargo metadata`."
     );
     if layout.has_native_cargo {
         let _ = writeln!(out, "manifest = \"native/Cargo.toml\"");
@@ -5051,6 +5051,9 @@ mod tests {
 
             [targets."aarch64-apple-ios".rust]
             rustflags = ["-C", "link-arg=-Wl,-dead_strip"]
+
+            [targets."aarch64-apple-ios".build]
+            allocator = "mimalloc"
         "#;
 
         let local_toml = r#"
@@ -5058,9 +5061,24 @@ mod tests {
             async_threads = 6
         "#;
 
+        // The runtime file's own sublayers compete too: its exact-target overlay
+        // outranks its profile overlay, which outranks its base tables, and
+        // both precedence relationships have competing values on both sides.
         let runtime_toml = r#"
             [limits]
             max_processes = 524288
+
+            [logging]
+            level = "info"
+
+            [profiles.prod.limits]
+            max_processes = 262144
+
+            [profiles.prod.logging]
+            level = "debug"
+
+            [targets."aarch64-apple-ios".logging]
+            level = "notice"
         "#;
 
         let base = UnifiedDreamToml::parse(base_toml).unwrap();
@@ -5114,10 +5132,20 @@ mod tests {
             Some(&ConfigRung::Env("DREAMVM_MAX_MEMORY"))
         );
 
-        // Rung 3: RuntimeFile (`/etc/dream/runtime.toml`)
-        assert_eq!(resolved.effective.max_processes, 524_288);
+        // Rung 3: RuntimeFile (`/etc/dream/runtime.toml`). Both runtime-file
+        // sublayer relationships are pinned: the profile table outranks the
+        // file's base tables, and the exact-target overlay outranks the
+        // profile table.
+        assert_eq!(resolved.effective.max_processes, 262_144);
         assert_eq!(
             resolved.provenance_of("limits.max_processes"),
+            Some(&ConfigRung::RuntimeFile(PathBuf::from(
+                "/etc/dream/runtime.toml"
+            )))
+        );
+        assert_eq!(resolved.effective.log_level, "notice");
+        assert_eq!(
+            resolved.provenance_of("logging.level"),
             Some(&ConfigRung::RuntimeFile(PathBuf::from(
                 "/etc/dream/runtime.toml"
             )))
@@ -5131,11 +5159,17 @@ mod tests {
         );
 
         // Rung 5: Target (`[targets.ios]` family + `[targets."aarch64-apple-ios"]` exact triple)
+        // `codegen` is family-only, so the family overlay supplies it; `allocator` is
+        // set by both, so the more specific exact triple wins.
         assert_eq!(resolved.effective.codegen, BuildCodegen::AotOnly);
-        assert_eq!(resolved.effective.allocator, BuildAllocator::System);
+        assert_eq!(resolved.effective.allocator, BuildAllocator::Mimalloc);
         assert_eq!(
             resolved.provenance_of("build.codegen"),
             Some(&ConfigRung::Target("ios".to_owned()))
+        );
+        assert_eq!(
+            resolved.provenance_of("build.allocator"),
+            Some(&ConfigRung::Target("aarch64-apple-ios".to_owned()))
         );
         assert_eq!(
             resolved.effective.rust_rustflags,
@@ -5168,21 +5202,93 @@ mod tests {
             Some(&ConfigRung::Default)
         );
 
-        // Verify table, JSON, and `to_vm_config` bridge!
+        // Verify table, JSON, and `to_vm_config` bridge! Each checked key must
+        // own its table row's whole setting column and the row's whole source
+        // column, and the JSON must parse with the typed members at their own
+        // keys, not merely appear somewhere in the report. Keys and source
+        // labels contain no spaces, so the key is the row's first token and
+        // the source its last; a longer key sharing the prefix lands on its
+        // own row and cannot satisfy this lookup.
         let table = resolved.format_table();
-        assert!(table.contains("env:DREAMVM_MAX_MEMORY"));
-        assert!(table.contains("target:ios"));
-        assert!(table.contains("profile:prod"));
-        assert!(table.contains("build.target"));
+        let table_columns = |key: &str| -> (String, String) {
+            let line = table
+                .lines()
+                .find(|l| l.split_whitespace().next() == Some(key))
+                .unwrap_or_else(|| panic!("no exact setting row for {key}: {table}"));
+            let mut tokens: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(tokens.first().copied(), Some(key), "row for {key}: {line}");
+            let source = tokens.pop().unwrap_or_default().to_owned();
+            let value = tokens[1..].join(" ");
+            (value, source)
+        };
+        assert_eq!(table_columns("vm.schedulers").1, "cli");
+        assert_eq!(
+            table_columns("limits.max_memory").1,
+            "env:DREAMVM_MAX_MEMORY"
+        );
+        assert_eq!(
+            table_columns("limits.max_processes").1,
+            "runtime-file:/etc/dream/runtime.toml"
+        );
+        assert_eq!(
+            table_columns("vm.async_threads").1,
+            "local:dreamvm.local.toml"
+        );
+        assert_eq!(
+            table_columns("build.allocator").1,
+            "target:aarch64-apple-ios"
+        );
+        assert_eq!(table_columns("build.codegen").1, "target:ios");
+        assert_eq!(table_columns("logging.format").1, "profile:prod");
+        assert_eq!(
+            table_columns("vm.dirty_io_schedulers").1,
+            "base:dreamvm.toml"
+        );
+        // The runtime-file sublayer rows carry their setting value as well:
+        assert_eq!(
+            table_columns("logging.level"),
+            (
+                "notice".to_owned(),
+                "runtime-file:/etc/dream/runtime.toml".to_owned()
+            )
+        );
+        assert_eq!(
+            table_columns("limits.max_processes"),
+            (
+                "262144".to_owned(),
+                "runtime-file:/etc/dream/runtime.toml".to_owned()
+            )
+        );
 
         let json = resolved.format_json();
-        assert!(json.contains("\"profile\": \"prod\""));
-        assert!(json.contains(
-            "\"limits.max_memory\": { \"value\": 2147483648, \"source\": \"env:DREAMVM_MAX_MEMORY\" }"
-        ));
-        assert!(json.contains(
-            "\"build.target\": { \"value\": \"aarch64-apple-ios\", \"source\": \"default\" }"
-        ));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("format_json emits valid JSON");
+        assert_eq!(parsed["profile"], "prod");
+        assert_eq!(parsed["target"], "aarch64-apple-ios");
+        assert_eq!(
+            parsed["settings"]["vm.schedulers"],
+            serde_json::json!({ "value": 16, "source": "cli" })
+        );
+        assert_eq!(
+            parsed["settings"]["limits.max_memory"],
+            serde_json::json!({ "value": 2_147_483_648_u64, "source": "env:DREAMVM_MAX_MEMORY" })
+        );
+        assert_eq!(
+            parsed["settings"]["build.target"],
+            serde_json::json!({ "value": "aarch64-apple-ios", "source": "default" })
+        );
+        assert_eq!(
+            parsed["settings"]["vm.async_threads"],
+            serde_json::json!({ "value": 6, "source": "local:dreamvm.local.toml" })
+        );
+        assert_eq!(
+            parsed["settings"]["logging.level"],
+            serde_json::json!({ "value": "notice", "source": "runtime-file:/etc/dream/runtime.toml" })
+        );
+        assert_eq!(
+            parsed["settings"]["limits.max_processes"],
+            serde_json::json!({ "value": 262144, "source": "runtime-file:/etc/dream/runtime.toml" })
+        );
 
         let vm_cfg = resolved.to_vm_config(&VmFlags::default());
         assert_eq!(vm_cfg.scheduler.schedulers, Some(16));
@@ -5240,6 +5346,26 @@ mod tests {
             "base:dreamvm.toml"
         );
 
+        // `--locked` ignores `dreamvm.local.toml` even on subcommands that
+        // would otherwise allow it:
+        let locked = load_and_resolve_unified(
+            tmp.path(),
+            ManifestSearch::StartDirOnly,
+            SubcommandKind::Dev,
+            &UnifiedCliOverrides {
+                locked: true,
+                ..Default::default()
+            },
+            &UnifiedEnvOverrides::default(),
+        )
+        .unwrap()
+        .resolved;
+        assert_eq!(locked.effective.async_threads, 4);
+        assert_eq!(
+            locked.provenance_of("vm.async_threads"),
+            Some(&ConfigRung::BaseFile)
+        );
+
         // Explicit missing `DREAMVM_CONFIG` fails loudly instead of silently falling back:
         let missing_env = UnifiedEnvOverrides {
             config_path: Some(tmp.path().join("does_not_exist.toml")),
@@ -5253,10 +5379,11 @@ mod tests {
             &missing_env,
         )
         .unwrap_err();
-        assert!(matches!(
-            err,
-            UnifiedConfigError::MissingExplicitConfig { .. }
-        ));
+        let UnifiedConfigError::MissingExplicitConfig { path, source } = err else {
+            panic!("expected MissingExplicitConfig, got {err:?}")
+        };
+        assert_eq!(path, tmp.path().join("does_not_exist.toml"));
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -5552,6 +5679,8 @@ mod tests {
             "[package]\nname = \"demo_native\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
+        // Pre-existing rules survive the init append.
+        std::fs::write(mix_dir.path().join(".gitignore"), "target/\n").unwrap();
 
         let created = init_dreamvm_toml_in_dir(mix_dir.path(), false).unwrap();
         assert_eq!(created, mix_dir.path().join("dreamvm.toml"));
@@ -5562,6 +5691,9 @@ mod tests {
             Err(UnifiedConfigError::AlreadyExists(_))
         ));
 
+        // The normal init already produced a valid starter and the ignore
+        // rules; the forced rerun below must not be able to introduce
+        // anything the first run skipped.
         let text = std::fs::read_to_string(&created).unwrap();
         let parsed = UnifiedDreamToml::parse(&text).unwrap();
         assert_eq!(parsed.project.name.as_deref(), Some("demo_web"));
@@ -5576,9 +5708,26 @@ mod tests {
         );
 
         let gitignore = std::fs::read_to_string(mix_dir.path().join(".gitignore")).unwrap();
-        assert!(gitignore.contains("/dreamvm.local.toml"));
-        assert!(gitignore.contains("/.dreamvm/"));
-        assert!(gitignore.contains("/build/"));
+        let count = |needle: &str| {
+            gitignore
+                .lines()
+                .filter(|line| line.trim() == needle)
+                .count()
+        };
+        assert_eq!(count("target/"), 1, "{gitignore}");
+        assert_eq!(count("/dreamvm.local.toml"), 1, "{gitignore}");
+        assert_eq!(count("/.dreamvm/"), 1, "{gitignore}");
+        assert_eq!(count("/build/"), 1, "{gitignore}");
+
+        // A forced rerun rewrites the starter but leaves the ignore file
+        // byte-identical: every rule is already present, so nothing is
+        // appended a second time.
+        init_dreamvm_toml_in_dir(mix_dir.path(), true).unwrap();
+        let after_force = std::fs::read_to_string(mix_dir.path().join(".gitignore")).unwrap();
+        assert_eq!(
+            after_force, gitignore,
+            "forced rerun changed the ignore file"
+        );
     }
 
     #[test]
@@ -5791,6 +5940,9 @@ mod tests {
             r#"
             [profiles.dev.build]
             target = "aarch64-apple-ios"
+
+            [targets."aarch64-apple-ios".rust]
+            build_tool = "zigbuild"
             "#,
         )
         .unwrap();
@@ -5805,6 +5957,17 @@ mod tests {
         assert_eq!(rt_resolved.active_target, "aarch64-apple-ios");
         assert_eq!(
             rt_resolved.provenance_of("build.target"),
+            Some(&ConfigRung::RuntimeFile(PathBuf::from(
+                "/etc/dream/rt.toml"
+            )))
+        );
+        // The selected target's overlay in the same file applies with it:
+        assert_eq!(
+            rt_resolved.effective.rust_build_tool,
+            RustBuildTool::Zigbuild
+        );
+        assert_eq!(
+            rt_resolved.provenance_of("rust.build_tool"),
             Some(&ConfigRung::RuntimeFile(PathBuf::from(
                 "/etc/dream/rt.toml"
             )))
@@ -5890,14 +6053,14 @@ mod tests {
             SlicePolicyConfig::Cooperative
         );
 
-        // Env overrides file; CLI overrides env.
+        // Env overrides file:
         let env = UnifiedEnvOverrides::from_lookup(|k| {
             (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("2500"))
         })
         .unwrap();
         let res_env = resolve_unified(&UnifiedResolveInputs {
             env,
-            base_file: Some(base_coop),
+            base_file: Some(base_coop.clone()),
             ..Default::default()
         })
         .unwrap();
@@ -5910,14 +6073,51 @@ mod tests {
             Some(&ConfigRung::Env("DREAMVM_SLICE_REDUCTIONS"))
         );
 
-        // Reject 0 and unknown strings.
-        assert!(UnifiedDreamToml::parse("[vm]\nslice_reductions = 0\n").is_err());
-        assert!(UnifiedDreamToml::parse("[vm]\nslice_reductions = \"fast\"\n").is_err());
-        assert!(
-            UnifiedEnvOverrides::from_lookup(|k| {
-                (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
+        // CLI overrides env:
+        let res_cli = resolve_unified(&UnifiedResolveInputs {
+            cli: UnifiedCliOverrides {
+                slice_reductions: Some(SlicePolicyConfig::Cooperative),
+                ..Default::default()
+            },
+            env: UnifiedEnvOverrides::from_lookup(|k| {
+                (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("2500"))
             })
-            .is_err()
+            .unwrap(),
+            base_file: Some(base_coop),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            res_cli.effective.slice_reductions,
+            SlicePolicyConfig::Cooperative
+        );
+        assert_eq!(
+            res_cli.provenance_of("vm.slice_reductions"),
+            Some(&ConfigRung::Cli)
+        );
+
+        // Reject 0 and unknown strings, naming the rejected setting:
+        let zero = UnifiedDreamToml::parse("[vm]\nslice_reductions = 0\n").unwrap_err();
+        assert!(zero.to_string().contains("slice_reductions"), "{zero}");
+        assert!(zero.to_string().contains("cannot be 0"), "{zero}");
+        let unknown = UnifiedDreamToml::parse("[vm]\nslice_reductions = \"fast\"\n").unwrap_err();
+        assert!(
+            unknown
+                .to_string()
+                .contains("invalid slice_reductions value"),
+            "{unknown}"
+        );
+        let env_err = UnifiedEnvOverrides::from_lookup(|k| {
+            (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                env_err,
+                UnifiedConfigError::InvalidSetting { ref field, .. }
+                    if field == "DREAMVM_SLICE_REDUCTIONS"
+            ),
+            "{env_err:?}"
         );
     }
 
