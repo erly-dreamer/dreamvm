@@ -106,6 +106,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
         .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS")
         .env_remove("ERLC_EMULATOR");
 
     let out = command_output_with_open_stdin(
@@ -124,12 +125,10 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
         out.stderr
     );
     assert!(
-        combined.contains("TEST COMPLETE"),
-        "ct_run must reach the final Common Test summary\n{combined}"
-    );
-    assert!(
-        combined.contains("2 ok, 2 failed of 4 test cases"),
-        "ct_run summary must match the captured C BEAM oracle\n{combined}"
+        combined.lines().any(|line| line.contains("TEST COMPLETE")
+            && line.contains("2 ok, 2 failed of 4 test cases")),
+        "the TEST COMPLETE line must carry the captured C BEAM oracle tally \
+         \"2 ok, 2 failed of 4 test cases\"\n{combined}"
     );
     assert!(
         !combined.contains("exceeded slot budget"),
@@ -230,6 +229,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
         .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS")
         .env_remove("ERLC_EMULATOR");
 
     let out = command_output_with_open_stdin(
@@ -352,6 +352,7 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
         .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS")
         .env_remove("ERLC_EMULATOR");
 
     // Allow 300 s: the timetrap case adds ~2 s; leave headroom for slow CI.
@@ -372,13 +373,10 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
         out.stderr
     );
     assert!(
-        combined.contains("TEST COMPLETE"),
-        "ct_run must reach the final Common Test summary\n{combined}"
-    );
-    // oracle {5,3,{1,0}}: 5 ok, 3 failed, 1 user-skip of 9 test cases.
-    assert!(
-        combined.contains("5 ok, 3 failed, 1 skipped of 9 test cases"),
-        "ct_run summary must match the captured C BEAM oracle {{5,3,{{1,0}}}}\n{combined}"
+        combined.lines().any(|line| line.contains("TEST COMPLETE")
+            && line.contains("5 ok, 3 failed, 1 skipped of 9 test cases")),
+        "the TEST COMPLETE line must carry the captured C BEAM oracle tally \
+         \"5 ok, 3 failed, 1 skipped of 9 test cases\" {{5,3,{{1,0}}}}\n{combined}"
     );
     assert!(
         !combined.contains("exceeded slot budget"),
@@ -406,6 +404,22 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
             "suite.log must record {needle}. suite.log:\n{suite_log_text}"
         );
     }
+    // The timetrap case's own `=case`/`=result` record must carry the timeout
+    // outcome, so a swapped outcome with unchanged totals cannot pass.
+    let mut timetrap_record_timed_out = false;
+    let mut in_timetrap_record = false;
+    for line in suite_log_text.lines() {
+        if line.starts_with("=case") {
+            in_timetrap_record = line.contains("discovery_SUITE:tc_timetrap_exceeds");
+        } else if in_timetrap_record && line.starts_with("=result") {
+            timetrap_record_timed_out = line.contains("failed: timeout");
+            break;
+        }
+    }
+    assert!(
+        timetrap_record_timed_out,
+        "the tc_timetrap_exceeds record must read failed: timeout. suite.log:\n{suite_log_text}"
+    );
     assert!(
         suite_log_text.contains("skipped: \"deliberately skipped\""),
         "suite.log must record the {{skip,_}} return reason. suite.log:\n{suite_log_text}"
@@ -464,6 +478,7 @@ fn run_ct_suite(
         .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS")
         .env_remove("ERLC_EMULATOR");
 
     let out =

@@ -19,11 +19,13 @@
 //!
 //! ## Why behavioural, not byte, equality
 //!
-//! The compile-info (`CInf`) chunk embeds the source path + a build timestamp,
-//! so two compiles of the same source are not byte-identical even between two
-//! OTP runs. The functional chunks (`Code`/`AtU8`/`ExpT`/`ImpT`/`LitT`) match;
-//! the contract this test asserts is "the DREAM-compiled `.beam` loads and its
-//! functions return the same results as the OTP-compiled `.beam`."
+//! The contract this test asserts is behavioural: the DREAM-compiled `.beam`
+//! must load under OTP and return the same results as the OTP-compiled
+//! `.beam` for the same source. Byte identity of the two `.beam` files is not
+//! part of this contract; non-functional metadata such as the compile-info
+//! (`CInf`) chunk, which can record the source path and the options the
+//! compiler ran with (both are omitted under `slim` or `deterministic`
+//! builds), is outside what a behavioural comparison observes.
 
 #[allow(unused_imports)]
 use crate::support;

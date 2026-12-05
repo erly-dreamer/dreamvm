@@ -157,9 +157,10 @@ fn assert_escript_matches(otp_root: &Path, name: &str, body: &str) {
 // ---------------------------------------------------------------------------
 
 /// Byte-exact tar create with pinned metadata: a file, a subdir file, and a
-/// 168-char GNU long name (the `././@LongLink` extension). The whole archive
-/// MD5 must match OTP, plus the verbose table tuples
-/// `{Name,Type,Size,MTime,Mode,Uid,Gid}` and the in-memory extract.
+/// 168-char GNU long name (the `././@LongLink` extension). The compared
+/// evidence is the whole-archive MD5 + byte length, the verbose table tuples
+/// `{Name,Type,Size,MTime,Mode,Uid,Gid}`, and the extracted entry NAMES (the
+/// in-memory extract is projected to names; its payloads are not compared).
 #[test]
 fn erl_tar_create_longname_byte_exact() {
     let Some(otp_root) = otp_root() else {
@@ -186,8 +187,10 @@ fn erl_tar_create_longname_byte_exact() {
 
 /// Byte-exact tar with a symlink entry and a long (>100 char) symlink target
 /// (the GNU long-link extension). Pinned mtime so the archive bytes are
-/// deterministic. Asserts the symlink typeflag survives in the verbose table
-/// and the in-memory extract.
+/// deterministic. The compared evidence is the whole-archive MD5 and the
+/// verbose table, so the symlink typeflag must survive into
+/// `{Name,Type,Size,MTime,Mode,Uid,Gid}` on both engines; no extraction runs
+/// in this case.
 #[test]
 fn erl_tar_symlink_and_long_link_byte_exact() {
     let Some(otp_root) = otp_root() else {
@@ -241,10 +244,12 @@ fn erl_tar_options_and_format_error() {
     );
 }
 
-/// Compressed tar (`[compressed]` -> gzipped) round-trip + verbose table, plus
-/// the `dereference` option (a symlink is stored as a regular file holding the
-/// target's content). Bytes are not byte-compared (gzip embeds an mtime); the
-/// table + extracted content are.
+/// Compressed tar (`[compressed]` -> gzipped) round-trip, plus the
+/// `dereference` option (a symlink is stored as a regular file holding the
+/// target's content). Bytes are not byte-compared (gzip embeds an mtime). The
+/// compared evidence: the gz table projected to entry NAMES, the gz extraction
+/// contents, the dereference table projected to `{Type,Size}` per entry, and
+/// the dereference extraction contents.
 #[test]
 fn erl_tar_compressed_and_dereference() {
     let Some(otp_root) = otp_root() else {
@@ -300,11 +305,14 @@ fn zip_create_byte_exact() {
     );
 }
 
-/// zip table + open-archive API: `list_dir`, the `zip_open`/`zip_get`/
-/// `zip_list_dir`/`zip_close` handle API, `foldl`, and `table`. The
-/// `#zip_file{}` / `#zip_comment{}` record shapes must match (only the live
-/// `localtime()` mtime in the file_info varies, which the script normalises
-/// away by reporting only the stable fields).
+/// zip open-archive handle API: `zip_open`/`zip_get` (all + one)/`zip_close`,
+/// `zip:foldl/3`, and `zip:table/1`. The compared evidence is the fold rows
+/// `{Name,#file_info.size,BinSize}` and the table rows projected to
+/// `{Name,Size,Offset,CompSize}` for file entries; the archive has no comment,
+/// so `#zip_comment{}` shapes are covered by the dedicated
+/// `zip_list_dir_and_zip_list_dir_shape_matches_otp` test. The live
+/// `localtime()` mtime in the file_info varies and the script normalises it
+/// away by reporting only the stable fields.
 #[test]
 fn zip_open_archive_api_and_foldl() {
     let Some(otp_root) = otp_root() else {
