@@ -43,12 +43,11 @@ pub(crate) use core_daemon::{
 #[cfg(feature = "cli")]
 use core_daemon::{discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source_opt};
 use erlexec::{
-    check_elixir_cli_flag_support, compat_flag_support, dispatch_erlexec_man,
-    erl_shim_halts_before_shell, expand_args_file_in_erl_flags, extract_erlexec_frontend_flags,
-    terminal_s_missing_module,
+    compat_flag_support, dispatch_erlexec_man, erl_shim_halts_before_shell,
+    expand_args_file_in_erl_flags, extract_erlexec_frontend_flags, terminal_s_missing_module,
 };
 pub(crate) use erlexec::{
-    erl_shim_wants_shell, normalize_erlexec_mode_flags, prepare_erlexec_args,
+    elixir_cli_flag_arity, erl_shim_wants_shell, normalize_erlexec_mode_flags, prepare_erlexec_args,
 };
 #[cfg(feature = "cli")]
 use init_args::invoked_program_name;
@@ -475,7 +474,7 @@ pub(crate) fn elixir_cli_startup_eligible(tool: &str, user_args: &[String]) -> b
     let mut i = 0;
     while i < user_args.len() {
         let tok = user_args[i].as_str();
-        let Some((_class, arity)) = erlexec::elixir_cli_flag_class(tok) else {
+        let Some(arity) = elixir_cli_flag_arity(tok) else {
             if matches!(tok, "--version" | "--help" | "-h") {
                 return false;
             }
@@ -519,14 +518,6 @@ pub(crate) fn prepare_erl_tool_daemon_args(
     let elixir_cli_startup =
         args.vm_args.is_none() && elixir_cli_startup_eligible(tool, &args.erl_flags);
     let erl_flags = prepare_erlexec_args(tool, args.erl_flags)?;
-    if matches!(tool, "elixir" | "elixirc" | "iex" | "mix")
-        && let Some(extra) = erl_flags.iter().position(|t| t == "-extra")
-        && let Err(DaemonError { code, message }) =
-            check_elixir_cli_flag_support(tool, &erl_flags[extra + 1..])
-    {
-        eprintln!("error: {message}");
-        return Err(std::process::ExitCode::from(code));
-    }
     if args.boot.is_none() {
         args.boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     }

@@ -138,7 +138,9 @@ mod minimal_runner {
     }
 }
 
-/// Run an assembled executable using its compiled runtime configuration.
+/// Run an assembled executable built without the BEAM runtime. Only the
+/// `config` subcommand exists in such a build; there is no runtime bundle to
+/// select.
 #[cfg(all(feature = "cli", not(feature = "beam-std")))]
 pub fn run_assembled() -> ExitCode {
     minimal_runner::run_minimal()
@@ -281,40 +283,42 @@ fn erlc_erl_flags(user_args: Vec<String>) -> Vec<String> {
     flags
 }
 
+/// The `erl` flags the OTP `escript` launcher builds, or its exit status after
+/// a launcher-level error (no script named, or a script that cannot be opened).
 #[cfg(feature = "beam-std")]
-fn escript_erl_flags(user_args: Vec<String>) -> Vec<String> {
-    let split = split_escript_args(&user_args);
+fn escript_erl_flags(user_args: &[String]) -> Result<Vec<String>, ExitCode> {
+    let Some((options, script_path, script_args)) = split_escript_args(user_args) else {
+        eprintln!("escript: Missing filename\n");
+        return Err(ExitCode::FAILURE);
+    };
+    let Ok(shebang_args) = parse_shebang_args(std::path::Path::new(&script_path)) else {
+        eprintln!("escript: Failed to open file: {script_path}");
+        return Err(ExitCode::FAILURE);
+    };
     let mut flags = vec![
         "-noshell".to_string(),
         "-boot".to_string(),
         "no_dot_erlang".to_string(),
     ];
-    if let Some((_, script_path, _)) = split.as_ref() {
-        flags.extend(parse_shebang_args(std::path::Path::new(script_path)));
-    }
+    flags.extend(shebang_args);
     flags.extend([
         "-run".to_string(),
         "escript".to_string(),
         "start".to_string(),
     ]);
-    if let Some((options, script_path, script_args)) = split {
-        flags.extend(options);
-        flags.push("-extra".to_string());
-        flags.push(script_path);
-        flags.extend(script_args);
-    } else {
-        flags.push("-extra".to_string());
-    }
-    flags
+    flags.extend(options);
+    flags.push("-extra".to_string());
+    flags.push(script_path);
+    flags.extend(script_args);
+    Ok(flags)
 }
 
 #[cfg(feature = "beam-std")]
 fn run_as_escript(user_args: Vec<String>, bundle: RuntimeBundle) -> ExitCode {
-    if split_escript_args(&user_args).is_none() {
-        eprintln!("escript: Missing filename\n");
-        return ExitCode::FAILURE;
+    match escript_erl_flags(&user_args) {
+        Ok(flags) => daemon_cmd::run_as_erl_tool_with_bundle("escript", flags, bundle, false),
+        Err(code) => code,
     }
-    daemon_cmd::run_as_erl_tool_with_bundle("escript", escript_erl_flags(user_args), bundle, false)
 }
 
 #[cfg(feature = "beam-std")]
@@ -335,13 +339,15 @@ fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<
 /// The VM options on an escript's `%%!` line, read the way the OTP launcher
 /// reads them: the second or third `fgets` of a 1,024-byte buffer, a prefix
 /// match on raw bytes, and tokens separated by spaces up to the newline.
+///
+/// Only a failure to open the script is an error, which the launcher reports
+/// as fatal. A read error ends the scan like end of file, as a failed `fgets`
+/// does, and leaves the script itself for `escript` to diagnose.
 #[cfg(feature = "beam-std")]
-fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
+fn parse_shebang_args(script_path: &std::path::Path) -> std::io::Result<Vec<String>> {
     use std::io::{BufRead, Read};
     const FGETS_BYTES: u64 = 1023;
-    let Ok(file) = std::fs::File::open(script_path) else {
-        return Vec::new();
-    };
+    let file = std::fs::File::open(script_path)?;
     let mut reader = std::io::BufReader::new(file);
     for line_no in 0..3 {
         let mut line = Vec::new();
@@ -358,14 +364,14 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
         }
         if let Some(args) = line.strip_prefix(b"%%!") {
             let args = args.strip_suffix(b"\n").unwrap_or(args);
-            return args
+            return Ok(args
                 .split(|&byte| byte == b' ')
                 .filter(|arg| !arg.is_empty())
                 .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                .collect();
+                .collect());
         }
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 #[cfg(all(test, feature = "beam-std"))]
@@ -381,7 +387,7 @@ fn try_elixir_erl_flags_for_bundle(
     try_assemble_elixir_launcher(user_args, bundle.has_elixir())
 }
 
-#[cfg(all(test, feature = "beam-std"))]
+#[cfg(all(test, feature = "beam-std", feature = "embedded-elixir"))]
 fn elixir_erl_flags_for_bundle(user_args: Vec<String>, bundle: &RuntimeBundle) -> Vec<String> {
     assemble_elixir_launcher(user_args, bundle.has_elixir())
 }
@@ -669,38 +675,20 @@ struct PipeToRequest {
 
 #[cfg(feature = "beam-std")]
 fn extract_pipe_to(user_args: &[String]) -> Result<Option<PipeToRequest>, &'static str> {
-    let mut child_args = Vec::with_capacity(user_args.len());
+    // The child argv is materialized only once a `--pipe-to` selects detachment.
+    let mut child_args: Option<Vec<String>> = None;
     let mut pipe_dirs = None;
     let mut i = 0;
 
     while i < user_args.len() {
         let arg = user_args[i].as_str();
-        let arity = match arg {
-            "+elixirc" | "+iex" | "-v" | "--no-halt" | "--color" | "--no-color" | "--hidden" => 1,
-            "-e"
-            | "-r"
-            | "-pr"
-            | "-pa"
-            | "-pz"
-            | "--eval"
-            | "--remsh"
-            | "--dot-iex"
-            | "--dbg"
-            | "--logger-otp-reports"
-            | "--logger-sasl-reports"
-            | "--erl"
-            | "--cookie"
-            | "--sname"
-            | "--name"
-            | "--erl-config"
-            | "--vm-args"
-            | "--boot" => 2,
-            "--rpc-eval" | "--boot-var" | "--pipe-to" => 3,
-            _ => {
+        let Some(arity) = daemon_cmd::elixir_cli_flag_arity(arg) else {
+            if let Some(child_args) = child_args.as_mut() {
                 child_args.extend_from_slice(&user_args[i..]);
-                break;
             }
+            break;
         };
+        let end = (i + arity).min(user_args.len());
 
         if arg == "--pipe-to" {
             let Some(pipe_dir) = user_args.get(i + 1) else {
@@ -716,27 +704,30 @@ fn extract_pipe_to(user_args: &[String]) -> Result<Option<PipeToRequest>, &'stat
                 return Err("--pipe-to LOGDIR cannot be a switch");
             }
             pipe_dirs = Some((PathBuf::from(pipe_dir), PathBuf::from(log_dir)));
-        } else {
-            let end = (i + arity).min(user_args.len());
+            child_args.get_or_insert_with(|| user_args[..i].to_vec());
+        } else if let Some(child_args) = child_args.as_mut() {
             child_args.extend_from_slice(&user_args[i..end]);
         }
-        i = (i + arity).min(user_args.len());
+        i = end;
     }
 
-    Ok(pipe_dirs.map(|(pipe_dir, log_dir)| PipeToRequest {
-        pipe_dir,
-        log_dir,
-        child_args,
-    }))
+    Ok(pipe_dirs
+        .zip(child_args)
+        .map(|((pipe_dir, log_dir), child_args)| PipeToRequest {
+            pipe_dir,
+            log_dir,
+            child_args,
+        }))
 }
 
+/// The `erl` options in `ELIXIR_ERL_OPTIONS`, split on whitespace. A value
+/// that is not valid UTF-8 is currently skipped; the launcher's argument
+/// vector cannot carry its native bytes.
 #[cfg(feature = "beam-std")]
 fn elixir_erl_options_env() -> Vec<String> {
     std::env::var("ELIXIR_ERL_OPTIONS")
-        .ok()
-        .into_iter()
-        .flat_map(|v| v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
-        .collect()
+        .map(|value| value.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(feature = "beam-std")]
@@ -2504,7 +2495,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn leading_emulator_flags_of_every_shape_route() {
+    fn leading_emulator_flag_spellings_route() {
         for first in ["+S", "+P", "+K", "+A", "+t", "+MBas", "++S"] {
             assert!(
                 is_emulator_self_exec(&v(&[first, "true"])),
@@ -2668,13 +2659,18 @@ mod unit_tests {
         assert!(!OTP_SHIM_NAMES.contains(&"escript"));
     }
 
+    /// A script with no `%%!` line, so the launcher adds no VM options.
+    fn plain_escript(dir: &tempfile::TempDir) -> String {
+        let script = dir.path().join("hello.escript");
+        std::fs::write(&script, "#!/usr/bin/env escript\nmain(_) -> ok.\n").unwrap();
+        script.to_str().expect("temp path is UTF-8").to_owned()
+    }
+
     #[test]
     fn escript_erl_flags_carries_otp_prefix_then_script_and_args() {
-        let flags = escript_erl_flags(vec![
-            "/no/such/hello.escript".into(),
-            "alpha".into(),
-            "beta".into(),
-        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = plain_escript(&dir);
+        let flags = escript_erl_flags(&v(&[&script, "alpha", "beta"])).unwrap();
         assert_eq!(
             flags,
             vec![
@@ -2685,7 +2681,7 @@ mod unit_tests {
                 "escript",
                 "start",
                 "-extra",
-                "/no/such/hello.escript",
+                script.as_str(),
                 "alpha",
                 "beta",
             ]
@@ -2694,19 +2690,16 @@ mod unit_tests {
 
     #[test]
     fn escript_erl_flags_strips_pre_script_options() {
-        let flags = escript_erl_flags(vec![
-            "-s".into(),
-            "--emu".into(),
-            "hello.escript".into(),
-            "alpha".into(),
-        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = plain_escript(&dir);
+        let flags = escript_erl_flags(&v(&["-s", "--emu", &script, "alpha"])).unwrap();
         let run = flags.iter().position(|f| f == "-run").unwrap();
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
         assert_eq!(
             &flags[run..extra],
             &["-run", "escript", "start", "s", "-emu"]
         );
-        assert_eq!(&flags[extra + 1..], &["hello.escript", "alpha"]);
+        assert_eq!(&flags[extra + 1..], &[script.as_str(), "alpha"]);
     }
 
     #[test]
@@ -2716,17 +2709,23 @@ mod unit_tests {
 
     #[test]
     fn escript_erl_flags_boots_no_dot_erlang_not_noinput() {
-        let flags = escript_erl_flags(vec!["/no/such/x.escript".into()]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flags = escript_erl_flags(&v(&[&plain_escript(&dir)])).unwrap();
         assert!(flags.contains(&"-noshell".to_string()));
         assert!(!flags.contains(&"-noinput".to_string()));
         let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
         assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
     }
 
+    /// The OTP launcher exits 1 before starting a VM when no script is named
+    /// or the named script cannot be opened.
     #[test]
-    fn escript_erl_flags_empty_user_args() {
-        let flags = escript_erl_flags(vec![]);
-        assert_eq!(flags.last().map(String::as_str), Some("-extra"));
+    fn escript_launcher_errors_exit_one_before_boot() {
+        assert_eq!(escript_erl_flags(&[]), Err(ExitCode::FAILURE));
+        assert_eq!(
+            escript_erl_flags(&v(&["/no/such/file.escript", "arg"])),
+            Err(ExitCode::FAILURE)
+        );
     }
 
     #[test]
@@ -2739,7 +2738,7 @@ mod unit_tests {
         )
         .unwrap();
         assert_eq!(
-            parse_shebang_args(&script),
+            parse_shebang_args(&script).unwrap(),
             vec!["-escript", "main", "real_main", "+S3"]
         );
     }
@@ -2749,7 +2748,10 @@ mod unit_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("a.escript");
         std::fs::write(&script, "#!/usr/bin/env escript\n%%!  -a\tb\u{a0}c   d \n").unwrap();
-        assert_eq!(parse_shebang_args(&script), vec!["-a\tb\u{a0}c", "d"]);
+        assert_eq!(
+            parse_shebang_args(&script).unwrap(),
+            vec!["-a\tb\u{a0}c", "d"]
+        );
     }
 
     #[test]
@@ -2762,13 +2764,13 @@ mod unit_tests {
             b"#!/usr/bin/env escript\n%% caf\xe9\n%%! -env K v\n",
         )
         .unwrap();
-        assert_eq!(parse_shebang_args(&script), vec!["-env", "K", "v"]);
+        assert_eq!(parse_shebang_args(&script).unwrap(), vec!["-env", "K", "v"]);
         // A comment longer than one read buffer shifts the metadata line out of range.
         let mut long = b"#!/usr/bin/env escript\n%% ".to_vec();
         long.extend(std::iter::repeat_n(b'x', 1100));
         long.extend_from_slice(b"\n%%! -env K v\n");
         std::fs::write(&script, long).unwrap();
-        assert!(parse_shebang_args(&script).is_empty());
+        assert!(parse_shebang_args(&script).unwrap().is_empty());
     }
 
     #[test]
@@ -2776,12 +2778,12 @@ mod unit_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("b.escript");
         std::fs::write(&script, "#!/usr/bin/env escript\nmain(_) -> ok.\n").unwrap();
-        assert!(parse_shebang_args(&script).is_empty());
+        assert!(parse_shebang_args(&script).unwrap().is_empty());
     }
 
     #[test]
-    fn parse_shebang_args_missing_file_is_empty_not_panic() {
-        assert!(parse_shebang_args(std::path::Path::new("/no/such/file.escript")).is_empty());
+    fn parse_shebang_args_missing_file_is_an_open_error() {
+        assert!(parse_shebang_args(std::path::Path::new("/no/such/file.escript")).is_err());
     }
 
     #[test]
@@ -3012,9 +3014,11 @@ mod unit_tests {
         assert_eq!(flags[2], "no_dot_erlang");
     }
 
+    /// Only meaningful where an Elixir archive is compiled in: the positive
+    /// control proves there is a root that could leak.
     #[test]
+    #[cfg(feature = "embedded-elixir")]
     fn explicit_minimal_bundle_never_emits_the_compiled_elixir_root() {
-        #[cfg(feature = "embedded-elixir")]
         assert!(crate::embedded_elixir::embedded_elixir().is_some());
         let flags = elixir_erl_flags_for_bundle(
             vec!["-e".into(), "IO.puts(:should_not_run)".into()],
@@ -3121,9 +3125,14 @@ mod unit_tests {
     #[test]
     fn iex_erl_flags_uses_user_elixir_not_start_cli() {
         let flags = iex_erl_flags(vec![]);
-        assert!(flags.windows(2).any(|w| w == ["-user", "elixir"]));
-        assert!(!flags.windows(3).any(|w| w == ["-s", "elixir", "start_cli"]));
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        // Exactly one `-user` reaches init, and it selects `elixir`.
+        let users: Vec<&[String]> = flags[..extra]
+            .windows(2)
+            .filter(|w| w[0] == "-user")
+            .collect();
+        assert_eq!(users, [["-user", "elixir"]]);
+        assert!(!flags.windows(3).any(|w| w == ["-s", "elixir", "start_cli"]));
         assert_eq!(&flags[extra + 1..extra + 3], &["--no-halt", "+iex"]);
     }
 
@@ -3197,14 +3206,22 @@ mod unit_tests {
         assert_eq!(via_mix, via_elixir);
     }
 
+    /// The user-derived `erl` flags: the tokens between the launcher's dispatch
+    /// (`-s elixir start_cli`, or `iex`'s `-user elixir`) and `-extra`. The
+    /// fixed head before the dispatch is covered by the `*_head_is_*` tests;
+    /// this projection only asserts that the dispatch is not repeated.
     fn erl_pre_of(flags: &[String]) -> Vec<String> {
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
-        let dispatch = flags
-            .windows(3)
-            .position(|w| w == ["-s", "elixir", "start_cli"]);
+        let head = &flags[..extra];
+        let start_cli = |w: &[String]| w == ["-s", "elixir", "start_cli"];
+        assert!(
+            head.windows(3).filter(|w| start_cli(w)).count() <= 1,
+            "repeated start_cli dispatch: {flags:?}"
+        );
+        let dispatch = head.windows(3).position(start_cli);
         let start = match dispatch {
             Some(p) => p + 3,
-            None => flags
+            None => head
                 .windows(2)
                 .position(|w| w == ["-user", "elixir"])
                 .map(|p| p + 2)

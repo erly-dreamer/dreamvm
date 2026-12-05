@@ -962,16 +962,17 @@ pub(super) fn check_compat_flag_support(
         if matches!(tok, "-extra" | "++S") {
             break;
         }
-        // `-smp disable` is the two-token spelling of `-smpdisable`; OTP 29
-        // rejects both ("Argument '-smp disable' not supported. Use \"+S 1\"
-        // instead.", erlexec.c:521). The per-token classifier sees `-smp`
-        // (passthrough) + `disable` (its consumed mode word), so the
-        // pair must be caught here to stay faithful. Report it under the
-        // OTP-visible `-smp disable` name.
-        if tok == "-smp" && launcher_flags.get(i + 1).is_some_and(|v| v == "disable") {
-            record_compat_flag_gap(tool, "-smp disable");
-            return Err(DaemonError::usage(format!(
-                "dreamvm: {tool}: flag '-smp disable' not yet supported"
+        // OTP 29 itself refuses `-smp disable` and its one-token spelling
+        // `-smpdisable` ("Argument '-smp disable' not supported. Use \"+S 1\"
+        // instead.", erlexec.c:512). This is the same refusal, not a DREAM
+        // gap, so it is not recorded as one, and it exits 1 like erlexec's
+        // `usage_aux`. The per-token classifier sees `-smp` (passthrough) +
+        // `disable` (its consumed mode word), so the pair must be caught here.
+        if tok == "-smpdisable"
+            || (tok == "-smp" && launcher_flags.get(i + 1).is_some_and(|v| v == "disable"))
+        {
+            return Err(DaemonError::exception(format!(
+                "dreamvm: {tool}: argument '-smp disable' not supported. Use \"+S 1\" instead."
             )));
         }
         if compat_flag_support(tok) == Some(CompatFlagSupport::RaiseNotYet) {
@@ -1133,10 +1134,9 @@ pub(super) fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-emu_args_exit"
         | "-emu_name_exit"
         | "-emu_qouted_cmd_exit"
-        // `-smpdisable` (and `-smp disable`) is a recognised flag OTP 29 itself
-        // rejects with `usage_notsup` ("Use \"+S 1\" instead.", erlexec.c:521).
-        // DREAM is always SMP, so the faithful response is the same loud refusal
-        // -- raise-and-record, not a silent accept.
+        // `-smpdisable` is a recognised flag OTP 29 itself refuses;
+        // `check_compat_flag_support` rejects it with OTP's message before
+        // consulting this classifier.
         | "-smpdisable" => RaiseNotYet,
 
         // erlexec replaces itself with the host manual viewer before the VM
@@ -1232,26 +1232,14 @@ pub(super) fn is_supported_filename_encoding_flag(tok: &str) -> bool {
     )
 }
 
-/// Classify the Elixir/`iex`/`mix` user-facing CLI flag surface (the
-/// `-e`/`-r`/`-S`/`--erl`/`--no-halt`/... flags the `:elixir` CLI consumes),
-/// raising the uniform `dream: <tool>: flag X not yet supported` for any
-/// recognised-but-unimplemented Elixir flag and recording the gap (CB-4f's
-/// discovery discipline, extended past the erlexec-arity classifier's scope).
+/// The total token arity (the flag plus its values) of a recognised
+/// Elixir/`iex`/`mix` CLI flag, or `None` for any other token, which ends the
+/// Elixir-level scan (the script / `-S` tail).
 ///
-/// ## Why this is a separate classifier from `check_compat_flag_support`
-///
-/// The erlexec-arity classifier stops at `-extra` -- that is correct for the
-/// `erl`/`erlc`/`escript` flag surface, but the Elixir family's user flags are
-/// consumed by the `:elixir` CLI *past* `-extra` (the `*_erl_flags` assemblers
-/// place the user args after `-extra`, where `init:get_plain_arguments/0` hands
-/// them to `elixir:start_cli/0`). So they never reach the erlexec classifier.
-/// This pass runs on the post-`-extra` slice of the assembled flags (the exact
-/// tokens the `:elixir` CLI receives via `init:get_plain_arguments/0`) and
-/// mirrors the `bin/elixir` launcher's own argument grouping. For `iex` that
-/// slice begins with the assembler's injected `--no-halt +iex` (both
-/// passthrough). The dedicated Mix launcher, and the `elixir`/`iex -S mix`
-/// compatibility path, evaluate `Mix.CLI.main()` followed by `--`; the
-/// separator ends this scan before any task arguments.
+/// The launcher's prescans share this table to step over flag values: the
+/// detached `--pipe-to` extraction and the Elixir CLI startup eligibility
+/// check. Every recognised flag is supported, either forwarded to the
+/// `:elixir` CLI unchanged or translated into an `erl` flag DREAM honours.
 ///
 /// ## Authority -- the `bin/elixir` argument scanner
 ///
@@ -1291,80 +1279,27 @@ pub(super) fn is_supported_filename_encoding_flag(tok: &str) -> bool {
 /// an Elixir script whose body calls `Mix.CLI.main()`. DREAM evaluates that body
 /// directly because every compatibility name points to one executable;
 /// per-task Mix flags follow `--` and are out of scope here.
-///
-/// ## Support classes
-///
-/// - `passthrough`: forwarded to the `:elixir` CLI `.beam` DREAM consumes
-///   (ADR 0012), which interprets it unchanged (`-e`, `-r`, `--no-halt`,
-///   `--rpc-eval`, `+iex`, ...). The `--logger-*` switches translate to an erl
-///   `-logger ...` pair forwarded to `init`.
-/// - `supported`: translates to an `erl` flag DREAM honours directly or is
-///   consumed by launcher composition before this classifier
-///   (`--name`/`--sname`/`--cookie`/`--erl`/`--hidden`/`--erl-config`/
-///   `--vm-args`/`--boot`/`--boot-var`/`--pipe-to`).
-///
-/// An unrecognised token ends the scan (the `*)` break) -- it is the script /
-/// `-S` tail, never a gap, exactly as `bin/elixir` treats it.
-pub(super) fn check_elixir_cli_flag_support(
-    tool: &str,
-    user_args: &[String],
-) -> Result<(), DaemonError> {
-    let mut i = 0;
-    while i < user_args.len() {
-        let tok = user_args[i].as_str();
-        let Some((class, arity)) = elixir_cli_flag_class(tok) else {
-            // The `*)` branch in bin/elixir: the first unrecognised token is the
-            // script name / `-S` tail. Stop -- the rest is the Elixir CLI's job.
-            break;
-        };
-        if class == CompatFlagSupport::RaiseNotYet {
-            record_compat_flag_gap(tool, tok);
-            return Err(DaemonError::usage(format!(
-                "dreamvm: {tool}: flag '{tok}' not yet supported"
-            )));
-        }
-        // Consume the flag's value tokens positionally, the bin/elixir C/S model.
-        // Clamp to the remaining args so a truncated final flag does not panic;
-        // bin/elixir likewise just stops at end-of-argv.
-        i += 1 + (arity - 1).min(user_args.len().saturating_sub(i + 1));
-    }
-    Ok(())
-}
-
-/// The support class and total token arity (the flag plus its values) for a
-/// recognised Elixir/`iex`/`mix` CLI flag, or `None` for any other token (which
-/// ends the Elixir-level scan -- the script / `-S` tail). The arities are the
-/// `C`/`S` counts from `bin/elixir`'s argument scanner; see
-/// [`check_elixir_cli_flag_support`] for the full table and citations.
-pub(super) fn elixir_cli_flag_class(tok: &str) -> Option<(CompatFlagSupport, usize)> {
-    use CompatFlagSupport::{Passthrough, Supported};
-
-    let entry = match tok {
+pub(crate) fn elixir_cli_flag_arity(tok: &str) -> Option<usize> {
+    let arity = match tok {
         // C=1: copied verbatim into the Elixir CLI arg stream.
-        "+elixirc" | "+iex" | "-v" | "--no-halt" | "--color" | "--no-color" => (Passthrough, 1),
+        "+elixirc" | "+iex" | "-v" | "--no-halt" | "--color" | "--no-color" => 1,
         // C=2: flag + one value, copied verbatim.
-        "-e" | "-r" | "-pr" | "-pa" | "-pz" | "--eval" | "--remsh" | "--dot-iex" | "--dbg" => {
-            (Passthrough, 2)
-        }
+        "-e" | "-r" | "-pr" | "-pa" | "-pz" | "--eval" | "--remsh" | "--dot-iex" | "--dbg" => 2,
         // C=3: flag + two values (`NODE COMMAND`), copied verbatim.
-        "--rpc-eval" => (Passthrough, 3),
+        "--rpc-eval" => 3,
         // S=2: translates to `erl -logger handle_*_reports BOOL`, forwarded to init.
-        "--logger-otp-reports" | "--logger-sasl-reports" => (Passthrough, 2),
-        // S=1: translates to `erl -hidden`, which DREAM honours.
-        "--hidden" => (Supported, 1),
+        "--logger-otp-reports" | "--logger-sasl-reports" => 2,
+        // S=1: translates to `erl -hidden`.
+        "--hidden" => 1,
         // S=2: translate to an `erl` flag DREAM honours directly.
-        "--erl" | "--cookie" | "--sname" | "--name" | "--erl-config" | "--vm-args" | "--boot" => {
-            (Supported, 2)
-        }
+        "--erl" | "--cookie" | "--sname" | "--name" | "--erl-config" | "--vm-args" | "--boot" => 2,
         // S=3: `--boot-var VAR VALUE` -> `erl -boot_var VAR VALUE`.
-        "--boot-var" => (Supported, 3),
+        "--boot-var" => 3,
         // S=3: consumed by the Unix detached supervisor before VM assembly.
-        // Keeping it supported here makes the classifier honest if a caller
-        // presents the original launcher stream directly.
-        "--pipe-to" => (Supported, 3),
+        "--pipe-to" => 3,
         _ => return None,
     };
-    Some(entry)
+    Some(arity)
 }
 
 #[cfg(test)]
@@ -1373,6 +1308,22 @@ mod tests {
 
     fn toks(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn smp_disable_is_refused_with_otps_message_in_both_spellings() {
+        for flags in [toks(&["-smp", "disable"]), toks(&["-smpdisable"])] {
+            let error = check_compat_flag_support("erl", &flags).unwrap_err();
+            assert_eq!(error.exit_code(), 1, "OTP's erlexec exits 1");
+            assert!(
+                error
+                    .message
+                    .contains("argument '-smp disable' not supported. Use \"+S 1\" instead."),
+                "{}",
+                error.message
+            );
+        }
+        assert!(check_compat_flag_support("erl", &toks(&["-smp", "enable"])).is_ok());
     }
 
     #[test]
