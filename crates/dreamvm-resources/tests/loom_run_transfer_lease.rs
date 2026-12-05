@@ -2,9 +2,11 @@
 //!
 //! The production scheduler remains unchanged. This model keeps the RA-3
 //! demand cell, resident execution state, and exact owner of one boxed resident
-//! independent. The real Loom-backed `cross_sched::Channel` owns a move-only
-//! envelope after publication. Guard, envelope, installer, and recovery paths
-//! each retain exactly one owner and never implement `Clone`.
+//! independent. This file's local queue models the cross-scheduler channel:
+//! it holds a move-only envelope between publication and drain, so the proof
+//! covers envelope custody, not the real transport's delivery guarantees.
+//! Guard, envelope, installer, and recovery paths each retain exactly one
+//! owner and never implement `Clone`.
 //!
 //! Run with:
 //!

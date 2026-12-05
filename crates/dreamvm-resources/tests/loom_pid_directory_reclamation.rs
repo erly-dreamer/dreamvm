@@ -3,10 +3,10 @@
 //! The production directory and resident layout are intentionally unchanged.
 //! This resources-side model isolates the generation-stamped stable slot,
 //! pinned route handles, admission reservations, migration, close, and reuse.
-//! An admission reservation moves into the real Loom-backed cross-scheduler
-//! channel with its payload. A closing entry therefore cannot become `Dead`,
-//! and a dead entry cannot become `Vacant`, while an admitted payload remains
-//! queued or while any lookup handle remains pinned.
+//! An admission reservation moves through this file's local mutex-guarded
+//! queue model with its payload. A closing entry therefore cannot become
+//! `Dead`, and a dead entry cannot become `Vacant`, while an admitted payload
+//! remains queued or while any lookup handle remains pinned.
 //!
 //! Run with:
 //!
@@ -176,7 +176,6 @@ impl Directory {
         Some(PinnedRoute {
             directory: Arc::clone(directory),
             ticket,
-            released: false,
         })
     }
 
@@ -333,21 +332,11 @@ impl Directory {
 struct PinnedRoute {
     directory: Arc<Directory>,
     ticket: Ticket,
-    released: bool,
-}
-
-impl PinnedRoute {
-    fn release(&mut self) {
-        if !self.released {
-            self.directory.release_pin();
-            self.released = true;
-        }
-    }
 }
 
 impl Drop for PinnedRoute {
     fn drop(&mut self) {
-        self.release();
+        self.directory.release_pin();
     }
 }
 
@@ -513,6 +502,40 @@ fn queued_admission_stays_reserved_while_its_resident_is_moving() {
 }
 
 #[test]
+fn a_live_lookup_pin_holds_the_body_through_close_and_blocks_reclaim() {
+    bounded_model(|| {
+        let directory = Directory::new(4, 4, 6);
+        let route = Directory::lookup(&directory).expect("initial route");
+        let before = directory.snapshot();
+
+        // Closing while only a lookup pin is live starts the close but the
+        // body survives, and the closing entry refuses reclaim.
+        assert!(directory.close());
+        assert!(
+            !directory.try_finish_close(),
+            "a held lookup pin keeps the body alive"
+        );
+        assert!(!directory.reclaim(), "a closing entry is not reclaimable");
+        let closing = directory.snapshot();
+        assert_eq!(closing.phase, Phase::Closing);
+        assert!(closing.body_present);
+        assert_eq!(closing.pins, 1);
+
+        // Once the pin retires, the close completes and reclaim reissues the
+        // entry under a fresh identity.
+        drop(route);
+        assert!(directory.try_finish_close());
+        let dead = directory.snapshot();
+        assert_eq!(dead.phase, Phase::Dead);
+        assert!(directory.reclaim());
+        let vacant = directory.snapshot();
+        assert_eq!(vacant.phase, Phase::Vacant);
+        assert_eq!(vacant.serial, before.serial + 1);
+        assert_eq!(vacant.directory_generation, before.directory_generation + 1);
+    });
+}
+
+#[test]
 fn stale_route_is_rejected_and_move_close_race_cannot_resurrect() {
     bounded_model(|| {
         let directory = Directory::new(0, 4, 6);
@@ -563,5 +586,14 @@ fn directory_serial_and_route_generations_never_wrap() {
         assert_eq!(after.phase, Phase::Active);
         assert_eq!(after.route_generation, before.route_generation);
         assert_eq!(after.owner, before.owner);
+
+        // Close also works at the exhausted route generation: it reaches the
+        // closing transition without advancing the exhausted route counter.
+        assert!(route_exhausted.close());
+        let closing = route_exhausted.snapshot();
+        assert_eq!(closing.phase, Phase::Closing);
+        assert_eq!(closing.route_generation, before.route_generation);
+        assert!(route_exhausted.try_finish_close());
+        assert_eq!(route_exhausted.snapshot().phase, Phase::Dead);
     });
 }
