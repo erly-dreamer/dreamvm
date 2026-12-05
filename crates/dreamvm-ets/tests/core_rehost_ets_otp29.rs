@@ -11,6 +11,7 @@ use std::time::Duration;
 use dreamvm_core_bif::{BifCtx, BifErr, BifVal, CoreBifEntry, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_heap::bigint::{from_i128, to_i128_in_heap};
 use dreamvm_core_heap::ets::EtsRegistry as CoreHeapStubRegistry;
+use dreamvm_core_heap::ets_full::term_eq_exact_cross;
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Ets};
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_word::{
@@ -421,11 +422,17 @@ fn access_modes_enforce_public_protected_private() {
         .call(other, "lookup", 2, |_, _| vec![t_pub, RawWord::small(1)])
         .unwrap();
     assert_eq!(vm.decode(got_pub), "[{1,100}]");
-    vm.call(other, "insert", 2, |h, _| {
-        let row = h.alloc_tuple2(RawWord::small(2), RawWord::small(200));
-        vec![t_pub, row]
-    })
-    .unwrap();
+    assert_eq!(
+        vm.call(other, "insert", 2, |h, _| {
+            let row = h.alloc_tuple2(RawWord::small(2), RawWord::small(200));
+            vec![t_pub, row]
+        }),
+        Ok(RawWord::atom(ATOM_TRUE))
+    );
+    let got_new_row = vm
+        .call(other, "lookup", 2, |_, _| vec![t_pub, RawWord::small(2)])
+        .unwrap();
+    assert_eq!(vm.decode(got_new_row), "[{2,200}]");
     assert_eq!(
         vm.call(other, "give_away", 3, |_, _| vec![
             t_pub,
@@ -463,6 +470,10 @@ fn access_modes_enforce_public_protected_private() {
             RawWord::atom(ATOM_FALSE)
         ]),
         Ok(RawWord::atom(ATOM_TRUE))
+    );
+    assert_eq!(
+        vm.call(other, "info", 2, |_, a| vec![t_prot, atom(a, "protection")]),
+        Ok(atom(&vm.atoms, "protected"))
     );
     assert_eq!(
         vm.call(other, "insert", 2, |h, _| {
@@ -513,17 +524,39 @@ fn access_modes_enforce_public_protected_private() {
         Err(BifErr::BadArg)
     );
     assert_eq!(
+        vm.call(other, "insert", 2, |h, _| {
+            let row = h.alloc_tuple2(RawWord::small(2), RawWord::small(200));
+            vec![t_priv, row]
+        }),
+        Err(BifErr::BadArg)
+    );
+    assert_eq!(
         vm.call(other, "info", 2, |_, a| vec![t_priv, atom(a, "protection")]),
         Ok(atom(&vm.atoms, "private"))
     );
 
-    // Public allows non-owner rename/delete_1.
+    // Public allows non-owner rename/delete_1. Renaming an unnamed table
+    // updates the name metadata that `info/2` reports (matching OTP) while the
+    // new name stays unregistered: the same tid comes back and `whereis/1`
+    // finds no label for it.
+    assert_eq!(
+        vm.call(other, "info", 2, |_, a| vec![t_pub, atom(a, "name")]),
+        Ok(atom(&vm.atoms, "pub_tab"))
+    );
     let renamed = vm
         .call(other, "rename", 2, |_, a| {
             vec![t_pub, atom(a, "pub_renamed")]
         })
         .unwrap();
-    assert!(vm.inspect(|h, _| is_ets_ref(h, renamed)));
+    assert_eq!(renamed, t_pub);
+    assert_eq!(
+        vm.call(other, "info", 2, |_, a| vec![t_pub, atom(a, "name")]),
+        Ok(atom(&vm.atoms, "pub_renamed"))
+    );
+    assert_eq!(
+        vm.call(other, "whereis", 1, |_, a| vec![atom(a, "pub_renamed")]),
+        Ok(RawWord::atom(ATOM_UNDEFINED))
+    );
     assert_eq!(
         vm.call(other, "delete", 1, |_, _| vec![t_pub]),
         Ok(RawWord::atom(ATOM_TRUE))
@@ -535,7 +568,7 @@ fn access_modes_enforce_public_protected_private() {
 }
 
 #[test]
-fn heir_transfer_give_away_and_origin_alloc_zero_on_destroy() {
+fn heir_transfer_give_away_and_ets_alloc_returns_to_baseline() {
     let _mem_guard = TEST_MEM_RWLOCK
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -598,7 +631,8 @@ fn heir_transfer_give_away_and_origin_alloc_zero_on_destroy() {
     assert_eq!(exit_batch.destroyed_tables.len(), 0);
     assert_eq!(exit_batch.transfers.len(), 2);
 
-    // Check transfer messages delivered to p2 and p3 via build_transfer_message_in_heap.
+    // Check the exact `{'ETS-TRANSFER', Tab, FromPid, Data}` shape delivered
+    // to p2 and p3 via build_transfer_message_in_heap.
     let mut saw_anon = false;
     let mut saw_named = false;
     for tr in &exit_batch.transfers {
@@ -608,14 +642,20 @@ fn heir_transfer_give_away_and_origin_alloc_zero_on_destroy() {
         });
         if tr.recipient == p2 {
             saw_anon = true;
-            assert!(msg_s.contains("ETS-TRANSFER"));
-            assert!(msg_s.contains("{gift,42}"));
-            assert!(msg_s.contains("#Ref"));
+            assert_eq!(msg_s, "{'ETS-TRANSFER',#Ref,#Pid<0.101.0>,{gift,42}}");
+            // The decoded `#Ref` proves nothing about identity: the message's
+            // table field must equal the anon table's tid by exact term value.
+            assert!(
+                vm.inspect(|h, a| {
+                    let msg = tr.build_transfer_message_in_heap(h, a);
+                    let msg_tab = tuple_elems(h, msg)[1];
+                    term_eq_exact_cross(&*h, msg_tab, &*h, anon_t, Some(a))
+                }),
+                "the owner-exit transfer names anon_t's exact tid"
+            );
         } else if tr.recipient == p3 {
             saw_named = true;
-            assert!(msg_s.contains("ETS-TRANSFER"));
-            assert!(msg_s.contains("named_heir"));
-            assert!(msg_s.contains("hello"));
+            assert_eq!(msg_s, "{'ETS-TRANSFER',named_heir,#Pid<0.101.0>,hello}");
         }
     }
     assert!(saw_anon && saw_named);
@@ -641,6 +681,28 @@ fn heir_transfer_give_away_and_origin_alloc_zero_on_destroy() {
     );
     assert_eq!(vm.transfers.len(), 1);
     assert_eq!(vm.transfers[0].recipient, p3);
+    assert_eq!(vm.transfers[0].previous_owner, p2);
+    assert!(!vm.transfers[0].named_table);
+    {
+        // The clone holds a detached gift row, so drop it before the final
+        // live-bytes assertion below.
+        let give_away_tr = vm.transfers[0].clone();
+        assert_eq!(
+            vm.inspect(|h, a| {
+                let msg = give_away_tr.build_transfer_message_in_heap(h, a);
+                decode_term(h, a, msg)
+            }),
+            "{'ETS-TRANSFER',#Ref,#Pid<0.102.0>,{pass,7}}"
+        );
+        assert!(
+            vm.inspect(|h, a| {
+                let msg = give_away_tr.build_transfer_message_in_heap(h, a);
+                let msg_tab = tuple_elems(h, msg)[1];
+                term_eq_exact_cross(&*h, msg_tab, &*h, anon_t, Some(a))
+            }),
+            "the give-away transfer names anon_t's exact tid"
+        );
+    }
     assert_eq!(
         vm.call(p3, "info", 2, |_, a| vec![anon_t, atom(a, "owner")]),
         Ok(p3)
@@ -1072,14 +1134,14 @@ fn pagination_select_reverse_match_navigation_and_info_contract() {
         Ok(RawWord::small(4))
     );
 
-    // Compat #[bif] bridge test via CoreBifEnv + bind_core_ets_registry.
+    // Compat #[bif] bridge: `ets:all/0` through `CoreBifEnv` resolves via the
+    // thread-local active registry. (The independent bound-registry route is
+    // covered by `lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly`.)
     let compat_all = lookup_compat_bif("all", 0);
     let stub_ets = CoreHeapStubRegistry::new();
-    let _guard = bind_core_ets_registry(&stub_ets, Arc::clone(&vm.ets));
     let atoms = &vm.atoms;
-    let compat_count = with_active_core_ets_registry(&vm.ets, || {
-        let (res, _) = vm
-            .region
+    let (compat_count, compat_overflow) = with_active_core_ets_registry(&vm.ets, || {
+        vm.region
             .with_bif_ctx(|ctx| {
                 let mut cenv = CoreBifEnv::with_defaults(ctx, owner, atoms, &stub_ets);
                 let list_w = (compat_all.func)(&mut cenv, &[])
@@ -1088,10 +1150,13 @@ fn pagination_select_reverse_match_navigation_and_info_contract() {
                     .raw();
                 collect_list(&cenv.ctx.heap, list_w).len()
             })
-            .unwrap();
-        res
+            .expect("bif ctx")
     });
     assert_eq!(compat_count, 1);
+    assert!(
+        compat_overflow.is_none(),
+        "unexpected heap overflow in compat bridge"
+    );
 }
 
 #[test]
@@ -1143,45 +1208,59 @@ fn concurrent_write_concurrency_stress() {
 
     let threads = 8_usize;
     let iters = 250_i64;
+    // The barrier is a start rendezvous: every worker is admitted before its
+    // first update, so the schedule is not serialized by thread startup. One
+    // worker may still finish before the others begin updating.
+    let barrier = Arc::new(std::sync::Barrier::new(threads));
     let mut joins = Vec::new();
     for tid in 0..threads {
         let table = Arc::clone(&table);
+        let barrier = Arc::clone(&barrier);
         let p = pid((tid + 1) as u32);
         joins.push(thread::spawn(move || {
             let mut reg = RegionOwner::with_capacity(8192, 1024);
-            reg.with_bif_ctx(|ctx| {
-                for i in 0..iters {
-                    let key = RawWord::small(i % 16);
-                    let op = ctx.heap.alloc_tuple2(RawWord::small(2), RawWord::small(1));
-                    let _ = table
-                        .update_counter_in_heap(&mut ctx.heap, p, key, op, None)
-                        .expect("update_counter");
-                    if i % 17 == 0 {
-                        let got = table.lookup_in_heap(&mut ctx.heap, p, key).expect("lookup");
-                        assert!(!got.is_nil());
+            let (_, overflow) = reg
+                .with_bif_ctx(|ctx| {
+                    barrier.wait();
+                    for i in 0..iters {
+                        let key = RawWord::small(i % 16);
+                        let op = ctx.heap.alloc_tuple2(RawWord::small(2), RawWord::small(1));
+                        table
+                            .update_counter_in_heap(&mut ctx.heap, p, key, op, None)
+                            .expect("update_counter");
+                        if i % 17 == 0 {
+                            let got = table.lookup_in_heap(&mut ctx.heap, p, key).expect("lookup");
+                            assert!(!got.is_nil());
+                        }
                     }
-                }
-            });
+                })
+                .expect("worker bif ctx");
+            assert!(overflow.is_none(), "worker heap overflow");
         }));
     }
     for j in joins {
         j.join().expect("worker join");
     }
 
-    let total: i64 = owner_region
+    // Each thread updates key `i % 16` once per iteration, so every key's
+    // final count is determined by the fixed schedule, not just the grand total.
+    let per_key_hits = |slot: i64| (0..iters).filter(|i| i % 16 == slot).count() as i64;
+    owner_region
         .with_bif_ctx(|ctx| {
-            let mut sum = 0_i64;
             for slot in 0..16_i64 {
                 let val = table
                     .lookup_element_in_heap(&mut ctx.heap, owner, RawWord::small(slot), 2)
-                    .expect("final lookup");
-                sum += val.as_small().expect("small sum");
+                    .expect("final lookup")
+                    .as_small()
+                    .expect("small count");
+                assert_eq!(
+                    val,
+                    threads as i64 * per_key_hits(slot),
+                    "key {slot} lost updates under write concurrency"
+                );
             }
-            sum
         })
-        .unwrap()
-        .0;
-    assert_eq!(total, (threads as i64) * iters);
+        .expect("bif ctx");
 }
 
 #[test]
@@ -1195,6 +1274,8 @@ fn otp29_differential_oracle_matches_core_rehost() {
         TSet = ets:new(d_set, [set]),
         ets:insert(TSet, [{1, a}, {1.0, b}]),
         SetSize = ets:info(TSet, size),
+        SetVal1 = ets:lookup(TSet, 1),
+        SetValF = ets:lookup(TSet, 1.0),
 
         TOrd = ets:new(d_ord, [ordered_set]),
         ets:insert(TOrd, [{1, a}, {1.0, b}, {2, c}, {3, d}]),
@@ -1221,6 +1302,8 @@ fn otp29_differential_oracle_matches_core_rehost() {
         WhereNamedOk = is_reference(ets:whereis(d_named)),
 
         io:format("set_size=~p~n", [SetSize]),
+        io:format("set_val_1=~p~n", [SetVal1]),
+        io:format("set_val_f=~p~n", [SetValF]),
         io:format("ord_size=~p~n", [OrdSize]),
         io:format("ord_val=~p~n", [OrdVals]),
         io:format("bag_def_missing=~p~n", [BagDefMissing]),
@@ -1257,7 +1340,7 @@ fn otp29_differential_oracle_matches_core_rehost() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let otp_vals = parse_otp_transcript(&stdout, 12);
+    let otp_vals = parse_otp_transcript(&stdout, 14);
 
     // Now run the exact equivalent sequence against CoreEtsRegistry.
     let mut vm = TestVm::new();
@@ -1279,6 +1362,17 @@ fn otp29_differential_oracle_matches_core_rehost() {
         .call(p, "info", 2, |_, a| vec![t_set, atom(a, "size")])
         .unwrap();
     assert_eq!(vm.decode(set_size), otp_vals["set_size"]);
+    let set_val_1 = vm
+        .call(p, "lookup", 2, |_, _| vec![t_set, RawWord::small(1)])
+        .unwrap();
+    let set_val_f = vm
+        .call(p, "lookup", 2, |h, _| {
+            let f = h.alloc_float(1.0);
+            vec![t_set, f]
+        })
+        .unwrap();
+    assert_eq!(vm.decode(set_val_1), otp_vals["set_val_1"]);
+    assert_eq!(vm.decode(set_val_f), otp_vals["set_val_f"]);
 
     let t_ord = vm
         .call(p, "new", 2, |h, a| {
@@ -1438,7 +1532,7 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
         io:format("info2_noatom_nonatom=~p~n", [Call(info, [no_such_tab, 123])]),
         io:format("info2_live_baditem=~p~n", [Call(info, [TLive, bad_item])]),
 
-        %% 2. select_reverse/3 + 1 under concurrent delete/insert + select('$end_of_table')
+        %% 2. select_reverse/3 + 1 with delete/insert interleaved between continuation steps + select('$end_of_table')
         TO = apply(M, new, [c_ord, [ordered_set]]),
         apply(M, insert, [TO, [{1, a}, {2, b}, {3, c}, {4, d}, {5, e}]]),
         {B1, C1} = apply(M, select_reverse, [TO, [{{V1, W}, [], [V1]}], 2]),
@@ -1559,7 +1653,8 @@ fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
     );
     assert_eq!(otp_vals["info2_live_baditem"], "{error,badarg}");
 
-    // 2. Live key-bound OrderedReverse cursor across concurrent delete/insert + '$end_of_table'
+    // 2. Live key-bound OrderedReverse cursor across delete/insert interleaved
+    // between continuation steps + '$end_of_table'
     let t_ord = vm
         .call(p, "new", 2, |h, a| {
             vec![atom(a, "c_ord"), list(h, &[atom(a, "ordered_set")])]
