@@ -4,8 +4,10 @@
 //! 1. Mutual-TLS + X.509 CN/SAN node-name pinning acceptance and rejection
 //!    (initiator `ServerSidePinVerifier`, post-handshake acceptor
 //!    `ClientSidePinVerifier`, cookie mismatch, and IPv6 `[::1]` SAN pinning).
-//! 2. 64-lane concurrent actor signal causal FIFO preservation, per-lane
-//!    `AtomCache` isolation, and tokio `AsyncClient` compatibility.
+//! 2. 64 concurrent actor pairs spread across the 64-lane causal space
+//!    (>= 32 distinct lanes asserted) with same-pair causal FIFO
+//!    preservation, aggregate `AtomCache` outbound hit counts, and
+//!    sequential `AsyncClient` RPC round-trips over a second QUIC pair.
 //! 3. Stream Class 2 ephemeral bulk (`> 256 KiB`) transfers interleaved with
 //!    sub-millisecond small RPCs without HoL blocking (plus UDP packet-drop
 //!    retransmission isolation across lanes) while preserving same-pair FIFO
@@ -114,12 +116,14 @@ impl TempPki {
 }
 
 fn identity(name: &str, role: HandshakeRole) -> HandshakeIdentity {
-    let flags = DFlags::default()
-        .set(DFlag::SendSender)
-        .set(DFlag::ExitPayload)
-        .set(DFlag::Alias)
-        .set(DFlag::Spawn);
-    HandshakeIdentity::new(NodeName::parse(name).expect("valid node"), 1, role, flags)
+    // DFlags::default() already carries SendSender, ExitPayload, Alias, and
+    // Spawn, so the default set is the negotiated capability set under test.
+    HandshakeIdentity::new(
+        NodeName::parse(name).expect("valid node"),
+        1,
+        role,
+        DFlags::default(),
+    )
 }
 
 async fn establish_mtls_pair(pki: &TempPki) -> (QuicDistConnection, QuicDistConnection) {
@@ -169,15 +173,16 @@ async fn mtls_cn_san_handshake_acceptance_rejections_and_ipv6() {
     assert!(server_conn.peer_certificate().is_some());
 
     let server_poll = tokio::spawn(async move {
-        let _ = server_conn
+        let events = server_conn
             .poll_with_timeout(Duration::from_millis(50))
-            .await;
-        server_conn
+            .await
+            .expect("server poll during epoch sync succeeds");
+        (server_conn, events)
     });
     let acked_epoch = client_conn.sync_epoch().await.expect("epoch sync");
     assert_eq!(acked_epoch, 1);
     assert_eq!(client_conn.stats().control_epochs_acked, 1);
-    let server_conn = server_poll.await.unwrap();
+    let (server_conn, _server_events) = server_poll.await.unwrap();
     client_conn.close().await.unwrap();
     server_conn.close().await.unwrap();
 
@@ -463,7 +468,7 @@ impl From<DriveError<QuicDistError>> for TestRpcError {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sixty_four_lane_concurrent_rpc_and_causal_fifo_with_atom_cache_isolation() {
+async fn sixty_four_actor_pairs_causal_fifo_aggregate_cache_hits_sequential_rpc() {
     let pki = TempPki::generate();
     let (mut sender_conn, mut receiver_conn) = establish_mtls_pair(&pki).await;
 
