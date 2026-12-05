@@ -2720,31 +2720,37 @@ fn native_record_scan_leaf(term: &Term) -> bool {
 }
 
 fn begin_native_record_scan(term: &Term) -> Option<NativeRecordScanFrame<'_>> {
+    // Each frame starts at its first compound child: the leaves before it
+    // cannot hold a native record, so the traversal skips them.
+    let first_compound = |terms: &[Term]| terms.iter().position(|t| !native_record_scan_leaf(t));
     match term {
-        Term::Tuple(elements) => (!elements.iter().all(native_record_scan_leaf))
-            .then_some(NativeRecordScanFrame::Tuple { elements, next: 0 }),
-        Term::List { elements, tail } => (!(elements.iter().all(native_record_scan_leaf)
-            && native_record_scan_leaf(tail)))
-        .then_some(NativeRecordScanFrame::List {
-            elements,
-            tail,
-            next: 0,
-            tail_visited: false,
-        }),
-        Term::Map(pairs) => (!pairs
+        Term::Tuple(elements) => {
+            first_compound(elements).map(|next| NativeRecordScanFrame::Tuple { elements, next })
+        }
+        Term::List { elements, tail } => first_compound(elements)
+            .or_else(|| (!native_record_scan_leaf(tail)).then_some(elements.len()))
+            .map(|next| NativeRecordScanFrame::List {
+                elements,
+                tail,
+                next,
+                tail_visited: false,
+            }),
+        Term::Map(pairs) => pairs
             .iter()
-            .all(|(key, value)| native_record_scan_leaf(key) && native_record_scan_leaf(value)))
-        .then_some(NativeRecordScanFrame::Map {
-            pairs,
-            next: 0,
-            visit_value: false,
-        }),
-        Term::NewFun(fun) => (!fun.free_vars.iter().all(native_record_scan_leaf)).then_some(
-            NativeRecordScanFrame::NewFun {
+            .position(|(key, value)| {
+                !native_record_scan_leaf(key) || !native_record_scan_leaf(value)
+            })
+            .map(|next| NativeRecordScanFrame::Map {
+                pairs,
+                next,
+                visit_value: false,
+            }),
+        Term::NewFun(fun) => {
+            first_compound(&fun.free_vars).map(|next| NativeRecordScanFrame::NewFun {
                 free_vars: &fun.free_vars,
-                next: 0,
-            },
-        ),
+                next,
+            })
+        }
         Term::NativeRecord(_) => unreachable!("native records are detected before traversal"),
         _ => unreachable!("leaf terms are handled before compound traversal"),
     }
@@ -2884,8 +2890,6 @@ fn encode_one_spawn_opt(opt: SpawnOption) -> Term {
 // Adapter trait
 // ---------------------------------------------------------------------------
 
-/// Generic dist-channel I/O contract.
-///
 /// Waker handle for interrupting a blocked [`Adapter::poll`] call.
 ///
 /// Returned by [`Adapter::waker`]. Implementors hold a write-end reference

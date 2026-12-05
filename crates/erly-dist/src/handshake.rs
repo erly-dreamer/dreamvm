@@ -850,33 +850,6 @@ impl Handshake {
                 break;
             }
             let unread = &buffer[consumed..];
-
-            // AwaitingAliveReply: the acceptor has sent "alive" and is waiting
-            // for the initiator's reply frame. Process it inline (not paused;
-            // the reply arrives as a normal framed packet).
-            if self.state.is_awaiting_alive_reply() {
-                let prefix = self.framing.prefix_len();
-                let frame_len = match self.framing.decode_len(unread) {
-                    Some(n) => n,
-                    None => break,
-                };
-                if frame_len > MAX_HANDSHAKE_FRAME_LEN {
-                    events.extend(self.fail_closed(|| DistError::HandshakeFrameTooLarge {
-                        len: frame_len,
-                        max: MAX_HANDSHAKE_FRAME_LEN,
-                    }));
-                    break;
-                }
-                if unread.len() < prefix + frame_len {
-                    break;
-                }
-                let frame_end = consumed + prefix + frame_len;
-                let body = &buffer[consumed + prefix..frame_end];
-                consumed = frame_end;
-                let new_events = self.handle_alive_reply(body);
-                events.extend(new_events);
-                continue;
-            }
             let prefix = self.framing.prefix_len();
             // Need at least `prefix` bytes for the length header.
             let frame_len = match self.framing.decode_len(unread) {
@@ -901,6 +874,14 @@ impl Handshake {
             let frame_end = consumed + prefix + frame_len;
             let body = &buffer[consumed + prefix..frame_end];
             consumed = frame_end;
+
+            // AwaitingAliveReply: the acceptor has sent "alive" and is waiting
+            // for the initiator's reply frame. Process it inline (not paused;
+            // the reply arrives as a normal framed packet).
+            if self.state.is_awaiting_alive_reply() {
+                events.extend(self.handle_alive_reply(body));
+                continue;
+            }
 
             if body.is_empty() {
                 // Zero-length handshake frame is unexpected; treat as bad message.
