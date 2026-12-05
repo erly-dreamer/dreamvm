@@ -1,7 +1,7 @@
 # Oracle files
 
 These files contain verbatim tool output captured against the fixture projects
-in `projects/` using the toolchain versions pinned in `mise.toml` at capture
+in `../projects/` using the toolchain versions pinned in `mise.toml` at capture
 time. They are committed static captures: no automatic regeneration command
 exists in this tree. A re-capture means running the capture command below
 inside the fixture project and recording its verbatim stdout below the header

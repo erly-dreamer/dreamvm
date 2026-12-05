@@ -111,7 +111,28 @@ fn runtime_tools_parses() {
     let bytes = fixture("runtime_tools.app.src");
     let app = from_source_bytes(&bytes).expect("runtime_tools.app.src must parse");
     assert_eq!(app.name.as_str(), "runtime_tools");
-    assert!(app.modules.len() > 5, "runtime_tools should have modules");
+    // The module list is synced with the pinned OTP's runtime_tools source
+    // template; assert the intended coverage rather than a bare length.
+    let modules: Vec<&str> = app.modules.iter().map(|m| m.as_str()).collect();
+    assert_eq!(
+        modules,
+        [
+            "appmon_info",
+            "dbg",
+            "observer_backend",
+            "runtime_tools",
+            "runtime_tools_sup",
+            "erts_alloc_config",
+            "ttb_autostart",
+            "dyntrace",
+            "system_information",
+            "scheduler",
+            "instrument",
+            "versions",
+            "msacc"
+        ],
+        "module list must match the pinned OTP runtime_tools template"
+    );
     assert!(
         app.mod_callback.is_some(),
         "runtime_tools must have a mod callback"

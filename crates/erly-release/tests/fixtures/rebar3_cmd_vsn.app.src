@@ -1,8 +1,10 @@
 %% Synthetic rebar3-style .app.src fixture exercising the
 %% `{cmd, ShellCommand}` vsn directive shape per
-%% rebar3 `apps/rebar/src/rebar_utils.erl::vcs_vsn_cmd/3`
-%% lines 777-778 (the {cmd, Custom} clause that hands the command
-%% through to the resource handler verbatim).
+%% rebar3 `apps/rebar/src/rebar_utils.erl` (3.25.1): the
+%% `vcs_vsn_cmd/3` clause matching `{cmd, _Cmd}` returns the tuple
+%% verbatim, and the outer `vcs_vsn/3` dispatcher runs the command via
+%% `cmd_vsn_invoke/2`. VCS-resource dispatch happens in the separate
+%% `rebar_resource_v2:make_vsn/3` branches.
 {application, my_cmd_vsn_app,
  [{description, "rebar3-style fixture: {cmd, _} vsn directive"},
   {vsn, {cmd, "git describe --tags --always"}},

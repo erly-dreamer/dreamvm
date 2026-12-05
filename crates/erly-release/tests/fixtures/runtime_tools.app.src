@@ -19,13 +19,16 @@
 %%
 %% %CopyrightEnd%
 %%
+%% Source-template fixture mirroring OTP's
+%% `lib/runtime_tools/src/runtime_tools.app.src`; the module list is kept
+%% in sync with the `mise.toml`-pinned OTP (29.1.2 ships runtime_tools-2.5).
 {application, runtime_tools,
    [{description,  "RUNTIME_TOOLS"},
     {vsn,          "%VSN%"},
     {modules,      [appmon_info, dbg,observer_backend,runtime_tools,
                     runtime_tools_sup,erts_alloc_config,
 		    ttb_autostart,dyntrace,system_information,
-                    scheduler, instrument,
+                    scheduler, instrument, versions,
                     msacc]},
     {registered,   [runtime_tools_sup]},
     {applications, [kernel, stdlib]},
