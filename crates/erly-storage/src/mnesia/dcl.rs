@@ -70,8 +70,7 @@ impl DclOp {
 }
 
 /// Parse a `<tab>.DCL` byte slice. Returns the typed op stream
-/// in on-disk order. A zero-entry DCL is a success returning an
-/// empty op list ("no pending replay").
+/// in on-disk order. Zero entries yield no ops.
 ///
 /// # Errors
 ///
@@ -79,10 +78,11 @@ impl DclOp {
 /// `disk_log` segment, [`MnesiaError::DclBadHeader`] when the
 /// leading `#log_header{}` term is missing (zero-entry logs are
 /// exempt) or does not declare `log_kind = dcl_log` and a
-/// `log_version` of at least `"1.0"` -- the textual minimum OTP's
-/// `add_recs/2` accepts (`mnesia_log.erl:1025-1028`) -- and
+/// `log_version` of at least `"1.0"`, the textual minimum OTP's
+/// `add_recs/2` accepts (`mnesia_log.erl:1025-1028`), and
 /// [`MnesiaError::DclOpShape`] when an entry is not a recognised
-/// op tuple (`{{Tab, Key}, Value, write | delete | ...}`).
+/// op tuple (`{{Tab, Key}, Value, write | delete | ...}`); the
+/// error detail carries the offending entry's byte offset.
 pub fn parse_dcl(bytes: &[u8]) -> Result<Vec<DclOp>, MnesiaError> {
     parse_dcl_for(bytes, &table_unknown())
 }
@@ -95,9 +95,7 @@ pub(crate) fn parse_dcl_for(bytes: &[u8], table: &Atom) -> Result<Vec<DclOp>, Mn
     let mut entries = segment.entries();
 
     // Mirror parse_dcd_for: a zero-entry DCL (just the 8-byte file
-    // header, no header term or ops) is accepted as "no pending
-    // replay"; the reader then relies on the DCD snapshot alone
-    // until the first dump_log appends the header and ops.
+    // header, no header term or ops) is accepted and yields no ops.
     let Some(header) = entries.next() else {
         return Ok(Vec::new());
     };
@@ -127,10 +125,24 @@ pub(crate) fn parse_dcl_for(bytes: &[u8], table: &Atom) -> Result<Vec<DclOp>, Mn
         if validate_log_header(&entry.term, "dcl_log", DCL_LOG_VERSION).is_ok() {
             continue;
         }
-        let op = decode_op(entry.term, table)?;
+        let frame_offset = entry.offset;
+        let op = decode_op(entry.term, table).map_err(|err| attach_op_offset(err, frame_offset))?;
         ops.push(op);
     }
     Ok(ops)
+}
+
+/// Attach the offending frame's on-disk offset to a shape error, so
+/// the diagnostic names the exact frame to inspect instead of leaving
+/// every malformed entry with the same text.
+fn attach_op_offset(err: MnesiaError, frame_offset: u64) -> MnesiaError {
+    match err {
+        MnesiaError::DclOpShape { table, detail } => MnesiaError::DclOpShape {
+            table,
+            detail: format!("{detail} (entry byte offset {frame_offset})"),
+        },
+        other => other,
+    }
 }
 
 fn decode_op(mut term: Term, table: &Atom) -> Result<DclOp, MnesiaError> {

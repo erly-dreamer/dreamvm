@@ -523,12 +523,14 @@ fn oracle_matches_every_fixture() {
                 node,
                 storage,
             } => {
-                // The committed rows cover the replica classes recorded
-                // at capture time: the native classes and the external
-                // backends the fixtures declare. The absent-node
-                // `unknown` answer has no differential row; the unit
-                // test `storage_for_node_unknown_node_is_none` (in
-                // `crate::mnesia::cstruct`) pins it.
+                // The committed rows cover the three native replica
+                // classes (disc_copies, disc_only_copies, ram_copies)
+                // as recorded at capture time. External-backend and
+                // absent-node (`unknown`) answers have no differential
+                // row; the unit tests
+                // `storage_for_node_reaches_every_external_backend` and
+                // `storage_for_node_unknown_node_is_none` (in
+                // `crate::mnesia::cstruct`) pin those.
                 let dir = openers.get(fixture).unwrap();
                 let name: Atom = table.parse().expect("valid atom name");
                 let cstruct = dir

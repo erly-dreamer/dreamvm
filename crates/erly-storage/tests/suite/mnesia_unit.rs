@@ -78,9 +78,11 @@ fn log_header(kind: &str, version: &str) -> Term {
 
 #[test]
 fn dcd_empty_segment_returns_empty() {
-    // A DCD with only the 8-byte file header (no log entries) is
-    // legitimate -- mnesia creates the file at table-load time and
-    // only writes the log_header + records on `ets2dcd`.
+    // A DCD with only the 8-byte file header (no log entries) yields
+    // no records. OTP produces such files on restore/recreate, which
+    // opens and immediately closes a fresh `.DCD` without writing a
+    // log-header term (mnesia_dumper.erl:737-744); the committed
+    // schema-only/audit_trail.DCD fixture is one.
     let bytes = disk_log_bytes(&[]);
     let records = parse_dcd(&bytes).expect("parses");
     assert!(records.is_empty());
@@ -262,16 +264,38 @@ fn dcl_decodes_every_op_kind() {
 
 #[test]
 fn dcl_unknown_op_surfaces_error() {
-    let bytes = disk_log_bytes(&[
-        log_header("dcl_log", "1.0"),
-        Term::Tuple(vec![
-            Term::Tuple(vec![small_atom("t"), integer(1)]),
-            small_atom("v"),
-            small_atom("teleport"),
-        ]),
+    // A valid frame precedes the malformed one, so the diagnostic must
+    // point past it: the entry byte offset in the detail is the
+    // `teleport` frame's own offset, not the start of the op stream.
+    let valid_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("t"), integer(1)]),
+        Term::Tuple(vec![small_atom("t"), integer(1), integer(10)]),
+        small_atom("write"),
     ]);
+    let header = log_header("dcl_log", "1.0");
+    let teleport_op = Term::Tuple(vec![
+        Term::Tuple(vec![small_atom("t"), integer(2)]),
+        small_atom("v"),
+        small_atom("teleport"),
+    ]);
+    let bytes = disk_log_bytes(&[header.clone(), valid_op.clone(), teleport_op.clone()]);
     let err = parse_dcl(&bytes).unwrap_err();
-    assert!(matches!(err, MnesiaError::DclOpShape { .. }));
+    let MnesiaError::DclOpShape { detail, .. } = &err else {
+        panic!("expected DclOpShape, got {err:?}");
+    };
+    assert!(
+        detail.contains("unrecognised op `teleport`"),
+        "detail must name the bad op, got: {detail}"
+    );
+    // Frames in `disk_log_bytes`: an 8-byte file header, then per
+    // entry a 4-byte size word, a 4-byte magic word, and the ETF
+    // payload. The entry offset is the start of the size word.
+    let frame_len = |t: &Term| (8 + erly_etf::encode_with_prefix(t).len()) as u64;
+    let expected_offset = 8 + frame_len(&header) + frame_len(&valid_op);
+    assert!(
+        detail.contains(&format!("entry byte offset {expected_offset}")),
+        "detail must carry the teleport frame's offset {expected_offset}, got: {detail}"
+    );
 }
 
 #[test]
@@ -771,6 +795,12 @@ fn non_not_found_io_errors_are_not_classified_as_missing_files() {
     assert!(
         matches!(err, MnesiaError::Io { .. }),
         "expected Io error (not SchemaMissing) when root is a file, got: {err:?}"
+    );
+    // The public Io message leads with the filesystem-access prefix,
+    // independent of the OS error text that follows it.
+    assert!(
+        err.to_string().starts_with("filesystem access to "),
+        "Io message must lead with `filesystem access to`, got: {err}"
     );
 
     // 2. A directory named `accounts.DCL` causes Io in dcl_recovery, not None.

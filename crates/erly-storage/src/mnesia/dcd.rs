@@ -12,9 +12,8 @@ use crate::mnesia::error::MnesiaError;
 pub(crate) const DCD_LOG_VERSION: &str = "1.0";
 
 /// Parse a `<tab>.DCD` byte slice. Returns the records in
-/// on-disk order, with the leading log-header term consumed. A
-/// zero-entry DCD is a success returning no records ("no snapshot
-/// yet").
+/// on-disk order, with the leading log-header term consumed.
+/// Zero entries yield no records.
 ///
 /// # Errors
 ///
@@ -22,7 +21,7 @@ pub(crate) const DCD_LOG_VERSION: &str = "1.0";
 /// `disk_log` segment, and [`MnesiaError::DcdBadHeader`] when the
 /// leading `#log_header{}` term is missing (zero-entry logs are
 /// exempt) or does not declare `log_kind = dcd_log` and a
-/// `log_version` of at least `"1.0"` -- the textual minimum OTP's
+/// `log_version` of at least `"1.0"`, the textual minimum OTP's
 /// `insert_dcdchunk/3` accepts (`mnesia_log.erl:965-968`).
 pub fn parse_dcd(bytes: &[u8]) -> Result<Vec<Term>, MnesiaError> {
     parse_dcd_for(bytes, &table_unknown())
@@ -36,13 +35,11 @@ pub(crate) fn parse_dcd_for(bytes: &[u8], table: &Atom) -> Result<Vec<Term>, Mne
     let mut entries = segment.entries();
 
     // A zero-entry DCD (just the 8-byte file header, no records at
-    // all) is accepted as "no snapshot yet": the table's committed
-    // data then lives entirely in the DCL redo log until the first
-    // `ets2dcd` dump lands. Note this is a tolerated artefact, not a
-    // documented producer state: when mnesia creates one of these
-    // logs it writes the log header immediately (`open_log`,
-    // `mnesia_log.erl:335-348`), so a header-less DCD means a
-    // truncated or very-early-crash file.
+    // all) is accepted and yields no records. OTP itself produces
+    // such files: the restore/recreate path opens and immediately
+    // closes a fresh `.DCD` without writing a log-header term
+    // (`mnesia_dumper.erl:737-744`), and the committed
+    // `schema-only/audit_trail.DCD` fixture is exactly this shape.
     let Some(header) = entries.next() else {
         return Ok(Vec::new());
     };
