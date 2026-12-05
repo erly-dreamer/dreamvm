@@ -9209,10 +9209,8 @@ impl CoreVm {
             let atoms_whereis = Arc::clone(&atoms);
             let dir_send = Arc::clone(&dir);
             let dir_dirty = Arc::clone(&dir);
-            let export_view = pool.code_server_view();
-            let stub_view = export_view.clone();
-            let atoms_export = Arc::clone(&atoms);
-            let atoms_stub = Arc::clone(&atoms);
+            let (active_export, make_export_stub) =
+                crate::core_vm::rustler_export_policy(pool.code_server_view(), &atoms);
             let node_str = node_atom.as_str().to_owned();
             let res_key = shared_resources.table_id();
             let lease: Option<Arc<dyn CoreVmRustlerLease>> = attach_core_rustler_vm(
@@ -9238,35 +9236,8 @@ impl CoreVm {
                             },
                         )
                     }),
-                    active_export: Arc::new(move |m, f, arity| {
-                        u8::try_from(arity).is_ok_and(|arity| {
-                            let cs_curr = export_view.current();
-                            cs_curr.export_entry_active(m, f, arity)
-                                || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
-                                    &atoms_export,
-                                    m,
-                                    f,
-                                    arity,
-                                    cs_curr.is_dev_reload_enabled(),
-                                )
-                                .is_some()
-                        })
-                    }),
-                    make_export_stub: Arc::new(move |m, f, arity| {
-                        let cs_curr = stub_view.current();
-                        if let Ok(arity) = u8::try_from(arity)
-                            && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
-                                &atoms_stub,
-                                m,
-                                f,
-                                arity,
-                                cs_curr.is_dev_reload_enabled(),
-                            )
-                            .is_none()
-                        {
-                            cs_curr.make_export_stub(m, f, arity);
-                        }
-                    }),
+                    active_export,
+                    make_export_stub,
                     dirty_done: Arc::new(move |pid| {
                         dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
                     }),

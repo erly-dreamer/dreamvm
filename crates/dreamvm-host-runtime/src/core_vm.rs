@@ -1793,7 +1793,9 @@ impl VmIsolate {
         }
     }
 
-    /// Borrows the underlying single-scheduler [`SimCluster`] when running in single-scheduler mode.
+    /// Borrows the [`SimCluster`] behind the VM's non-pooled (`Single`)
+    /// backend. That backend may still own several scheduler shards; the
+    /// pooled multi-scheduler backend returns `None`.
     #[doc(hidden)]
     pub fn sim_cluster_mut(&mut self) -> Option<&mut SimCluster> {
         match &mut self.cluster {
@@ -1802,7 +1804,9 @@ impl VmIsolate {
         }
     }
 
-    /// Borrows the underlying single-scheduler [`SimCluster`] when running in single-scheduler mode.
+    /// Borrows the [`SimCluster`] behind the VM's non-pooled (`Single`)
+    /// backend. That backend may still own several scheduler shards; the
+    /// pooled multi-scheduler backend returns `None`.
     #[doc(hidden)]
     pub fn sim_cluster_ref(&self) -> Option<&SimCluster> {
         match &self.cluster {
@@ -2160,7 +2164,8 @@ impl VmIsolate {
         *current = path;
     }
 
-    /// Captures live and peak `OriginAlloc` memory counters across all runtime categories.
+    /// Captures live and peak `OriginAlloc` counters for the process-wide
+    /// Processes, Binary, Code, and ETS categories.
     #[doc(hidden)]
     #[must_use]
     pub fn memory_snapshot(&self) -> VmMemorySnapshot {
@@ -2520,8 +2525,9 @@ impl VmIsolate {
     }
 
     /// Preloads DREAM's embedded boot/kernel support `.beam` modules (`dreamvm_user_io`,
-    /// `dreamvm_boot`, `dreamvm_log_handler`, `dreamvm_dist_ac`, `dreamvm_net_kernel`,
-    /// `dreamvm_grain`), skipping any module already loaded, and seeds `{dreamvm_user_io, encoding}` in `persistent_term`.
+    /// `dreamvm_boot`, `dreamvm_log_handler` when the `logging` feature is on,
+    /// `dreamvm_dist_ac`, `dreamvm_net_kernel`, `dreamvm_grain`), skipping any module
+    /// already loaded, and seeds `{dreamvm_user_io, encoding}` in `persistent_term`.
     ///
     /// # Errors
     ///
@@ -2590,7 +2596,9 @@ impl VmIsolate {
 
     /// Loads OTP's preloaded modules from the code path before any BEAM code runs.
     /// Lazy loading would park the first caller of each module on an autoload trap and
-    /// reorder scheduling around it. Without an OTP code path the modules are left to autoload.
+    /// reorder scheduling around it. A module already loaded, or missing from the code
+    /// path, is skipped and left to autoload; a module on the path whose load fails
+    /// propagates that error.
     fn preload_otp_modules(&mut self) -> Result<(), IsolateBootError> {
         let cs = self.code_server();
         for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
@@ -2644,8 +2652,9 @@ impl VmIsolate {
 }
 
 /// Returns `true` when `boot_args` (before `-extra`) contains an OTP `-s` flag group
-/// invoking `dreamvm_boot:start` or `dreamvm_boot:daemon` (which calls
-/// `dreamvm_internal:boot_script_done/0` once boot applications finish starting).
+/// invoking `dreamvm_boot:start`, `dreamvm_boot:daemon`, or
+/// `dreamvm_boot:snapshot_barrier` (each calls `dreamvm_internal:boot_script_done/0`
+/// once boot applications finish starting).
 fn boot_args_invoke_dreamvm_boot_start(boot_args: &[String]) -> bool {
     let mut it = boot_args
         .iter()
@@ -2654,17 +2663,22 @@ fn boot_args_invoke_dreamvm_boot_start(boot_args: &[String]) -> bool {
         .peekable();
     while let Some(tok) = it.next() {
         if tok == "-s" {
-            let mut vals = Vec::new();
+            let mut module: Option<&str> = None;
+            let mut function: Option<&str> = None;
             while let Some(&v) = it.peek() {
                 if v.starts_with('-') {
                     break;
                 }
-                vals.push(v);
+                if module.is_none() {
+                    module = Some(v);
+                } else if function.is_none() {
+                    function = Some(v);
+                }
                 it.next();
             }
-            if vals.first().copied() == Some("dreamvm_boot")
+            if module == Some("dreamvm_boot")
                 && matches!(
-                    vals.get(1).copied(),
+                    function,
                     None | Some("start" | "daemon" | "snapshot_barrier")
                 )
             {
@@ -2696,6 +2710,11 @@ mod boot_in_progress_arg_tests {
             "dreamvm_boot",
             "daemon",
             "kernel",
+        ])));
+        assert!(boot_args_invoke_dreamvm_boot_start(&s(&[
+            "-s",
+            "dreamvm_boot",
+            "snapshot_barrier",
         ])));
         assert!(boot_args_invoke_dreamvm_boot_start(&s(&[
             "-s",
@@ -4443,6 +4462,53 @@ fn register_core_vm_dirty_waker(
     )
 }
 
+/// The Rustler export policy shared by the embedded and in-process VM
+/// attachments: whether `m:f/arity` resolves in the current code view or the
+/// linked BIF registry, and staging an export stub when the registry does not
+/// already own it.
+pub(crate) fn rustler_export_policy(
+    view: dreamvm_core_exec::CodeServerView,
+    atoms: &Arc<AtomTable>,
+) -> (
+    dreamvm_core_bif::nif_rustler_bridge::ActiveExportFn,
+    dreamvm_core_bif::nif_rustler_bridge::MakeExportStubFn,
+) {
+    let export_view = view.clone();
+    let stub_view = view;
+    let atoms_export = Arc::clone(atoms);
+    let atoms_stub = Arc::clone(atoms);
+    let active_export = Arc::new(move |m, f, arity| {
+        u8::try_from(arity).is_ok_and(|arity| {
+            let cs_curr = export_view.current();
+            cs_curr.export_entry_active(m, f, arity)
+                || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
+                    &atoms_export,
+                    m,
+                    f,
+                    arity,
+                    cs_curr.is_dev_reload_enabled(),
+                )
+                .is_some()
+        })
+    });
+    let make_export_stub = Arc::new(move |m, f, arity| {
+        let cs_curr = stub_view.current();
+        if let Ok(arity) = u8::try_from(arity)
+            && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
+                &atoms_stub,
+                m,
+                f,
+                arity,
+                cs_curr.is_dev_reload_enabled(),
+            )
+            .is_none()
+        {
+            cs_curr.make_export_stub(m, f, arity);
+        }
+    });
+    (active_export, make_export_stub)
+}
+
 fn attach_rustler_lease_to_core_vm(
     res_key: usize,
     cs: &Arc<CodeServer>,
@@ -4467,11 +4533,8 @@ fn attach_rustler_lease_to_core_vm(
     let dir_node = Arc::clone(dir);
     let atoms_node = Arc::clone(atoms);
     let dir_dirty = Arc::clone(dir);
-    let atoms_export = Arc::clone(atoms);
-    let atoms_stub = Arc::clone(atoms);
-    let stub_view = code_view.clone();
     let nodes = Arc::clone(&code_view.current().nodes);
-    let export_view = code_view;
+    let (active_export, make_export_stub) = rustler_export_policy(code_view, atoms);
 
     let callbacks = CoreVmRustlerCallbacks {
         nodes,
@@ -4479,10 +4542,7 @@ fn attach_rustler_lease_to_core_vm(
         resources: shared_resources.clone(),
         // A local pid word names its exact scheduler, slot, and generation.
         is_alive: Arc::new(move |pid| dir_alive.is_alive(pid)),
-        whereis: Arc::new(move |name| {
-            let atom_id = atoms_whereis.intern(name);
-            dir_whereis.whereis_name(atom_id)
-        }),
+        whereis: Arc::new(move |name| dir_whereis.whereis_name(atoms_whereis.lookup(name)?)),
         send_slab: Arc::new(move |target_pid, slab: DetachedTermSlab| {
             if !dir_send.is_alive(target_pid) {
                 return false;
@@ -4515,35 +4575,8 @@ fn attach_rustler_lease_to_core_vm(
                 },
             )
         }),
-        active_export: Arc::new(move |m, f, arity| {
-            u8::try_from(arity).is_ok_and(|arity| {
-                let cs_curr = export_view.current();
-                cs_curr.export_entry_active(m, f, arity)
-                    || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
-                        &atoms_export,
-                        m,
-                        f,
-                        arity,
-                        cs_curr.is_dev_reload_enabled(),
-                    )
-                    .is_some()
-            })
-        }),
-        make_export_stub: Arc::new(move |m, f, arity| {
-            let cs_curr = stub_view.current();
-            if let Ok(arity) = u8::try_from(arity)
-                && dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms_checked(
-                    &atoms_stub,
-                    m,
-                    f,
-                    arity,
-                    cs_curr.is_dev_reload_enabled(),
-                )
-                .is_none()
-            {
-                cs_curr.make_export_stub(m, f, arity);
-            }
-        }),
+        active_export,
+        make_export_stub,
         dirty_done: Arc::new(move |pid| {
             dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
         }),
@@ -5009,14 +5042,17 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 .ok()
                 .map(EtfTerm::Pid)
         };
-        let links_etf: Vec<EtfTerm> = info.links.iter().filter_map(|&p| pid_etf(p)).collect();
-        let monitored_by_etf: Vec<EtfTerm> = info
-            .monitored_by
-            .iter()
-            .filter_map(|&p| pid_etf(p))
-            .collect();
-        let owner_etf = pid_etf(info.connected_owner)
-            .unwrap_or_else(|| EtfTerm::Atom(Atom::known("undefined")));
+        let links_etf =
+            || -> Vec<EtfTerm> { info.links.iter().filter_map(|&p| pid_etf(p)).collect() };
+        let monitored_by_etf = || -> Vec<EtfTerm> {
+            info.monitored_by
+                .iter()
+                .filter_map(|&p| pid_etf(p))
+                .collect()
+        };
+        let owner_etf = || {
+            pid_etf(info.connected_owner).unwrap_or_else(|| EtfTerm::Atom(Atom::known("undefined")))
+        };
         let tup2 = |k: &str, v: EtfTerm| -> EtfTerm {
             EtfTerm::Tuple(vec![
                 EtfTerm::Atom(Atom::from_utf8(k.as_bytes()).unwrap_or_else(|_| Atom::known("ok"))),
@@ -5037,11 +5073,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             let etf_out = match item_str.as_str() {
                 "name" => tup2("name", charlist(&name_label)),
                 "id" => tup2("id", EtfTerm::Integer(info.local_id as i32)),
-                "connected" => tup2("connected", owner_etf),
+                "connected" => tup2("connected", owner_etf()),
                 "links" => tup2(
                     "links",
                     EtfTerm::List {
-                        elements: links_etf,
+                        elements: links_etf(),
                         tail: Box::new(EtfTerm::Nil),
                     },
                 ),
@@ -5067,7 +5103,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 "monitored_by" => tup2(
                     "monitored_by",
                     EtfTerm::List {
-                        elements: monitored_by_etf,
+                        elements: monitored_by_etf(),
                         tail: Box::new(EtfTerm::Nil),
                     },
                 ),
@@ -5095,12 +5131,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
             tup2(
                 "links",
                 EtfTerm::List {
-                    elements: links_etf,
+                    elements: links_etf(),
                     tail: Box::new(EtfTerm::Nil),
                 },
             ),
             tup2("id", EtfTerm::Integer(info.local_id as i32)),
-            tup2("connected", owner_etf),
+            tup2("connected", owner_etf()),
             tup2("input", EtfTerm::Integer(info.input_bytes as i32)),
             tup2("output", EtfTerm::Integer(info.output_bytes as i32)),
             tup2(
@@ -5451,7 +5487,20 @@ impl CoreOsMonService {
     }
 
     fn atom_etf(name: &str) -> EtfTerm {
-        EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")))
+        let atom =
+            Atom::from_utf8(name.as_bytes()).expect("os_mon protocol atoms are fixed valid names");
+        EtfTerm::Atom(atom)
+    }
+
+    /// A magnitude too wide for `Integer` as a `BigInt` with `sign`, trimmed to
+    /// its last nonzero little-endian byte.
+    fn big_int_etf(sign: Sign, magnitude: u64) -> EtfTerm {
+        let bytes = magnitude.to_le_bytes();
+        let used = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+        EtfTerm::BigInt(BigInt {
+            sign,
+            digits: bytes[..used].to_vec(),
+        })
     }
 
     fn uint_etf(value: u64) -> EtfTerm {
@@ -5460,12 +5509,7 @@ impl CoreOsMonService {
         } else if let Ok(v) = i32::try_from(value) {
             EtfTerm::Integer(v)
         } else {
-            let bytes = value.to_le_bytes();
-            let used = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
-            EtfTerm::BigInt(BigInt {
-                sign: Sign::Positive,
-                digits: bytes[..used].to_vec(),
-            })
+            Self::big_int_etf(Sign::Positive, value)
         }
     }
 
@@ -5475,13 +5519,7 @@ impl CoreOsMonService {
         } else if let Ok(v) = i32::try_from(value) {
             EtfTerm::Integer(v)
         } else {
-            let mag = value.unsigned_abs();
-            let bytes = mag.to_le_bytes();
-            let used = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
-            EtfTerm::BigInt(BigInt {
-                sign: Sign::Negative,
-                digits: bytes[..used].to_vec(),
-            })
+            Self::big_int_etf(Sign::Negative, value.unsigned_abs())
         }
     }
 
