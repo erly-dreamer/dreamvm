@@ -53,7 +53,9 @@ start_link() ->
 %%
 %% `net_kernel:init/1` (`net_kernel.erl:1004`) for the options OTP's
 %% `make_init_opts/1` completed. As there, the node is named before `init/1`
-%% returns, so no peer reaches it before `net_kernel` answers.
+%% returns. Naming, native listener startup and cookie synchronization are
+%% distinct steps, and the listener accepts peers as soon as it is up, possibly
+%% while `init/1` is still completing the rest of this sequence.
 init(#{name := Name,
        name_domain := NameDomain,
        net_ticktime := NetTicktime,
@@ -235,8 +237,10 @@ proto_text(Text) ->
             end,
     "Protocol '" ++ Proto ++ "': " ++ Text.
 
-%% The single call this shim exists to handle: `net_adm:ping/1` sends
-%% `{is_auth, CallerNode}` as a `gen_server:call` to `{net_kernel, PeerNode}`.
+%% `net_adm:ping/1` sends `{is_auth, CallerNode}` as a `gen_server:call` to
+%% `{net_kernel, PeerNode}`. This ping query motivated the shim; it is one
+%% member of the selected callback surface below, next to the connection,
+%% tick, node-name and state calls.
 %% If the message arrives here, the dist handshake succeeded (only authorised
 %% peers can send to us) -- the correct answer is `yes`.
 %%
@@ -259,9 +263,11 @@ handle_call({is_auth, _Node}, _From, State) ->
 %% A helper process makes the dial and replies, as `net_kernel` replies once the
 %% connection is set up: the handshake asks this process for its cookie, so the
 %% surrogate must stay free to answer while the dial is in flight. Like OTP's
-%% setup processes, every helper is linked to this process, so one still in
-%% flight when `net_kernel` stops dies with it and never answers (OTP's
-%% `terminate/2` leaves pending connect calls unanswered).
+%% setup processes, every helper is linked to this process, so a supervised
+%% `shutdown` or any other non-normal exit of `net_kernel` kills one still in
+%% flight and it never answers (OTP's `terminate/2` likewise leaves pending
+%% connect calls unanswered). `gen_server:stop/1` exits `normal`, which a
+%% helper that does not trap exits ignores.
 %%
 %% OTP reference: `lib/kernel/src/net_kernel.erl` `connect_node/1` ->
 %% `handle_call({connect, _, Node}, ...)` -> `setup/5`.
