@@ -1671,8 +1671,9 @@ mod tests {
     /// inspecting the error can tell which branch of the codec produced it.
     #[test]
     fn get_path_non_codepoint_in_charlist_reports_path_entry_key() {
-        let improper = proper_list(vec![proper_list(vec![atom_term("not_a_codepoint")])]);
-        let result = parse_get_path_reply(improper);
+        let entry_with_non_codepoint =
+            proper_list(vec![proper_list(vec![atom_term("not_a_codepoint")])]);
+        let result = parse_get_path_reply(entry_with_non_codepoint);
         assert!(
             matches!(
                 result,
