@@ -75,6 +75,20 @@ fn check_entry(entry: &Entry) {
                 decoded.raw_result, 0,
                 "[register_normal_foo] raw_result should be 0"
             );
+            // The creation value drifts per fresh daemon, so compare it to
+            // the capture by rebuilding the reply from the decoded fields:
+            // the reconstruction must reproduce the captured bytes exactly.
+            assert_eq!(
+                resp_bytes[0],
+                erly_epmd::tags::ALIVE2_X_RESP,
+                "[register_normal_foo] capture should be an ALIVE2_X_RESP"
+            );
+            let mut rebuilt = vec![resp_bytes[0], decoded.raw_result];
+            rebuilt.extend_from_slice(&decoded.creation.to_be_bytes());
+            assert_eq!(
+                rebuilt, resp_bytes,
+                "[register_normal_foo] decoded creation must rebuild the captured reply"
+            );
         }
 
         // ---------------------------------------------------------------
@@ -106,6 +120,19 @@ fn check_entry(entry: &Entry) {
             assert_eq!(
                 decoded.raw_result, 0,
                 "[register_hidden_secret] raw_result should be 0"
+            );
+            // Same capture-rebuild check as register_normal_foo: the drifting
+            // creation is compared against the capture, not a fixed value.
+            assert_eq!(
+                resp_bytes[0],
+                erly_epmd::tags::ALIVE2_X_RESP,
+                "[register_hidden_secret] capture should be an ALIVE2_X_RESP"
+            );
+            let mut rebuilt = vec![resp_bytes[0], decoded.raw_result];
+            rebuilt.extend_from_slice(&decoded.creation.to_be_bytes());
+            assert_eq!(
+                rebuilt, resp_bytes,
+                "[register_hidden_secret] decoded creation must rebuild the captured reply"
             );
         }
 
@@ -176,9 +203,17 @@ fn check_entry(entry: &Entry) {
                 .expect("[port_lookup_absent_ghost] decode_port_response ok");
             match decoded {
                 PortResponse::NotFound { result } => {
-                    assert_ne!(
-                        result, 0,
-                        "[port_lookup_absent_ghost] NotFound result should be non-zero"
+                    // OTP emits exactly `[PORT2_RESP, 1]` for an absent node
+                    // (epmd_srv.c:901-902): pin the captured result byte and
+                    // confirm the decode round-trips it.
+                    assert_eq!(
+                        result, 1,
+                        "[port_lookup_absent_ghost] captured result code should be 1"
+                    );
+                    assert_eq!(
+                        resp_bytes,
+                        &[erly_epmd::tags::PORT2_RESP, result][..],
+                        "[port_lookup_absent_ghost] decoded result must rebuild the capture"
                     );
                 }
                 PortResponse::Found(_) => {

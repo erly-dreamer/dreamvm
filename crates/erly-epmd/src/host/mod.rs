@@ -167,14 +167,15 @@ mod tests {
         body
     }
 
-    /// The headline round-trip, end to end through BOTH crates' codecs:
-    /// the `erly-epmd` CLIENT encodes a registration, the daemon
-    /// registers it and the CLIENT decodes the daemon's reply; the client
+    /// The headline round-trip, end to end through this crate's client
+    /// and daemon codecs: the client encodes a registration, the daemon
+    /// registers it and the client decodes the daemon's reply; the client
     /// looks the node up via PORT_PLEASE2 and the daemon answers with the
     /// registered port; NAMES lists it; then the connection closes and the
-    /// node is gone. Pins the daemon's wire output on the client's
-    /// decoders (which are themselves pinned on OTP via the epmd_oracle
-    /// in erly-epmd).
+    /// node is gone. The lookup match asserts the selected fields most
+    /// load-bearing for routing (port, name); sibling tests below pin the
+    /// remaining response fields, and the committed epmd_oracle suite
+    /// pins the client codec against captured OTP bytes.
     #[test]
     fn register_lookup_names_then_connection_close_drops_it() {
         let mut daemon = EpmdDaemon::new(EPMD_PORT, FixedClock(100));
@@ -301,6 +302,7 @@ mod tests {
         );
         let resp = decode_register_response(&second.reply.unwrap()).unwrap();
         assert!(!resp.accepted(), "duplicate name is refused");
+        assert_eq!(resp.raw_result, 1, "refusal carries the raw result byte 1");
         assert_eq!(resp.creation, 99, "OTP sends creation=99 on refusal");
         // The original registration is untouched.
         assert_eq!(daemon.registry().lookup("dup").unwrap().port, 1);

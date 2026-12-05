@@ -1,14 +1,12 @@
-//! End-to-end round-trip: the real tokio CLIENT (`erly_epmd::tokio::
-//! EpmdClient`) drives our `erly_epmd::tokio::EpmdHost` daemon over a
-//! real loopback TCP connection.
+//! Local integration round trip: the in-tree tokio client
+//! (`erly_epmd::tokio::EpmdClient`) drives the in-tree tokio daemon
+//! (`erly_epmd::tokio::EpmdHost`) over a real loopback TCP connection.
 //!
-//! This is the strongest available proof of OTP-faithfulness short of an
-//! OTP node: the client crate is independently pinned to OTP's wire bytes
-//! via its ADR-0008 `epmd_oracle` differential test, so if the daemon's
-//! request decoding or response encoding deviated from OTP, the client
-//! would fail to parse the daemon's replies. The client encodes exactly
-//! what OTP's `erl_epmd.erl` encodes and decodes exactly what OTP's
-//! `epmd_srv.c` emits.
+//! This proves the two halves compose on a real socket. It is not itself
+//! an OTP-faithfulness proof: that evidence lives in the committed
+//! `epmd_oracle` differential suite, which pins the client codec against
+//! byte streams captured from a real OTP `epmd` (`epmd_srv.c` /
+//! `erl_epmd.erl`).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -82,19 +80,28 @@ async fn real_client_registers_looks_itself_up_lists_then_close_drops_it() {
 
     // --- CONNECTION CLOSE: dropping the registration shuts the socket. ---
     drop(registration);
-    // The daemon observes the close on its next read; give it a moment.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    match client
-        .port_please("rensselaer")
-        .await
-        .expect("port_please after close")
-    {
-        PortResponse::NotFound { .. } => {}
-        PortResponse::Found(_) => {
-            panic!("node must be unregistered once its connection closes")
+    // The daemon observes the close on its next read. The whole retry
+    // loop is wrapped in one timeout so a NotFound that arrives late (or
+    // a lookup that hangs on a stage timeout) cannot stretch the test:
+    // the miss must happen within three seconds of the close.
+    let unregistered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match client
+                .port_please("rensselaer")
+                .await
+                .expect("port_please after close")
+            {
+                PortResponse::NotFound { .. } => break,
+                PortResponse::Found(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }
+    })
+    .await;
+    assert!(
+        unregistered.is_ok(),
+        "node still registered 3s after its connection closed"
+    );
 }
 
 #[tokio::test]
@@ -117,10 +124,12 @@ async fn duplicate_registration_is_refused() {
     }
 }
 
-/// A frame whose declared length exceeds what OTP's fixed input buffer would
-/// hold is refused without the body ever being read: OTP logs "invalid packet
-/// size" and closes the connection (`epmd_srv.c:673-682`). The daemon must do
-/// the same rather than allocate up to 64 KiB on a 16-bit length prefix.
+/// A frame whose declared length exceeds the daemon's input cap
+/// ([`MAX_REQUEST_BODY`], OTP's `INBUF_SIZE` budget) is refused without
+/// the body ever being read: OTP logs "invalid packet size" and closes
+/// the connection on the same condition (`epmd_srv.c:673-682`). The
+/// daemon must close rather than allocate up to 64 KiB on a 16-bit
+/// length prefix.
 #[tokio::test]
 async fn oversized_frame_length_closes_the_connection_without_reading_a_body() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -182,6 +191,9 @@ async fn a_silent_client_is_dropped_once_the_packet_timeout_elapses() {
         .expect_err("the daemon must not drop a connection before it falls idle");
 
     // Past it, the daemon closes with no reply, as `epmd_conn_close` does.
+    // The 5-second window is the eventual-cleanup bound, well past the
+    // 200 ms packet timeout; the test asserts the sweep happened, not its
+    // exact expiration instant.
     let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
         .await
         .expect("the stalled connection must be swept, not held forever");
@@ -216,10 +228,14 @@ async fn a_slow_but_talking_client_is_served() {
     let (prefix, body) = frame.split_at(2);
     let (body_head, body_tail) = body.split_at(body.len() / 2);
 
-    // Three writes, each gap shorter than the timeout, together longer.
-    for chunk in [prefix, body_head, body_tail] {
-        stream.write_all(chunk).await.expect("write frame chunk");
+    // The prefix goes out immediately; each body half follows a 200 ms
+    // gap. Every gap is shorter than the timeout, the whole transfer takes
+    // longer than it, and no idle gap follows the final write (activity,
+    // not the sleep, is what keeps the connection alive).
+    stream.write_all(prefix).await.expect("write frame prefix");
+    for chunk in [body_head, body_tail] {
         tokio::time::sleep(Duration::from_millis(200)).await;
+        stream.write_all(chunk).await.expect("write frame chunk");
     }
 
     let mut reply = [0u8; 2];

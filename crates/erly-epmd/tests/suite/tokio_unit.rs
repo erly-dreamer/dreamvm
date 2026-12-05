@@ -55,39 +55,52 @@ fn spawn_epmd_emitter(reply_bytes: Vec<u8>) -> SocketAddr {
 }
 
 /// Bind a listener for register tests. The harness accepts the connection,
-/// reads the request frame with a short timeout (register keeps the
-/// connection open after sending), writes `reply_bytes`, then holds the
-/// stream open indefinitely so the registration stays alive for the test.
+/// reads exactly one length-prefixed request frame (the shape `register`
+/// writes), replies with `reply_bytes` only if that frame arrived whole,
+/// then keeps reading until the client closes, logging any further bytes
+/// it receives. The registration socket stays open for the test because
+/// the harness holds the stream; it is dropped on EOF or the read timeout
+/// rather than leaked.
 ///
-/// Returns the loopback port the harness is listening on.
-fn spawn_register_harness(reply_bytes: Vec<u8>) -> u16 {
+/// Returns the loopback port the harness is listening on plus a handle
+/// whose join yields the full byte log.
+fn spawn_register_harness(reply_bytes: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("local_addr").port();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .ok();
-        // Drain request bytes with timeout.
-        let mut buf = [0u8; 256];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
+        let mut received = Vec::new();
+        let mut len_buf = [0u8; 2];
+        let mut framed = stream.read_exact(&mut len_buf).is_ok();
+        if framed {
+            received.extend_from_slice(&len_buf);
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            framed = stream.read_exact(&mut payload).is_ok();
+            if framed {
+                received.extend_from_slice(&payload);
             }
         }
-        stream.write_all(&reply_bytes).ok();
-        // Keep the stream open: EPMD registration socket must stay alive.
-        std::mem::forget(stream);
+        // Reply only to a complete frame: a failed read means the peer
+        // went away and no reply is owed.
+        if framed {
+            stream.write_all(&reply_bytes).ok();
+        }
+        // Hold the registration socket open until the client closes,
+        // recording anything it writes in the meantime.
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+            }
+        }
+        received
     });
-    port
+    (port, handle)
 }
 
 /// Spawn a names emitter whose 4-byte port header matches the listen port.
@@ -419,7 +432,7 @@ async fn kill_closed_mid_reply() {
 
 #[tokio::test]
 async fn register_success() {
-    let port = spawn_register_harness(alive2x_resp_ok(42));
+    let (port, _handle) = spawn_register_harness(alive2x_resp_ok(42));
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let client = EpmdClient::new(addr);
 
@@ -433,7 +446,7 @@ async fn register_success() {
 
 #[tokio::test]
 async fn register_legacy_alive2_resp() {
-    let port = spawn_register_harness(alive2_resp_ok(0x0102));
+    let (port, _handle) = spawn_register_harness(alive2_resp_ok(0x0102));
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let client = EpmdClient::new(addr);
 
@@ -446,7 +459,7 @@ async fn register_legacy_alive2_resp() {
 
 #[tokio::test]
 async fn register_accessors() {
-    let port = spawn_register_harness(vec![118, 0, 0, 0, 0, 99]);
+    let (port, _handle) = spawn_register_harness(vec![118, 0, 0, 0, 0, 99]);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let client = EpmdClient::new(addr);
 
@@ -460,14 +473,30 @@ async fn register_accessors() {
 
 #[tokio::test]
 async fn registration_into_inner_does_not_panic() {
-    let port = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+    let (port, handle) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let client = EpmdClient::new(addr);
 
     let req = RegisterRequest::new("innernode".to_owned(), 3333);
     let reg = client.register(&req).await.expect("register");
-    let _raw = reg.into_inner();
-    // No panic = pass.
+    let mut raw = reg.into_inner();
+    // The caller owns the socket now: it is still connected and usable,
+    // which a byte the caller writes reaching the scripted peer proves.
+    assert!(
+        raw.peer_addr().is_ok(),
+        "extracted socket should still hold its connection"
+    );
+    use tokio::io::AsyncWriteExt as _;
+    raw.write_all(b"!")
+        .await
+        .expect("write on the extracted socket");
+    drop(raw);
+    let received = handle.join().expect("harness joined");
+    assert_eq!(
+        received.last(),
+        Some(&b'!'),
+        "a byte written on the extracted socket must reach the peer"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -476,7 +505,7 @@ async fn registration_into_inner_does_not_panic() {
 
 #[tokio::test]
 async fn register_rejected() {
-    let port = spawn_register_harness(alive2x_resp_rejected());
+    let (port, _handle) = spawn_register_harness(alive2x_resp_rejected());
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let client = EpmdClient::new(addr);
 
@@ -490,9 +519,13 @@ async fn register_rejected() {
 
 #[tokio::test]
 async fn register_empty_name_encode_error() {
-    // Encode runs synchronously before any connect attempt, so no harness
-    // and no live listener are needed; the address is never dialled.
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    // Encode runs synchronously before any connect attempt, so no scripted
+    // harness is needed; a plain, never-served listener supplies the
+    // address.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
     let client = EpmdClient::new(addr);
 
     let req = RegisterRequest::new(String::new(), 7777);
@@ -505,25 +538,17 @@ async fn register_empty_name_encode_error() {
 
 #[tokio::test]
 async fn register_connection_closed_before_reply() {
-    // Harness accepts the connection, drains the request, then closes
+    // Harness accepts the connection, reads the request frame, then closes
     // immediately without sending any reply bytes.
     let listener_addr = spawn_epmd_harness(|mut stream| {
         stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .ok();
-        let mut buf = [0u8; 256];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
-            }
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            let _ = stream.read_exact(&mut payload);
         }
         // Drop closes the stream before any reply byte is sent.
     });
@@ -546,7 +571,7 @@ async fn register_connection_closed_before_reply() {
 
 #[tokio::test]
 async fn register_unknown_tag_decode_error() {
-    let port = spawn_register_harness(vec![0xAB, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let (port, _handle) = spawn_register_harness(vec![0xAB, 0x00, 0x00, 0x00, 0x00, 0x00]);
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let client = EpmdClient::new(addr);
 
@@ -564,8 +589,8 @@ async fn register_unknown_tag_decode_error() {
 
 #[tokio::test]
 async fn registration_partial_eq_equal() {
-    let port_a = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
-    let port_b = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+    let (port_a, _handle_a) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+    let (port_b, _handle_b) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
 
     let req = RegisterRequest::new("eqnode".to_owned(), 5000);
     let client_a = EpmdClient::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a));
@@ -579,8 +604,8 @@ async fn registration_partial_eq_equal() {
 
 #[tokio::test]
 async fn registration_partial_eq_different_creation() {
-    let port_a = spawn_register_harness(vec![118, 0, 0, 0, 0, 1]);
-    let port_b = spawn_register_harness(vec![118, 0, 0, 0, 0, 2]);
+    let (port_a, _handle_a) = spawn_register_harness(vec![118, 0, 0, 0, 0, 1]);
+    let (port_b, _handle_b) = spawn_register_harness(vec![118, 0, 0, 0, 0, 2]);
 
     let req = RegisterRequest::new("neqnode".to_owned(), 5000);
     let client_a = EpmdClient::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port_a));
@@ -626,22 +651,14 @@ async fn register_reply_close_after_tag_is_mid_reply() {
     let port = spawn_epmd_harness(|mut stream| {
         use std::io::Write as _;
         stream
-            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .ok();
-        // Drain request bytes.
-        let mut buf = [0u8; 256];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
-            }
+        // Read the request frame.
+        let mut len_buf = [0u8; 2];
+        if stream.read_exact(&mut len_buf).is_ok() {
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            let _ = stream.read_exact(&mut payload);
         }
         // Send just the tag byte and close immediately.
         let _ = stream.write_all(&[118u8]);

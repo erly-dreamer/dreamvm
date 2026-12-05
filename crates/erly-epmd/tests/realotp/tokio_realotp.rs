@@ -342,6 +342,14 @@ async fn names_empty_real_epmd() {
 
     let client = daemon.client();
     let nr = client.names().await.expect("names should succeed");
+    // The empty-entry witness: the decoded 4-byte header echoes the port we
+    // dialled (the client would have failed with EpmdPortMismatch otherwise),
+    // and no entries follow it.
+    assert_eq!(
+        nr.epmd_port,
+        u32::from(port),
+        "fresh daemon should echo its own port in the NAMES_RESP header"
+    );
     assert!(
         nr.entries.is_empty(),
         "expected empty names from fresh daemon; got: {:?}",

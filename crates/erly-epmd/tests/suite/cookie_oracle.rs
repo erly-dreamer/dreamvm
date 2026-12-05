@@ -23,7 +23,9 @@ struct Entry {
     mode: u32,
     outcome: String,
     body_hex: Option<String>,
-    #[allow(dead_code)]
+    /// Explanatory OTP-side metadata for the captured verdict; surfaced in
+    /// assertion-failure messages. The assertion granularity itself is the
+    /// outcome verdict plus (for `ok`) the validated body bytes.
     detail: Option<String>,
 }
 
@@ -112,9 +114,13 @@ fn cookie_oracle_matches_our_decoder() {
             }
         }
 
+        // Surface the capture's explanatory detail (when present) so a
+        // mismatch shows why OTP produced its verdict, not just which
+        // verdict it was.
+        let detail = entry.detail.as_deref().unwrap_or("");
         assert_eq!(
             got_outcome, entry.outcome,
-            "[{}] outcome mismatch: ours {got_outcome}, oracle {}",
+            "[{}] outcome mismatch: ours {got_outcome}, oracle {}{detail}",
             entry.description, entry.outcome
         );
 

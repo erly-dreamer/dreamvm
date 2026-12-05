@@ -17,9 +17,10 @@
 # Reproducibility caveat: the `creation` field in ALIVE2_X_RESP
 # responses (register_*) is nondeterministic per fresh daemon, so
 # the trailing 4 bytes of those resp_hex values drift across regens.
-# The Rust oracle test asserts structural fields (accepted, raw_result)
-# rather than byte-equality on resp_hex for register entries; all
-# other entries are byte-stable.
+# The Rust oracle test reconstructs each register reply from its
+# decoded fields and requires the rebuild to match the capture
+# byte-for-byte; the absent-node PORT2 result byte is pinned the
+# same way. All other entries are byte-stable.
 
 [[entry]]
 description = "register_normal_foo"

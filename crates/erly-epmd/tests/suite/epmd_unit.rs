@@ -781,8 +781,10 @@ fn encode_port_please_rejects_255_char_name() {
     // bsize which still counts the tag byte (name = &buf[1] but bsize is the
     // full frame body size). verify_utf8 returns nsz = namelen + 1 because of
     // the extra tag byte, and the check `255 < nsz` rejects at 255 chars
-    // (effective cap 254). A 255-char ASCII name therefore passes erly's
-    // shared validate_name but is silently rejected by the daemon.
+    // (effective cap 254). encode_port_please mirrors that cap directly
+    // (validate_name with a 254-char limit, distinct from encode_register's
+    // 255-char registration cap) and rejects at encode time with the typed
+    // NameLengthExceeded error.
     let name_255 = "a".repeat(255);
     assert_eq!(name_255.chars().count(), 255);
     let err = encode_port_please(&name_255)
@@ -819,7 +821,7 @@ fn encode_register_accepts_255_char_name() {
 }
 
 // ---------------------------------------------------------------------------
-// extra field not validated against MAXSYMLEN in encode_register
+// extra field is validated against MAXSYMLEN in encode_register
 // ---------------------------------------------------------------------------
 
 #[test]

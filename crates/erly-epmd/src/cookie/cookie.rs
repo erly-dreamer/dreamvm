@@ -530,6 +530,13 @@ mod env_tests {
                 matches!(err, CookieError::NoHomeAndNoXdg),
                 "read_default_with({home:?}, {xdg:?}): expected NoHomeAndNoXdg, got {err:?}"
             );
+            // The diagnostic must say the roots must be *usable*
+            // (non-empty), not merely that they are unset.
+            assert_eq!(
+                err.to_string(),
+                "cannot locate cookie file: neither $HOME nor $XDG_CONFIG_HOME \
+                 is set to a usable value"
+            );
             let err = read_default_ignore_perms_with(home, xdg)
                 .expect_err("empty roots must fail with NoHomeAndNoXdg");
             assert!(

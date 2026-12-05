@@ -21,17 +21,14 @@ use erly_epmd::blocking::{
 // Harness helpers
 // ---------------------------------------------------------------------------
 
-/// Spawn a scripted EPMD emitter on a random loopback port.
+/// Spawn a scripted EPMD harness on a random loopback port.
 ///
-/// The harness accepts one connection, reads all bytes the client sends
-/// (until the client closes the write half or the harness decides to close),
-/// writes `reply_bytes`, then closes. The returned `JoinHandle` yields the
-/// bytes the harness received from the client.
-///
-/// `action` is called with the accepted `TcpStream` so each test can decide
-/// exactly when to read/write/close. Most tests use the simpler
-/// `spawn_epmd_emitter` which just reads all request bytes then sends the
-/// reply.
+/// The harness accepts one connection and hands the accepted
+/// `TcpStream` to `action`; whatever `action` returns is yielded by the
+/// returned `JoinHandle`, so each test decides exactly when to read,
+/// write, and close. Most tests use the simpler [`spawn_epmd_emitter`],
+/// which reads one length-prefixed request, writes its canned reply,
+/// then closes.
 fn spawn_epmd_harness<F>(action: F) -> (SocketAddr, JoinHandle<Vec<u8>>)
 where
     F: FnOnce(std::net::TcpStream) -> Vec<u8> + Send + 'static,
@@ -203,36 +200,45 @@ fn kill_resp_refused() -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// Spawn a harness suitable for `register` tests: the client keeps the
-/// connection open after sending the request, so the harness must use a
-/// timed read rather than `read_to_end`.
+/// connection open after sending the request, so the harness reads
+/// exactly one length-prefixed request frame (the shape `register`
+/// writes), replies with `reply_bytes` only if that frame arrived whole,
+/// and then keeps reading until the client closes, logging any further
+/// bytes it receives. The registration socket stays open for the test
+/// because the harness holds the stream; it is dropped on EOF or the
+/// read timeout rather than leaked.
 fn spawn_register_harness(reply_bytes: Vec<u8>) -> (u16, JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("local_addr").port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let mut received = Vec::new();
-        loop {
-            let mut buf = [0u8; 256];
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => received.extend_from_slice(&buf[..n]),
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
+        let mut len_buf = [0u8; 2];
+        let mut framed = stream.read_exact(&mut len_buf).is_ok();
+        if framed {
+            received.extend_from_slice(&len_buf);
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            framed = stream.read_exact(&mut payload).is_ok();
+            if framed {
+                received.extend_from_slice(&payload);
             }
         }
-        stream.write_all(&reply_bytes).ok();
-        // Do NOT close: the registration socket must stay open.
-        // The stream is kept alive by holding `stream` until the thread
-        // naturally ends (which is after the test drops `reg`).
-        std::mem::forget(stream);
+        // Reply only to a complete frame: a failed read means the peer
+        // went away and no reply is owed.
+        if framed {
+            stream.write_all(&reply_bytes).ok();
+        }
+        // Hold the registration socket open until the client closes,
+        // recording anything it writes in the meantime.
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+            }
+        }
         received
     });
     (port, handle)
@@ -287,27 +293,26 @@ fn spawn_register_harness_then_close(reply_bytes: Vec<u8>) -> (u16, JoinHandle<V
     let port = listener.local_addr().expect("local_addr").port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
         let mut received = Vec::new();
-        loop {
-            let mut buf = [0u8; 256];
-            match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => received.extend_from_slice(&buf[..n]),
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(_) => break,
+        let mut len_buf = [0u8; 2];
+        let mut framed = stream.read_exact(&mut len_buf).is_ok();
+        if framed {
+            received.extend_from_slice(&len_buf);
+            let n = u16::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; n];
+            framed = stream.read_exact(&mut payload).is_ok();
+            if framed {
+                received.extend_from_slice(&payload);
             }
         }
-        stream.write_all(&reply_bytes).ok();
-        // Drop the stream immediately -- this is the close-after-partial-reply
-        // harness, in contrast to `spawn_register_harness` which keeps it open.
+        // Reply only to a complete frame, then drop the stream: this is
+        // the close-after-partial-reply harness, in contrast to
+        // `spawn_register_harness` which keeps reading until the client
+        // closes first.
+        if framed {
+            stream.write_all(&reply_bytes).ok();
+        }
         received
     });
     (port, handle)
@@ -405,6 +410,10 @@ fn port_please_not_found() {
 // names: empty
 // ---------------------------------------------------------------------------
 
+/// `names` against an empty daemon. Also guards the header cross-check's
+/// acceptance path: `spawn_names_emitter` writes the listen port into the
+/// response header, so success here proves a matching port is accepted
+/// (the mismatch counterpart lives in `names_epmd_port_mismatch_*`).
 #[test]
 fn names_empty() {
     let (addr, _handle) = spawn_names_emitter(b"");
@@ -583,10 +592,13 @@ fn error_read_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
 
-    let _handle = thread::spawn(move || {
-        let (_stream, _) = listener.accept().expect("accept");
-        // Hold the connection open but never write anything.
-        thread::sleep(Duration::from_secs(60));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        // Hold the connection open but never write anything until the
+        // test releases us.
+        release_rx.recv().ok();
+        drop(stream);
     });
 
     let opts = ConnectOptions {
@@ -607,6 +619,10 @@ fn error_read_timeout() {
         ),
         "expected Read timeout, got: {err}"
     );
+
+    // Release the socket owner and reap the harness thread.
+    release_tx.send(()).ok();
+    handle.join().expect("harness joined");
 }
 
 /// Closed before reply: harness accepts and immediately closes.
@@ -790,17 +806,13 @@ fn poll_alive_returns_false_after_close() {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let _handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .ok();
-        // Drain the request bytes with a timeout.
-        let mut buf = [0u8; 256];
-        loop {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        // Read exactly one length-prefixed request frame, then reply.
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read length prefix");
+        let n = u16::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; n];
+        stream.read_exact(&mut payload).expect("read request body");
         stream.write_all(&[118, 0, 0, 0, 0, 1]).ok();
         // Wait for the test to signal before closing.
         rx.recv().ok();
@@ -814,12 +826,21 @@ fn poll_alive_returns_false_after_close() {
     // Initially alive (connection open, EPMD sends nothing after reply).
     assert!(reg.poll_alive().expect("poll_alive"), "should be alive");
 
-    // Signal the harness to close the connection.
+    // Signal the harness to close the connection, then poll with a bounded
+    // budget until the close is observed: FIN delivery is asynchronous,
+    // so a single immediate check would race the OS.
     tx.send(()).ok();
-    // Give the OS a moment to deliver the FIN.
-    thread::sleep(Duration::from_millis(100));
-
-    assert!(!reg.poll_alive().expect("poll_alive"), "should be closed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match reg.poll_alive().expect("poll_alive") {
+            false => break,
+            true => assert!(
+                std::time::Instant::now() < deadline,
+                "connection still alive 2s after the peer closed"
+            ),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -828,13 +849,27 @@ fn poll_alive_returns_false_after_close() {
 
 #[test]
 fn into_inner_disables_drop() {
-    let (port, _handle) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
+    let (port, handle) = spawn_register_harness(vec![118, 0, 0, 0, 0, 7]);
     let req = RegisterRequest::new("innernode".to_owned(), 3333);
     let opts = opts_loopback(port);
     let reg = register(&req, &opts).expect("register");
     // Taking the inner socket should not panic or double-close.
-    let _raw = reg.into_inner();
-    // If we get here without panic, the test passes.
+    let mut raw = reg.into_inner();
+    // The caller owns the socket now: it is still connected and usable,
+    // which a byte the caller writes reaching the scripted peer proves.
+    assert!(
+        raw.peer_addr().is_ok(),
+        "extracted socket should still hold its connection"
+    );
+    use std::io::Write as _;
+    raw.write_all(b"!").expect("write on the extracted socket");
+    drop(raw);
+    let received = handle.join().expect("harness joined");
+    assert_eq!(
+        received.last(),
+        Some(&b'!'),
+        "a byte written on the extracted socket must reach the peer"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -861,10 +896,12 @@ fn error_write_timeout() {
     let addr = listener.local_addr().expect("local_addr");
 
     // Accept the connection but never read -- the receive buffer fills up.
-    let _handle = thread::spawn(move || {
-        let (_stream, _) = listener.accept().expect("accept");
-        // Hold the connection open but never read.
-        thread::sleep(Duration::from_secs(60));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        // Hold the connection open but never read until the test releases us.
+        release_rx.recv().ok();
+        drop(stream);
     });
 
     let stream = TcpStream::connect(addr).expect("connect");
@@ -877,6 +914,11 @@ fn error_write_timeout() {
     let big_buf = vec![0u8; 4 * 1024 * 1024];
     let result = (&stream).write_all(&big_buf);
     let err = result.expect_err("write should time out");
+
+    // Release the socket owner and reap the harness thread.
+    release_tx.send(()).ok();
+    handle.join().expect("harness joined");
+
     assert!(
         matches!(
             err.kind(),
@@ -929,9 +971,10 @@ fn error_write_peer_closes_before_write() {
 /// not `Decode`. The error fires before any bytes reach the wire.
 #[test]
 fn register_empty_name_returns_encode_error() {
-    // Wire up a harness (it will not be reached, but register needs a port to
-    // attempt a connect to -- use a listener so the connect succeeds before
-    // the encode check, which happens after connect+apply_timeouts).
+    // register connects (and applies timeouts) before the encode check, so
+    // the harness listener is reached and the connect succeeds; the encode
+    // error then fires before any request bytes are written, leaving the
+    // harness an idle connection.
     let (port, _handle) = spawn_register_harness(vec![]);
 
     let req = RegisterRequest::new(String::new(), 7777);
@@ -1034,10 +1077,12 @@ fn names_epmd_port_mismatch_returns_error() {
 /// check `EpmdPort`, close immediately on mismatch.
 ///
 /// The harness writes only the 4-byte header (with a wrong port), then
-/// loops reading from the client until EOF. If the client correctly stops
-/// after the header it will drop the stream and the harness sees EOF
-/// promptly; if it incorrectly tried to read more it would block (and the
-/// test would hang on join).
+/// reads from the client under its 5-second read timeout. A correct
+/// client drops the stream right after the mismatch, so the harness
+/// observes EOF (0 bytes). A client that wrongly tried to read a body
+/// would send nothing and time out the harness read, which reports
+/// `usize::MAX` and fails the final assertion: no hang, just a
+/// bounded, reported failure.
 #[test]
 fn names_epmd_port_mismatch_closes_without_reading_body() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1093,17 +1138,4 @@ fn names_epmd_port_mismatch_closes_without_reading_body() {
         post_header_bytes, 0,
         "client should close socket without sending more bytes; harness saw {post_header_bytes}"
     );
-}
-
-/// A NAMES_RESP whose port header exactly matches the connected port is accepted.
-/// Regression guard: ensure the check does not fire on a well-behaved daemon.
-#[test]
-fn names_epmd_port_match_succeeds() {
-    let (addr, _handle) = spawn_names_emitter(b"");
-    let opts = opts_for(addr);
-    // spawn_names_emitter writes the listen port into the response header,
-    // so this should succeed without EpmdPortMismatch.
-    let resp = names("127.0.0.1", &opts).expect("matching port should succeed");
-    assert_eq!(resp.epmd_port, u32::from(addr.port()));
-    assert!(resp.entries.is_empty());
 }

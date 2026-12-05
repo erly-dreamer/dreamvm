@@ -5,7 +5,6 @@
 //! preservation is not a factor.
 
 use std::io::Write as _;
-use std::path::Path;
 
 use erly_epmd::cookie::{CookieError, create_at_path, read_from_path};
 
@@ -157,6 +156,35 @@ fn read_bad_character() {
     );
 }
 
+/// A printable byte that arrives after the trailing-whitespace run began is
+/// still a `BadCharacter` (OTP's `check_cookie1`), so the diagnostic says
+/// "invalid byte", not "non-printable byte".
+#[test]
+fn read_printable_after_trailing_newline_is_bad_character() {
+    // 'X' (0x58) is printable, but it follows the trailing '\n'.
+    #[cfg(unix)]
+    let f = write_temp_with_mode(b"abc\nX", 0o600);
+    #[cfg(not(unix))]
+    let f = write_temp(b"abc\nX");
+
+    let err = read_from_path(f.path()).expect_err("should fail");
+    assert!(
+        matches!(
+            err,
+            CookieError::BadCharacter {
+                byte: 0x58,
+                position: 4
+            }
+        ),
+        "expected BadCharacter {{byte:0x58, position:4}}, got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "cookie file contains invalid byte 0x58 at position 4",
+        "the diagnostic must name the byte and position"
+    );
+}
+
 #[test]
 fn read_high_bit_byte() {
     #[cfg(unix)]
@@ -191,8 +219,11 @@ fn read_boundary_chars() {
 
 #[test]
 fn read_nonexistent_file() {
-    let path = Path::new("/tmp/erly_cookie_this_file_does_not_exist_12345");
-    let err = read_from_path(path).expect_err("should fail");
+    // An absent child of a fixture-owned directory, so the test does not
+    // depend on anything outside its own scratch space.
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("this_file_does_not_exist");
+    let err = read_from_path(&path).expect_err("should fail");
     assert!(
         matches!(err, CookieError::NotFound),
         "expected NotFound, got {err:?}"
@@ -388,11 +419,12 @@ fn create_at_path_writes_valid_cookie() {
     let path = dir.path().join(".erlang.cookie");
     let cookie = create_at_path(&path).expect("create_at_path should succeed");
     let value = atom_value(&cookie);
-    // OTP's alphabet: 20 uppercase ASCII letters.
+    // OTP's alphabet: 20 uppercase ASCII letters. The failure message
+    // reports only the invariant, never the generated secret itself.
     assert_eq!(value.len(), 20, "cookie should be 20 characters");
     assert!(
         value.chars().all(|c| c.is_ascii_uppercase()),
-        "cookie should be uppercase ASCII only, got {value:?}"
+        "cookie should be uppercase ASCII only"
     );
 }
 
@@ -400,12 +432,16 @@ fn create_at_path_writes_valid_cookie() {
 fn create_at_path_file_is_readable_after_create() {
     let dir = tempfile::tempdir().expect("create temp dir");
     let path = dir.path().join(".erlang.cookie");
-    create_at_path(&path).expect("create_at_path should succeed");
-    // The created file must round-trip through read_from_path.
+    let created = create_at_path(&path).expect("create_at_path should succeed");
+    // The created file must round-trip through read_from_path: the value
+    // read back equals the value created (Cookie's Debug is redacted, so
+    // an equality failure never prints either secret).
     let cookie = read_from_path(&path).expect("read_from_path after create should succeed");
-    let value = atom_value(&cookie);
-    assert_eq!(value.len(), 20);
-    assert!(value.chars().all(|c| c.is_ascii_uppercase()));
+    assert_eq!(
+        created, cookie,
+        "read_from_path must return the created cookie"
+    );
+    assert_eq!(atom_value(&cookie).len(), 20);
 }
 
 #[test]
@@ -452,11 +488,9 @@ fn create_at_path_produces_different_cookies_each_call() {
     let c2 = create_at_path(&p2).expect("second create");
     // In the (astronomically unlikely) event they collide, the test is a
     // false failure; accept it rather than making this deterministic.
-    assert_ne!(
-        atom_value(&c1),
-        atom_value(&c2),
-        "two CSPRNG-generated cookies should differ"
-    );
+    // Compare the handles directly so a failure prints redacted Debug,
+    // never the cookie bytes.
+    assert_ne!(c1, c2, "two CSPRNG-generated cookies should differ");
 }
 
 // ---------------------------------------------------------------------------
@@ -484,15 +518,22 @@ fn read_from_path_ignore_perms_reads_bad_mode_file() {
     assert_eq!(cookie.as_atom().as_str(), "secretcookie");
 }
 
-/// A mode-0600 file succeeds identically through both paths.
+/// A mode-0600 file succeeds through both paths, identically.
 #[cfg(unix)]
 #[test]
 fn read_from_path_ignore_perms_accepts_correct_mode_too() {
     use erly_epmd::cookie::read_from_path_ignore_perms;
     let f = write_temp_with_mode(b"goodcookie", 0o600);
-    let cookie = read_from_path_ignore_perms(f.path())
+    let strict = read_from_path(f.path()).expect("read_from_path must succeed on 0o600");
+    let lax = read_from_path_ignore_perms(f.path())
         .expect("read_from_path_ignore_perms must succeed on 0o600");
-    assert_eq!(cookie.as_atom().as_str(), "goodcookie");
+    // Each reader returns the file's actual content, not merely a value
+    // the two paths happen to agree on.
+    assert_eq!(strict.as_atom().as_str(), "goodcookie");
+    assert_eq!(
+        strict, lax,
+        "both paths must accept a correct-mode file identically"
+    );
 }
 
 /// Content validation still runs even when permission check is skipped.
@@ -512,14 +553,16 @@ fn read_from_path_ignore_perms_still_rejects_empty_body() {
 #[test]
 fn read_from_path_ignore_perms_missing_file_returns_not_found() {
     use erly_epmd::cookie::read_from_path_ignore_perms;
-    let path = std::path::Path::new("/tmp/erly_cookie_ignore_perms_no_such_file_99999");
-    let err = read_from_path_ignore_perms(path).expect_err("must fail on missing file");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("no_such_file");
+    let err = read_from_path_ignore_perms(&path).expect_err("must fail on missing file");
     assert!(
         matches!(err, CookieError::NotFound),
         "expected NotFound, got {err:?}"
     );
 }
 
-// HOME-dependent paths are exercised in the single combined test
-// `home_dependent_entry_points` above to avoid HOME-mutation races
-// when cargo schedules tests in parallel.
+// HOME-dependent paths are exercised by the `home_dependent_entry_points`
+// unit test in `src/cookie/cookie.rs`, which injects explicit HOME and
+// XDG_CONFIG_HOME roots into a helper instead of mutating the process
+// environment, avoiding races when tests run in parallel.
