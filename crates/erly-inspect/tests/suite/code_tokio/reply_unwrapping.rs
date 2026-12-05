@@ -1,25 +1,11 @@
-use dreamvm_test_support::otp_harness::mock::charlist;
+use dreamvm_test_support::otp_harness::mock::{atom_term, charlist, proper_list};
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
+use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
 use erly_inspect::code::tokio::{CodeTokioClient, CodeTokioClientError};
 use erly_inspect::code::{CodeError, TermDescription};
-
-fn atom_term(s: &str) -> Term {
-    Term::Atom(Atom::known(s))
-}
-
-fn proper_list(elems: Vec<Term>) -> Term {
-    if elems.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: elems,
-            tail: Box::new(Term::Nil),
-        }
-    }
-}
 
 fn build_live(replies: Vec<Term>) -> CodeTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::new(replies);
@@ -29,6 +15,55 @@ fn build_live(replies: Vec<Term>) -> CodeTokioClient<MockAsyncAdapter> {
 fn build_failing_live() -> CodeTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::failing();
     CodeTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Unwrap a sent envelope down to the `{call, M, F, Args, Gleader}`
+/// request's module, function, and argument term.
+fn extract_rpc_call(msg: &DistMessage) -> (Term, Term, Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert_eq!(request.len(), 5, "expected {{call, M, F, Args, Gleader}}");
+    (request[1].clone(), request[2].clone(), request[3].clone())
+}
+
+/// A proper argument list's elements.
+fn extract_list_elements(t: &Term) -> &[Term] {
+    match t {
+        Term::List { elements, tail } => {
+            assert_eq!(
+                tail.as_ref(),
+                &Term::Nil,
+                "expected proper list with Nil tail, got tail {tail:?}"
+            );
+            elements.as_slice()
+        }
+        Term::Nil => &[],
+        _ => panic!("expected list, got {t:?}"),
+    }
+}
+
+/// Mirror of the production `str_to_charlist` encoding: byte-valued
+/// scalars as `Term::SmallInteger` (so ETF writes them compactly).
+fn wire_charlist(s: &str) -> Term {
+    Term::List {
+        elements: s
+            .chars()
+            .map(|c| Term::SmallInteger(u8::try_from(c as u32).expect("byte scalar")))
+            .collect(),
+        tail: Box::new(Term::Nil),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -184,28 +219,63 @@ async fn add_pathz_bad_directory_returns_bad_directory() {
 }
 
 /// `add_path_cache` (explicit cache flag) with `true` reply returns
-/// `Added`, same shape as the 1-arity form.
+/// `Added`, same shape as the 1-arity form, and the outgoing envelope
+/// calls `code:add_path/2` with the directory charlist and the `cache`
+/// option atom.
 #[tokio::test]
 async fn add_path_cache_true_returns_added() {
     use erly_inspect::code::tokio::{AddPathOutcome, PathCache};
-    let live = build_live(vec![atom_term("true")]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![atom_term("true")]);
+    let live = CodeTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live
         .add_path_cache("/tmp", PathCache::Cache)
         .await
         .expect("add_path_cache");
     assert_eq!(result, AddPathOutcome::Added);
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1, "one envelope must have been sent");
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "add_path"),
+        "add_path_cache must route to add_path/2, got {function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[wire_charlist("/tmp"), atom_term("cache")],
+        "add_path/2 must carry the directory and the cache flag on the wire"
+    );
 }
 
-/// `set_path_cache` (explicit cache flag) with `true` reply returns `Set`.
+/// `set_path_cache` (explicit cache flag) with `true` reply returns `Set`,
+/// and the outgoing envelope calls `code:set_path/2` with the complete
+/// path list and the `nocache` option atom.
 #[tokio::test]
 async fn set_path_cache_true_returns_set() {
     use erly_inspect::code::tokio::{PathCache, SetPathOutcome};
-    let live = build_live(vec![atom_term("true")]);
+    let (adapter, sent) = MockAsyncAdapter::new(vec![atom_term("true")]);
+    let live = CodeTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live
         .set_path_cache(&["/tmp".to_owned()], PathCache::NoCache)
         .await
         .expect("set_path_cache");
     assert_eq!(result, SetPathOutcome::Set);
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1, "one envelope must have been sent");
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "set_path"),
+        "set_path_cache must route to set_path/2, got {function:?}"
+    );
+    let args = extract_list_elements(&args);
+    assert_eq!(
+        args.len(),
+        2,
+        "set_path/2 takes the path list and the cache flag"
+    );
+    assert_eq!(extract_list_elements(&args[0]), &[wire_charlist("/tmp")]);
+    assert!(matches!(&args[1], Term::Atom(a) if a.as_str() == "nocache"));
 }
 
 /// `del_path` with `false` reply returns `NotFound` (not an error).

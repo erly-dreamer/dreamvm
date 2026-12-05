@@ -447,8 +447,14 @@ fn get_mode_unknown_atom_surfaces_typed_error() {
     let mut live = build_live(vec![atom_term("frobnicated")]);
     let err = live.get_mode().expect_err("unknown mode should error");
     assert!(
-        matches!(err, CodeClientError::Codec(_)),
-        "expected codec-error wrap, got {err:?}"
+        matches!(
+            &err,
+            CodeClientError::Codec(CodeError::UnknownCodeMode {
+                value,
+                call: "code:get_mode",
+            }) if value.as_str() == "frobnicated"
+        ),
+        "expected Codec(UnknownCodeMode), got {err:?}"
     );
 }
 
@@ -463,8 +469,14 @@ fn get_path_non_list_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.get_path().unwrap_err();
     assert!(
-        matches!(err, CodeClientError::Codec(_)),
-        "expected Codec error for non-list get_path reply, got {err:?}"
+        matches!(
+            &err,
+            CodeClientError::Codec(CodeError::UnexpectedReply {
+                call: "code:get_path",
+                got: TermDescription::Atom(atom),
+            }) if atom.as_str() == "not_a_list"
+        ),
+        "expected Codec(UnexpectedReply) for code:get_path, got {err:?}"
     );
 }
 
@@ -498,28 +510,97 @@ fn add_pathz_true_reply_returns_added() {
     assert_eq!(result, AddPathOutcome::Added);
 }
 
-/// `add_path_cache` (explicit cache flag) with `true` reply returns
-/// `Added`, same shape as the 1-arity form.
-#[test]
-fn add_path_cache_true_reply_returns_added() {
-    let mut live = build_live(vec![atom_term("true")]);
-    let result = live
-        .add_path_cache("/tmp", erly_inspect::code::blocking::PathCache::Cache)
-        .expect("add_path_cache");
-    assert_eq!(result, AddPathOutcome::Added);
+/// Unwrap a sent envelope down to the `{call, M, F, Args, Gleader}`
+/// request's module, function, and argument term.
+fn extract_rpc_call(msg: &DistMessage) -> (Term, Term, Term) {
+    let DistMessage::RegSend {
+        to_name, message, ..
+    } = msg
+    else {
+        panic!("expected RegSend, got {msg:?}");
+    };
+    assert_eq!(to_name.as_str(), "rex", "RegSend should target rex");
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    assert_eq!(envelope.len(), 3);
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("request is a tuple");
+    };
+    assert_eq!(request.len(), 5, "expected {{call, M, F, Args, Gleader}}");
+    (request[1].clone(), request[2].clone(), request[3].clone())
 }
 
-/// `set_path_cache` (explicit cache flag) with `true` reply returns `Set`.
+/// A proper argument list's elements.
+fn extract_list_elements(t: &Term) -> &[Term] {
+    match t {
+        Term::List { elements, tail } => {
+            assert_eq!(
+                tail.as_ref(),
+                &Term::Nil,
+                "expected proper list with Nil tail, got tail {tail:?}"
+            );
+            elements.as_slice()
+        }
+        Term::Nil => &[],
+        _ => panic!("expected list, got {t:?}"),
+    }
+}
+
+/// `add_path_cache` (explicit cache flag) with `true` reply returns
+/// `Added`, same shape as the 1-arity form, and the outgoing envelope
+/// calls `code:add_path/2` with the directory charlist and the `cache`
+/// option atom.
+#[test]
+fn add_path_cache_true_reply_returns_added() {
+    let (adapter, sent) = MockAdapter::new(vec![atom_term("true")]);
+    let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    let result = live
+        .add_path_cache("/tmp", PathCache::Cache)
+        .expect("add_path_cache");
+    assert_eq!(result, AddPathOutcome::Added);
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1, "one envelope must have been sent");
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "add_path"),
+        "add_path_cache must route to add_path/2, got {function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[charlist("/tmp"), atom_term("cache")],
+        "add_path/2 must carry the directory and the cache flag on the wire"
+    );
+}
+
+/// `set_path_cache` (explicit cache flag) with `true` reply returns `Set`,
+/// and the outgoing envelope calls `code:set_path/2` with the complete
+/// path list and the `nocache` option atom.
 #[test]
 fn set_path_cache_true_reply_returns_set() {
-    let mut live = build_live(vec![atom_term("true")]);
+    let (adapter, sent) = MockAdapter::new(vec![atom_term("true")]);
+    let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live
-        .set_path_cache(
-            &["/tmp".to_owned()],
-            erly_inspect::code::blocking::PathCache::NoCache,
-        )
+        .set_path_cache(&["/tmp".to_owned()], PathCache::NoCache)
         .expect("set_path_cache");
     assert_eq!(result, SetPathOutcome::Set);
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 1, "one envelope must have been sent");
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "set_path"),
+        "set_path_cache must route to set_path/2, got {function:?}"
+    );
+    let args = extract_list_elements(&args);
+    assert_eq!(
+        args.len(),
+        2,
+        "set_path/2 takes the path list and the cache flag"
+    );
+    assert_eq!(extract_list_elements(&args[0]), &[charlist("/tmp")]);
+    assert!(matches!(&args[1], Term::Atom(a) if a.as_str() == "nocache"));
 }
 
 // ---------------------------------------------------------------------------
