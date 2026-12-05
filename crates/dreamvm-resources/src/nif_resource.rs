@@ -169,7 +169,9 @@ pub enum ServiceReloadAction {
 /// Action recorded when a `#[resource]` or `#[rustler::resource_impl]` type is reloaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceReloadAction {
-    /// `layout_hash` matched: existing `ResourceArc<T>` / `CoreResource<T>` handles stay valid.
+    /// `layout_hash` matched: the reload is classified compatible. Existing
+    /// `ResourceArc<T>` / `CoreResource<T>` handles keep working, subject to
+    /// their usual per-access type and reborrow checks.
     Preserved {
         /// Resource label.
         label: String,

@@ -288,8 +288,9 @@ mod unix_delivery {
         owner
             .set_disposition(OsSignal::Stop, Disposition::Handle)
             .expect("SIGSTOP accepts any disposition");
-        // Leave SIGUSR1 caught but dropped, so the test process survives the
-        // owner's drop restoring defaults only if nothing raises it again.
+        // Before the owner drops: leave SIGUSR1 ignored so nothing raised
+        // later in this process takes its terminating default action. The
+        // owner's drop then restores the default disposition.
         owner
             .set_disposition(OsSignal::Usr1, Disposition::Ignore)
             .expect("ignore");

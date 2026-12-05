@@ -2,10 +2,11 @@
 //! sans-I/O coordination and policy stores shared across DREAM runtime layers.
 //!
 //! [`Resource<T>`] ([`CoreResource<T>`]) is the typed, reference-counted handle
-//! around any `Send + Sync + 'static` value, backed by
-//! `dreamvm_core_heap::cold_resources::ColdResourceTable` (`HDR_COLD_HANDLE`).
-//! Explicit close drops the wrapped value immediately; natural collection drops
-//! it when the last typed handle and heap slot disappear.
+//! around any `Send + Sync + 'static` value. Construction owns the value in a
+//! local shared allocation; encoding it into a shared table publishes the
+//! `HDR_COLD_HANDLE` slot (`dreamvm_core_heap::cold_resources`) that BEAM
+//! terms name. Explicit close drops the wrapped value immediately; natural
+//! collection drops it when the last typed handle and heap slot disappear.
 //!
 //! Most application authors depend on the `dreamvm` crate (`dreamvm::resources`)
 //! rather than using this crate directly.
@@ -95,7 +96,7 @@ pub use sendfile_source::{
     decode_immutable_sendfile_handle, encode_immutable_sendfile_handle,
 };
 
-/// Typed, reference-counted resource handle backed by `ColdResourceTable`.
+/// Typed, reference-counted resource handle; the short name for [`CoreResource<T>`].
 pub type Resource<T> = CoreResource<T>;
 
 /// Non-owning weak locator for a [`Resource<T>`] allocation.

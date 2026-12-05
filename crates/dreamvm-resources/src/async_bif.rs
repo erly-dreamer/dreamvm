@@ -1,4 +1,10 @@
 //! Per-slot local process attribution for VM logging and diagnostics.
+//!
+//! The slot is optional enrichment: readers observe `None` on any thread
+//! whose runtime owner has not installed a pid. No in-tree scheduler writes
+//! it today; a runtime owner that wants pid-stamped diagnostics installs it
+//! around each process slot with [`set_current_pid`] and clears it with
+//! [`clear_current_pid`].
 
 use std::cell::Cell;
 

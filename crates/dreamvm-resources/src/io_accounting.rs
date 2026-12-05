@@ -41,6 +41,9 @@ impl IoAccounting {
     }
 
     /// Snapshot `(bytes_in, bytes_out)`.
+    ///
+    /// The two counters are read independently; the pair is not one atomic
+    /// sampling instant.
     #[must_use]
     pub fn totals(&self) -> (u64, u64) {
         (

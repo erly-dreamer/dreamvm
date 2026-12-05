@@ -80,6 +80,11 @@ impl EnvStore {
     }
 
     /// Insert or overwrite `key` with `value`.
+    ///
+    /// This low-level setter performs no OS environment validation (empty
+    /// keys, `'='`, or NUL bytes). Callers that take user input validate it
+    /// before building a store (see the SDK environment builder), and the
+    /// port launcher passes a snapshot to the child environment as recorded.
     pub fn put(&self, key: impl Into<OsString>, value: impl Into<OsString>) {
         self.values
             .write()
@@ -151,12 +156,13 @@ mod tests {
     #[test]
     fn fresh_store_samples_host_environment() {
         let store = EnvStore::from_host();
-        assert_eq!(store.get("PATH"), std::env::var_os("PATH"));
+        let host_path = std::env::var_os("PATH").expect("host environment has PATH");
+        assert_eq!(store.get("PATH"), Some(host_path));
     }
 
     #[cfg(unix)]
     #[test]
-    fn host_snapshot_preserves_non_unicode_pairs() {
+    fn explicit_pairs_preserve_non_unicode_bytes() {
         use std::os::unix::ffi::OsStringExt;
 
         let store = EnvStore::from_pairs([
@@ -187,7 +193,7 @@ mod tests {
         );
     }
 
-    // -- Mutex poisoning ----------------------------------------------------
+    // -- RwLock poisoning ---------------------------------------------------
     //
     // A contained panic (BIF, native process, fiber) can land while a
     // scheduler holds one of this module's locks. `resilience.md` ("Mutex
