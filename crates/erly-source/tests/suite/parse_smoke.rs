@@ -274,11 +274,12 @@ fn span_translation_for_hello_erl() {
 }
 
 #[test]
-fn empty_source_parses_for_each_language() {
+fn empty_source_parses_for_each_enabled_language() {
     // Regression: rowan's GreenNodeBuilder::finish used to panic on empty
     // input because build_green_tree emitted a single token for the
     // zero-child root with no enclosing start_node/finish_node. The
-    // empty-source path now wraps the root explicitly.
+    // empty-source path now wraps the root explicitly. With no grammar
+    // feature selected the array is empty and the loop is vacuous.
     let languages = [
         #[cfg(feature = "erlang")]
         Language::Erlang,

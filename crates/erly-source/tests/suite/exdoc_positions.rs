@@ -35,18 +35,14 @@ fn single_line_attribute_on_second_line() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn heredoc_end_line_greater_than_start_line() {
+fn heredoc_end_line_is_closing_delimiter_line() {
     let src = "@moduledoc \"\"\"\n  hello\n  world\n  \"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(attrs.attributes.len(), 1);
     let attr = &attrs.attributes[0];
     assert_eq!(attr.start_line, 1, "heredoc starts on line 1");
-    assert!(
-        attr.end_line > attr.start_line,
-        "heredoc: end_line {} should be > start_line {}",
-        attr.end_line,
-        attr.start_line
-    );
+    // The closing """ sits on line 4; the attribute ends there.
+    assert_eq!(attr.end_line, 4, "heredoc closes on line 4");
 }
 
 // ---------------------------------------------------------------------------

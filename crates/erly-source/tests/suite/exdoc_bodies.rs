@@ -1,6 +1,6 @@
 //! Tests for AttributeBody classification -- one test per variant shape.
 
-use erly_source::exdoc::{AttributeBody, extract_docs};
+use erly_source::exdoc::{AttributeBody, AttributeName, extract_docs};
 
 // ---------------------------------------------------------------------------
 // AttributeBody::String -- single-line double-quoted
@@ -305,17 +305,13 @@ fn hidden_from_doc_colon_false() {
 fn other_from_keyword_list() {
     let src = r#"@doc since: "1.0""#;
     let attrs = extract_docs(src);
-    assert!(
-        matches!(&attrs.attributes[0].body, AttributeBody::Other(_)),
-        "keyword list should be Other; got {:?}",
+    assert_eq!(attrs.attributes[0].name, AttributeName::Doc);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::Other("since: \"1.0\"".to_owned()),
+        "the raw keyword list is retained verbatim; got {:?}",
         attrs.attributes[0].body
     );
-    if let AttributeBody::Other(text) = &attrs.attributes[0].body {
-        assert!(
-            text.contains("since"),
-            "expected 'since' in Other body: {text:?}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -326,17 +322,13 @@ fn other_from_keyword_list() {
 fn other_from_spec_signature() {
     let src = "@spec foo(integer()) :: integer()";
     let attrs = extract_docs(src);
-    assert!(
-        matches!(&attrs.attributes[0].body, AttributeBody::Other(_)),
-        "spec signature should be Other; got {:?}",
+    assert_eq!(attrs.attributes[0].name, AttributeName::Spec);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::Other("foo(integer()) :: integer()".to_owned()),
+        "the raw spec signature is retained verbatim; got {:?}",
         attrs.attributes[0].body
     );
-    if let AttributeBody::Other(text) = &attrs.attributes[0].body {
-        assert!(
-            text.contains("::"),
-            "expected '::' in spec Other body: {text:?}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -454,18 +446,19 @@ fn syntax_error_in_unrelated_code_does_not_drop_attributes() {
     // The `def bad_syntax( intentional parse error.
     let src = "@doc \"valid\"\ndef bad_syntax(\n@spec foo() :: :ok";
     let attrs = extract_docs(src);
-    // We expect at least the @doc and @spec to be surfaced even though the
+    // We expect both the @doc and the @spec to be surfaced even though the
     // surrounding def is malformed. tree-sitter recovers; we walk the result.
-    assert!(
-        !attrs.attributes.is_empty(),
-        "expected at least one attribute after syntax error; got {:?}",
-        attrs.attributes
+    assert_eq!(attrs.attributes.len(), 2, "got {:?}", attrs.attributes);
+    assert_eq!(attrs.attributes[0].name, AttributeName::Doc);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("valid".to_owned())
     );
-    let has_doc = attrs
-        .attributes
-        .iter()
-        .any(|a| matches!(&a.body, AttributeBody::String(s) if s == "valid"));
-    assert!(has_doc, "expected @doc \"valid\" to be surfaced");
+    assert_eq!(attrs.attributes[1].name, AttributeName::Spec);
+    assert_eq!(
+        attrs.attributes[1].body,
+        AttributeBody::Other("foo() :: :ok".to_owned())
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -482,6 +475,19 @@ fn nested_defmodule_attributes_all_surfaced() {
         "expected 2 @doc attributes (outer + inner); got {:?}",
         attrs.attributes
     );
+    // Both bodies surface with their own identities, in source order.
+    assert_eq!(attrs.attributes[0].name, AttributeName::Doc);
+    assert_eq!(
+        attrs.attributes[0].body,
+        AttributeBody::String("outer".to_owned())
+    );
+    assert_eq!(attrs.attributes[0].start_line, 2);
+    assert_eq!(attrs.attributes[1].name, AttributeName::Doc);
+    assert_eq!(
+        attrs.attributes[1].body,
+        AttributeBody::String("inner".to_owned())
+    );
+    assert_eq!(attrs.attributes[1].start_line, 4);
 }
 
 // ---------------------------------------------------------------------------

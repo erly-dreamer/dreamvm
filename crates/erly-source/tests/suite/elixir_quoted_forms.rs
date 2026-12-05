@@ -173,6 +173,7 @@ fn defmacro_produces_public_defmacro_kind() {
     let result = extract(src);
     let f = &result.modules[0].functions[0];
     assert_eq!(f.name, "my_macro");
+    assert_eq!(f.arity, 1);
     assert_eq!(f.kind, FunctionKind::Defmacro);
     assert_eq!(f.visibility, Visibility::Public);
 }
@@ -183,6 +184,7 @@ fn defmacrop_produces_private_defmacro_kind() {
     let result = extract(src);
     let f = &result.modules[0].functions[0];
     assert_eq!(f.name, "private_macro");
+    assert_eq!(f.arity, 1);
     assert_eq!(f.kind, FunctionKind::Defmacro);
     assert_eq!(f.visibility, Visibility::Private);
 }
@@ -193,6 +195,7 @@ fn defguard_produces_public_defguard_kind() {
     let result = extract(src);
     let f = &result.modules[0].functions[0];
     assert_eq!(f.name, "is_pos");
+    assert_eq!(f.arity, 1);
     assert_eq!(f.kind, FunctionKind::Defguard);
     assert_eq!(f.visibility, Visibility::Public);
 }
@@ -203,6 +206,7 @@ fn defguardp_produces_private_defguard_kind() {
     let result = extract(src);
     let f = &result.modules[0].functions[0];
     assert_eq!(f.name, "is_neg");
+    assert_eq!(f.arity, 1);
     assert_eq!(f.kind, FunctionKind::Defguard);
     assert_eq!(f.visibility, Visibility::Private);
 }
@@ -721,7 +725,8 @@ fn top_level_expression_produces_top_level_entry() {
     } = form;
     assert_eq!(*start_line, 1);
     assert_eq!(*end_line, 1);
-    assert!(!kind_string.is_empty(), "kind_string should not be empty");
+    // `1 + 2` is a binary_operator in the tree-sitter-elixir grammar.
+    assert_eq!(kind_string, "binary_operator");
 }
 
 #[test]
@@ -737,16 +742,24 @@ fn defmodule_is_not_a_top_level_expression() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn syntax_error_does_not_prevent_valid_module_from_being_extracted() {
-    // @!broken produces an invalid unary_operator at the top level; tree-sitter
-    // emits it as a separate named child, leaving defmodule Good as the next
-    // top-level sibling -- a case tree-sitter actually recovers at the top level.
-    let src = "@!broken\ndefmodule Good do\n  def foo(), do: :ok\nend";
+fn broken_top_level_form_does_not_prevent_valid_module_from_being_extracted() {
+    // `x = = 1` produces a genuine ERROR node at the top level; tree-sitter
+    // keeps the recovery local, leaving defmodule Good as the next top-level
+    // sibling. The diagnostic lives on the crate's parse result (extract
+    // surfaces structural records only), so the recovery premise is
+    // asserted there.
+    let src = "x = = 1\ndefmodule Good do\n  def foo(), do: :ok\nend";
+    let parsed = erly_source::parse(erly_source::Language::Elixir, src);
+    assert!(
+        !parsed.errors.is_empty(),
+        "fixture must be genuinely broken; got {:?}",
+        parsed.errors
+    );
     let result = extract(src);
     // The Good module should still be extracted.
     assert!(
         result.modules.iter().any(|m| m.name.parts == ["Good"]),
-        "Good module should be extracted despite syntax error; got {:?}",
+        "Good module should be extracted despite broken sibling; got {:?}",
         result.modules
     );
 }

@@ -2,59 +2,103 @@
 //!
 //! The error snippet in `ParseError::message` must not panic when the error
 //! node's text contains a multi-byte character whose boundary falls at or near
-//! the 40-byte truncation point.
+//! the 40-character truncation point.
 
 use erly_source::{Language, parse};
 
-/// Build Erlang source whose first 40 bytes straddle a multi-byte character,
-/// then induce a syntax error at that position.
+/// Build Erlang source whose outer ERROR node's text straddles a 2-byte
+/// UTF-8 character at the truncation point.
 ///
-/// The strategy: plant a 2-byte UTF-8 codepoint (U+00E9 LATIN SMALL LETTER E
-/// WITH ACUTE, encoded as 0xC3 0xA9) at bytes 38-39 in an otherwise-ASCII
-/// error node. If `&text[..40]` were used directly it would slice through the
-/// 2nd byte of the 2-byte sequence, panicking. The safe truncation must step
-/// back to a codepoint boundary.
+/// Tree-sitter recovers the broken form into a nested ERROR pair whose
+/// snippets both contain U+00E9, but only the outer node's text crosses
+/// byte 40 inside the character: there U+00E9 (encoded as 0xC3 0xA9)
+/// spans error-text bytes 39..41, so a naive `&text[..40]` would slice
+/// through its second byte and panic. The real limit is 40 characters,
+/// not bytes; the safe truncation keeps the character and marks the
+/// omission.
 #[cfg(feature = "erlang")]
 #[test]
 fn non_ascii_near_truncation_boundary_does_not_panic() {
-    // Construct an Erlang source that will produce a syntax error whose text
-    // is long enough to exercise the > 40-byte truncation path and contains
-    // a multi-byte character at byte 39.
-    //
-    // We use a 38-ASCII-char prefix followed by the 2-byte UTF-8 encoding of
-    // U+00E9 (é), giving bytes 0-37 as ASCII and bytes 38-39 as the two-byte
-    // sequence. Byte 40 is the first byte of suffix, so slicing at byte 40
-    // cuts through the multi-byte pair — which the old code did, causing a panic.
-    //
-    // We wrap it in a broken Erlang expression so tree-sitter produces an ERROR
-    // node covering this text.
-    let prefix = "a".repeat(38); // 38 ASCII bytes
-    let multi = "\u{00E9}"; // 2-byte UTF-8: 0xC3 0xA9 at bytes 38-39
-    let suffix = "bbbbbbbbbbb"; // push total well past 40 bytes
-    let bad_erlang = format!("-module(m).\nf() -> {}{}{}.", prefix, multi, suffix);
+    // Outer-error-text layout: "f(<" (3 bytes) + 36 ASCII bytes puts
+    // U+00E9 at text bytes 39..41, straddling byte 40.
+    let prefix = "a".repeat(36);
+    let multi = "\u{00E9}"; // 2-byte UTF-8: 0xC3 0xA9
+    let suffix = "bbbbbbbbbbb"; // push the error text well past the cap
+    let bad_erlang = format!("-module(m).\nf(<{prefix}{multi}{suffix}] -> ok.");
 
-    // Must not panic.
     let parsed = parse(Language::Erlang, &bad_erlang);
+    assert!(
+        !parsed.errors.is_empty(),
+        "expected recovery diagnostics; got {:?}",
+        parsed.errors
+    );
 
-    // There should be at least one parse error because the body is not valid
-    // Erlang syntax. If tree-sitter somehow accepts it without errors, the
-    // important thing is still that we didn't panic.
-    let _ = parsed.errors; // access to confirm no panic during error collection
+    // Select the diagnostic whose own source slice crosses byte 40
+    // inside U+00E9 (the inner ERROR node's text stays on the boundary),
+    // then pin its excerpt exactly.
+    let straddling: Vec<_> = parsed
+        .errors
+        .iter()
+        .filter(|err| {
+            let text = &bad_erlang[err.span.start as usize..err.span.end as usize];
+            text.len() > 40 && !text.is_char_boundary(40)
+        })
+        .collect();
+    assert_eq!(
+        straddling.len(),
+        1,
+        "expected exactly one snippet crossing byte 40 mid-character; got {straddling:?}"
+    );
+    let expected = format!("syntax error near \"f(<{prefix}{multi}...\"");
+    assert_eq!(
+        straddling[0].message, expected,
+        "expected the excerpt truncated at the 40-character cap with U+00E9 kept whole"
+    );
 }
 
 /// A 3-byte UTF-8 sequence (U+2764 HEAVY BLACK HEART, encoded as 0xE2 0x9D
-/// 0xA4) whose first byte lands at byte 39, so a naive `&text[..40]` would
-/// cut after the first byte of a 3-byte sequence.
+/// 0xA4) spans the outer ERROR node's text bytes 38..41, crossing the
+/// truncation point after its first two bytes: a naive `&text[..40]`
+/// would slice through its third byte and panic. The real limit is 40
+/// characters, not bytes; the safe truncation keeps the character and
+/// truncates at a codepoint boundary.
 #[cfg(feature = "erlang")]
 #[test]
 fn three_byte_char_at_boundary_does_not_panic() {
-    let prefix = "a".repeat(39); // bytes 0-38
-    let multi = "\u{2764}"; // 3-byte UTF-8 at bytes 39-41
-    let suffix = "cccccccccc"; // push past 40
-    let bad_erlang = format!("-module(m).\nf() -> {}{}{}.", prefix, multi, suffix);
+    // Outer-error-text layout: "f(<" (3 bytes) + 35 ASCII bytes puts
+    // U+2764 at text bytes 38..41, crossing byte 40 after two bytes.
+    let prefix = "a".repeat(35);
+    let multi = "\u{2764}"; // 3-byte UTF-8
+    let suffix = "cccccccccc"; // push past the cap
+    let bad_erlang = format!("-module(m).\nf(<{prefix}{multi}{suffix}] -> ok.");
 
     let parsed = parse(Language::Erlang, &bad_erlang);
-    let _ = parsed.errors;
+    assert!(
+        !parsed.errors.is_empty(),
+        "expected recovery diagnostics; got {:?}",
+        parsed.errors
+    );
+
+    // Select the diagnostic whose own source slice crosses byte 40
+    // inside U+2764, then pin its excerpt exactly.
+    let straddling: Vec<_> = parsed
+        .errors
+        .iter()
+        .filter(|err| {
+            let text = &bad_erlang[err.span.start as usize..err.span.end as usize];
+            text.len() > 40 && !text.is_char_boundary(40)
+        })
+        .collect();
+    assert_eq!(
+        straddling.len(),
+        1,
+        "expected exactly one snippet crossing byte 40 mid-character; got {straddling:?}"
+    );
+    let expected = format!("syntax error near \"f(<{prefix}{multi}c...\"");
+    assert_eq!(
+        straddling[0].message, expected,
+        "expected the excerpt truncated at the 40-character cap with U+2764 kept whole"
+    );
 }
 
 /// Verify that the snippet is actually truncated with "..." when the error

@@ -15,21 +15,11 @@ fn single_segment_name_produces_one_part() {
 
 // ---------------------------------------------------------------------------
 // Multi-segment dotted names
+//
+// The two- and three-segment defmodule cases live in `elixir_quoted_forms.rs`
+// (`two_part_module_name_splits_correctly`, `dotted_module_name_splits_parts`);
+// this file adds deeper paths and the whitespace variants.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn two_segment_name_splits_correctly() {
-    let src = "defmodule Foo.Bar do\nend";
-    let result = extract(src);
-    assert_eq!(result.modules[0].name.parts, ["Foo", "Bar"]);
-}
-
-#[test]
-fn three_segment_name_splits_correctly() {
-    let src = "defmodule A.B.C do\nend";
-    let result = extract(src);
-    assert_eq!(result.modules[0].name.parts, ["A", "B", "C"]);
-}
 
 #[test]
 fn deep_dotted_name_splits_all_segments() {
@@ -193,9 +183,12 @@ fn alias_dotted_module_name_splits_correctly() {
 
 #[test]
 fn require_dotted_module_name_splits_correctly() {
-    let src = "defmodule M do\n  require Logger\nend";
+    let src = "defmodule M do\n  require App.Logger\nend";
     let result = extract(src);
-    assert_eq!(result.modules[0].require_calls[0].module.parts, ["Logger"]);
+    assert_eq!(
+        result.modules[0].require_calls[0].module.parts,
+        ["App", "Logger"]
+    );
 }
 
 // ---------------------------------------------------------------------------

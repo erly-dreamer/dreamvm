@@ -169,25 +169,11 @@ fn defguard_head_span_includes_when_clause() {
     let result = extract(src);
     let f = &result.modules[0].functions[0];
     let head_slice = &src[f.head_span.start as usize..f.head_span.end as usize];
-    assert!(
-        head_slice.contains("is_positive(x)"),
-        "head_span must contain the function head; got {:?}",
-        head_slice
-    );
-    assert!(
-        head_slice.contains("when"),
-        "head_span must contain the `when` keyword; got {:?}",
-        head_slice
-    );
-    assert!(
-        head_slice.contains("x > 0"),
-        "head_span must contain the guard expression; got {:?}",
-        head_slice
-    );
-    // The head_slice should be exactly `is_positive(x) when x > 0`.
+    // The untrimmed slice must be exactly the full guard clause: an
+    // exact match subsumes the name, `when`, and guard substring checks
+    // and would catch a span widened into the surrounding trivia.
     assert_eq!(
-        head_slice.trim(),
-        "is_positive(x) when x > 0",
+        head_slice, "is_positive(x) when x > 0",
         "head_span should cover name+args+when+guard; got {:?}",
         head_slice
     );
@@ -199,14 +185,12 @@ fn defguardp_head_span_includes_when_clause() {
     let result = extract(src);
     let f = &result.modules[0].functions[0];
     let head_slice = &src[f.head_span.start as usize..f.head_span.end as usize];
-    assert!(
-        head_slice.contains("when"),
-        "defguardp head_span must include the `when` clause; got {:?}",
-        head_slice
-    );
-    assert!(
-        head_slice.contains("x < 0"),
-        "defguardp head_span must include the guard expression; got {:?}",
+    // The private guard head spans exactly like the public one: the
+    // untrimmed slice must be exactly the full guard clause, so a span
+    // widened into the surrounding whitespace fails the comparison.
+    assert_eq!(
+        head_slice, "is_neg(x) when x < 0",
+        "head_span should cover name+args+when+guard; got {:?}",
         head_slice
     );
 }
@@ -231,32 +215,52 @@ fn def_head_span_does_not_include_when_for_plain_def() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn use_call_line_is_correct() {
+fn use_call_line_and_span_are_correct() {
     let src = "defmodule M do\n  use Foo\nend";
     let result = extract(src);
+    let call = &result.modules[0].use_calls[0];
     // "use Foo" is on line 2
-    assert_eq!(result.modules[0].use_calls[0].line, 2);
+    assert_eq!(call.line, 2);
+    assert_eq!(
+        &src[call.span.start as usize..call.span.end as usize],
+        "use Foo"
+    );
 }
 
 #[test]
-fn alias_call_line_is_correct() {
+fn alias_call_line_and_span_are_correct() {
     let src = "defmodule M do\n  alias Foo.Bar\nend";
     let result = extract(src);
-    assert_eq!(result.modules[0].alias_calls[0].line, 2);
+    let call = &result.modules[0].alias_calls[0];
+    assert_eq!(call.line, 2);
+    assert_eq!(
+        &src[call.span.start as usize..call.span.end as usize],
+        "alias Foo.Bar"
+    );
 }
 
 #[test]
-fn import_call_line_is_correct() {
+fn import_call_line_and_span_are_correct() {
     let src = "defmodule M do\n  import Foo.Bar\nend";
     let result = extract(src);
-    assert_eq!(result.modules[0].import_calls[0].line, 2);
+    let call = &result.modules[0].import_calls[0];
+    assert_eq!(call.line, 2);
+    assert_eq!(
+        &src[call.span.start as usize..call.span.end as usize],
+        "import Foo.Bar"
+    );
 }
 
 #[test]
-fn require_call_line_is_correct() {
+fn require_call_line_and_span_are_correct() {
     let src = "defmodule M do\n  require Logger\nend";
     let result = extract(src);
-    assert_eq!(result.modules[0].require_calls[0].line, 2);
+    let call = &result.modules[0].require_calls[0];
+    assert_eq!(call.line, 2);
+    assert_eq!(
+        &src[call.span.start as usize..call.span.end as usize],
+        "require Logger"
+    );
 }
 
 // ---------------------------------------------------------------------------
