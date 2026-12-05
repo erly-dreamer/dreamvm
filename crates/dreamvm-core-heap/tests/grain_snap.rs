@@ -24,8 +24,8 @@ use dreamvm_core_heap::literal_pool::LiteralPool;
 use dreamvm_core_heap::term_cmp::map_get_general;
 use dreamvm_core_word::{
     ATOM_ERLANG, ATOM_OK, AtomLimit, AtomTable, CLOSURE_FLAG_EXT_FUN, FLATMAP_FLAG_ALL_ATOMS,
-    NodeIdentityTable, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
-    TAG_HEADER, TAG_TUPLE,
+    HeaderSubtag, HeaderWord, NodeIdentityTable, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD,
+    SPACE_YOUNG, TAG_BOXED, TAG_HEADER, TAG_TUPLE,
 };
 
 fn make_vm_ctx() -> (Arc<AtomTable>, NodeIdentityTable, VmIdentity) {
@@ -671,7 +671,7 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
         assert_eq!(res.schema, 9);
     }
 
-    // DurableDualLane with mismatched code_blake3_hash falls back to PortableEtf.
+    // DurableDualLane with mismatched code_digest falls back to PortableEtf.
     let dual = pack_grain_snapshot_v1(
         &owner,
         None,
@@ -698,7 +698,7 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
     assert_eq!(res_fallback.lane, SnapLane::PortableEtf);
     assert_eq!(res_fallback.schema, 5);
 
-    // TeleportOnly with mismatched code_blake3_hash returns IncompatibleFastLane.
+    // TeleportOnly with mismatched code_digest returns IncompatibleFastLane.
     let tp = pack_grain_snapshot_v1(
         &owner,
         None,
@@ -1025,6 +1025,33 @@ fn resilience_verifier_rejects_corrupt_truncated_and_forged_snapshots() {
             RawWord::atom(ATOM_OK),
             RawWord::tuple_header(1),
             RawWord::small(1),
+        ],
+        &[],
+        &[],
+        ceiling,
+    ));
+
+    // 4n. A CHAMP head declaring two entries while holding one pair must be rejected.
+    try_restore(&build_crafted_fast_lane_frame(
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0),
+        &[
+            dreamvm_core_heap::hamt::champ_header(true, 1, 0),
+            RawWord::small(2),
+            RawWord::small(1),
+            RawWord::small(7),
+        ],
+        &[],
+        &[],
+        ceiling,
+    ));
+
+    // 4o. A boxed integer whose top limb is zero must be rejected.
+    try_restore(&build_crafted_fast_lane_frame(
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0),
+        &[
+            RawWord(HeaderWord::new(HeaderSubtag::BigInt, 0, 2).0),
+            RawWord(0x1234),
+            RawWord(0),
         ],
         &[],
         &[],

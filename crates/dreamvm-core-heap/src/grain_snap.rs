@@ -85,7 +85,7 @@ pub struct GrainSnapHeader {
     /// the host's choice (the shipped host mixes the module name and schema under SHA-256),
     /// and both packer and restorer must be given the same digest to agree on fast-lane
     /// compatibility.
-    pub code_blake3_hash: [u8; 32],
+    pub code_digest: [u8; 32],
     pub frozen_atom_ceiling: u32,
     pub fast_lane_len: u32,
     pub etf_lane_len: u32,
@@ -541,7 +541,7 @@ fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
 /// [`GrainSnapPackMode::DurableDualLane`], the portable `etf_wire` v131 payload is also
 /// emitted; [`GrainSnapPackMode::TeleportOnly`] emits the ETF payload only when the
 /// graph holds non-fast-lane terms, so a pure-data teleport container carries no ETF
-/// lane. `code_blake3_hash` is an opaque digest this crate stores and compares but
+/// lane. `code_digest` is an opaque digest this crate stores and compares but
 /// never computes. If the reachable graph contains non-fast-lane terms (`HDR_CLOSURE`,
 /// `Pid`, `Port`, `LocalRef`, `ExternalId`, `ColdHandle`, `MatchCtx`, or
 /// `NativeRecord`), packing uses the portable ETF encoder and returns its error if the
@@ -553,7 +553,7 @@ pub fn pack_grain_snapshot_v1(
     literal_override: Option<&[RawWord]>,
     root: RawWord,
     schema: u32,
-    code_blake3_hash: [u8; 32],
+    code_digest: [u8; 32],
     mode: GrainSnapPackMode,
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
@@ -631,7 +631,7 @@ pub fn pack_grain_snapshot_v1(
     out.push(DREAM_GRAIN_SNAP_VERSION);
     out.push(flags);
     out.extend_from_slice(&schema.to_le_bytes());
-    out.extend_from_slice(&code_blake3_hash);
+    out.extend_from_slice(&code_digest);
     out.extend_from_slice(&frozen_ceiling.to_le_bytes());
     out.extend_from_slice(&fast_len_u32.to_le_bytes());
     out.extend_from_slice(&etf_len_u32.to_le_bytes());
@@ -709,8 +709,8 @@ fn parse_and_verify_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, GrainSn
 
     let mut off = 10usize;
     let schema = read_u32_le(payload, &mut off, "schema")?;
-    let mut code_blake3_hash = [0u8; 32];
-    code_blake3_hash.copy_from_slice(&payload[off..off + 32]);
+    let mut code_digest = [0u8; 32];
+    code_digest.copy_from_slice(&payload[off..off + 32]);
     off += 32;
     let frozen_atom_ceiling = read_u32_le(payload, &mut off, "frozen_atom_ceiling")?;
     let fast_lane_len = read_u32_le(payload, &mut off, "fast_lane_len")?;
@@ -748,7 +748,7 @@ fn parse_and_verify_envelope(bytes: &[u8]) -> Result<ParsedEnvelope<'_>, GrainSn
             version,
             flags,
             schema,
-            code_blake3_hash,
+            code_digest,
             frozen_atom_ceiling,
             fast_lane_len,
             etf_lane_len,
@@ -963,6 +963,11 @@ fn verify_acyclic_dag(
 ) -> Result<(), GrainSnapError> {
     let mut color = vec![0u8; words.len()];
     let mut stack = Vec::new();
+    // Bottom-up pair totals per trie node, allocated only when the lane holds one.
+    let mut pair_totals = obj_kinds
+        .iter()
+        .any(|kind| matches!(kind, ObjKind::HamtHead | ObjKind::HamtInner))
+        .then(|| vec![0u64; words.len()]);
 
     let mut run_dfs = |start_idx: usize| -> Result<(), GrainSnapError> {
         if color[start_idx] != 0 {
@@ -974,20 +979,34 @@ fn verify_acyclic_dag(
                 // Completed nodes store 2 plus the longest path through trie edges.
                 // A shared subtree contributes the same height to every parent.
                 let mut height = 0;
+                let mut pairs = 0u64;
                 if matches!(obj_kinds[idx], ObjKind::HamtHead | ObjKind::HamtInner) {
                     let total = RawWord::hamt_node_words(words[idx].0);
-                    if let Some(HamtNodeView::Champ { subnodes, .. }) =
-                        decode_hamt_node(&words[idx..idx + total])
-                    {
-                        for &sub in subnodes {
-                            height = height.max(color[sub.ptr_index()] - 2 + 1);
+                    match decode_hamt_node(&words[idx..idx + total]) {
+                        Some(HamtNodeView::Champ {
+                            inline_kvs,
+                            subnodes,
+                            ..
+                        }) => {
+                            pairs += (inline_kvs.len() / 2) as u64;
+                            for &sub in subnodes {
+                                height = height.max(color[sub.ptr_index()] - 2 + 1);
+                                pairs += pair_totals.as_ref().map_or(0, |t| t[sub.ptr_index()]);
+                            }
                         }
+                        Some(HamtNodeView::Collision { pair_cnt, .. }) => {
+                            pairs += pair_cnt as u64;
+                        }
+                        None => {}
                     }
                 }
                 if usize::from(height) > HAMT_MAX_PATH {
                     return Err(GrainSnapError::CorruptSnapshot("hamt depth exceeds limit"));
                 }
                 color[idx] = height + 2;
+                if let Some(totals) = pair_totals.as_mut() {
+                    totals[idx] = pairs;
+                }
                 continue;
             }
             match color[idx] {
@@ -1063,6 +1082,22 @@ fn verify_acyclic_dag(
             run_dfs(idx)?;
         }
     }
+
+    // Every head's declared entry count must equal the pairs its subtrie holds.
+    if let Some(totals) = &pair_totals {
+        for (idx, kind) in obj_kinds.iter().enumerate() {
+            if let ObjKind::HamtHead = kind {
+                let size = words[idx + 1]
+                    .as_small()
+                    .ok_or(GrainSnapError::CorruptSnapshot("hamt head missing size"))?;
+                if u64::try_from(size) != Ok(totals[idx]) {
+                    return Err(GrainSnapError::CorruptSnapshot(
+                        "hamt head size disagrees with entries",
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1106,15 +1141,17 @@ fn parse_and_verify_fast_lane<'a>(
         words.push(RawWord(u64::from_le_bytes(*chunk)));
     }
 
-    // Every atom record needs at least its 4-byte id plus 2-byte name length, and every
-    // refc record its 4-byte length, so reject declared counts whose minimum metadata
-    // extent cannot fit the remaining lane before staging any allocation.
-    // Every atom record needs at least its 4-byte id plus 2-byte name length, and every
-    // refc record its 4-byte length, so reject declared counts whose minimum metadata
-    // extent cannot fit the remaining lane before staging any allocation.
+    // Minimum metadata extents: each atom record needs at least its 4-byte id plus
+    // 2-byte name length, each refc record its 4-byte length. Reject declared counts
+    // whose minima cannot fit the remaining lane before staging any allocation.
     if atom_count.saturating_mul(6) > fast_bytes.len() - off {
         return Err(GrainSnapError::CorruptSnapshot(
             "atom table extent exceeds lane",
+        ));
+    }
+    if refc_count.saturating_mul(4) > fast_bytes.len() - off {
+        return Err(GrainSnapError::CorruptSnapshot(
+            "refc table extent exceeds lane",
         ));
     }
     let mut delta_atoms = Vec::with_capacity(atom_count);
@@ -1226,8 +1263,12 @@ fn parse_and_verify_fast_lane<'a>(
                 obj_kinds[pos] = ObjKind::Float;
             }
             HDR_BIG_INT => {
-                if RawWord::header_payload(hdr) == 0 {
+                let limb_count = RawWord::header_payload(hdr);
+                if limb_count == 0 {
                     return Err(GrainSnapError::CorruptSnapshot("zero-limb bigint"));
+                }
+                if words[pos + layout.total_words - 1].0 == 0 {
+                    return Err(GrainSnapError::CorruptSnapshot("zero top bigint limb"));
                 }
                 obj_kinds[pos] = ObjKind::BigInt;
             }
@@ -1762,11 +1803,13 @@ fn materialize_fast_lane(
 /// Verifies and restores a `DREAM_GRAIN_SNAP_V1` frame into `target`.
 ///
 /// Fast-lane restore activates when `FLAG_HAS_FAST_LANE` is present and both
-/// `code_blake3_hash` and `frozen_atom_ceiling` match `expected_code_blake3_hash` and
+/// `code_digest` and `frozen_atom_ceiling` match `expected_code_digest` and
 /// `atoms.frozen_len()`, and the names at all referenced frozen atom IDs agree.
-/// Lane *selection* falls back: if the fast lane is incompatible, the portable ETF lane
-/// can restore into an empty target heap. Once a compatible fast lane is selected, its
-/// verification or materialization failure is returned directly without an ETF fallback.
+/// Lane *selection* falls back: if the fast lane is incompatible — including a frozen
+/// atom-name mismatch discovered while verifying the graph — the portable ETF lane can
+/// restore into an empty target heap. Once a compatible fast lane is selected, its
+/// further verification or materialization failure is returned directly without an
+/// ETF fallback.
 /// Portable restore may collect with only the decoded root. The fast lane verifies its
 /// graph before materializing, staging and materializing the whole word region —
 /// including objects the root does not reach — with per-lane count caps and every
@@ -1776,7 +1819,7 @@ fn materialize_fast_lane(
 pub fn restore_grain_snapshot_v1(
     bytes: &[u8],
     target: &mut RegionOwner,
-    expected_code_blake3_hash: [u8; 32],
+    expected_code_digest: [u8; 32],
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
@@ -1787,7 +1830,7 @@ pub fn restore_grain_snapshot_v1(
     let target_frozen_ceiling = u32::try_from(atoms.frozen_len()).unwrap_or(u32::MAX);
 
     let fast_compatible = (hdr.flags & FLAG_HAS_FAST_LANE) != 0
-        && hdr.code_blake3_hash == expected_code_blake3_hash
+        && hdr.code_digest == expected_code_digest
         && hdr.frozen_atom_ceiling == target_frozen_ceiling;
 
     if fast_compatible {
