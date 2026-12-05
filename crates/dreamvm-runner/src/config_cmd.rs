@@ -47,6 +47,9 @@ pub struct ConfigSelection {
 #[derive(Subcommand, Debug)]
 pub enum ConfigSubcommand {
     /// Parse and validate `dreamvm.toml`, profiles, targets, and environment overrides without booting the VM.
+    ///
+    /// Resolution uses the daemon policy, the same one `config effective`
+    /// documents.
     Check {
         /// Configuration file and resolution options.
         #[command(flatten)]

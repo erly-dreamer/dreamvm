@@ -273,17 +273,17 @@ fn do_break(state: &BreakState) {
 
 fn live_pids(vm: &BreakVm) -> Vec<RawWord> {
     let mut pids = vm.dir.all_live_pids();
-    pids.sort_by_key(|pid| pid_triple(*pid));
+    pids.sort_by_key(|pid| pid_pair(*pid));
     pids
 }
 
 /// `(Number, Serial)` as `erlang:pid_to_list/1` renders a local pid.
-fn pid_triple(pid: RawWord) -> (u32, u32) {
+fn pid_pair(pid: RawWord) -> (u32, u32) {
     pid.local_pid_numbers().unwrap_or((0, 0))
 }
 
 fn pid_text(pid: RawWord) -> String {
-    let (number, serial) = pid_triple(pid);
+    let (number, serial) = pid_pair(pid);
     format!("<0.{number}.{serial}>")
 }
 
@@ -331,7 +331,9 @@ fn process_info(vm: &BreakVm, pid: RawWord) -> String {
     out
 }
 
-/// `break.c::process_killer`: newest process first, one key per process.
+/// `break.c::process_killer`: descending pid order (highest `(number, serial)`
+/// first, as break.c's descending process-table walk lands), one key per
+/// process.
 fn process_killer(vm: &BreakVm) {
     print("\n\nProcess Information\n\n--------------------------------------------------\n");
     let mut pids = live_pids(vm);
@@ -372,6 +374,9 @@ fn kill(vm: &BreakVm, pid: RawWord) {
 }
 
 /// `break.c::loaded` for an interactive dump.
+///
+/// The byte counts sum each module's instruction storage and literal-pool
+/// slots, a DREAM storage estimate rather than an OTP code-length comparison.
 fn loaded(vm: &BreakVm) -> String {
     let cs = vm.code.current();
     let size = |m: &dreamvm_core_code::CodeModule| {
@@ -393,7 +398,10 @@ fn loaded(vm: &BreakVm) -> String {
     modules.sort();
     let current: usize = modules.iter().map(|m| m.1).sum();
     let old: usize = modules.iter().map(|m| m.2).sum();
-    let mut out = format!("Current code: {current}\nOld code: {old}\n");
+    let mut out = format!(
+        "Current code: {current} bytes (instruction + literal storage, estimate)\n\
+         Old code: {old} bytes (instruction + literal storage, estimate)\n"
+    );
     for (name, current, old) in modules {
         if old == 0 {
             let _ = writeln!(out, "{name} {current}");

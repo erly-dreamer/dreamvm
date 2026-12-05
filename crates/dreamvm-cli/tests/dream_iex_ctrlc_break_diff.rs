@@ -613,6 +613,15 @@ fn break_menu_l_dumps_loaded_modules() {
         "DREAM BREAK-menu `l` did not render the OTP loaded-module header.\n\
          --- DREAM `l` output ---\n{lout_str}\n--- raw bytes ---\n{lout:?}"
     );
+    assert!(
+        lout_str
+            .matches("(instruction + literal storage, estimate)")
+            .count()
+            == 2,
+        "both code totals come from the same DREAM storage estimate and must \
+         each carry that label.\n\
+         --- DREAM `l` output ---\n{lout_str}"
+    );
 }
 
 /// PTY driver for the break-menu CONTROL-PATH exit keys. Raises the BREAK menu
