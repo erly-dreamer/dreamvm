@@ -53,7 +53,8 @@ fn smoke(language: Language, source: &str) {
         !parsed.kind_strings.is_empty(),
         "kind_strings must not be empty"
     );
-    // The root kind string should be the grammar's top-level node name.
+    // The root kind string must be present; the exact grammar-specific root
+    // name is pinned by the dedicated `*_root_is_*` tests below.
     let root_kind = &parsed.kind_strings[0];
     assert!(!root_kind.is_empty(), "root kind string must not be empty");
 }
@@ -263,7 +264,7 @@ fn span_translation_for_hello_erl() {
         );
     }
 
-    // 5. The root ByteRange round-trips through LineMap::range.
+    // 5. The root ByteRange converts forward through LineMap::range.
     let (start_lc, end_lc) = lm.range(ByteRange {
         start: root.start_byte() as u32,
         end: root.end_byte() as u32,

@@ -296,9 +296,10 @@ fn simple_has_require_calls() {
 // ---------------------------------------------------------------------------
 // Inline source rather than a committed `tests/fixtures/*.ex`: these forms
 // reference non-existent modules (`use`/`import`/`require :"my-X"`), so the
-// text is valid Elixir *syntax* but does not compile -- a committed fixture
-// would fail the `check-fixtures-compile` gate. The scanner parses source via
-// tree-sitter, so an inline string exercises the `quoted_atom` path faithfully.
+// text is valid Elixir *syntax* but would not compile. Committed fixtures
+// stay compilable under the pinned Elixir toolchain; the scanner parses
+// source via tree-sitter, so an inline string exercises the `quoted_atom`
+// path faithfully.
 
 #[test]
 fn quoted_atom_use_import_alias_require_all_captured() {

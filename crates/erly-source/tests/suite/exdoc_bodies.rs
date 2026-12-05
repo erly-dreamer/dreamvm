@@ -45,7 +45,8 @@ fn string_body_from_typedoc() {
 fn string_body_from_heredoc_strips_indent() {
     // Closing """ is at 2-space indent -> strip 2 spaces from each content line.
     // Trailing '\n' is preserved: the '\n' before the closing indent belongs
-    // to the last content line (Elixir heredocs always end with '\n').
+    // to the last content line. A heredoc with content lines always ends
+    // with '\n' (the empty `"""\n"""` heredoc yields an empty body instead).
     let src = "@moduledoc \"\"\"\n  hello\n  world\n  \"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(
@@ -137,7 +138,7 @@ fn non_ascii_heredoc_body() {
 
 #[test]
 fn heredoc_trailing_newline_preserved() {
-    // F-0001: The '\n' before the closing indent belongs to the last content
+    // The '\n' before the closing indent belongs to the last content
     // line. `"""\nheredoc\n  """` must produce body `"heredoc\n"`, not
     // `"heredoc"`.
     let src = "@doc \"\"\"\nheredoc\n  \"\"\"";
@@ -152,7 +153,7 @@ fn heredoc_trailing_newline_preserved() {
 
 #[test]
 fn heredoc_blank_line_partial_indent_stripped() {
-    // F-0002: A blank line with fewer indent spaces than the closing `"""`
+    // A blank line with fewer indent spaces than the closing `"""`
     // should have its partial whitespace stripped down to '\n'. The previous
     // strip_prefix approach left the partial spaces in place.
     // Closing """ at 2-space indent; content blank line has only 1 space.
@@ -168,7 +169,7 @@ fn heredoc_blank_line_partial_indent_stripped() {
 
 #[test]
 fn heredoc_tab_indent_single_tab() {
-    // F-0003: Closing """ preceded by a single tab (indent_count = 1).
+    // Closing """ preceded by a single tab (indent_count = 1).
     // Content lines indented with 2 spaces: strip 1 horizontal-space char
     // from each (tab and space are interchangeable for counting).
     let src = "@doc \"\"\"\n  foo\n\t\"\"\"";
@@ -183,12 +184,12 @@ fn heredoc_tab_indent_single_tab() {
 
 #[test]
 fn heredoc_content_tab_closing_space_indent() {
-    // F-0003 (reverse): Closing """ preceded by 2 spaces (indent_count = 2).
+    // Reverse case: closing """ preceded by 2 spaces (indent_count = 2).
     // Content line indented with a tab (counts as 1 horizontal-space char):
-    // strip 1 char (the tab) and leave 1 remaining indent to strip, but
-    // there is none -- so the rest of the line (the non-space content) is
-    // emitted as-is after consuming what is available.
-    // "\tfoo\n": consume '\t' (count=1), stop (count now 0), emit "foo\n".
+    // the tab consumes 1 of the 2-strip budget; the next char is content,
+    // so consumption stops there and the rest of the line is emitted as-is
+    // with the second budget unit unused.
+    // "\tfoo\n": consume '\t' (remaining=1), stop at 'f', emit "foo\n".
     let src = "@doc \"\"\"\n\tfoo\n  \"\"\"";
     let attrs = extract_docs(src);
     assert_eq!(

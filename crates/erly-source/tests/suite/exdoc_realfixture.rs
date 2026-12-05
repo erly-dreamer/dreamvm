@@ -1,8 +1,8 @@
 //! Real-fixture tests against committed `.ex` files.
 //!
 //! Fixtures live under `tests/fixtures/` and are committed to the repo.
-//! They are maintained manually; `cargo xtask gen-exdoc-fixtures` reports this
-//! and exits cleanly.
+//! They are maintained manually and kept compilable under the pinned Elixir
+//! toolchain.
 //!
 //! Corpus:
 //!   - `comprehensive_exdoc.ex`: hand-rolled fixture exercising all four
@@ -10,7 +10,7 @@
 //!     stripping, sigil fall-through, keyword-list bodies, nested defmodule
 //!     scanning, and non-ASCII content. All attributes compile under the
 //!     pinned Elixir toolchain (charlist-bodied doc attributes are
-//!     compiler-rejected; that shape is covered by `tests/bodies.rs`).
+//!     compiler-rejected; that shape is covered by `exdoc_bodies.rs`).
 //!   - `simple_exdoc.ex`: minimal happy-path fixture -- one of each recognised
 //!     name, all in a single defmodule.
 

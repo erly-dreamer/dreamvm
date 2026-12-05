@@ -12,7 +12,7 @@ defmodule ComprehensiveElixirQuoted do
   require Logger
   require Integer
 
-  # All six function kinds
+  # All six kind x visibility spellings (three kinds, each public and private)
 
   def public_function(x) do
     x + 1

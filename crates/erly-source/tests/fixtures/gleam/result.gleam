@@ -6,7 +6,9 @@ pub fn divide(a: Int, b: Int) -> Result(Int, String) {
   }
 }
 
-pub fn safe_sqrt(n: Float) -> Result(Float, String) {
+// Checks the input is non-negative and echoes it back; parser tests only
+// exercise the Result/case syntax, not the arithmetic.
+pub fn check_non_negative(n: Float) -> Result(Float, String) {
   case n <. 0.0 {
     True -> Error("negative input")
     False -> Ok(n)

@@ -580,13 +580,14 @@ fn require_erlang_atom_module_is_recognised() {
 }
 
 // ---------------------------------------------------------------------------
-// require with as: alias (F-0001)
+// require with as: alias
 // ---------------------------------------------------------------------------
 
 #[test]
 fn require_with_as_has_as_alias() {
-    // `require Foo, as: Bar` -- Elixir allows the `as:` option on require,
-    // same as alias; elixir_expand.erl:103 routes require through alias().
+    // `require Foo, as: Bar`: Elixir allows the `as:` option on require,
+    // same as alias; the compiler routes require through its alias
+    // expansion, which accepts the rename.
     let src = "defmodule M do\n  require Foo, as: Bar\nend";
     let result = extract(src);
     let m = &result.modules[0];
@@ -605,7 +606,7 @@ fn require_with_as_has_as_alias() {
 }
 
 // ---------------------------------------------------------------------------
-// import / require brace expansion (F-0002)
+// import / require brace expansion
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -673,7 +674,8 @@ fn require_brace_expansion_yields_multiple_entries() {
 
 #[test]
 fn alias_with_non_literal_argument_is_skipped() {
-    // `alias var.Mod` -- first arg is identifier-dot, not alias
+    // `alias __MODULE__.Sub`: the dot node's prefix is the `__MODULE__`
+    // identifier, not an alias token
     let src = "defmodule M do\n  alias __MODULE__.Sub\nend";
     let result = extract(src);
     // __MODULE__ is an identifier, so the dot node's prefix is not an alias node.

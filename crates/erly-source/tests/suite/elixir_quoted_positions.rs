@@ -43,8 +43,7 @@ fn module_end_line_is_two_for_two_line_defmodule() {
 #[test]
 fn module_on_second_line_has_correct_start_line() {
     let src = "# comment\ndefmodule Foo do\nend";
-    // Tree-sitter doesn't produce a node for Elixir comments as named nodes,
-    // so the module should be the only module.
+    // The comment is grammar trivia, so the module is the only module.
     let result = extract(src);
     assert_eq!(result.modules.len(), 1);
     assert_eq!(result.modules[0].start_line, 2);
@@ -57,7 +56,6 @@ fn module_on_second_line_has_correct_start_line() {
 #[test]
 fn module_body_span_is_between_do_and_end() {
     // defmodule Foo do\n  def bar(), do: :ok\nend
-    // do is at bytes 13..15, end is at bytes N-3..N
     let src = "defmodule Foo do\n  def bar(), do: :ok\nend";
     let result = extract(src);
     let m = &result.modules[0];

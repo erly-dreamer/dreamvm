@@ -1,6 +1,6 @@
 //! Determinism property: parsing the same source twice produces equal `green`
-//! trees and equal `kind_strings`. The `tree_sitter::Tree` field is `!PartialEq`
-//! and excluded from the comparison.
+//! trees, equal `kind_strings`, and equal `errors`. The `tree_sitter::Tree`
+//! field is `!PartialEq` and excluded from the comparison.
 
 use erly_source::{Language, parse};
 

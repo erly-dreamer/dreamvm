@@ -58,7 +58,8 @@ fn span_byte_range_covers_at_sign_through_argument() {
     let src = r#"@doc "hello""#;
     let attrs = extract_docs(src);
     let span = attrs.attributes[0].span;
-    // The span must start at byte 0 (the `@`) and end at the last byte of the string.
+    // The span must start at byte 0 (the `@`) and its exclusive end must be
+    // one past the last byte of the string.
     assert_eq!(span.start, 0, "span.start must be 0 (the @ byte)");
     assert_eq!(
         span.end as usize,
