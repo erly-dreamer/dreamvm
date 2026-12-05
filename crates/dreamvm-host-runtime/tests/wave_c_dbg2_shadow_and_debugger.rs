@@ -1,12 +1,13 @@
 //! End-to-end Wave C `Batch DBG-2` (Part 1) integration suite:
-//! - `ShadowRing` (`16` head + `48` tail, `A->A` self-loop and `A->B->A->B` mutual-loop collapse,
-//!   `{dreamvm_elided_gap, K}`, `dreamvm_debug:shadow_stack/1,2`, and `ANY_RECENT_CRASH`
-//!   automatic post-crash arming on respawn with `0 B` quiescent cost).
+//! - `ShadowRing` loop collapse (`A->A` self-loop and `A->B->A->B` mutual-loop collapse,
+//!   `{dreamvm_elided_gap, K}`, `dreamvm_debug:shadow_stack/1,2` armed here with explicit small
+//!   `head => 3, tail => 4` rings (the product defaults are `16` head + `48` tail) and
+//!   `ANY_RECENT_CRASH` automatic post-crash arming on respawn with `0 B` quiescent cost).
 //! - Stitched 4-language stacktraces across Rust (`with_process` `BoundaryMarker`), Erlang (`.erl`),
 //!   Elixir (`.ex`), and Gleam `1.19.2` (`.gleam`).
 //! - Per-actor CoW `ModuleGenerationSlot.instrumented` line breakpoints on standard `.beam`
-//!   bytecode (without `+beam_debug_info`), hot-code reload re-weaving, `process` / `tree` /
-//!   dev-only `node` freeze scopes, and mandatory auto-thaw guardrail events.
+//!   bytecode (without `+beam_debug_info`), `process` / `tree` / dev-only `node` freeze scopes,
+//!   the `dev_mode_required` guardrail for out-of-scope freezes, and an explicit lease `thaw`.
 
 #![forbid(unsafe_code)]
 #![cfg(feature = "beam-std")]
@@ -99,8 +100,12 @@ entry_4lang(X) ->
 
 capture_4lang_stack() ->
     try dbg2_probe:entry_4lang(-5)
-    catch _Class:_Reason:Stack ->
-        iolist_to_binary(io_lib:format("~p", [Stack]))
+    catch
+        %% The Gleam leaf's `panic as` raises the Gleam panic map; matching it
+        %% pins the crash origin before the frame order is asserted.
+        error:#{gleam_error := panic, message := <<"negative_gleam_input">>} : Stack ->
+            {[Module || {Module, _Function, _Arity, _Info} <- Stack],
+             iolist_to_binary(io_lib:format("~p", [Stack]))}
     end.
 
 verify_shadow_and_auto_arm() ->
@@ -149,7 +154,7 @@ verify_shadow_and_auto_arm_inner() ->
     {Pid2, Ref2} = spawn_monitor(?MODULE, crash_worker, [0]),
     receive {'DOWN', Ref2, process, Pid2, {badarith, _}} -> ok end,
     {ok, SnapCbor} = dreamvm:snapshot(#{tier => section, sections => [incidents, shadow_stacks]}),
-    SnapCbor.
+    {ok, Pid1, Pid2, SnapCbor}.
 
 crash_worker(N) ->
     crash_tail_a(N).
@@ -224,10 +229,23 @@ verify_cow_bp_and_scoped_freeze() ->
         receive stop -> ok end
     end),
     ChildPid = receive {tree_ready, C} -> C end,
-    {ok, LeaseId, Frozen} = dreamvm_debug:freeze(TreeRoot, tree, 5000),
-    true = lists:member(TreeRoot, Frozen) andalso lists:member(ChildPid, Frozen),
+    %% The two-arity `freeze` uses the default 120-second lease, so expiry can
+    %% never satisfy the explicit `thaw` assertion below.
+    {ok, LeaseId, Frozen} = dreamvm_debug:freeze(TreeRoot, tree),
+    %% The tree scope freezes exactly the root and its linked child: no
+    %% extra members, and both present.
+    true = lists:sort(Frozen) =:= lists:sort([TreeRoot, ChildPid]),
     wait_until_suspended(ChildPid, 50),
     ok = dreamvm_debug:thaw(LeaseId),
+    %% Observe resumption: the thawed child processes its queued `stop` mail
+    %% and exits normally (a still-suspended process would time out here).
+    ResumeRef = erlang:monitor(process, ChildPid),
+    ChildPid ! stop,
+    receive
+        {'DOWN', ResumeRef, process, ChildPid, normal} -> ok
+    after 5000 ->
+        erlang:error(child_did_not_resume_after_thaw)
+    end,
     exit(TreeRoot, kill),
     exit(ArmedPid, kill),
     ok.
@@ -304,7 +322,7 @@ end
 
     // 1. Verify `ShadowRing` loop collapse (`A->A` x500, `A->B->A->B` x300), gap rollover,
     //    and `ANY_RECENT_CRASH` automatic post-crash arming on respawn #2!
-    let (tag_a, snap_bytes): (Atom, Bytes) = node
+    let (tag_a, inner): (Atom, (Atom, erly_symbols::Pid, erly_symbols::Pid, Bytes)) = node
         .eval(
             "dbg2_probe",
             "verify_shadow_and_auto_arm",
@@ -313,6 +331,8 @@ end
         )
         .await
         .expect("verify_shadow_and_auto_arm");
+    let (inner_ok, pid1, pid2, snap_bytes) = inner;
+    assert_eq!(inner_ok.as_str(), "ok", "inner result must be `ok`");
     assert_eq!(
         tag_a.as_str(),
         "ok",
@@ -320,12 +340,25 @@ end
         String::from_utf8_lossy(snap_bytes.as_slice())
     );
     let dump = read_crashdump(snap_bytes.as_slice()).expect("decode CBOR snapshot");
+    let crashed_pid = |pid: &erly_symbols::Pid| format!("<0.{}.{}>", pid.id(), pid.serial());
+    let pid1_str = crashed_pid(&pid1);
+    let pid2_str = crashed_pid(&pid2);
+    let first = dump
+        .incidents
+        .iter()
+        .find(|i| i.crashed_pid == pid1_str)
+        .unwrap_or_else(|| panic!("no incident for crashed pid {pid1_str}: {dump:?}"));
+    let second = dump
+        .incidents
+        .iter()
+        .find(|i| i.crashed_pid == pid2_str)
+        .unwrap_or_else(|| panic!("no incident for crashed pid {pid2_str}: {dump:?}"));
+    // Crash #1 ran unarmed, so its incident must carry no ShadowRing frames;
+    // the auto-arm transition shows up as frames appearing on respawn #2.
     assert!(
-        dump.incidents.len() >= 2,
-        "expected >= 2 incidents from crash_worker, got {}",
-        dump.incidents.len()
+        first.shadow_frames.is_empty(),
+        "crash #1 must not have ShadowRing frames (it ran unarmed): {first:?}"
     );
-    let second = &dump.incidents[dump.incidents.len() - 1];
     assert!(
         !second.shadow_frames.is_empty(),
         "respawn #2 of crash_worker must have auto-armed ShadowRing frames: {second:?}"
@@ -345,30 +378,45 @@ end
     );
 
     // 2. Verify stitched 4-language stacktrace (`Rust with_process -> Erlang -> Elixir -> Gleam`)!
-    let stack_bytes: Bytes = node
+    let (frame_modules, stack_bytes): (Vec<Atom>, Bytes) = node
         .with_process(async |proc| {
-            proc.apply::<i64, Bytes>("dbg2_probe", "capture_4lang_stack", &[])
+            proc.apply::<i64, (Vec<Atom>, Bytes)>("dbg2_probe", "capture_4lang_stack", &[])
                 .await
                 .expect("capture_4lang_stack")
         })
         .await
         .expect("with_process");
+    // The stack frame tuples are innermost first, so the stitched languages
+    // must appear in call order Gleam -> Elixir -> Erlang -> Rust boundary,
+    // and each language's frames must carry its own source filename.
+    let names: Vec<&str> = frame_modules.iter().map(Atom::as_str).collect();
+    let pick = |needle: &str| {
+        names
+            .iter()
+            .position(|m| m.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} frame in stitched stack: {names:?}"))
+    };
+    let gleam_idx = pick("dbg2_gleam_leaf");
+    let ex_idx = pick("Dbg2ExBridge");
+    let erl_idx = pick("dbg2_probe");
+    let boundary_idx = pick("dreamvm_boundary");
+    assert!(
+        gleam_idx < ex_idx && ex_idx < erl_idx && erl_idx < boundary_idx,
+        "stitched stack frame tuples must be ordered innermost-first \
+         (Gleam -> Elixir -> Erlang -> Rust boundary): {names:?}"
+    );
     let stack_text = String::from_utf8_lossy(stack_bytes.as_slice());
     assert!(
         stack_text.contains("src/dbg2_gleam_leaf.gleam"),
-        "missing Gleam 1.19.2 .gleam filename in stitched stack: {stack_text}"
+        "missing Gleam .gleam filename on the Gleam frame: {stack_text}"
     );
     assert!(
         stack_text.contains("dbg2_ex_bridge.ex"),
-        "missing Elixir .ex filename in stitched stack: {stack_text}"
+        "missing Elixir .ex filename on the Elixir frame: {stack_text}"
     );
     assert!(
         stack_text.contains("dbg2_probe.erl"),
-        "missing Erlang .erl filename in stitched stack: {stack_text}"
-    );
-    assert!(
-        stack_text.contains("dreamvm_boundary"),
-        "missing Rust <-> BEAM boundary frame in stitched stack: {stack_text}"
+        "missing Erlang .erl filename on the Erlang frame: {stack_text}"
     );
 
     // 3. Verify per-actor CoW line breakpoints on standard `.beam` + `process`/`tree`/`node` freeze scopes!

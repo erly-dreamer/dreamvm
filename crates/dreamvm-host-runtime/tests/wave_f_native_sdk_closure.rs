@@ -17,8 +17,8 @@
 #![cfg(feature = "beam-std")]
 
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_bif_macro::bif;
@@ -348,10 +348,16 @@ enum QuoteReply {
 #[derive(Debug, Clone, Encode, Decode, Request)]
 #[term(tuple)]
 #[reply(u64)]
-struct DeferSleepRequest {
-    sleep_ms: u64,
+struct ParkedDeferRequest {
     tag: u64,
 }
+
+/// The deferred-reply fixtures signal through these so the test observes the
+/// exact moments: the deferred future has started, and the test releases it.
+/// Each nextest test runs in its own process, so the process-wide statics are
+/// test-local state.
+static DEFER_STARTED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+static DEFER_RELEASE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 #[derive(Debug, Clone, Encode, Decode, Request)]
 #[reply(u64)]
@@ -364,7 +370,7 @@ struct QuotesService {
 }
 
 impl TypedGenServer for QuotesService {
-    type Calls = async_calls![QuoteRequest, DeferSleepRequest, ReadCallCount];
+    type Calls = async_calls![QuoteRequest, ParkedDeferRequest, ReadCallCount];
     type Cast = dreamvm_host_runtime::NoMessage;
     type Info = dreamvm_host_runtime::NoMessage;
 }
@@ -395,14 +401,15 @@ impl AsyncHandleCall<QuoteRequest> for QuotesService {
     }
 }
 
-impl AsyncHandleCall<DeferSleepRequest> for QuotesService {
+impl AsyncHandleCall<ParkedDeferRequest> for QuotesService {
     async fn handle_call(
         &mut self,
-        req: DeferSleepRequest,
+        req: ParkedDeferRequest,
         _cx: &mut SerializedServiceContext<'_>,
     ) -> TypedCallReply<u64, Self> {
         TypedCallReply::defer(async move {
-            tokio::time::sleep(Duration::from_millis(req.sleep_ms)).await;
+            DEFER_STARTED.notify_one();
+            DEFER_RELEASE.notified().await;
             req.tag + 1_000
         })
     }
@@ -787,39 +794,36 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
         assert!(matches!(r1, QuoteReply::Ok { .. }));
         assert!(matches!(r2, QuoteReply::Ok { .. }));
 
-        // Now start a 120ms deferred reply AND immediately send `ReadCallCount`:
-        // `ReadCallCount` must complete while `DeferSleepRequest` is still sleeping!
+        // Now start a deferred reply whose future parks until the test
+        // releases it, and issue `ReadCallCount` while it is parked:
+        // completing the read there proves `TypedCallReply::defer` released
+        // `&mut self` immediately, with no timing window to miss.
         let svc_defer = svc.clone();
-        let defer_task = tokio::spawn(async move {
-            svc_defer
-                .call(
-                    DeferSleepRequest {
-                        sleep_ms: 120,
-                        tag: 7,
-                    },
-                    timeout,
-                )
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let t0 = Instant::now();
+        let defer_task =
+            tokio::spawn(
+                async move { svc_defer.call(ParkedDeferRequest { tag: 7 }, timeout).await },
+            );
+        tokio::time::timeout(timeout, DEFER_STARTED.notified())
+            .await
+            .expect("the deferred reply future starts");
         let count_now = svc
             .call(ReadCallCount, timeout)
             .await
             .map_err(|e| e.to_string())?;
-        assert_eq!(count_now, 2);
-        assert!(
-            t0.elapsed() < Duration::from_millis(90),
-            "TypedCallReply::defer must release &mut self immediately so subsequent calls do not wait"
+        assert_eq!(
+            count_now, 2,
+            "the parked deferred reply must not block a subsequent call"
         );
+        DEFER_RELEASE.notify_one();
         let defer_out = defer_task
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
         assert_eq!(defer_out, 1_007);
 
-        // B. `spawn_monitored` (`BirthMonitorReceipt`): 100 sub-microsecond immediate-exit children
-        //    with `0` `noproc` race, plus dropping receipt demonitors without killing a live child!
+        // B. `spawn_monitored` (`BirthMonitorReceipt`): 100 immediate-exit children
+        //    each observed with its exact exit reason (`0` `noproc` race), plus
+        //    dropping a receipt demonitors without killing a live child!
         for _ in 0..100 {
             let (_child, receipt) = node
                 .spawn_monitored(ProcessSpec::async_task(|mut ctx| async move {
@@ -888,14 +892,16 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             .map_err(|e| e.to_string())?;
         assert_eq!(
             atoms_before, atoms_after,
-            "#[bif(typed)] enum decoding must not intern new atoms"
+            "#[bif(typed)] enum decoding must leave the atom count unchanged (no net interning)"
         );
 
+        // The dirty CPU digest is specified independently of the worker's own
+        // accumulation loop: for the fixed payload `[10, 20, 30, 40, 50]`,
+        // `acc = acc*131 + byte` over `u64` (wrapping) equals `2_990_481_150`.
+        // Computing it here again from the worker's formula would validate
+        // nothing, so the value is pinned literally.
         let payload = Bytes::from(vec![10_u8, 20, 30, 40, 50]);
-        let expected_cpu = payload
-            .as_slice()
-            .iter()
-            .fold(0_u64, |acc, &b| acc.wrapping_mul(131).wrapping_add(u64::from(b)));
+        let expected_cpu: u64 = 2_990_481_150;
         let (got_cpu, got_io): (u64, u64) = node
             .eval_mfa(&mfa!("f1_probe", "call_dirty_bifs", 1), (payload,), timeout)
             .await
