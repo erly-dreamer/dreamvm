@@ -2290,7 +2290,7 @@ fn suite_31_ssh_kexinit_and_suite_32_string_differential_oracle() {
         int(14)
     );
 
-    // 32. `string_differential` (49 Unicode cases)
+    // 32. `string_differential`
     let ints = |cps: &[i64]| list(cps.iter().map(|&c| int(c)).collect());
     let bin = |s: &str| Term::Binary(s.as_bytes().to_vec());
     let bin_b = |b: &[u8]| Term::Binary(b.to_vec());

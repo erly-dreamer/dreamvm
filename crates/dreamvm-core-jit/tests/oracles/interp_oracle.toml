@@ -196,18 +196,17 @@ expected_exception = "error"
 expected_reason = "1"
 
 # ---------------------------------------------------------------------------
-# jump_test fixture: branch/1 (v0.4 A1a -- jump opcode)
+# jump_test fixture: branch/1 (guarded clause selection)
 #
-# The `jump_test:branch/1` function exercises the unconditional-jump opcode:
+# `jump_test:branch/1` selects between two return paths through a guarded
+# function clause (is_lt test with a fail label):
 #   branch(N) when N > 0 -> yes;
 #   branch(_) -> no.
 #
-# Verified against OTP 28.3:
+# Verified against pinned OTP 29.1.2:
 #   1> jump_test:branch(1).   -> yes
 #   2> jump_test:branch(-1).  -> no
 #   3> jump_test:branch(0).   -> no
-#
-# OTP source: erts/emulator/beam/emu/instrs.tab -- jump(Lbl) opcode.
 # ---------------------------------------------------------------------------
 
 [[entries]]
