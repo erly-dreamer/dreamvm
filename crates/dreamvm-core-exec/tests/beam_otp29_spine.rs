@@ -35,7 +35,7 @@ fn unwrap_ok_word(res: Option<BeamExecResult>) -> (dreamvm_core_actor::Actor, Ra
 }
 
 #[test]
-fn real_committed_beam_fixtures_arith_fib_cons_select_arity_guards_and_compare() {
+fn real_committed_beam_fixtures_arith_fib_select_arity_guards_and_compare() {
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
 
@@ -249,7 +249,12 @@ fn real_committed_beam_fixtures_arith_fib_cons_select_arity_guards_and_compare()
     ));
     assert_eq!(arity_empty, RawWord::atom(atoms.intern("other")));
 
-    // 5. `compare.beam` (`max_numeric_first`, `min_numeric_first`, relational & exact equality)
+    // 5. `compare.beam` (runtime min/max identity in both argument orders;
+    // relational equality). The `/0` `*_numeric_first` probes fold to
+    // constants in the committed `.beam`, so the numeric identity is pinned
+    // through the `/2` exports with runtime arguments: the smaller value in
+    // each argument order, then the float-first numeric tie through the
+    // fixture's opaque-argument wrappers.
     let (_, max_num) = unwrap_ok_word(execute_beam_mfa(
         &server,
         &atoms,
@@ -271,6 +276,68 @@ fn real_committed_beam_fixtures_arith_fib_cons_select_arity_guards_and_compare()
         64,
     ));
     assert_eq!(min_num, RawWord::atom(ATOM_TRUE));
+
+    // `min_first(A, B)` reports whether `erlang:min(A, B)` returns A; OTP
+    // returns the second argument whenever it compares strictly smaller, so
+    // the second-order calls disagree in both directions.
+    let (_, min_first_order) = unwrap_ok_word(execute_beam_mfa(
+        &server,
+        &atoms,
+        "compare",
+        "min_first",
+        &[RawWord::small(1), RawWord::small(2)],
+        32,
+        64,
+    ));
+    assert_eq!(min_first_order, RawWord::atom(ATOM_TRUE));
+
+    let (_, min_second_order) = unwrap_ok_word(execute_beam_mfa(
+        &server,
+        &atoms,
+        "compare",
+        "min_first",
+        &[RawWord::small(2), RawWord::small(1)],
+        32,
+        64,
+    ));
+    assert_eq!(min_second_order, RawWord::atom(ATOM_FALSE));
+
+    let (_, max_first_order) = unwrap_ok_word(execute_beam_mfa(
+        &server,
+        &atoms,
+        "compare",
+        "max_first",
+        &[RawWord::small(1), RawWord::small(2)],
+        32,
+        64,
+    ));
+    assert_eq!(max_first_order, RawWord::atom(ATOM_FALSE));
+
+    let (_, max_second_order) = unwrap_ok_word(execute_beam_mfa(
+        &server,
+        &atoms,
+        "compare",
+        "max_first",
+        &[RawWord::small(2), RawWord::small(1)],
+        32,
+        64,
+    ));
+    assert_eq!(max_second_order, RawWord::atom(ATOM_TRUE));
+
+    // Float-first numeric tie (min(1.0, 1) =:= 1.0 and max(1.0, 1) =:= 1.0):
+    // both true on the pinned OTP.
+    for tie_fn in ["min_float_tie_first", "max_float_tie_first"] {
+        let (_, v) = unwrap_ok_word(execute_beam_mfa(
+            &server,
+            &atoms,
+            "compare",
+            tie_fn,
+            &[],
+            32,
+            64,
+        ));
+        assert_eq!(v, RawWord::atom(ATOM_TRUE), "{tie_fn} must return true");
+    }
 
     let (_, atom_lt) = unwrap_ok_word(execute_beam_mfa(
         &server,

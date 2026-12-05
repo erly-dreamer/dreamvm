@@ -29,8 +29,15 @@
     capture_numeric_equal/0,
     capture_numeric_exact/0,
     capture_unequal/0,
-    capture_distinct_identity/0
+    capture_distinct_identity/0,
+    min_float_tie_first/0,
+    max_float_tie_first/0
 ]).
+
+%% Keeps the numeric-tie arguments opaque so erlc cannot fold the probes the
+%% way it folds `erlang:min(1, 1.0) =:= 1` inside max_numeric_first/0.
+-compile({no_inline, [id/1]}).
+id(X) -> X.
 eq(A, B) -> A == B.
 neq(A, B) -> A /= B.
 lt(A, B) -> A < B.
@@ -78,6 +85,14 @@ min_nested_hybrid_first() ->
 %% The first argument survives both arithmetic ties and exact identity checks.
 min_first(A, B) -> erlang:min(A, B) =:= A.
 max_first(A, B) -> erlang:max(A, B) =:= A.
+
+%% Runtime numeric-tie probes (float-first order) through the /2 exports.
+%% min/max return the first argument on a numeric tie, so both report true.
+%% Pinned OTP 29.1.2: true for each. The core-exec spine drives these because
+%% a boxed float cannot be passed as an MFA argument there.
+min_float_tie_first() -> min_first(id(1.0), id(1)).
+max_float_tie_first() -> max_first(id(1.0), id(1)).
+
 cmp_equal(A, B) -> erts_internal:cmp_term(A, B) =:= 0.
 cmp_less(A, B) -> erts_internal:cmp_term(A, B) < 0.
 

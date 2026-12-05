@@ -23,7 +23,7 @@
 %%   - encode/2 results are flattened via iolist_to_binary/1 for byte-exact
 %%     oracle comparison.
 %%
-%% All expected values verified against OTP 29.0.1.
+%% All expected values verified against the pinned OTP (29.1.2).
 %%
 %% OTP source: lib/stdlib/src/json.erl
 %%   encode/2, encode_value/2, do_encode/2, encode_key_value_list/2,
@@ -133,28 +133,37 @@ dec3_string_custom() ->
     {Result, _, _} = json:decode(<<"\"hello\"">>, ok, Decoders),
     Result.
 
-%% Custom array decoder: array_push/2 prepends, array_finish/2 reverses.
-%% OTP 29.0.1: [1,2,3]
+%% Custom array decoder: array_push/2 tags each pushed value and
+%% array_finish/2 unwraps those tags and tags the finished array, so omitting
+%% either callback no longer reproduces the default decode result. The
+%% fixture matches the finish tag and returns the payload.
+%% OTP 29.1.2: [1,2,3]
 dec3_array_custom() ->
-    PushFun = fun(V, Acc) -> [V | Acc] end,
-    FinFun = fun(Acc, OldAcc) -> {lists:reverse(Acc), OldAcc} end,
+    PushFun = fun(V, Acc) -> [{array, V} | Acc] end,
+    FinFun = fun(Acc, OldAcc) ->
+                     {{array, [V || {array, V} <- lists:reverse(Acc)]}, OldAcc}
+             end,
     Decoders = #{array_push => PushFun, array_finish => FinFun},
-    {Result, _, _} = json:decode(<<"[1,2,3]">>, [], Decoders),
-    Result.
+    {{array, Payload}, _, _} = json:decode(<<"[1,2,3]">>, [], Decoders),
+    Payload.
 
-%% Nested object: both proplist-object and array callbacks active.
-%% OTP 29.0.1: [{<<"k">>,[1,2]}]
+%% Nested object: both proplist-object and array callbacks active, the array
+%% callbacks tagged as in dec3_array_custom so omitting either changes the
+%% shape the object decoder receives.
+%% OTP 29.1.2: [{<<"k">>,[1,2]}]
 dec3_nested() ->
     PushObj = fun(Key, Value, Acc) -> [{Key, Value} | Acc] end,
     FinObj = fun(Acc, OldAcc) -> {lists:reverse(Acc), OldAcc} end,
-    PushArr = fun(V, Acc) -> [V | Acc] end,
-    FinArr = fun(Acc, OldAcc) -> {lists:reverse(Acc), OldAcc} end,
+    PushArr = fun(V, Acc) -> [{array, V} | Acc] end,
+    FinArr = fun(Acc, OldAcc) ->
+                     {{array, [V || {array, V} <- lists:reverse(Acc)]}, OldAcc}
+             end,
     Decoders = #{
         object_push => PushObj, object_finish => FinObj,
         array_push => PushArr, array_finish => FinArr
     },
-    {Result, _, _} = json:decode(<<"{\"k\":[1,2]}">>, [], Decoders),
-    Result.
+    {[{Key, {array, Arr}}], _, _} = json:decode(<<"{\"k\":[1,2]}">>, [], Decoders),
+    [{Key, Arr}].
 
 %% decode/3 returns {Value, Acc, Rest} where Rest is the unconsumed tail.
 %% Use a value followed by trailing whitespace so Rest is non-empty but
