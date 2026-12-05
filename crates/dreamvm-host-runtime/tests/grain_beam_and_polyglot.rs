@@ -722,7 +722,8 @@ handle_call({apply_fun, Input}, _From, #{mul := M, token := Tok, creator := C}) 
 
     let driver_erl = r#"
 -module(journal_and_snap_driver).
--export([phase1_live/0, phase2_after_crash_and_passivate/0, phase3_corrupt_check/0]).
+-export([phase1_live/0, phase2_after_crash_and_passivate/0, phase3_corrupt_check/0,
+         phase4_after_repair/0]).
 
 phase1_live() ->
     persistent_term:put(ledger_peer_calls, 0),
@@ -749,7 +750,7 @@ phase1_live() ->
         {deposit_with_effects, 25},
         #{request_id => 999222}
     ),
-    1 = persistent_term:get(wallet_ext_effects) - 1, %% 2 total live effects so far
+    %% One live effect per deposit so far.
     2 = persistent_term:get(wallet_ext_effects),
     2 = persistent_term:get(ledger_peer_calls),
 
@@ -789,10 +790,18 @@ phase2_after_crash_and_passivate() ->
     ok.
 
 phase3_corrupt_check() ->
-    {error, {corrupt_snapshot, _Reason}} =
-        dreamvm_grain:call({snap_fast_grain, <<"corrupt-1">>}, read_val),
+    Rejected = {error, {corrupt_snapshot, <<"invalid snapshot magic">>}},
+    Rejected = dreamvm_grain:call({snap_fast_grain, <<"corrupt-1">>}, read_val),
+    %% The rejected key keeps no activation: the next call loads the snapshot again.
+    Rejected = dreamvm_grain:call({snap_fast_grain, <<"corrupt-1">>}, read_val),
     %% VM and healthy grains remain completely operational after corrupt snapshot rejection!
     {4242, <<"fast-lane-raw-words">>} = dreamvm_grain:call({snap_fast_grain, <<"f-1">>}, read_val),
+    ok.
+
+phase4_after_repair() ->
+    %% With the bad record gone, the key activates fresh instead of repeating the rejection.
+    ok = dreamvm_grain:call({snap_fast_grain, <<"corrupt-1">>}, {put_tag, 7}),
+    {7, <<"fast-lane-raw-words">>} = dreamvm_grain:call({snap_fast_grain, <<"corrupt-1">>}, read_val),
     ok.
 "#;
 
@@ -864,6 +873,9 @@ phase3_corrupt_check() ->
         .unwrap();
 
     assert_eval_ok(&mut vm, "journal_and_snap_driver", "phase3_corrupt_check");
+
+    assert!(store.purge_grain(&corrupt_key).expect("purge"));
+    assert_eval_ok(&mut vm, "journal_and_snap_driver", "phase4_after_repair");
 }
 
 // ============================================================================
@@ -1051,10 +1063,11 @@ wake_strict_v2() ->
 arm_reminders() ->
     ok = dreamvm_grain:register_type(beam_alarm_grain, #{durability => snapshot}),
     BaseDue = erlang:system_time(millisecond) + 600000,
-    {_OnceId, RepId} = dreamvm_grain:call(
+    {OnceId, RepId} = dreamvm_grain:call(
         {beam_alarm_grain, <<"r1">>},
         {arm, BaseDue, BaseDue + 100, 1000000}
     ),
+    true = OnceId =/= RepId,
     persistent_term:put(saved_rep_id, RepId),
     ok.
 
@@ -1076,17 +1089,36 @@ run_storm(Count) ->
         max_concurrent_activations => 64,
         idle_timeout => 1
     }),
-    storm_loop(1, Count).
+    %% Overlapping callers, each activating every `Callers`-th key.
+    Callers = 8,
+    Parent = self(),
+    Pids = [
+        spawn_link(fun() ->
+            storm_loop(First, Count, Callers),
+            Parent ! {storm_done, self()}
+        end)
+     || First <- lists:seq(1, Callers)
+    ],
+    [
+        receive
+            {storm_done, Pid} -> ok
+        after 60000 -> error({storm_caller_stuck, Pid})
+        end
+     || Pid <- Pids
+    ],
+    ok.
 
-storm_loop(I, Count) when I > Count ->
+storm_loop(I, Count, _Step) when I > Count ->
     ok;
-storm_loop(I, Count) ->
+storm_loop(I, Count, Step) ->
     Key = {storm_counter_grain, I},
     V = I * 3,
     V = dreamvm_grain:call(Key, {set_val, V}),
-    storm_loop(I + 1, Count).
+    storm_loop(I + Step, Count, Step).
 
 verify_storm_after_sweep() ->
+    %% Every storm grain passivated, not only the sampled ones read below.
+    #{active_grains := 0} = dreamvm_grain:info(storm_counter_grain),
     3 = dreamvm_grain:call({storm_counter_grain, 1}, get_val),
     1575 = dreamvm_grain:call({storm_counter_grain, 525}, get_val),
     3150 = dreamvm_grain:call({storm_counter_grain, 1050}, get_val),
@@ -1168,7 +1200,8 @@ verify_storm_after_sweep() ->
         .unwrap()
         .as_millis() as u64;
     assert_eq!(host.tick_due_reminders(now_epoch + 700_000), 2);
-    std::thread::sleep(Duration::from_millis(30));
+    // The tick queued both reminders on the grain ahead of the `hits` call below, and a
+    // grain takes its mail in order, so the call sees both callbacks.
     assert_eval_ok(
         &mut vm,
         "upcast_rem_storm_driver",
@@ -1181,7 +1214,8 @@ verify_storm_after_sweep() ->
         "verify_reminders_stopped",
     );
 
-    // 3. `1,050`-grain activation + idle-eviction storm under `max_concurrent_activations => 64`:
+    // 3. `1,050`-grain activation storm from overlapping callers under
+    //    `max_concurrent_activations => 64`, then an idle sweep of every storm grain:
     let act_before = host.info().total_activations;
     let pass_before = host.info().total_passivations;
     match vm
@@ -1307,6 +1341,30 @@ mod polyglot_cluster_suite {
         }
     }
 
+    /// Asserts that each member's ring holds every member at its current incarnation.
+    fn assert_full_ring(vms: &[&NamedVm]) {
+        let mut expected: Vec<_> = vms
+            .iter()
+            .map(|m| (m.name().as_str().to_owned(), m.creation()))
+            .collect();
+        expected.sort();
+        for m in vms {
+            let ring = m
+                .node()
+                .grain_host()
+                .cluster_coordinator()
+                .unwrap()
+                .current_ring();
+            let mut members: Vec<_> = ring
+                .members()
+                .iter()
+                .map(|member| (member.node.as_str().to_owned(), member.creation))
+                .collect();
+            members.sort();
+            assert_eq!(members, expected, "ring members on {}", m.name().as_str());
+        }
+    }
+
     fn build_polyglot_vm_config(
         otp: &OtpInstallation,
         elx: &ElixirInstallation,
@@ -1348,6 +1406,8 @@ handle_call({write_blob, Delta, Bytes}, _From, #{total := T, writes := W} = S) -
     S1 = S#{total := T + Delta, blob := Blob, writes := W + 1},
     {reply, {ok, T + Delta, byte_size(Blob), W + 1, node()}, S1};
 handle_call(inspect_on_node, _From, #{total := T, blob := B, writes := W} = S) ->
+    %% The blob arrives byte for byte, not only at its length.
+    B = binary:copy(<<16#AB>>, byte_size(B)),
     {reply, {ok, T, byte_size(B), W, node()}, S}.
 "#;
 
@@ -1540,6 +1600,7 @@ end
         for m in [&vm1, &vm2, &vm3] {
             let _ = m.node().grain_host().refresh_connected_ring_members().await;
         }
+        assert_full_ring(&[&vm1, &vm2, &vm3]);
 
         // Verify `Availability` without `merge/3` rejects registration cleanly!
         let ok_merge_chk: Atom = vm1
@@ -1657,7 +1718,7 @@ end
         );
 
         // Calling from `vm3` hits `vm1`'s `GrainMoved` forwarder hint -> redirects to `vm2`!
-        let (_, t2, sz2, w2, host2): (Atom, i64, i64, i64, Atom) = vm3
+        let (ok_tag2, t2, sz2, w2, host2): (Atom, i64, i64, i64, Atom) = vm3
             .node()
             .grain_host()
             .call_dynamic_grain::<String, _, _>(
@@ -1668,8 +1729,8 @@ end
             .await
             .expect("inspect after live BEAM grain teleportation");
         assert_eq!(
-            (t2, sz2, w2, host2.as_str()),
-            (35, 72 * 1024, 1, n2.as_str())
+            (ok_tag2.as_str(), t2, sz2, w2, host2.as_str()),
+            ("ok", 35, 72 * 1024, 1, n2.as_str())
         );
 
         // Retrying `dedup_req_id` on migrated `vm2` hits preserved `dedup_entries` (`writes` stays `1`)!
@@ -1942,6 +2003,7 @@ end
         for m in [&vm1, &vm2, &vm3_reborn] {
             let _ = m.node().grain_host().refresh_connected_ring_members().await;
         }
+        assert_full_ring(&[&vm1, &vm2, &vm3_reborn]);
 
         // The ring routes to the restarted incarnation, not just to its node name.
         let reborn_creation = vm3_reborn.creation();

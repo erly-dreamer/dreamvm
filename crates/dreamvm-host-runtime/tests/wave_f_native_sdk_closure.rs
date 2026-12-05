@@ -202,7 +202,7 @@ probe_serialized_seq_trace(VaultPid, ProbeReq) ->
     end),
     1 = erlang:trace(VaultPid, true, [send, {tracer, Tracer}]),
     Reply = gen_server:call(VaultPid, ProbeReq, 3000),
-    _ = erlang:trace(VaultPid, false, [send]),
+    1 = erlang:trace(VaultPid, false, [send]),
     DirectMsg = receive
         {from_sync_cb, SenderPid, TagAtom} -> {SenderPid, TagAtom}
     after 3000 ->
