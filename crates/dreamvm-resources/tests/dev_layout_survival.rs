@@ -85,7 +85,9 @@ fn unchanged_layout_hash_survives_across_dylib_generations_while_changed_hash_qu
         }
     );
 
-    // Verify ColdHandleId ABA slot generation stays independent from dylib_gen!
+    // The retained handle ID still carries its original slot generation:
+    // three dylib generations passed without the slot being retired and
+    // re-issued, so the ID was never aliased.
     assert_eq!(handle_id.generation, initial_slot_gen);
     let _ = table.retire(handle_id.slot_idx, handle_id.generation);
     drop(recovered_g2);

@@ -155,7 +155,7 @@ fn cold_handle_boxing_turn_read_and_keep_guard_defer_finalizer_and_monitors() {
 }
 
 #[test]
-fn panicking_destructor_and_poison_are_contained_without_aborting_drain() {
+fn panicking_destructor_is_contained_without_aborting_drain() {
     let shared_table = SharedColdResourceTable::new();
     let ok_dropped = Arc::new(AtomicBool::new(false));
     let panic_dropped = Arc::new(AtomicBool::new(false));
@@ -243,7 +243,8 @@ fn owner_down_registry_isolates_panics_and_revokes_exited_or_stopped_owners() {
     );
     assert_eq!(late.unwrap_err(), ResourceOwnerError::OwnerExited);
 
-    // VM shutdown rejects fresh owners with `VmStopped`.
+    // An owner capability minted before shutdown is rejected at registration
+    // with `VmStopped` once the VM has stopped.
     let other_owner = registry.owner_for(CorePid::new(505, 1));
     registry.stop_vm();
     let stopped = CoreResource::new_owned(
@@ -257,7 +258,7 @@ fn owner_down_registry_isolates_panics_and_revokes_exited_or_stopped_owners() {
 }
 
 #[test]
-fn legacy_resource_bridges_onto_cold_resource_table_and_type_registry_assigns_ids() {
+fn resource_alias_boxes_onto_cold_resource_table_and_type_registry_assigns_ids() {
     let type_reg = CoreResourceTypeRegistry::new();
     let id_a = type_reg.register_type::<CountedCursor>("Elixir.Test", "Cursor");
     let id_a_again = type_reg.register_type::<CountedCursor>("Elixir.Test", "Cursor");
@@ -268,18 +269,20 @@ fn legacy_resource_bridges_onto_cold_resource_table_and_type_registry_assigns_id
 
     let mut region = RegionOwner::with_capacity(128, 32);
     let mut table = ColdResourceTable::new();
-    let legacy = Resource::new(CountedCursor {
+    // `Resource` is the crate's current short alias for `CoreResource`; this
+    // exercises that alias through the cold-table boxing path directly.
+    let resource = Resource::new(CountedCursor {
         offset: 777,
         dropped_in_caught: Arc::new(AtomicBool::new(false)),
         panic_on_drop: false,
     });
     let ((_id, raw), _overflow) = region
-        .with_heap_mut(|hm| legacy.alloc_boxed_in_heap(hm, &mut table))
+        .with_heap_mut(|hm| resource.alloc_boxed_in_heap(hm, &mut table))
         .expect("valid region");
     region
         .with_turn_read(raw, |read, brand| {
             let decoded = Resource::<CountedCursor>::from_turn_read(read, &table, brand)
-                .expect("legacy Resource recovered from ColdResourceTable");
+                .expect("Resource alias recovered from ColdResourceTable");
             assert_eq!(decoded.with_value(|c| c.offset), Ok(777));
         })
         .expect("valid turn read");
