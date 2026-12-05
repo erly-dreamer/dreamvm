@@ -48,16 +48,20 @@ pub(crate) fn installable_basenames() -> impl Iterator<Item = &'static str> {
 mod tests {
     use super::COMPAT_BASENAMES;
 
+    /// Pins the shared inventory so a change to it is a deliberate edit here.
+    /// This does not exercise the dispatcher; its `unreachable!` arm in
+    /// `dispatch_compat_tool_with_bundle` is the runtime guard for a name
+    /// without a dispatch arm.
     #[test]
-    fn compat_basenames_matches_dispatcher_set() {
+    fn compat_basenames_inventory_is_pinned() {
         let expected: &[&str] = &[
             "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "heart",
             "erl_call", "elixir", "elixirc", "iex", "mix",
         ];
         assert_eq!(
             COMPAT_BASENAMES, expected,
-            "COMPAT_BASENAMES diverged from the dispatch match in lib.rs; \
-             update the basename list and dispatch match together"
+            "COMPAT_BASENAMES changed; add a matching arm to \
+             dispatch_compat_tool_with_bundle in lib.rs and update this list"
         );
     }
 
@@ -458,6 +462,7 @@ mod tests {
 
         let outcome = super::create_regular_entry(&entry, &marker, &source, &digest, true, false);
         assert!(matches!(outcome, super::Outcome::Error(_)));
+        assert_eq!(std::fs::read(&entry).unwrap(), b"dream");
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap(),
             super::owner_record("not-the-entry-digest")
@@ -523,6 +528,26 @@ mod tests {
         assert_eq!(std::fs::read(&entry).unwrap(), b"racing executable");
         assert!(error.contains("recovery directory"), "{error}");
         assert!(error.contains("command-entry"), "{error}");
+        let recovery = kept_recovery_directory(tmp.path());
+        assert_eq!(
+            std::fs::read(recovery.join("command-entry")).unwrap(),
+            b"dream-v1"
+        );
+    }
+
+    /// The single recovery directory a failed rollback kept beside the entry.
+    fn kept_recovery_directory(parent: &std::path::Path) -> std::path::PathBuf {
+        let kept: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".dreamvm-link-recovery-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        kept.into_iter().next().unwrap()
     }
 
     #[test]
@@ -554,6 +579,11 @@ mod tests {
         assert_eq!(std::fs::read(&marker).unwrap(), b"somebody else's marker");
         assert!(error.contains("recovery directory"), "{error}");
         assert!(error.contains("ownership-record"), "{error}");
+        let recovery = kept_recovery_directory(tmp.path());
+        assert_eq!(
+            std::fs::read_to_string(recovery.join("ownership-record")).unwrap(),
+            super::owner_record(&old_digest)
+        );
     }
 
     #[test]
@@ -606,6 +636,17 @@ mod tests {
         ));
         assert!(!entry.exists());
         assert!(!marker.exists());
+
+        // A stale owned entry previews a replacement without performing it.
+        std::fs::write(&entry, b"dream-old").unwrap();
+        let old_record = super::owner_record(&super::digest_file(&entry).unwrap());
+        std::fs::write(&marker, &old_record).unwrap();
+        assert!(matches!(
+            super::create_regular_entry(&entry, &marker, &source, &digest, true, true),
+            super::Outcome::WouldReplace
+        ));
+        assert_eq!(std::fs::read(&entry).unwrap(), b"dream-old");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), old_record);
     }
 
     #[test]
@@ -697,6 +738,10 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(
+            error.to_string().contains("destination appeared"),
+            "both failure causes must be reported: {error}"
+        );
         assert_eq!(std::fs::read(destination).unwrap(), b"not ours");
     }
 }
@@ -1922,7 +1967,12 @@ fn hard_link_or_copy_with(
 ) -> std::io::Result<()> {
     match hard_link(source, destination) {
         Ok(()) => Ok(()),
-        Err(_) => copy_new(source, destination),
+        Err(link_error) => copy_new(source, destination).map_err(|copy_error| {
+            std::io::Error::new(
+                copy_error.kind(),
+                format!("{copy_error} (after hard link failed: {link_error})"),
+            )
+        }),
     }
 }
 
