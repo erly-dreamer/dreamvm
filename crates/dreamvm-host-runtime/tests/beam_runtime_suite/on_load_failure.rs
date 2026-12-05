@@ -1,4 +1,5 @@
-//! An autoloaded module whose `on_load` fails answers its waiting calls once.
+//! An autoloaded module whose `on_load` fails answers `ensure_loaded` with the
+//! refusal and leaves later calls undefined.
 
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use erly_symbols::Atom;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
-fn failed_on_load_answers_ensure_loaded_and_calls_once() {
+fn failed_on_load_answers_ensure_loaded_and_leaves_calls_undef() {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
     let apps = tempfile::tempdir().expect("application directory");
     let ebin = apps.path().join("on_load_refused-0/ebin");
