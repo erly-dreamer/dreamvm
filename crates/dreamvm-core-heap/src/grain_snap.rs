@@ -1099,6 +1099,17 @@ fn parse_and_verify_fast_lane<'a>(
         words.push(RawWord(u64::from_le_bytes(*chunk)));
     }
 
+    // Every atom record needs at least its 4-byte id plus 2-byte name length, and every
+    // refc record its 4-byte length, so reject declared counts whose minimum metadata
+    // extent cannot fit the remaining lane before staging any allocation.
+    // Every atom record needs at least its 4-byte id plus 2-byte name length, and every
+    // refc record its 4-byte length, so reject declared counts whose minimum metadata
+    // extent cannot fit the remaining lane before staging any allocation.
+    if atom_count.saturating_mul(6) > fast_bytes.len() - off {
+        return Err(GrainSnapError::CorruptSnapshot(
+            "atom table extent exceeds lane",
+        ));
+    }
     let mut delta_atoms = Vec::with_capacity(atom_count);
     let mut atom_ids = HashSet::with_capacity(atom_count);
     for _ in 0..atom_count {
@@ -1124,6 +1135,11 @@ fn parse_and_verify_fast_lane<'a>(
         }
     }
 
+    if refc_count.saturating_mul(4) > fast_bytes.len() - off {
+        return Err(GrainSnapError::CorruptSnapshot(
+            "refc table extent exceeds lane",
+        ));
+    }
     let mut refc_bins = Vec::with_capacity(refc_count);
     for _ in 0..refc_count {
         let bin_len = read_u32_le(fast_bytes, &mut off, "refc bin len")? as usize;

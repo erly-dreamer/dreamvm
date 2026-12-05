@@ -16,8 +16,8 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::flatmap::{alloc_flatmap_pairs_with_atoms_raw, flatmap_or_hamt_get_in_heap};
 use dreamvm_core_heap::grain_snap::{
     DREAM_GRAIN_SNAP_MAGIC, DREAM_GRAIN_SNAP_VERSION, FLAG_HAS_FAST_LANE, FLAG_HAS_PORTABLE_ETF,
-    GrainSnapError, GrainSnapPackMode, SnapLane, crc32c, inspect_grain_snapshot_v1,
-    pack_grain_snapshot_v1, restore_grain_snapshot_v1,
+    GrainSnapError, GrainSnapPackMode, MAX_DELTA_ATOMS, MAX_REFC_BINS, SnapLane, crc32c,
+    inspect_grain_snapshot_v1, pack_grain_snapshot_v1, restore_grain_snapshot_v1,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw};
 use dreamvm_core_heap::literal_pool::LiteralPool;
@@ -1030,6 +1030,46 @@ fn resilience_verifier_rejects_corrupt_truncated_and_forged_snapshots() {
         &[],
         ceiling,
     ));
+}
+
+#[test]
+fn fast_lane_rejects_declared_metadata_counts_before_staging() {
+    let (atoms, nodes, local_id) = make_vm_ctx();
+    let ceiling = atoms.frozen_len() as u32;
+    let mut target = RegionOwner::with_capacity(64, 0);
+    // The fast lane starts at the outer header (58 bytes), then root + word count.
+    const COUNTS: usize = 58 + 8;
+    let restore = |frame: &[u8], target: &mut RegionOwner| {
+        restore_grain_snapshot_v1(
+            frame,
+            target,
+            hash_a(),
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default(),
+        )
+    };
+
+    // Both declared counts fit the hard caps, but their minimum metadata extent cannot
+    // fit the remaining lane bytes, so verification refuses before staging allocation.
+    let mut frame = build_crafted_fast_lane_frame(RawWord::small(1), &[RawWord::small(7)], &[], &[], ceiling);
+    frame[COUNTS + 4..COUNTS + 8].copy_from_slice(&(MAX_DELTA_ATOMS as u32).to_le_bytes());
+    rewrite_crc(&mut frame);
+    assert_eq!(
+        restore(&frame, &mut target).unwrap_err(),
+        GrainSnapError::CorruptSnapshot("atom table extent exceeds lane")
+    );
+    assert_eq!(target.young_top, 0);
+
+    let mut frame = build_crafted_fast_lane_frame(RawWord::small(1), &[RawWord::small(7)], &[], &[], ceiling);
+    frame[COUNTS + 8..COUNTS + 12].copy_from_slice(&(MAX_REFC_BINS as u32).to_le_bytes());
+    rewrite_crc(&mut frame);
+    assert_eq!(
+        restore(&frame, &mut target).unwrap_err(),
+        GrainSnapError::CorruptSnapshot("refc table extent exceeds lane")
+    );
+    assert_eq!(target.young_top, 0);
 }
 
 #[test]
