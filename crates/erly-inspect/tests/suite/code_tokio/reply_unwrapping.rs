@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use dreamvm_test_support::otp_harness::mock::{atom_term, charlist, proper_list};
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_dist::DistMessage;
@@ -10,6 +12,21 @@ use erly_inspect::code::{CodeError, TermDescription};
 fn build_live(replies: Vec<Term>) -> CodeTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::new(replies);
     CodeTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// Like [`build_live`], but also returns the adapter's sent-envelope log so
+/// tests can assert the outgoing RPC request, not just the decoded reply.
+fn build_recording_live(
+    replies: Vec<Term>,
+) -> (
+    CodeTokioClient<MockAsyncAdapter>,
+    Arc<Mutex<Vec<DistMessage>>>,
+) {
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    (
+        CodeTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info()),
+        sent,
+    )
 }
 
 fn build_failing_live() -> CodeTokioClient<MockAsyncAdapter> {
@@ -345,16 +362,89 @@ async fn load_file_nofile_returns_failed() {
     assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::NoFile));
 }
 
-/// `load_binary` with `{module, Mod}` reply returns `Loaded(Mod)`.
+/// `load_abs` with `{module, Mod}` reply returns `Loaded(Mod)`, and the
+/// outgoing envelope calls the one-argument `code:load_abs/1` with the
+/// filename charlist as its only argument.
+#[tokio::test]
+async fn load_abs_module_returns_loaded() {
+    use erly_inspect::code::tokio::LoadOutcome;
+    let (live, sent) = build_recording_live(vec![module_reply("oracle_eph")]);
+    let result = live.load_abs("/tmp/oracle_eph").await.expect("load_abs");
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_eph")));
+    let messages = sent.lock().unwrap();
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "load_abs"),
+        "load_abs must route to load_abs/1, got {function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[wire_charlist("/tmp/oracle_eph")],
+        "load_abs/1 must carry the filename as its only argument"
+    );
+}
+
+/// `load_abs2` with `{module, Mod}` reply returns `Loaded(Mod)`, and the
+/// outgoing envelope calls the two-argument `code:load_abs/2` with the
+/// filename charlist and the explicit module atom. The canned reply names
+/// a module distinct from the filename's basename so a client that derives
+/// the module from the filename (or the decoder that reports it from the
+/// request instead of the reply) cannot pass.
+#[tokio::test]
+async fn load_abs2_module_returns_loaded() {
+    use erly_inspect::code::tokio::LoadOutcome;
+    let (live, sent) = build_recording_live(vec![module_reply("renamed_module")]);
+    let result = live
+        .load_abs2("/tmp/renamed_file", &Atom::known("renamed_module"))
+        .await
+        .expect("load_abs2");
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("renamed_module")));
+    let messages = sent.lock().unwrap();
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "load_abs"),
+        "load_abs2 must route to load_abs/2, got {function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[
+            wire_charlist("/tmp/renamed_file"),
+            atom_term("renamed_module")
+        ],
+        "load_abs/2 must carry the filename and the explicit module atom"
+    );
+}
+
+/// `load_binary` with `{module, Mod}` reply returns `Loaded(Mod)`, and the
+/// outgoing envelope calls `code:load_binary/3` carrying the module atom,
+/// the record-keeping filename, and the complete byte payload.
 #[tokio::test]
 async fn load_binary_module_returns_loaded() {
     use erly_inspect::code::tokio::LoadOutcome;
-    let live = build_live(vec![module_reply("oracle_lb")]);
+    let (live, sent) = build_recording_live(vec![module_reply("oracle_lb")]);
     let result = live
         .load_binary(&Atom::known("oracle_lb"), "oracle_lb.beam", vec![1, 2, 3])
         .await
         .expect("load_binary");
     assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_lb")));
+    let messages = sent.lock().unwrap();
+    let (module, function, args) = extract_rpc_call(&messages[0]);
+    assert!(matches!(&module, Term::Atom(a) if a.as_str() == "code"));
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "load_binary"),
+        "load_binary must route to load_binary/3, got {function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[
+            atom_term("oracle_lb"),
+            wire_charlist("oracle_lb.beam"),
+            Term::Binary(vec![1, 2, 3]),
+        ],
+        "load_binary/3 must carry the module, filename, and byte payload"
+    );
 }
 
 /// `ensure_loaded` with `{module, Mod}` reply returns `Loaded(Mod)`.
@@ -420,7 +510,7 @@ async fn filename_and_loaded_module_queries_flow_through_drive_loop() {
         Term::Tuple(vec![atom_term("file"), atom_term("preloaded")]),
         atom_term("false"),
     ];
-    let live = build_live(replies);
+    let (live, sent) = build_recording_live(replies);
     assert_eq!(
         live.where_is_file("kernel.app").await.unwrap(),
         Some("/otp/lib/kernel.app".to_owned())
@@ -436,13 +526,62 @@ async fn filename_and_loaded_module_queries_flow_through_drive_loop() {
             .unwrap(),
         None
     );
+    // Each canned reply must have been requested by the matching selector:
+    // where_is_file carries the filename charlist, is_loaded the module atom.
+    let messages = sent.lock().unwrap();
+    let mut calls = messages.iter().map(extract_rpc_call);
+    let (module, function, args) = calls.next().expect("first envelope");
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "where_is_file")
+            && matches!(&module, Term::Atom(a) if a.as_str() == "code"),
+        "first call must be code:where_is_file, got {module:?}:{function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[wire_charlist("kernel.app")],
+        "where_is_file must request kernel.app"
+    );
+    let (module, function, args) = calls.next().expect("second envelope");
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "where_is_file")
+            && matches!(&module, Term::Atom(a) if a.as_str() == "code"),
+        "second call must be code:where_is_file, got {module:?}:{function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[wire_charlist("missing.file")],
+        "where_is_file must request missing.file"
+    );
+    let (module, function, args) = calls.next().expect("third envelope");
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "is_loaded")
+            && matches!(&module, Term::Atom(a) if a.as_str() == "code"),
+        "third call must be code:is_loaded, got {module:?}:{function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[atom_term("erlang")],
+        "is_loaded must request the erlang atom"
+    );
+    let (module, function, args) = calls.next().expect("fourth envelope");
+    assert!(
+        matches!(&function, Term::Atom(a) if a.as_str() == "is_loaded")
+            && matches!(&module, Term::Atom(a) if a.as_str() == "code"),
+        "fourth call must be code:is_loaded, got {module:?}:{function:?}"
+    );
+    assert_eq!(
+        extract_list_elements(&args),
+        &[atom_term("missing_module")],
+        "is_loaded must request the missing_module atom"
+    );
+    assert!(calls.next().is_none(), "exactly four envelopes expected");
 }
 
 #[tokio::test]
 async fn bulk_path_and_cache_variants_accept_otp_ok_replies() {
     use erly_inspect::code::tokio::{PathCache, PathNameOrDir};
 
-    let live = build_live(vec![atom_term("ok"); 8]);
+    let (live, sent) = build_recording_live(vec![atom_term("ok"); 8]);
     let dirs = vec!["/first".to_owned(), "/second".to_owned()];
     live.add_paths(&dirs).await.unwrap();
     live.add_paths_cache(&dirs, PathCache::Cache).await.unwrap();
@@ -461,10 +600,66 @@ async fn bulk_path_and_cache_variants_accept_otp_ok_replies() {
     .await
     .unwrap();
     live.clear_cache().await.unwrap();
+    // Each accepted `ok` must belong to the right operation: every envelope
+    // targets the `code` module; the bulk variants carry the directory list
+    // (plus the cache atom for the /2 forms), del_paths the mixed name/dir
+    // list, clear_cache no arguments.
+    let dir_terms: Vec<Term> = vec![wire_charlist("/first"), wire_charlist("/second")];
+    let expected: Vec<(&str, Vec<Term>)> = vec![
+        ("add_paths", vec![proper_list(dir_terms.clone())]),
+        (
+            "add_paths",
+            vec![proper_list(dir_terms.clone()), atom_term("cache")],
+        ),
+        ("add_pathsa", vec![proper_list(dir_terms.clone())]),
+        (
+            "add_pathsa",
+            vec![proper_list(dir_terms.clone()), atom_term("nocache")],
+        ),
+        ("add_pathsz", vec![proper_list(dir_terms.clone())]),
+        (
+            "add_pathsz",
+            vec![proper_list(dir_terms.clone()), atom_term("cache")],
+        ),
+        (
+            "del_paths",
+            vec![proper_list(vec![
+                atom_term("kernel"),
+                wire_charlist("/tmp/custom"),
+            ])],
+        ),
+        ("clear_cache", vec![]),
+    ];
+    let messages = sent.lock().unwrap();
+    assert_eq!(
+        messages.len(),
+        expected.len(),
+        "one envelope per accepted operation"
+    );
+    for (i, ((module, function, args), (expected_fn, expected_args))) in messages
+        .iter()
+        .map(extract_rpc_call)
+        .zip(expected.iter())
+        .enumerate()
+    {
+        assert!(
+            matches!(&module, Term::Atom(a) if a.as_str() == "code"),
+            "envelope {i} must target the code module, got {module:?}"
+        );
+        assert!(
+            matches!(&function, Term::Atom(a) if a.as_str() == *expected_fn),
+            "envelope {i} must call {expected_fn}, got {function:?}"
+        );
+        assert_eq!(
+            extract_list_elements(&args),
+            expected_args.as_slice(),
+            "envelope {i} ({expected_fn}) argument mismatch"
+        );
+    }
 }
 
 #[tokio::test]
-async fn new_async_methods_surface_codec_errors() {
+async fn filename_and_bulk_path_replies_surface_codec_errors() {
     let live = build_live(vec![atom_term("unexpected")]);
     let err = live
         .where_is_file("kernel.app")
@@ -481,7 +676,7 @@ async fn new_async_methods_surface_codec_errors() {
 }
 
 #[tokio::test]
-async fn new_async_methods_lift_badrpc() {
+async fn clear_cache_lifts_badrpc_call_and_reason() {
     let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     let live = build_live(vec![badrpc]);
     let err = live
@@ -489,8 +684,14 @@ async fn new_async_methods_lift_badrpc() {
         .await
         .expect_err("badrpc must remain typed");
     assert!(
-        matches!(err, CodeTokioClientError::BadRpc { .. }),
-        "expected BadRpc, got {err:?}"
+        matches!(
+            &err,
+            CodeTokioClientError::BadRpc {
+                call: "code:clear_cache/0",
+                reason,
+            } if **reason == atom_term("nodedown")
+        ),
+        "expected BadRpc for code:clear_cache/0 preserving nodedown, got {err:?}"
     );
 }
 
@@ -516,24 +717,26 @@ async fn advanced_inspection_and_atomic_load_flow_through_async_client() {
         Term::Binary(vec![5, 6]),
     ];
     let live = build_live(replies);
-    assert_eq!(
-        live.get_object_code(&Atom::known("sample"))
-            .await
-            .unwrap()
-            .unwrap()
-            .binary,
-        vec![1, 2, 3]
-    );
+    let object = live
+        .get_object_code(&Atom::known("sample"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(object.module, Atom::known("sample"));
+    assert_eq!(object.binary, vec![1, 2, 3]);
+    assert_eq!(object.filename, "sample.beam");
     assert_eq!(
         live.atomic_load(&[AtomicLoadItem::Module(Atom::known("sample"))])
             .await
             .unwrap(),
         AtomicLoadOutcome::Loaded
     );
-    assert!(matches!(
+    assert_eq!(
         live.get_doc(&Atom::known("sample")).await.unwrap(),
-        DocOutcome::Found(_)
-    ));
+        // The decoder unwraps OTP's {ok, Doc} envelope; Found carries the
+        // docs_v1 payload itself.
+        DocOutcome::Found(atom_term("docs_v1_payload"))
+    );
     assert!(matches!(
         live.get_doc_with_sources(&Atom::known("sample"), &[DocSource::DebugInfo])
             .await
