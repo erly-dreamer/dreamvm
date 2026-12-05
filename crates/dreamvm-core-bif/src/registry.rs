@@ -16,7 +16,8 @@ use dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::flatmap::{
-    alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
+    MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_sharing_keys,
+    alloc_flatmap_with_descriptor_raw,
 };
 use dreamvm_core_heap::hamt::{
     alloc_hamt_from_pairs, hamt_head_size, hamt_remove_raw, map_put_raw,
@@ -2776,23 +2777,32 @@ fn is_map_in_heap(heap: &dreamvm_core_heap::HeapMut<'_>, w: RawWord) -> bool {
         .is_some_and(|h| matches!(h.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE))
 }
 
+/// Looks `key` up in `map`. A non-map records `map` as the `badmap` culprit.
+fn lookup_map_key(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    map: RawWord,
+    key: RawWord,
+) -> Result<Option<RawWord>, BifErr> {
+    let lookup = {
+        let read = env.turn_read();
+        map_get_general(&read, Some(env.atoms), map, key, None)
+    };
+    lookup.map_err(|_| {
+        env.bad_culprit = map;
+        BifErr::BadMap
+    })
+}
+
 fn cbif_erlang_is_map_key<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let key = args[0].raw();
     let map = args[1].raw();
-    let lookup = {
-        let read = env.turn_read();
-        map_get_general(&read, Some(env.atoms), map, key, None)
-    };
-    match lookup {
+    match lookup_map_key(env, map, key) {
         Ok(Some(_)) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
         Ok(None) => BifRet::ok(BifVal::atom(ATOM_FALSE)),
-        Err(_) => {
-            env.bad_culprit = map;
-            BifRet::err(BifErr::BadMap)
-        }
+        Err(e) => BifRet::err(e),
     }
 }
 
@@ -2802,20 +2812,13 @@ fn cbif_maps_get_2<'call>(
 ) -> BifRet<'call> {
     let key = args[0].raw();
     let map = args[1].raw();
-    let lookup = {
-        let read = env.turn_read();
-        map_get_general(&read, Some(env.atoms), map, key, None)
-    };
-    match lookup {
+    match lookup_map_key(env, map, key) {
         Ok(Some(val)) => BifRet::ok(BifVal::from_raw_unchecked_call(val)),
         Ok(None) => {
             env.bad_culprit = key;
             BifRet::err(BifErr::BadKey)
         }
-        Err(_) => {
-            env.bad_culprit = map;
-            BifRet::err(BifErr::BadMap)
-        }
+        Err(e) => BifRet::err(e),
     }
 }
 
@@ -2826,17 +2829,10 @@ fn cbif_maps_get_3<'call>(
     let key = args[0].raw();
     let map = args[1].raw();
     let default_val = args[2];
-    let lookup = {
-        let read = env.turn_read();
-        map_get_general(&read, Some(env.atoms), map, key, None)
-    };
-    match lookup {
+    match lookup_map_key(env, map, key) {
         Ok(Some(val)) => BifRet::ok(BifVal::from_raw_unchecked_call(val)),
         Ok(None) => BifRet::ok(default_val),
-        Err(_) => {
-            env.bad_culprit = map;
-            BifRet::err(BifErr::BadMap)
-        }
+        Err(e) => BifRet::err(e),
     }
 }
 
@@ -2846,20 +2842,13 @@ fn cbif_maps_find<'call>(
 ) -> BifRet<'call> {
     let key = args[0].raw();
     let map = args[1].raw();
-    let lookup = {
-        let read = env.turn_read();
-        map_get_general(&read, Some(env.atoms), map, key, None)
-    };
-    match lookup {
+    match lookup_map_key(env, map, key) {
         Ok(Some(val)) => {
             let tup = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_OK), val);
             BifRet::ok(BifVal::from_raw_unchecked_call(tup))
         }
         Ok(None) => BifRet::ok(BifVal::atom(ATOM_ERROR)),
-        Err(_) => {
-            env.bad_culprit = map;
-            BifRet::err(BifErr::BadMap)
-        }
+        Err(e) => BifRet::err(e),
     }
 }
 
@@ -2870,18 +2859,18 @@ fn cbif_maps_put<'call>(
     let key = args[0].raw();
     let val = args[1].raw();
     let map = args[2].raw();
-    if !is_map_in_heap(&env.ctx.heap, map) {
-        env.bad_culprit = map;
-        return BifRet::err(BifErr::BadMap);
-    }
-    // A trie places any key by its hash, so it needs no ordering pass.
-    let is_hamt = env
+    let subtag = env
         .ctx
         .heap
         .object_tail(map, TAG_BOXED)
         .and_then(|t| t.first())
-        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_HAMT_NODE);
-    if is_hamt {
+        .map(|h| h.0 & HDR_SUBTAG_MASK);
+    if !matches!(subtag, Some(HDR_FLATMAP | HDR_HAMT_NODE)) {
+        env.bad_culprit = map;
+        return BifRet::err(BifErr::BadMap);
+    }
+    // A trie places any key by its hash, so it needs no ordering pass.
+    if subtag == Some(HDR_HAMT_NODE) {
         return BifRet::from_heap_result(map_put_raw(
             &mut env.ctx.heap,
             Some(env.atoms),
@@ -3003,7 +2992,10 @@ fn cbif_maps_merge<'call>(
         env.bad_culprit = m2;
         return BifRet::err(BifErr::BadMap);
     }
-    // OTP returns an argument when the result equals it (`maps_merge_2`, `flatmap_merge`).
+    // The same map twice or an empty side returns an argument. For two flatmaps, right keys
+    // that cover the left keys return the right map, and right keys that are a proper subset
+    // of the left keys build a new map sharing the left keys tuple. Result identity is
+    // otherwise unspecified.
     let (n1, n2, both_flat) = {
         let read = env.turn_read();
         let flat = |m: RawWord| {
@@ -3067,7 +3059,7 @@ fn build_map_from_sorted_pairs<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     pairs: &[(RawWord, RawWord)],
 ) -> BifRet<'call> {
-    if pairs.len() <= 32 {
+    if pairs.len() <= MAX_FLATMAP_ARITY {
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
         let flags = compute_flatmap_flags(&keys);
@@ -3572,6 +3564,10 @@ mod adaptive_cost_tests {
         assert_eq!(compute_adaptive_reds(1, 0, 0), 1);
         assert_eq!(compute_adaptive_reds(1, 0, u64::MAX), 1);
         assert_eq!(compute_adaptive_reds(10, 4, 1024), 14);
+        // Nearest-KiB rounding: a weighted charge below half a KiB rounds down, half rounds up.
+        assert_eq!(compute_adaptive_reds(10, 1, 511), 10);
+        assert_eq!(compute_adaptive_reds(10, 1, 512), 11);
+        assert_eq!(compute_adaptive_reds(10, 3, 1535), 14);
         assert_eq!(
             compute_adaptive_reds(10, 4, 4 * 1024 * 1024),
             MAX_ADAPTIVE_BIF_REDS
