@@ -3,6 +3,7 @@
 use core::cmp::Ordering;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_core_heap::bigint::{
     bigint_abs, bigint_add, bigint_add_probe, bigint_band, bigint_bnot, bigint_bor, bigint_bsl,
@@ -114,8 +115,8 @@ fn run_erl(eval: &str) -> String {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erl = otp.executable("erl").expect("erl executable");
-    let out = Command::new(erl)
-        .current_dir(repo_root)
+    let mut cmd = Command::new(erl);
+    cmd.current_dir(repo_root)
         .args([
             "-noshell",
             "-eval",
@@ -124,9 +125,8 @@ fn run_erl(eval: &str) -> String {
             "ERL_CRASH_DUMP",
             "/dev/null",
         ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to invoke erl");
+        .stdin(std::process::Stdio::null());
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(10));
     assert!(
         out.status.success(),
         "erl failed: stdout={} stderr={}",

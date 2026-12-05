@@ -2,7 +2,6 @@
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 use dreamvm_test_toolchain::output_bounded;
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::RwLock;
 use std::time::Duration;
@@ -234,21 +233,21 @@ fn erl_roundtrip_etf(bytes: &[u8], deterministic: bool) -> Vec<u8> {
          Out = term_to_binary(Term, {opts}), \
          io:format(\"~s~n\", [[io_lib:format(\"~2.16.0B\", [B]) || <<B:8>> <= Out]])."
     );
-    let out = Command::new(erl)
-        .args([
-            "-noshell",
-            "-eval",
-            &script,
-            "-s",
-            "init",
-            "stop",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .expect("erl roundtrip failed");
+    let mut cmd = Command::new(erl);
+    cmd.args([
+        "-noshell",
+        "-eval",
+        &script,
+        "-s",
+        "init",
+        "stop",
+        "-env",
+        "ERL_CRASH_DUMP",
+        "/dev/null",
+    ])
+    .stdin(Stdio::null())
+    .current_dir(std::env::temp_dir());
+    let out = output_bounded(&mut cmd, Duration::from_secs(5));
     assert!(
         out.status.success(),
         "erl rejected ETF bytes ({hex_in}): {}",
@@ -263,27 +262,21 @@ fn erl_roundtrip_etf(bytes: &[u8], deterministic: bool) -> Vec<u8> {
 
 fn erl_eval_script(expr: &str) -> String {
     let erl = erl_executable().expect("canonical pinned erl required");
-    let mut child = Command::new(erl)
-        .args([
-            "-noshell",
-            "-eval",
-            expr,
-            "-s",
-            "init",
-            "stop",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn erl");
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"");
-    }
-    let out = child.wait_with_output().expect("wait erl");
+    let mut cmd = Command::new(erl);
+    cmd.args([
+        "-noshell",
+        "-eval",
+        expr,
+        "-s",
+        "init",
+        "stop",
+        "-env",
+        "ERL_CRASH_DUMP",
+        "/dev/null",
+    ])
+    .stdin(Stdio::null())
+    .current_dir(std::env::temp_dir());
+    let out = output_bounded(&mut cmd, Duration::from_secs(5));
     assert!(
         out.status.success(),
         "erl failed: {}",
