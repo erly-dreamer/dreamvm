@@ -3323,7 +3323,7 @@ impl<S: ?Sized + 'static> CallDispatch<S> {
     /// never mistaken for an unhandled request (`bad_call`).
     fn from_reply<R: BeamEncode + 'static>(
         reply: TypedCallReply<R, S>,
-        n: &crate::homes::CoreNodeInner,
+        n: &crate::core_host::homes::CoreNodeInner,
         to: Option<&ReplyTo>,
     ) -> Self {
         let encode = |value: &R| -> Result<PreparedCallReply, CoreEncodeError> {
@@ -3913,7 +3913,7 @@ impl<S> TurnResult<S> {
 }
 
 /// The local pid word a deferred reply to `to` goes to; `None` off-node.
-fn reply_client(inner: &crate::homes::CoreNodeInner, to: &ReplyTo) -> Option<RawWord> {
+fn reply_client(inner: &crate::core_host::homes::CoreNodeInner, to: &ReplyTo) -> Option<RawWord> {
     if to.raw_client.as_pid().is_some() {
         Some(to.raw_client)
     } else {
@@ -5837,7 +5837,7 @@ fn run_serialized_terminate<S: TypedGenServer>(
 
 async fn raise_serialized_stop(
     core_ctx: &CoreAsyncCtx,
-    inner: &crate::homes::CoreNodeInner,
+    inner: &crate::core_host::homes::CoreNodeInner,
     stop_reason: &OwnedTerm,
 ) -> RawWord {
     let det = inner.encode_detached(stop_reason).unwrap_or_else(|_| {
@@ -5848,7 +5848,7 @@ async fn raise_serialized_stop(
 
 async fn query_self_is_sensitive(
     core_ctx: &CoreAsyncCtx,
-    inner: &crate::homes::CoreNodeInner,
+    inner: &crate::core_host::homes::CoreNodeInner,
 ) -> bool {
     #[cfg(not(feature = "beam-core"))]
     {
@@ -5911,7 +5911,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
 ) -> RawWord {
     struct MonitorsState {
         monitors: crate::process_effects::ServiceMonitors,
-        inner: Arc<crate::homes::CoreNodeInner>,
+        inner: Arc<crate::core_host::homes::CoreNodeInner>,
         self_pid: RawWord,
     }
     impl Drop for MonitorsState {
@@ -6639,7 +6639,7 @@ async fn resolve_serialized_action<S: TypedGenServer>(
 }
 
 fn serialized_sys_status(
-    inner: &crate::homes::CoreNodeInner,
+    inner: &crate::core_host::homes::CoreNodeInner,
     self_pid: RawWord,
     parent: Option<RawWord>,
     suspended: bool,

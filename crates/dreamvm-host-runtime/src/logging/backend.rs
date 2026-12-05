@@ -40,7 +40,8 @@ pub struct Backend {
 type HandlerEntry = (String, Arc<dyn crate::logging::handler::LogHandler>);
 
 impl Backend {
-    /// Construct a backend with OTP's default threshold and ring capacity.
+    /// Construct a backend with OTP's default threshold and a ring buffer holding
+    /// `capacity` events, at least one. [`Backend::default`] uses the default capacity.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Backend {
@@ -294,8 +295,9 @@ pub fn set_module_level(module: &str, level: Threshold) {
 ///
 /// Returns `true` iff an event at `level` from `module` would pass the current
 /// VM's effective threshold. This is consulted *before* the message is
-/// rendered, so a below-threshold log costs only the lock-read and the integer
-/// compare, matching OTP's `?DO_LOG` short-circuit (`logger.hrl`), where
+/// rendered: a below-threshold log reads the current VM's filter snapshot and
+/// any per-module override, compares levels, and never renders the message,
+/// matching OTP's `?DO_LOG` short-circuit (`logger.hrl`), where
 /// `allow/2` returning `false` skips the whole `macro_log` call. On a thread
 /// that runs no VM it returns `true` and leaves filtering to the `tracing`
 /// subscriber.

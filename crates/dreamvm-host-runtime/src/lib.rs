@@ -1,10 +1,17 @@
 #![deny(unsafe_code)]
 
-//! Unified DREAM VM assembly, configuration (`config`), structured logging and
-//! CBOR crashdumps (`logging`), pinned `dlopen` hot-reload (`dev_reload`),
-//! sandboxed isolates and `.rodata` boot images (`core_vm`, `isolate`,
-//! `snapshot`), distributed `NamedVm` / `VmCluster` (`embedded_node`), and
-//! Rust actor / `TypedGenServer` / supervision runtime (`sdk`, `core_host`).
+//! The runtime behind the `dreamvm` SDK: it starts a DREAM virtual machine,
+//! runs Rust services as first-class BEAM processes beside Erlang and Elixir
+//! code, and joins Erlang distribution. Applications normally depend on the `dreamvm` crate,
+//! which re-exports the supported surface; this crate serves that facade, the
+//! `dreamvm` command-line tool, and embedders that need its parts directly.
+//!
+//! `Vm` with `VmConfig` is the entry point for a running VM. The modules
+//! cover the rest: Rust processes and supervision (`sdk`, `core_host`),
+//! configuration files (`config`), structured logging and crash dumps
+//! (`logging`), sandboxed isolates and boot images (`core_vm`, `isolate`,
+//! `snapshot`), named distributed nodes (`embedded_node`), and development
+//! hot reload (`dev_reload`).
 
 extern crate self as dreamvm_host_runtime;
 
@@ -123,8 +130,19 @@ pub use config_pins::{
     PINNED_ERTS_VERSION, PINNED_OTP_VERSION, compiled_emulator_type, pinned_erts_version,
     pinned_otp_version,
 };
+#[cfg(feature = "beam-core")]
+pub use core_host::{AttachedVm, CoreSimVm};
 #[cfg(feature = "runtime-base")]
-pub use core_host::*;
+pub use core_host::{
+    CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBootError, CoreBoundaryOutcome, CoreCallFuture,
+    CoreCallReply, CoreCastAction, CoreDeferredReply, CoreFiberCoroutine, CoreFiberCtx,
+    CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec, CoreRecvTimeoutError,
+    CoreRegisterError, CoreScopeError, CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome,
+    CoreSpawnError, CoreThreadCtx, CoreTypedService, CoreVm, CoreVmBuilder, CoreVmConfig,
+    DEFAULT_SLICE_REDUCTIONS, GenCallFrom, NativeActorPool, NativeCompletedRecord,
+    core_host_decode_gen_reply_probe, core_host_encode_gen_call_probe, decode_from_detached,
+    encode_to_detached,
+};
 #[cfg(feature = "beam-core")]
 pub use core_vm::{
     BoundedRunError, CoreJitBackend, ExecOutcome, IsolateBootError, VmIsolate, VmIsolateBuilder,
