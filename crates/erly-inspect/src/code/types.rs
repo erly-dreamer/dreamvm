@@ -100,8 +100,9 @@ pub struct ModuleEntry {
 /// - `loaded` is the loaded state. For file-backed modules the on-disk
 ///   file also matches what was loaded; preloaded and generated-code
 ///   modules report `loaded` without any on-disk comparison.
-/// - `modified` -- the module is loaded but the on-disk file has changed
-///   since it was loaded.
+/// - `modified` is the mismatch state: the loaded code's MD5 differs from
+///   the BEAM file the code path yields (a file changed since it was
+///   loaded, or memory-loaded bytes that differ from the on-disk file).
 /// - `removed` -- the module is loaded but the on-disk file no longer exists.
 ///
 /// Reference: `lib/kernel/src/code.erl:2049`.
@@ -113,8 +114,10 @@ pub enum ModuleStatus {
     /// on-disk file matches what was loaded; preloaded and generated-code
     /// modules report `loaded` without an on-disk comparison.
     Loaded,
-    /// `modified` -- the module is loaded but the on-disk file changed
-    /// since it was loaded.
+    /// `modified` is the mismatch state: the loaded code's MD5 differs
+    /// from the BEAM file the code path yields (a file changed since it
+    /// was loaded, or memory-loaded bytes that differ from the on-disk
+    /// file).
     Modified,
     /// `removed` -- the module is loaded but the on-disk file no longer
     /// exists.

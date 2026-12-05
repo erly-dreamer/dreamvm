@@ -15,7 +15,7 @@
 //! - [`encode_which_call`]: `code:which(Module)` -- find where a module's
 //!   object code lives.
 //! - [`encode_module_status_call`]: `code:module_status(Module)` -- check
-//!   whether a loaded module matches its on-disk file.
+//!   whether a loaded module matches the BEAM file the code path yields.
 //! - [`encode_module_status_list_call`]: `code:module_status(Modules)` --
 //!   check the status of a list of modules in one call.
 //! - [`encode_module_status_all_call`]: `code:module_status()` -- status
@@ -193,7 +193,9 @@ pub fn encode_get_mode_call() -> RpcEnvelope {
 /// Encode `code:where_is_file(Filename)`.
 ///
 /// `filename` is encoded as a charlist. OTP searches the code path and
-/// returns an absolute charlist or `non_existing`.
+/// returns the matching directory entry joined with the filename, or
+/// `non_existing`. The joined path is only as absolute as the code-path
+/// entry it was found under.
 pub fn encode_where_is_file_call(filename: &str) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),

@@ -31,10 +31,11 @@ pub enum CodeTokioClientError {
 
     /// The RPC reply arrived as a `{badrpc, Reason}` envelope.
     ///
-    /// OTP's RPC machinery produces this shape both for remote crashes and
-    /// for caller-side connection failures (`rpc.erl::execute_call/3` lines
-    /// 306-323; the caller-side `rpcify_exception/1` and `rpc_check/1`
-    /// construct `{badrpc, nodedown}` locally). Propagated from
+    /// OTP's RPC machinery produces this shape for two distinct causes:
+    /// a remote crash (`rpc.erl::execute_call/3` wraps the raised exception
+    /// as `{badrpc, {'EXIT', ...}}`) and a caller-side connection failure
+    /// (`rpcify_exception/1` maps `{erpc, noconnection}` and `rpc_check/1`
+    /// maps a nodedown exit to `{badrpc, nodedown}`). Propagated from
     /// `erly_inspect::code::CodeError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
@@ -80,7 +81,9 @@ pub enum CodeTokioClientError {
     #[error("handshake identity has zero creation: {0}")]
     ZeroCreation(#[source] crate::deps::erly_rpc::ZeroCreation),
 
-    /// The async driver task exited unexpectedly while the call was in flight.
+    /// The async driver task ended unexpectedly before this call could
+    /// complete. The request may not even have been admitted to the driver,
+    /// so no peer-side effect can be inferred from this error.
     #[error("async driver task ended unexpectedly during {call}")]
     DriverGone {
         /// The remote call we were waiting for.
@@ -170,19 +173,28 @@ mod tests {
 
         let err = CodeTokioClientError::Adapter(Box::new(MockErr));
         assert!(err.to_string().contains("mock adapter failure"));
+        let source = err
+            .source()
+            .expect("Adapter must expose its nested error as source");
+        assert!(
+            source.downcast_ref::<MockErr>().is_some(),
+            "source chain must retain the concrete nested error, got {source:?}"
+        );
     }
 
     #[test]
     fn from_code_error_lifts_bad_rpc() {
         use erly_symbols::Atom;
+        let reason = Box::new(Term::Atom(Atom::from_utf8(b"nodedown").unwrap()));
         let codec_err = CodeError::BadRpc {
             call: "code:which",
-            reason: Box::new(Term::Atom(Atom::from_utf8(b"nodedown").unwrap())),
+            reason: reason.clone(),
         };
         let live_err: CodeTokioClientError = codec_err.into();
         match live_err {
-            CodeTokioClientError::BadRpc { call, .. } => {
+            CodeTokioClientError::BadRpc { call, reason: got } => {
                 assert_eq!(call, "code:which");
+                assert_eq!(*got, *reason, "BadRpc must retain the reason term");
             }
             other => panic!("expected BadRpc, got {other:?}"),
         }

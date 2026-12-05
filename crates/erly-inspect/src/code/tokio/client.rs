@@ -166,10 +166,17 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Search the code path for an arbitrary filename.
     ///
-    /// Returns an absolute path, or `None` when OTP returns
-    /// `non_existing`.
+    /// Returns the peer's effective code-path entry joined with the
+    /// filename (`filename:append/2` in the code server's
+    /// `where_is_file/3`), or `None` when OTP returns `non_existing`. The
+    /// result carries the entry the peer actually searches, which need not
+    /// match the list given to `set_path`: OTP normalizes list entries and
+    /// can substitute archive paths (`lib/kernel/src/code.erl:1040-1055`),
+    /// and an entry may be relative, so the joined path is only as
+    /// absolute as that entry.
     ///
-    /// Reference: `lib/kernel/src/code.erl` `where_is_file/1`.
+    /// Reference: `lib/kernel/src/code.erl` `where_is_file/1`;
+    /// `lib/kernel/src/code_server.erl` `where_is_file/3`.
     pub async fn where_is_file(
         &self,
         filename: &str,
@@ -468,8 +475,9 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// **Destructive.** Removes a directory from the code path, matched
     /// either by application name atom or by full directory path.
     ///
-    /// Takes ownership so the selected name or directory can move directly
-    /// into the request. Clone the value explicitly when it must be reused.
+    /// Takes ownership so an application-name atom can move directly into
+    /// the request without cloning; a directory string is encoded as a
+    /// charlist. Clone the value explicitly when it must be reused.
     ///
     /// Reference: `lib/kernel/src/code.erl:1209`.
     pub async fn del_path(
@@ -732,7 +740,19 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
         parse_clash_reply(reply).map_err(Into::into)
     }
 
-    /// List loaded modules whose on-disk object code has changed.
+    /// List loaded modules for which the peer's `module_status/1` reports
+    /// `modified`.
+    ///
+    /// OTP reports `modified` when the loaded code's MD5 differs from the
+    /// MD5 of the BEAM file it finds for that module on the code path
+    /// (`module_changed_on_disk/2`, `lib/kernel/src/code.erl:2120-2122`).
+    /// That covers a module whose on-disk file changed since it was loaded,
+    /// and equally a module loaded from memory with bytes that differ from
+    /// the on-disk file even though the file itself never changed. A
+    /// cover-compiled module is reported `modified` whenever a file of that
+    /// name exists on the code path, because it has no on-disk BEAM of its
+    /// own (`lib/kernel/src/code.erl:2097-2102`). This is the peer's status
+    /// classification (`modified_modules/0`), not a verified disk-diff list.
     pub async fn modified_modules(&self) -> Result<Vec<Atom>, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_modified_modules_call()).await?;
         parse_modified_modules_reply(reply).map_err(Into::into)

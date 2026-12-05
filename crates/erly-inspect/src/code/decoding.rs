@@ -544,7 +544,9 @@ pub fn parse_get_mode_reply(mut term: Term) -> Result<CodeMode, CodeError> {
     }
 }
 
-/// Parse `code:where_is_file/1` as an optional absolute path.
+/// Parse `code:where_is_file/1` as an optional path. OTP joins the matching
+/// code-path entry with the filename, so the result is only as absolute as
+/// that entry.
 pub fn parse_where_is_file_reply(mut term: Term) -> Result<Option<String>, CodeError> {
     let call = "code:where_is_file/1";
     reject_badrpc(&mut term, call)?;
