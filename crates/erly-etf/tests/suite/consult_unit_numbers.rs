@@ -399,6 +399,21 @@ fn underscore_trailing_is_not_consumed() {
     );
 }
 
+#[test]
+fn signed_literal_scan_error_reports_at_the_first_digit() {
+    // OTP scans `-` as its own punctuation token, so a malformed signed
+    // literal is an `{illegal,integer}` scan error at the digits' column,
+    // not at the sign (`erl_scan:string("-12abc.", {1,1})` answers `{{1,2},
+    // erl_scan, {illegal,integer}}` on OTP 29.1.2). Our lexer scans the
+    // digits after the sign as its unit and blames the same position.
+    let err = parse_term(b"-12abc.").unwrap_err();
+    assert_eq!((err.line, err.col), (1, 2), "got {err:?}");
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadInteger { .. }),
+        "expected BadInteger, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Arbitrary-precision source integers (beyond i128)
 // OTP integers are arbitrary precision; `erl_scan` calls list_to_integer/1
