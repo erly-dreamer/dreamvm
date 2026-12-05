@@ -2,14 +2,21 @@
 //! Prefix-tree) keyed by DREAM's zero-transcode 64-bit value hash (`dream_map_hash64`), consuming
 //! 5 hash bits per level (`13` CHAMP levels + inline collision nodes).
 //!
-//! Layout (`100%` Cheney-GC, `OverflowScratch`, literal-loader, and JIT `map_size` compatible;
+//! Layout (Cheney-GC, `OverflowScratch`, literal-loader, and JIT `map_size` compatible;
 //! **zero `TAG_CONS` leaf allocations**):
-//! - **Head CHAMP node** (`3 + 2 * data_cnt + node_cnt` words):
-//!   `[champ_header(true, datamap, nodemap), small(size), champ_meta_word(nodemap), k_0, v_0, .., sub_0, ..]`
-//! - **Inner CHAMP node** (`2 + 2 * data_cnt + node_cnt` words):
-//!   `[champ_header(false, datamap, nodemap), champ_meta_word(nodemap), k_0, v_0, .., sub_0, ..]`
+//! - **Head CHAMP node** (`2 + 2 * data_cnt` words when pure data, `3 + 2 * data_cnt + node_cnt`
+//!   when branching):
+//!   `[champ_header(true, datamap, nodemap), small(size), (champ_meta_word(nodemap) when nodemap != 0), k_0, v_0, .., sub_0, ..]`
+//! - **Inner CHAMP node** (`1 + 2 * data_cnt` words when pure data, `2 + 2 * data_cnt + node_cnt`
+//!   when branching):
+//!   `[champ_header(false, datamap, nodemap), (champ_meta_word(nodemap) when nodemap != 0), k_0, v_0, .., sub_0, ..]`
 //! - **Inline Collision node** (`2 + 2 * pair_cnt` words, `shift >= 65`):
 //!   `[champ_collision_header(pair_cnt), champ_collision_meta_word(pair_cnt), k_0, v_0, ..]`
+//!
+//! A canonical key path visits at most `13` bitmap nodes (the root plus 12 child steps) and a
+//! terminal collision node, so `HAMT_MAX_PATH = 14` bounds nodes per path (`13` edges), while
+//! `CHAMP_MAX_BODY_WORDS` bounds the storage of any single bitmap node. The two layout diagrams
+//! above are the canonical shapes this module produces and the only ones its mutators accept.
 //!
 //! Maps of `<= 32` keys stay `FlatMap`; inserting a 33rd distinct key promotes directly to a
 //! 32-way CHAMP trie. Path-copying inserts, updates, and removals copy node bodies through fixed
@@ -119,7 +126,11 @@ pub enum HamtNodeView<'a> {
     },
 }
 
-/// Decodes a CHAMP or inline-collision `HDR_HAMT_NODE` from its boxed slice (`tail[0] == hdr`).
+/// Decodes a CHAMP or inline-collision `HDR_HAMT_NODE` from its boxed slice (`tail[0] == hdr`),
+/// validating only this node's local frame invariants: the header marker, payload span, metadata
+/// kind, disjoint data/node bitmaps, and declared extents against the payload. Head cardinality,
+/// key ordering and uniqueness, child routing coherence, and graph acyclicity are separate
+/// proofs the caller owns.
 #[inline(always)]
 pub fn decode_hamt_node(tail: &[RawWord]) -> Option<HamtNodeView<'_>> {
     let hdr = tail.first()?.0;
@@ -176,7 +187,10 @@ pub fn decode_hamt_node(tail: &[RawWord]) -> Option<HamtNodeView<'_>> {
 
 /// Visits every `(key, val)` pair in `root` in deterministic CHAMP depth-first order
 /// (`inline_kvs` `0..data_cnt`, then `subnodes` `0..node_cnt`), returning `None` if `root` or any
-/// reachable subnode is malformed.
+/// reachable subnode is malformed. `root` may be any locally decodable node, and the visitor runs
+/// as pairs are decoded, so a malformed descendant can deliver a strict prefix before `None`.
+/// Pending siblings wait on a fixed stack that spills onto a heap `Vec`, so its capacity is
+/// independent of trie depth; deep or wide canonical tries can require the spill.
 pub fn for_each_hamt_pair_raw(
     src: &impl RawWordSource,
     root: RawWord,
@@ -295,7 +309,8 @@ const HASH_TAG_CLOSURE: u64 = 0xC105_0000_0000_000B;
 const HASH_TAG_NATIVE_REC: u64 = 0xAECA_0000_0000_000C;
 const HASH_TAG_OTHER: u64 = 0x07AE_0000_0000_000D;
 
-/// 64-bit SplitMix finalizer: full avalanche across all 64 bits in 5 ALU ops.
+/// 64-bit SplitMix finalizer: full avalanche across all 64 bits via three shift/XOR rounds
+/// and two multiplies.
 #[inline(always)]
 pub const fn splitmix64(mut x: u64) -> u64 {
     x ^= x >> 30;
@@ -446,6 +461,8 @@ pub fn binary_key_hash(bytes: &[u8]) -> u64 {
 
 /// Zero-transcode 64-bit value hash for DREAM's 32-way CHAMP `HAMT`. `=:=` terms hash
 /// alike when `funs` is the VM's fun table, which identifies a loaded fun with its decoded copy.
+/// A nested map whose graph fails mid-traversal (possible only for a corrupt source, never a
+/// canonical producer) hashes the pairs decoded before the failure instead of erroring.
 #[inline]
 pub fn dream_map_hash64(
     src: &impl RawWordSource,
@@ -858,7 +875,7 @@ fn dream_map_hash64_compound(
 // ============================================================================
 
 /// Inline CHAMP lookup of a key by `=:=` in a large map, resolving head inline `(K, V)` pairs
-/// in the same cache line without chasing a `TAG_CONS` leaf pointer.
+/// without chasing a `TAG_CONS` leaf pointer.
 #[inline(always)]
 pub fn hamt_get<'a, 'turn>(
     read: &TurnRead<'a, 'turn>,
@@ -905,7 +922,8 @@ pub fn hamt_get<'a, 'turn>(
         .map(BrandWord::from_raw_unchecked_brand)
 }
 
-/// Exact key equality: identity for two immediates, `=:=` once either is boxed.
+/// Exact key equality: word identity short-circuits immediates, tuples, and conses; anything
+/// else compares by `=:=` once either side is boxed.
 #[inline(always)]
 fn hamt_keys_eq(
     read: &TurnRead<'_, '_>,
@@ -1004,6 +1022,11 @@ pub(crate) fn hamt_keys_eq_in_heap(
 }
 
 /// [`hamt_get_in_heap`] with the key's precomputed [`dream_map_hash64`].
+///
+/// Starts the descent at `node`, which may be any locally decodable CHAMP or collision node
+/// coordinate, not just a trie head; a caller starting from a map word owns the head-marker
+/// check (the branded [`hamt_get`] entry performs it). Route depth beyond the 13-level
+/// shift bound reports [`HeapErr::BadKey`].
 pub fn hamt_get_in_heap_with_hash(
     heap: &HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -1074,7 +1097,11 @@ pub fn hamt_get_in_heap_with_hash(
 /// when `backward`.
 ///
 /// Stores the 5-bit slot index at each of the `<= 13` CHAMP levels plus up to `63` bits for a
-/// level-13 collision bucket index inside a compact `u128` path.
+/// level-13 collision bucket index inside a compact `u128` path. The path encoding is internal
+/// to this crate: only [`Self::settle`] and [`Self::at_path`] produce and consume it, and it is
+/// only meaningful for the same logical trie layout in the same direction. A default (all-zero)
+/// path restarts at the trie's first entry in the walk's direction; [`Self::path`] names the
+/// pair a settled walk stopped on and does not itself check [`Self::is_done`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HamtWalk {
     steps: [u32; HAMT_MAX_PATH + 1],
@@ -1321,6 +1348,10 @@ pub fn alloc_hamt_from_pairs(
 // ============================================================================
 
 /// Path-copying insert of `key => val` into a large map, replacing a `=:=` key.
+///
+/// Assumes `root` is a canonical trie this module produced (child descent bounded to 13 bitmap
+/// levels before a collision node): lookup caps the hash shift, but mutation recurses by child
+/// pointers, so raw callers must supply canonical graphs.
 pub fn hamt_insert_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -1334,6 +1365,11 @@ pub fn hamt_insert_raw(
 }
 
 /// Insert entry allowing explicit `custom_hash` for deterministic collision-bucket testing.
+///
+/// `custom_hash` routes the key's leaf placement and is carried down as the forced leaf hash
+/// for a displaced pair, so the caller owns routing consistency: every later lookup or removal
+/// on such a trie must pass the same hash via [`hamt_get_in_heap_with_hash`], and the trie is
+/// not routable by [`dream_map_hash64`], which is what production maps hash keys with.
 pub fn hamt_insert_with_custom_hash_raw(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
@@ -2123,6 +2159,7 @@ pub struct HamtBulk {
     same_hash: Vec<u32>,
     tasks: Vec<BulkTask>,
     started: bool,
+    finished: bool,
     leaves: u64,
 }
 
@@ -2137,6 +2174,8 @@ impl HamtBulk {
         self.entries.len()
     }
 
+    /// Counts leaf entries assembled so far. Progress tracking only: partitioning a range
+    /// spends work without changing this count, so it is not a work-unit ledger.
     #[must_use]
     pub fn leaves_built(&self) -> u64 {
         self.leaves
@@ -2149,6 +2188,11 @@ impl HamtBulk {
 
     /// Adds `k => v` to the rooted pair vector at `roots[base..]`; a later `=:=` key
     /// replaces the value of an earlier one.
+    ///
+    /// Collection phase only: every `add` in a bulk session must target the same `roots`
+    /// buffer with the same `base`, and the builder is a plain collector until the first
+    /// [`Self::build`]. `roots[base..]` must keep exactly the pairs this builder pushed
+    /// (two words per pair) for dedup indexing and `build` to stay coherent.
     pub fn add(
         &mut self,
         heap: &HeapMut<'_>,
@@ -2191,7 +2235,8 @@ impl HamtBulk {
         Ok(())
     }
 
-    /// The distinct pairs collected, in first-seen order.
+    /// The distinct pairs collected, in first-seen order. Only meaningful during collection:
+    /// [`Self::build`]'s partitioning reorders the entry list, so call this before `build`.
     pub fn pairs<'r>(
         &self,
         roots: &'r [RawWord],
@@ -2204,6 +2249,10 @@ impl HamtBulk {
     }
 
     /// Builds the 32-way CHAMP trie bottom-up in bounded slices of `units` work.
+    ///
+    /// One-shot build phase: run only after collection, with the same `roots`/`base` as the
+    /// `add` calls. `Some(root)` pops the finished root out of `roots`, ending the session;
+    /// a `debug_assert!` guards a second `build`, which would otherwise pop the root again.
     pub fn build(
         &mut self,
         heap: &mut HeapMut<'_>,
@@ -2222,6 +2271,10 @@ impl HamtBulk {
                 end: self.entries.len(),
             });
         }
+        debug_assert!(
+            !self.finished,
+            "build already completed; a second call would pop the root again"
+        );
         let results = base + 2 * self.entries.len();
         let mut spent = 0u64;
         let mut kvs_buf = [RawWord::nil(); 2 * HAMT_FANOUT];
@@ -2437,6 +2490,7 @@ impl HamtBulk {
         }
         self.scratch.clear();
         debug_assert_eq!(roots.len(), results + 1);
+        self.finished = true;
         Ok(roots.pop())
     }
 
@@ -2664,6 +2718,11 @@ pub struct HamtMerge {
 }
 
 impl HamtMerge {
+    /// Starts a structural merge of two CHAMP tries where `b` wins on shared keys.
+    ///
+    /// Trusts `a` and `b` to be trie heads this module produced and `size_a`/`size_b` to be
+    /// their current entry counts: the result's size is seeded from the sum and corrected by
+    /// structural deltas (shared subtrees, deduplicated keys) as the merge walks.
     #[must_use]
     pub fn new(a: RawWord, b: RawWord, size_a: usize, size_b: usize) -> Self {
         Self {
@@ -2697,7 +2756,25 @@ impl HamtMerge {
     }
 
     /// Writes back relocated words in [`Self::words`] order.
+    ///
+    /// The GC contract: collect exactly [`Self::words`] as roots and hand back exactly that
+    /// slice, same length, same order, after one relocation. A short slice panics and extra
+    /// words are ignored, so only the paired call is valid; a `debug_assert!` checks the
+    /// length when the caller's collection is under test.
     pub fn set_words(&mut self, mut words: &[RawWord]) {
+        debug_assert_eq!(
+            words.len(),
+            self.frames
+                .iter()
+                .map(|f| 4 + f.built_kvs.len() + f.built_subs.len())
+                .sum::<usize>()
+                + self.count_stack.len()
+                + self
+                    .collision
+                    .as_ref()
+                    .map_or(0, |c| 2 * (c.la.len() + c.lb.len()) + c.merged.len()),
+            "set_words needs exactly the words() slice back"
+        );
         for f in &mut self.frames {
             let kv_n = f.built_kvs.len();
             let sub_n = f.built_subs.len();
@@ -2728,6 +2805,9 @@ impl HamtMerge {
     }
 
     /// Runs up to `iterations` structural merge work units.
+    ///
+    /// One-shot per merge: [`MergeSlice::Done`] ends the session and the merged root must not
+    /// be produced twice, so stop calling `run` once `Done` is returned.
     pub fn run(
         &mut self,
         heap: &mut HeapMut<'_>,

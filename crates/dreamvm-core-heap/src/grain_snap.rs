@@ -81,6 +81,10 @@ pub struct GrainSnapHeader {
     pub version: u8,
     pub flags: u8,
     pub schema: u32,
+    /// Opaque 32-byte code digest. This crate only compares the bytes; the algorithm is
+    /// the host's choice (the shipped host mixes the module name and schema under SHA-256),
+    /// and both packer and restorer must be given the same digest to agree on fast-lane
+    /// compatibility.
     pub code_blake3_hash: [u8; 32],
     pub frozen_atom_ceiling: u32,
     pub fast_lane_len: u32,
@@ -535,10 +539,13 @@ fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
 /// when given, replaces the region's literal snapshot as the `SPACE_LITERAL` source and
 /// must contain whatever literals the graph references. Under
 /// [`GrainSnapPackMode::DurableDualLane`], the portable `etf_wire` v131 payload is also
-/// emitted. If the reachable graph contains non-fast-lane terms (`HDR_CLOSURE`, `Pid`,
-/// `Port`, `LocalRef`, `ExternalId`, `ColdHandle`, `MatchCtx`, or `NativeRecord`),
-/// packing uses the portable ETF encoder and returns its error if the term cannot be
-/// encoded. A fast lane that exceeds the size or count limits returns
+/// emitted; [`GrainSnapPackMode::TeleportOnly`] emits the ETF payload only when the
+/// graph holds non-fast-lane terms, so a pure-data teleport container carries no ETF
+/// lane. `code_blake3_hash` is an opaque digest this crate stores and compares but
+/// never computes. If the reachable graph contains non-fast-lane terms (`HDR_CLOSURE`,
+/// `Pid`, `Port`, `LocalRef`, `ExternalId`, `ColdHandle`, `MatchCtx`, or
+/// `NativeRecord`), packing uses the portable ETF encoder and returns its error if the
+/// term cannot be encoded. A fast lane that exceeds the size or count limits returns
 /// [`GrainSnapError::HeapInvalid`].
 #[allow(clippy::too_many_arguments)]
 pub fn pack_grain_snapshot_v1(
@@ -637,7 +644,7 @@ pub fn pack_grain_snapshot_v1(
 }
 
 // ============================================================================
-// Verification & `< 50 µs` Restore (`restore_grain_snapshot_v1`)
+// Verification & Restore (`restore_grain_snapshot_v1`)
 // ============================================================================
 
 struct ParsedEnvelope<'a> {
@@ -1757,11 +1764,15 @@ fn materialize_fast_lane(
 /// Fast-lane restore activates when `FLAG_HAS_FAST_LANE` is present and both
 /// `code_blake3_hash` and `frozen_atom_ceiling` match `expected_code_blake3_hash` and
 /// `atoms.frozen_len()`, and the names at all referenced frozen atom IDs agree.
-/// If the fast lane is incompatible, the portable ETF lane can restore into an
-/// empty target heap. Portable restore may collect with only the decoded root.
-/// The fast lane verifies its graph before materializing. Atom interning is
-/// append-only, so atoms interned before a restore error remain in the table.
-/// A fast-lane rekey error can leave unreachable allocations in the target.
+/// Lane *selection* falls back: if the fast lane is incompatible, the portable ETF lane
+/// can restore into an empty target heap. Once a compatible fast lane is selected, its
+/// verification or materialization failure is returned directly without an ETF fallback.
+/// Portable restore may collect with only the decoded root. The fast lane verifies its
+/// graph before materializing, staging and materializing the whole word region —
+/// including objects the root does not reach — with per-lane count caps and every
+/// record's extent bounds-checked before its backing storage is staged. Atom interning
+/// is append-only, so atoms interned before a restore error remain in the table. A
+/// fast-lane rekey error can leave unreachable allocations in the target.
 pub fn restore_grain_snapshot_v1(
     bytes: &[u8],
     target: &mut RegionOwner,

@@ -3,9 +3,12 @@
 
 //! # `dreamvm-core-heap` (Layer 11)
 //!
-//! Generational per-actor memory subsystem and data engines built on Rust `1.100.0`:
-//! - `origin_alloc`: sole audited `unsafe impl Allocator` module (`OriginAlloc<Processes>`,
-//!   `OriginAlloc<Ets>`, `OriginAlloc<Code>`, `OriginAlloc<Binary>`).
+//! Generational per-actor memory subsystem and core term engines. Public modules and the
+//! boundaries they own:
+//! - `origin_alloc`: this crate's sole audited `unsafe impl Allocator` seam
+//!   (`OriginAlloc<Processes>`, `OriginAlloc<Ets>`, `OriginAlloc<Code>`,
+//!   `OriginAlloc<Binary>`), delegating 1:1 to `std::alloc::Global`; the workspace-wide
+//!   allocation-origin provider lives one layer down in `dreamvm-alloc`.
 //! - `region` (`#[forbid(unsafe_code)]`): `RegionOwner`, `TurnRead<'a, 'turn>`, `HeapMut<'a>`,
 //!   `OffHeapBinTable`, `bin_vheap`, `std::mem::DropGuard` transactional young allocation, and
 //!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
@@ -16,12 +19,27 @@
 //! - `portable_hash` (`#[forbid(unsafe_code)]`): `TurnReadHashSource` adapter onto
 //!   `erly-term-hash` (`erlang:phash2/1,2` and `erlang:phash/2`).
 //! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
-//!   4-word `SubBin` with Rust `1.98` `[u8]::subslice_range` zero-`unsafe` windowing.
+//!   4-word `SubBin` with zero-`unsafe` sub-binary windowing.
+//! - `bs_create` (`#[forbid(unsafe_code)]`): multi-segment bit-syntax construction.
 //! - `bs_match` (`#[forbid(unsafe_code)]`): 4-word inline `HDR_MATCH_CTX` (`0` `ColdSlot`s).
+//! - `bigint` (`#[forbid(unsafe_code)]`): normalized inline `HDR_BIG_INT` arithmetic.
+//! - `compare` / `term_cmp` (`#[forbid(unsafe_code)]`): BEAM total and exact term comparison.
+//! - `term_size` / `term_printer` (`#[forbid(unsafe_code)]`): physical word sizing and printing.
+//! - `etf_wire` (`#[forbid(unsafe_code)]`): zero-AST streaming ETF v131 encode/decode.
+//! - `clock` (`#[forbid(unsafe_code)]`): VM monotonic/unique/`now` sequences plus per-isolate
+//!   `ClockEntropyRealm` clock and entropy policy.
+//! - `quota` (`#[forbid(unsafe_code)]`): per-isolate memory quota accounting.
+//! - `cold_resources` (`#[forbid(unsafe_code)]`): cold-handle custody, byte-pin slabs, and
+//!   resource destructors.
 //! - `ets` (`#[forbid(unsafe_code)]`): per-VM `EtsRegistry` identity handle that `dreamvm-ets` re-hosts.
 //! - `ets_full` (`#[forbid(unsafe_code)]`): `128 B` cache-aligned lock-striped `DbTableHash` (`Set`,
 //!   `Bag`, `DuplicateBag`) with inline scalar keys, `64`-stripe `decentralized_counters`, and
 //!   contention-adapting `DbTableCATree` (`OrderedSet`) under `OriginAlloc<Ets>`.
+//! - `match_spec` (`#[forbid(unsafe_code)]`): compiled match specifications and their JIT hook.
+//! - `grain_snap` (`#[forbid(unsafe_code)]`): `DREAM_GRAIN_SNAP_V1` dual-lane grain snapshots.
+//! - `literal_pool` / `literal_release` / `persistent_term` / `app_env`
+//!   (`#[forbid(unsafe_code)]`): the global literal arena, its retirement collector,
+//!   the `persistent_term` table, and the `{App, Key}` fallback table.
 
 #[allow(unsafe_code)]
 pub mod origin_alloc;
@@ -73,6 +91,10 @@ pub mod clock {
     }
 
     /// Enters a deterministic virtual-clock scope at `elapsed_ns` nanoseconds from VM boot.
+    ///
+    /// Entering from no active virtual clock resets the thread's `erlang:now/0` last-value
+    /// marker; nested entries restore elapsed state on drop but keep sharing the outer
+    /// scope's marker until the outermost entry resets it.
     #[inline]
     pub fn enter_virtual_clock_ns(elapsed_ns: u64) -> VirtualClockGuard {
         let prev = VIRTUAL_ELAPSED_NS.with(|c| {
@@ -118,7 +140,9 @@ pub mod clock {
         Coarsened { quantum_ns: i64 },
         /// Fully deterministic simulated clock (`0` host clock reads).
         /// Callers constructing this variant directly should pass a non-negative `step_ns`
-        /// for monotonic progression.
+        /// for monotonic progression. All fields are signed `i64`: `current_ns` advances by
+        /// wrapping `fetch_add` on every [`monotonic_time_ns`], [`system_time_ns`], and
+        /// [`erlang_now_us`] sample taken under the realm.
         DeterministicSim {
             current_ns: Arc<AtomicI64>,
             epoch_offset_ns: i64,
@@ -185,6 +209,9 @@ pub mod clock {
         }
 
         /// Advances the simulated clock by `delta_ns` when in [`ClockRealmMode::DeterministicSim`].
+        ///
+        /// Nonpositive deltas are ignored; positive ones wrap-add onto the shared signed
+        /// `i64` counter, so the sequence lifetime is that of the realm's `Arc` state.
         pub fn advance_sim_ns(&self, delta_ns: i64) {
             if let ClockRealmMode::DeterministicSim { current_ns, .. } = &self.clock
                 && delta_ns > 0
@@ -272,7 +299,14 @@ pub mod clock {
     }
 
     /// Elapsed monotonic nanoseconds since VM boot (`ClockEntropyRealm`, `VIRTUAL_ELAPSED_NS`,
-    /// or [`monotonic_elapsed_duration`] on `RealDriver`).
+    /// or [`monotonic_elapsed_duration`] on `RealDriver`), in that precedence order.
+    ///
+    /// Under an active [`ClockEntropyRealm`] this delegates to [`monotonic_time_ns`], so in
+    /// the `DeterministicSim` mode every observation advances the realm's clock by `step_ns`;
+    /// `Host` and `Coarsened` realms sample the host clock without advancing anything, and
+    /// a `Coarsened` realm quantizes the sample. Cloning a realm shares its `current_ns`,
+    /// entropy, and last-now atomics, so assigning samples to concurrent callers depends on
+    /// driver order, not on per-caller isolation.
     #[inline]
     pub fn elapsed_monotonic_ns() -> u128 {
         if HAS_CLOCK_REALM.with(Cell::get) {
@@ -400,6 +434,10 @@ pub mod clock {
 
     /// The next value of the VM's strictly increasing unique-integer sequence, shared by
     /// every `erlang:unique_integer/0,1` form and the NIF `enif_make_unique_integer`.
+    ///
+    /// Issues `i64` values by wrapping `fetch_add`, so the sequence's lifetime is the
+    /// process's: values are unique among those this VM has issued, never after `i64`
+    /// wraps.
     pub fn next_monotonic_unique() -> i64 {
         NEXT_MONOTONIC_UNIQUE.fetch_add(1, Ordering::SeqCst)
     }

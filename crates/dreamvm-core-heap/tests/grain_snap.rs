@@ -1116,7 +1116,9 @@ fn fast_lane_restore_meets_sub_50us_latency_budget() {
     )
     .unwrap();
 
-    // Warm up once, then measure 1,000 restores into pre-sized actor heaps (`< 50 us`).
+    // Warm up once, then measure 1,000 restores of this one warmed, pre-sized state. The
+    // `50 us` average bound applies under `acceptance_strict_perf`; every other build
+    // checks the `2,000 us` sanity bound instead.
     let mut target = RegionOwner::with_capacity(1024, 0);
     let first = restore_grain_snapshot_v1(
         &snap,
