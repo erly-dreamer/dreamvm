@@ -42,7 +42,7 @@ fn parse_oracle(text: &str) -> Vec<OracleEntry> {
 
 fn hex_to_bytes(hex: &str) -> Vec<u8> {
     assert!(
-        hex.len() % 2 == 0,
+        hex.len().is_multiple_of(2),
         "oracle etf_hex must be whole hex digit pairs, got {hex:?}"
     );
     (0..hex.len())
