@@ -552,9 +552,9 @@ fn lower_builtin(
             // OTP `t_maybe_improper_list(Content, Termination)` =
             // `?list(Content, Termination, ?unknown_qual)`:
             // zero-or-more `Content` elements terminated by `Termination`
-            // exactly (erl_types.erl). The ctx constructor is the raw
-            // fixpoint `mu X. Termination | Cons(Content, X)`; the empty
-            // list is a member only when `Termination` admits it.
+            // exactly (erl_types.erl). The spine is the fixpoint
+            // `mu X. Termination | Cons(Content, X)`; the empty list
+            // joins only through `Termination`.
             ctx.maybe_improper_list(lower_arg(0), lower_arg(1))
         }
         ("nonempty_improper_list", 2) => {

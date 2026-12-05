@@ -646,15 +646,23 @@ impl TypeCtx {
     /// terminator itself is never a member — `maybe_improper_list(atom(),
     /// done)` does not admit `done` — and nil never joins the spine on
     /// its own; it enters only through `term`.
+    ///
+    /// Like OTP's list record, which carries `Termination` in the type
+    /// itself, the nil admission stays carried by the terminator: the
+    /// result unions `term & []` rather than a decided `[]`, so a
+    /// terminator that is an unresolved parameter or alias keeps the
+    /// admission undecided until its body resolves, and parameter
+    /// substitution decides it from the substituted terminator.
     pub fn maybe_improper_list(&self, head: Type, term: Type) -> Type {
-        if head == self.none() || term == self.none() {
+        if crate::ops::is_empty(self, head) || crate::ops::is_empty(self, term) {
             return self.none();
         }
         let spine = self.improper_list(head, term);
-        if crate::ops::is_empty(self, self.intersection_pair(term, self.empty_list())) {
+        let nil_admission = self.intersection_pair(term, self.empty_list());
+        if crate::ops::is_empty(self, nil_admission) {
             spine
         } else {
-            self.union_pair(spine, self.empty_list())
+            self.union_pair(spine, nil_admission)
         }
     }
 
@@ -1205,6 +1213,58 @@ mod tests {
         let proper_atoms = ctx.proper_list(atom);
         assert!(crate::ops::is_subtype(&ctx, maybe_nil_term, proper_atoms));
         assert!(crate::ops::is_subtype(&ctx, proper_atoms, maybe_nil_term));
+    }
+
+    /// A parameterised `maybe_improper_list(atom(), T)` keeps its nil
+    /// admission carried by the terminator instead of baking it in at
+    /// construction: substituting `T` decides the admission from the
+    /// substituted terminator, so `p(done)` equals the direct lowering
+    /// (no `[]`), `p([])` admits `[]`, and `p(integer())` excludes it.
+    #[test]
+    fn parameterised_maybe_improper_list_nil_tracks_the_substituted_terminator() {
+        let ctx = TypeCtx::new();
+        let atom = ctx.atom_any();
+        let done = ctx.atom_lit(Atom::from_utf8(b"done").unwrap());
+        let body = ctx.maybe_improper_list(atom, ctx.param(0));
+
+        let p_done = crate::substitute_params_at_indices(&ctx, body, &[done]);
+        assert_eq!(
+            p_done,
+            ctx.improper_list(atom, done),
+            "p(done) must match the direct lowering and exclude []"
+        );
+
+        let p_nil = crate::substitute_params_at_indices(&ctx, body, &[ctx.empty_list()]);
+        assert_eq!(
+            p_nil,
+            ctx.maybe_improper_list(atom, ctx.empty_list()),
+            "p([]) must admit [] exactly as the direct lowering does"
+        );
+
+        let p_int = crate::substitute_params_at_indices(&ctx, body, &[ctx.integer()]);
+        assert_eq!(
+            p_int,
+            ctx.improper_list(atom, ctx.integer()),
+            "p(integer()) must exclude []"
+        );
+    }
+
+    /// A provably empty head leaves nothing, matching OTP: `{none()}`
+    /// lowers to `none` (`erl_types.erl` `t_tuple/1` collapses a tuple
+    /// with an empty component), and the whole list type is `none`.
+    #[test]
+    fn maybe_improper_list_with_provably_empty_head_is_none() {
+        let ctx = TypeCtx::new();
+        let empty_head = ctx.tuple(vec![ctx.none()]);
+        assert_ne!(empty_head, ctx.none(), "precondition: not canonical none");
+        assert_eq!(
+            ctx.maybe_improper_list(empty_head, ctx.integer()),
+            ctx.none()
+        );
+        assert_eq!(
+            ctx.maybe_improper_list(empty_head, ctx.empty_list()),
+            ctx.none()
+        );
     }
 
     fn reduce_in_place_with_trace(values: &[u32]) -> (Type, Vec<(Type, Type)>, usize, usize) {

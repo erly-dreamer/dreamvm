@@ -32,6 +32,10 @@ use erly_types::{TypeCtx, is_subtype};
 const GEN_SERVER_BEAM: &[u8] =
     include_bytes!("../../../dreamvm-test-support/fixtures/otp/gen_server.beam");
 
+/// Parameterised maybe_improper_list probe compiled with the pinned OTP
+/// (`tests/fixtures/improper_list_spec.erl`, `erlc +debug_info`).
+const IMPROPER_LIST_BEAM: &[u8] = include_bytes!("../fixtures/improper_list_spec.beam");
+
 /// Mutual subtyping = set equality in the lattice.
 fn same(ctx: &TypeCtx, a: erly_types::Type, b: erly_types::Type) -> bool {
     is_subtype(ctx, a, b) && is_subtype(ctx, b, a)
@@ -128,5 +132,67 @@ fn gen_server_specs_lower_from_real_dbgi() {
     assert!(
         !is_subtype(&ctx, ctx.atom_lit(Atom::known("ok")), abcast.ret),
         "`ok` is not the abcast return"
+    );
+}
+
+/// The compiled `-type p(T) :: maybe_improper_list(atom(), T).` keeps its
+/// nil admission carried by the terminator: instantiating `p(done)` must
+/// match the direct lowering (which excludes `[]`), not admit `[]`
+/// because the unsubstituted parameter left the admission undecided.
+/// The `{none()}` head control in the same fixture lowers to `none`
+/// (OTP `erl_types.erl` collapses a tuple with an empty component).
+#[test]
+fn improper_list_spec_lowers_with_substitution_decided_nil() {
+    let parsed = ParsedBeam::parse(IMPROPER_LIST_BEAM)
+        .expect("ParsedBeam::parse on improper_list_spec.beam");
+    let dbgi = parsed
+        .dbgi()
+        .expect("improper_list_spec.beam must have a Dbgi chunk")
+        .expect("Dbgi decode");
+    let abstract_code = match dbgi {
+        DebugInfo::Erlang { abstract_code, .. } => abstract_code,
+        other => panic!("expected DebugInfo::Erlang, got {other:?}"),
+    };
+    let module = parse_forms(abstract_code).expect("parse_forms");
+    let home = ModuleRef::Erlang(module.name.clone());
+    let db = erly_syntax::spec::from_forms(home.clone(), module.forms).expect("from_forms");
+
+    let ctx = TypeCtx::new();
+    lower_spec_db(&ctx, &db);
+
+    let atom_any = ctx.atom_any();
+    let done = ctx.atom_lit(Atom::known("done"));
+    let direct = ctx.maybe_improper_list(atom_any, done);
+
+    let p_ref = erly_symbols::TypeRef::new(home.clone(), Atom::known("p"), 1);
+    let body = ctx
+        .resolve_user_type_body(&p_ref, 1)
+        .expect("p/1 body registered by lower_spec_db");
+    let p_done = erly_types::substitute_params_at_indices(&ctx, body, &[done]);
+    assert_eq!(
+        p_done, direct,
+        "p(done) must equal the direct maybe_improper_list(atom(), done) lowering"
+    );
+    assert!(
+        !is_subtype(&ctx, ctx.empty_list(), p_done),
+        "p(done) must not admit []"
+    );
+
+    // Control: a terminator that admits nil keeps admitting it.
+    let p_nil = erly_types::substitute_params_at_indices(&ctx, body, &[ctx.empty_list()]);
+    assert!(
+        is_subtype(&ctx, ctx.empty_list(), p_nil),
+        "p([]) must admit []"
+    );
+
+    // The `{none()}` head is provably empty, so q() lowers to none.
+    let q_ref = erly_symbols::TypeRef::new(home, Atom::known("q"), 0);
+    let q_body = ctx
+        .resolve_user_type_body(&q_ref, 0)
+        .expect("q/0 body registered by lower_spec_db");
+    assert_eq!(
+        q_body,
+        ctx.none(),
+        "the tuple with the none() component lowers q() to none"
     );
 }
