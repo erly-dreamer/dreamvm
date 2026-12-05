@@ -5,8 +5,9 @@ use erly_symbols::Atom;
 /// Errors surfaced by [`crate::mnesia`].
 #[derive(Debug, thiserror::Error)]
 pub enum MnesiaError {
-    /// Filesystem read failed.
-    #[error("filesystem read of {path:?} failed: {source}")]
+    /// A filesystem read, directory enumeration, or directory-entry
+    /// access failed.
+    #[error("filesystem access to {path:?} failed: {source}")]
     Io {
         path: PathBuf,
         #[source]

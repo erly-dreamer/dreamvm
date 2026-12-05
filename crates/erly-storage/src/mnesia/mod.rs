@@ -32,8 +32,11 @@
 //! If you are coming from Rust and have not worked with mnesia before:
 //! the directory this module reads is the one OTP creates under
 //! `mnesia_dir` (typically `Mnesia.<node>/`). A snapshot of that
-//! directory from a stopped node is enough to recover every on-disk
-//! table and the schema that describes them.
+//! directory from a stopped node is enough to read every table the
+//! module supports -- the schema, each `disc_copies` table (DCD
+//! snapshot plus DCL replay), and each `disc_only_copies` table --
+//! together with the filesystem state of artifacts it does not
+//! interpret, reported by [`DirectoryState`].
 //!
 //! ## Main entry points
 //!

@@ -1,12 +1,12 @@
 //! `<tab>.DCL` parser. Reads the disk_log halt-log internal-format
-//! file, validates the leading `#log_header{log_kind = dcl_log,
-//! log_version = "1.0"}` term, and decodes the per-entry op tuples
-//! per `mnesia_log.erl:1002-1033`.
+//! file, validates the leading `#log_header{}` term (`log_kind =
+//! dcl_log`, `log_version` at least `"1.0"`), and decodes the
+//! per-entry op tuples per `mnesia_log.erl:1002-1033`.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-use crate::mnesia::dcd::validate_log_header;
+use crate::mnesia::dcd::{table_unknown, validate_log_header};
 use crate::mnesia::error::MnesiaError;
 
 /// DCL log version recognised by this parser. Pinned to `mnesia_log.erl:209-216`.
@@ -24,8 +24,9 @@ pub enum DclOp {
         tab: Atom,
         key: Term,
         /// Mnesia ignores this field during replay (matched as `_Val`
-        /// in `mnesia_log.erl:1005-1006`). Captured verbatim for
-        /// forensic analysis of the on-disk byte stream.
+        /// in `mnesia_log.erl:1005-1006`). Retained as the decoded
+        /// term so forensic readers can still inspect what the log
+        /// carried for the deleted key.
         value: Term,
     },
     DeleteObject {
@@ -69,14 +70,17 @@ impl DclOp {
 }
 
 /// Parse a `<tab>.DCL` byte slice. Returns the typed op stream
-/// in on-disk order.
+/// in on-disk order. A zero-entry DCL is a success returning an
+/// empty op list ("no pending replay").
 ///
 /// # Errors
 ///
 /// Returns [`MnesiaError::Dcl`] when the bytes are not a valid
 /// `disk_log` segment, [`MnesiaError::DclBadHeader`] when the
-/// leading `#log_header{}` term is missing or does not declare
-/// `log_kind = dcl_log` and `log_version = "1.0"`, and
+/// leading `#log_header{}` term is missing (zero-entry logs are
+/// exempt) or does not declare `log_kind = dcl_log` and a
+/// `log_version` of at least `"1.0"` -- the textual minimum OTP's
+/// `add_recs/2` accepts (`mnesia_log.erl:1025-1028`) -- and
 /// [`MnesiaError::DclOpShape`] when an entry is not a recognised
 /// op tuple (`{{Tab, Key}, Value, write | delete | ...}`).
 pub fn parse_dcl(bytes: &[u8]) -> Result<Vec<DclOp>, MnesiaError> {
@@ -90,10 +94,10 @@ pub(crate) fn parse_dcl_for(bytes: &[u8], table: &Atom) -> Result<Vec<DclOp>, Mn
     })?;
     let mut entries = segment.entries();
 
-    // Mirror parse_dcd_for: an empty DCL (just the 8-byte file
-    // header) is legitimate; mnesia creates the file at table-load
-    // time and only writes the log_header + ops on the first
-    // dump_log. Treat zero-entry DCLs as "no pending replay".
+    // Mirror parse_dcd_for: a zero-entry DCL (just the 8-byte file
+    // header, no header term or ops) is accepted as "no pending
+    // replay"; the reader then relies on the DCD snapshot alone
+    // until the first dump_log appends the header and ops.
     let Some(header) = entries.next() else {
         return Ok(Vec::new());
     };
@@ -231,8 +235,4 @@ fn decode_update_counter_value(mut term: Term, table: &Atom) -> Result<(Atom, i6
         });
     };
     Ok((record_name, increment))
-}
-
-fn table_unknown() -> Atom {
-    Atom::from_latin1(b"<unknown>").expect("static")
 }

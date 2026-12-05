@@ -1161,8 +1161,13 @@ mod tests {
         }
     }
 
-    /// The former whole-table-scan fold, retained as a behavioral oracle for
-    /// the indexed implementation.
+    /// The former whole-table-scan fold, retained as an
+    /// indexing-consistency witness for the indexed implementation.
+    /// It shares the key comparison and counter conversion with the
+    /// indexed fold, so the property above is a regression net for
+    /// the index, not an independent oracle for replay semantics;
+    /// the unit tests below pin those semantics against explicit
+    /// expectations.
     fn fold_disc_copies_reference(
         table_type: TableType,
         records: &[Term],

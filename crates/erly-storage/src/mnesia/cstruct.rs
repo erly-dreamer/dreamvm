@@ -6,7 +6,9 @@ use erly_symbols::Atom;
 
 use crate::mnesia::error::MnesiaError;
 
-/// Parsed schema. Includes the schema's own row.
+/// Parsed schema: every table row found in the source `schema.DAT`,
+/// including the schema's own `schema` row when the file carries one
+/// (ordinary producer files do; the parser does not require it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     /// Every table row, in `DetsFile::objects` traversal order of the
@@ -45,40 +47,40 @@ pub struct Cstruct {
     pub record_name: Atom,
     pub index: Vec<IndexSpec>,
     /// Table load order. OTP `load_order` (default `0`); a sort key
-    /// used during startup. mnesia.hrl:90, list2cs/2 default at
-    /// mnesia_schema.erl:810.
+    /// used during startup. mnesia.hrl:91, list2cs/2 default at
+    /// mnesia_schema.erl:809.
     pub load_order: i64,
     /// Read/write vs read-only access. OTP `access_mode`
-    /// (default `read_write`). mnesia.hrl:91, list2cs/2 at
-    /// mnesia_schema.erl:811.
+    /// (default `read_write`). mnesia.hrl:92, list2cs/2 at
+    /// mnesia_schema.erl:810.
     pub access_mode: AccessMode,
     /// Majority-write requirement. OTP `majority` (default `false`).
-    /// mnesia.hrl:92, list2cs/2 at mnesia_schema.erl:812.
+    /// mnesia.hrl:93, list2cs/2 at mnesia_schema.erl:811.
     pub majority: bool,
     /// Local-content flag: when `true`, each node holds its own
     /// independent copy. OTP `local_content` (default `false`).
-    /// mnesia.hrl:95, list2cs/2 at mnesia_schema.erl:813.
+    /// mnesia.hrl:96, list2cs/2 at mnesia_schema.erl:805.
     pub local_content: bool,
     /// SNMP ustruct. OTP `snmp` (default `[]`). The shape is either
     /// `[]` or `[{key, Types}]` per `mnesia_snmp_hook:check_ustruct/1`
     /// (mnesia_snmp_hook.erl:38-42); surfaced verbatim as a `Term`
-    /// since it is a ustruct, not a general proplist. mnesia.hrl:94.
+    /// since it is a ustruct, not a general proplist. mnesia.hrl:95.
     pub snmp: Term,
     /// User-defined properties. OTP `user_properties`, a `[Record]`
     /// list of arbitrary tuples sorted by `lists:sort/1`
-    /// (mnesia_schema.erl:863); default `[]`. Surfaced verbatim as a
+    /// (mnesia_schema.erl:875); default `[]`. Surfaced verbatim as a
     /// `Term` because the elements are arbitrary records, not a fixed
-    /// key/value shape. mnesia.hrl:97.
+    /// key/value shape. mnesia.hrl:99.
     pub user_properties: Term,
     /// Fragmentation properties. OTP `frag_properties`, a
     /// `[{Key, Val}]` proplist sorted by `lists:sort/1`
-    /// (mnesia_schema.erl:864); default `[]`. Surfaced verbatim as a
-    /// `Term`. mnesia.hrl:98.
+    /// (mnesia_schema.erl:876); default `[]`. Surfaced verbatim as a
+    /// `Term`. mnesia.hrl:100.
     pub frag_properties: Term,
     /// Backend storage properties (ets/dets options). OTP
     /// `storage_properties`, a `[{Key, Val}]` proplist sorted by
-    /// `lists:sort/1` (mnesia_schema.erl:865); default `[]`. Surfaced
-    /// verbatim as a `Term`. mnesia.hrl:99.
+    /// `lists:sort/1` (mnesia_schema.erl:877); default `[]`. Surfaced
+    /// verbatim as a `Term`. mnesia.hrl:101.
     pub storage_properties: Term,
     pub version: Term,
     /// The cookie identifying this schema generation.
@@ -150,7 +152,7 @@ pub enum TableType {
     OrderedSet,
 }
 
-/// Table access mode. OTP `access_mode` (`mnesia.hrl:91`):
+/// Table access mode. OTP `access_mode` (`mnesia.hrl:92`):
 /// `read_write` (default) or `read_only`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessMode {
@@ -1278,7 +1280,9 @@ mod tests {
         );
     }
 
-    // load_order must be an integer; a bignum is out of supported range.
+    // load_order must be an integer; an atom is a typed shape error.
+    // (Bignums within the supported i64 range are accepted -- see
+    // cstruct_accepts_i64_bigint_load_order below.)
     #[test]
     fn cstruct_rejects_non_integer_load_order() {
         let mut props = minimal_proplist();

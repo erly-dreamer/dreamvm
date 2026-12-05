@@ -1,7 +1,7 @@
 //! `<tab>.DCD` parser. Reads the disk_log halt-log internal-format
-//! file, validates the leading `#log_header{log_kind = dcd_log,
-//! log_version = "1.0"}` term, and returns the remaining records
-//! in on-disk order.
+//! file, validates the leading `#log_header{}` term (`log_kind =
+//! dcd_log`, `log_version` at least `"1.0"`), and returns the
+//! remaining records in on-disk order.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -12,14 +12,18 @@ use crate::mnesia::error::MnesiaError;
 pub(crate) const DCD_LOG_VERSION: &str = "1.0";
 
 /// Parse a `<tab>.DCD` byte slice. Returns the records in
-/// on-disk order, with the leading log-header term consumed.
+/// on-disk order, with the leading log-header term consumed. A
+/// zero-entry DCD is a success returning no records ("no snapshot
+/// yet").
 ///
 /// # Errors
 ///
 /// Returns [`MnesiaError::Dcd`] when the bytes are not a valid
 /// `disk_log` segment, and [`MnesiaError::DcdBadHeader`] when the
-/// leading `#log_header{}` term is missing or does not declare
-/// `log_kind = dcd_log` and `log_version = "1.0"`.
+/// leading `#log_header{}` term is missing (zero-entry logs are
+/// exempt) or does not declare `log_kind = dcd_log` and a
+/// `log_version` of at least `"1.0"` -- the textual minimum OTP's
+/// `insert_dcdchunk/3` accepts (`mnesia_log.erl:965-968`).
 pub fn parse_dcd(bytes: &[u8]) -> Result<Vec<Term>, MnesiaError> {
     parse_dcd_for(bytes, &table_unknown())
 }
@@ -31,11 +35,14 @@ pub(crate) fn parse_dcd_for(bytes: &[u8], table: &Atom) -> Result<Vec<Term>, Mne
     })?;
     let mut entries = segment.entries();
 
-    // An empty DCD (just the 8-byte file header, zero entries) is a
-    // legitimate state: mnesia creates the file at table-load time
-    // and only writes the log_header + records on `ets2dcd`. Until
-    // the first snapshot, the DCD stays empty and all data lives in
-    // the DCL. Treat zero-entry DCDs as "no snapshot yet".
+    // A zero-entry DCD (just the 8-byte file header, no records at
+    // all) is accepted as "no snapshot yet": the table's committed
+    // data then lives entirely in the DCL redo log until the first
+    // `ets2dcd` dump lands. Note this is a tolerated artefact, not a
+    // documented producer state: when mnesia creates one of these
+    // logs it writes the log header immediately (`open_log`,
+    // `mnesia_log.erl:335-348`), so a header-less DCD means a
+    // truncated or very-early-crash file.
     let Some(header) = entries.next() else {
         return Ok(Vec::new());
     };
@@ -128,6 +135,9 @@ pub(crate) fn validate_log_header(
     }
 }
 
-fn table_unknown() -> Atom {
+/// Placeholder table atom for table-agnostic parse entry points
+/// (where the caller has not named a table). Shared by the DCD, DCL,
+/// and disc-only parsers.
+pub(crate) fn table_unknown() -> Atom {
     Atom::from_latin1(b"<unknown>").expect("static")
 }

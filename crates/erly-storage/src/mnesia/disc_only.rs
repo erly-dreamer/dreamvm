@@ -3,6 +3,7 @@
 //! [`MnesiaError`].
 
 use crate::dets::DetsObject;
+use crate::mnesia::dcd::table_unknown;
 use erly_symbols::Atom;
 
 use crate::mnesia::error::MnesiaError;
@@ -37,8 +38,4 @@ pub(crate) fn parse_disc_only_for(
         objects.push(obj);
     }
     Ok(objects)
-}
-
-fn table_unknown() -> Atom {
-    Atom::from_latin1(b"<unknown>").expect("static")
 }
