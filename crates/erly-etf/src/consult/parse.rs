@@ -2328,8 +2328,10 @@ fn parse_float_value(raw: &str, line: u32, col: u32) -> Result<EtfFloat, ParseEr
 ///
 /// For empty strings, returns `Term::Nil`.
 /// For non-empty strings, returns `Term::List` with a `Nil` tail.
-/// The ETF encoder will emit STRING_EXT for proper lists of SmallIntegers
-/// up to 65535 elements, matching OTP's `erl_parse` output.
+///
+/// This normalization is the parser's own concern; how the ETF encoder
+/// later serializes the resulting list (e.g. STRING_EXT) is decided by
+/// the encoder.
 pub(crate) fn codepoints_to_term(codepoints: &[u32]) -> Term {
     if codepoints.is_empty() {
         return Term::Nil;

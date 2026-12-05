@@ -3,12 +3,15 @@
 //! [`print_term`] emits a single term without a trailing period;
 //! [`print_terms`] emits each term in a slice followed by `.\n`. The
 //! round-trip contract is `parse_terms(print_terms(&[t]).as_bytes())
-//! == Ok(vec![t])` for any parser-producible `t`. The round-trip
-//! property test excludes `Term::Map`; per-shape unit tests cover
-//! maps separately, because map-key iteration order through the
-//! print -> parse cycle is deterministic but the workspace has no
-//! canonical map-equality semantics for cross-representation
-//! comparison.
+//! == Ok(vec![t])` for any parser-producible `t`. Map pairs print and
+//! re-parse in stored source order, so the contract holds for maps the
+//! parser produces (which have unique exact keys); the round-trip
+//! property test still excludes `Term::Map`, and per-shape unit tests
+//! cover map round-trips instead. Separately, the parser normalizes
+//! duplicate exact keys by keeping the last value, so only a map with
+//! unique exact keys round-trips to itself, and `Term::Map` equality
+//! is order-sensitive on those pairs, unlike OTP's order-insensitive
+//! maps.
 //!
 //! Output is UTF-8 Erlang source text; atoms are quoted per `erl_scan`
 //! rules when necessary, and non-ASCII atom names that may stay bare are

@@ -1,17 +1,17 @@
 //! Property tests: `parse_term(format!("{printed}.").as_bytes()) == Ok(t)`
-//! with `printed = print_term(t)`, for parser-producible terms, excluding
-//! `Term::Map` (see scope doc Open Q on map equality). The appended period
-//! is the terminator `parse_term` requires; `print_term` deliberately
-//! emits none.
+//! with `printed = print_term(t)`, for parser-producible terms. The
+//! appended period is the terminator `parse_term` requires; `print_term`
+//! deliberately emits none.
 //!
 //! The generator produces the parser's leaf terms (atom, small integer,
 //! integer, bigint, float, binary, bitbinary with canonical trailing
 //! zeroed bits, nil) and nests them into tuples, proper lists, and
 //! canonical improper lists with non-list tails.
 //!
-//! Maps are excluded because `Term::Map(Vec<(Term, Term)>)` uses order-
-//! sensitive equality in erly-etf but OTP maps are order-insensitive.
-//! The round-trip for maps is covered by per-shape unit tests instead.
+//! Maps are excluded from the strategy; their round-trip is covered by
+//! per-shape unit tests instead. As a separate parser property, a
+//! duplicate exact key is normalized by keeping the last value, so
+//! only a duplicate-free map round-trips to itself.
 
 use erly_etf::consult::{Term, parse_term, print_term};
 use erly_etf::{BigInt, BitBinary, EtfFloat, Sign};
