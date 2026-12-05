@@ -15,9 +15,9 @@
 //! C:R:_ -> {caught, C, R} end`. Expected outcome in OTP: the catch
 //! arm fires with the raising class and reason.
 //!
-//! Today (pre-fix): one or more of these returns the unwrapped error
-//! (the catch never fired), which is the iter-11 bug. When the test
-//! goes green, the apply/3 propagation fix is in.
+//! Before the iter-11 apply/3 propagation fix, one or more of these returned
+//! the unwrapped error (the catch never fired). The assertions below pin the
+//! fixed behaviour: every case returns `{caught, Class, Reason}`.
 
 #![cfg(feature = "beam-std")]
 
@@ -54,17 +54,17 @@ fn assert_caught(result: selected_value::VmRunValue, expected_class: &str, expec
     };
     assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
     let tag = match &elems[0] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
-    assert_eq!(tag, "caught", "expected `caught` tag, got {tag:?}");
+    assert_eq!(tag, "caught", "expected `caught` tag, got {result:?}");
     let class = match &elems[1] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, expected_class, "wrong class in {result:?}");
     let reason = match &elems[2] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
         other => format!("{other:?}"),
     };
     assert_eq!(reason, expected_reason, "wrong reason in {result:?}");
@@ -123,12 +123,12 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
     };
     assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
     let tag = match &elems[0] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(tag, "caught");
     let class = match &elems[1] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, "error");
@@ -137,12 +137,12 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
         panic!("reason was not a tuple: {result:?}");
     };
     let reason_tag = match &reason_elems[0] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("reason head not atom: {result:?}"),
     };
     assert_eq!(
         reason_tag, "case_clause",
-        "reason head should be case_clause, got {reason_tag}"
+        "reason head should be case_clause, got {result:?}"
     );
 }
 
@@ -166,12 +166,12 @@ fn cross_module_call_propagates_case_clause_through_inner_throw_only_try() {
         panic!("expected `{{caught, error, _}}`, got {result:?}");
     };
     let tag = match &elems[0] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(tag, "caught");
     let class = match &elems[1] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, "error");
@@ -204,7 +204,7 @@ fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
         );
     };
     let tag = match &elems[0] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(
@@ -214,7 +214,7 @@ fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
          catch accidentally matched an error-class exception."
     );
     let class = match &elems[1] {
-        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::Atom(a) => a.as_str(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, "error");

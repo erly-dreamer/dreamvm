@@ -123,7 +123,7 @@ pub fn run_probe_hex(probe: Probe) {
             Ok(other) => {
                 failures.push(format!("  {selector}: unexpected outcome {other:?}"));
             }
-            Err(e) => failures.push(format!("  {selector}: encode failed: {e}")),
+            Err(e) => failures.push(format!("  {selector}: scheduled ETF execution failed: {e}")),
         }
     }
 

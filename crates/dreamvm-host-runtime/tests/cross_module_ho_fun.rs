@@ -11,15 +11,12 @@
 //! `Map.merge(c1, c2, fun)` -- a TAIL call (`call_ext_only`) into the
 //! higher-order BIF `maps:merge_with/3` with a closure DEFINED IN Clock.
 //!
-//! DREAM's `ho_tail_apply_fun_call` (the tail-HO-BIF path) restored
-//! `cur_module` to the CALLER's module before returning
-//! `InterpError::ApplyFunRequested`, and the generic `Err(e)` arm in
-//! `Dispatcher::run` then clobbered the `dispatch_module` that
-//! `setup_closure_entry` had set to the closure's defining module. The next
-//! slot's `Dispatcher::new` took the (wrong) caller module as `cur_module`
-//! and decoded the closure body's `ip` against the caller's instruction
+//! DREAM's tail-HO-BIF resume path used to restore the current module to the
+//! CALLER's module when it handed the call to the closure, so the closure
+//! body's instruction pointer was decoded against the caller's instruction
 //! stream -- garbage return (`min(5,3)` came back as `ok`) or a hard
-//! interpreter fault (`InstructionPointerOutOfRange`).
+//! interpreter fault. The closure entry path now keeps the closure's own
+//! defining module current across the resume.
 //!
 //! This isolates it without Phoenix: `cross_module_ho_fun_caller` (the entry
 //! / process home module) calls `cross_module_ho_fun_callee:min_clock/2`,

@@ -38,10 +38,12 @@
 //! - `lib/diameter/src/gen/diameter_gen_base_rfc6733.erl` -- the Base
 //!   dictionary the AVPs are typed against.
 //!
-//! ## OTP reference (how the expected hex was generated)
+//! ## OTP reference (provenance of the expected hex)
 //!
-//! `mise exec -- escript` over the identical driver, printing
-//! `[io_lib:format("~2.16.0b",[B]) || <<B>> <= Bin]`.
+//! The `REFERENCE` bytes are a frozen capture, not a maintained generator:
+//! the identical driver (`DRIVER_SRC` below) was run against OTP 29.0.5's
+//! `diameter` application via `escript`, printing
+//! `[io_lib:format("~2.16.0b",[B]) || <<B>> <= Bin]` per probe.
 
 #![cfg(feature = "beam-std")]
 
