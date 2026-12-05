@@ -149,8 +149,11 @@ fn with_tls_boots_node_and_rpc_returns_node_name() {
         DFlags::default(),
     );
 
-    // Retry up to 5 times; OTP sometimes wins the race between EPMD
-    // registration and rex (the RPC server) being fully wired.
+    // Retry up to 5 times. The first boot window can race the peer's rex
+    // (the RPC server) wiring, and connect/send/poll hiccups on a freshly
+    // booted TLS node are retried under the same budget. Each failed
+    // attempt is logged to the test output; the final panic names the last
+    // failure.
     for attempt in 1..=5 {
         match try_rpc_call_node(&local, &peer, fixture.cookie(), &opts, &node_name) {
             Ok(()) => return,
@@ -160,7 +163,10 @@ fn with_tls_boots_node_and_rpc_returns_node_name() {
                      last failure: {reason}"
                 );
             }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
+            Err(reason) => {
+                println!("attempt {attempt}/5 failed: {reason}; retrying");
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 }
@@ -216,7 +222,9 @@ fn try_rpc_call_node(
             },
             Status::Pending => {}
             Status::Unknown => {
-                return Err("connection closed before rpc reply (rex race)".to_owned());
+                return Err("rpc request is no longer pending; the connection closed \
+                     before a reply arrived"
+                    .to_owned());
             }
         }
     }

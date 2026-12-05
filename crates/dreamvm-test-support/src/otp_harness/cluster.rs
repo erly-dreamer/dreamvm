@@ -343,7 +343,7 @@ impl OtpFixture {
             match assemble_node_fixture(spawned, epmd_port) {
                 Ok(fixture) => nodes.push(fixture),
                 Err(msg) => {
-                    eprintln!("erly-otp-harness: {msg}; tearing down cluster");
+                    eprintln!("dreamvm-test-support: {msg}; tearing down cluster");
                     return fixture_unavailable_cluster(otp_version, msg);
                 }
             }
@@ -357,7 +357,7 @@ impl OtpFixture {
         for (ns, fixture) in node_specs.iter().zip(&nodes) {
             if ns.skip_application_readiness {
                 eprintln!(
-                    "erly-otp-harness: cluster node `{}`: skip_application_readiness \
+                    "dreamvm-test-support: cluster node `{}`: skip_application_readiness \
                      set -- skipping wait_for_applications probe",
                     ns.short_name,
                 );
@@ -366,7 +366,7 @@ impl OtpFixture {
             if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
                 let name = fixture.node_name();
                 eprintln!(
-                    "erly-otp-harness: cluster node `{name}` did not promote \
+                    "dreamvm-test-support: cluster node `{name}` did not promote \
                      kernel + stdlib within {:?}; tearing down cluster",
                     spec.readiness_timeout,
                 );
@@ -513,7 +513,7 @@ fn connect_all_via_rpc(nodes: &[OtpFixture], cookie: &str, timeout: Duration) ->
         let target = nodes[j].node_name();
         if !connect_node_rpc(&nodes[0], target, cookie, timeout) {
             eprintln!(
-                "erly-otp-harness: connect_node({target}) from {} returned false",
+                "dreamvm-test-support: connect_node({target}) from {} returned false",
                 nodes[0].node_name(),
             );
             return false;
@@ -530,7 +530,7 @@ fn connect_all_via_rpc(nodes: &[OtpFixture], cookie: &str, timeout: Duration) ->
                 let target = nodes[j].node_name();
                 if !connect_node_rpc(&nodes[i], target, cookie, timeout) {
                     eprintln!(
-                        "erly-otp-harness: connect_node({target}) from {} \
+                        "dreamvm-test-support: connect_node({target}) from {} \
                          returned false (pass 2)",
                         nodes[i].node_name(),
                     );
@@ -566,7 +566,7 @@ fn verify_mesh_on_all_nodes(nodes: &[OtpFixture], cookie: &str, timeout: Duratio
 
         if !poll_nodes_until_peers_visible(node, cookie, &expected_peers, timeout) {
             eprintln!(
-                "erly-otp-harness: erlang:nodes() on `{}` did not list all \
+                "dreamvm-test-support: erlang:nodes() on `{}` did not list all \
                  expected peers within {:?}",
                 node.node_name(),
                 timeout,

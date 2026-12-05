@@ -1,9 +1,6 @@
-//! Test-support library for spawning ephemeral EPMD and `erl` pairs in
-//! real-OTP integration tests, plus a mock `Adapter` for unit tests.
-//!
-//! Internal workspace test-support module for spawning ephemeral EPMD
-//! and `erl` pairs in real-OTP integration tests, plus a mock `Adapter`
-//! for unit tests (`publish = false`, add to `[dev-dependencies]`).
+//! Internal workspace test-support module for spawning ephemeral EPMD and
+//! `erl` pairs in real-OTP integration tests, plus a mock `Adapter` for
+//! unit tests (`publish = false`; add to `[dev-dependencies]`).
 //!
 //! [`OtpFixture::start`] boots a fresh `erl` node with its own
 //! foreground `epmd`, polls EPMD until the node has registered,
@@ -11,7 +8,10 @@
 //! exposes the cookie and handshake identity a test needs to talk to
 //! the peer over the Erlang distribution protocol. It returns `None` when `epmd` or `erl` are
 //! missing from `PATH`, so test binaries self-skip on machines without
-//! OTP installed.
+//! OTP installed. With an OTP version explicitly selected through
+//! [`OTP_VERSION_ENV`] (matrix mode) the policy inverts: a missing or
+//! failing toolchain panics instead of skipping, because a selected
+//! matrix row must run.
 //!
 //! ## Quick start
 //!
@@ -76,7 +76,7 @@
 //!
 //! Feature flags:
 //! - `mock` - gates the `mock` module (`mock::MockAdapter`) and the
-//!   multi-peer sibling `mock::MultiMockAdapter`.
+//!   multi-peer sibling `multi_mock::MultiMockAdapter`.
 //! - `mock-tokio` - gates the `mock_async` module
 //!   (`mock_async::MockAsyncAdapter`). Implies `mock`.
 //!
@@ -529,7 +529,7 @@ fn fixture_unavailable<T>(spec: &OtpNodeSpec, message: impl AsRef<str>) -> Optio
     if spec.otp_version.is_some() {
         panic!("{message}");
     }
-    eprintln!("erly-otp-harness: {message}; skipping");
+    eprintln!("dreamvm-test-support: {message}; skipping");
     None
 }
 
@@ -543,7 +543,7 @@ pub(crate) fn fixture_unavailable_cluster<T>(
     if otp_version.is_some() {
         panic!("{message}");
     }
-    eprintln!("erly-otp-harness: {message}; skipping");
+    eprintln!("dreamvm-test-support: {message}; skipping");
     None
 }
 
@@ -1114,7 +1114,7 @@ pub struct OtpFixture {
     /// `skip_application_readiness`, but a caller can also set the
     /// latter alone -- for a peer booted through a custom `eval` that
     /// installs its own dist protocol, say. The harness library links
-    /// only the plaintext dist client (`erly-erldist-tls-blocking` is
+    /// only the plaintext dist client (`erly_dist::blocking::tls` is
     /// a dev-dependency), so both shapes must fail fast with a
     /// diagnostic rather than retry a handshake that cannot succeed.
     pub(crate) plaintext_pollable: bool,
@@ -1142,7 +1142,7 @@ pub(crate) fn spawn_epmd_with_retries(otp_version: Option<&str>) -> Option<EpmdG
             Ok(p) => p,
             Err(e) => {
                 eprintln!(
-                    "erly-otp-harness: free_port failed on attempt \
+                    "dreamvm-test-support: free_port failed on attempt \
                      {}/{EPMD_START_RETRIES}: {e}",
                     attempt + 1,
                 );
@@ -1153,7 +1153,7 @@ pub(crate) fn spawn_epmd_with_retries(otp_version: Option<&str>) -> Option<EpmdG
             Some(guard) => return Some(guard),
             None => {
                 eprintln!(
-                    "erly-otp-harness: epmd did not bind on port {ep} \
+                    "dreamvm-test-support: epmd did not bind on port {ep} \
                      (attempt {}/{EPMD_START_RETRIES}); retrying with \
                      a fresh port",
                     attempt + 1,
@@ -1688,14 +1688,14 @@ impl OtpFixture {
         // confirm the node is up in the TLS case.
         if spec.skip_application_readiness {
             eprintln!(
-                "erly-otp-harness: node `{}`: skip_application_readiness set -- \
+                "dreamvm-test-support: node `{}`: skip_application_readiness set; \
                  skipping wait_for_applications probe (plaintext dist not available \
                  on a TLS-only node)",
                 spec.short_name,
             );
         } else if !fixture.wait_for_applications(&["kernel", "stdlib"], spec.readiness_timeout) {
             eprintln!(
-                "erly-otp-harness: node `{}` did not promote kernel + stdlib \
+                "dreamvm-test-support: node `{}` did not promote kernel + stdlib \
                  to application_controller running set within {:?}; skipping",
                 spec.short_name, spec.readiness_timeout,
             );
@@ -1758,10 +1758,10 @@ impl OtpFixture {
             "declared unreachable over plaintext dist via skip_application_readiness"
         };
         eprintln!(
-            "erly-otp-harness: node `{}` {why}; `{helper}` polls over a \
+            "dreamvm-test-support: node `{}` {why}; `{helper}` polls over a \
              plaintext dist connection and cannot reach it. Returning \
              false without retrying. Drive a dist client that speaks the \
-             peer's protocol (e.g. erly-erldist-tls-blocking for a TLS \
+             peer's protocol (e.g. erly_dist::blocking::tls for a TLS \
              peer) to poll it.",
             self.node_name,
         );
@@ -1778,7 +1778,7 @@ impl OtpFixture {
     /// [`OtpNodeSpec::skip_application_readiness`] also sets. Both
     /// return `false` immediately for such a peer rather than retrying
     /// until the budget expires. Tests that need to poll a TLS peer
-    /// must drive `erly-erldist-tls-blocking` themselves; the harness
+    /// must drive `erly_dist::blocking::tls` themselves; the harness
     /// library links only the plaintext client.
     pub fn is_tls(&self) -> bool {
         self.tls
@@ -1913,7 +1913,7 @@ impl OtpFixture {
                         // Semantic reply or identity error (BadRpc,
                         // UnexpectedReply, DecodeKey, ZeroCreation). These will
                         // not resolve on reconnect -- fail fast.
-                        eprintln!("erly-otp-harness: wait_for_applications failed: {e}");
+                        eprintln!("dreamvm-test-support: wait_for_applications failed: {e}");
                         return false;
                     }
                 }
@@ -2179,7 +2179,7 @@ impl OtpFixture {
             // Use a `tempfile::TempDir` so the directory is removed on return
             // or early error exit.
             let tmpdir = tempfile::Builder::new()
-                .prefix("erly-otp-harness-compile-")
+                .prefix("dreamvm-test-support-compile-")
                 .tempdir()
                 .map_err(CompileAndLoadError::TempDir)?;
 
@@ -2654,7 +2654,7 @@ pub(crate) fn poll_epmd_for_node(epmd_port: u16, short_name: &str, deadline: Dur
             // readiness budget against a dead endpoint.
             Err(e) => {
                 eprintln!(
-                    "erly-otp-harness: persistent EPMD error for `{short_name}`: {e}; \
+                    "dreamvm-test-support: persistent EPMD error for `{short_name}`: {e}; \
                      aborting readiness poll"
                 );
                 return false;

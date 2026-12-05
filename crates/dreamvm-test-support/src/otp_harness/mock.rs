@@ -1722,10 +1722,49 @@ mod tests {
             "named target should produce RegSend"
         );
         let (alias, from) = extract_alias(&msg).expect("extract_alias should succeed for RegSend");
-        // Trivially exercise the returned values so subsequent breakage in
-        // either shape (alias-ref vs from-pid) fails this test loudly rather
-        // than silently passing.
-        let _ = alias.clone();
-        let _ = from.clone();
+        // Two exact predicates over the outgoing envelope's own positions:
+        // the sender must be the envelope's dist-level from-field AND the
+        // reply-to pid embedded in the body, and the alias must be the exact
+        // reference at `{label, {From, [Tag | Alias]}, Request}[1][1]`'s tail.
+        let DistMessage::RegSend {
+            from: dist_from,
+            message,
+            ..
+        } = &msg
+        else {
+            panic!("named target should produce RegSend");
+        };
+        assert_eq!(
+            &from, dist_from,
+            "extracted sender must be the RegSend dist-level from-field"
+        );
+        let Term::Tuple(elems) = message else {
+            panic!("$gen_call body must be a tuple, got {message:?}");
+        };
+        let Some(Term::Tuple(from_with_alias)) = elems.get(1) else {
+            panic!("$gen_call position 1 must be the {{From, Tag}} pair, got {elems:?}");
+        };
+        let Some(Term::Pid(reply_to)) = from_with_alias.first() else {
+            panic!("reply-to position must be a pid, got {from_with_alias:?}");
+        };
+        assert_eq!(
+            &from, reply_to,
+            "dist-level sender must match the body's embedded reply-to pid"
+        );
+        let Some(Term::List { elements, tail }) = from_with_alias.get(1) else {
+            panic!("tag position must be the alias list, got {from_with_alias:?}");
+        };
+        assert_eq!(
+            elements.len(),
+            1,
+            "alias list must hold exactly the tag, got {elements:?}"
+        );
+        let Term::Reference(embedded_alias) = tail.as_ref() else {
+            panic!("alias tail must be a reference, got {tail:?}");
+        };
+        assert_eq!(
+            &alias, embedded_alias,
+            "extracted alias must be the body's exact tail reference"
+        );
     }
 }
