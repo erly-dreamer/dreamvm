@@ -58,13 +58,26 @@ pub(super) fn install(
         // `+Bi`: erts_set_ignore_break.
         Some(BreakMode::Ignore) => {
             for signal in [OsSignal::Int, OsSignal::Quit, OsSignal::Tstp] {
-                let _ = owner.set_disposition(signal, Disposition::Ignore);
+                match owner.set_disposition(signal, Disposition::Ignore) {
+                    Ok(()) | Err(dreamvm_resources::os_signal::SetError::Unsupported(_)) => {}
+                    Err(error) => {
+                        tracing::warn!("cannot ignore {}: {error}", signal.name());
+                    }
+                }
             }
             return None;
         }
         // `+Bd`: no break handler, and so no SIGQUIT handler either.
         Some(BreakMode::Default) => {
-            let _ = owner.set_disposition(OsSignal::Quit, Disposition::Default);
+            match owner.set_disposition(OsSignal::Quit, Disposition::Default) {
+                Ok(()) | Err(dreamvm_resources::os_signal::SetError::Unsupported(_)) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "cannot restore the default {} action: {error}",
+                        OsSignal::Quit.name()
+                    );
+                }
+            }
             return None;
         }
         // `+Bc`: erts_replace_intr, after the handler below is installed.
@@ -84,24 +97,30 @@ pub(super) fn install(
         wake: (Mutex::new(false), Condvar::new()),
     });
     let runner = Arc::clone(&state);
-    if std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("dream-break".to_owned())
         .spawn(move || break_thread(&runner))
-        .is_err()
     {
+        // A missing break handler is a degraded mode, not a startup abort:
+        // report it so it is not mistaken for an intentional `+B` disablement.
+        tracing::warn!("break handler thread could not start: {error}");
         return None;
     }
-    owner
-        .trap(OsSignal::Int, move |_, _| {
-            // sys.c::break_requested: a second request exits at once.
-            if state.requested.swap(true, Ordering::AcqRel) {
-                exit(ERTS_INTR_EXIT_STATUS);
-            }
-            let (pending, wake) = &state.wake;
-            *pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
-            wake.notify_one();
-        })
-        .ok()
+    match owner.trap(OsSignal::Int, move |_, _| {
+        // sys.c::break_requested: a second request exits at once.
+        if state.requested.swap(true, Ordering::AcqRel) {
+            exit(ERTS_INTR_EXIT_STATUS);
+        }
+        let (pending, wake) = &state.wake;
+        *pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_one();
+    }) {
+        Ok(trap) => Some(trap),
+        Err(error) => {
+            tracing::warn!("SIGINT break trap not available: {error}");
+            None
+        }
+    }
 }
 
 /// `erts_exit(ERTS_INTR_EXIT, "")` exits with status 0 (`erl_init.c`).
