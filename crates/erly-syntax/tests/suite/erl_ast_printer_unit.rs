@@ -1495,8 +1495,13 @@ fn print_expr_try_catch() {
             vec![Expr::Try {
                 body: vec![atom_expr("ok")],
                 of_clauses: vec![],
+                // OTP's grammar wraps every source catch clause pattern in
+                // the class/reason/stack envelope tuple.
                 catch_clauses: vec![Clause {
-                    patterns: vec![var_expr("_")],
+                    patterns: vec![Expr::Tuple {
+                        elements: vec![atom_expr("throw"), var_expr("_"), var_expr("_")],
+                        anno: anno(),
+                    }],
                     guards: vec![],
                     body: vec![atom_expr("error")],
                     anno: anno(),
@@ -1572,22 +1577,30 @@ fn print_expr_maybe() {
 
 #[test]
 fn print_expr_maybe_match() {
+    // A `?=` match is only a complete source form inside a `maybe` body
+    // (erl_parse.yrl: maybe_expr -> 'maybe' maybe_match_exprs 'end'), so the
+    // witness nests the MaybeMatch node accordingly.
     let form = Form::Function {
         name: a("f"),
         arity: 0,
         clauses: vec![fn_clause(
             vec![],
-            vec![Expr::MaybeMatch {
-                pattern: Box::new(var_expr("X")),
-                expr: Box::new(atom_expr("ok")),
+            vec![Expr::Maybe {
+                body: vec![Expr::MaybeMatch {
+                    pattern: Box::new(var_expr("X")),
+                    expr: Box::new(atom_expr("ok")),
+                    anno: anno(),
+                }],
+                else_clauses: vec![],
                 anno: anno(),
             }],
         )],
         anno: anno(),
     };
     let out = print_form(&form);
-    assert!(out.contains("?="), "got: {out}");
-    assert!(out.contains("X"), "got: {out}");
+    assert!(out.contains("maybe"), "got: {out}");
+    assert!(out.contains("X ?= ok"), "got: {out}");
+    assert!(out.contains("end"), "got: {out}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1644,7 +1657,18 @@ fn print_expr_binary_comprehension() {
                 }),
                 qualifiers: vec![Qualifier::BinGenerate {
                     strict: false,
-                    pattern: Box::new(var_expr("X")),
+                    // The generator pattern is itself a binary pattern
+                    // (erl_parse.yrl:420-421 require `<<...>>` on the left
+                    // of `<=`), so it is `<<X:8>>`, not a bare variable.
+                    pattern: Box::new(Expr::Bin {
+                        elements: vec![BinElement {
+                            value: Box::new(var_expr("X")),
+                            size: Some(Box::new(int_expr(8))),
+                            type_specs: vec![],
+                            anno: anno(),
+                        }],
+                        anno: anno(),
+                    }),
                     expr: Box::new(var_expr("B")),
                     anno: anno(),
                 }],
@@ -2211,7 +2235,13 @@ fn print_qualifier_filter() {
 
 #[test]
 fn print_mc_exact_entry_emits_walrus() {
-    // Build: #{ K := V || ... }  -- a map comprehension with an Exact entry.
+    // Snapshot of the printer's rendering of a CONSTRUCTED exact-entry map
+    // comprehension node. OTP's parser produces this node from source
+    // (erl_parse.yrl:400,439 parse the exact head) and `erl_lint` rejects
+    // the form afterwards (`illegal_map_exact_in_comprehension`), so a
+    // source containing it never compiles; this pins token rendering for
+    // the typed node, not a compiler-accepted source form. The assoc
+    // sibling below covers the accepted form.
     let form = Form::Function {
         name: a("f"),
         arity: 0,
