@@ -1005,14 +1005,17 @@ mod tests {
 
     #[test]
     fn decode_index_list_accepts_2_tuple() {
+        // `bag` is a valid explicit kind; an implementation that
+        // substitutes the implicit `ordered` default for every valid
+        // pair would fail this assertion.
         let input = list_of(vec![Term::Tuple(vec![
             Term::SmallInteger(3),
-            Term::Atom(Atom::known("ordered")),
+            Term::Atom(Atom::known("bag")),
         ])]);
         let result = decode_index_list(&input).expect("2-tuple is valid");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].attribute, Term::SmallInteger(3));
-        assert_eq!(result[0].kind, Term::Atom(Atom::known("ordered")));
+        assert_eq!(result[0].kind, Term::Atom(Atom::known("bag")));
     }
 
     #[test]
@@ -1154,9 +1157,8 @@ mod tests {
 
     // The 8 well-known OTP cstruct fields (load_order, access_mode,
     // majority, snmp, local_content, user_properties, frag_properties,
-    // storage_properties) must surface as typed fields, NOT be buried in
-    // the untyped `extras` catch-all. Before this fix every one fell into
-    // `_ => extras.push(...)`.
+    // storage_properties) must surface as typed fields; only unknown
+    // properties belong in the `extras` catch-all.
     #[test]
     fn cstruct_surfaces_well_known_fields_typed() {
         let snmp = list_of_pairs(vec![(
@@ -1281,7 +1283,7 @@ mod tests {
     }
 
     // load_order must be an integer; an atom is a typed shape error.
-    // (Bignums within the supported i64 range are accepted -- see
+    // (Bignums within the supported i64 range are accepted, see
     // cstruct_accepts_i64_bigint_load_order below.)
     #[test]
     fn cstruct_rejects_non_integer_load_order() {
