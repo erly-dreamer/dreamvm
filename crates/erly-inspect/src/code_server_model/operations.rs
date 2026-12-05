@@ -49,7 +49,8 @@ pub enum LoadOutcome {
     /// *regardless of refcount*. Its `not_purged` guard is
     /// `curr.code_hdr && old.code_hdr` (`beam_bif_load.c:446`); in the deleted
     /// state `curr.code_hdr` is NULL, so the guard short-circuits to false and
-    /// the load succeeds unconditionally. `beam_make_current_old`
+    /// the occupied-slot rejection never fires (a complete load still requires
+    /// the object-code bytes to load). `beam_make_current_old`
     /// (`beam_bif_load.c:2468-2475`) skips the make-current-old block entirely
     /// when `curr.code_hdr` is NULL and returns NIL, leaving the old slot
     /// alone; `erts_finish_loading` then writes the new code into `curr` only
@@ -164,8 +165,10 @@ fn load_transition(
                 // load then calls erlang:finish_loading/1, whose `not_purged`
                 // guard is `curr.code_hdr && old.code_hdr`
                 // (beam_bif_load.c:446). In the deleted state curr.code_hdr is
-                // NULL, so the guard short-circuits to false: the load
-                // SUCCEEDS unconditionally, regardless of refcount / holders.
+                // NULL, so the guard short-circuits to false: the occupancy
+                // guard passes regardless of refcount / holders. (The guard
+                // only excludes the occupied-slot rejection; a complete load
+                // still requires the object-code bytes to load.)
                 // beam_make_current_old (beam_bif_load.c:2468-2475) skips the
                 // make-current-old block when curr.code_hdr is NULL and
                 // returns NIL, leaving the OLD slot untouched;

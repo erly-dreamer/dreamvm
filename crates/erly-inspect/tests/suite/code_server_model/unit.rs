@@ -182,8 +182,10 @@ fn would_load_in_deleted_state_with_holders_succeeds_and_preserves_old() {
     // OTP fidelity: erlang:finish_loading/1's not_purged guard is
     // `curr.code_hdr && old.code_hdr` (beam_bif_load.c:446). In the deleted
     // state curr.code_hdr is NULL, so the guard short-circuits to false: the
-    // load SUCCEEDS unconditionally, regardless of how many processes hold the
-    // old version. beam_make_current_old (beam_bif_load.c:2468-2475) confirms:
+    // occupancy guard passes regardless of how many processes hold the old
+    // version. (The guard only excludes the occupied-slot rejection; a
+    // complete load still requires the object-code bytes to load.)
+    // beam_make_current_old (beam_bif_load.c:2468-2475) confirms:
     // when curr.code_hdr is NULL the make-current-old block is skipped entirely
     // and it returns NIL, leaving the OLD slot untouched. erts_finish_loading
     // then writes the new code into `curr` only (beam_load.c:307,315), never
@@ -281,7 +283,15 @@ fn purge_with_old_and_holders() {
     assert_eq!(outcome, PurgeOutcome::Purged { killed: holders });
     let state = new_snap.modules.get(&module).unwrap();
     assert!(state.old.is_none());
-    assert!(state.holders_of_old.is_empty());
+    assert!(
+        state.holders_of_old.is_empty(),
+        "purge removes every holder of the purged generation"
+    );
+    assert_eq!(
+        state.current,
+        Some(ver("2.0.0")),
+        "purge removes only the old generation; current is retained"
+    );
     new_snap.validate().expect("valid after purge");
 }
 
@@ -298,6 +308,11 @@ fn purge_with_old_no_holders() {
     );
     let state = new_snap.modules.get(&module).unwrap();
     assert!(state.old.is_none());
+    assert_eq!(
+        state.current,
+        Some(ver("2.0.0")),
+        "purge removes only the old generation; current is retained"
+    );
     new_snap.validate().expect("valid after purge no holders");
 }
 
@@ -348,6 +363,11 @@ fn soft_purge_succeeds_no_holders() {
     let state = new_snap.modules.get(&module).unwrap();
     assert!(state.old.is_none());
     assert!(state.holders_of_old.is_empty());
+    assert_eq!(
+        state.current,
+        Some(ver("2.0.0")),
+        "soft purge removes only the old generation; current is retained"
+    );
     new_snap.validate().expect("valid after soft purge");
 }
 
@@ -631,8 +651,8 @@ fn is_safe_to_load_deleted_state_with_holders_is_safe() {
     let snap = snap_with(module.clone(), state);
     assert!(
         is_safe_to_load(&snap, &module),
-        "deleted state with holders: no auto-purge, so is_safe_to_load is true \
-         (load succeeds and preserves old, killing no processes)"
+        "deleted state with holders: no auto-purge can occur, so is_safe_to_load \
+         is true (safety is a distinct concern from the load outcome)"
     );
 }
 
@@ -685,8 +705,42 @@ fn atomic_load_fresh_modules_all_load() {
         }
         other => panic!("expected Loaded, got {other:?}"),
     }
-    assert_eq!(new_snap.modules[&a].current, Some(ver("1.0.0")));
-    assert_eq!(new_snap.modules[&b].current, Some(ver("1.0.0")));
+    let expected = {
+        let mut modules = BTreeMap::new();
+        modules.insert(a.clone(), state_current_only("1.0.0"));
+        modules.insert(b.clone(), state_current_only("1.0.0"));
+        Snapshot { modules }
+    };
+    assert_eq!(
+        new_snap, expected,
+        "each fresh module lands in the current slot only"
+    );
+    new_snap.validate().expect("valid after atomic load");
+}
+
+/// The per-module outcomes follow the request order, not lexical order:
+/// the first requested module reports first even when its name sorts last.
+#[test]
+fn atomic_load_reports_outcomes_in_request_order() {
+    let zz = Atom::known("zz_last");
+    let aa = Atom::known("aa_first");
+    let (new_snap, outcome) = would_atomic_load(
+        &empty_snap(),
+        &[(zz.clone(), ver("1.0.0")), (aa.clone(), ver("1.0.0"))],
+    );
+
+    match outcome {
+        AtomicLoadOutcome::Loaded { outcomes } => {
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(
+                outcomes[0],
+                (zz, LoadOutcome::InitialLoad),
+                "first requested module must report first"
+            );
+            assert_eq!(outcomes[1], (aa, LoadOutcome::InitialLoad));
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
     new_snap.validate().expect("valid after atomic load");
 }
 
@@ -728,7 +782,7 @@ fn atomic_load_collects_every_not_purged_module() {
     modules.insert(b.clone(), state_current_and_old("2.0.0", "1.0.0"));
     let original = Snapshot { modules };
 
-    let (_snap, outcome) = would_atomic_load(
+    let (new_snap, outcome) = would_atomic_load(
         &original,
         &[(a.clone(), ver("3.0.0")), (b.clone(), ver("3.0.0"))],
     );
@@ -740,6 +794,11 @@ fn atomic_load_collects_every_not_purged_module() {
         }
         other => panic!("expected NotPurged, got {other:?}"),
     }
+    // Atomicity: both refusals abort the whole batch.
+    assert_eq!(
+        new_snap, original,
+        "multi-refusal abort leaves the snapshot unchanged"
+    );
 }
 
 #[test]
@@ -759,11 +818,21 @@ fn atomic_load_shift_into_empty_old_slot_succeeds() {
     }
     assert_eq!(new_snap.modules[&a].current, Some(ver("2.0.0")));
     assert_eq!(new_snap.modules[&a].old, Some(ver("1.0.0")));
+    assert!(
+        new_snap.modules[&a].holders_of_old.is_empty(),
+        "the shifted-out generation starts with no recorded holders"
+    );
+    new_snap
+        .validate()
+        .expect("valid after atomic shift into the empty old slot");
 }
 
 #[test]
 fn atomic_load_already_current_is_not_a_failure() {
     // Loading the version already current is a no-op, not a not_purged abort.
+    // The control uses a current-only state: with both slots occupied the
+    // not_purged pre-pass refuses the module regardless of the requested
+    // version, which the occupied-slot test below covers separately.
     let a = Atom::known("mod_a");
     let original = snap_with(a.clone(), state_current_only("1.0.0"));
 
@@ -817,8 +886,9 @@ fn is_safe_to_load_file_both_slots_no_holders_is_unsafe() {
 
 #[test]
 fn is_safe_to_load_file_both_slots_with_holders_is_unsafe() {
-    // Both slots occupied, holders present. Unsafe under both semantics; must
-    // stay false.
+    // Both slots occupied, holders present. This fixture exercises only
+    // is_safe_to_load_file, which must stay false on slot occupancy alone;
+    // the auto-purge predicate owns its own fixture.
     let module = Atom::known("myapp");
     let holder = pid("node@host", 5, 0);
     let mut holders = BTreeSet::new();
@@ -833,8 +903,8 @@ fn is_safe_to_load_file_both_slots_with_holders_is_unsafe() {
 #[test]
 fn is_safe_to_load_file_deleted_state_with_holders_is_safe() {
     // current=None, old=Some, holders present. curr.code_hdr is NULL so
-    // finish_loading_1's guard short-circuits: load_file/1 SUCCEEDS regardless
-    // of holder count. is_safe_to_load_file returns true.
+    // finish_loading_1's occupancy guard short-circuits and does not reject
+    // the load, regardless of holder count. is_safe_to_load_file returns true.
     let module = Atom::known("myapp");
     let holder = pid("node@host", 7, 0);
     let mut holders = BTreeSet::new();
@@ -1009,7 +1079,7 @@ fn versions_present_in_deleted_state_returns_old() {
 }
 
 // ---------------------------------------------------------------------------
-// would_atomic_load -- deleted-state module succeeds unconditionally
+// would_atomic_load: deleted-state module passes the occupancy guard
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1063,6 +1133,46 @@ fn would_atomic_load_in_deleted_state_succeeds() {
     new_snap
         .validate()
         .expect("valid after atomic load from deleted state");
+}
+
+/// The same atomic deleted-state path preserves nonempty holder identity:
+/// loading into the deleted slot never purges, so old-code holders survive
+/// the batch untouched.
+#[test]
+fn would_atomic_load_in_deleted_state_preserves_nonempty_holders() {
+    let module = Atom::known("myapp");
+    let holder = pid("node@host", 9, 0);
+    let mut holders = BTreeSet::new();
+    holders.insert(holder);
+    let state = ModuleState {
+        current: None,
+        old: Some(ver("1.0.0")),
+        holders_of_old: holders.clone(),
+    };
+    let original = snap_with(module.clone(), state);
+
+    let (new_snap, outcome) = would_atomic_load(&original, &[(module.clone(), ver("2.0.0"))]);
+
+    match outcome {
+        AtomicLoadOutcome::Loaded { outcomes } => {
+            assert_eq!(
+                outcomes,
+                vec![(module.clone(), LoadOutcome::LoadedIntoDeletedSlot)]
+            );
+        }
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+    let s = new_snap
+        .modules
+        .get(&module)
+        .expect("module present after atomic load");
+    assert_eq!(
+        s.holders_of_old, holders,
+        "atomic deleted-state load must carry nonempty holders forward"
+    );
+    new_snap
+        .validate()
+        .expect("valid after atomic load from deleted state with holders");
 }
 
 #[test]
