@@ -1,8 +1,8 @@
 //! Tests for `erly_trace::fprof::FprofAnalysis::compute`.
 //!
-//! Failing-test-first: these tests were written before the
-//! aggregation was wired into `lib.rs`; they must all fail
-//! until the public surface is exposed.
+//! Hand-built event timelines and committed fixtures exercise the
+//! per-MFA CNT / ACC / OWN aggregation and its typed
+//! `FprofAnalysisError` paths.
 //!
 //! ## Hand-computed expected values
 //!
@@ -206,34 +206,54 @@ fn call_count_increments_per_call() {
     assert_eq!(timing.acc, 30, "acc = 3*10");
 }
 
-#[test]
-fn unknown_and_drop_events_do_not_contribute() {
-    use erly_etf::Term;
-    let foo = mfa("m", "foo", 0);
-    let events = vec![
-        FprofEvent::Unknown {
-            term: Term::SmallInteger(0),
-        },
-        call(foo.clone(), None, 0),
-        FprofEvent::Drop { dropped: 5 },
-        return_to(None, 25),
-    ];
+/// Compute a single `foo/0` call spanning T=0..25 with `before` events
+/// inserted before the call and `inside` events inserted while it is
+/// active, and assert the extra events leave its timing unchanged.
+fn assert_foo_timing_unaffected(before: Vec<FprofEvent>, inside: Vec<FprofEvent>) {
+    let callee = mfa("m", "foo", 0);
+    let mut events = before;
+    events.push(call(callee.clone(), None, 0));
+    events.extend(inside);
+    events.push(return_to(None, 25));
     let analysis = FprofAnalysis::compute(&events)
         .expect("well-formed trace events must not produce inconsistent state");
-    let timing = analysis.mfa(&foo).expect("foo must appear");
+    let timing = analysis.mfa(&callee).expect("foo must appear");
     assert_eq!(timing.cnt, 1);
     assert_eq!(timing.own, 25);
     assert_eq!(timing.acc, 25);
+    assert_eq!(analysis.iter_mfa().count(), 1, "only foo/0 has a row");
 }
 
 #[test]
-fn function_absent_from_empty_trace() {
-    let foo = mfa("m", "foo", 0);
+fn unknown_events_do_not_contribute() {
+    use erly_etf::Term;
+    let unknown = || FprofEvent::Unknown {
+        term: Term::SmallInteger(0),
+    };
+    assert_foo_timing_unaffected(vec![unknown()], Vec::new());
+    assert_foo_timing_unaffected(Vec::new(), vec![unknown()]);
+}
+
+#[test]
+fn drop_events_do_not_contribute() {
+    let drop = || FprofEvent::Drop { dropped: 5 };
+    assert_foo_timing_unaffected(vec![drop()], Vec::new());
+    assert_foo_timing_unaffected(Vec::new(), vec![drop()]);
+}
+
+#[test]
+fn empty_trace_yields_empty_analysis() {
     let analysis = FprofAnalysis::compute(&[])
         .expect("well-formed trace events must not produce inconsistent state");
-    assert!(
-        analysis.mfa(&foo).is_none(),
-        "foo should not appear in an empty trace"
+    assert_eq!(
+        analysis.iter_mfa().count(),
+        0,
+        "an empty trace has no MFA rows"
+    );
+    assert_eq!(
+        analysis.iter_pseudo().count(),
+        0,
+        "an empty trace has no pseudo-function rows"
     );
 }
 
@@ -279,12 +299,10 @@ fn three_deep_nesting_acc_attribution() {
 
 #[test]
 fn prime_fold_fixture_yields_expected_call_counts() {
-    // Open the committed prime-fold-typical fixture and verify that
-    // the aggregation produces call counts matching the oracle's
-    // top_mfa_calls (which equals CNT per fprof semantics).
-    //
-    // The oracle records call counts matching `fprof:analyse`; our
-    // FprofAnalysis::compute must match them.
+    // Spot-check two CNT values on the committed prime-fold-typical
+    // fixture. The constants are copied from the fixture's `analysis`
+    // row in `fprof_oracle.toml` (`fprof:analyse` output); the full
+    // row is compared in the oracle suite.
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/fprof/prime-fold-typical/fprof.trace");
 
@@ -294,7 +312,7 @@ fn prime_fold_fixture_yields_expected_call_counts() {
     let analysis = FprofAnalysis::compute(profile.events())
         .expect("well-formed trace events must not produce inconsistent state");
 
-    // From the oracle: fprof_worker:is_prime/2 was called 2207 times.
+    // fprof_worker:is_prime/2 was called 2207 times.
     let is_prime2 = Mfa {
         module: Atom::from_utf8(b"fprof_worker").unwrap(),
         function: Atom::from_utf8(b"is_prime").unwrap(),
@@ -425,9 +443,9 @@ fn trace_call_three_level_collapse_pattern_charges_acc() {
     //   T=15 ReturnTo cp.
     //   T=20 ReturnTo None.
     //
-    // Hand-computed expected values (same for pre- and post-fix totals;
-    // the fix corrects intermediate stack state, not per-MFA totals in
-    // this scenario -- tight oracle coverage deferred to erly-fprof oracle):
+    // Hand-computed final per-MFA totals. They pin this arm's
+    // attribution only: the intermediate stack after the three-level
+    // collapse is not observable through these totals.
     //   cp:  cnt=1, own=1+5=6, acc=15+5=20
     //   foo: cnt=2, own=1+8=9, acc=14
     //   baz: cnt=1, own=5, acc=5
@@ -475,22 +493,34 @@ fn exception_throw_fixture_analysis_runs_without_panic() {
     //
     // OTP's fprof.erl:2345-2350 throws {incorrect_trace_data} on the plain
     // call records: they are structural errors. Our crate rejects them
-    // with FrameShape.  We use iter_events() (streaming) to
-    // collect the records we CAN decode and skip the structural errors.
+    // with FrameShape. We use iter_events() (streaming) to collect the
+    // records we can decode, skip exactly those two errors, and fail on
+    // any other error or corruption.
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/fprof/exception-throw/fprof.trace");
 
     let bytes =
         std::fs::read(&path).unwrap_or_else(|e| panic!("reading exception-throw fixture: {e}"));
 
+    let mut plain_call_errors = Vec::new();
     let events: Vec<erly_trace::fprof::FprofEvent> = erly_trace::fprof::iter_events(&bytes)
         .filter_map(|item| match item {
             erly_trace::fprof::StreamItem::Event(ev) => Some(ev),
-            // FrameShape errors from plain call records: expected, skip.
-            erly_trace::fprof::StreamItem::Error(_) => None,
-            erly_trace::fprof::StreamItem::Corruption { .. } => None,
+            erly_trace::fprof::StreamItem::Error(erly_trace::fprof::FprofError::FrameShape {
+                frame_index,
+                detail,
+            }) if detail.contains("missing {cp, _}") => {
+                plain_call_errors.push(frame_index);
+                None
+            }
+            other => panic!("unexpected stream item in exception-throw fixture: {other:?}"),
         })
         .collect();
+    assert_eq!(
+        plain_call_errors,
+        [38, 42],
+        "expected one FrameShape error per plain call record (zero-based frames 38 and 42)"
+    );
 
     // Must not panic; we just verify the aggregation produces something.
     let analysis = FprofAnalysis::compute(&events)
@@ -501,15 +531,15 @@ fn exception_throw_fixture_analysis_runs_without_panic() {
         "at least one MFA should appear in analysis"
     );
 
-    // The exception_from events must be present (they are the reason this
+    // Both exception_from events must be present (they are the reason this
     // fixture exists).
     let exception_from_count = events
         .iter()
         .filter(|ev| matches!(ev, erly_trace::fprof::FprofEvent::ExceptionFrom { .. }))
         .count();
-    assert!(
-        exception_from_count > 0,
-        "expected at least one ExceptionFrom event in exception-throw fixture"
+    assert_eq!(
+        exception_from_count, 2,
+        "expected both ExceptionFrom events in the exception-throw fixture"
     );
 }
 
@@ -612,21 +642,18 @@ fn trace_in_double_suspend_pops_only_outer_level() {
     //   [[{suspend,_}] | [[{suspend,_}] | _]=NewStack] -> put(Pid, NewStack)
     //
     // When Out is called twice in a row (nested suspends), the stack has:
-    //   [[Suspend,T2],[Suspend,T1],[w:r,T0]]  -- two suspend levels
+    //   [[Suspend,T2],[Suspend,T1],[w:r,T0]]  (two suspend levels)
     // A subsequent In should pop ONLY the outer suspend, leaving:
-    //   [[Suspend,T1],[w:r,T0]]  -- inner suspend remains
+    //   [[Suspend,T1],[w:r,T0]]  (inner suspend remains)
     //
     // trace_in must pop only the outer suspend level; popping both
     // suspend levels (trace_return_to on the whole stack) would leave
     // the inner suspend unaccounted for.
     //
-    // The observable: after In, the next Out must push ANOTHER suspend
-    // (we have one suspend remaining). Then a real In can pop it.
-    // We verify that the acc/own distribution is not corrupted by the
-    // double-pop that the pre-fix code would produce.
-    //
-    // Simplified test: construct Out+Out+In and verify the final stack
-    // state implies a correct result (no panic, consistent analysis).
+    // The timeline is Out, Out, In, In, then a return: the first In
+    // leaves the inner suspend in place and the second In pops it. The
+    // timing assertions below check that the acc/own split matches that
+    // single-level pop rather than a double pop at the first In.
 
     let w = mfa("m", "w", 0);
 
@@ -748,6 +775,13 @@ fn return_to_absent_target_preserves_original_stack() {
     // because the absent-target return_to no longer truncates them.
     assert_eq!(foo_t.acc, 30, "foo/0 acc (on stack 0..30)");
     assert_eq!(bar_t.acc, 20, "bar/0 acc (on stack 10..30)");
+
+    // The introduced target sits on top from 20..30 with no call event,
+    // so it earns that time but no call count.
+    let qux_t = analysis.mfa(&qux).expect("qux/0 must appear");
+    assert_eq!(qux_t.cnt, 0, "qux/0 cnt (introduced, never called)");
+    assert_eq!(qux_t.acc, 10, "qux/0 acc (on stack 20..30)");
+    assert_eq!(qux_t.own, 10, "qux/0 own (on top 20..30)");
 }
 
 // ---------------------------------------------------------------------------
@@ -785,9 +819,12 @@ fn call_with_suspend_at_stack_top_returns_inconsistent_trace_error() {
     let result = FprofAnalysis::compute(&events);
     assert!(
         matches!(
-            result,
-            Err(FprofAnalysisError::InconsistentTrace { context, .. })
-                if context.contains("suspend")
+            &result,
+            Err(FprofAnalysisError::InconsistentTrace {
+                pid: p,
+                context: "trace_call: stack top is suspend",
+                stack_top,
+            }) if p == &pid() && stack_top == "suspend"
         ),
         "expected InconsistentTrace(suspend) for Call with suspend at stack top, got: {result:?}"
     );
@@ -820,9 +857,12 @@ fn call_with_gc_at_stack_top_returns_inconsistent_trace_error() {
     let result = FprofAnalysis::compute(&events);
     assert!(
         matches!(
-            result,
-            Err(FprofAnalysisError::InconsistentTrace { context, .. })
-                if context.contains("garbage_collect")
+            &result,
+            Err(FprofAnalysisError::InconsistentTrace {
+                pid: p,
+                context: "trace_call: stack top is garbage_collect",
+                stack_top,
+            }) if p == &pid() && stack_top == "garbage_collect"
         ),
         "expected InconsistentTrace(garbage_collect) for Call with gc at stack top, \
          got: {result:?}"
@@ -854,9 +894,12 @@ fn return_to_with_suspend_at_stack_top_returns_inconsistent_trace_error() {
     let result = FprofAnalysis::compute(&events);
     assert!(
         matches!(
-            result,
-            Err(FprofAnalysisError::InconsistentTrace { context, .. })
-                if context.contains("suspend")
+            &result,
+            Err(FprofAnalysisError::InconsistentTrace {
+                pid: p,
+                context: "trace_return_to: stack top is suspend",
+                stack_top,
+            }) if p == &pid() && stack_top == "suspend"
         ),
         "expected InconsistentTrace(suspend) for ReturnTo with suspend at stack top, \
          got: {result:?}"
@@ -888,9 +931,12 @@ fn return_to_with_gc_at_stack_top_returns_inconsistent_trace_error() {
     let result = FprofAnalysis::compute(&events);
     assert!(
         matches!(
-            result,
-            Err(FprofAnalysisError::InconsistentTrace { context, .. })
-                if context.contains("garbage_collect")
+            &result,
+            Err(FprofAnalysisError::InconsistentTrace {
+                pid: p,
+                context: "trace_return_to: stack top is garbage_collect",
+                stack_top,
+            }) if p == &pid() && stack_top == "garbage_collect"
         ),
         "expected InconsistentTrace(garbage_collect) for ReturnTo with gc at stack top, \
          got: {result:?}"
@@ -924,9 +970,12 @@ fn in_event_with_non_suspend_stack_top_returns_inconsistent_trace_error() {
     let result = FprofAnalysis::compute(&events);
     assert!(
         matches!(
-            result,
-            Err(FprofAnalysisError::InconsistentTrace { context, .. })
-                if context.contains("not suspend")
+            &result,
+            Err(FprofAnalysisError::InconsistentTrace {
+                pid: p,
+                context: "trace_in: stack top is not suspend",
+                stack_top,
+            }) if p == &pid() && stack_top == "mfa"
         ),
         "expected InconsistentTrace(not suspend) for In with non-suspend stack top, \
          got: {result:?}"
@@ -961,9 +1010,12 @@ fn gc_end_with_non_gc_stack_top_returns_inconsistent_trace_error() {
     let result = FprofAnalysis::compute(&events);
     assert!(
         matches!(
-            result,
-            Err(FprofAnalysisError::InconsistentTrace { context, .. })
-                if context.contains("not garbage_collect")
+            &result,
+            Err(FprofAnalysisError::InconsistentTrace {
+                pid: p,
+                context: "trace_gc_end: stack top is not garbage_collect",
+                stack_top,
+            }) if p == &pid() && stack_top == "mfa"
         ),
         "expected InconsistentTrace(not garbage_collect) for GcEnd with non-gc stack top, \
          got: {result:?}"
@@ -1096,6 +1148,9 @@ proptest! {
 
         let analysis = FprofAnalysis::compute(&events)
             .expect("generated nested calls and returns are well formed");
+        let keys: std::collections::BTreeSet<&Mfa> =
+            analysis.iter_mfa().map(|(key, _)| key).collect();
+        prop_assert_eq!(keys, functions.iter().collect());
         for index in 0..depth {
             let timing = analysis
                 .mfa(&functions[index])

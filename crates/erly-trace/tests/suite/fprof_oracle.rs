@@ -1,16 +1,19 @@
-//! Differential oracle (ADR 0008 / 0010) for erly-fprof.
+//! Differential oracle (ADR 0008 / 0010) for `erly_trace::fprof`.
 //!
 //! The probe drives `dbg:trace_client(file, ...)` against each
-//! fixture and emits per-tag and per-MFA-call counts. We open
-//! the same fixture with `erly_trace::fprof::open`, collapse the
-//! decoded events the same way, and compare entry-for-entry.
+//! fixture and emits per-tag and per-MFA-call counts. We stream
+//! the same fixture with `erly_trace::fprof::iter_events`, collapse
+//! the decoded events the same way, and compare entry-for-entry.
+//! Every fixture directory must have a `profile` row, and the
+//! `prime-fold-typical` and `gc-major-collection` captures an
+//! `analysis` row.
 //!
 //! `kind = "analysis"` entries carry `mfa_timings` captured from
 //! real `fprof:analyse/1` output (cnt, acc_us, own_us per MFA).
 //! The differential asserts `FprofAnalysis::compute` reproduces
 //! those numbers exactly, per ADR 0008.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
@@ -76,7 +79,41 @@ fn load_oracle() -> OracleFile {
 #[test]
 fn oracle_matches_every_fixture() {
     let oracle = load_oracle();
-    assert!(!oracle.entry.is_empty(), "oracle TOML must contain entries");
+    let fixture_dirs: BTreeSet<String> = fs::read_dir(fixtures_dir())
+        .expect("fixture directory readable")
+        .map(|entry| entry.expect("fixture directory entry"))
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().into_string().expect("UTF-8 fixture name"))
+        .collect();
+    let profiled: BTreeSet<String> = oracle
+        .entry
+        .iter()
+        .filter_map(|entry| match entry {
+            OracleEntry::Profile { fixture, .. } => Some(fixture.clone()),
+            OracleEntry::Analysis { .. } => None,
+        })
+        .collect();
+    assert!(
+        !fixture_dirs.is_empty(),
+        "fixture directory must not be empty"
+    );
+    assert_eq!(
+        profiled, fixture_dirs,
+        "profile rows and fixture directories must name the same fixtures"
+    );
+    let analysed: BTreeSet<&str> = oracle
+        .entry
+        .iter()
+        .filter_map(|entry| match entry {
+            OracleEntry::Analysis { fixture, .. } => Some(fixture.as_str()),
+            OracleEntry::Profile { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        analysed,
+        BTreeSet::from(["gc-major-collection", "prime-fold-typical"]),
+        "the OTP fprof:analyse timing rows must stay in the oracle"
+    );
 
     for entry in &oracle.entry {
         match entry {
@@ -168,7 +205,7 @@ fn assert_profile(
     }
 
     if !event_sequence.is_empty() {
-        let our_seq = build_event_sequence(&events, 50);
+        let our_seq = build_event_sequence(&events, event_sequence.len());
         assert_eq!(
             our_seq.len(),
             event_sequence.len(),
@@ -209,14 +246,6 @@ fn assert_analysis(fixture: &str, mfa_timings: &[(String, u64, i64, i64)]) {
         .collect();
     let analysis = FprofAnalysis::compute(&events)
         .expect("well-formed fprof trace must not produce inconsistent state");
-
-    // Build a sorted list of (mfa_string, (cnt, acc, own)) from our output
-    // for error messages.
-    let mut our_sorted: Vec<(String, u64, i64, i64)> = analysis
-        .iter_mfa()
-        .map(|(mfa, t)| (format_mfa(mfa), t.cnt, t.acc, t.own))
-        .collect();
-    our_sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Collect all mismatches before panicking so we see the full picture.
     let mut all_mismatches: Vec<String> = Vec::new();
@@ -322,6 +351,9 @@ fn format_mfa(mfa: &Mfa) -> String {
 /// - Unknown events use "_" as the pid symbol.
 /// - At most `limit` entries are returned.
 /// - Timestamps and raw pid values are excluded.
+/// - Event roles only: spawn init arguments, exception MFA and reason,
+///   and exit reasons are not rendered, so this sequence does not
+///   check those payloads.
 ///
 /// Entry format (matching the probe):
 ///   call:       "call,PSYM,callee=M:F/A[,caller=M:F/A]"

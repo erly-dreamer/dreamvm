@@ -3,8 +3,8 @@
 //! Three shapes exercised:
 //!
 //! 1. Valid fixture: streaming yields the same events as `parse` collects.
-//! 2. Truncated fixture: streaming yields N events + an Error; `parse` returns
-//!    the same Error shape.
+//! 2. Truncated fixture: streaming yields a prefix of the full fixture's
+//!    events, then the same terminal error `parse` returns.
 //! 3. Manually corrupted fixture: streaming yields events + Corruption + more
 //!    events; `parse` returns the first error.
 
@@ -14,7 +14,7 @@ use erly_trace::fprof::{FprofError, FprofEvent, StreamItem, iter_events, parse};
 
 // StreamItem in this crate is StreamItem<FprofEvent, FprofError>.
 // The Err type parameter is FprofError (not the TraceError default that
-// erly-trace-events uses), so structural parse failures surface as typed
+// `erly_trace::events` uses), so structural parse failures surface as typed
 // FprofError variants rather than being silently swallowed into Unknown.
 
 fn fixtures_dir() -> PathBuf {
@@ -75,55 +75,48 @@ fn streaming_truncated_fixture_yields_events_then_error() {
 
     // parse() must fail on the truncated fixture (fail-fast).
     let parse_err = parse(truncated).expect_err("parse should fail on truncated fixture");
-    assert!(
-        matches!(
-            parse_err,
-            FprofError::Framing { .. } | FprofError::Etf { .. }
-        ),
-        "expected Framing or Etf error from parse, got {parse_err:?}"
-    );
+    let FprofError::Framing { frame_index, .. } = &parse_err else {
+        panic!("expected a Framing error from parse, got {parse_err:?}");
+    };
 
-    // iter_events must yield events up to the error boundary, then an Error item.
+    // iter_events must yield the leading events of the full fixture, then
+    // exactly one terminal Error equal to the one parse reports.
     let items: Vec<_> = iter_events(truncated).collect();
+    let (last, leading) = items
+        .split_last()
+        .expect("expected at least one item from truncated stream");
 
+    let streamed: Vec<FprofEvent> = leading
+        .iter()
+        .map(|item| match item {
+            StreamItem::Event(ev) => ev.clone(),
+            other => panic!("expected only events before the terminal Error, got {other:?}"),
+        })
+        .collect();
     assert!(
-        !items.is_empty(),
-        "expected at least one item from truncated stream"
-    );
-
-    // Count events and errors.
-    let event_count = items
-        .iter()
-        .filter(|i| matches!(i, StreamItem::Event(_)))
-        .count();
-    let error_count = items
-        .iter()
-        .filter(|i| matches!(i, StreamItem::Error(_)))
-        .count();
-    let corruption_count = items
-        .iter()
-        .filter(|i| matches!(i, StreamItem::Corruption { .. }))
-        .count();
-
-    assert!(
-        event_count > 0,
+        !streamed.is_empty(),
         "expected at least one Event before the Error"
     );
+    let full = parse(&bytes).expect("parse of the untruncated fixture should succeed");
     assert_eq!(
-        error_count, 1,
-        "expected exactly one Error item at end of truncated stream (got {error_count})"
+        streamed.len(),
+        *frame_index,
+        "every complete frame before the cut must be streamed"
     );
     assert_eq!(
-        corruption_count, 0,
-        "truncated end should yield Error not Corruption"
+        streamed,
+        full[..streamed.len()],
+        "streamed events must be a prefix of the untruncated fixture's events"
     );
 
-    // The last item must be the Error.
-    assert!(
-        matches!(items.last().unwrap(), StreamItem::Error(_)),
-        "last item should be Error, got {:#?}",
-        items.last()
-    );
+    match last {
+        StreamItem::Error(stream_err @ FprofError::Framing { .. }) => assert_eq!(
+            stream_err.to_string(),
+            parse_err.to_string(),
+            "stream and parse must report the same terminal error"
+        ),
+        other => panic!("last item should be Error, got {other:#?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,38 +228,33 @@ fn streaming_structural_parse_failure_surfaces_as_error_not_unknown() {
 
     let items: Vec<_> = iter_events(&bytes).collect();
 
-    // Must contain at least one StreamItem::Error with FprofError::FrameShape.
-    let frame_shape_errors: Vec<_> = items
-        .iter()
-        .filter(|item| matches!(item, StreamItem::Error(FprofError::FrameShape { .. })))
-        .collect();
-
-    assert!(
-        !frame_shape_errors.is_empty(),
-        "expected at least one StreamItem::Error(FprofError::FrameShape) from \
-         exception-throw fixture (plain call records without {{cp,_}} must \
-         surface as typed errors, not as Unknown)"
-    );
-
-    // Must NOT contain any Unknown event (structural failures are errors now).
-    let unknown_events: Vec<_> = items
-        .iter()
-        .filter(|item| matches!(item, StreamItem::Event(FprofEvent::Unknown { .. })))
-        .collect();
-
-    // Note: unknown events from unknown tag atoms (non-structural) are still
-    // valid Unknown. The plain call records specifically must be errors, not
-    // Unknown. Since we can't easily distinguish "was Unknown before" from
-    // "is legitimately Unknown", we assert only on the error shape.
-    let _ = unknown_events; // informational only
-
-    // Verify the error carries the right detail about missing {cp, _}.
-    for item in &frame_shape_errors {
-        if let StreamItem::Error(FprofError::FrameShape { detail, .. }) = item {
-            assert!(
-                detail.contains("missing {cp, _}"),
-                "FrameShape detail should mention missing {{cp, _}}: {detail}"
-            );
+    // The fixture's only failures are its two plain call records, at
+    // zero-based frames 38 and 42: each surfaces as a FrameShape error
+    // naming the missing `{cp, _}`, no other error or corruption appears,
+    // and no event decodes as Unknown.
+    let mut frame_shape_errors = Vec::new();
+    for item in &items {
+        match item {
+            StreamItem::Event(FprofEvent::Unknown { term }) => {
+                panic!("no exception-throw record should decode as Unknown: {term:?}")
+            }
+            StreamItem::Event(_) => {}
+            StreamItem::Error(FprofError::FrameShape {
+                frame_index,
+                detail,
+            }) => {
+                assert!(
+                    detail.contains("missing {cp, _}"),
+                    "FrameShape detail should mention missing {{cp, _}}: {detail}"
+                );
+                frame_shape_errors.push(*frame_index);
+            }
+            other => panic!("unexpected non-event item: {other:?}"),
         }
     }
+    assert_eq!(
+        frame_shape_errors,
+        [38, 42],
+        "expected one FrameShape error per plain call record in the fixture"
+    );
 }

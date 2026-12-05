@@ -18,7 +18,7 @@ proptest! {
 
     /// `parse` never panics on arbitrary frame-shaped bytes
     /// (op + size + body), focused on the framing layer the
-    /// crate composes from erly-trace-events.
+    /// module composes from `erly_trace::events`.
     #[test]
     fn parse_never_panics_on_frame_shaped_bytes(
         op in any::<u8>(),

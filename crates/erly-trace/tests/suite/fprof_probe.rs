@@ -17,12 +17,14 @@ use erly_trace::fprof::probe;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build a minimal Op==1 drop-notification frame (as might appear as the
-/// first frame in a plain trace file that started with a dropped batch):
-/// [op=0x01] [drop_count_be: 4 bytes]
-fn op1_frame(drop_count: u32) -> Vec<u8> {
-    let mut v = vec![0x01u8];
-    v.extend_from_slice(&drop_count.to_be_bytes());
+/// An Op==1 drop-notification opener (as in a plain trace file that started
+/// with a dropped batch) followed by bytes that match fprof's call-record
+/// probe in every other position: the drop count equals the body length
+/// and the body is an fprof call record. Only the op byte separates it
+/// from an fprof opener, so the probe must reach and decide on that byte.
+fn drop_opener_before_call_record() -> Vec<u8> {
+    let mut v = op0_frame_with_term(&fprof_call_record());
+    v[0] = 0x01;
     v
 }
 
@@ -128,7 +130,7 @@ fn negative_within_family_op1_drop_frame() {
     // not an fprof opening. This is the load-bearing negative case per
     // ADR 0018: drop-only files (Op==1 opener) probe true for trace-events,
     // false for fprof.
-    let drop_bytes = op1_frame(5);
+    let drop_bytes = drop_opener_before_call_record();
     assert!(
         !probe(&drop_bytes),
         "Op==1 drop frame should probe FALSE for fprof"
@@ -280,8 +282,9 @@ fn negative_wrong_etf_version() {
 
 #[test]
 fn negative_mutual_exclusion_with_trace_events() {
-    // Verify the symmetry: for every byte sequence that fprof accepts,
-    // erly_trace::events::probe rejects, and vice versa.
+    // Spot-check that the two probes disagree on two representative
+    // openers: an fprof call record and an Op==1 drop frame. The
+    // committed fixtures above cover real captures.
     //
     // Case 1: fprof call record (op=0, {trace_ts, _, call, _, {cp, _}, _}) ->
     //   fprof=true, trace-events=false.
@@ -296,7 +299,7 @@ fn negative_mutual_exclusion_with_trace_events() {
     );
 
     // Case 2: Op==1 bytes -> fprof=false, trace-events=true.
-    let drop_bytes = op1_frame(3);
+    let drop_bytes = drop_opener_before_call_record();
     assert!(!probe(&drop_bytes), "Op==1 bytes: fprof should be false");
     assert!(
         erly_trace::events::probe(&drop_bytes),
