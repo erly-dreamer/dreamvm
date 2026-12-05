@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 
 use dreamvm::codec::EncodeError;
+use dreamvm::codec::ExceptionClass;
 use dreamvm::codec::raw::{RawWord, TermSink};
 use dreamvm::prelude::*;
+use dreamvm::process::EvalError;
 use dreamvm_liveview::prelude::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -132,32 +134,60 @@ impl Encode for Key {
     }
 }
 fn decode_state(term: OwnedTerm) -> State {
-    let (tag, _, state, _, _): (Atom, Atom, State, Vec<OwnedTerm>, Atom) =
+    let (tag, reply, state, pushes, navigation): (Atom, Atom, State, Vec<OwnedTerm>, Atom) =
         term.decode().expect("actual typed Ready result");
     assert_eq!(tag, atom("ready"));
+    assert_eq!(reply, atom("nil"), "fixture callbacks never reply");
+    assert!(pushes.is_empty(), "fixture callbacks never push: {pushes:?}");
+    assert_eq!(navigation, atom("nil"), "fixture callbacks never navigate");
     state
 }
-fn event(node: &Node, name: &str, payload: impl Encode) -> Option<State> {
+/// Refusals surface as raised `error` exceptions: `badarg` for malformed
+/// input and `system_limit` for budget/allocation refusals. Every other
+/// failure category (timeout, decode, dispatch) is a fixture bug. `want`
+/// selects the expected category: `None` for a successful typed callback,
+/// `Some("badarg")` or `Some("system_limit")` for a refusal.
+fn assert_refused(result: Result<OwnedTerm, EvalError>, want: Option<&str>) -> Option<State> {
+    let raised = match result {
+        Ok(term) => return Some(decode_state(term)),
+        Err(EvalError::Raised {
+            class: ExceptionClass::Error,
+            reason,
+            ..
+        }) => reason,
+        Err(other) => panic!("unexpected callback failure: {other:?}"),
+    };
+    let want = want.expect("raised refusals must name their expected category");
+    assert_eq!(
+        raised.as_atom().as_ref().map(Atom::as_str),
+        Some(want),
+        "expected a {want} callback refusal, got {raised:?}"
+    );
+    None
+}
+fn event(node: &Node, name: &str, payload: impl Encode, want: Option<&str>) -> Option<State> {
     let args = [
         OwnedTerm::encode(&"nested_form_contract".to_string()).unwrap(),
         OwnedTerm::encode(&name.to_owned()).unwrap(),
         OwnedTerm::encode(&payload).unwrap(),
         OwnedTerm::encode(&State::empty()).unwrap(),
     ];
-    node.eval_blocking::<OwnedTerm, OwnedTerm>(
-        "dreamvm_liveview",
-        "handle_event",
-        &args,
-        Duration::from_secs(10),
+    assert_refused(
+        node.eval_blocking::<OwnedTerm, OwnedTerm>(
+            "dreamvm_liveview",
+            "handle_event",
+            &args,
+            Duration::from_secs(5),
+        ),
+        want,
     )
-    .ok()
-    .map(decode_state)
 }
-fn submit(node: &Node, draft: impl Encode) -> Option<State> {
+fn submit(node: &Node, draft: impl Encode, want: Option<&str>) -> Option<State> {
     event(
         node,
         "submit",
         HashMap::from([("draft".to_string(), draft)]),
+        want,
     )
 }
 #[test]
@@ -170,13 +200,19 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
             label: "native".into(),
             note: None,
         },
+        None,
     )
     .unwrap();
     assert_eq!(native.label, "native");
-    assert!(!native.pid.is_empty());
+    assert!(
+        native.pid.parse::<Pid>().is_ok(),
+        "context pid must render as a parseable BEAM pid, got {:?}",
+        native.pid
+    );
     let binary = submit(
         vm.node(),
         HashMap::from([("label".to_string(), "browser".to_string())]),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -193,6 +229,7 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
             (Key::Binary("note"), "optional".to_string()),
             (Key::Binary("ignored"), "extra".to_string()),
         ]),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -208,9 +245,13 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
             (Key::Binary("label"), Some("nil optional".to_string())),
             (Key::Binary("note"), None),
         ]),
+        None,
     )
     .unwrap();
-    assert_eq!(nil.draft.unwrap().note, None);
+    assert_eq!(nil.draft.unwrap(), Draft {
+        label: "nil optional".into(),
+        note: None
+    });
     let deep = event(
         vm.node(),
         "deep",
@@ -221,6 +262,7 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
                 HashMap::from([("label".to_string(), "nested".to_string())]),
             )]),
         )]),
+        None,
     )
     .unwrap();
     assert_eq!(deep.label, "nested");
@@ -228,10 +270,15 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
         vm.node(),
         "optional",
         HashMap::from([("draft".to_string(), HashMap::<String, String>::new())]),
+        None,
     )
     .unwrap();
     assert_eq!(optional.label, "absent");
     let handled = HANDLED.load(Ordering::SeqCst);
+    assert_eq!(
+        handled, 6,
+        "each successful submit enters the handler exactly once"
+    );
     for equal in [true, false] {
         assert!(
             submit(
@@ -242,7 +289,8 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
                         Key::Binary("label"),
                         if equal { "one" } else { "two" }.to_string()
                     )
-                ])
+                ]),
+                Some("badarg")
             )
             .is_none()
         );
@@ -254,32 +302,43 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
                 (Key::Binary("label"), Some("present".to_string())),
                 (Key::Atom("note"), None),
                 (Key::Binary("note"), None)
-            ])
+            ]),
+            Some("badarg")
         )
         .is_none()
     );
-    assert!(submit(vm.node(), HashMap::<String, String>::new()).is_none());
+    assert!(submit(vm.node(), HashMap::<String, String>::new(), Some("badarg")).is_none());
     assert!(
         submit(
             vm.node(),
-            HashMap::from([("Label".to_string(), "wrong case".to_string())])
+            HashMap::from([("Label".to_string(), "wrong case".to_string())]),
+            Some("badarg")
         )
         .is_none()
     );
-    assert!(submit(vm.node(), "not a record".to_string()).is_none());
-    assert!(submit(vm.node(), vec!["not a map".to_string()]).is_none());
-    assert!(submit(vm.node(), HashMap::from([("label".to_string(), 1_i64)])).is_none());
+    assert!(submit(vm.node(), "not a record".to_string(), Some("badarg")).is_none());
+    assert!(submit(vm.node(), vec!["not a map".to_string()], Some("badarg")).is_none());
     assert!(
         submit(
             vm.node(),
-            HashMap::from([("label".to_string(), Bytes::from(vec![0xff]))])
+            HashMap::from([("label".to_string(), 1_i64)]),
+            Some("badarg")
         )
         .is_none()
     );
     assert!(
         submit(
             vm.node(),
-            HashMap::from([("label".to_string(), "x".repeat(65_537))])
+            HashMap::from([("label".to_string(), Bytes::from(vec![0xff]))]),
+            Some("badarg")
+        )
+        .is_none()
+    );
+    assert!(
+        submit(
+            vm.node(),
+            HashMap::from([("label".to_string(), "x".repeat(65_537))]),
+            Some("system_limit")
         )
         .is_none()
     );
@@ -287,7 +346,8 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
         event(
             vm.node(),
             "optional",
-            HashMap::from([("draft".to_string(), "not a map".to_string())])
+            HashMap::from([("draft".to_string(), "not a map".to_string())]),
+            Some("badarg")
         )
         .is_none()
     );
@@ -342,7 +402,7 @@ fn alias_lookups_and_nested_records_share_candidate_byte_node_and_depth_limits()
                     "dreamvm_liveview",
                     "mount",
                     &args,
-                    Duration::from_secs(10),
+                    Duration::from_secs(5),
                 )
                 .unwrap(),
         );

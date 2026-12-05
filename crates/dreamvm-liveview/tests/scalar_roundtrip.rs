@@ -1,6 +1,8 @@
 //! Actual linked callbacks preserve scalar, tracking and event protocol boundaries.
 #![forbid(unsafe_code)]
 
+use dreamvm::codec::ExceptionClass;
+use dreamvm::imports::ImportError;
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
@@ -196,7 +198,7 @@ fn exact_i64_native_assigns_and_actual_string_browser_values() {
             .unwrap(),
             vec![count.to_string()]
         );
-        let (_, _, assigns, _, _) = view::handle_event_blocking(
+        let (tag, reply, assigns, pushes, navigation) = view::handle_event_blocking(
             vm.node(),
             "scalar_range".into(),
             "set".into(),
@@ -205,19 +207,34 @@ fn exact_i64_native_assigns_and_actual_string_browser_values() {
             TIMEOUT,
         )
         .unwrap();
+        assert_eq!(tag, atom("ready"));
+        assert!(reply.is_none() && pushes.is_empty());
+        assert_eq!(navigation, atom("nil"));
         assert_eq!(assigns.count, count);
     }
-    assert!(
-        view::handle_event_blocking(
-            vm.node(),
-            "scalar_range".into(),
-            "set".into(),
-            HashMap::from([("count".into(), "invalid".into())]),
-            Counter { count: 7 },
-            TIMEOUT
-        )
-        .is_err()
-    );
+    // The refusal must surface as a raised `badarg`, not any other error
+    // category (timeout, decode failure, dispatch artifact).
+    match view::handle_event_blocking(
+        vm.node(),
+        "scalar_range".into(),
+        "set".into(),
+        HashMap::from([("count".into(), "invalid".into())]),
+        Counter { count: 7 },
+        TIMEOUT,
+    )
+    .map(|_| ())
+    {
+        Err(ImportError::Raised(exception)) => {
+            assert_eq!(exception.class, ExceptionClass::Error);
+            assert_eq!(
+                exception.reason.as_atom().as_ref().map(Atom::as_str),
+                Some("badarg"),
+                "invalid scalar must refuse as badarg, got {:?}",
+                exception.reason
+            );
+        }
+        other => panic!("expected a badarg callback refusal, got {other:?}"),
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 #[test]

@@ -2,6 +2,8 @@
 //! structural reply passes naturally into the bounded continuation callback.
 #![forbid(unsafe_code)]
 
+use dreamvm::codec::ExceptionClass;
+use dreamvm::imports::ImportError;
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
@@ -327,6 +329,8 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
         assert_eq!(tag, atom("host"));
         assert_eq!(name, atom("liveview_contract_host"));
         assert_eq!(timeout, 1000);
+        assert!(matches!(request, RequestMessage::HTTPReady));
+        assert!(matches!(continuation, Continuation::HTTPReady));
         let reply = service
             .call_blocking(
                 HostEnvelope {
@@ -353,8 +357,21 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
         assert!(event_reply.is_none());
         assert_eq!(assigns.app, app);
         assert_eq!(assigns.count, 7);
-        assert_eq!(assigns.rows.rows().len(), 1);
-        let (_, target, deadline, request, _) = view::handle_event_blocking(
+        assert_eq!(assigns.status, "published");
+        assert_eq!(
+            assigns.detail.as_ref().expect("detail component").0.label,
+            app
+        );
+        assert_eq!(
+            assigns.rows.rows(),
+            &[(
+                RowKey::from("row"),
+                Detail {
+                    label: "bounded".into()
+                }
+            )]
+        );
+        let (tag, target, deadline, request, continuation) = view::handle_event_blocking(
             vm.node(),
             "host_contract".into(),
             "control".into(),
@@ -363,6 +380,7 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
             TIMEOUT,
         )
         .unwrap();
+        assert_eq!(tag, atom("host"));
         assert_eq!(target, atom("liveview_contract_control"));
         assert_eq!(deadline, 250);
         let controlled = control
@@ -376,20 +394,48 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
             .unwrap();
         assert_eq!(controlled.app, app);
         assert_eq!(controlled.count, 7);
-        assert!(
-            view::handle_event_blocking(
-                vm.node(),
-                "host_contract".into(),
-                "set".into(),
-                HashMap::from([("count".into(), "-1".into())]),
-                assigns.clone(),
-                TIMEOUT
-            )
-            .is_err()
-        );
+        // Complete the control continuation like the mount and Set legs.
+        let (tag, event_reply, resumed, _, _) = view::resume_host_blocking(
+            vm.node(),
+            "host_contract".into(),
+            Wrapped { value: continuation },
+            Wrapped { value: controlled },
+            Some(assigns.clone()),
+            true,
+            true,
+            TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(tag, atom("ready"));
+        assert_eq!(event_reply, Some(vec![("status".into(), "handled".into())]));
+        assert_eq!(resumed.app, app);
+        assert_eq!(resumed.count, 7);
+        // An out-of-range service slot must refuse as a raised `badarg` before
+        // any request is sent, not as any other error category.
+        match view::handle_event_blocking(
+            vm.node(),
+            "host_contract".into(),
+            "set".into(),
+            HashMap::from([("count".into(), "-1".into())]),
+            assigns.clone(),
+            TIMEOUT,
+        )
+        .map(|_| ())
+        {
+            Err(ImportError::Raised(exception)) => {
+                assert_eq!(exception.class, ExceptionClass::Error);
+                assert_eq!(
+                    exception.reason.as_atom().as_ref().map(Atom::as_str),
+                    Some("badarg"),
+                    "invalid service slot must refuse as badarg, got {:?}",
+                    exception.reason
+                );
+            }
+            other => panic!("expected a badarg callback refusal, got {other:?}"),
+        }
         assert_eq!(count.load(Ordering::SeqCst), 7);
 
-        let (_, _, _, request, continuation) = view::handle_event_blocking(
+        let (tag, target, deadline, request, continuation) = view::handle_event_blocking(
             vm.node(),
             "host_contract".into(),
             "set".into(),
@@ -398,6 +444,9 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
             TIMEOUT,
         )
         .unwrap();
+        assert_eq!(tag, atom("host"));
+        assert_eq!(target, atom("liveview_contract_host"));
+        assert_eq!(deadline, 1000);
         let reply = service
             .call_blocking(
                 HostEnvelope {
@@ -407,7 +456,7 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
                 TIMEOUT,
             )
             .unwrap();
-        let (_, event_reply, updated, _, _) = view::resume_host_blocking(
+        let (tag, event_reply, updated, pushes, navigation) = view::resume_host_blocking(
             vm.node(),
             "host_contract".into(),
             Wrapped {
@@ -420,8 +469,28 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
             TIMEOUT,
         )
         .unwrap();
-        assert_eq!(updated.count, 42);
+        assert_eq!(tag, atom("ready"));
         assert_eq!(event_reply, Some(vec![("status".into(), "handled".into())]));
+        assert_eq!(
+            updated,
+            Reply {
+                app: app.into(),
+                count: 42,
+                status: "published".into(),
+                detail: Some(Component::new(Detail { label: app.into() })),
+                rows: KeyedRows::new(vec![(
+                    RowKey::from("row"),
+                    Detail {
+                        label: "bounded".into()
+                    }
+                )])
+                .unwrap(),
+            }
+        );
+        assert!(pushes.is_empty(), "ready Set must not push: {pushes:?}");
+        assert_eq!(navigation, atom("nil"));
+        // A failed exchange falls back to the retained original assigns with an
+        // unacknowledged status; acceptance pins the real timeout end to end.
         let (_, _, fallback, _, _) = failed::resume_host_blocking(
             vm.node(),
             "host_contract".into(),
