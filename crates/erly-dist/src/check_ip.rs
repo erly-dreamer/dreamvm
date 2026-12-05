@@ -66,8 +66,10 @@ pub type SharedIfaceProvider = Arc<dyn IfaceProvider>;
 
 /// Construct a `SharedIfaceProvider` backed by the real system enumeration.
 ///
-/// Cheap (one allocation); the resulting `Arc` clones on every accept
-/// without re-creating the inner `SystemIfaceProvider`.
+/// Cheap (one allocation). The acceptors borrow the provider for the
+/// duration of each check (`AcceptOptions::iface_provider`); cloning the
+/// `Arc` only adds another shareable handle, it does not re-create the
+/// inner `SystemIfaceProvider`.
 pub fn system_iface_provider() -> SharedIfaceProvider {
     Arc::new(SystemIfaceProvider)
 }
@@ -203,7 +205,7 @@ mod tests {
     fn same_subnet_loopback_ipv4() {
         // Loopback: /8 netmask (255.0.0.0).
         let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         assert!(is_same_subnet(v4(127, 0, 0, 1), &ifaces));
         assert!(is_same_subnet(v4(127, 0, 0, 2), &ifaces));
         assert!(is_same_subnet(v4(127, 1, 2, 3), &ifaces));
@@ -216,7 +218,7 @@ mod tests {
             0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
         );
         let iface = make_iface_v6(Ipv6Addr::LOCALHOST, netmask);
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         let lo = IpAddr::V6(Ipv6Addr::LOCALHOST);
         assert!(is_same_subnet(lo, &ifaces));
     }
@@ -228,7 +230,7 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 10),
             Ipv4Addr::new(255, 255, 255, 0),
         );
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         assert!(is_same_subnet(v4(192, 168, 1, 20), &ifaces));
         assert!(is_same_subnet(v4(192, 168, 1, 254), &ifaces));
     }
@@ -240,7 +242,7 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 1),
             Ipv4Addr::new(255, 255, 255, 0),
         );
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         assert!(!is_same_subnet(v4(192, 168, 2, 1), &ifaces));
     }
 
@@ -248,7 +250,7 @@ mod tests {
     fn different_subnet_ipv4_second_octet_differs() {
         // /16 netmask: 10.1.x.x vs 10.2.x.x are different subnets.
         let iface = make_iface_v4(Ipv4Addr::new(10, 1, 0, 1), Ipv4Addr::new(255, 255, 0, 0));
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         assert!(!is_same_subnet(v4(10, 2, 0, 1), &ifaces));
     }
 
@@ -256,7 +258,7 @@ mod tests {
     fn different_subnet_ipv4_loopback_vs_non_loopback() {
         // Loopback interface with /8 netmask; 192.168.x.x peer is outside.
         let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         assert!(!is_same_subnet(v4(192, 168, 1, 1), &ifaces));
     }
 
@@ -266,7 +268,7 @@ mod tests {
         let netmask = Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0);
         let iface_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
         let iface = make_iface_v6(iface_ip, netmask);
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         let peer = v6([0x2001, 0xdb8, 0x1, 0x2, 0xffff, 0xffff, 0xffff, 0xffff]);
         assert!(is_same_subnet(peer, &ifaces));
     }
@@ -277,7 +279,7 @@ mod tests {
         let netmask = Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0);
         let iface_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1);
         let iface = make_iface_v6(iface_ip, netmask);
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         let peer = v6([0x2001, 0xdb8, 0x1, 0x3, 0, 0, 0, 1]);
         assert!(!is_same_subnet(peer, &ifaces));
     }
@@ -286,7 +288,7 @@ mod tests {
     fn different_subnet_mixed_v4_v6() {
         // A V4 interface cannot match a V6 peer.
         let iface = make_iface_v4(Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(255, 0, 0, 0));
-        let ifaces = vec![iface];
+        let ifaces = [iface];
         let v6_addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
         assert!(!is_same_subnet(v6_addr, &ifaces));
     }
@@ -296,7 +298,7 @@ mod tests {
         // OTP's terminating clause (`inet_tcp_dist.erl:588-589`) returns
         // `{false, PeerIP}` when the interface list is exhausted; we mirror
         // that with `false`.
-        let ifaces: Vec<if_addrs::Interface> = Vec::new();
+        let ifaces: [if_addrs::Interface; 0] = [];
         assert!(!is_same_subnet(v4(10, 0, 0, 1), &ifaces));
     }
 
@@ -309,7 +311,7 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 1),
             Ipv4Addr::new(255, 255, 255, 0),
         );
-        let ifaces = vec![iface_a, iface_b];
+        let ifaces = [iface_a, iface_b];
         // Peer is in iface_b's subnet but not iface_a's; OTP iterates to
         // the matching iface and permits.
         assert!(is_same_subnet(v4(192, 168, 1, 42), &ifaces));

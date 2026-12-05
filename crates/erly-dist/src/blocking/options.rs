@@ -22,7 +22,11 @@ pub type WaitPendingResolver =
 
 /// Assigns a concrete node identity to an inbound dynamic-name peer.
 ///
-/// The assigned name is still passed through the listener accept predicate.
+/// The plaintext listener passes the assigned name through its accept
+/// predicate, and only [`AcceptDecision::Accept`] continues that handshake;
+/// every other decision refuses the peer with `not_allowed`. The TLS
+/// listener has no accept predicate, so a successful assignment there
+/// always proceeds.
 pub type DynamicNameAssigner =
     std::sync::Arc<dyn Fn(&str) -> Option<(NodeName, u32)> + Send + Sync>;
 
@@ -117,34 +121,7 @@ impl Default for ConnectOptions {
 impl ConnectOptions {
     /// Validate fields that have invariants not enforced by their types.
     pub(crate) fn validate(&self) -> Result<(), DistBlockingError> {
-        let intensity = self.tick.tick_intensity;
-        if !(4..=1000).contains(&intensity) {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
-            });
-        }
-        // Integer division rounds toward zero, so a tiny `net_ticktime`
-        // computes a zero interval, which would fire a tick on every poll
-        // slice. Same 1ms floor as `BlockingDistState::set_net_ticktime`.
-        if self.tick.tick_interval() < Duration::from_millis(1) {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "net_ticktime / tick_intensity must be at least 1ms; \
-                         increase net_ticktime or decrease tick_intensity",
-            });
-        }
-        let warn = self.tick.backpressure_warn_pct;
-        let recover = self.tick.backpressure_recover_pct;
-        if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
-            });
-        }
-        if self.tick.max_pending_writes_bytes == 0 {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
-            });
-        }
-        Ok(())
+        self.tick.validate()
     }
 }
 
@@ -200,10 +177,14 @@ pub struct AcceptOptions {
     /// netmask reported by `if_addrs::get_if_addrs()`, mirroring OTP's
     /// bitwise `PeerIp band Netmask =:= ListenIp band Netmask` test.
     ///
-    /// If the listener is bound to a wildcard address (`0.0.0.0` / `::`)
-    /// and no matching interface is found, the check permits the connection
-    /// (same permissive fallback OTP uses when `inet:getif/1` returns an
-    /// unexpected shape).
+    /// Fallback: if the interface enumeration itself fails, the check
+    /// permits the connection (a deliberate soft-permit divergence from
+    /// OTP, which exits the connection process through `dist_util:shutdown/3`
+    /// (`exit(Reason)`, `dist_util.erl:415-424`) when `inet_tcp_dist` cannot
+    /// enumerate interfaces (`?shutdown(no_node)` at `inet_tcp_dist.erl:566`);
+    /// see [`crate::check_ip::check_ip_for_peer`]). A successful enumeration
+    /// with no matching interface rejects the peer, regardless of whether
+    /// the listener is bound to a wildcard address.
     ///
     /// Default: `false` (matching OTP's default when `check_ip` env var is
     /// unset).
@@ -267,34 +248,7 @@ impl fmt::Debug for AcceptOptions {
 impl AcceptOptions {
     /// Validate fields that have invariants not enforced by their types.
     pub(crate) fn validate(&self) -> Result<(), DistBlockingError> {
-        let intensity = self.tick.tick_intensity;
-        if !(4..=1000).contains(&intensity) {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "tick_intensity must be in the range 4..=1000 per dist_util.erl",
-            });
-        }
-        // Integer division rounds toward zero, so a tiny `net_ticktime`
-        // computes a zero interval, which would fire a tick on every poll
-        // slice. Same 1ms floor as `BlockingDistState::set_net_ticktime`.
-        if self.tick.tick_interval() < Duration::from_millis(1) {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "net_ticktime / tick_intensity must be at least 1ms; \
-                         increase net_ticktime or decrease tick_intensity",
-            });
-        }
-        let warn = self.tick.backpressure_warn_pct;
-        let recover = self.tick.backpressure_recover_pct;
-        if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
-            });
-        }
-        if self.tick.max_pending_writes_bytes == 0 {
-            return Err(DistBlockingError::InvalidTickConfig {
-                reason: "max_pending_writes_bytes must be at least 1; a zero watermark refuses every outbound message",
-            });
-        }
-        Ok(())
+        self.tick.validate()
     }
 }
 

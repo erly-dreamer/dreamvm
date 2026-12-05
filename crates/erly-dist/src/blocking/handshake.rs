@@ -1406,26 +1406,22 @@ pub(crate) fn resolve_peer(
         })?
         .collect();
 
-    let filtered: Vec<SocketAddr> = match options.address_family {
-        AddressFamily::V4 => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
-        AddressFamily::V6 => addrs.into_iter().filter(|a| a.is_ipv6()).collect(),
-        AddressFamily::Auto => {
-            let v4: Vec<_> = addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
-            if !v4.is_empty() {
-                v4
-            } else {
-                addrs.into_iter().filter(|a| a.is_ipv6()).collect()
-            }
-        }
+    // First preferred address in resolution order, with an IPv6 fallback
+    // for `Auto`. The resolver's Vec is scanned in place; no filtered copy.
+    let chosen = match options.address_family {
+        AddressFamily::V4 => addrs.iter().find(|a| a.is_ipv4()).copied(),
+        AddressFamily::V6 => addrs.iter().find(|a| a.is_ipv6()).copied(),
+        AddressFamily::Auto => addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.iter().find(|a| a.is_ipv6()))
+            .copied(),
     };
 
-    filtered
-        .into_iter()
-        .next()
-        .ok_or_else(|| DistBlockingError::NoAddress {
-            host: host.to_owned(),
-            family: options.address_family,
-        })
+    chosen.ok_or_else(|| DistBlockingError::NoAddress {
+        host: host.to_owned(),
+        family: options.address_family,
+    })
 }
 
 #[cfg(test)]

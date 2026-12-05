@@ -43,8 +43,11 @@ pub trait BlockingTransport: io::Read + io::Write {
 
     /// Half-close the write side of the connection.
     ///
-    /// Best-effort; callers discard errors. For TLS transports this should
-    /// include a `close_notify` alert before the TCP half-close.
+    /// For TLS transports this should include a `close_notify` alert before
+    /// the TCP half-close. Explicit close paths report this result to the
+    /// caller (`DistConnection::close` / `TlsDistConnection::close` return
+    /// the shutdown error); destructor cleanup is best-effort and discards
+    /// it.
     fn shutdown_write(&mut self) -> io::Result<()>;
 
     /// The underlying socket file descriptor.

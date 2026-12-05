@@ -7,10 +7,12 @@
 //! # Platform strategy
 //!
 //! - **Linux / Android / FreeBSD** (`cfg(any(target_os = "linux", target_os = "android",
-//!   target_os = "freebsd"))`): `eventfd(2)`. Single-descriptor, no read/write
-//!   side distinction, no SIGPIPE possible. `write(1u64)` signals; `read()`
-//!   drains. Multiple writes before a read coalesce into a single event counter
-//!   (level-triggered, as the waker contract requires).
+//!   target_os = "freebsd"))`): `eventfd(2)`. One kernel object (held as two
+//!   owned descriptors: the original in the adapter and a duplicate shared by
+//!   wakers), no read/write side distinction, no SIGPIPE possible.
+//!   `write(1u64)` signals; `read()` drains. Multiple writes before a read
+//!   coalesce into a single event counter (level-triggered, as the waker
+//!   contract requires).
 //!
 //! - **Other POSIX (macOS, illumos, ...)**: `socketpair(AF_UNIX, SOCK_STREAM)`.
 //!   The adapter holds the read end; wakers share the write end via
@@ -44,9 +46,10 @@ use crate::AdapterWaker;
 pub struct PipeWaker {
     /// Write end of the wakeup descriptor, shared via Arc.
     ///
-    /// On Linux/FreeBSD this is the eventfd itself (single fd; no read/write
-    /// distinction -- just a counter). On other POSIX platforms this is the
-    /// write end of a `socketpair(AF_UNIX, SOCK_STREAM)` pair.
+    /// On Linux/FreeBSD this is a duplicate of the eventfd descriptor (the
+    /// kernel object is a single counter; no read/write distinction). On
+    /// other POSIX platforms this is the write end of a
+    /// `socketpair(AF_UNIX, SOCK_STREAM)` pair.
     pub(crate) tx: Arc<OwnedFd>,
 }
 
@@ -136,8 +139,10 @@ mod platform {
 
     pub(super) fn create_wakeup_pipe() -> io::Result<WakeupPipe> {
         let efd = EventFd::from_flags(EfdFlags::EFD_CLOEXEC).map_err(io::Error::from)?;
-        // EventFd is both read and write side -- there is only one fd.
-        // We keep the OwnedFd in rx and share a clone (via Arc) in tx.
+        // One kernel eventfd object behind two owned descriptors: rx keeps
+        // the original, tx keeps a `try_clone` duplicate. The Arc shares the
+        // tx descriptor handle across wakers; the kernel object is the
+        // single read and write side.
         let owned: OwnedFd = efd.into();
         let tx_fd = owned.try_clone()?;
         Ok(WakeupPipe {

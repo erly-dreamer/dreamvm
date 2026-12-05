@@ -51,6 +51,12 @@ const POLL_SLICE_MIN: Duration = Duration::from_millis(1);
 /// the wake and the accept, and a blocking `accept` would then park past the
 /// deadline with no way out. `WouldBlock` sends us back to the wait instead.
 ///
+/// The caller must own the listener's mode exclusively while this call is
+/// in flight: no other thread may flip `O_NONBLOCK` through a duplicate of
+/// the same socket (a mode change races the restore below and, on an
+/// untimed `accept`, defeats its blocking contract). Every in-tree caller
+/// holds the sole `TcpListener` handle for the duration.
+///
 /// Acceptance at expiry: a connection already in the accept queue when the
 /// call enters is accepted regardless of the deadline (so a zero-budget call
 /// still drains a queued peer), but once the bounded wait reports that the
