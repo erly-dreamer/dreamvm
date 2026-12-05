@@ -77,7 +77,7 @@ export PATH="$HOME/.local/bin:$PATH"
 dreamvm --version
 ```
 
-Run `dreamvm link` to install the 14 BEAM-tool compatibility launchers beside
+Run `dreamvm link` to install the BEAM-tool compatibility launchers beside
 `dreamvm`:
 
 ```console
@@ -85,8 +85,9 @@ dreamvm link "$HOME/.local/bin"
 ```
 
 `dreamvm link` creates entries for `erl`, `erlc`, `escript`, `ct_run`,
-`dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, `run_erl`, `to_erl`,
-`heart`, and `erl_call` (relative symlinks on Unix, hard links or copies with
+`dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, and `heart`, plus
+`run_erl` and `to_erl` on Unix and `erl_call` in builds with the
+`distribution` feature (relative symlinks on Unix, hard links or copies with
 `.exe` suffixes on Windows). Dispatch inspects the executable basename, so shell
 wrapper scripts are not equivalent. The command is idempotent: on Unix it
 refuses to overwrite regular files or directories even with `--force`, while

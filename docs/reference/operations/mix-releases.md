@@ -152,10 +152,11 @@ runtime with:
 dreamvm link --release-root /opt/my_app --revert
 ```
 
-The overlay covers only the programs DREAM implements: `erl`, `erlc`,
-`escript`, `ct_run`, `dialyzer`, `typer`, `run_erl`, and `to_erl`. The rest of
-the bundled ERTS, including `beam.smp`, `erlexec`, `heart`, and `erl_call`,
-is left in place and unused once `erl` starts DREAM. Because the overlay edits
+The overlay replaces each command DREAM can run that the bundled ERTS ships:
+`erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, and `heart`, plus
+`run_erl` and `to_erl` on Unix and `erl_call` in builds with the
+`distribution` feature. The rest of the bundled ERTS, including `beam.smp` and
+`erlexec`, is left in place and unused once `erl` starts DREAM. Because the overlay edits
 the deployed tree rather than the build, re-run it after each redeployment.
 
 Or leave ERTS out of the artifact, so the unmodified generated script resolves
