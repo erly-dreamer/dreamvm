@@ -348,7 +348,12 @@ mod tests {
     #[test]
     fn expect_integer_rejects_out_of_range() {
         use erly_etf::Sign;
-        // u64 magnitude above i64::MAX (positive) and above i64::MIN (negative).
+        // The nearest rejected magnitude on each side of each accepted
+        // boundary: positive above i64::MAX, negative beyond i64::MIN
+        // (magnitude i64::MAX + 1 is accepted as i64::MIN).
+        assert!(expect_integer(&bigint(Sign::Positive, (i64::MAX as u64) + 1), "ctx").is_err());
+        assert!(expect_integer(&bigint(Sign::Negative, (i64::MAX as u64) + 2), "ctx").is_err());
+        // Far larger magnitudes are rejected as well.
         assert!(expect_integer(&bigint(Sign::Positive, u64::MAX), "ctx").is_err());
         assert!(expect_integer(&bigint(Sign::Negative, u64::MAX), "ctx").is_err());
     }
