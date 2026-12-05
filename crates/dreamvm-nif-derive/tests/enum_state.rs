@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use dreamvm_core_word::AtomTable;
 use dreamvm_nif::{Atom, Decode, Encode, TurnByteScratch, TurnDecoder, encode_to_detached_slab};
+use erly_etf::Term;
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 enum Units {
@@ -70,9 +71,42 @@ enum ShadowLocals {
     },
 }
 
-#[derive(Encode)]
-struct MapPayload {
-    value: u64,
+#[test]
+fn encoded_wire_shapes_match_the_independently_stated_contract() {
+    // One representative per shape family, each compared against a wire shape
+    // stated directly as an ETF term rather than through another derive.
+    assert_eq!(
+        encoded_term(Units::Start),
+        Term::Atom(Atom::known("start")),
+        "a unit variant encodes as its snake-case tag atom"
+    );
+    assert_eq!(
+        encoded_term(Tuples::Start(42_u64)),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("start")),
+            Term::SmallInteger(42),
+        ]),
+        "an unnamed variant encodes as {{tag, values...}}"
+    );
+    assert_eq!(
+        encoded_term(Named::Start { value: 42_u64 }),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("start")),
+            Term::Map(vec![(
+                Term::Atom(Atom::known("value")),
+                Term::SmallInteger(42),
+            )]),
+        ]),
+        "a named variant encodes as {{tag, #{{field => value}}}}"
+    );
+    assert_eq!(
+        encoded_term(Positional::Start { value: 42_u64 }),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("start")),
+            Term::SmallInteger(42),
+        ]),
+        "a `#[term(tuple)]` named variant encodes as {{tag, values...}}"
+    );
 }
 
 fn decode_wire<T: for<'a> Decode<'a> + Debug + PartialEq>(source: impl Encode, expected: T) {
@@ -87,6 +121,19 @@ fn decode_wire<T: for<'a> Decode<'a> + Debug + PartialEq>(source: impl Encode, e
         })
         .expect("wire fixture decodes");
     assert_eq!(decoded, expected);
+}
+
+/// Decode the encoded wire of `value` through the generic ETF term decoder, so
+/// shape assertions stay independent of the derived codecs.
+fn encoded_term(value: impl Encode) -> Term {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let slab = encode_to_detached_slab(&value, Arc::clone(&atoms), None).expect("value encodes");
+    slab.with_turn_read(&[], |read, root| {
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(read, &atoms, &scratch);
+        Term::decode_beam(&dec, root)
+    })
+    .expect("encoded wire decodes as a generic ETF term")
 }
 
 fn roundtrip<T: Encode + for<'a> Decode<'a> + Clone + Debug + PartialEq>(value: T) {
@@ -127,8 +174,16 @@ fn generated_controls_do_not_reserve_unit_tuple_map_or_positional_variant_names(
         ("terminal", Named::Terminal { value: 42 }),
         ("variant0", Named::Variant0 { value: 42 }),
     ] {
+        // The decoder wire states the map payload directly as an ETF term, so
+        // the shape-sensitive assertion is independent of any derived codec.
         decode_wire(
-            (Atom::known(tag), MapPayload { value: 42 }),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known(tag)),
+                Term::Map(vec![(
+                    Term::Atom(Atom::known("value")),
+                    Term::SmallInteger(42),
+                )]),
+            ]),
             expected.clone(),
         );
         roundtrip(expected);
