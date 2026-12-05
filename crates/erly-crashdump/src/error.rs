@@ -11,8 +11,10 @@ pub enum CrashDumpError {
         offset: usize,
     },
 
-    /// The first line of the input is not the canonical
-    /// `=erl_crash_dump:N.N` header tag.
+    /// The first line of the input lacks the `=erl_crash_dump:`
+    /// header prefix, or the header tag carries no version. A
+    /// nonnumeric version is a [`CrashDumpError::SectionShape`]
+    /// instead.
     MissingHeader,
 
     /// The dump format version is newer than this parser supports.

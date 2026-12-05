@@ -8,11 +8,16 @@
 //! ## Quick start
 //!
 //! Read a dump and re-export its summary sections as OTP text. The
-//! encoder emits the summary projection only, so the re-encoded dump
-//! carries the same header, memory, process, port, ETS, scheduler,
-//! distribution, loaded-module, and atom fields:
+//! writer exports selected summary fields from the reader's
+//! projection for each section: header, memory, process, port, ETS,
+//! scheduler, distribution, loaded-module, and atom. It does not
+//! re-emit every field a real dump carries; a dump's dirty scheduler
+//! and dirty run queue sections, for example, have no summary
+//! projection and are dropped. The round-trip example below reads a
+//! dump first, so it needs the `reader` feature:
 //!
 //! ```
+//! # #[cfg(feature = "reader")] {
 //! let bytes = b"=erl_crash_dump:0.5\n\
 //!     Wed Jan  1 00:00:00 2025\n\
 //!     Slogan: test\n\
@@ -29,6 +34,7 @@
 //! assert_eq!(again.header.slogan, "test");
 //! assert_eq!(again.atoms.atoms.len(), 1);
 //! assert!(!again.is_truncated());
+//! # }
 //! ```
 //!
 //! ## Background
@@ -507,11 +513,13 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>, channels: &HashMap<&str, 
 /// `owner: None` would otherwise come back from the reader as a
 /// fabricated pid.
 ///
-/// The reader stores ETS memory as `Words: <n>` multiplied by the
-/// 8-byte BEAM word (with saturation); we emit
-/// `memory_bytes.div_ceil(8)`, so the round-trip recovers
-/// `memory_bytes` exactly only for word-aligned values. Unaligned
-/// values come back rounded up to the next word.
+/// Encoding emits `memory_bytes.div_ceil(8)` as `Words:`; reading
+/// reconstructs the bytes by multiplying the word count back by
+/// the 8-byte BEAM word with saturation. Word-aligned values
+/// round-trip exactly. Unaligned values come back rounded up to
+/// the next word boundary, except when that multiplication
+/// saturates: a value that rounds up to `2^61` words (e.g.
+/// `u64::MAX`) reconstructs as `u64::MAX` exactly.
 fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
     out.push_str("=ets");
     if let Some(owner) = &table.owner {

@@ -9,7 +9,10 @@
 //!
 //! ## Quick start
 //!
+//! The parser needs the `reader` feature:
+//!
 //! ```
+//! # #[cfg(feature = "reader")] {
 //! let bytes = b"=erl_crash_dump:0.5\n\
 //!     Wed Jan  1 00:00:00 2025\n\
 //!     Slogan: test\n\
@@ -23,6 +26,7 @@
 //! assert_eq!(dump.header.slogan, "test");
 //! assert_eq!(dump.atoms.atoms.len(), 1);
 //! assert!(!dump.is_truncated());
+//! # }
 //! ```
 //!
 //! ## Background
@@ -170,12 +174,14 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// # Errors
 ///
 /// - [`CrashDumpError::InvalidUtf8`]: bytes are not valid UTF-8.
-/// - [`CrashDumpError::MissingHeader`]: first line is not `=erl_crash_dump:N.N`.
+/// - [`CrashDumpError::MissingHeader`]: first line lacks the
+///   `=erl_crash_dump:` prefix, or the header tag carries no version.
 /// - [`CrashDumpError::UnsupportedVersion`]: dump version is newer than 0.5.
 /// - [`CrashDumpError::MissingHeaderField`]: a required header field is absent.
 /// - [`CrashDumpError::TruncatedAtRequiredField`]: dump is truncated before a required field.
 /// - [`CrashDumpError::SectionShape`]: the dump is structurally not a
-///   crash dump (atom count is not a u32, atom-count cap exceeded).
+///   crash dump (the version tag or atom count is not a number, or
+///   the atom count exceeds its cap).
 ///   Per-line malformed values inside section bodies do **not** raise
 ///   `SectionShape`; they are recorded in [`CrashDump::parse_warnings`]
 ///   and the line is skipped.
