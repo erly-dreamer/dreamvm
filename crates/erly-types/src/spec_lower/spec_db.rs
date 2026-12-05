@@ -703,6 +703,15 @@ mod tests {
         }
     }
 
+    fn remote_call(module: &str, name: &str, args: Vec<TypeExpr>) -> TypeExpr {
+        TypeExpr::Call {
+            module: Some(Atom::known(module)),
+            name: Atom::known(name),
+            args,
+            anno: Anno::default(),
+        }
+    }
+
     fn atom_lit(value: &str) -> TypeExpr {
         TypeExpr::Atom {
             value: Atom::known(value),
@@ -1196,6 +1205,32 @@ mod tests {
         assert!(
             !is_subtype(&ctx, ret, ctx.integer()),
             "handle() must be nominal (opaque) outside its module"
+        );
+    }
+
+    #[test]
+    fn same_module_qualified_opaque_reference_stays_an_opaque() {
+        let ctx = TypeCtx::new();
+        // -opaque handle() :: integer().
+        // -spec get() -> m:handle().
+        let db = build(vec![
+            type_form(AstTypeKind::Opaque, "handle", &[], builtin("integer")),
+            spec_form("get", vec![], remote_call("m", "handle", vec![])),
+        ]);
+        let lowered = lower_spec_db(&ctx, &db);
+        let ret = only_spec(&lowered, "get", 0).clauses[0].ret;
+
+        let m = module();
+        // The qualified spelling names the enclosing module's declaration,
+        // so it must reach the same opaque body resolution as the
+        // unqualified `handle()` spelling: transparent inside m.
+        assert!(
+            is_subtype_in(&ctx, ret, ctx.integer(), Some(&m)),
+            "m:handle() inside m is the same opaque declaration as handle()"
+        );
+        assert!(
+            !is_subtype(&ctx, ret, ctx.integer()),
+            "the qualified spelling stays nominal outside its module too"
         );
     }
 

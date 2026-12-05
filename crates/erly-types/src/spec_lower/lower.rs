@@ -619,11 +619,24 @@ fn lower_remote_type(
     local: Option<&LocalScope>,
 ) -> Type {
     let lowered_args: Vec<Type> = args.iter().map(|a| lower(ctx, a, scope, local)).collect();
-    let r = TypeRef::new(
-        ModuleRef::from_atom(module),
-        name.clone(),
-        clamp_arity(args.len()),
-    );
+    let module_ref = ModuleRef::from_atom(module);
+    let arity = clamp_arity(args.len());
+    // A qualified call naming the enclosing module denotes the same
+    // declaration as the unqualified spelling, so it keeps the local
+    // declaration's kind: an in-module `-opaque` lowers to an opaque
+    // atom (what `lower_local_call` emits) rather than a transparent
+    // `user_type` reference.
+    if let Some(local) = local
+        && local.module == module_ref
+        && let Some(kind) = local.declaration(name, arity)
+    {
+        let r = local.type_ref(name, arity);
+        return match kind {
+            LocalTypeKind::Transparent => ctx.user_type(r, lowered_args),
+            LocalTypeKind::Opaque => ctx.opaque(r, lowered_args),
+        };
+    }
+    let r = TypeRef::new(module_ref, name.clone(), arity);
     ctx.user_type(r, lowered_args)
 }
 
@@ -640,15 +653,18 @@ fn eval_int_literal(expr: &TypeExpr) -> Option<i128> {
 }
 
 /// Convert a [`BigInt`] (sign + little-endian base-256 digits) to `i128`,
-/// returning `None` on overflow.
+/// returning `None` on overflow. The signed minimum is admitted: its
+/// magnitude `2^127` has no positive `i128` form, but the negative value
+/// is exactly `i128::MIN`.
 fn bigint_to_i128(b: &BigInt) -> Option<i128> {
-    let mut mag: i128 = 0;
+    let mut mag: u128 = 0;
     for &digit in b.digits.iter().rev() {
-        mag = mag.checked_mul(256)?.checked_add(i128::from(digit))?;
+        mag = mag.checked_mul(256)?.checked_add(u128::from(digit))?;
     }
     match b.sign {
-        Sign::Positive => Some(mag),
-        Sign::Negative => mag.checked_neg(),
+        Sign::Positive => i128::try_from(mag).ok(),
+        Sign::Negative if mag == 1u128 << 127 => Some(i128::MIN),
+        Sign::Negative => i128::try_from(mag).ok().map(|v| -v),
     }
 }
 
@@ -893,6 +909,27 @@ mod tests {
         };
         let got = lower_type_expr(&ctx, &big, &empty_scope());
         let expected = ctx.int_range(IntRange::singleton(-300));
+        assert!(same(&ctx, got, expected));
+    }
+
+    #[test]
+    fn signed_minimum_big_integer_literal_lowers_precisely() {
+        let ctx = TypeCtx::new();
+        // -2^127, the representable i128 minimum: its magnitude 2^127
+        // (LE digits 15 zeros then 0x80) has no positive i128 form, but
+        // the negative value is exactly `i128::MIN`, so the literal must
+        // lower to the singleton range rather than widen to integer().
+        let mut digits = vec![0u8; 15];
+        digits.push(0x80);
+        let min = TypeExpr::BigInteger {
+            value: BigInt {
+                sign: Sign::Negative,
+                digits,
+            },
+            anno: Anno::default(),
+        };
+        let got = lower_type_expr(&ctx, &min, &empty_scope());
+        let expected = ctx.int_range(IntRange::singleton(i128::MIN));
         assert!(same(&ctx, got, expected));
     }
 
