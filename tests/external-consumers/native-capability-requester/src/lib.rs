@@ -93,7 +93,8 @@ pub enum BootFailureKind {
     Beam,
 }
 
-/// Prove Cargo feature unification cannot change `BootError`'s matchable shape.
+/// Pin `BootError`'s matchable shape as this fixture's workspace compiles it,
+/// where feature unification brings the Tokio-gated startup variants in.
 pub fn classify_boot_error(error: &BootError) -> BootFailureKind {
     match error {
         BootError::PanicAbort => BootFailureKind::PanicStrategy,
