@@ -31,6 +31,17 @@ fn test_pid() -> Pid {
     Pid::new(node, 1, 0, 1)
 }
 
+/// A second deterministic pid, distinct from [`test_pid`] by pid number
+/// within the same node incarnation, for fixtures that need two
+/// identities (list order, link targets, group leaders) so the assertions
+/// cannot confuse the request subject with the result. One `processes/0`
+/// reply cannot contain two creations of one node, so the creation stays
+/// fixed.
+fn other_pid() -> Pid {
+    let node = Atom::known("erly@host");
+    Pid::new(node, 2, 0, 1)
+}
+
 fn test_ref() -> Ref {
     let node = Atom::known("erly@host");
     Ref::new(node, 1, &[42, 1]).expect("valid ref")
@@ -199,7 +210,7 @@ fn process_list_parses_pid_list() {
     let (id, msg, parser) = erly_inspect::cluster::process::list(&mut rpc).expect("list");
     let _ = (id, msg); // We only care about parsing here.
     let pid1 = test_pid();
-    let pid2 = test_pid();
+    let pid2 = other_pid();
     let reply = make_list(vec![Term::Pid(pid1.clone()), Term::Pid(pid2.clone())]);
     let result = parser.parse(reply).expect("parse pid list");
     assert_eq!(result.len(), 2);
@@ -397,18 +408,21 @@ fn process_info_parses_registered_name_atom() {
 fn process_info_parses_group_leader() {
     let mut rpc = test_rpc();
     let pid = test_pid();
+    // The group leader is a different process than the inspected pid, so
+    // the fixture distinguishes the request subject from the result value.
+    let leader = other_pid();
     let keys = ProcessInfoKeys(vec![Item::GroupLeader]);
     let (_, _, parser) =
         erly_inspect::cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(Atom::known("group_leader")),
-        Term::Pid(pid.clone()),
+        Term::Pid(leader.clone()),
     )]);
     let result = parser
         .parse(reply)
         .expect("parse group_leader")
         .expect("alive");
-    assert_eq!(result.group_leader, Some(pid));
+    assert_eq!(result.group_leader, Some(leader));
 }
 
 #[test]
@@ -436,21 +450,27 @@ fn process_info_bare_undefined_element_is_unexpected_reply() {
 fn process_info_parses_links() {
     let mut rpc = test_rpc();
     let pid = test_pid();
+    // The linked pid is distinct from the inspected pid so the assertion
+    // proves the reported target is decoded, not echoed from the request.
+    let linked = other_pid();
     let keys = ProcessInfoKeys(vec![Item::Links]);
     let (_, _, parser) =
         erly_inspect::cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
     let reply = make_list(vec![tuple2(
         Term::Atom(Atom::known("links")),
-        make_list(vec![Term::Pid(pid.clone())]),
+        make_list(vec![Term::Pid(linked.clone())]),
     )]);
     let result = parser.parse(reply).expect("parse links").expect("alive");
-    assert_eq!(result.links, Some(vec![LinkTarget::Pid(pid)]));
+    assert_eq!(result.links, Some(vec![LinkTarget::Pid(linked)]));
 }
 
 #[test]
 fn process_info_parses_monitors_pid() {
     let mut rpc = test_rpc();
     let pid = test_pid();
+    // The monitored pid is distinct from the inspected pid for the same
+    // reason as the links fixture above.
+    let monitored = other_pid();
     let keys = ProcessInfoKeys(vec![Item::Monitors]);
     let (_, _, parser) =
         erly_inspect::cluster::process::info(&mut rpc, pid.clone(), keys).expect("info");
@@ -458,11 +478,14 @@ fn process_info_parses_monitors_pid() {
         Term::Atom(Atom::known("monitors")),
         make_list(vec![tuple2(
             Term::Atom(Atom::known("process")),
-            Term::Pid(pid.clone()),
+            Term::Pid(monitored.clone()),
         )]),
     )]);
     let result = parser.parse(reply).expect("parse monitors").expect("alive");
-    assert_eq!(result.monitors, Some(vec![MonitorTarget::Process(pid)]));
+    assert_eq!(
+        result.monitors,
+        Some(vec![MonitorTarget::Process(monitored)])
+    );
 }
 
 #[test]
@@ -503,9 +526,9 @@ fn process_info_bad_status_atom_returns_unexpected_shape() {
         Term::Atom(Atom::known("not_a_real_status")),
     )]);
     let err = parser.parse(reply).expect_err("bad status should fail");
-    // Post-ADR-0017, the decoder lives in erly-process-info; the
-    // context string carries the codec's call label rather than
-    // cluster's per-key string. Match the variant only.
+    // The shared process-info decoder (crate::process_info) carries the
+    // codec's call label as the context rather than cluster's per-key
+    // string. Match the variant only.
     assert!(
         matches!(err, ReplyParseError::UnexpectedShape { .. }),
         "expected UnexpectedShape, got {err:?}"
@@ -2183,8 +2206,8 @@ fn decode_string_handles_empty_nil() {
 // ---------------------------------------------------------------------------
 //
 // `Session::drive` shares the `Status::Unknown -> NodeDown` routing shape
-// with the 8 phase-9.5 live wrappers' `drive_pending` loops. The new
-// `DistEvent::Closed` wiring in `erly-erldist` + the matching handler in
+// with the other live inspection wrappers' drive loops. The
+// `DistEvent::Closed` wiring in `erly_dist` + the matching handler in
 // `erly_dist::rpc::Rpc::on_event` makes that routing reachable transparently:
 // every event feeds through `rpc.on_event`, which on `Closed` calls
 // `on_disconnect()` internally, draining pending state so the next
@@ -2211,9 +2234,9 @@ mod drive_loop_routing {
     /// internally, draining pending state; `rpc.poll(pending_id)` then
     /// returns `Status::Unknown`, which `Session::drive` surfaces as
     /// `SessionError::NodeDown`. The harness's `MockAdapter` is the same
-    /// mock used by the 8 phase-9.5 live wrappers' parallel routing
+    /// mock used by the other live inspection wrappers' parallel routing
     /// tests; cluster shares it now that the `Adapter` trait lives in
-    /// `erly-erldist`.
+    /// `erly_dist`.
     #[test]
     fn channel_close_after_send_surfaces_as_node_down() {
         let mut rpc = test_rpc();
@@ -2222,8 +2245,14 @@ mod drive_loop_routing {
 
         let result = session.process_list(Duration::from_secs(1));
         assert!(
-            matches!(result, Err(SessionError::NodeDown { .. })),
-            "expected SessionError::NodeDown after channel closure, got {result:?}"
+            matches!(
+                result,
+                Err(SessionError::NodeDown {
+                    reason: Some(erly_dist::NodeDownReason::ConnectionClosed),
+                })
+            ),
+            "expected SessionError::NodeDown with the mock's ConnectionClosed \
+             reason after channel closure, got {result:?}"
         );
     }
 }
@@ -2286,10 +2315,10 @@ fn ets_first_keys_parser_error_tuple() {
             err,
             ReplyParseError::RemoteError {
                 context: "erly_companion:ets_first_keys",
-                ..
-            }
+                reason: TermDescription::Atom(ref reason),
+            } if reason == "badarg"
         ),
-        "got: {err:?}"
+        "the remote reason must be retained alongside the context, got: {err:?}"
     );
 }
 
@@ -2367,7 +2396,7 @@ mod session_codec_delegation {
     use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_etf::Term;
     use erly_inspect::cluster::{ReplyParseError, Session, SessionError};
-    use erly_inspect::net_kernel::StartedKind;
+    use erly_inspect::net_kernel::{NameDomain, NameType, StartedKind};
     use erly_symbols::{Atom, NodeName, Pid};
     use std::time::Duration;
 
@@ -2416,6 +2445,9 @@ mod session_codec_delegation {
             .expect("net_kernel_state");
         assert!(matches!(state.started, StartedKind::Static));
         assert_eq!(state.name.as_ref().map(|a| a.as_str()), Some("peer@host"));
+        // The rest of the reply map flows through the cluster route too.
+        assert!(matches!(state.name_type, Some(NameType::Static)));
+        assert!(matches!(state.name_domain, Some(NameDomain::Longnames)));
     }
 
     #[test]
@@ -2502,6 +2534,7 @@ mod session_codec_delegation {
             .expect("globally_registered_names");
         assert_eq!(names.len(), 2);
         assert!(matches!(&names[0], Term::Atom(a) if a.as_str() == "my_service"));
+        assert!(matches!(&names[1], Term::Atom(a) if a.as_str() == "other_service"));
     }
 
     // -----------------------------------------------------------------------
@@ -2651,13 +2684,11 @@ mod session_companion_tests {
         );
     }
 
-    /// code:which -> charlist path (the real OTP shape: STRING_EXT decodes to
-    /// Term::List of SmallInteger), then ets_first_keys -> {ok, [key1]}: happy
-    /// path through the probe + actual call.
-    ///
-    /// The previous test used Term::Binary, which never matches what real OTP
-    /// sends -- `code:which/1` encodes the path as STRING_EXT, which
-    /// erly-etf decodes to Term::List { elements: Vec<SmallInteger>, .. }.
+    /// code:which -> charlist path (the decoded shape of the STRING_EXT
+    /// carrier OTP uses for a byte-valued path within the STRING_EXT
+    /// limits; longer or non-byte lists travel as a plain list), then
+    /// ets_first_keys -> {ok, [key1]}: happy path through the probe +
+    /// actual call.
     #[test]
     fn companion_found_then_ets_first_keys_succeeds() {
         let mut rpc = test_rpc();
@@ -2978,7 +3009,7 @@ mod session_companion_tests {
 // ---------------------------------------------------------------------------
 
 mod session_system_info_badrpc {
-    use dreamvm_test_support::otp_harness::mock::MockAdapter;
+    use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom_term};
     use erly_dist::rpc::{LocalCaller, Rpc};
     use erly_etf::Term;
     use erly_inspect::cluster::{Session, SessionError};
@@ -2986,6 +3017,34 @@ mod session_system_info_badrpc {
     use erly_symbols::{Atom, NodeName};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// Extract each outgoing `rpc:call` the adapter recorded, in send
+    /// order: `(module, function, args)` from the
+    /// `{'$gen_call', _, {call, M, F, A, _}}` envelope.
+    fn sent_calls(sent: &[erly_dist::DistMessage]) -> Vec<(String, String, Vec<Term>)> {
+        sent.iter()
+            .filter_map(|msg| {
+                let erly_dist::DistMessage::RegSend { message, .. } = msg else {
+                    return None;
+                };
+                let Term::Tuple(envelope) = message else {
+                    return None;
+                };
+                let Term::Tuple(request) = &envelope[2] else {
+                    return None;
+                };
+                let (Term::Atom(m), Term::Atom(f)) = (&request[1], &request[2]) else {
+                    return None;
+                };
+                let args = match &request[3] {
+                    Term::List { elements, .. } => elements.clone(),
+                    Term::Nil => vec![],
+                    _ => return None,
+                };
+                Some((m.as_str().to_owned(), f.as_str().to_owned(), args))
+            })
+            .collect()
+    }
 
     fn test_rpc() -> Rpc {
         let caller =
@@ -3033,9 +3092,12 @@ mod session_system_info_badrpc {
         Term::Tuple(vec![a, b, c, d])
     }
 
-    /// A `badarg` exception reason, in each of the shapes OTP's
-    /// `rpc:call/4` + `catch` produce: `{badrpc, {'EXIT', {badarg, []}}}`,
-    /// `{badrpc, {'EXIT', badarg}}` and `{badrpc, badarg}`.
+    /// A `badarg` exception reason, in the shapes OTP's `rpc:call/4`
+    /// produces for remote failures: `{badrpc, {'EXIT', {badarg, Stack}}}`
+    /// (error with stack) and `{badrpc, {'EXIT', badarg}}` (exit / argument
+    /// error, `lib/kernel/src/rpc.erl::execute_call/3`), plus the bare
+    /// `{badrpc, badarg}`, which `rpc:call/4` does not itself produce but
+    /// which the classifier accepts as a robustness input.
     #[test]
     fn badarg_rejected_key_stays_none_and_remaining_keys_answer() {
         for badarg_reply in [
@@ -3070,6 +3132,28 @@ mod session_system_info_badrpc {
             assert_eq!(info.process_count, None);
             assert_eq!(info.schedulers_online, Some(8));
             assert_eq!(sent_count(&sent), 3, "every key in the slice is queried");
+            // Each query carried its own key selector, in slice order.
+            assert_eq!(
+                sent_calls(&sent.lock().expect("sent lock")),
+                vec![
+                    (
+                        "erlang".to_owned(),
+                        "system_info".to_owned(),
+                        vec![atom_term("otp_release")]
+                    ),
+                    (
+                        "erlang".to_owned(),
+                        "system_info".to_owned(),
+                        vec![atom_term("process_count")]
+                    ),
+                    (
+                        "erlang".to_owned(),
+                        "system_info".to_owned(),
+                        vec![atom_term("schedulers_online")]
+                    ),
+                ],
+                "each key must be queried with its own selector, in slice order"
+            );
         }
     }
 
