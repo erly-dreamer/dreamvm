@@ -1,11 +1,10 @@
-%% Exercises: jump (unconditional branch).
+%% Exercises: guarded clause selection.
 %%
-%% select_val already emits jump instructions internally, but this module
-%% uses an explicit if/case to force a jump opcode in isolation.
+%% branch/1 compiles to an is_lt comparison test with a fail label and two
+%% return paths (pinned OTP 29.1.2 emits no jump opcode here).
 -module(jump_test).
 -export([branch/1]).
 
 %% Returns 'yes' if N > 0, 'no' otherwise.
-%% The compiler emits a conditional + jump to the 'no' branch.
 branch(N) when N > 0 -> yes;
 branch(_) -> no.

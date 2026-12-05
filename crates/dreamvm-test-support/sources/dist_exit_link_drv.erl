@@ -22,7 +22,7 @@
 %%
 %%   * `collect_exit/2` (run on n1) drains the coordinator's mailbox for the
 %%     EXIT signal about a given remote pid, with a bounded wait. Returns the
-%%     exit Reason atom, or `none` if no EXIT arrived in the window -- THE
+%%     exit Reason term, or `none` if no EXIT arrived in the window: the
 %%     observable the differential asserts.
 %%
 %% The module is deliberately free of gen_server / OTP behaviours: it is a bare
@@ -41,8 +41,10 @@
 -define(PHASE_TIMEOUT, 10000).
 -define(REPLY_GRACE, 5000).
 
-%% Ensure the registered coordinator is running. Idempotent: a second start/0
-%% (e.g. a retry, or both rpc paths racing) returns ok without respawning.
+%% Ensure a coordinator is registered. Returns ok without spawning when one
+%% already is. Two racing callers can both observe `undefined` and each spawn
+%% a candidate; the register loser kills its own candidate and still returns
+%% ok, leaving the winner as the registered coordinator.
 start() ->
     case whereis(?COORD) of
         undefined ->
@@ -109,7 +111,7 @@ exit_remote(RemotePid, Reason) ->
 collect_exit(RemotePid, TimeoutMs) ->
     call({collect, RemotePid, TimeoutMs}).
 
-%% Reset the coordinator's recorded-exit state between scenarios.
+%% Drain the coordinator's currently queued EXIT messages between scenarios.
 clear() ->
     call(clear).
 

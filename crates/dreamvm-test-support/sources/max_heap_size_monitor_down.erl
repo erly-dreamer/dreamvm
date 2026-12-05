@@ -1,9 +1,10 @@
-%% max_heap_size_monitor_down: regression test for F2 -- max_heap_size kill
-%% reason propagated to monitor DOWN messages.
+%% max_heap_size_monitor_down: the `killed` reason of a max_heap_size kill
+%% reaches monitors as the DOWN reason.
 %%
-%% OTP `erl_gc.c::reached_max_heap_size` (line 3771) returns non-zero when
-%% MAX_HEAP_SIZE_KILL is set; the caller at line 1177 invokes
-%% `erts_set_self_exiting(c_p, am_killed)`.  The exit reason is the atom
+%% OTP `erl_gc.c::reached_max_heap_size` (defined at :3741) returns non-zero
+%% when MAX_HEAP_SIZE_KILL is set (the kill-flag return at :3803); the
+%% collection caller at :1205-1207 then invokes
+%% `erts_set_self_exiting(p, am_killed)` at :1208.  The exit reason is the atom
 %% `killed` (NOT `{max_heap_size, N}` and NOT the `kill` signal).
 %% OTP gc_SUITE.erl:202 and :230 both assert `{'DOWN', ..., killed}`.
 %%

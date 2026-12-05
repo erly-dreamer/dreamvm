@@ -180,6 +180,8 @@ load_rollback(Bytes, FallbackBytes) ->
         receive {linked_load_entered, _} -> error(duplicate_load_callback)
         after 0 -> true end
     after
+        %% Cleanup, not restoration: the keys only ever hold values this call
+        %% wrote, so erase (not restore) is the correct rollback.
         persistent_term:erase(Key),
         erase(linked_load_marker)
     end.

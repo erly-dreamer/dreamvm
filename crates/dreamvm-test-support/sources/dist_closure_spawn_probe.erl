@@ -89,7 +89,6 @@ probe_spawn_closure(TargetNode, Seed) ->
     ChildOnTarget = (node(Child) =:= TargetNode),
     receive
         {closure_ran, Ref, RanNode, InitCall, GotImm, GotHeap, GotLit} ->
-            drain_normal_exit(Child),
             {
                 spawn_ok,
                 ChildOnTarget,
@@ -101,13 +100,6 @@ probe_spawn_closure(TargetNode, Seed) ->
             }
     after ?TIMEOUT ->
         {spawn_timeout, TargetNode}
-    end.
-
-drain_normal_exit(Pid) ->
-    receive
-        {'EXIT', Pid, _} -> ok
-    after 0 ->
-        ok
     end.
 
 probe_spawn_opt_normal(TargetNode, Seed) ->

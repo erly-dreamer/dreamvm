@@ -1,7 +1,8 @@
 %% subsys_etf: ETF round-trip and codec phase controls for the perf rig.
 %%
-%% `run/1` encodes, decodes, checks equality, and folds crc32 over each ETF
-%% binary. The CRC is a strict byte-level differential. `encode_only/1` and
+%% `run/1` encodes, decodes, and checks equality each iteration, returning the
+%% ETF binary size plus the final iteration's crc32 (identical every pass for
+%% the fixed term) as a byte-level differential anchor. `encode_only/1` and
 %% `decode_only/1` use the same nested term to separate the codec phases; the
 %% full round-trip remains the fidelity oracle.
 -module(subsys_etf).

@@ -4,14 +4,17 @@
 %% "Higher-order provenance" rule: a fun sent from Q to P executes as P, and
 %% its captured creator pid is ordinary data that grants no execution identity.
 %%
-%% The decisive OTP 29 fact this pins is the CREATOR normalisation. Since OTP
-%% 27, `erlang:fun_info(Fun, pid)` always reports the local `init` process
-%% regardless of which process or node created the fun:
+%% The decisive OTP 29 fact this pins is the LOCAL-fun CREATOR normalisation.
+%% Since OTP 27, `erlang:fun_info(Fun, pid)` on a LOCAL fun always reports the
+%% local `init` process, regardless of which process or node created the fun;
+%% an EXTERNAL fun (`M:F/A`) reports `{pid, undefined}` instead:
 %%
 %%   erts/preloaded/src/erlang.erl:11716 (fun_info/1 doc)
 %%     "Starting in Erlang/OTP 27, Pid always points to the local init
 %%      process, regardless of which process or node the fun was originally
 %%      created on."
+%%   erts/emulator/beam/erl_bif_info.c fun_info_2, case am_pid
+%%     `is_local_fun(funp) ? erts_init_process_id : am_undefined`
 %%
 %% Raw pids are not comparable across a DREAM/OTP differential, so the creator
 %% is reported through `process_info(Pid, registered_name)` and through

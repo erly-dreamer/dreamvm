@@ -26,7 +26,7 @@ run() ->
      System >= Atom + Binary + Code + Ets,
      case Three of
          [{atom, A}, {binary, B}, {atom, A}] ->
-             is_integer(A) andalso is_integer(B);
+             is_integer(A) andalso is_integer(B) andalso A >= 0 andalso B >= 0;
          _ -> false
      end,
      length(Long) =:= 80 andalso

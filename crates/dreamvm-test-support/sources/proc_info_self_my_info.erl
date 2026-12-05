@@ -1,8 +1,9 @@
 %% Differential probe: a process self-introspecting via the exact
 %% `proc_lib:my_info_1/3` LIST-key call -- `process_info(self(), [registered_name,
 %% dictionary, message_queue_len, links, trap_exit, status, messages, ...])` --
-%% while running its OWN termination code (inside the catch handler that proc_lib
-%% runs before it re-raises to exit) must see its LIVE state, never `undefined`.
+%% from inside the catch handler of its own caught error (where proc_lib's
+%% crash-report builder runs before it re-raises) must see its LIVE state,
+%% never `undefined`.
 %%
 %% A process is alive to ITSELF while running its own termination sequence; the
 %% transition to the not-alive `undefined` view is for OTHER observers / once the
@@ -15,7 +16,7 @@
 %%   lib/stdlib/src/proc_lib.erl        -- my_info_1/3 (the keys list)
 %%
 %% This reproduces the my_info_1 shape WITHOUT the full gen_server/supervisor
-%% stack: a worker seeds a dictionary + mailbox, crashes inside its OWN
+%% stack: a worker seeds a dictionary + mailbox, raises inside its OWN
 %% try/catch (the same situation proc_lib's exit_p crash report runs in: caught,
 %% still alive to self), reads the my_info_1 key list, and ships back the
 %% `dictionary` + `messages` values it observed.
@@ -43,7 +44,8 @@ worker(Parent) ->
     catch
         error:deliberate ->
             %% The exact key list proc_lib:my_info_1/3 reads while building a
-            %% crash report, run here as the worker's OWN termination code.
+            %% crash report, run here inside the worker's caught-error handler
+            %% (the worker sends the result and returns normally).
             Keys = [registered_name, dictionary, message_queue_len,
                     links, trap_exit, status, messages],
             PInfo = erlang:process_info(self(), Keys),

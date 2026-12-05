@@ -1,8 +1,8 @@
-%% G1 acceptance fixture: minimal gen_server callback module.
+%% Minimal gen_server callback module: a simple integer counter.
 %%
-%% Implements a simple integer counter as a gen_server behaviour.
-%% Used to verify:
-%%   - Criteria 1: gen_server starts, handles calls, terminates cleanly.
+%% Drives the gen_server contract and the ping_pong benchmark workload
+%% (see ping_pong_bench.erl): gen_server starts, handles calls, and
+%% terminates cleanly.
 %%
 %% OTP source citation:
 %%   lib/stdlib/src/gen_server.erl

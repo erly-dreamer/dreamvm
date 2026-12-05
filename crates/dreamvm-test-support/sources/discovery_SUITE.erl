@@ -1,6 +1,6 @@
 %%% Comprehensive CT discovery suite for DREAM vs OTP 29.0.1 differential.
 %%%
-%%% Covers the full CT surface:
+%%% Covers:
 %%%   - all/0, suite/0, groups/0
 %%%   - init/end_per_suite, init/end_per_group, init/end_per_testcase
 %%%   - a require'd config key (ct:get_config)

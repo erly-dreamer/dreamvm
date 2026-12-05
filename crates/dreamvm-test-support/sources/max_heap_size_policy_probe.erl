@@ -1,7 +1,7 @@
 %% Reconstruct the recorded process-owned live-data and discarded-allocation
 %% cases independently of the existing mailbox-accounting fixture. A list has
 %% two heap words per cons cell. Build the retained list before enabling the
-%% limit so the explicit remote collection checks the parked live inventory.
+%% limit so the explicit remote collection runs with live retained data.
 %%
 %% OTP authority: erl_gc.c::major_collection includes allocated unused space
 %% and the prospective young block; minor_collection includes the potential
@@ -1752,6 +1752,9 @@ magic_unread_carrier_probe(Mode) ->
     {Pid, Ref} = spawn_opt(fun() ->
         receive magic_carrier_go -> ok
         after 5000 -> error(magic_carrier_go_timeout) end,
+        %% Baseline sampled after the parent's remote pre-collection (it runs
+        %% before `magic_carrier_go` is sent): the deltas below therefore span
+        %% dequeue and the receiver's own collection, not message arrival.
         Before = map_binary_usage(self()),
         receive {magic_carrier_value, Value} ->
             Dequeued = map_binary_usage(self()),
@@ -1773,7 +1776,9 @@ magic_unread_carrier_probe(Mode) ->
     {Mode, Result}.
 
 %% Observe each producer with enough ordinary and binary virtual heap to avoid
-%% collection between producing the reference and observing its credit.
+%% collection between producing the reference and observing its credit. The
+%% minima are a best-effort precondition: the probe asserts the before/after
+%% credit delta itself, not a collection count across the interval.
 magic_birth_and_recovery_credit() ->
     [magic_birth_credit(Kind) || Kind <- [atomics, counters, write_concurrency]]
         ++ [magic_recovery_credit()].

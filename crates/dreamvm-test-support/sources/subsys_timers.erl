@@ -5,10 +5,14 @@
 %% this workload drives
 %% N insertions + N div 2 cancellations + N div 2 firings through it.
 %%
-%% The firing delay is chosen large relative to how long cancelling N div 2
-%% timers takes, so a cancel always wins the race against its own timer:
-%% Cancelled = N div 2 and Fired = N - N div 2 deterministically, independent
-%% of machine load. Answer {N, Fired, Cancelled}.
+%% The firing delay (?DELAY_MS) is large relative to how long cancelling
+%% N div 2 timers normally takes, so a cancel usually wins the race against
+%% its own timer: Cancelled = N div 2 and Fired = N - N div 2. Under extreme
+%% load a timer can fire before its cancel: `cancel_timer/1` returns `false`
+%% and the timer counts in neither Cancelled nor Fired (failed cancellations
+%% never join ToFire). Its timeout message then either triggers
+%% `unexpected_timer` during collection or remains unread once collection
+%% has finished. Answer {N, Fired, Cancelled}.
 -module(subsys_timers).
 -export([run/1]).
 

@@ -38,8 +38,8 @@ stream_deflate(Chunks) ->
     ok = zlib:close(Z),
     iolist_to_binary([Body, Tail]).
 
-%% A moderately-compressible deterministic payload: a repeating 64-byte
-%% pattern with per-block variation so the compressor has real work to do.
+%% A deterministic payload: one 64-byte pattern block repeated to the
+%% requested size, giving the compressor long-range redundancy to squeeze.
 payload(Bytes) ->
     Block = list_to_binary([(X * 31 + 7) band 255 || X <- lists:seq(0, 63)]),
     Reps = (Bytes div 64) + 1,

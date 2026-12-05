@@ -130,7 +130,7 @@ graphemes_combining() -> string:to_graphemes([$a, 16#301, $b]).
 %% OTP 29.0.1: [97,"\r\n",98]  i.e. [97,[13,10],98]
 graphemes_crlf() -> string:to_graphemes(<<"a\r\nb">>).
 
-%% OTP 29.0.1: {[97,769],"b"} -- next_grapheme on a list returns rest as a list
+%% OTP 29.0.1: [[97,769],98]  (cluster at the head, rest as a list)
 next_grapheme_combining() -> string:next_grapheme([$a, 16#301, $b]).
 
 %% OTP 29.0.1: [104|<<"i">>]  (next_codepoint on a binary; improper cons)
@@ -260,10 +260,10 @@ prefix_match() -> string:prefix(<<"hello">>, <<"he">>).
 %% OTP 29.0.1: nomatch
 prefix_nomatch() -> string:prefix(<<"hello">>, <<"xy">>).
 
-%% OTP 29.0.1: <<"a-b-c">>
+%% OTP 29.0.1: [<<"a">>,<<"-">>,<<"b">>,<<"-">>,<<"c">>]
 replace_all() -> string:replace(<<"a.b.c">>, <<".">>, <<"-">>, all).
 
-%% OTP 29.0.1: [[769,97]]  (reverse keeps grapheme clusters intact, reordered)
+%% OTP 29.0.1: [[97,769]]  (the grapheme cluster stays intact)
 reverse_combining() -> string:reverse([$a, 16#301]).
 
 %% --- additional case mapping: Greek sigma ---
