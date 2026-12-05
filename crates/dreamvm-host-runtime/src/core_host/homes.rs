@@ -7579,6 +7579,12 @@ impl Default for CoreVmConfig {
 
 impl CoreVmConfig {
     /// Creates a default standalone configuration (`nonode@nohost`, 2 schedulers, 16 max threads).
+    ///
+    /// The default [`EnvStore`] snapshots the process environment here, at
+    /// config construction, not at VM start; build the VM later and the store
+    /// still reflects the environment as it was when this constructor ran.
+    /// Pass [`Self::with_env_store`] with a fixed store when the VM must not
+    /// depend on the ambient environment at all.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -7623,7 +7629,8 @@ impl CoreVmConfig {
         self
     }
 
-    /// Sets the local node creation number (default: `1`).
+    /// Sets the local node creation number (default: `0`, the not-alive
+    /// creation; distribution start assigns the real one).
     #[must_use]
     pub const fn creation(mut self, creation: u32) -> Self {
         self.creation = creation;
@@ -7847,7 +7854,12 @@ impl CoreVmConfig {
     }
 }
 
-/// Fluent builder alias for [`CoreVm`].
+/// Fluent builder alias for [`CoreVm`] covering the common standalone settings.
+///
+/// The builder intentionally exposes only a subset: for the full configuration
+/// surface (creation, online/dirty schedulers, process/atom/port/ETS/memory
+/// limits, environment ownership, code path, signal ownership) build a
+/// [`CoreVmConfig`] and start it with [`CoreVm::start`].
 pub struct CoreVmBuilder {
     config: CoreVmConfig,
 }
@@ -7980,39 +7992,33 @@ fn seed_host_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
         (("erl_prim_loader", None), ("efile", Some("undefined"))),
         (("dreamvm_user_io", Some("encoding")), ("unicode", None)),
     ];
-    for ((k1, k2), (v1, v2)) in pairs {
-        let kw = if let Some(k2_str) = k2 {
-            let a1 = RawWord::atom(atoms.intern(k1));
-            let a2 = RawWord::atom(atoms.intern(k2_str));
-            owner
-                .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[a1, a2]))
-                .map(|(mut tw, ov)| {
-                    if ov.is_some() {
-                        owner.collect_minor(core::slice::from_mut(&mut tw), ov.as_ref());
-                    }
-                    tw
-                })
-                .unwrap_or(RawWord::nil())
-        } else {
-            RawWord::atom(atoms.intern(k1))
-        };
-        let vw = if let Some(v2_str) = v2 {
-            let a1 = RawWord::atom(atoms.intern(v1));
-            let a2 = RawWord::atom(atoms.intern(v2_str));
-            owner
-                .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[a1, a2]))
-                .map(|(mut tw, ov)| {
-                    if ov.is_some() {
-                        owner.collect_minor(core::slice::from_mut(&mut tw), ov.as_ref());
-                    }
-                    tw
-                })
-                .unwrap_or(RawWord::nil())
-        } else {
-            RawWord::atom(atoms.intern(v1))
-        };
+    for (key, value) in pairs {
+        let kw = seed_atom_or_pair(&mut owner, atoms, key);
+        let vw = seed_atom_or_pair(&mut owner, atoms, value);
         let _ = owner.with_heap_mut(|h| cs.persistent_terms.put(h, atoms, kw, vw));
     }
+}
+
+/// One construction path for seed keys and values alike: a bare atom when no
+/// second name is present, otherwise a 2-tuple collected through the owner's
+/// overflow, falling back to `nil` when the tuple cannot be admitted.
+#[cfg(feature = "beam-core")]
+fn seed_atom_or_pair(owner: &mut RegionOwner, atoms: &AtomTable, pair: AtomOrPair<'_>) -> RawWord {
+    let (name, second) = pair;
+    let Some(second) = second else {
+        return RawWord::atom(atoms.intern(name));
+    };
+    let a1 = RawWord::atom(atoms.intern(name));
+    let a2 = RawWord::atom(atoms.intern(second));
+    owner
+        .with_heap_mut(|h| h.overflow_mut().alloc_tuple(&[a1, a2]))
+        .map(|(mut tw, ov)| {
+            if ov.is_some() {
+                owner.collect_minor(core::slice::from_mut(&mut tw), ov.as_ref());
+            }
+            tw
+        })
+        .unwrap_or(RawWord::nil())
 }
 
 #[cfg(feature = "beam-core")]
