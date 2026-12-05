@@ -28,7 +28,7 @@ use crate::elixir_dbgi::{
 use crate::erl_ast::{Anno, FunctionType, parse_function_type, parse_type_expr};
 use crate::spec::{Callback as SpecCallback, Spec as SpecSpec, SpecDb, TypeDecl, TypeDeclKind};
 use erly_etf::{Term, TermDescription, describe_term};
-use erly_symbols::{FunctionRef, ModuleRef, TypeRef};
+use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 
 use crate::elixir_spec::error::ElixirSpecError;
 
@@ -116,14 +116,14 @@ fn parse_spec(
     module: &ModuleRef,
 ) -> Result<(FunctionRef, SpecSpec), ElixirSpecError> {
     let anno = Anno::new(spec.line);
-    let clauses = parse_ft_list(&spec.spec, "spec")?;
+    let clauses = parse_ft_list(&spec.spec, "spec", &spec.name, spec.arity)?;
     if clauses.is_empty() {
         return Err(ElixirSpecError::UnexpectedShape {
             reason: "spec Exprs list is empty",
             payload: describe_term(&spec.spec),
         });
     }
-    let arity = u8_arity(spec.arity, "spec")?;
+    let arity = u8_arity(spec.arity, "spec arity exceeds the OTP 255 bound")?;
     // Each decoded fixed clause has a concrete parameter count, and
     // authentic Elixir derives the header arity from those same
     // parameters (`elixir_erl.erl` emits the outer arity and the
@@ -160,6 +160,8 @@ fn parse_type_def(
     let anno = Anno::new(td.line);
     let body = parse_type_expr(&td.definition).map_err(|e| ElixirSpecError::ParseFailed {
         kind: visibility_kind_str(td.visibility),
+        declaration: format!("{}/{}", td.name, td.arity),
+        clause: None,
         source: e,
     })?;
 
@@ -188,7 +190,7 @@ fn parse_type_def(
         });
     }
 
-    let arity = u8_arity(td.arity, "type")?;
+    let arity = u8_arity(td.arity, "type arity exceeds the adapter's TypeRef bound")?;
     let type_ref = TypeRef::new(module.clone(), td.name.clone(), arity);
     let decl = TypeDecl {
         kind,
@@ -204,8 +206,10 @@ fn parse_type_def(
 /// Parse a single `dbgi::Callback` entry into a `(FunctionRef, crate::spec::Callback)`.
 ///
 /// `Callback.spec` has the same shape as `Spec.spec` (an `Exprs` list).
-/// The `is_macro` flag from dbgi is preserved in the `FunctionRef` name
-/// verbatim (MACRO- prefix + incremented arity); callers that want the
+/// The dbgi name and arity are retained verbatim in the `FunctionRef`
+/// (authentic Elixir emits the `MACRO-` prefix and the incremented arity
+/// for macrocallbacks); the `is_macro` flag only selects the
+/// `macrocallback` vs `callback` error label. Callers that want the
 /// logical form strip the prefix themselves.
 fn parse_callback(
     cb: &DbgiCallback,
@@ -217,14 +221,14 @@ fn parse_callback(
     } else {
         "callback"
     };
-    let clauses = parse_ft_list(&cb.spec, kind_str)?;
+    let clauses = parse_ft_list(&cb.spec, kind_str, &cb.name, cb.arity)?;
     if clauses.is_empty() {
         return Err(ElixirSpecError::UnexpectedShape {
             reason: "callback Exprs list is empty",
             payload: describe_term(&cb.spec),
         });
     }
-    let arity = u8_arity(cb.arity, "callback")?;
+    let arity = u8_arity(cb.arity, "callback arity exceeds the OTP 255 bound")?;
     // Same fixed-clause extent check as `parse_spec`: the key arity and
     // every clause's parameter count are produced together by the
     // outer Elixir compiler (macrocallbacks include the implicit
@@ -251,10 +255,15 @@ fn parse_callback(
 // ---------------------------------------------------------------------------
 
 /// Parse a proper `[FunctionType, ...]` list term, returning the
-/// `Vec<FunctionType>`. Each element is fed to `parse_function_type`.
-///
-/// `kind` is the declaration kind string used in `ElixirSpecError::ParseFailed`.
-fn parse_ft_list(term: &Term, kind: &'static str) -> Result<Vec<FunctionType>, ElixirSpecError> {
+/// `Vec<FunctionType>`. Each element is fed to `parse_function_type`; a
+/// failure names the declaration kind and key and the zero-based
+/// position of the failing clause alongside the underlying parse error.
+fn parse_ft_list(
+    term: &Term,
+    kind: &'static str,
+    name: &Atom,
+    arity: u32,
+) -> Result<Vec<FunctionType>, ElixirSpecError> {
     let elements = match term {
         Term::List { elements, tail } => {
             if !matches!(tail.as_ref(), Term::Nil) {
@@ -278,9 +287,13 @@ fn parse_ft_list(term: &Term, kind: &'static str) -> Result<Vec<FunctionType>, E
     };
 
     let mut clauses = Vec::with_capacity(elements.len());
-    for elem in elements {
-        let ft = parse_function_type(elem)
-            .map_err(|e| ElixirSpecError::ParseFailed { kind, source: e })?;
+    for (position, elem) in elements.iter().enumerate() {
+        let ft = parse_function_type(elem).map_err(|e| ElixirSpecError::ParseFailed {
+            kind,
+            declaration: format!("{name}/{arity}"),
+            clause: Some(position),
+            source: e,
+        })?;
         clauses.push(ft);
     }
     Ok(clauses)
@@ -295,13 +308,17 @@ fn visibility_kind_str(v: TypeVisibility) -> &'static str {
     }
 }
 
-/// Convert a u32 arity to u8, failing with `UnexpectedShape` if it overflows.
+/// Convert a u32 arity to u8, failing with `UnexpectedShape` if it
+/// exceeds 255.
 ///
-/// OTP's documented arity bound is 255; a u32 value exceeding that is a
-/// malformed form, not a normal input.
-fn u8_arity(arity: u32, kind: &'static str) -> Result<u8, ElixirSpecError> {
+/// `reason` names the limit that binds: OTP's documented 255-argument
+/// bound for spec and callback arities, which mirror function arities,
+/// or this adapter's `TypeRef` u8 arity bound for type declarations
+/// (OTP's linter derives a type's arity from its parameter list without
+/// any bound). The payload carries the offending value.
+fn u8_arity(arity: u32, reason: &'static str) -> Result<u8, ElixirSpecError> {
     u8::try_from(arity).map_err(|_| ElixirSpecError::UnexpectedShape {
-        reason: kind,
+        reason,
         payload: TermDescription::Integer(i64::from(arity)),
     })
 }
@@ -312,15 +329,27 @@ fn u8_arity(arity: u32, kind: &'static str) -> Result<u8, ElixirSpecError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::erl_ast::ParseError;
     use crate::erl_ast::TypeExpr;
     use erly_etf::Term;
     use erly_symbols::Atom;
 
     use super::*;
 
-    // Helper: build the Atom from &str.
+    // Helper: build an integer annotation term (the ANNO slot) from a line.
     fn anno_int(line: u8) -> Term {
         Term::SmallInteger(line)
+    }
+
+    // Expected decode of a built-in `{type, Anno, Name, []}`: a `Call`
+    // with no module.
+    fn builtin_call(name: &str, line: u32) -> TypeExpr {
+        TypeExpr::Call {
+            module: None,
+            name: Atom::known(name),
+            args: vec![],
+            anno: Anno::new(line),
+        }
     }
 
     // {type, Anno, integer, []}
@@ -526,9 +555,12 @@ mod tests {
         assert_eq!(fref.name().as_str(), "my_fun");
         assert_eq!(fref.arity(), 1);
         assert_eq!(entry.clauses.len(), 1);
-        // One arg type, one result type.
         let clause = &entry.clauses[0];
         assert_eq!(clause.args.len(), 1);
+        // The decoded clause preserves the declared argument and result
+        // types, not just their counts.
+        assert_eq!(clause.args[0], builtin_call("integer", 1));
+        assert_eq!(clause.result, builtin_call("atom", 1));
     }
 
     #[test]
@@ -546,6 +578,7 @@ mod tests {
         assert!(is_exported, "@type should be exported");
         assert_eq!(decl.kind, TypeDeclKind::Type);
         assert!(decl.params.is_empty());
+        assert_eq!(decl.body, builtin_call("integer", 2));
     }
 
     #[test]
@@ -555,11 +588,13 @@ mod tests {
         let td = dbgi_typedef("priv_type", &[], TypeVisibility::Typep, body);
 
         let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
-        let (_, decl, is_exported) =
+        let (type_ref, decl, is_exported) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
         assert!(!is_exported, "@typep should NOT be exported");
         assert_eq!(decl.kind, TypeDeclKind::Type);
+        assert_eq!(type_ref.arity(), 0);
+        assert_eq!(decl.body, builtin_call("atom", 3));
     }
 
     #[test]
@@ -569,11 +604,13 @@ mod tests {
         let td = dbgi_typedef("token", &[], TypeVisibility::Opaque, body);
 
         let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
-        let (_, decl, is_exported) =
+        let (type_ref, decl, is_exported) =
             parse_type_def(&td, &module).expect("parse_type_def must succeed");
 
         assert!(is_exported, "@opaque should be exported");
         assert_eq!(decl.kind, TypeDeclKind::Opaque);
+        assert_eq!(type_ref.arity(), 0);
+        assert_eq!(decl.body, builtin_call("binary", 4));
     }
 
     #[test]
@@ -693,8 +730,12 @@ mod tests {
         assert_eq!(fref.arity(), 2);
         assert!(cb.is_macro);
         assert_eq!(entry.clauses.len(), 1);
-        // MACRO- callback has 2 args (including the implicit __CALLER__).
+        // MACRO- callback has 2 args (including the implicit __CALLER__),
+        // and both arguments plus the result carry the declared `term()`.
         assert_eq!(entry.clauses[0].args.len(), 2);
+        assert_eq!(entry.clauses[0].args[0], builtin_call("term", 11));
+        assert_eq!(entry.clauses[0].args[1], builtin_call("term", 11));
+        assert_eq!(entry.clauses[0].result, builtin_call("term", 11));
     }
 
     #[test]
@@ -737,9 +778,26 @@ mod tests {
 
         assert_eq!(entry.clauses.len(), 1);
         let clause = &entry.clauses[0];
-        // Bounded fun carries constraints.
+        // The bounded fun's result is the constrained var, and the
+        // is_subtype constraint carries the `[Var, Type]` operands.
         assert_eq!(clause.constraints.len(), 1);
         assert_eq!(clause.constraints[0].name.as_str(), "is_subtype");
+        assert_eq!(
+            clause.result,
+            TypeExpr::Var {
+                name: Atom::known("x"),
+                anno: Anno::new(9),
+            }
+        );
+        assert_eq!(clause.constraints[0].args.len(), 2);
+        assert_eq!(
+            clause.constraints[0].args[0],
+            TypeExpr::Var {
+                name: Atom::known("x"),
+                anno: Anno::new(9),
+            }
+        );
+        assert_eq!(clause.constraints[0].args[1], builtin_call("integer", 9));
     }
 
     // -----------------------------------------------------------------------
@@ -758,7 +816,11 @@ mod tests {
             TypeExpr::Call {
                 module, name, args, ..
             } => {
-                assert!(module.is_some(), "remote_type should have a module");
+                assert_eq!(
+                    module.as_ref().map(Atom::as_str),
+                    Some("Elixir.String"),
+                    "remote_type should carry the decoded module atom"
+                );
                 assert_eq!(name.as_str(), "t");
                 assert!(args.is_empty());
             }
@@ -951,22 +1013,147 @@ mod tests {
 
     #[test]
     fn u8_arity_rejects_overflow() {
-        // OTP's documented arity bound is 255; a u32 above that is a
-        // malformed form, not a normal input. u8_arity is the choke
-        // point for every parse_* path; exercise it directly so the
-        // overflow branch has coverage without contorting the public
-        // surface to accept arity > 255 just to reach it.
-        let result = u8_arity(300, "spec");
+        // OTP's documented arity bound is 255; a wider value is a
+        // malformed declaration, not a normal input. The dbgi DTOs carry
+        // u32 arity fields (the wire width), so the public surface can
+        // represent any u32; u8_arity is the choke point where every
+        // parse_* path narrows to the supported declaration arity.
+        // Exercise it directly instead of hand-assembling an over-wide
+        // declaration just to reach the overflow branch.
+        let result = u8_arity(300, "spec arity exceeds the OTP 255 bound");
         assert!(
             matches!(
                 result,
                 Err(ElixirSpecError::UnexpectedShape {
-                    reason: "spec",
+                    reason: "spec arity exceeds the OTP 255 bound",
                     payload: TermDescription::Integer(300),
                 })
             ),
-            "should be UnexpectedShape(spec) with the offending arity, got {result:?}"
+            "should be UnexpectedShape with the bound-naming reason and the offending arity, got {result:?}"
         );
+    }
+
+    #[test]
+    fn spec_with_arity_over_255_is_error() {
+        // The dbgi DTO carries u32 arities, so an over-255 declaration
+        // reaches the adapter; the narrowing choke point must reject it
+        // with the bound-naming diagnostic.
+        let fun_term = term_fun_type(
+            anno_int(1),
+            vec![term_integer_type(anno_int(1))],
+            term_atom_type(anno_int(1)),
+        );
+        let spec = dbgi_spec("big", 300, proper_list(vec![fun_term]));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let result = parse_spec(&spec, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "spec arity exceeds the OTP 255 bound",
+                    payload: TermDescription::Integer(300),
+                })
+            ),
+            "expected the bound-naming arity error, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn callback_with_arity_over_255_is_error() {
+        // Callback arities mirror function arities, so OTP's
+        // 255-argument bound applies; the diagnostic names it.
+        let fun_term = term_fun_type(anno_int(1), vec![], term_atom_type(anno_int(1)));
+        let cb = dbgi_callback("big", 300, false, proper_list(vec![fun_term]));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyBehaviour"));
+        let result = parse_callback(&cb, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "callback arity exceeds the OTP 255 bound",
+                    payload: TermDescription::Integer(300),
+                })
+            ),
+            "expected the bound-naming arity error, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn type_with_arity_over_255_is_error() {
+        // OTP derives a type's arity from its parameter list without a
+        // bound (`erl_lint`'s type_def takes `Arity = length(Args)`), so
+        // the 256-arity declaration here is well-formed OTP input; it is
+        // this adapter's TypeRef arity bound that rejects it, and the
+        // diagnostic names that limit rather than an OTP bound.
+        let vars: Vec<String> = (0..256).map(|i| format!("v{i}")).collect();
+        let var_refs: Vec<&str> = vars.iter().map(String::as_str).collect();
+        let td = dbgi_typedef(
+            "big",
+            &var_refs,
+            TypeVisibility::Type,
+            term_integer_type(anno_int(1)),
+        );
+        assert_eq!(td.arity, 256);
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+        let result = parse_type_def(&td, &module);
+        assert!(
+            matches!(
+                result,
+                Err(ElixirSpecError::UnexpectedShape {
+                    reason: "type arity exceeds the adapter's TypeRef bound",
+                    payload: TermDescription::Integer(256),
+                })
+            ),
+            "expected the TypeRef-bound arity error, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn spec_clause_error_carries_declaration_key_and_clause_position() {
+        // Two specs with different names and the same malformed clause
+        // must be distinguishable, and moving that clause within a spec
+        // must move the error with it: ParseFailed carries the
+        // declaration key and the zero-based clause position while
+        // retaining the typed parse error as its source.
+        let garbage = Term::Atom(Atom::known("not_a_function_type"));
+        let good = term_fun_type(anno_int(1), vec![], term_atom_type(anno_int(1)));
+        let module = ModuleRef::from_atom(&Atom::known("Elixir.MyMod"));
+
+        let alpha = dbgi_spec("alpha", 1, proper_list(vec![garbage.clone(), good.clone()]));
+        let beta = dbgi_spec("beta", 1, proper_list(vec![good, garbage]));
+
+        for (err, expected_key, expected_clause) in [
+            (
+                parse_spec(&alpha, &module).unwrap_err(),
+                "alpha/1",
+                Some(0usize),
+            ),
+            (parse_spec(&beta, &module).unwrap_err(), "beta/1", Some(1)),
+        ] {
+            let msg = err.to_string();
+            match err {
+                ElixirSpecError::ParseFailed {
+                    kind,
+                    declaration,
+                    clause,
+                    source,
+                } => {
+                    assert_eq!(kind, "spec");
+                    assert_eq!(declaration, expected_key);
+                    assert_eq!(clause, expected_clause);
+                    assert!(
+                        matches!(source, ParseError::ExpectedTuple { .. }),
+                        "the typed parse error must stay attached as the source"
+                    );
+                    assert!(
+                        msg.contains(expected_key)
+                            && msg.contains(&format!("clause {}", expected_clause.unwrap())),
+                        "Display should name the declaration key and clause position: {msg}"
+                    );
+                }
+                other => panic!("expected ParseFailed, got {other:?}"),
+            }
+        }
     }
 
     #[test]

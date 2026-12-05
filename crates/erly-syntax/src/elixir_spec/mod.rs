@@ -70,10 +70,13 @@
 //! input [`crate::elixir_dbgi::ElixirDbgi`] and returns an owned
 //! [`crate::spec::SpecDb`].
 //!
-//! The decoder fails loud: an unparseable type expression or unexpected
-//! list shape surfaces as a typed [`ElixirSpecError`] carrying a
-//! [`TermDescription`] of the offending term. There is no fallback to
-//! `any()` or `nil` for forms the parser does not recognise.
+//! The decoder fails loud. A type expression that does not parse
+//! surfaces as [`ElixirSpecError::ParseFailed`] naming the declaration
+//! key and, when the failure is tied to one clause, its position, with
+//! the underlying `erl_ast` parse error as its source; an unexpected
+//! list or arity shape surfaces as [`ElixirSpecError::UnexpectedShape`]
+//! carrying a [`TermDescription`] of the offending term. There is no
+//! fallback to `any()` or `nil` for forms the parser does not recognise.
 
 mod adapter;
 mod error;

@@ -43,17 +43,27 @@ pub struct ElixirDbgi {
     /// opaque.
     pub anno: Term,
 
-    /// Absolute source file path of the module's defining `.ex` file.
+    /// Decoded metadata for the module-map `file` key: the source file
+    /// path spelled by the compiling toolchain (an absolute path by
+    /// compiler convention). This crate decodes the value verbatim and
+    /// never validates the path's shape or its relationship to
+    /// [`Self::relative_file`]: the two spellings are independent
+    /// metadata keys.
     ///
-    /// Present for normally-compiled modules; `None` only for bootstrap or
-    /// programmatically-generated modules that carry no file annotation. The
-    /// ETF value is a binary.
+    /// The ETF value may be a binary or a charlist; either decodes to
+    /// UTF-8. `None` when the key is missing (bootstrap or
+    /// programmatically-generated modules) or when its value is an empty
+    /// list, which decodes as no path rather than an empty string.
     pub file: Option<String>,
 
-    /// Source file path relative to the project's working directory.
+    /// Decoded metadata for the module-map `relative_file` key, spelled
+    /// by the compiling toolchain (a path relative to the compile-time
+    /// working directory by compiler convention). This crate decodes the
+    /// value verbatim and never checks that it is relative or that it
+    /// relates to [`Self::file`].
     ///
-    /// May equal `file` when the module was compiled outside the current
-    /// working directory.
+    /// Like `file`, the ETF value may be a binary or a charlist, and
+    /// `None` covers both a missing key and an empty-list value.
     pub relative_file: Option<String>,
 
     /// Deprecated function/macro entries for this module.
@@ -153,8 +163,10 @@ pub struct Definition {
     /// per-clause meta; those lines live in [`Clause::line`]).
     ///
     /// `None` when the definition meta does not carry a `:line` key
-    /// (generated code). Elixir uses 1-indexed lines; `None` is used
-    /// rather than `0` for the no-line case.
+    /// (generated code). A present key decodes verbatim: any
+    /// non-negative integer that fits `u32` is admitted, including `0`,
+    /// so `Some(0)` means a present zero rather than a missing line.
+    /// Authentic Elixir emits 1-indexed lines.
     pub line: Option<u32>,
     /// Source file path, if the definition meta carried a `:file` key.
     pub source_file: Option<String>,
@@ -191,9 +203,11 @@ pub struct Clause {
     pub body: Term,
     /// Source line extracted from the clause meta.
     ///
-    /// `None` when the clause meta does not carry a `:line` key (generated
-    /// code). Elixir uses 1-indexed lines; `None` is used rather than `0`
-    /// for the no-line case.
+    /// `None` when the clause meta does not carry a `:line` key
+    /// (generated code). A present key decodes verbatim: any
+    /// non-negative integer that fits `u32` is admitted, including `0`,
+    /// so `Some(0)` means a present zero rather than a missing line.
+    /// Authentic Elixir emits 1-indexed lines.
     pub line: Option<u32>,
 }
 
@@ -255,8 +269,10 @@ pub struct Spec {
     pub name: Atom,
     /// Function arity.
     pub arity: u32,
-    /// Raw spec term (the `{Key, Exprs}` value from the absform
-    /// `{attribute, Line, spec, {Key, Exprs}}` form).
+    /// Raw spec term: the `Exprs` list from the absform
+    /// `{attribute, Line, spec, {{Name, Arity}, Exprs}}` payload (the
+    /// `{Name, Arity}` key is decoded into [`name`](Self::name) and
+    /// [`arity`](Self::arity)).
     pub spec: Term,
     /// Source line from the absform annotation.
     pub line: u32,
