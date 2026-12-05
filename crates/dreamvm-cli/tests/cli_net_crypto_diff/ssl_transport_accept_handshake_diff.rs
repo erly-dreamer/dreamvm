@@ -147,8 +147,22 @@ fn run_two_step(
         &port_file.to_string_lossy(),
     ]));
 
-    let port = support::wait_for_port_file(&port_file, Duration::from_secs(20))
-        .unwrap_or_else(|| panic!("two-step server never published a port"));
+    let port = match support::wait_for_port_file(&port_file, Duration::from_secs(20)) {
+        Some(port) => port,
+        None => {
+            let run = server.wait(Duration::from_secs(20));
+            panic!(
+                "two-step server never published a port\n\
+                 code={:?} timed_out={} elapsed={:?}\n\
+                 stdout:\n{}\nstderr:\n{}",
+                run.status.code(),
+                run.timed_out,
+                run.elapsed,
+                run.stdout,
+                run.stderr
+            );
+        }
+    };
 
     let client = support::spawn_bounded(
         client_vm

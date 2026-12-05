@@ -2,18 +2,18 @@
 //! update, OTP 22.3+).
 //!
 //! DREAM runs OTP's own `ssl` application, so `ssl:update_keys(Socket, write |
-//! read_write)` reaches the wire through OTP's TLS-1.3 sender. The proof is a
-//! cross-implementation connection: a DREAM client rekeys, then sends a payload
-//! that an OTP server must decrypt with its refreshed keys and echo back
-//! byte-for-byte. If the `KeyUpdate` never reached the wire, or the post-rekey
-//! send used stale keys, the OTP peer would fail to decrypt and the round-trip
-//! would break.
+//! read_write)` on a DREAM client is exercised against OTP's TLS stack. What
+//! this probe pins is what it can observe: the call returns `ok` on both
+//! engines, and a payload sent afterwards still round-trips byte-for-byte
+//! through an OTP echo server. It does not distinguish a rekeyed connection
+//! from an ordinary echo over the original keys; proving the `KeyUpdate`
+//! reached the wire needs wire-level capture, which this transcript-level
+//! differential does not do.
 //!
 //! Both `write` (update our send keys) and `read_write` (also request the peer
-//! to rotate) are exercised; the Erlang-observable result is `ok` and data keeps
-//! flowing for both. TLS-1.2 is covered too: OTP does not guard the call by
-//! version, so `update_keys` there crashes the calling process, and DREAM must
-//! crash it the same way.
+//! to rotate) are exercised. TLS-1.2 is covered too: OTP does not guard the
+//! call by version, so `update_keys` there crashes the calling process, and
+//! DREAM must crash it the same way.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -107,8 +107,22 @@ fn run_exchange(
         &len_s,
     ]));
 
-    let port = support::wait_for_port_file(&port_file, Duration::from_secs(20))
-        .unwrap_or_else(|| panic!("server ({version}) never published a port"));
+    let port = match support::wait_for_port_file(&port_file, Duration::from_secs(20)) {
+        Some(port) => port,
+        None => {
+            let run = server.wait(Duration::from_secs(20));
+            panic!(
+                "server ({version}) never published a port\n\
+                 code={:?} timed_out={} elapsed={:?}\n\
+                 stdout:\n{}\nstderr:\n{}",
+                run.status.code(),
+                run.timed_out,
+                run.elapsed,
+                run.stdout,
+                run.stderr
+            );
+        }
+    };
 
     let client = support::spawn_bounded(client_vm.escript_cmd(otp_root, script).args([
         "client",
@@ -213,13 +227,12 @@ fn script() -> TempFile {
 
 /// A DREAM client's `ssl:update_keys(Socket, write | read_write)` on a TLS-1.3
 /// connection to an OTP server must return `ok` and leave data flowing: the
-/// post-rekey payload must round-trip through the OTP peer, proving the
-/// `KeyUpdate` reached the wire and the refreshed send keys interoperate.
+/// payload sent afterwards must round-trip through the OTP peer.
 #[test]
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
-fn update_keys_tls13_rekeys_and_data_flows() {
+fn update_keys_tls13_returns_ok_and_data_flows() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: update_keys_tls13_rekeys_and_data_flows requires mise-pinned OTP");
+        eprintln!("skip: update_keys_tls13_returns_ok_and_data_flows requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -242,7 +255,7 @@ fn update_keys_tls13_rekeys_and_data_flows() {
         assert_eq!(base.flow, "ok", "OTP/OTP baseline flow ({ty})");
     }
 
-    // The real proof: DREAM client rekeys against an OTP server.
+    // The differential: DREAM client against an OTP server.
     for ty in ["write", "read_write"] {
         let rk = run_rekey(
             &otp_root,
@@ -260,9 +273,9 @@ fn update_keys_tls13_rekeys_and_data_flows() {
         );
         assert_eq!(
             rk.flow, "ok",
-            "data must keep flowing after a DREAM ssl:update_keys(Socket, {ty}); \
-             the KeyUpdate must reach the OTP peer and the post-rekey send must \
-             decrypt on the peer"
+            "data must keep flowing after a DREAM ssl:update_keys(Socket, {ty}) \
+             returns ok; the payload sent afterwards must round-trip through the \
+             OTP peer"
         );
     }
 }
