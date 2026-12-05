@@ -3,7 +3,12 @@
 //! emits by calling `ei_print_term` on the reply buffer, so a Rust
 //! client that wants its log lines to read like `erl_call`'s can drop
 //! a [`Term`] straight into [`print_term`]; the limitations below
-//! record where the bytes differ.
+//! record where the bytes differ. The claim is scoped to canonical
+//! typed representations: a [`Term`] loses the list-versus-string
+//! wire tag, so the dispatch is re-derived with the erly-etf encoder
+//! heuristic ("The string-vs-list dispatch"), and a native record,
+//! which `ei_print_term` cannot represent at all, renders as the
+//! documented `#Record{...}` fallback shape instead.
 //!
 //! ## Quick start
 //!
@@ -50,8 +55,7 @@
 //!   Latin-1.
 //! - Identity words (`pid.num`, `pid.serial`, `port.id`,
 //!   `port.creation`, ref words) print with C's signed `%d`, so a
-//!   32-bit word with bit 31 set renders negative. Distributed pids
-//!   and refs hit this path on roughly half their values.
+//!   32-bit word with bit 31 set renders negative.
 //!
 //! ## The string-vs-list dispatch
 //!
@@ -70,8 +74,9 @@
 //! - [`print_term`] - allocate a `String` with the text `erl_call`
 //!   prints (no trailing newline; `erl_call` adds its own), within the
 //!   limitations above.
-//! - [`write_term`] - the allocation-light variant for callers writing
-//!   into an existing `fmt::Write` sink.
+//! - [`write_term`] - write into an existing `fmt::Write` sink,
+//!   avoiding the separate output `String`; traversal of compound
+//!   terms still allocates internal frame state.
 //!
 //! ## Related crates
 //!
@@ -81,9 +86,10 @@
 //! - [`erly_symbols`] - provides the identity types
 //!   ([`Pid`](erly_symbols::Pid), [`Port`](erly_symbols::Port),
 //!   [`Ref`](erly_symbols::Ref)) carried by [`crate::Term`].
-//! - [`crate::ei::ei_term`] - the inverse direction: parses the `ei_format`
-//!   text dialect that `erl_call` reads on its `-a` argument back into
-//!   a [`crate::Term`].
+//! - [`crate::ei::ei_term`] - the companion direction: parses the
+//!   `ei_format` argument dialect that `erl_call` reads on its `-a`
+//!   flag into a [`crate::Term`]. It is a separate grammar, not a
+//!   guaranteed inverse of this printer for every output shape.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -91,14 +97,19 @@
 //! owns its own allocation; [`write_term`] writes into a caller-supplied
 //! sink and fails only when that sink returns an error.
 //!
-//! Every shape other than atom-name text is pinned by a differential
-//! oracle: a C harness compiled against the pinned OTP `libei` drives
-//! the real `ei_print_term` over a battery of inputs, and this crate's
-//! output is compared byte-for-byte. The signed-char `\xffffffNN`
-//! string escapes and the signed-`%d` identity-word renderings come
-//! from that oracle, not from a re-derivation of the C source. A
-//! byte-exact atom rendering would belong with the `erl_call`
-//! consumer, which owns the wire-side Latin-1 conversion.
+//! Shape rendering is pinned by a differential oracle: a C harness
+//! compiled against the pinned OTP `libei` drove the real
+//! `ei_print_term` over a curated corpus of typed terms, recorded in
+//! `tests/fixtures/ei_print_oracle.toml` and replayed by
+//! `tests/suite/ei_print_oracle.rs` with byte-for-byte comparisons.
+//! The oracle covers successful renderings of those recorded shapes;
+//! it does not enumerate every input wire spelling for a shape, and
+//! the native-record fallback has no `ei_print_term` counterpart to
+//! compare against. The signed-char `\xffffffNN` string escapes and
+//! the signed-`%d` identity-word renderings come from that oracle,
+//! not from a re-derivation of the C source. A byte-exact atom
+//! rendering would belong with the `erl_call` consumer, which owns
+//! the wire-side Latin-1 conversion.
 
 use std::fmt;
 
@@ -111,8 +122,8 @@ pub use crate::Term;
 /// module's documented limitations.
 ///
 /// Returns a freshly allocated `String` with no trailing newline
-/// (`erl_call` adds its own). For the allocation-light path, use
-/// [`write_term`].
+/// (`erl_call` adds its own). To write into an existing sink instead,
+/// use [`write_term`].
 pub fn print_term(term: &Term) -> String {
     let mut out = String::new();
     // Writing into a String is infallible; the only fmt::Error source
@@ -123,9 +134,11 @@ pub fn print_term(term: &Term) -> String {
 
 /// Write the `ei_print_term` rendering of `term` into `out`.
 ///
-/// The allocation-light variant of [`print_term`] for callers that
-/// already hold a `fmt::Write` sink. Propagates the sink's
-/// [`fmt::Error`]; never fails for any other reason.
+/// The variant of [`print_term`] for callers that already hold a
+/// `fmt::Write` sink: it avoids allocating a separate output `String`,
+/// while traversal of compound terms still allocates internal frame
+/// state. Propagates the sink's [`fmt::Error`]; never fails for any
+/// other reason.
 pub fn write_term<W: fmt::Write>(out: &mut W, term: &Term) -> fmt::Result {
     render::write_term(out, term)
 }

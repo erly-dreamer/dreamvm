@@ -119,10 +119,10 @@ fn needs_quote(name: &str) -> bool {
                 return true;
             }
             // The first char is lowercase (hence alnum), so re-checking
-            // it against the alnum/_/@ set cannot flip doquote; scan the
-            // rest, matching the C loop's net effect.
-            name.chars()
-                .any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
+            // it against the alnum/_/@ set cannot flip doquote; continue
+            // with the positioned iterator, matching the C loop's net
+            // effect.
+            chars.any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '@'))
         }
     }
 }
@@ -352,9 +352,7 @@ fn write_bitstring<W: Write>(out: &mut W, bb: &BitBinary) -> fmt::Result {
 /// (`ei_printterm.c:205`). The `num` and `serial` fields are
 /// `unsigned int` in `erlang_pid` (`ei.h:244-245`) but `ei` prints
 /// them with SIGNED `%d`, so a word with bit 31 set renders negative.
-/// Distributed pids carry a random 32-bit `creation`-derived `num`, so
-/// this is a frequently-hit path, not an exotic edge: reproduce the
-/// signed reinterpretation.
+/// Reproduce that reinterpretation.
 fn write_pid<W: Write>(out: &mut W, p: &Pid) -> fmt::Result {
     write!(
         out,
@@ -382,9 +380,8 @@ fn write_port<W: Write>(out: &mut W, p: &Port) -> fmt::Result {
 
 /// `ei`'s `#Ref<` then each id word joined by `.`, then `>`
 /// (`ei_printterm.c:217-224`). The `n[]` words are `unsigned int`
-/// (`ei.h:260`) printed with SIGNED `%d`; ref words from a real remote
-/// node are essentially random 32-bit, so ~half render negative.
-/// Reproduce the signed reinterpretation.
+/// (`ei.h:260`) printed with SIGNED `%d`, so a word with bit 31 set
+/// renders negative. Reproduce that reinterpretation.
 fn write_ref<W: Write>(out: &mut W, r: &Ref) -> fmt::Result {
     out.write_str("#Ref<")?;
     let ids = r.ids();
@@ -438,8 +435,9 @@ fn write_newfun<W: Write>(out: &mut W, nf: &NewFun) -> fmt::Result {
 //
 // These constructed-input tests pin the per-type rendering against the
 // behaviour read directly from ei_printterm.c. The differential oracle
-// (tests/oracle.rs) is the authority; these document the dialect's
-// quirks at the unit level for the next reader.
+// (tests/suite/ei_print_oracle.rs, driven by
+// tests/fixtures/ei_print_oracle.toml) is the authority; these document
+// the dialect's quirks at the unit level for the next reader.
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
@@ -549,12 +547,14 @@ mod tests {
 
     #[test]
     fn bignum_hex_band_suppresses_leading_zeros() {
-        // 9 base-256 digits -> no_digits = 5 > 4 -> hex band.
-        // little-endian [EF CD AB 89 67 45 23 01 FF]
-        // big-endian magnitude: FF 01 23 45 67 89 AB CD EF
+        // 10 base-256 digits -> no_digits = 5 > 4 -> hex band. The most
+        // significant byte is 0x00, so both of its nibbles must be
+        // suppressed by ei's `printed` flag.
+        // little-endian [EF CD AB 89 67 45 23 01 FF 00]
+        // big-endian magnitude: 00 FF 01 23 45 67 89 AB CD EF
         let val = Term::BigInt(crate::BigInt {
             sign: Sign::Positive,
-            digits: vec![0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xFF],
+            digits: vec![0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xFF, 0x00],
         });
         assert_eq!(p(&val), "16#FF0123456789ABCDEF");
     }
@@ -662,9 +662,9 @@ mod tests {
     fn binary_truncates_past_thirty() {
         let bytes: Vec<u8> = (0u8..31).collect();
         let out = p(&Term::Binary(bytes));
-        // 30 bytes (0..29) then ",..."
-        assert!(out.ends_with("29,...>"), "got {out}");
-        assert!(out.starts_with("#Bin<0,1,2,"), "got {out}");
+        // Exactly the 30 retained bytes (0..=29), then ",...".
+        let retained: Vec<String> = (0u8..30).map(|b| b.to_string()).collect();
+        assert_eq!(out, format!("#Bin<{},...>", retained.join(",")));
     }
 
     // ----- bitstrings: #Bits<...> value:bits trailing -----
@@ -716,8 +716,8 @@ mod tests {
     #[test]
     fn identity_words_print_signed() {
         // ei prints pid num/serial, port id/creation, and ref words
-        // with SIGNED %d, so bit-31-set words render negative. This is
-        // the realistic distributed-node path.
+        // with SIGNED %d, so bit-31-set words render negative. The
+        // selected words below exercise that reinterpretation directly.
         let node = erly_symbols::Atom::known("nonode@nohost");
         let pid = erly_symbols::Pid::new(node.clone(), 0x8000_0001, 0xFFFF_FFFF, 0);
         assert_eq!(p(&Term::Pid(pid)), "<nonode@nohost.-2147483647.-1>");
