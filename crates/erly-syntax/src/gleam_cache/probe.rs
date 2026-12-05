@@ -3,16 +3,14 @@
 /// Longest module or package name [`probe`] treats as plausible, in bytes.
 pub const MAX_PROBE_NAME_LEN: u64 = 4096;
 
-/// Minimum bytes occupied by the remaining 13 fields of `ModuleInterface`
-/// after `name`, `origin`, and `package`.
+/// Minimum bytes the probe requires to remain after the `package` header.
 ///
-/// Even an empty module carries: four map lengths (4 bytes), `line_numbers`
-/// (`line_starts` length + `length: u32` + `mapping` length = 6 bytes),
-/// `src_path` length (1 byte), `is_internal` (1 byte), `warnings` length
-/// (1 byte), `minimum_required_version` (`"0.0.0"` = 6 bytes),
-/// `type_aliases` length (1 byte), `documentation` length (1 byte),
-/// `contains_echo` (1 byte), and `references` (6 collection lengths =
-/// 6 bytes) -- at least 28 bytes in total.
+/// This is a heuristic router floor, not a field-by-field total: the
+/// remaining `ModuleInterface` fields are `bitcode`-packed, so their
+/// encoded width varies. Even an empty module needs well over a dozen
+/// bytes (map and collection lengths, `line_numbers`, `src_path`, flags,
+/// the version string, `references`), and [`crate::gleam_cache::parse`]
+/// performs the real validation.
 const MIN_TRAILING_INTERFACE_BYTES: usize = 16;
 
 /// Returns `true` if `bytes` look like a Gleam `.cache` file.

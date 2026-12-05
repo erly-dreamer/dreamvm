@@ -72,12 +72,19 @@ pub struct ModuleInterface {
     /// Path to the source `.gleam` file, as the compiler recorded it.
     pub src_path: String,
 
-    /// Whether the module carries `@internal`.
+    /// Whether the module is internal per the package configuration.
+    /// Gleam derives this from the package's `internal_modules` setting
+    /// rather than from a per-module annotation
+    /// (`compiler-core/src/analyse.rs`, `is_internal_module`).
     pub is_internal: bool,
 
-    /// Warnings the compiler emitted while analysing this module. Gleam
-    /// replays them from the cache so a warning survives an incremental
-    /// rebuild that did not recompile the module.
+    /// Warnings the compiler persisted for this module. Gleam replays them
+    /// from the cache so a warning survives an incremental rebuild that did
+    /// not recompile the module. Only warnings that were encoded are
+    /// present: the compiler strips warnings for dependency packages when
+    /// cache policy excludes them
+    /// (`compiler-core/src/build/package_compiler.rs`), so an empty list
+    /// here does not mean the compiler was silent.
     pub warnings: Vec<Warning>,
 
     /// The lowest Gleam version that can compile this module, derived from
@@ -121,10 +128,14 @@ pub struct SrcSpan {
     pub end: u32,
 }
 
-/// Byte-offset to line/column index for a source file.
+/// Byte-offset to line/column index for a source file. The field values
+/// below are the Gleam compiler's producer conventions; the cache format
+/// stores them verbatim and neither the encoder nor the decoder validates
+/// them against a source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineNumbers {
-    /// Byte offset at which each line starts, including line 1 at offset 0.
+    /// Byte offset at which each line starts, including line 1 at offset 0,
+    /// as the compiler records it.
     pub line_starts: Vec<u32>,
     /// Source length in bytes.
     pub length: u32,
@@ -200,8 +211,12 @@ pub enum Type {
 /// The state of a type variable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeVar {
-    /// Not yet resolved to a concrete type. Two `Unbound` variables with the
-    /// same id are the same variable.
+    /// Not yet resolved to a concrete type. Within one decoded interface,
+    /// two `Unbound` variables with the same id are the same variable; ids
+    /// are per-cache-file, and Gleam itself remaps them through a
+    /// caller-owned generator at decode time
+    /// (`compiler-core/src/metadata.rs`, `remap_type_variable_ids`), so ids
+    /// from different caches are unrelated.
     Unbound {
         /// Compiler-assigned variable id.
         id: u64,
@@ -450,12 +465,16 @@ pub enum VariableDeclaration {
     Generated,
 }
 
-/// Purity classification for a function.
+/// Purity classification for a function. Gleam's tracking is an
+/// approximation used for warnings (unused pure functions), not a proof of
+/// effect freedom (`compiler-core/src/type_/expression.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Purity {
-    /// Provably pure.
+    /// Classified pure: written in pure Gleam and free of side-effecting
+    /// features and impure calls, per the compiler's approximation.
     Pure,
-    /// Assumed pure because it is annotated as such.
+    /// Trusted pure: from the standard library or another trusted source
+    /// that may use FFI the compiler cannot analyse.
     TrustedPure,
     /// Known to have side effects.
     Impure,
@@ -600,12 +619,17 @@ pub struct LabelReference {
     pub syntax: LabelSyntax,
 }
 
-/// Whether a label reference was longhand (`field:`) or shorthand (`.field`).
+/// How a record field label was written where it is used. Gleam classifies
+/// the spelled-out forms as longhand and the `label:` shorthand standing
+/// for a same-named variable as shorthand
+/// (`compiler-core/src/reference.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LabelSyntax {
-    /// `field: value`.
+    /// The label written out on its own, as in `field: value` or
+    /// `record.field`.
     Longhand,
-    /// `.field` shorthand.
+    /// The `field:` shorthand, which stands for both the label and a
+    /// variable with the same name.
     Shorthand,
 }
 
@@ -772,7 +796,10 @@ pub enum Constant {
         module: Option<(String, SrcSpan)>,
         /// Constructor name as written.
         name: String,
-        /// Constructor arguments, or `None` when called with no arguments.
+        /// The parenthesized argument group: `Some` when `name(..)` is
+        /// written (possibly with zero arguments), `None` when the constant
+        /// has no parenthesized argument group at all
+        /// (`compiler-core/src/parse.rs`).
         arguments: Option<Vec<CallArg<Constant>>>,
         /// The record's type.
         type_: Type,
@@ -1422,11 +1449,13 @@ pub enum Warning {
         /// Why it cannot match.
         reason: UnreachablePatternReason,
     },
-    /// A `_name` discard pattern is referenced by name.
+    /// An assignment pattern (`_ as name`) whose inner pattern is a
+    /// discard: the assignment is redundant because the bound `name`
+    /// matches the same value on its own.
     UnusedDiscardPattern {
         /// Span of the pattern.
         location: SrcSpan,
-        /// The discarded name.
+        /// The assignment's bound name.
         name: String,
     },
     /// A `case` matches on a literal collection.

@@ -2,7 +2,6 @@
 
 /// Errors that can occur while decoding or encoding a Gleam `.cache` file.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum GleamCacheError {
     /// The input is larger than [`crate::gleam_cache::MAX_CACHE_BYTES`].
     ///

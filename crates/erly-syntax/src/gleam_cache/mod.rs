@@ -53,11 +53,12 @@
 //! different formats and this crate rejects them.
 //!
 //! There is no compatibility window to maintain across that boundary: the
-//! Gleam build directory is stamped with the compiler version and deleted
-//! whenever it does not match
-//! (`compiler-core/src/build/project_compiler.rs`, `check_gleam_version`),
-//! so an older cache cannot coexist with a 1.19 compiler. Whichever
-//! compiler is installed has already removed the other's caches.
+//! Gleam build directory is stamped with a fingerprint of the compiler
+//! version plus build-impacting flags, and the build directory selected for
+//! the current target and mode is deleted whenever the fingerprint changes
+//! (`compiler-core/src/build/project_compiler.rs`,
+//! `check_gleam_version_and_build_configuration`). Build directories for
+//! other targets and modes are left in place.
 //!
 //! `ModuleInterface` is compiler-internal and carries no stability
 //! guarantee, so a future Gleam release may reshape it. A cache this crate
