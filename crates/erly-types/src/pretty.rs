@@ -6,14 +6,24 @@
 //! of scope. (`erly-syntax::dialect` renders identity types such as
 //! atoms, modules, and pids per dialect, not type expressions.)
 //!
-//! Negation renders as `not T` (Erlang typespec syntax has no native
-//! negation form; `not T` is the conventional readable spelling used in
-//! diagnostics). When `T` is itself a union, intersection, or negation the
-//! inner form is parenthesised: `not (T1 | T2)`.
+//! Diagnostic-only spellings (used when Erlang source has no faithful
+//! form): negation renders as `not T` (parenthesised when `T` is itself a
+//! union, intersection, or negation: `not (T1 | T2)`); one-sided integer
+//! ranges render as `-inf..N` / `N..inf`; a cons cell renders as the
+//! conventional `[H | T]`.
 //!
-//! Opaque types render as the qualified name `m:t` (with arguments
-//! `m:t(arg1, ...)` when parametric). The opacity is implicit in the
-//! qualified name; `opaque(...)` is not Erlang syntax.
+//! Erlang's list bracket syntax cannot express a bare cons: `[T1 | T2]`
+//! parses as a proper list of the union `T1 | T2` (`erl_parse.yrl`). A
+//! proper list whose element type is a union therefore renders as
+//! `list(T)` so it never shares displayed text with the cons spelling.
+//!
+//! Remote type calls always carry their parentheses, including the
+//! zero-argument form `m:t()` (`erl_parse.yrl`'s `remote_type` rules have
+//! no argument-less production).
+//!
+//! Opaque types render as the qualified name `m:t(...)` like any other
+//! remote type. The opacity is implicit in the qualified name;
+//! `opaque(...)` is not Erlang syntax.
 //!
 //! Cycle detection: a discovery pass walks the type with an "active" stack
 //! and records any identity that re-appears (a genuine back-edge). The
@@ -25,6 +35,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use crate::bdd::node::BddNode;
 use crate::ctx::{Type, TypeCtx};
 use crate::kind::{AtomKind, IntBound, IntRange, TypeKind};
 
@@ -234,9 +245,7 @@ impl<'ctx> Printer<'ctx> {
             }
             AtomKind::AtomAny => self.out.push_str("atom()"),
             AtomKind::IntRange(r) => self.write_int_range(*r),
-            AtomKind::FloatLit(f) => {
-                let _ = write!(self.out, "{}", f.0);
-            }
+            AtomKind::FloatLit(f) => self.write_float_lit(f.0),
             AtomKind::Float => self.out.push_str("float()"),
             AtomKind::Bitstring { unit, base } => match (*unit, *base) {
                 (8, 0) => self.out.push_str("binary()"),
@@ -258,6 +267,11 @@ impl<'ctx> Printer<'ctx> {
             AtomKind::TupleAny => self.out.push_str("tuple()"),
             AtomKind::EmptyList => self.out.push_str("[]"),
             AtomKind::Cons(head, tail) => {
+                // Diagnostic cons spelling; see the module docs. Erlang's
+                // bracket syntax would re-parse `[T1 | T2]` as a proper
+                // list of the union `T1 | T2`, which is why the
+                // `ProperList` arm switches to `list(T)` for union
+                // elements rather than rendering both shapes identically.
                 self.out.push('[');
                 self.write(*head);
                 self.out.push_str(" | ");
@@ -265,9 +279,24 @@ impl<'ctx> Printer<'ctx> {
                 self.out.push(']');
             }
             AtomKind::ProperList(element) => {
-                self.out.push('[');
-                self.write(*element);
-                self.out.push(']');
+                // A union element must not render inside plain brackets:
+                // `[T1 | T2]` re-parses as the cons spelling above, so
+                // the union form renders through the `list/1` builtin.
+                let element_is_union = self.ctx.with_node(*element, |node| match node {
+                    BddNode::Branch { if_in, if_out, .. } => {
+                        self.ctx.is_true(*if_in) && !self.ctx.is_false(*if_out)
+                    }
+                    _ => false,
+                });
+                if element_is_union {
+                    self.out.push_str("list(");
+                    self.write(*element);
+                    self.out.push(')');
+                } else {
+                    self.out.push('[');
+                    self.write(*element);
+                    self.out.push(']');
+                }
             }
             AtomKind::ImproperList(il) => {
                 // `mu X. term | Cons(head, X)` is OTP's
@@ -336,20 +365,21 @@ impl<'ctx> Printer<'ctx> {
                 let _ = write!(self.out, "P{}", p.0);
             }
             AtomKind::UserType(r, args) | AtomKind::Opaque(r, args) => {
-                // Render as the qualified name `m:t`; for Opaque the opacity
-                // is implicit in the qualified name (Erlang typespec syntax
-                // has no `opaque(...)` wrapper).
+                // Render as the qualified call `m:t(...)`, parentheses
+                // included for the zero-argument form (`m:t()`): Erlang's
+                // remote_type grammar has no argument-less production.
+                // For Opaque the opacity is implicit in the qualified
+                // name (Erlang typespec syntax has no `opaque(...)`
+                // wrapper).
                 self.write_qualified_name(r);
-                if !args.is_empty() {
-                    self.out.push('(');
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            self.out.push_str(", ");
-                        }
-                        self.write(*a);
+                self.out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
                     }
-                    self.out.push(')');
+                    self.write(*a);
                 }
+                self.out.push(')');
             }
         }
     }
@@ -358,19 +388,25 @@ impl<'ctx> Printer<'ctx> {
         // Both the module name and the type name are atoms; non-bare atoms
         // (reserved words, contain non-bare characters, etc.) must be
         // single-quoted to round-trip as valid Erlang source. Same discipline
-        // as `write_atom` above; route through `erly_symbols::push_atom_name`.
-        match r.module().to_atom() {
-            Ok(module_atom) => {
-                erly_symbols::push_atom_name(&mut self.out, module_atom.as_str());
-            }
-            // A Gleam single-segment module has no atom round-trip; fall
-            // back to a `?` placeholder module, mirroring TypeRef::Display.
-            Err(_) => {
-                self.out.push('?');
-            }
-        }
+        // as `write_atom` above; the module side routes through the
+        // streaming `write_erlang_atom_form`, which applies the same quoting
+        // without the atom round-trip's 255-character cap, so an over-long
+        // structured module name (a deep Gleam path) renders in full
+        // instead of collapsing to a placeholder.
+        let _ = r.module().write_erlang_atom_form(&mut self.out);
         self.out.push(':');
         erly_symbols::push_atom_name(&mut self.out, r.name().as_str());
+    }
+
+    /// Erlang float literals always carry a decimal point (`1.0`, never
+    /// `1`); Rust's `Display` omits it for integral values, which would
+    /// display the float as an integer literal.
+    fn write_float_lit(&mut self, v: f64) {
+        let s = v.to_string();
+        self.out.push_str(&s);
+        if v.is_finite() && !s.contains('.') {
+            self.out.push_str(".0");
+        }
     }
 
     fn write_int_range(&mut self, r: IntRange) {
@@ -386,10 +422,12 @@ impl<'ctx> Printer<'ctx> {
                 let _ = write!(self.out, "{a}..{b}");
             }
             (IntBound::NegInf, IntBound::Value(b)) => {
-                let _ = write!(self.out, "..{b}");
+                // Diagnostic spelling: Erlang has no source form for a
+                // range open on the left. See the module docs.
+                let _ = write!(self.out, "-inf..{b}");
             }
             (IntBound::Value(a), IntBound::PosInf) => {
-                let _ = write!(self.out, "{a}..");
+                let _ = write!(self.out, "{a}..inf");
             }
             (IntBound::PosInf, _) | (_, IntBound::NegInf) => {
                 // Empty range; should not occur in well-formed types.
@@ -507,7 +545,9 @@ mod tests {
             0,
         );
         let u = ctx.user_type(r, vec![]);
-        assert_eq!(render(&ctx, u), "queue:queue");
+        // Zero-argument remote calls keep their parentheses, matching the
+        // `remote_type` grammar productions.
+        assert_eq!(render(&ctx, u), "queue:queue()");
     }
 
     #[test]
@@ -521,7 +561,7 @@ mod tests {
             0,
         );
         let u = ctx.user_type(r, vec![]);
-        assert_eq!(render(&ctx, u), "'My Mod':'Foo'");
+        assert_eq!(render(&ctx, u), "'My Mod':'Foo'()");
 
         // Reserved-word type names need quoting too.
         let r2 = erly_symbols::TypeRef::new(
@@ -530,7 +570,74 @@ mod tests {
             0,
         );
         let u2 = ctx.user_type(r2, vec![]);
-        assert_eq!(render(&ctx, u2), "m:'case'");
+        assert_eq!(render(&ctx, u2), "m:'case'()");
+    }
+
+    #[test]
+    fn renders_over_long_structured_module_in_full() {
+        // A Gleam module path whose atom round-trip exceeds OTP's
+        // 255-character atom cap must still render its full name; the
+        // streaming module formatter has no length limit.
+        let ctx = TypeCtx::new();
+        let long_segment = "a".repeat(300);
+        let r = erly_symbols::TypeRef::new(
+            erly_symbols::ModuleRef::gleam(&[long_segment.as_str()]),
+            "t".parse().unwrap(),
+            0,
+        );
+        assert!(r.module().to_atom().is_err(), "precondition: atom cap");
+        let u = ctx.user_type(r, vec![]);
+        let rendered = render(&ctx, u);
+        assert_eq!(rendered, format!("{long_segment}:t()"));
+    }
+
+    #[test]
+    fn renders_cons_distinct_from_proper_list_of_union() {
+        // `Cons(a, b)` renders as the cons spelling `[a | b]`, while a
+        // proper list whose element type is the same union renders as
+        // `list(a | b)`: Erlang's bracket syntax would re-parse
+        // `[a | b]` as the list-of-union form, so the two shapes must not
+        // share displayed text.
+        let ctx = TypeCtx::new();
+        let a = ctx.atom_lit("a".parse().unwrap());
+        let b = ctx.atom_lit("b".parse().unwrap());
+        let ab = ctx.union(vec![a, b]);
+        let cons = ctx.cons(a, b);
+        assert_eq!(render(&ctx, cons), "[a | b]");
+        let list_of_union = ctx.proper_list(ab);
+        assert_eq!(render(&ctx, list_of_union), "list(a | b)");
+        // A single-type element keeps the bracket form.
+        assert_eq!(render(&ctx, ctx.proper_list(a)), "[a]");
+    }
+
+    #[test]
+    fn renders_float_literal_with_decimal_point() {
+        // An integral float must not display as an integer literal.
+        let ctx = TypeCtx::new();
+        let one = ctx.positive_atom(crate::kind::AtomKind::FloatLit(crate::FloatLit(1.0)));
+        assert_eq!(render(&ctx, one), "1.0");
+        let half = ctx.positive_atom(crate::kind::AtomKind::FloatLit(crate::FloatLit(2.5)));
+        assert_eq!(render(&ctx, half), "2.5");
+        let neg = ctx.positive_atom(crate::kind::AtomKind::FloatLit(crate::FloatLit(-4.0)));
+        assert_eq!(render(&ctx, neg), "-4.0");
+    }
+
+    #[test]
+    fn renders_one_sided_ranges_in_diagnostic_notation() {
+        // Ranges open on one side have no Erlang source form; they render
+        // with an explicit unbounded endpoint rather than a truncated
+        // range delimiter.
+        let ctx = TypeCtx::new();
+        let up_to = ctx.int_range(IntRange {
+            low: IntBound::NegInf,
+            high: IntBound::Value(10),
+        });
+        assert_eq!(render(&ctx, up_to), "-inf..10");
+        let from = ctx.int_range(IntRange {
+            low: IntBound::Value(5),
+            high: IntBound::PosInf,
+        });
+        assert_eq!(render(&ctx, from), "5..inf");
     }
 
     #[test]
