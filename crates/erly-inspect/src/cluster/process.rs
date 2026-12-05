@@ -4,7 +4,7 @@
 //! - `erlang:processes/0` (list all pids)
 //! - `erlang:process_info/2` (keyed info for one process)
 //! - `erlang:registered/0` (registered names)
-//! - `erlang:whereis/1` (name to pid)
+//! - `erlang:whereis/1` (name to pid or port)
 //! - `erlang:is_process_alive/1` (liveness check)
 //!
 //! Reference: `erts/preloaded/src/erlang.erl`.
@@ -12,10 +12,9 @@
 //! Every public function returns a `(PendingId, DistMessage, ReplyParser<T>)`
 //! triple per the crate-wide sans-io contract.
 //!
-//! `info` delegates to `erly-process-info`'s public encoders and
+//! `info` delegates to the `process_info` module's public encoders and
 //! decoders so the wire shape lives in one place. The other four verbs
-//! stay cluster-local because they are not in `erly-process-info`'s
-//! scope.
+//! stay cluster-local because they are not in that module's scope.
 //!
 //! # `ProcessInfoKeys` naming
 //!
@@ -44,7 +43,7 @@ use crate::cluster::{
 use crate::deps::erly_erldist::DistMessage;
 
 // ---------------------------------------------------------------------------
-// Types re-exported from erly-process-info (per ADR 0017)
+// Types re-exported from `crate::process_info` (per ADR 0017)
 // ---------------------------------------------------------------------------
 
 /// The closed `Item` enum mirroring OTP's `pi_args[]` table (41 variants).
@@ -82,9 +81,15 @@ pub use crate::process_info::{
 ///
 /// Construct with [`ProcessInfoKeys::default_set`],
 /// [`ProcessInfoKeys::all`], or wrap an existing `Vec<Item>`
-/// directly. Order matters: OTP returns the result list in the
-/// same order as the keys passed in. Duplicates are not deduplicated
-/// by this wrapper; the inner `Vec` is the source of truth.
+/// directly.
+///
+/// Request order matters on the wire: OTP returns reply entries in the
+/// same order as the keys passed in, and the decoder pairs entries with
+/// requests positionally. Duplicates are not deduplicated by this
+/// wrapper; the inner `Vec` is the source of truth. The decoded
+/// [`ProcessInfo`] projects the entries into named fields (plus the
+/// `dictionary_keys` vector), so consumers read values by field, not by
+/// position.
 #[derive(Debug, Clone)]
 pub struct ProcessInfoKeys(pub Vec<Item>);
 
@@ -92,10 +97,13 @@ impl ProcessInfoKeys {
     /// The curated default subset, in a stable order.
     ///
     /// A 23-key set covering the `process_info` keys most useful for
-    /// general introspection. Callers that want the full unit-variant
-    /// surface use [`ProcessInfoKeys::all`]; callers that want a
-    /// different mix construct a custom `ProcessInfoKeys` from a
-    /// `Vec<Item>` directly.
+    /// general introspection. It includes the full `messages` queue and
+    /// the whole process `dictionary`, which can be expensive on a busy
+    /// process: a large mailbox or dictionary is copied into the reply in
+    /// full. Callers that want the full unit-variant surface use
+    /// [`ProcessInfoKeys::all`]; callers that want a different mix (for
+    /// example without `Messages` or `Dictionary`) construct a custom
+    /// `ProcessInfoKeys` from a `Vec<Item>` directly.
     pub const DEFAULT: &'static [Item] = &[
         Item::CurrentFunction,
         Item::CurrentLocation,
@@ -143,7 +151,7 @@ impl ProcessInfoKeys {
 }
 
 // ---------------------------------------------------------------------------
-// RegisteredEntry -- cluster-local (not in erly-process-info scope)
+// RegisteredEntry: cluster-local (not in process_info scope)
 // ---------------------------------------------------------------------------
 
 /// A registered name entry from `erlang:registered/0`.
@@ -168,7 +176,7 @@ pub struct RegisteredEntry {
 ///
 /// The `whereis` reply only ever carries a pid or a port, so a narrow
 /// enum here matches the wire shape exactly. The wider `LinkTarget`
-/// from `erly-process-info` covers `Pid | Port | Atom` for
+/// from the `process_info` module covers `Pid | Port | Atom` for
 /// `process_info(_, links)` and is a separate domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhereisTarget {
@@ -209,10 +217,10 @@ fn parse_pid_list(t: Term) -> Result<Vec<Pid>, ReplyParseError> {
 
 /// Build a request for `erlang:process_info/2` with a list of keys.
 ///
-/// Reply is decoded by `erly-process-info::parse_process_info_reply`
+/// Reply is decoded by `process_info::parse_process_info_reply`
 /// and returns either `Ok(Some(ProcessInfo))` (process alive) or
 /// `Ok(None)` (process has exited). The wire shape and reply types are
-/// owned by `erly-process-info`; this verb is a thin shim that wraps
+/// owned by the `process_info` module; this verb is a thin shim that wraps
 /// the codec into cluster's sans-io triple.
 pub fn info(
     rpc: &mut Rpc,
@@ -221,8 +229,8 @@ pub fn info(
 ) -> Result<(PendingId, DistMessage, ReplyParser<Option<ProcessInfo>>), ClusterError> {
     let env = encode_process_info_items_call(pid, &keys.0);
     let label = env.label;
-    let requested = keys.0.clone();
     let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let requested = keys.0;
     let parser = ReplyParser::new(move |t| {
         parse_process_info_reply(t, label, QueryForm::ItemList, &requested)
             .map_err(reply_parse_error_from_process_info)
@@ -324,7 +332,7 @@ pub fn is_alive(
 // Error mapping
 // ---------------------------------------------------------------------------
 
-/// Map `erly-process-info`'s sans-io codec error onto cluster's
+/// Map the `process_info` module's sans-io codec error onto cluster's
 /// `ReplyParseError`. Mirrors the shape used by `cluster::app`.
 fn reply_parse_error_from_process_info(err: ProcessInfoError) -> ReplyParseError {
     use crate::cluster::error::TermDescription as Cluster;

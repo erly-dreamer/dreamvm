@@ -9,8 +9,8 @@
 //! - `erlang:nodes/1` (filtered form)
 //!
 //! `system_info`, `system_flag`, `memory`, `statistics`, and
-//! `nodes(Filter)` delegate to `erly-system-info` so the wire shape
-//! lives in one place. `nodes/0` and `nodes(connected)` stay
+//! `nodes(Filter)` delegate to the `system_info` module so the wire
+//! shape lives in one place. `nodes/0` and `nodes(connected)` stay
 //! cluster-local.
 //!
 //! Reference: `erts/preloaded/src/erlang.erl`.
@@ -33,11 +33,11 @@ use crate::cluster::{
 use crate::deps::erly_erldist::DistMessage;
 
 // ---------------------------------------------------------------------------
-// Types re-exported from erly-system-info (per ADR 0017)
+// Types re-exported from `crate::system_info` (per ADR 0017)
 // ---------------------------------------------------------------------------
 
 /// The closed `SystemInfoKey` enum, the OTP system-info key set owned by
-/// `erly-system-info`.
+/// the `system_info` module.
 pub use crate::system_info::SystemInfoKey;
 
 /// Typed value union per `SystemInfoKey`.
@@ -107,9 +107,17 @@ pub fn statistics(
 /// Build a request for `erlang:system_flag(Flag, Value)`.
 ///
 /// Returns the previous value of the flag, wrapped in a typed
-/// [`SystemFlagPrevious`] so callers can restore the original setting if
-/// needed. Out-of-range values for flags capped at `i32::MAX`
-/// surface as [`ClusterError::SystemFlagValueOverflow`].
+/// [`SystemFlagPrevious`]. Re-issuing the call with the returned value
+/// does not always restore the original setting:
+/// [`SystemFlag::TimeOffsetFinalize`] is irreversible,
+/// [`SystemFlag::MicrostateAccounting`] reset actions report state
+/// rather than a restorable value, [`SystemFlag::MultiScheduling`]
+/// blocks are owned by the (transient) calling process so a returned
+/// previous state cannot reconstruct them, and
+/// [`SystemFlag::SchedulerWallTime`] accounting is tied to the live
+/// calling process (see that variant's docs). Out-of-range values for
+/// flags capped at `i32::MAX` surface as
+/// [`ClusterError::SystemFlagValueOverflow`].
 ///
 /// Reference: `erts/preloaded/src/erlang.erl` `system_flag/2`.
 pub fn system_flag(
@@ -119,9 +127,8 @@ pub fn system_flag(
     let env = encode_system_flag_call(&flag).map_err(cluster_error_from_system_info_encode)?;
     let label = env.label;
     let (id, msg) = rpc.call(env.module, env.function, env.args);
-    let flag_clone = flag.clone();
     let parser = ReplyParser::new(move |t| {
-        parse_system_flag_reply(t, &flag_clone, label)
+        parse_system_flag_reply(t, &flag, label)
             .map_err(|e| reply_parse_error_from_system_info(e, label))
     });
     Ok((id, msg, parser))
@@ -130,7 +137,7 @@ pub fn system_flag(
 /// Build a request for `erlang:nodes(Filter)`.
 ///
 /// Returns the subset of connected nodes matching `filter`. Delegates to
-/// `erly-system-info` for both the encoding and the reply decoding.
+/// the `system_info` module for both the encoding and the reply decoding.
 ///
 /// Reference: `erts/preloaded/src/erlang.erl` `nodes/1`.
 pub fn nodes_filtered(
@@ -412,7 +419,7 @@ pub fn describe_statistics_value(value: &StatisticsValue) -> TermDescription {
     }
 }
 
-/// Map `erly-system-info`'s sans-io codec error onto cluster's
+/// Map the `system_info` module's sans-io codec error onto cluster's
 /// `ReplyParseError`. Mirrors the shape used by `cluster::app` and
 /// `cluster::process`.
 fn reply_parse_error_from_system_info(
