@@ -304,6 +304,8 @@ impl BinBacking {
     }
 }
 
+/// A shared backing clones its `Arc`; a writable one copies its bytes into a new
+/// buffer with the same spare capacity, so two writable clones never alias.
 impl Clone for BinBacking {
     fn clone(&self) -> Self {
         match self {
@@ -316,6 +318,9 @@ impl Clone for BinBacking {
     }
 }
 
+/// One slot of an [`OffHeapBinTable`]. The table owns the free list: `next_free`
+/// links empty slots from the table's private head, so code outside the table
+/// reads these fields and leaves the free links alone.
 pub struct BinSlot {
     pub backing: Option<BinBacking>,
     pub next_free: u32,
@@ -323,6 +328,8 @@ pub struct BinSlot {
     pub marked_young: bool,
 }
 
+/// Clones the backing (see [`BinBacking`]'s `Clone`), keeps the free link and
+/// `Old` mark, and clears the young mark, which only a running collection sets.
 impl Clone for BinSlot {
     fn clone(&self) -> Self {
         Self {
@@ -340,6 +347,8 @@ pub struct OffHeapBinTable {
     free_head: u32,
 }
 
+/// Keeps the source's slot numbering and free list, so binary ids in a cloned
+/// heap name the same slots. Writable slots copy their bytes.
 impl Clone for OffHeapBinTable {
     fn clone(&self) -> Self {
         let mut slots = Vec::with_capacity_in(self.slots.len(), OriginAlloc::new());
@@ -382,6 +391,8 @@ impl OffHeapBinTable {
             free_idx
         } else {
             let idx = self.slots.len() as u32;
+            // `NO_FREE_BIN` is the free-list sentinel, never a slot id.
+            debug_assert!(idx != NO_FREE_BIN, "off-heap binary table is full");
             self.slots.push(BinSlot {
                 backing: Some(backing),
                 next_free: NO_FREE_BIN,
@@ -437,8 +448,6 @@ impl OffHeapBinTable {
         backing.as_slice().get(..byte_len)
     }
 
-    /// Freezes a `Writable` buffer into `Shared(Arc<TrackedBinBox>)` when sent across actors,
-    /// returning a cloned `Arc` handle with zero subsequent copies.
     /// The bytes [`Self::freeze_to_shared`] copies for `id` at `byte_len`: none
     /// when the slot already holds a shared buffer of exactly that length.
     #[must_use]
@@ -449,6 +458,12 @@ impl OffHeapBinTable {
         }
     }
 
+    /// Shared bytes for the first `byte_len` bytes of binary `id`, for a value
+    /// leaving the heap. A shared slot of exactly that length clones its `Arc`; a
+    /// shorter shared view copies the prefix into a new buffer that keeps the same
+    /// native resource. A writable slot copies its bytes; when the copy covers the
+    /// whole buffer, the slot itself becomes that shared buffer, while a prefix
+    /// leaves the slot writable.
     pub fn freeze_to_shared(&mut self, id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
         let slot = self.slots.get_mut(id as usize)?;
         match slot.backing.as_ref()? {
@@ -474,8 +489,9 @@ impl OffHeapBinTable {
         self.slots.iter().filter(|s| s.backing.is_some()).count()
     }
 
-    /// Freezes and exports every slot's backing (`Some(Arc<TrackedBinBox>)` or `None`) for
+    /// Exports every slot's backing (`Some(Arc<TrackedBinBox>)` or `None`) for
     /// build-time snapshot capture while preserving exact `id: u32` slot indices.
+    /// Each writable slot is frozen in place to the exported shared buffer.
     pub fn export_snapshot_slots(&mut self) -> Vec<Option<Arc<TrackedBinBox>>> {
         let len = self.slots.len();
         let mut out = Vec::with_capacity(len);
@@ -556,7 +572,9 @@ impl OffHeapBinTable {
         }
     }
 
-    /// Marks binary `id` as reachable in `Young` and returns its charged bytes.
+    /// Marks binary `id` as reachable in `Young` and returns `byte_len`, the
+    /// wrapper's length, which the collector charges whether or not `id` names a
+    /// live slot.
     #[inline(always)]
     pub(crate) fn mark_young(&mut self, id: u32, byte_len: usize) -> usize {
         if let Some(slot) = self.slots.get_mut(id as usize) {
@@ -573,7 +591,9 @@ impl OffHeapBinTable {
         }
     }
 
-    /// The allocation size binary `id` reports to `binary:referenced_byte_size/1`.
+    /// The allocation size binary `id` reports to `binary:referenced_byte_size/1`:
+    /// the backing's size, never less than `byte_len`. An `id` without a backing
+    /// reports `byte_len` rather than failing, since this only answers a size query.
     pub fn referenced_bytes(&self, id: u32, byte_len: usize) -> usize {
         match self.slots.get(id as usize).and_then(|s| s.backing.as_ref()) {
             Some(BinBacking::Shared(shared)) => shared.len().max(byte_len),
@@ -609,6 +629,10 @@ impl Default for OffHeapBinTable {
 }
 
 /// Cold spill arena created lazily only if `Young` fills mid-BIF before a safe GC point.
+///
+/// The builders write the words they are given: callers pass headers, slot ids
+/// and element words that are valid for the enclosing heap (for example, a
+/// `bin_id` from that heap's [`OffHeapBinTable`]), as the heap's own builders do.
 pub struct OverflowScratch {
     pub words: ProcWordVec,
 }
@@ -634,49 +658,37 @@ impl OverflowScratch {
     #[inline(never)]
     #[cold]
     pub fn alloc_byte_list_with_tail(&mut self, bytes: &[u8], tail: RawWord) -> RawWord {
-        cold_path();
-        if bytes.is_empty() {
-            return tail;
-        }
-        let n = bytes.len();
-        let words_needed = n.checked_mul(2).expect("byte list length overflow");
-        let base = self.words.len();
-        self.words.reserve(words_needed);
-        self.words.resize(base + words_needed, RawWord(0));
-        let dst = &mut self.words[base..base + words_needed];
-        let (pairs, _) = dst.as_chunks_mut::<2>();
-        for (i, pair) in pairs.iter_mut().enumerate() {
-            pair[0] = RawWord::small(i64::from(bytes[i]));
-            pair[1] = if i + 1 < n {
-                RawWord::overflow_ref(TAG_CONS, base + 2 * (i + 1))
-            } else {
-                tail
-            };
-        }
-        RawWord::overflow_ref(TAG_CONS, base)
+        self.alloc_list(bytes.iter().map(|&b| RawWord::small(i64::from(b))), tail)
     }
 
     #[inline(never)]
     #[cold]
     pub fn alloc_word_list(&mut self, elems: &[RawWord]) -> RawWord {
+        self.alloc_list(elems.iter().copied(), RawWord::NIL)
+    }
+
+    /// A list of `elems` ending in `tail`, as consecutive cons cells; `tail` itself
+    /// when `elems` is empty.
+    fn alloc_list(
+        &mut self,
+        elems: impl ExactSizeIterator<Item = RawWord>,
+        tail: RawWord,
+    ) -> RawWord {
         cold_path();
-        if elems.is_empty() {
-            return RawWord::NIL;
-        }
         let n = elems.len();
-        let words_needed = n.checked_mul(2).expect("word list length overflow");
+        if n == 0 {
+            return tail;
+        }
         let base = self.words.len();
-        self.words.reserve(words_needed);
-        self.words.resize(base + words_needed, RawWord(0));
-        let dst = &mut self.words[base..base + words_needed];
-        let (pairs, _) = dst.as_chunks_mut::<2>();
-        for (i, pair) in pairs.iter_mut().enumerate() {
-            pair[0] = elems[i];
-            pair[1] = if i + 1 < n {
+        self.words.reserve(2 * n);
+        for (i, head) in elems.enumerate() {
+            let next = if i + 1 < n {
                 RawWord::overflow_ref(TAG_CONS, base + 2 * (i + 1))
             } else {
-                RawWord::NIL
+                tail
             };
+            self.words.push(head);
+            self.words.push(next);
         }
         RawWord::overflow_ref(TAG_CONS, base)
     }
@@ -834,10 +846,14 @@ impl OverflowScratch {
     }
 }
 
-/// Packs `&[u8]` into `RawWord` slots in little-endian native word order using Rust `1.88`
-/// `[u8]::as_chunks::<8>()`.
+/// Packs `bytes` into `RawWord` slots, eight bytes per word in little-endian
+/// order, zero-padding the last word.
+///
+/// `dst` must hold at least `bytes.len().div_ceil(8)` words; bytes past its end
+/// are not written. The vector wrappers below reserve exactly that extent.
 #[inline(always)]
 pub fn pack_bytes_le_into_slice(dst: &mut [RawWord], bytes: &[u8]) {
+    debug_assert!(dst.len() >= bytes.len().div_ceil(8));
     let (chunks, rem) = bytes.as_chunks::<8>();
     for (slot, chunk) in dst.iter_mut().zip(chunks.iter()) {
         *slot = RawWord(u64::from_le_bytes(*chunk));
@@ -873,6 +889,10 @@ pub struct HeaderLayout {
     pub marks_refc_bin: bool,
 }
 
+/// The span of the object a header word starts, computed from the header alone:
+/// its total words and the traced word range. `None` for a header kind with no
+/// fixed layout. The caller has already admitted the object; this does not check
+/// that the span fits the space or that its words are well formed.
 #[inline(always)]
 pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
     let payload = RawWord::header_payload(hdr);
@@ -986,9 +1006,15 @@ pub struct MinorGcStats {
     pub surviving_bin_vheap_young: usize,
 }
 
-/// Pre-validated turn read view over `[Young, Old, Literal, Detached]`.
-/// `spaces` is placed at byte offset 0 (`#[repr(C)]`) so `spaces[(w >> 3) & 3]` compiles
-/// to a single branchless indexed load with zero bounds checks.
+/// Read view over one owner's `[Young, Old, Literal, Detached]` spaces and its
+/// off-heap binary table, branded with the turn lifetime `'turn`.
+///
+/// The space index is masked to `0..4`, so [`Self::space_slice`] needs no bounds
+/// check. Readers check tags, headers and ranges before reading an object, but
+/// the view cannot tell where objects start or which owner a word came from:
+/// [`Self::new`] callers pass the spaces and binary table of a single owner (as
+/// `RegionOwner::with_turn_read` does), and [`Self::brand`] callers pass a word
+/// read from that same owner.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct TurnRead<'a, 'turn> {
@@ -1065,9 +1091,14 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
         Some(BrandWord::from_raw_unchecked_brand(elem))
     }
 
+    /// The arity of the tuple `word`, `Some(0)` for the immediate empty tuple, or
+    /// `None` for any other term.
     #[inline(always)]
     pub fn tuple_arity(&self, word: BrandWord<'turn>) -> Option<usize> {
         let w = word.raw().0;
+        if w == RawWord::EMPTY_TUPLE.0 {
+            return Some(0);
+        }
         if (w & TAG_MASK) != TAG_TUPLE {
             return None;
         }
@@ -1259,11 +1290,14 @@ impl AsRef<[RawWord]> for OldSpace {
     }
 }
 
-/// Validates that a compacted `SPACE_OLD` slice contains **`0` `HDR_MATCH_CTX` headers**
-/// (`Err(word_idx)` if any match context or malformed header is encountered).
+/// Checks that `words`, the live `0..old_top` span of a compacted `SPACE_OLD`, is a
+/// sequence of whole objects with no `HDR_MATCH_CTX` header, returning
+/// `Err(word_idx)` at the first match context, unknown header or overrunning object.
 ///
-/// Enforcing this invariant at snapshot capture time (and verifying on snapshot load) guarantees
-/// that Cranelift inline bitstring instructions (`ctx.space_ptrs[1]`) can never mutate `.rodata`!
+/// Snapshot capture and load run it on the captured span so a borrowed snapshot
+/// old space never holds a match context. It checks object layout only, not the
+/// terms' roots or side tables, and it is not what keeps live code from writing a
+/// borrowed span: matching writes go through the owner's copy-on-write old space.
 pub fn validate_no_match_ctx_in_old_slice(words: &[RawWord]) -> Result<(), usize> {
     let mut idx = 0usize;
     while idx < words.len() {
@@ -1686,6 +1720,10 @@ impl<'a> HeapMut<'a> {
 
 /// A process's `max_heap_size` setting (`erts_max_heap_size`, `erl_gc.c`), in words.
 /// A `size` of `0` means no limit.
+///
+/// [`Self::pack`] keeps the low 61 bits of `size` beside the three flags; every
+/// size the `max_heap_size` option parser accepts (a non-negative small integer)
+/// fits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxHeapSize {
     pub size: u64,
@@ -1735,13 +1773,19 @@ pub fn gc_cost(live_words: usize, _resize_words: usize) -> u32 {
     (live_words / 16).clamp(1, i32::MAX as usize) as u32
 }
 
-/// Resizes the binary virtual heap limit using integer arithmetic: grows by 3/2 when
-/// surviving usage exceeds 75% of `limit`, halves when below 25%, clamped at `min`.
+/// The next binary virtual heap limit, in bytes, for `used` surviving bytes.
+///
+/// Above 75% of `limit` (raised to at least `min`), it grows repeatedly by the
+/// larger of half the current limit and `4096` bytes until `used` is within 75%,
+/// saturating at `usize::MAX`. Below 25% it halves once. The result is never
+/// below `min`.
 #[must_use]
 pub fn next_vheap_size(used: usize, limit: usize, min: usize) -> usize {
+    // 75% of `n`, rounded down, without overflowing.
+    let three_quarters = |n: usize| n - n.div_ceil(4);
     let mut next = limit.max(min);
-    if used > next.saturating_mul(3) / 4 {
-        while used > next.saturating_mul(3) / 4 {
+    if used > three_quarters(next) {
+        while used > three_quarters(next) {
             let grown = next.saturating_add(next / 2).max(next.saturating_add(4096));
             if grown <= next {
                 break;
@@ -1883,14 +1927,18 @@ impl RegionOwner {
     }
 
     /// Applies deferred `old_writes` queued on a [`HeapMut`], promoting `OldSpace` to `Owned` on demand.
+    /// Like [`OldSpace::write_word`], a write outside the live `0..old_top` span is ignored.
     #[cold]
     pub fn apply_old_writes(&mut self, writes: &[(usize, RawWord)]) {
         if writes.is_empty() {
             return;
         }
-        let vec = self.old.make_owned_mut(self.old_top);
+        let old_top = self.old_top;
+        let vec = self.old.make_owned_mut(old_top);
         for &(idx, val) in writes {
-            if let Some(slot) = vec.get_mut(idx) {
+            if idx < old_top
+                && let Some(slot) = vec.get_mut(idx)
+            {
                 *slot = val;
             }
         }
@@ -2074,6 +2122,9 @@ impl RegionOwner {
 
     /// Appends a BIF's spilled `OverflowScratch` onto `young` (growing `young` in place) and
     /// redirects all `TAG_OVERFLOW` pointers within `young[from..young_top]` and `roots`.
+    ///
+    /// `overflow` is the spill of the same BIF that allocated `young[from..]`, and
+    /// `from` is the start of an object, so the scan walks whole objects.
     pub fn absorb_overflow(
         &mut self,
         overflow: OverflowScratch,
@@ -2131,6 +2182,9 @@ impl RegionOwner {
 
     /// Discards everything allocated on `young` (and any off-heap binary slots or cold-custody
     /// entries newly acquired since `mark`), unless a collection has run since.
+    ///
+    /// `mark` must come from [`Self::young_mark`] on this owner, and marks are
+    /// rewound innermost first; only the collection count is checked.
     pub fn rewind_young(&mut self, mark: YoungMark) -> bool {
         if self.gc_count != mark.gc_count {
             return false;
@@ -4233,6 +4287,80 @@ mod tests {
     use dreamvm_core_word::{ATOM_OK, TAG_OVERFLOW};
     use std::collections::HashSet;
     use std::rc::Rc;
+
+    #[test]
+    fn vheap_limit_grows_above_three_quarters_and_halves_below_one_quarter() {
+        assert_eq!(next_vheap_size(80, 100, 0), 4196);
+        assert_eq!(next_vheap_size(50, 100, 0), 100);
+        assert_eq!(next_vheap_size(10, 100, 0), 50);
+        assert_eq!(next_vheap_size(10, 100, 80), 80);
+        // Between the thresholds near the top of the range: no change.
+        assert_eq!(
+            next_vheap_size(usize::MAX / 3, usize::MAX / 2, 0),
+            usize::MAX / 2
+        );
+    }
+
+    #[test]
+    fn turn_read_reports_the_immediate_empty_tuple_as_arity_zero() {
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        let (pair, _) = owner
+            .with_heap_mut(|heap| heap.alloc_tuple2(RawWord::small(1), RawWord::small(2)))
+            .unwrap();
+        owner
+            .with_turn_read(pair, |read, w| {
+                assert_eq!(read.tuple_arity(w), Some(2));
+                let empty = read.brand(RawWord::EMPTY_TUPLE);
+                assert_eq!(read.tuple_arity(empty), Some(0));
+                assert_eq!(read.tuple_element_1based(empty, 1), None);
+                assert_eq!(read.tuple_arity(read.brand(RawWord::NIL)), None);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn deferred_old_writes_stay_inside_the_live_old_span() {
+        let mut owner = RegionOwner::with_capacity(16, 0);
+        let mut words: ProcWordVec = Vec::new_in(OriginAlloc::new());
+        words.resize(4, RawWord::small(0));
+        owner.old = OldSpace::Owned(words);
+        owner.old_top = 2;
+        owner.apply_old_writes(&[(1, RawWord::small(7)), (3, RawWord::small(9))]);
+        assert_eq!(
+            &owner.old[..],
+            &[
+                RawWord::small(0),
+                RawWord::small(7),
+                RawWord::small(0),
+                RawWord::small(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn overflow_lists_link_cells_in_order_and_end_in_their_tail() {
+        let mut scratch = OverflowScratch::with_capacity(0);
+        assert_eq!(
+            scratch.alloc_byte_list_with_tail(&[], RawWord::small(5)),
+            RawWord::small(5)
+        );
+        assert_eq!(scratch.alloc_word_list(&[]), RawWord::NIL);
+        let bytes = scratch.alloc_byte_list_with_tail(&[1, 2], RawWord::small(5));
+        let words = scratch.alloc_word_list(&[RawWord::small(8)]);
+        assert_eq!(bytes, RawWord::overflow_ref(TAG_CONS, 0));
+        assert_eq!(words, RawWord::overflow_ref(TAG_CONS, 4));
+        assert_eq!(
+            &scratch.words[..],
+            &[
+                RawWord::small(1),
+                RawWord::overflow_ref(TAG_CONS, 2),
+                RawWord::small(2),
+                RawWord::small(5),
+                RawWord::small(8),
+                RawWord::NIL,
+            ]
+        );
+    }
 
     #[test]
     fn promoting_shared_binary_wrappers_preserves_virtual_heap_charge() {
