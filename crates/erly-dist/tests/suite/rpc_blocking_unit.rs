@@ -3,8 +3,8 @@
 use std::error::Error as StdError;
 
 use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom, mock_peer_info, mock_rpc};
-use erly_dist::blocking::DistBlockingError;
 use erly_dist::blocking::rpc::{BlockingClient, BlockingError, DEFAULT_RPC_TIMEOUT};
+use erly_dist::blocking::{ConnectOptions, DistBlockingError, DistConnection};
 use erly_dist::rpc::{LocalCaller, RpcEnvelope, ZeroCreation};
 use erly_dist::{DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
@@ -77,9 +77,8 @@ fn peer_is_exposed() {
 fn adapter_send_failure_maps_to_from_adapter() {
     // A failed send surfaces the typed transport error as the Adapter variant
     // (the established workspace contract; resilience favors preserving the
-    // typed source). The orphaned pending entry rpc.call inserted is cancelled
-    // so it does not leak or resurrect a late reply -- verified here by a
-    // second call behaving identically rather than wedging or resurrecting.
+    // typed source). The second call pins that a failed round-trip leaves the
+    // client usable: it maps identically instead of wedging.
     let (adapter, _sent) = MockAdapter::failing();
     let mut client: BlockingClient<MockAdapter, TestError> =
         BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
@@ -87,8 +86,8 @@ fn adapter_send_failure_maps_to_from_adapter() {
         client.run_rpc(call("erlang:node")),
         Err(TestError::Adapter(_))
     ));
-    // Second call: the first call's pending was cancelled (no leak), so this
-    // behaves identically rather than tripping over a stale Awaiting entry.
+    // Second call: a failed call must not poison the client; this one maps
+    // identically.
     assert!(matches!(
         client.run_rpc(call("erlang:nodes")),
         Err(TestError::Adapter(_))
@@ -181,18 +180,28 @@ fn second_call_after_node_down_also_maps_to_node_down() {
 #[test]
 fn run_rpc_with_timeout_overrides_the_client_default() {
     // The client default is 5s, but the per-call timeout wins: a ticking
-    // (never-replying) adapter trips the short per-call deadline.
+    // (never-replying) adapter trips the short per-call deadline. The elapsed
+    // bound makes the override observable: an implementation that ignored
+    // it would park for the 5s default before returning the same error.
     let (adapter, _sent) = MockAdapter::ticking();
     let mut client: BlockingClient<MockAdapter, TestError> =
         BlockingClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     assert_eq!(client.rpc_timeout(), DEFAULT_RPC_TIMEOUT);
+    let started = std::time::Instant::now();
     let r = client.run_rpc_with_timeout(call("erlang:node"), std::time::Duration::from_millis(50));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the 50ms override must bound the round-trip; took {:?}",
+        started.elapsed()
+    );
     assert!(matches!(r, Err(TestError::RpcTimeout("erlang:node"))));
 }
 
 #[test]
-fn set_default_gleader_is_a_callable_passthrough() {
-    // The gleader configuration must not disturb a normal round-trip.
+fn set_default_gleader_does_not_disturb_a_normal_round_trip() {
+    // The gleader configuration must not disturb a normal round-trip; the
+    // leader-in-request contract itself is pinned on the sans-io tier
+    // (`rpc_unit.rs::call_with_default_gleader_set_uses_it_in_request_tuple_4`).
     let reply = Term::Atom(atom("peer@host"));
     let mut client = build(vec![reply.clone()]);
     client.set_default_gleader(Some(erly_symbols::Pid::new(atom("n@h"), 1, 0, 1)));
@@ -221,12 +230,9 @@ fn no_reply_within_deadline_maps_to_rpc_timeout() {
 // construct an identity for local use before EPMD assigns a real creation
 // could trigger the panic. The fix converts the typed `ZeroCreation` error
 // directly via `E::from_zero_creation`, preserving the typed source -- no
-// stringification, no wrong-crate wrapping through `DistBlockingError`.
-//
-// `BlockingClient::connect` performs real TCP before reaching the `try_from` call,
-// so we test the conversion step in isolation: verify that `LocalCaller::try_from`
-// returns `Err(ZeroCreation)` for zero creation and that the error maps through
-// `from_zero_creation` to a typed `TestError::ZeroCreation(ZeroCreation)`.
+// stringification, no wrong-crate wrapping through `DistBlockingError` --
+// and runs before the EPMD lookup + TCP connect, so the bad identity is
+// rejected without any network round-trip.
 
 #[test]
 fn connect_with_zero_creation_handshake_identity_returns_typed_error_not_panic() {
@@ -234,25 +240,32 @@ fn connect_with_zero_creation_handshake_identity_returns_typed_error_not_panic()
     let identity =
         HandshakeIdentity::new(node_name, 0, HandshakeRole::Initiator, DFlags::default());
 
-    // `LocalCaller::try_from` must fail for creation == 0, returning the typed source.
-    let result = LocalCaller::try_from(&identity);
-    assert!(
-        result.is_err(),
-        "LocalCaller::try_from must return Err for zero creation"
+    // Fail-when-reverted: the pre-fix `expect` panicked inside connect.
+    // The validation runs before any network I/O, so this call performs no
+    // EPMD lookup or TCP connect; an implementation that moved the check
+    // behind the transport would surface a Connect error here instead.
+    let result = BlockingClient::<DistConnection, TestError>::connect(
+        &identity,
+        &erly_symbols::NodeName::parse("peer@localhost").unwrap(),
+        "cookie",
+        &ConnectOptions::default(),
     );
+    let Err(err) = result else {
+        panic!("zero-creation identity must be rejected before any network I/O");
+    };
+    assert!(
+        matches!(err, TestError::ZeroCreation(_)),
+        "zero-creation identity must map to a typed ZeroCreation error before \
+         any network I/O, got: {err:?}"
+    );
+
+    // The conversion step itself: `LocalCaller::try_from` must fail for
+    // creation == 0, returning the typed source.
+    let result = LocalCaller::try_from(&identity);
     assert_eq!(
         result.unwrap_err(),
         ZeroCreation,
         "LocalCaller::try_from must return ZeroCreation for zero creation"
-    );
-
-    // The fixed path in `connect` maps this error via `E::from_zero_creation`,
-    // preserving the typed `ZeroCreation` source all the way to the wrapper error --
-    // no stringification, no wrapping through the wrong-crate `DistBlockingError`.
-    let err = TestError::from_zero_creation(ZeroCreation);
-    assert!(
-        matches!(err, TestError::ZeroCreation(ZeroCreation)),
-        "zero-creation identity must map to a typed ZeroCreation error, not a panic"
     );
 }
 

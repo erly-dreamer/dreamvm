@@ -424,14 +424,17 @@ fn fan_out_waits_for_connecting_peer_when_configured() {
     let mut pool = Pool::with_connector(config, mock_local_caller(), move |node| {
         if *node == n_wait_for_connector {
             started_tx.send(()).expect("signal connector start");
-            release_rx
-                .lock()
-                .unwrap()
-                .recv()
-                .expect("release connector");
+            // Channel closure means the fixture ended without the explicit
+            // release (e.g. an assertion failed): treat it as cancellation
+            // so teardown never waits on a permanently parked connector.
+            let _ = release_rx.lock().unwrap().recv();
         }
         Ok(healthy_adapter())
     });
+    // Re-bound after `pool` so that on an assertion failure the sender drops
+    // before the pool: closing the channel releases the parked connector,
+    // and teardown cannot wait out its shutdown deadline against it.
+    let release_tx = release_tx;
     pool.add_peer(n_up.clone());
     pool.add_peer(n_wait.clone());
 
@@ -490,13 +493,15 @@ fn fan_out_skips_connecting_peer_when_wait_is_disabled() {
     };
     let mut pool = Pool::with_connector(config, mock_local_caller(), move |_node| {
         started_tx.send(()).expect("signal connector start");
-        release_rx
-            .lock()
-            .unwrap()
-            .recv()
-            .expect("release connector");
+        // Channel closure means the fixture ended without an explicit
+        // release (e.g. an assertion failed): treat it as cancellation.
+        let _ = release_rx.lock().unwrap().recv();
         Ok(healthy_adapter())
     });
+    // Re-bound after `pool` so that on an assertion failure the sender drops
+    // before the pool: closing the channel releases the parked connector,
+    // and teardown cannot wait out its shutdown deadline against it.
+    let release_tx = release_tx;
     let peer = node("skip-connect@127.0.0.1");
     pool.add_peer(peer.clone());
     started_rx

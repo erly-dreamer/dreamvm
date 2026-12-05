@@ -1,9 +1,9 @@
 //! Unit tests for the blocking RPC drive loop.
 //!
-//! Each test drives a `mock_rpc()` over a `MockAdapter` exactly as the `-live`
-//! client crates do: enqueue a call, send the initial envelope, then `drive`
-//! to completion. The four exit paths -- reply, timeout, node-down, and
-//! adapter error -- are each pinned.
+//! Each test drives a `mock_rpc()` state machine directly over an adapter
+//! mock or local stub (no concrete transport): enqueue a call, send the
+//! initial envelope, then `drive` to completion. The four exit paths
+//! (reply, timeout, node-down, and adapter error) are each pinned.
 
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use erly_etf::Term;
 use erly_dist::blocking::rpc::{DriveError, drive};
 
 /// Enqueue an `erlang:node()` call on `rpc` and send the initial envelope over
-/// `adapter`, mirroring the `run_rpc` prelude in every `-live` client.
+/// `adapter`, mirroring the `run_rpc` prelude.
 fn start_call<A: Adapter>(adapter: &mut A, rpc: &mut Rpc) -> PendingId {
     let (pending_id, msg) = rpc.call(atom("erlang"), atom("node"), Term::Nil);
     adapter.send(msg).expect("initial send");
@@ -102,13 +102,15 @@ fn node_down_when_connection_closes_mid_call() {
 }
 
 #[test]
-fn node_down_short_circuits_outbound_drain_after_close() {
-    // After `on_event(Closed)` fires, any auto-reply the Rpc would queue
-    // (e.g. MONITOR_P_EXIT for a peer monitor) must NOT be attempted via
-    // `adapter.send` -- the adapter rejects post-close sends with its
-    // own typed error, which would surface as `DriveError::Adapter`
-    // instead of `DriveError::NodeDown`, breaking the consistent
-    // post-close shape the cluster / -live wrappers rely on.
+fn same_batch_reply_and_close_report_node_down() {
+    // A MONITOR_P auto-reply and `DistEvent::Closed` in the SAME poll batch
+    // must surface as `NodeDown`, not `Adapter(_)`, and the queued auto-reply
+    // must never reach `adapter.send`: `on_disconnect` (fired by
+    // `on_event(Closed)`) clears the outbound queue and the pending slot
+    // before the drain loop runs, so the drive returns `NodeDown` from the
+    // pending-slot poll and the outbound drain is empty. This pins the
+    // combined post-close shape the cluster / -live wrappers rely on, not a
+    // single drive branch.
     //
     // Stub adapter:
     //   - first poll emits a MONITOR_P targeting our self_pid (queues an
@@ -141,8 +143,8 @@ fn node_down_short_circuits_outbound_drain_after_close() {
             self.emitted = true;
             // The Rpc queues an auto-MONITOR_P_EXIT in response to an
             // inbound MONITOR_P against our self_pid. Combining it with
-            // the Closed in the same batch lets the outbound drain
-            // attempt to send the auto-reply on a closed channel.
+            // the Closed in the same batch exercises whether a queued
+            // auto-reply can leak onto the closed channel via the drain.
             let ref_ = erly_symbols::Ref::new(
                 erly_symbols::Atom::from_utf8(b"peer@host").unwrap(),
                 1,
@@ -319,9 +321,10 @@ fn reply_wins_over_deadline_after_outbound_drain() {
             }
             // Second send (auto-reply): the peer's reply arrives in the OS
             // buffer "during" this send. Model the buffer by queueing the
-            // reply for the next poll, then sleep past the deadline.
-            std::thread::sleep(self.burn_on_send);
+            // reply for the next poll, then sleep past the deadline so the
+            // loop's post-drain check finds it expired.
             self.reply_pending = Some(self.reply_term.clone());
+            std::thread::sleep(self.burn_on_send);
             Ok(())
         }
         fn poll(&mut self, _: Duration) -> Result<Vec<DistEvent>, StubError> {

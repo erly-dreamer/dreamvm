@@ -245,7 +245,7 @@ fn insecure_mode_connect_accept() {
 
     // TLS stats are populated.
     let stats = client_conn.stats();
-    // Protocol version and cipher suite should be set.
+    // The negotiated protocol version is reported.
     assert!(
         stats.tls_version == rustls::ProtocolVersion::TLSv1_3
             || stats.tls_version == rustls::ProtocolVersion::TLSv1_2
@@ -401,10 +401,7 @@ fn mutual_auth_rejects_client_cert_not_in_trust_store() {
 
     let mut listener =
         TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
-    let _server_handle = thread::spawn(move || {
-        // Server accept is expected to fail; that's the intended outcome.
-        let _ = listener.accept();
-    });
+    let server_handle = thread::spawn(move || listener.accept());
 
     let (local_id, _) = local_identity("client@127.0.0.1");
     let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
@@ -419,9 +416,45 @@ fn mutual_auth_rejects_client_cert_not_in_trust_store() {
     };
 
     let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    // The server rejects the certificate during the TLS handshake, so the
+    // client must observe the server's fatal alert (a typed `Read` error
+    // wrapping rustls's `AlertReceived`), never a TCP-level or dist-level
+    // outcome.
+    match result {
+        Err(TlsDistBlockingError::Read { source }) => {
+            let is_alert = source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+                .is_some_and(|e| matches!(e, rustls::Error::AlertReceived(_)));
+            assert!(
+                is_alert,
+                "expected the server's rejection as AlertReceived, got: {source}"
+            );
+        }
+        other => panic!("expected the server's cert rejection as a TLS alert, got: {other:?}"),
+    }
+
+    // The acceptor side carries the trust-store decision itself: its
+    // `TlsHandshakeIo` source must be rustls's `InvalidCertificate` with the
+    // `UnknownIssuer` reason, proving the rogue chain was rejected by chain
+    // validation, not by a generic handshake failure.
+    let server_err = server_handle
+        .join()
+        .expect("acceptor thread must not panic")
+        .expect_err("acceptor must reject the rogue client cert");
+    let TlsDistBlockingError::TlsHandshakeIo { source } = &server_err else {
+        panic!("expected TlsHandshakeIo on the acceptor, got: {server_err:?}");
+    };
+    let rustls_err = source
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+        .expect("TlsHandshakeIo source must wrap a rustls error");
     assert!(
-        result.is_err(),
-        "expected connect to fail: server must reject a client cert not in its trust store"
+        matches!(
+            rustls_err,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+        ),
+        "expected InvalidCertificate(UnknownIssuer), got: {rustls_err:?}"
     );
 }
 
@@ -680,8 +713,25 @@ fn client_verifier_rejection_surfaces_as_tls_cert_verification_error() {
         tls: client_tls,
     };
 
-    // Client side may fail (server drops the connection); that's expected.
-    let _ = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
+    // The server rejects the client cert and alerts, so the client must
+    // observe the fatal alert as a typed `Read` error wrapping rustls's
+    // `AlertReceived`. The typed rejection this fixture pins is the
+    // acceptor's below.
+    match connect_at(addr, &local_id, &peer, COOKIE, &connect_opts) {
+        Err(TlsDistBlockingError::Read { source }) => {
+            let is_alert = source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+                .is_some_and(|e| matches!(e, rustls::Error::AlertReceived(_)));
+            assert!(
+                is_alert,
+                "expected the server's rejection as AlertReceived, got: {source}"
+            );
+        }
+        other => panic!(
+            "client handshake must observe the server's rejection as a TLS alert; got {other:?}"
+        ),
+    }
 
     let server_result = server_handle.join().expect("server thread panicked");
     match server_result {
@@ -841,7 +891,11 @@ fn error_display_bind() {
         addr,
         source: std::io::Error::new(std::io::ErrorKind::AddrInUse, "in use"),
     };
-    assert!(err.to_string().contains("TCP bind"));
+    let s = err.to_string();
+    assert!(s.contains("TCP bind"));
+    // The caller-facing bind target must appear so an operator can see
+    // which address failed.
+    assert!(s.contains(&addr.to_string()));
 }
 
 #[test]
@@ -1373,9 +1427,8 @@ fn config_error_invalid_pem_reports_parser_cause_from_loaders() {
     let garbage = b"-----BEGIN CERTIFICATE-----\nAAAA\n";
 
     // Blocking CA file loader: path and typed cause survive.
-    let tmp = std::env::temp_dir().join("erly_tls_invalid_pem");
-    std::fs::create_dir_all(&tmp).expect("create tmp");
-    let ca_path = tmp.join("ca.pem");
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let ca_path = tmp.path().join("ca.pem");
     std::fs::write(&ca_path, garbage).expect("write unterminated pem");
 
     let err = tls_config_server_auth_from_pem_files(&ca_path)
@@ -1471,17 +1524,30 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[test]
 fn tls_config_server_auth_from_pem_files_missing_file_returns_io_error() {
     use erly_dist::blocking::tls::tls_config_server_auth_from_pem_files;
-    let result = tls_config_server_auth_from_pem_files(std::path::Path::new("/nonexistent/ca.pem"));
-    assert!(matches!(result, Err(ConfigError::Io { .. })));
+    // An absent child of a `TempDir` the fixture owns: the path is
+    // guaranteed not to exist, and the error must carry that path back to
+    // the caller with the exact `NotFound` kind, so a stray file (or a
+    // directory) at that path cannot pass this test.
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let absent = tmp.path().join("absent_ca.pem");
+    let result = tls_config_server_auth_from_pem_files(&absent);
+    let Err(ConfigError::Io { path, source }) = &result else {
+        panic!("expected ConfigError::Io, got: {result:?}");
+    };
+    assert_eq!(path, &absent, "Io must carry the absent path");
+    assert_eq!(
+        source.kind(),
+        std::io::ErrorKind::NotFound,
+        "the absent CA file must surface as NotFound, got: {source}"
+    );
 }
 
 #[test]
 fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
     use erly_dist::blocking::tls::tls_config_server_auth_from_pem_files;
     let certs = generate_test_certs();
-    let tmp = std::env::temp_dir().join("erly_tls_helper_sa");
-    std::fs::create_dir_all(&tmp).expect("create tmp");
-    let ca_path = tmp.join("ca.pem");
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let ca_path = tmp.path().join("ca.pem");
     write_pem_cert(&ca_path, &certs.ca_cert_der);
 
     let result = tls_config_server_auth_from_pem_files(&ca_path);
@@ -1502,11 +1568,10 @@ fn tls_config_server_auth_from_pem_files_builds_server_auth_config() {
 fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
     use erly_dist::blocking::tls::tls_config_mutual_auth_from_pem_files;
     let certs = generate_test_certs();
-    let tmp = std::env::temp_dir().join("erly_tls_helper_ma");
-    std::fs::create_dir_all(&tmp).expect("create tmp");
-    let ca_path = tmp.join("ca.pem");
-    let cert_path = tmp.join("client.pem");
-    let key_path = tmp.join("client.key");
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let ca_path = tmp.path().join("ca.pem");
+    let cert_path = tmp.path().join("client.pem");
+    let key_path = tmp.path().join("client.key");
     write_pem_cert(&ca_path, &certs.ca_cert_der);
     write_pem_cert(&cert_path, &certs.client_cert_der);
     write_pem_key(&key_path, &certs.client_key_der);
@@ -1529,10 +1594,9 @@ fn tls_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
 fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
     use erly_dist::blocking::tls::tls_server_config_server_auth_from_pem_files;
     let certs = generate_test_certs();
-    let tmp = std::env::temp_dir().join("erly_tls_helper_ssa");
-    std::fs::create_dir_all(&tmp).expect("create tmp");
-    let cert_path = tmp.join("server.pem");
-    let key_path = tmp.join("server.key");
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let cert_path = tmp.path().join("server.pem");
+    let key_path = tmp.path().join("server.key");
     write_pem_cert(&cert_path, &certs.server_cert_der);
     write_pem_key(&key_path, &certs.server_key_der);
 
@@ -1553,11 +1617,10 @@ fn tls_server_config_server_auth_from_pem_files_builds_server_auth_config() {
 fn tls_server_config_mutual_auth_from_pem_files_builds_mutual_auth_config() {
     use erly_dist::blocking::tls::tls_server_config_mutual_auth_from_pem_files;
     let certs = generate_test_certs();
-    let tmp = std::env::temp_dir().join("erly_tls_helper_sma");
-    std::fs::create_dir_all(&tmp).expect("create tmp");
-    let ca_path = tmp.join("ca.pem");
-    let cert_path = tmp.join("server.pem");
-    let key_path = tmp.join("server.key");
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let ca_path = tmp.path().join("ca.pem");
+    let cert_path = tmp.path().join("server.pem");
+    let key_path = tmp.path().join("server.key");
     write_pem_cert(&ca_path, &certs.ca_cert_der);
     write_pem_cert(&cert_path, &certs.server_cert_der);
     write_pem_key(&key_path, &certs.server_key_der);
@@ -1809,10 +1872,9 @@ fn server_config_carries_ocsp_staple() {
 fn server_config_with_ocsp_staple_builds_rustls_config() {
     use erly_dist::blocking::tls::tls_server_config_server_auth_from_pem_files;
     let certs = generate_test_certs();
-    let tmp = std::env::temp_dir().join("erly_tls_ocsp_build");
-    std::fs::create_dir_all(&tmp).expect("create tmp");
-    let cert_path = tmp.join("server.pem");
-    let key_path = tmp.join("server.key");
+    let tmp = tempfile::tempdir().expect("fixture tmp dir");
+    let cert_path = tmp.path().join("server.pem");
+    let key_path = tmp.path().join("server.key");
     write_pem_cert(&cert_path, &certs.server_cert_der);
     write_pem_key(&key_path, &certs.server_key_der);
 
