@@ -1,7 +1,10 @@
 #![deny(unsafe_code)]
 
 //! Development-only hot-reload boundary (`ADR 0066`):
-//! - `64 B` `.dreamvm_abi_stamp` ([`AbiStamp`]) verified byte-for-byte before executing leaf code,
+//! - a file preflight reads each built leaf and verifies its `64 B`
+//!   `.dreamvm_abi_stamp` ([`AbiStamp`]) byte-for-byte **before** `dlopen`
+//!   maps it, and the pinned loader re-verifies the stamp through the mapped
+//!   `__DREAMVM_ABI_STAMP` symbol before `__dreamvm_dev_register` runs,
 //! - `#[repr(C)]` [`DreamDevHostVtable`] bridging host allocation (`OriginAlloc` / `jemalloc`) and
 //!   generational registration across `RTLD_NODELETE` `cdylib`s (unloading dynamic libraries is permanently forbidden),
 //! - `layout_hash: u64` + `dylib_gen: u32` survival vs quarantine/migration decisions,

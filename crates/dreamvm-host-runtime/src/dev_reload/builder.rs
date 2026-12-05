@@ -250,7 +250,9 @@ pub fn missing_rlib_crate_type(manifest_text: &str) -> Option<usize> {
     Some(manifest_text[..start].matches('\n').count() + 1)
 }
 
-/// Deduplicated compiler diagnostic extracted from `cargo --message-format=json`.
+/// A compiler diagnostic extracted from `cargo --message-format=json`. The
+/// collector skips cargo's `aborting due to ...` cascade summaries and keeps
+/// the primary errors it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevCompileDiagnostic {
     /// Source file path.
@@ -454,7 +456,9 @@ impl LeafCargoProfileSpec {
 ///
 /// # Errors
 ///
-/// Returns deduplicated [`DevCompileDiagnostic`] entries when `cargo build` fails.
+/// Returns [`DevCompileDiagnostic`] entries when `cargo build` fails; cargo's
+/// `aborting due to ...` cascade summaries are filtered and the primary
+/// errors are kept.
 pub fn build_dev_leaf_cdylib(
     leaf: &DiscoveredLeafCrate,
     dream_crates_dir: &Path,
@@ -802,7 +806,9 @@ pub extern "C" fn __dreamvm_dev_register(
                         .and_then(|m| m.as_str())
                         .unwrap_or("compile error")
                         .to_owned();
-                    // Deduplicate cascading "aborting due to N previous errors" noise!
+                    // Filter cargo's cascade summary: it repeats the abort
+                    // once per failed unit, and the primary errors above
+                    // already name the causes.
                     if text.starts_with("aborting due to ") {
                         continue;
                     }
@@ -856,20 +862,33 @@ pub extern "C" fn __dreamvm_dev_register(
     }
 
     if diagnostics.is_empty() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         diagnostics.push(DevCompileDiagnostic {
             file: leaf.manifest_path.display().to_string(),
             line: 1,
             column: 1,
-            message: if stderr.is_empty() {
-                "cargo build failed without producing a cdylib".to_owned()
-            } else {
-                stderr
-            },
+            message: missing_artifact_message(output.status.success(), &output.stderr),
             rendered: String::new(),
         });
     }
     Err(diagnostics)
+}
+
+/// The single diagnostic for a cargo run that produced no recognized cdylib
+/// artifact and no `compiler-message` errors. A successful exit is its own
+/// outcome and takes precedence over stderr (which then holds warnings, not
+/// the reason); a failed exit reports cargo's stderr, or the plain wording
+/// when stderr is empty.
+fn missing_artifact_message(status_success: bool, stderr: &[u8]) -> String {
+    if status_success {
+        return "cargo build succeeded without producing a cdylib artifact".to_owned();
+    }
+    let lossy = String::from_utf8_lossy(stderr);
+    let trimmed = lossy.trim();
+    if trimmed.is_empty() {
+        "cargo build failed without producing a cdylib".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// The wrapper crate's package (and directory) name. Two projects sharing one
@@ -1203,6 +1222,75 @@ mod tests {
                 "--cfg\x1fdreamvm_dev_reload\x1f--check-cfg=cfg(dreamvm_dev_reload)\x1f--check-cfg=cfg(dreamvm_force_dev_reload)".to_owned()
             )),
             "explicit empty CARGO_ENCODED_RUSTFLAGS must take precedence over RUSTFLAGS"
+        );
+
+        // A cfg already present in either accepted spelling must survive in
+        // the encoded output without a duplicate appended.
+        let mut cmd_one_token_cfg = Command::new("cargo");
+        configure_dev_reload_rustflags(
+            &mut cmd_one_token_cfg,
+            Some("-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload"),
+            None,
+        );
+        let (_, encoded4) = collect_flag_envs(&cmd_one_token_cfg);
+        assert_eq!(
+            encoded4,
+            Some(Some(
+                "-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload".to_owned()
+            )),
+            "an existing `--cfg=dreamvm_dev_reload` token is preserved, not duplicated"
+        );
+
+        let mut cmd_two_token_cfg = Command::new("cargo");
+        configure_dev_reload_rustflags(
+            &mut cmd_two_token_cfg,
+            Some("--cfg\x1fdreamvm_dev_reload"),
+            None,
+        );
+        let (_, encoded5) = collect_flag_envs(&cmd_two_token_cfg);
+        assert_eq!(
+            encoded5,
+            Some(Some("--cfg\x1fdreamvm_dev_reload".to_owned())),
+            "an existing two-token `--cfg dreamvm_dev_reload` pair is preserved"
+        );
+
+        // The plain RUSTFLAGS path receives the same treatment after
+        // whitespace splitting.
+        let mut cmd_plain_cfg = Command::new("cargo");
+        configure_dev_reload_rustflags(
+            &mut cmd_plain_cfg,
+            None,
+            Some("-D warnings --cfg=dreamvm_dev_reload"),
+        );
+        let (plain6, encoded6) = collect_flag_envs(&cmd_plain_cfg);
+        assert_eq!(plain6, Some(None));
+        assert_eq!(
+            encoded6,
+            Some(Some(
+                "-D\x1fwarnings\x1f--cfg=dreamvm_dev_reload".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn missing_artifact_messages_follow_the_cargo_exit_status() {
+        // A successful exit without a recognized artifact is its own outcome;
+        // stderr there carries warnings, not the reason.
+        assert_eq!(
+            missing_artifact_message(true, b"warning: unused import\n"),
+            "cargo build succeeded without producing a cdylib artifact"
+        );
+        assert_eq!(
+            missing_artifact_message(true, b""),
+            "cargo build succeeded without producing a cdylib artifact"
+        );
+        assert_eq!(
+            missing_artifact_message(false, b"error: failed to select a workspace\n"),
+            "error: failed to select a workspace"
+        );
+        assert_eq!(
+            missing_artifact_message(false, b"  \n"),
+            "cargo build failed without producing a cdylib"
         );
     }
 

@@ -194,11 +194,13 @@ fn take_from_handoff_state(
 /// Claim an inherited `TcpListener` matching `addr` from `dreamvm dev`, or bind a fresh socket.
 ///
 /// Outside `dreamvm dev`, this behaves identically to [`TcpListener::bind`]. Under `dreamvm dev`,
-/// the supervisor keeps fixed-port listening sockets open across outer-binary rebuilds and hands
-/// them to the replacement process over `SCM_RIGHTS` so connected and newly arriving clients never
-/// observe `ECONNREFUSED`. Claiming a handed-off listener sends an explicit claim acknowledgment
-/// on the control stream so the supervisor only retires the previous generation after adoption
-/// succeeds.
+/// registration is best effort: a freshly bound fixed-port listener is offered to the supervisor
+/// over `SCM_RIGHTS`, the send result is not surfaced here, and a listener that was never
+/// registered (or never claimed) requires a fresh bind in each generation. That bind can fail
+/// while the previous generation still owns the port, so connected or newly arriving clients
+/// may observe `ECONNREFUSED` across the swap. Sending a claim acknowledgment for an inherited
+/// listener confirms its adoption to the supervisor; a handoff the supervisor rejects leaves
+/// the previous generation serving.
 ///
 /// Ephemeral binds requesting port `0` (such as `"127.0.0.1:0"`) are not registered for mandatory
 /// handoff and rebind fresh on reload; their OS-assigned port may change across generations.

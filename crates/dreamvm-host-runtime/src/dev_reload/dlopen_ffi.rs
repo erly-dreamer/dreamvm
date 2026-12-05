@@ -34,6 +34,10 @@ unsafe fn req_sym(
             detail: last_dlerror(),
         })
 }
+/// Maps `cdylib_path` and verifies the ABI on the mapped symbols: reads
+/// `__DREAMVM_ABI_STAMP` out of the loaded library and re-verifies it (the
+/// file preflight already checked the bytes on disk), then resolves
+/// `__dreamvm_dev_register` and runs it.
 pub(crate) fn load_and_register_pinned_cdylib(
     cdylib_path: &Path,
     expected_stamp: &AbiStamp,

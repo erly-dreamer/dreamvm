@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Safe ELF and Mach-O binary symbol scanner detecting `RustlerPrecompiled` and foreign C NIFs
-//! so `dreamvm dev` emits an actionable `:force_build` fix instead of an opaque loader error.
+//! Byte-level ELF and Mach-O classifier that detects `RustlerPrecompiled` artifacts and
+//! foreign C NIFs by file magic, embedded-symbol bytes, and file-name heuristics (not a
+//! validated symbol-table scan), so `dreamvm dev` emits an actionable `:force_build` fix
+//! instead of an opaque loader error.
 
 use std::fmt;
 use std::path::Path;
@@ -11,21 +13,25 @@ use std::path::Path;
 pub enum ForeignNifClassification {
     /// A `dreamvm_dev_reload` native `cdylib` carrying `.dreamvm_abi_stamp`.
     DreamDevCdylib,
-    /// A `RustlerPrecompiled` Hex artifact downloaded without local Rust compilation.
+    /// Classified heuristically: a `RustlerPrecompiled` Hex artifact the
+    /// path suggests (embedded `rustler` bytes, `RustlerPrecompiled` bytes,
+    /// or a `-nif-2.` artifact file name) downloaded without local Rust
+    /// compilation.
     RustlerPrecompiled {
         /// Inferred Hex package atom name (e.g. `explorer`, `ex_secp256k1`).
         package: String,
     },
     /// An unported C `erl_nif` shared library (`enif_alloc`, `nif_init`, etc.).
     ForeignCNif {
-        /// Library basename.
-        library: String,
+        /// The owning OTP application / Hex package inferred from the path.
+        package: String,
     },
     /// File does not exist or is not an ELF/Mach-O shared library.
     NotFoundOrUnrecognized,
 }
 
-/// Structured user-facing remediation message when a precompiled Rustler NIF is detected.
+/// Structured user-facing remediation message when a NIF path or artifact
+/// suggests a precompiled Rustler artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecompiledNifDiagnostic {
     /// Hex package name, inferred from the attempted path.
@@ -53,11 +59,13 @@ impl PrecompiledNifDiagnostic {
 
 impl PrecompiledNifDiagnostic {
     /// One line naming the attempted path and the package inferred from it,
-    /// shared by the terminal message and the `load_nif/2` error reason.
+    /// shared by the terminal message and the `load_nif/2` error reason. The
+    /// wording is a heuristic hint: classification may also inspect artifact
+    /// bytes, so the package name is an inference, never a verified identity.
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "precompiled Rustler NIF detected at {} (package `:{}`, inferred from the path)",
+            "the path suggests a precompiled Rustler NIF at {} (package `:{}`, inferred from the path)",
             self.attempted_path, self.package
         )
     }
@@ -169,11 +177,14 @@ pub fn classify_nif_artifact(nif_base_or_file: &Path) -> ForeignNifClassificatio
         }
         if has_erl_nif {
             return ForeignNifClassification::ForeignCNif {
-                library: infer_package_from_nif_path(&path_str),
+                package: infer_package_from_nif_path(&path_str),
             };
         }
     }
 
+    // No readable ELF/Mach-O artifact: the file-name marker alone still
+    // suggests a precompiled Rustler NIF, so the remediation fires on the
+    // path heuristic.
     if looks_like_precompiled_name {
         return ForeignNifClassification::RustlerPrecompiled {
             package: infer_package_from_nif_path(&path_str),
@@ -181,4 +192,28 @@ pub fn classify_nif_artifact(nif_base_or_file: &Path) -> ForeignNifClassificatio
     }
 
     ForeignNifClassification::NotFoundOrUnrecognized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nonexistent_nif_2_path_still_classifies_by_its_name() {
+        let classification = classify_nif_artifact(Path::new(
+            "_build/dev/lib/explorer/priv/native/libexplorer-v0.9.0-nif-2.17-x86_64.so",
+        ));
+        assert_eq!(
+            classification,
+            ForeignNifClassification::RustlerPrecompiled {
+                package: "explorer".to_owned()
+            }
+        );
+        assert!(
+            PrecompiledNifDiagnostic::new("explorer", "libexplorer-v0.9.0-nif-2.17.so")
+                .summary()
+                .contains("suggests"),
+            "the diagnostic names the heuristic, not an inspected match"
+        );
+    }
 }

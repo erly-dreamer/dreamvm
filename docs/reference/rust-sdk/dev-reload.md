@@ -66,8 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   ephemeral `:0` address binds fresh on each reload).
 - Otherwise binds a fresh `TcpListener::bind(target)` and, when supervised by
   `dreamvm dev`, registers a duplicate file descriptor and bound `ip:port` label
-  with the supervisor so outer-binary rebuilds keep the port open without
-  `ECONNREFUSED`.
+  with the supervisor. Registration is best effort: the send result is not
+  surfaced, and a listener that was never registered (or never claimed)
+  requires a fresh bind in each generation. That bind can fail while the
+  previous generation still owns the port, so clients may observe
+  `ECONNREFUSED` across the swap. A claim acknowledgment confirms an inherited
+  listener's adoption to the supervisor; a handoff the supervisor rejects
+  leaves the previous generation serving.
 - Outside `dreamvm dev`, behaves as an ordinary `TcpListener::bind` on the
   resolved address.
 - Available in both default `full` and Rust-only `actors` builds.

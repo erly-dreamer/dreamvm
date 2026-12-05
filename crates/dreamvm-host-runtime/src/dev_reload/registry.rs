@@ -48,6 +48,11 @@ use dreamvm_core_bif::registry::CoreBifRegistry;
 ))]
 use dreamvm_resources::record_dev_crate_beam_imports;
 pub use dreamvm_resources::{LoadedDevCrateInfo, ResourceReloadAction, ServiceReloadAction};
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
 use dreamvm_resources::{record_dev_crate_info, register_dev_resource_layout_shaped};
 
 use crate::dev_reload::abi::AbiStamp;
@@ -86,14 +91,18 @@ pub struct DevCrateReloadReport {
     pub beam_imports: Vec<(String, String, u32)>,
     /// Updated `LiveView` `(view_name, template_fingerprint)` entries whose static HTML changed.
     pub changed_liveviews: Vec<(String, u64)>,
-    /// Wall-clock duration of registration + verification.
+    /// Wall-clock duration of the whole load: reading, verifying, and staging
+    /// the artifact, `dlopen` + `__dreamvm_dev_register`, and publishing the
+    /// staged registrations.
     pub swap_elapsed: Duration,
 }
 
 /// Failure during `DevReloadRegistry::load_crate_generation`.
 #[derive(Debug)]
 pub enum DevReloadError {
-    /// Dynamic loading is compiled out of this binary (`--release` build without `force-dev-reload`).
+    /// Dynamic loading is compiled out of this binary: non-Unix, the
+    /// `dev-reload` feature is off, or a release build without
+    /// `force-dev-reload`.
     DlopenDisabledInRelease,
     /// Copying the built artifact to its immutable generation path failed.
     Io(std::io::Error),
@@ -106,7 +115,9 @@ impl fmt::Display for DevReloadError {
         match self {
             Self::DlopenDisabledInRelease => write!(
                 f,
-                "in-process dlopen reload is disabled in production `--release` artifacts"
+                "in-process dlopen reload is unavailable in this binary (it needs Unix, the \
+                 `dev-reload` feature, and either debug assertions or the `force-dev-reload` \
+                 feature)"
             ),
             Self::Io(e) => write!(f, "failed to stage generation cdylib: {e}"),
             Self::Loader(msg) => write!(f, "{msg}"),
@@ -114,7 +125,14 @@ impl fmt::Display for DevReloadError {
     }
 }
 
-impl std::error::Error for DevReloadError {}
+impl std::error::Error for DevReloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(all(
     unix,
@@ -141,16 +159,23 @@ struct CrateHistory {
     retained_generations: u32,
     total_pinned_bytes: u64,
     modules: Vec<String>,
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
     resource_hashes: HashMap<String, (u64, u32)>,
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
     service_hashes: HashMap<String, (u64, u32)>,
-    #[cfg_attr(
-        not(all(
-            unix,
-            feature = "dev-reload",
-            any(debug_assertions, feature = "force-dev-reload")
-        )),
-        allow(dead_code)
-    )]
+    #[cfg(all(
+        unix,
+        feature = "dev-reload",
+        any(debug_assertions, feature = "force-dev-reload")
+    ))]
     liveview_fingerprints: HashMap<String, u64>,
 }
 
@@ -257,7 +282,9 @@ impl DevReloadRegistry {
         guard.rustler_alloc_erased_fn = alloc_erased_fn_addr;
     }
 
-    /// Whether in-process `RTLD_NODELETE` `dlopen` is compiled into this build.
+    /// Whether in-process `RTLD_NODELETE` `dlopen` is compiled into this build:
+    /// Unix, the `dev-reload` feature, and either debug assertions or the
+    /// `force-dev-reload` feature.
     #[must_use]
     pub const fn is_dlopen_available() -> bool {
         cfg!(all(
@@ -579,88 +606,6 @@ impl DevReloadRegistry {
         }
     }
 
-    /// Evaluates resource and service reload transitions directly from in-memory layout descriptors
-    /// (used both by unit tests and by host-side AST/macro schema diffs).
-    pub fn record_layout_generation(
-        &self,
-        crate_name: &str,
-        resources: &[(&'static str, &'static str, u64)],
-        services: &[(&str, u64, bool)],
-    ) -> (u32, Vec<ResourceReloadAction>, Vec<ServiceReloadAction>) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let history = guard.crates.entry(crate_name.to_owned()).or_default();
-        let next_gen = history.current_gen + 1;
-        history.current_gen = next_gen;
-        history.retained_generations += 1;
-
-        let mut res_actions = Vec::new();
-        for &(rust_ty, label, hash) in resources {
-            register_dev_resource_layout_shaped(rust_ty, label, hash, next_gen, 0, 0, None);
-            let act = match history
-                .resource_hashes
-                .insert(label.to_owned(), (hash, next_gen))
-            {
-                Some((old_hash, old_gen)) if old_hash != hash => {
-                    ResourceReloadAction::QuarantinedStale {
-                        label: label.to_owned(),
-                        old_gen,
-                        new_gen: next_gen,
-                        old_hash,
-                        new_hash: hash,
-                    }
-                }
-                _ => ResourceReloadAction::Preserved {
-                    label: label.to_owned(),
-                    layout_hash: hash,
-                    new_gen: next_gen,
-                },
-            };
-            res_actions.push(act);
-        }
-
-        let mut svc_actions = Vec::new();
-        for &(svc_name, hash, can_migrate) in services {
-            let act = match history
-                .service_hashes
-                .insert(svc_name.to_owned(), (hash, next_gen))
-            {
-                Some((old_hash, old_gen)) if old_hash != hash => {
-                    if can_migrate {
-                        ServiceReloadAction::MigrateAtTurnBoundary {
-                            service_name: svc_name.to_owned(),
-                            old_gen,
-                            new_gen: next_gen,
-                            old_hash,
-                            new_hash: hash,
-                        }
-                    } else {
-                        ServiceReloadAction::RestartSupervisedChild {
-                            service_name: svc_name.to_owned(),
-                            old_gen,
-                            new_gen: next_gen,
-                        }
-                    }
-                }
-                _ => ServiceReloadAction::KeepInPlace {
-                    service_name: svc_name.to_owned(),
-                    layout_hash: hash,
-                    new_gen: next_gen,
-                },
-            };
-            svc_actions.push(act);
-        }
-
-        record_dev_crate_info(LoadedDevCrateInfo {
-            crate_name: crate_name.to_owned(),
-            current_gen: history.current_gen,
-            retained_generations: history.retained_generations,
-            total_pinned_bytes: history.total_pinned_bytes,
-            modules: history.modules.clone(),
-        });
-
-        (next_gen, res_actions, svc_actions)
-    }
-
     /// Bumps `CodeServer` module and dev epochs for every BEAM module whose
     /// entries `report` updated or retired.
     #[cfg(feature = "dev-reload-beam")]
@@ -688,7 +633,8 @@ impl DevReloadRegistry {
     any(debug_assertions, feature = "force-dev-reload")
 ))]
 fn with_collector(ctx: *mut c_void, f: impl FnOnce(&mut StagedCollector)) {
-    // Reconstructs `&Mutex<StagedCollector>` safely through a thread-local active slot!
+    // Runs `f` on the thread-local staging collector only when `ctx` matches
+    // the collector key recorded for the load running on this thread.
     ACTIVE_COLLECTOR.with(|cell| {
         if let Some(ptr_val) = cell.get()
             && ptr_val == ctx as usize
@@ -978,5 +924,15 @@ mod tests {
             assert_eq!(staged_files(&generations), Vec::<PathBuf>::new());
         }
         assert!(registry.loaded_crates().is_empty());
+    }
+
+    #[test]
+    fn a_failed_staging_reports_the_io_error_as_its_source() {
+        let err = DevReloadError::Io(std::io::Error::other("disk gone"));
+        let source = std::error::Error::source(&err).expect("Io carries its error");
+        let io = source
+            .downcast_ref::<std::io::Error>()
+            .expect("the nested io::Error");
+        assert_eq!(io.to_string(), "disk gone");
     }
 }

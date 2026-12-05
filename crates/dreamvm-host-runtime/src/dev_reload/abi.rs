@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! `64`-byte `.dreamvm_abi_stamp` (`AbiStamp`), pure `const fn` BLAKE3 single-chunk digest,
-//! and versioned `#[repr(C)]` `DreamDevHostVtable` (`ADR 0066`).
+//! ABI contracts that keep a dev leaf `cdylib` compatible with its loading
+//! `dreamvm` host: the `64`-byte `.dreamvm_abi_stamp` ([`AbiStamp`]) that a
+//! file preflight verifies byte-for-byte before `dlopen` maps the library and
+//! the pinned loader re-verifies on the mapped `__DREAMVM_ABI_STAMP` symbol
+//! before registration, plus the versioned `#[repr(C)]`
+//! [`DreamDevHostVtable`] the leaf calls back through (`ADR 0066`). Digests
+//! use the pure `const fn` single-chunk BLAKE3 below.
 
 use core::any::Any;
 use core::ffi::c_void;
@@ -297,8 +302,12 @@ const fn u64_words_to_le_bytes<const N: usize, const B: usize>(words: [u64; N]) 
     out
 }
 
-/// Computes a `16`-byte BLAKE3 digest of `dreamvm-core-word`'s physical layout constants
-/// and the `dreamvm_core_bif::dev_abi` reentrant C-ABI layout and discriminant snapshots.
+/// Computes a `16`-byte BLAKE3 digest over the recorded `dreamvm-core-word`
+/// layout dimensions (`RawWord` size and alignment, `HeaderWord` size,
+/// `TAG_MASK`, `CoreBifRegistration`'s size), the `dreamvm_core_bif::dev_abi`
+/// reentrant C-ABI layout and discriminant snapshots, and reborrowed Rust
+/// handle layouts. Type revisions that these dimensions cannot see are covered
+/// by the stamp's format versions.
 #[must_use]
 pub const fn core_word_abi_digest() -> [u8; 16] {
     let layout_bytes: [u8; DEV_ABI_LAYOUT_BYTES] = u64_words_to_le_bytes(dev_abi_layout_words());
@@ -353,7 +362,9 @@ pub struct AbiStamp {
     /// Truncated 128-bit BLAKE3 digest of `TARGET` + `PROFILE` + `OPT_LEVEL`,
     /// the SDK version, and the layout-relevant runtime features.
     pub target_profile_digest: [u8; 16],
-    /// Truncated 128-bit BLAKE3 digest of `dreamvm-core-word` + `CoreBifRegistration` layout.
+    /// Truncated 128-bit BLAKE3 digest over `RawWord` size and alignment,
+    /// `HeaderWord` size, `TAG_MASK`, and `CoreBifRegistration` size
+    /// ([`core_word_abi_digest`]).
     pub core_word_digest: [u8; 16],
 }
 
@@ -431,6 +442,11 @@ impl AbiStamp {
 
     /// Deterministically constructs an [`AbiStamp`] from raw `rustc` and build-identity
     /// (target, profile, SDK version, runtime features) slices.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either slice exceeds the 1024-byte single-BLAKE3-chunk
+    /// limit [`blake3_single_chunk`] enforces.
     #[must_use]
     pub const fn from_parts(rustc_vv: &[u8], target_and_profile: &[u8]) -> Self {
         Self {
@@ -908,9 +924,12 @@ impl fmt::Debug for AbiStamp {
 /// C-ABI host callback table passed to `extern "C" fn __dreamvm_dev_register` (`ADR 0066`).
 #[repr(C)]
 pub struct DreamDevHostVtable {
-    /// `size_of::<DreamDevHostVtable>()` sanity guard.
+    /// Informational copy of `size_of::<DreamDevHostVtable>()`. Compatibility
+    /// is enforced by the `.dreamvm_abi_stamp` version fields before
+    /// registration, not by a receiver-side comparison of this member.
     pub vtable_size: usize,
-    /// `DEV_HOST_VTABLE_VERSION`.
+    /// Informational copy of `DEV_HOST_VTABLE_VERSION`; the stamp's
+    /// `vtable_version` field carries the enforced check.
     pub abi_version: u32,
     /// Monotonic `dylib_gen` assigned to the candidate `cdylib` being registered.
     pub dylib_gen: u32,
@@ -1032,6 +1051,15 @@ impl fmt::Display for PinnedDlopenError {
     }
 }
 
+impl std::error::Error for PinnedDlopenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AbiMismatch(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
 /// Host global-allocator function table exported via `__DREAMVM_DEV_HOST_ALLOC` (`ADR 0066`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1047,7 +1075,8 @@ pub struct HostAllocFns {
 }
 
 /// Proxy `GlobalAlloc` state forwarding leaf `cdylib` allocations to a single immutable backend
-/// (`Host` via `RTLD_DEFAULT` / `DreamDevHostVtable`, or `System` if standalone; never switches mid-process!).
+/// (`Host` via `RTLD_DEFAULT` / `DreamDevHostVtable`, or `System` if standalone; never switches
+/// once resolved).
 pub struct DevHostProxyAlloc {
     fns: std::sync::OnceLock<Option<HostAllocFns>>,
 }
@@ -1061,7 +1090,10 @@ impl DevHostProxyAlloc {
         }
     }
 
-    /// Commits the host vtable allocator callbacks iff no allocation occurred before `__dreamvm_dev_register`.
+    /// Commits the host vtable allocator callbacks while the proxy is still
+    /// uninitialized. The proxy's backend is chosen once per allocator
+    /// instance: the first `bind_host` call or allocation-time host probe
+    /// commits it, and every later call is ignored.
     pub fn bind_host(&self, vtable: &DreamDevHostVtable) {
         let _ = self.fns.set(Some(HostAllocFns {
             alloc: vtable.host_alloc,
@@ -1295,5 +1327,15 @@ mod tests {
             Some(&A(42))
         );
         assert_eq!(borrow_verified_dev_resource::<B>(&*a, &meta, &meta), None);
+    }
+
+    #[test]
+    fn an_abi_mismatch_reports_the_mismatch_as_its_source() {
+        let err = PinnedDlopenError::AbiMismatch(AbiStampMismatch::RustcMismatch);
+        let source = std::error::Error::source(&err).expect("AbiMismatch carries its mismatch");
+        assert_eq!(
+            source.downcast_ref::<AbiStampMismatch>(),
+            Some(&AbiStampMismatch::RustcMismatch)
+        );
     }
 }
