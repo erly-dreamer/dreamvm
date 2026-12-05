@@ -293,8 +293,9 @@ fn cold_handle_type_name_round_trips() {
 
 /// Test A: concurrent `close` from two threads -- idempotency.
 ///
-/// Both threads each hold a clone and race to call `close`. `T::drop` must
-/// run exactly once regardless of which thread wins the race.
+/// Both threads each hold a clone and race to call `close`. A barrier
+/// rendezvous maximizes the overlap, and `T::drop` must run exactly once
+/// regardless of which thread wins the race.
 #[test]
 fn concurrent_close_drop_runs_exactly_once() {
     struct DroppableAtomic {
@@ -311,9 +312,18 @@ fn concurrent_close_drop_runs_exactly_once() {
         drop_counter: Arc::clone(&drop_counter),
     });
     let r2 = r1.clone();
+    let gate = Arc::new(std::sync::Barrier::new(2));
 
-    let t1 = thread::spawn(move || r1.close());
-    let t2 = thread::spawn(move || r2.close());
+    let gate1 = Arc::clone(&gate);
+    let t1 = thread::spawn(move || {
+        gate1.wait();
+        r1.close()
+    });
+    let gate2 = Arc::clone(&gate);
+    let t2 = thread::spawn(move || {
+        gate2.wait();
+        r2.close()
+    });
     t1.join().expect("thread 1 panicked");
     t2.join().expect("thread 2 panicked");
 
@@ -443,8 +453,8 @@ impl Drop for PanicOnDrop {
 }
 
 /// P7: a panicking `T::drop` on the explicit-close path (`force_close`) is
-/// caught -- `close()` returns normally, the destructor ran once, and the VM
-/// survives (reaching the assertions below proves no unwind escaped).
+/// caught -- `close()` returns normally and the destructor ran exactly once.
+/// Reaching the assertions below proves no unwind escaped the containment.
 #[test]
 fn panicking_drop_is_caught_on_explicit_close() {
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -609,8 +619,10 @@ fn truncate_panic_message_fits_and_respects_char_boundaries() {
 
     // A string of 3-byte codepoints ('あ' = 3 bytes). 100 * 3 = 300 bytes > cap;
     // 256 is not a multiple of 3, so a naive byte cut would split a codepoint.
+    // The retained prefix is the first 85 codepoints (255 bytes).
     let wide = "あ".repeat(100);
     let truncated = truncate_panic_message(&wide);
+    assert_eq!(truncated, "あ".repeat(85), "the cap keeps whole codepoints");
     assert!(
         truncated.len() <= MAX_PANIC_MSG_BYTES,
         "truncated length is within the cap"

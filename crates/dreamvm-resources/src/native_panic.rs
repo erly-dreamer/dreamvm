@@ -114,7 +114,8 @@ mod rust_panic_message_tests {
     fn construction_truncates_on_the_existing_utf8_boundary() {
         let wide = "あ".repeat(100);
         let message = RustPanicMessage::new(&wide);
-        assert_eq!(message.as_str(), truncate_panic_message(&wide));
+        // The cap retains the first 85 whole 'あ' codepoints (255 bytes).
+        assert_eq!(message.as_str(), "あ".repeat(85));
         assert!(message.as_bytes().len() <= MAX_PANIC_MSG_BYTES);
         assert!(wide.is_char_boundary(message.as_bytes().len()));
         assert_eq!(message.try_snapshot_bytes().unwrap(), message.as_bytes());
