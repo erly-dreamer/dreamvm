@@ -265,34 +265,6 @@ fn erl_eval_script(expr: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn alloc_bigint_in_heap(
-    heap: &mut dreamvm_core_heap::HeapMut<'_>,
-    is_neg: bool,
-    limbs: &[u64],
-) -> RawWord {
-    let hdr =
-        RawWord(HeaderWord::new(HeaderSubtag::BigInt, u8::from(is_neg), limbs.len() as u64).0);
-    let total = 1 + limbs.len();
-    let top = heap.young_top;
-    if let Some(end) = top.checked_add(total)
-        && let Some(dst) = heap.young.get_mut(top..end)
-    {
-        dst[0] = hdr;
-        for (slot, &limb) in dst[1..].iter_mut().zip(limbs.iter()) {
-            *slot = RawWord(limb);
-        }
-        heap.young_top = end;
-        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
-    }
-    let ov = heap.overflow_mut();
-    let idx = ov.words.len();
-    ov.words.push(hdr);
-    for &limb in limbs {
-        ov.words.push(RawWord(limb));
-    }
-    RawWord::overflow_ref(TAG_BOXED, idx)
-}
-
 #[test]
 fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and_ids() {
     let _guard = ORIGIN_TEST_GATE.read().unwrap();
@@ -322,15 +294,24 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
                 RawWord::small(i64::from(i32::MAX)),
                 RawWord::small(SMALL_MIN),
                 RawWord::small(SMALL_MAX),
-                alloc_bigint_in_heap(heap, false, &[SMALL_MIN.unsigned_abs()]), // SMALL_MAX + 1
-                alloc_bigint_in_heap(heap, true, &[SMALL_MIN.unsigned_abs() + 1]), // SMALL_MIN - 1
-                alloc_bigint_in_heap(heap, false, &[0, 0, 0, 1 << 8]),          // 2^200
-                alloc_bigint_in_heap(heap, true, &[12345, 0, 0, 1 << 8]),       // -(2^200 + 12345)
+                dreamvm_core_heap::bigint::from_sign_and_limbs(
+                    heap,
+                    false,
+                    &[SMALL_MIN.unsigned_abs()],
+                ), // SMALL_MAX + 1
+                dreamvm_core_heap::bigint::from_sign_and_limbs(
+                    heap,
+                    true,
+                    &[SMALL_MIN.unsigned_abs() + 1],
+                ), // SMALL_MIN - 1
+                dreamvm_core_heap::bigint::from_sign_and_limbs(heap, false, &[0, 0, 0, 1 << 8]), // 2^200
+                dreamvm_core_heap::bigint::from_sign_and_limbs(heap, true, &[12345, 0, 0, 1 << 8]), // -(2^200 + 12345)
             ];
             let mut big_limbs_300 = vec![0u64; 36]; // 288 bytes -> LARGE_BIG_EXT (111)!
             big_limbs_300[0] = 0xDEAD_BEEF_CAFE_BABEu64;
             big_limbs_300[35] = 0x1234_5678u64;
-            let large_big = alloc_bigint_in_heap(heap, false, &big_limbs_300);
+            let large_big =
+                dreamvm_core_heap::bigint::from_sign_and_limbs(heap, false, &big_limbs_300);
 
             // Floats including -0.0 vs +0.0
             let pos_zero = heap.alloc_float(0.0);
@@ -452,9 +433,11 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
                 large_tuple,
             ]);
             all.extend(bitstrings);
-            heap.alloc_tuple(&all)
+            let root = heap.alloc_tuple(&all);
+            (root, [large_big, large_tuple, str_list])
         })
         .unwrap();
+    let (root, tagged) = root;
     assert!(ov.is_none());
 
     // Encode from TurnRead -> verify OTP 29 accepts and re-encodes byte-identically!
@@ -472,10 +455,28 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         })
         .unwrap();
 
-    // Check LARGE_BIG_EXT (111) and LARGE_TUPLE_EXT (105) tags actually appeared!
-    assert!(encoded_turn.contains(&TAG_LARGE_BIG_EXT));
-    assert!(encoded_turn.contains(&TAG_LARGE_TUPLE_EXT));
-    assert!(encoded_turn.contains(&TAG_STRING_EXT));
+    // The 288-byte bigint, the 300-tuple and the byte list each take the
+    // expected external tag (the byte after the version magic).
+    for (term, tag) in
+        tagged
+            .into_iter()
+            .zip([TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_STRING_EXT])
+    {
+        let encoded = owner
+            .with_turn_read(term, |read, _| {
+                encode_etf_v131(
+                    read,
+                    term,
+                    &atoms,
+                    &nodes,
+                    &local_id,
+                    EtfEncodeOpts::default(),
+                )
+                .unwrap()
+            })
+            .unwrap();
+        assert_eq!(encoded[1], tag);
+    }
 
     let otp_reencoded = erl_roundtrip_etf(&encoded_turn, false);
     assert_eq!(
@@ -499,7 +500,8 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
         .unwrap();
     assert_eq!(encoded_turn, encoded_heap);
 
-    // Decode OTP bytes into DetachedEtfSlab AND into HeapMut, verify exact equality & re-encode!
+    // Decode OTP's bytes into a DetachedEtfSlab and into a HeapMut: each consumes
+    // the whole input and re-encodes to the same bytes.
     let (slab, used_det) = decode_etf_v131_to_detached(
         &otp_reencoded,
         &atoms,
@@ -578,10 +580,18 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
     )
     .unwrap();
     assert!(s_pos.root.as_small().is_none());
+    let big_at = s_pos.root.ptr_index();
     assert_eq!(
-        s_pos.words[s_pos.root.ptr_index()].0 & dreamvm_core_word::HDR_SUBTAG_MASK,
+        s_pos.words[big_at].0 & dreamvm_core_word::HDR_SUBTAG_MASK,
         dreamvm_core_word::HDR_BIG_INT
     );
+    // One positive limb holding exactly 2^60.
+    assert_eq!(
+        s_pos.words[big_at],
+        RawWord::big_int_header(false, 1),
+        "2^60 decodes as a one-limb positive bigint"
+    );
+    assert_eq!(s_pos.words[big_at + 1], RawWord(1 << 60));
 
     // Verify STRING_EXT 65535 vs 65536 boundary matches OTP 29!
     let otp_str_65535 = eval_erl_hex("term_to_binary(lists:duplicate(65535, $a))");
@@ -761,7 +771,9 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
         })
         .unwrap();
 
-    // 3. Duplicate wire keys in MAP_EXT MUST be rejected as BadArg (matching OTP 29)!
+    // 3. Duplicate wire keys in MAP_EXT are rejected as BadArg. This leg checks
+    // DREAM's detached decoder alone; OTP's own refusal of duplicate keys is in
+    // its map decoding (`erts/emulator/beam/external.c`), not run here.
     let dup_map = [131u8, 116, 0, 0, 0, 2, 97, 1, 97, 10, 97, 1, 97, 20];
     assert_eq!(
         decode_etf_v131_to_detached(
@@ -794,20 +806,21 @@ fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
 }
 
 #[test]
-fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
+fn heap_mut_tag_overflow_spill_and_5000_deep_structures_round_trip() {
     let _guard = ORIGIN_TEST_GATE.read().unwrap();
     let atoms = AtomTable::with_bootstrap();
     let nodes = NodeIdentityTable::new();
     let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
     let key_atom = atoms.intern("deep_k");
 
-    // 1. Tiny Young heap forces TAG_OVERFLOW during BOTH construct and decode!
+    // 1. A tiny Young heap makes construction spill into overflow; decoding the
+    // encoded term back into that full heap must give an equal term.
     let mut tiny_owner = RegionOwner::with_capacity(2, 16);
     let (ov_encode, ov) = tiny_owner
         .with_heap_mut(|heap| {
             // Allocate enough objects to force OverflowScratch!
             let b1 = alloc_binary_raw(heap, b"overflow-payload-1");
-            let b2 = alloc_bigint_in_heap(heap, false, &[0, 1]);
+            let b2 = dreamvm_core_heap::bigint::from_sign_and_limbs(heap, false, &[0, 1]);
             let t = heap.alloc_tuple(&[RawWord::atom(ATOM_OK), b1, b2]);
             let list = heap.alloc_cons(t, RawWord::nil());
             assert!(heap.has_overflow(), "must spill into OverflowScratch");
@@ -821,7 +834,7 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
             )
             .unwrap();
 
-            // Also decode straight back into the already-full HeapMut (producing TAG_OVERFLOW)!
+            // Decode straight back into the already-full HeapMut.
             let dec = decode_etf_v131_to_heap(
                 &wire,
                 heap,
@@ -839,7 +852,8 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
     assert!(ov.is_some());
     assert!(!ov_encode.is_empty());
 
-    // 2. 5,000-deep nested list, 5,000-deep nested tuple, and 5,000-deep nested singleton map!
+    // 2. 5,000-deep nested list, tuple and singleton map, each round-tripped once on
+    // the default test stack.
     let mut big_owner = RegionOwner::with_capacity(131_072, 131_072);
     let (deep_terms, ov2) = big_owner
         .with_heap_mut(|heap| {
@@ -867,7 +881,8 @@ fn heap_mut_tag_overflow_spill_and_zero_recursion_5000_deep_structures() {
                 )
                 .unwrap();
             }
-            // Also test a 2-key nested map inside a map key (`5,000` deep!) for `beam_cmp_in_source`!
+            // A two-key map whose keys are distinct 5,000-deep nested tuples, so
+            // encoding compares deep keys.
             let mut deep_key_a = RawWord::small(1);
             let mut deep_key_b = RawWord::small(2);
             for _ in 0..5_000 {
@@ -1009,7 +1024,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
     assert_eq!(slab_used.root, RawWord::small(42));
     assert_eq!(used, 3);
 
-    // 4. Adversarial OOM/SystemLimit bounds BEFORE allocation!
+    // 4. Oversized length fields are refused with typed errors.
     let huge_bin = [ETF_VERSION_MAGIC, 109, 0xFF, 0xFF, 0xFF, 0xFF];
     assert_eq!(
         decode_etf_v131_to_detached(
@@ -1097,10 +1112,22 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
         .err(),
         Some(EtfDecodeErr::SystemLimit)
     );
-    // Reject NaN float, Inf float, ATOM_CACHE_REF outside dist, bad BIT_BINARY_EXT!
+    // Reject NaN and infinite floats, ATOM_CACHE_REF outside dist, bad BIT_BINARY_EXT!
     assert_eq!(
         decode_etf_v131_to_detached(
             &[131, 70, 127, 248, 0, 0, 0, 0, 0, 0],
+            &atoms,
+            &nodes,
+            &local_id,
+            None,
+            EtfDecodeOpts::default()
+        )
+        .err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+    assert_eq!(
+        decode_etf_v131_to_detached(
+            &[131, 70, 127, 240, 0, 0, 0, 0, 0, 0],
             &atoms,
             &nodes,
             &local_id,
@@ -1135,7 +1162,8 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
         Some(EtfDecodeErr::BadArg)
     );
 
-    // 5. 2,000-round deterministic adversarial fuzzing (0 panics!).
+    // 5. 2,000 seeded short random inputs: decoding returns without panicking.
+    // Results are not checked; the typed refusals above carry the semantics.
     let mut rng: u64 = 0x517C_C1B7_2722_0A95;
     let mut next_u64 = || {
         rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1181,19 +1209,9 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
         };
 
         // Choose two atoms that collide modulo `ATOM_CACHE_HASH_MOD = 2039`!
-        let mut id_base = atoms.intern("cache_probe_0");
-        while (id_base as usize) < 50 {
-            id_base = atoms.intern(&format!("pad_{id_base}"));
-        }
-        while (atoms.intern(&format!("probe_{}", id_base + 1)) as usize) < (id_base as usize) + 2040
-        {
-            let cur = atoms.intern(&format!("fill_{}", next_unique_suffix(&atoms)));
-            if cur >= id_base + (ATOM_CACHE_HASH_MOD as u32) - 1 {
-                break;
-            }
-        }
         let collide_a = atoms.intern("collide_a");
-        // Guarantee an exact `ATOM_CACHE_HASH_MOD` offset collision!
+        // Atoms take consecutive ids, so interning fresh candidates reaches the id
+        // exactly `ATOM_CACHE_HASH_MOD` past `collide_a`.
         let target_id = collide_a + (ATOM_CACHE_HASH_MOD as u32);
         let mut collide_b = collide_a;
         for idx in 0..3000u32 {
@@ -1284,44 +1302,49 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
             .push_frame(&f1[0], &atoms, false)
             .unwrap()
             .unwrap();
+        // Each decoded control and payload term equals the one sent, as plain
+        // external terms. Message 1's payload holds both colliding atoms.
+        let same_as_sent = |sent: RawWord, slab: &DetachedEtfSlab, received: RawWord| {
+            let sent_etf = sender_owner
+                .with_turn_read(sent, |read, _| {
+                    encode_etf_v131(
+                        read,
+                        sent,
+                        &atoms,
+                        &nodes,
+                        &local_id,
+                        EtfEncodeOpts::default(),
+                    )
+                    .unwrap()
+                })
+                .unwrap();
+            let received_etf = encode_etf_v131(
+                &slab.as_turn_read(),
+                received,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfEncodeOpts::default(),
+            )
+            .unwrap();
+            assert_eq!(sent_etf, received_etf);
+        };
         let (slab1, d_c1, d_p1) = c1
             .decode_to_detached(true, ctx, EtfDecodeOpts::default())
             .unwrap();
-        assert!(d_p1.is_some());
-        sender_owner
-            .with_turn_read(msg1_ctrl, |read_s, _| {
-                assert_eq!(
-                    encode_etf_v131(
-                        read_s,
-                        msg1_ctrl,
-                        &atoms,
-                        &nodes,
-                        &local_id,
-                        EtfEncodeOpts::default()
-                    )
-                    .unwrap(),
-                    encode_etf_v131(
-                        &slab1.as_turn_read(),
-                        d_c1,
-                        &atoms,
-                        &nodes,
-                        &local_id,
-                        EtfEncodeOpts::default()
-                    )
-                    .unwrap()
-                );
-            })
-            .unwrap();
+        same_as_sent(msg1_ctrl, &slab1, d_c1);
+        same_as_sent(msg1_pay, &slab1, d_p1.unwrap());
         drop(slab1);
 
         let c2 = reassembler
             .push_frame(&f2[0], &atoms, false)
             .unwrap()
             .unwrap();
-        let (slab2, _, d_p2) = c2
+        let (slab2, d_c2, d_p2) = c2
             .decode_to_detached(true, ctx, EtfDecodeOpts::default())
             .unwrap();
-        assert!(d_p2.is_some());
+        same_as_sent(small_ctrl, &slab2, d_c2);
+        same_as_sent(small_pay, &slab2, d_p2.unwrap());
         drop(slab2);
 
         // Large 200 KiB message -> 4 `DFLAG_FRAGMENTS` frames ('E', 'F', 'F', 'F'), each <= 64 KiB!
@@ -1372,7 +1395,8 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
             .unwrap();
         assert_eq!(inter_frames.len(), 1);
 
-        // Interleave length-prefixed wire stream:
+        // One fragmented message is in flight while an unrelated 'D' frame arrives.
+        // The test writes the 4-byte length prefixes itself. Interleaved stream:
         // [Frag 'E'] + [0x00000000 Heartbeat] + [Frag 'F'(3)] + [Interleaved 'D'] + [Frag 'F'(2)] + [Frag 'F'(1)]!
         let mut interleaved_wire = Vec::new();
         let push_lp = |dst: &mut Vec<u8>, body: &[u8]| {
@@ -1410,7 +1434,8 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
         );
         drop(slab_inter);
 
-        // Feed final 'F' fragment (split across two partial byte feeds to test stream framing!)
+        // Feed the final 'F' fragment. A partial frame consumes nothing; the caller
+        // keeps the bytes and feeds the complete frame again.
         let mut final_wire = Vec::new();
         push_lp(&mut final_wire, &large_frames[3]);
         let (done_partial, used_partial) = reassembler
@@ -1465,10 +1490,6 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
     // OriginAlloc zero-byte leak check across Processes and Binary!
     assert_eq!(Processes::live_bytes(), 0);
     assert_eq!(Binary::live_bytes(), 0);
-}
-
-fn next_unique_suffix(atoms: &AtomTable) -> u32 {
-    atoms.with_read_slice(|s| s.len() as u32)
 }
 
 #[test]
