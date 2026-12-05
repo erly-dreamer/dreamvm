@@ -43,8 +43,8 @@ fn child_emit_probe() {
     tracing::info!("{PROBE}");
 }
 
-fn temp_log_path(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("dream-log-file-{tag}-{}.log", std::process::id()))
+fn temp_log_dir(tag: &str) -> tempfile::TempDir {
+    tempfile::tempdir().unwrap_or_else(|error| panic!("mk {tag} temp dir: {error}"))
 }
 
 #[test]
@@ -54,7 +54,8 @@ fn dream_log_file_routes_fmt_output_to_the_file() {
         return;
     }
 
-    let path = temp_log_path("happy");
+    let dir = temp_log_dir("happy");
+    let path = dir.path().join("vm.log");
     // Pre-seed the file: the target must APPEND (operator-friendly, matching
     // OTP logger_std_h's default [raw,append] modes), not truncate a previous
     // run's log.
@@ -73,7 +74,6 @@ fn dream_log_file_routes_fmt_output_to_the_file() {
     );
 
     let contents = std::fs::read_to_string(&path).expect("read log file");
-    let _ = std::fs::remove_file(&path);
     assert!(
         contents.starts_with("pre-existing line\n"),
         "file target must append, not truncate; got: {contents:?}"
@@ -127,10 +127,8 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
         return;
     }
 
-    let dir = std::env::temp_dir().join(format!("dream-log-rotate-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mk rotate dir");
-    let path = dir.join("vm.log");
+    let dir = temp_log_dir("rotate");
+    let path = dir.path().join("vm.log");
 
     let output = child_command("file_target_rotation_rolls_at_the_byte_cap")
         .env("DREAMVM_LOG_FILE_TEST_CHILD", "1")
@@ -147,8 +145,8 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
     // The active file plus exactly one archive (max_no_files = 2): vm.log.2 and
     // beyond must NOT exist.
     let active = path.clone();
-    let archive1 = dir.join("vm.log.1");
-    let archive2 = dir.join("vm.log.2");
+    let archive1 = dir.path().join("vm.log.1");
+    let archive2 = dir.path().join("vm.log.2");
     assert!(active.exists(), "active log file must exist");
     assert!(
         archive1.exists(),
@@ -196,8 +194,6 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
             file.display()
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -207,9 +203,10 @@ fn unwritable_dream_log_file_falls_back_to_stderr() {
         return;
     }
 
-    let bad_path = std::env::temp_dir()
-        .join(format!("dream-log-no-such-dir-{}", std::process::id()))
-        .join("vm.log");
+    // A fresh owned root guarantees the target's parent directory is absent:
+    // the child must fall back to stderr instead of crashing on it.
+    let root = temp_log_dir("fallback");
+    let bad_path = root.path().join("no-such-dir").join("vm.log");
 
     let output = child_command("unwritable_dream_log_file_falls_back_to_stderr")
         .env("DREAMVM_LOG_FILE_TEST_CHILD", "1")

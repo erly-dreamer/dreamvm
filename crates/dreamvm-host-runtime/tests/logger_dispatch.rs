@@ -18,6 +18,8 @@ use dreamvm_host_runtime::logging::level::Level;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
+/// The exact message the fixture sends; asserting equality proves the BIF
+/// bridge preserves the event text without alteration.
 const MARKER: &str = "ring buffer test via emit_log_event";
 
 #[test]
@@ -46,7 +48,7 @@ fn emit_log_event_bif_reaches_the_vm_ring() {
     let marked = |events: Vec<dreamvm_host_runtime::logging::LogEvent>| {
         events
             .into_iter()
-            .filter(|event| event.message.contains(MARKER))
+            .filter(|event| event.message == MARKER)
             .collect::<Vec<_>>()
     };
     let recorded = marked(vm.logging_backend().recent_events());
@@ -93,7 +95,7 @@ fn an_sdk_vm_ring_is_readable_from_the_host_thread() {
     let recorded: Vec<_> = backend
         .recent_events()
         .into_iter()
-        .filter(|event| event.message.contains(MARKER))
+        .filter(|event| event.message == MARKER)
         .collect();
     assert_eq!(recorded.len(), 1, "the VM's ring holds the event once");
     assert_eq!(recorded[0].level, Level::Error);
