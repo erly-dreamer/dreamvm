@@ -3240,7 +3240,13 @@ fn substitute_path_env_vars(path: &Path) -> PathBuf {
     }
 }
 
-fn substitute_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+/// [`substitute_env_vars`](super::vm_config::substitute_env_vars) over a
+/// caller-supplied lookup, so callers (and tests) control the expansion
+/// source instead of the ambient process environment.
+pub(crate) fn substitute_env_vars_with(
+    raw: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(dollar) = rest.find("${") {
@@ -3265,13 +3271,14 @@ fn substitute_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) 
     out
 }
 
-/// Resolve all 8 configuration rungs deterministically into [`ResolvedDreamConfig`].
+/// Resolve all 8 configuration rungs into [`ResolvedDreamConfig`].
 ///
-/// `${VAR}` interpolation of the `[node]` name and cookie values consults the
-/// live process environment at resolution time; recognized environment
-/// overrides expand instead through the caller-supplied lookup when their
-/// [`UnifiedEnvOverrides`] is built, so those values arrive with the input
-/// carrier.
+/// `${VAR}` interpolation consults the live process environment at
+/// resolution time. It applies to the `[node]` name and cookie, the TLS
+/// cert/key/CA paths, and the `[toolchain]` roots, including values that
+/// arrived through environment overrides (those already expanded once when
+/// their [`UnifiedEnvOverrides`] carrier was built). Those values follow
+/// the environment each run sees.
 ///
 /// # Errors
 ///
@@ -3288,32 +3295,60 @@ pub fn resolve_unified(
 
     let allow_local = inputs.subcommand.allows_local_override() && !inputs.cli.locked;
 
-    let doc_build_target = |doc: &UnifiedDreamToml| -> Option<String> {
+    // Target value plus whether the file took it from the active profile table.
+    let doc_build_target = |doc: &UnifiedDreamToml| -> Option<(String, bool)> {
         doc.profiles
             .get(&active_profile)
             .and_then(|p| p.build.target.clone())
-            .or_else(|| doc.build.target.clone())
+            .map(|t| (t, true))
+            .or_else(|| doc.build.target.clone().map(|t| (t, false)))
     };
     let file_build_target = inputs
         .runtime_file
         .as_ref()
-        .and_then(|(_, doc)| doc_build_target(doc))
+        .and_then(|(path, doc)| {
+            doc_build_target(doc).map(|(t, _)| (t, ConfigRung::RuntimeFile(path.clone())))
+        })
         .or_else(|| {
             allow_local
                 .then_some(inputs.local_file.as_ref())
                 .flatten()
-                .and_then(doc_build_target)
+                .and_then(|doc| doc_build_target(doc).map(|(t, _)| (t, ConfigRung::LocalFile)))
         })
-        .or_else(|| inputs.base_file.as_ref().and_then(doc_build_target));
+        .or_else(|| {
+            inputs.base_file.as_ref().and_then(|doc| {
+                doc_build_target(doc).map(|(t, from_profile)| {
+                    if from_profile {
+                        (t, ConfigRung::Profile(active_profile.clone()))
+                    } else {
+                        (t, ConfigRung::BaseFile)
+                    }
+                })
+            })
+        });
 
-    let active_target = inputs
+    let (active_target, target_rung) = inputs
         .cli
         .target
         .clone()
-        .or_else(|| inputs.env.target.clone())
+        .map(|t| (t, ConfigRung::Cli))
+        .or_else(|| {
+            inputs
+                .env
+                .target
+                .clone()
+                .map(|t| (t, ConfigRung::Env("DREAMVM_TARGET")))
+        })
         .or(file_build_target)
-        .or_else(|| inputs.host_target.clone())
-        .unwrap_or_else(|| host_target_triple().to_owned());
+        .unwrap_or_else(|| {
+            (
+                inputs
+                    .host_target
+                    .clone()
+                    .unwrap_or_else(|| host_target_triple().to_owned()),
+                ConfigRung::Default,
+            )
+        });
 
     // Build ordered file layers from highest precedence (Rung 3) down to lowest (Rung 7):
     // 3. External runtime file: matching [targets] > active [profiles] > base tables
@@ -4120,6 +4155,7 @@ pub fn resolve_unified(
             rust_companion_modules,
             r_companions,
         ),
+        str_entry("build.target", &active_target, target_rung),
         opt_str_entry(
             "build.output",
             build_output.map(|p| p.display().to_string()),
@@ -5055,6 +5091,11 @@ mod tests {
 
         assert_eq!(resolved.active_profile, "prod");
         assert_eq!(resolved.active_target, "aarch64-apple-ios");
+        // The host-target fallback reports its source on `build.target`:
+        assert_eq!(
+            resolved.provenance_of("build.target"),
+            Some(&ConfigRung::Default)
+        );
 
         // Rung 1: CLI
         assert_eq!(resolved.effective.schedulers, Some(16));
@@ -5132,11 +5173,15 @@ mod tests {
         assert!(table.contains("env:DREAMVM_MAX_MEMORY"));
         assert!(table.contains("target:ios"));
         assert!(table.contains("profile:prod"));
+        assert!(table.contains("build.target"));
 
         let json = resolved.format_json();
         assert!(json.contains("\"profile\": \"prod\""));
         assert!(json.contains(
             "\"limits.max_memory\": { \"value\": 2147483648, \"source\": \"env:DREAMVM_MAX_MEMORY\" }"
+        ));
+        assert!(json.contains(
+            "\"build.target\": { \"value\": \"aarch64-apple-ios\", \"source\": \"default\" }"
         ));
 
         let vm_cfg = resolved.to_vm_config(&VmFlags::default());
@@ -5715,6 +5760,10 @@ mod tests {
         .unwrap();
         assert_eq!(dev_resolved.active_target, "x86_64-unknown-linux-musl");
         assert_eq!(
+            dev_resolved.provenance_of("build.target"),
+            Some(&ConfigRung::LocalFile)
+        );
+        assert_eq!(
             dev_resolved.effective.rust_build_tool,
             RustBuildTool::Zigbuild
         );
@@ -5728,6 +5777,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(build_resolved.active_target, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            build_resolved.provenance_of("build.target"),
+            Some(&ConfigRung::BaseFile)
+        );
         assert_eq!(
             build_resolved.effective.rust_build_tool,
             RustBuildTool::Cargo
@@ -5744,12 +5797,61 @@ mod tests {
         let rt_resolved = resolve_unified(&UnifiedResolveInputs {
             subcommand: SubcommandKind::Dev,
             runtime_file: Some((PathBuf::from("/etc/dream/rt.toml"), rt)),
+            local_file: Some(local.clone()),
+            base_file: Some(base.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_resolved.active_target, "aarch64-apple-ios");
+        assert_eq!(
+            rt_resolved.provenance_of("build.target"),
+            Some(&ConfigRung::RuntimeFile(PathBuf::from(
+                "/etc/dream/rt.toml"
+            )))
+        );
+
+        // `DREAMVM_TARGET` outranks every file; `--target` outranks the env:
+        let env = UnifiedEnvOverrides::from_lookup(|k| {
+            (k == "DREAMVM_TARGET").then(|| OsString::from("arm-unknown-linux-musleabihf"))
+        })
+        .unwrap();
+        let env_resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Dev,
+            env,
+            local_file: Some(local.clone()),
+            base_file: Some(base.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(env_resolved.active_target, "arm-unknown-linux-musleabihf");
+        assert_eq!(
+            env_resolved.provenance_of("build.target"),
+            Some(&ConfigRung::Env("DREAMVM_TARGET"))
+        );
+        let cli_resolved = resolve_unified(&UnifiedResolveInputs {
+            subcommand: SubcommandKind::Dev,
+            cli: UnifiedCliOverrides {
+                target: Some("aarch64-apple-ios".to_owned()),
+                ..Default::default()
+            },
+            env: UnifiedEnvOverrides::from_lookup(|k| {
+                (k == "DREAMVM_TARGET").then(|| OsString::from("arm-unknown-linux-musleabihf"))
+            })
+            .unwrap(),
             local_file: Some(local),
             base_file: Some(base),
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(rt_resolved.active_target, "aarch64-apple-ios");
+        assert_eq!(cli_resolved.active_target, "aarch64-apple-ios");
+        assert_eq!(
+            cli_resolved.provenance_of("build.target"),
+            Some(&ConfigRung::Cli)
+        );
+        assert_eq!(
+            cli_resolved.provenance_of("build.target").unwrap().label(),
+            "cli"
+        );
     }
 
     #[test]

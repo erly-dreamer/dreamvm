@@ -296,40 +296,7 @@ pub struct NativeConfig {
 /// convention (`relx` calls it "overlay variables"). The `{}` braces are
 /// required; bare `$VAR` is NOT substituted (ambiguous in hostnames).
 pub fn substitute_env_vars(s: &str) -> String {
-    substitute_env_vars_with(s, |var_name| std::env::var(var_name).ok())
-}
-
-/// [`substitute_env_vars`] over a caller-supplied lookup, so tests can control
-/// the expansion source instead of the ambient process environment.
-fn substitute_env_vars_with(raw: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(dollar) = rest.find("${") {
-        // Emit everything before `${` verbatim (UTF-8 safe: `find` operates on
-        // char boundaries, and `${` is pure ASCII so the slice is valid).
-        out.push_str(&rest[..dollar]);
-        let after_open = &rest[dollar + 2..]; // skip `${`
-        if let Some(close) = after_open.find('}') {
-            let var_name = &after_open[..close];
-            match lookup(var_name) {
-                Some(val) => out.push_str(&val),
-                // Unknown var: preserve the literal `${VAR}`.
-                None => {
-                    out.push_str("${");
-                    out.push_str(var_name);
-                    out.push('}');
-                }
-            }
-            rest = &after_open[close + 1..]; // skip `VAR}`
-        } else {
-            // No closing brace -- emit `${` verbatim and continue scanning.
-            out.push_str("${");
-            rest = after_open;
-        }
-    }
-    // Emit any tail with no more `${` references.
-    out.push_str(rest);
-    out
+    super::unified::substitute_env_vars_with(s, |var_name| std::env::var(var_name).ok())
 }
 
 /// Apply [`substitute_env_vars`] to an `Option<String>` in place.
@@ -3219,30 +3186,30 @@ pub(crate) fn resolve(
 mod tests {
     use std::collections::BTreeMap;
 
+    use crate::config::unified::substitute_env_vars_with;
+
     use super::*;
 
     // -- substitute_env_vars (#co-1) -----------------------------------------
 
     #[test]
     fn substitute_env_vars_replaces_known_var() {
-        // HOME is exported in every normal test environment; a stripped
-        // environment only changes which branch asserts, never skips it.
-        let result = substitute_env_vars("prefix-${HOME}-suffix");
-        match std::env::var("HOME") {
-            Ok(home) => assert_eq!(result, format!("prefix-{home}-suffix")),
-            Err(_) => assert_eq!(result, "prefix-${HOME}-suffix"),
-        }
+        // The controlled lookup pins a known value, so this fails if expansion
+        // returns its input instead of replacing the reference.
+        let result = substitute_env_vars_with("prefix-${HOME}-suffix", |n| {
+            (n == "HOME").then(|| "/root".to_owned())
+        });
+        assert_eq!(result, "prefix-/root-suffix");
     }
 
     #[test]
     fn substitute_env_vars_known_var_produces_correct_value() {
-        // PATH is exported in every normal test environment; a stripped
-        // environment only changes which branch asserts, never skips it.
-        let result = substitute_env_vars("before-${PATH}-after");
-        match std::env::var("PATH") {
-            Ok(path_val) => assert_eq!(result, format!("before-{path_val}-after")),
-            Err(_) => assert_eq!(result, "before-${PATH}-after"),
-        }
+        // Same controlled-lookup shape, and multiple references to one name
+        // all expand:
+        let result = substitute_env_vars_with("before-${PATH}-after-${PATH}", |n| {
+            (n == "PATH").then(|| "/usr/bin".to_owned())
+        });
+        assert_eq!(result, "before-/usr/bin-after-/usr/bin");
     }
 
     #[test]
@@ -3483,10 +3450,15 @@ mod tests {
             DreamToml::parse("[crashdump]\nformat = \"binary\"\n"),
             Err(ConfigError::BadCrashdumpFormat(value)) if value == "binary"
         ));
+        let bad_health = DreamToml::parse("[health]\nbind = \"localhost\"\n").unwrap_err();
         assert!(matches!(
-            DreamToml::parse("[health]\nbind = \"localhost\"\n"),
-            Err(ConfigError::BadHealthAddress(value)) if value == "localhost"
+            &bad_health,
+            ConfigError::BadHealthAddress(value) if value == "localhost"
         ));
+        // Numeric wording: an ip:port socket address, never a DNS host:port.
+        let health_text = bad_health.to_string();
+        assert!(health_text.contains("\"ip:port\" address"), "{health_text}");
+        assert!(!health_text.contains("host:port"), "{health_text}");
         assert!(matches!(
             DreamToml::parse("[scheduler]\nschedulers = 0\n"),
             Err(ConfigError::BadSchedulerCount(0))
