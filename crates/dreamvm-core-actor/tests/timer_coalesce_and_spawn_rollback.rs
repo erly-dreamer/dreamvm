@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! **CR-6 (`timer_coalesce_and_spawn_rollback`)**
+//! `LocalTimerWheel` deadline hints and expiry, `PidSlotDirectory` slot reuse and
+//! guarded reservation release, and `ActorTable` lookup cleanup.
 //!
-//! 1. `LocalTimerWheel` deadline coalescing (`10_000ms`, `20_000ms`, `30_000ms` -> `10_000ms`,
-//!    `1ms` preemption -> `1ms`, and clean deadline advancement across cancel/fire).
-//! 2. `ActorTable` & `PidSlotDirectory` rollback and slot conservation across repeated
-//!    `spawn -> exit -> reclaim` cycles and panicking-closure `DropGuard` containment.
+//! 1. The wheel's maintained hint stays at the earliest deadline as later timers are
+//!    added, moves to an earlier one, and advances across firing and cancellation.
+//! 2. Released directory slots are reused, a reservation guarded by `DropGuard` is
+//!    released on both the panic and commit paths, and an `ActorTable` entry removed by
+//!    hand is no longer found by its PID.
 
 use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -27,7 +29,7 @@ impl AsyncActorBody for NoopBody {
 }
 
 #[test]
-fn cr6_local_timer_wheel_coalesces_deadlines_preempts_earlier_and_advances_cleanly() {
+fn local_timer_wheel_hint_tracks_earliest_deadline_across_fire_and_cancel() {
     let mut wheel = LocalTimerWheel::new(0);
     assert_eq!(wheel.next_deadline_hint_ms, u64::MAX);
     assert_eq!(wheel.earliest_active_deadline(), None);
@@ -88,23 +90,28 @@ fn cr6_local_timer_wheel_coalesces_deadlines_preempts_earlier_and_advances_clean
     assert_eq!(wheel.cancel(tok10), None);
     assert_eq!(wheel.cancel(tok30), None);
 
-    // Also verify cancelling a 1ms preempting timer before firing restores 10_000ms on earliest scan.
+    // Cancelling the earliest timer before it fires moves both the maintained hint and
+    // the active-bucket scan back to the remaining timer, which then fires.
     let mut wheel2 = LocalTimerWheel::new(500);
     let _t10 = wheel2.schedule(10_000, p10);
     let t1_cancel = wheel2.schedule(1, p1);
+    assert_ne!(TimerToken::NONE, t1_cancel);
     assert_eq!(wheel2.next_deadline_hint_ms, 501);
     assert_eq!(wheel2.cancel(t1_cancel), Some(1));
+    assert_eq!(wheel2.next_deadline_hint_ms, 10_500);
     assert_eq!(wheel2.earliest_active_deadline(), Some(10_500));
-    assert_ne!(TimerToken::NONE, t1_cancel);
+    expired.clear();
+    wheel2.advance_to(10_500, &mut expired);
+    assert_eq!(expired, vec![RawWord(p10)]);
 }
 
 #[test]
-fn cr6_pid_slot_spawn_rollback_and_panicking_admission_conserves_slots() {
+fn directory_reuses_released_slots_and_guarded_reservations_release() {
     let dir = PidSlotDirectory::new(2, 10, 11, 12);
     assert_eq!(dir.live_actors.load(Ordering::Acquire), 0);
 
-    // 1. Exhaust a bounded capacity wave (`64` initial slots per shard) repeatedly via
-    //    `reserve -> release` rollback cycles without growing slot vectors unboundedly.
+    // 1. Eight rounds of 64 reservations then 64 releases on one shard reuse slot
+    //    indices 0..=63 rather than growing the shard's slot range.
     let mut seen_slot_indices = Vec::new();
     for _round in 0..8 {
         let mut batch = Vec::with_capacity(64);
@@ -122,11 +129,12 @@ fn cr6_pid_slot_spawn_rollback_and_panicking_admission_conserves_slots() {
     let max_idx = seen_slot_indices.into_iter().max().unwrap();
     assert_eq!(
         max_idx, 63,
-        "free_slots reuse must keep slot indices strictly within initial 0..=63 capacity"
+        "released slots are reused, so indices stay within 0..=63"
     );
 
-    // 2. Panicking spawn-init closure guarded by `std::mem::DropGuard` releases its reserved
-    //    `PidSlot` and `Drop`-tracks any attached resource with zero slot leak!
+    // 2. A reservation guarded by this test's own `DropGuard` is released whether the
+    //    closure panics or commits, and the closure's resource is dropped each time.
+    //    This models a caller's rollback; the runtime's spawn admission has its own path.
     let resource_drops = Arc::new(AtomicUsize::new(0));
     struct TrackedResource(Arc<AtomicUsize>);
     impl Drop for TrackedResource {
@@ -168,7 +176,8 @@ fn cr6_pid_slot_spawn_rollback_and_panicking_admission_conserves_slots() {
     }
     assert_eq!(resource_drops.load(Ordering::Acquire), 32);
 
-    // 3. `ActorTable` spawn -> exit -> reclaim slot conservation across 256 cycles.
+    // 3. An `ActorTable` entry removed by hand is no longer found by its PID. Removal
+    //    leaves the table's slot extent in place, so this checks lookup cleanup only.
     let mut table = ActorTable::new();
     for _ in 0..256 {
         let pid = table.alloc_pid();

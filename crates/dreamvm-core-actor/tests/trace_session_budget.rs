@@ -1,5 +1,5 @@
-//! Integration tests for Wave G3 backpressure-safe trace session queue budgets
-//! (`#{budget => {max_queue, N}}`) and monotonic positive `weak_id`s.
+//! Trace session queue budgets (`#{budget => {max_queue, N}}`) in the registry, and
+//! monotonic positive `weak_id`s.
 
 #![allow(missing_docs)]
 
@@ -34,12 +34,12 @@ fn weak_ids_start_at_one_and_never_reuse_destroyed_ids() {
 
     // Destroyed dynamic session must reject event admission immediately.
     assert!(!reg.try_admit_session_event(Some(s1), 0));
-    // Legacy `None` session stays unbounded.
+    // The default (`None`) session stays unbounded.
     assert!(reg.try_admit_session_event(None, 1_000_000));
 }
 
 #[test]
-fn session_budget_enforces_max_queue_updates_dynamically_and_counts_drops_atomically() {
+fn session_budget_admits_below_max_queue_and_counts_concurrent_rejections() {
     let mut reg = TraceRegistry::default();
     let unbounded = reg.create_session(2, 200, SessionTracer::Local(RawWord::small(10)));
     assert_eq!(reg.session_budget(unbounded), Some((None, 0)));
@@ -49,7 +49,8 @@ fn session_budget_enforces_max_queue_updates_dynamically_and_counts_drops_atomic
         reg.create_session_with_budget(2, 201, SessionTracer::Local(RawWord::small(11)), Some(4));
     assert_eq!(reg.session_budget(bounded), Some((Some(4), 0)));
 
-    // Queue lengths 0..4 are admitted; >= 4 overflow and increment dropped_events.
+    // Queue depths zero through three are admitted; four and above are rejected and
+    // counted in dropped_events.
     for qlen in 0..4 {
         assert!(reg.try_admit_session_event(Some(bounded), qlen));
     }
@@ -63,7 +64,9 @@ fn session_budget_enforces_max_queue_updates_dynamically_and_counts_drops_atomic
     assert!(!reg.try_admit_session_event(Some(bounded), 12));
     assert_eq!(reg.session_budget(bounded), Some((Some(12), 3)));
 
-    // Contended multi-threaded drop accounting using the lock-free handle.
+    // Four threads reject through copies of a detached budget handle (a copied cap and
+    // the shared counter); the counter sums every rejection. No events are enqueued
+    // here, and a handle's copied cap does not follow later budget updates.
     let (cap, counter) = reg.session_budget_handle(bounded).expect("budget handle");
     assert_eq!(cap, Some(12));
     let budget_snapshot = TraceSessionBudget {
