@@ -242,9 +242,11 @@ pub(super) fn expand_erlexec_args_file(
 
 /// Tokenize an erlexec environment string or args file.
 ///
-/// Quotes are stripped, a backslash preserves the next character, and ASCII
-/// whitespace separates values. `#` begins a comment only for args files;
-/// environment strings keep it as an ordinary character.
+/// Quotes are stripped and ASCII whitespace separates values. `#` begins a
+/// comment only for args files; environment strings keep it as an ordinary
+/// character. Outside quotes a backslash preserves the next character; inside
+/// quotes every character is copied literally until the matching closing
+/// quote.
 pub(super) fn tokenize_erlexec_string(input: &str, allow_comments: bool) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut characters = input.chars().peekable();
@@ -599,9 +601,10 @@ pub(super) fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usi
 /// shell selection, `.erlang`, and `init:get_arguments/0` all observe the same
 /// effective flags as OTP.
 ///
-/// The boolean reports whether a rewrite occurred. `run_inner` uses it only for
-/// a batch mode discovered through a late-expanded `-args_file`; ordinary
-/// Erlang launcher paths normalize before constructing `DaemonArgs`.
+/// The boolean reports whether a rewrite occurred. `run_inner` uses it to
+/// suppress the shell for any batch rewrite in the unprepared daemon stream
+/// (a late-expanded `-args_file` occurrence included); ordinary Erlang
+/// launcher paths normalize before constructing `DaemonArgs`.
 pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>, bool) {
     normalize_erlexec_mode_flags_inner(tokens, true)
 }
@@ -692,6 +695,10 @@ pub(super) fn dispatch_erlexec_man(tokens: &[String]) -> Option<u8> {
             let args = tokens[i + 1..]
                 .iter()
                 .take_while(|arg| !arg.starts_with("--"));
+            // `exec` never returns on success; its return value is the OS
+            // refusal to replace this process. Pinned OTP prints the fixed
+            // launcher line without the operating-system cause, and the
+            // byte-exact man differential holds that shape.
             let _ = std::process::Command::new("man")
                 .args(args)
                 .envs(environment)

@@ -29,7 +29,7 @@ pub struct DoctorArgs {
     /// for a parallel test cluster, or the value of `ERL_EPMD_PORT`).
     #[arg(
         long = "epmd-address",
-        value_name = "HOST:PORT",
+        value_name = "IP:PORT",
         default_value = "127.0.0.1:4369"
     )]
     pub epmd_address: String,

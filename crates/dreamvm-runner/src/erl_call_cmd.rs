@@ -1118,8 +1118,10 @@ fn start_node(flags: &Flags, alive: &str, cookie: &str) -> Result<(), i32> {
         eprintln!("erl_call: sh -c {command}");
     }
 
-    // OTP closes descriptors 0..64 in the child before `execvp`; null stdio is
-    // the safe-Rust equivalent that keeps the started node off this terminal.
+    // OTP closes every descriptor below 64 in the forked child before `execvp`
+    // (erl_call.c:1527). Null stdio covers only the three standard streams: the
+    // started node is kept off this terminal, but any other inherited descriptor
+    // stays open here where OTP's child would have closed it.
     let child = std::process::Command::new("sh")
         .arg("-c")
         .arg(&command)
