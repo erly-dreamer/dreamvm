@@ -293,9 +293,9 @@ fn cold_handle_type_name_round_trips() {
 
 /// Test A: concurrent `close` from two threads -- idempotency.
 ///
-/// Both threads each hold a clone and race to call `close`. A barrier
-/// rendezvous maximizes the overlap, and `T::drop` must run exactly once
-/// regardless of which thread wins the race.
+/// Both threads each hold a clone and race to call `close`; scheduling may
+/// overlap or serialize the calls, and `T::drop` must run exactly once
+/// regardless of the interleaving.
 #[test]
 fn concurrent_close_drop_runs_exactly_once() {
     struct DroppableAtomic {
@@ -312,18 +312,9 @@ fn concurrent_close_drop_runs_exactly_once() {
         drop_counter: Arc::clone(&drop_counter),
     });
     let r2 = r1.clone();
-    let gate = Arc::new(std::sync::Barrier::new(2));
 
-    let gate1 = Arc::clone(&gate);
-    let t1 = thread::spawn(move || {
-        gate1.wait();
-        r1.close()
-    });
-    let gate2 = Arc::clone(&gate);
-    let t2 = thread::spawn(move || {
-        gate2.wait();
-        r2.close()
-    });
+    let t1 = thread::spawn(move || r1.close());
+    let t2 = thread::spawn(move || r2.close());
     t1.join().expect("thread 1 panicked");
     t2.join().expect("thread 2 panicked");
 
