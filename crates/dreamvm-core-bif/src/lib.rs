@@ -50,9 +50,7 @@ use dreamvm_core_heap::bs_match::{
     bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
     bs_start_match_raw, bs_test_tail_raw, extract_aligned_bytes_in_heap,
 };
-use dreamvm_core_heap::flatmap::{
-    alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap, update_map_exact_raw,
-};
+use dreamvm_core_heap::flatmap::{flatmap_or_hamt_get_in_heap, update_map_exact_raw};
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::{HeapErr, HeapMut, OffHeapBinTable, OverflowScratch, RegionOwner};
 use dreamvm_core_word::{
@@ -477,28 +475,31 @@ impl<'call> BifCtx<'call> {
 }
 
 // ============================================================================
-// Core Single-Register BIFs (`BifRet<'call>` in `rax`)
+// Core Single-Word BIFs (eight-byte `BifRet<'call>`)
 // ============================================================================
 
-/// `erlang:hd/1` — extracts list head in `rax` with zero `sret` spills and zero stack frame on fast path.
+/// The two words of a direct (non-overflow) cons cell `w`, or `None` when its
+/// space or extent is not a two-word cell of this heap.
+#[inline(always)]
+fn direct_cons_cell<'h>(ctx: &'h BifCtx<'_>, w: u64) -> Option<&'h [RawWord; 2]> {
+    let space: &[RawWord] = match ((w >> 3) as usize) & 0b11 {
+        SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top)?,
+        SPACE_OLD => ctx.heap.old,
+        SPACE_LITERAL => ctx.heap.lit,
+        _ => return None,
+    };
+    space.get((w >> 5) as usize..)?.first_chunk::<2>()
+}
+
+/// `erlang:hd/1`: the head of a list cell; overflow-space cells take a cold path.
 #[inline(always)]
 pub fn bif_hd<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> {
     let w = list.raw.0;
     if (w & TAG_MASK) == TAG_CONS {
-        let idx = (w >> 5) as usize;
-        let slice_opt: Option<&[RawWord]> = match ((w >> 3) as usize) & 0b11 {
-            SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top),
-            SPACE_OLD => Some(ctx.heap.old),
-            SPACE_LITERAL => Some(ctx.heap.lit),
-            _ => None,
+        return match direct_cons_cell(ctx, w) {
+            Some(&[head, _]) => BifRet::ok(BifVal::from_raw_unchecked_call(head)),
+            None => BifRet::err(BifErr::BadArg),
         };
-        if let Some(pair) = slice_opt
-            .and_then(|s| s.get(idx..))
-            .and_then(|s| s.get(..2))
-        {
-            return BifRet::ok(BifVal::from_raw_unchecked_call(pair[0]));
-        }
-        return BifRet::err(BifErr::BadArg);
     }
     if (w & TAG_MASK) == TAG_OVERFLOW {
         return bif_hd_overflow_slow(ctx, list);
@@ -516,25 +517,15 @@ fn bif_hd_overflow_slow<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifR
     }
 }
 
-/// `erlang:tl/1` — extracts list tail in `rax` with zero `sret` spills.
+/// `erlang:tl/1`: the tail of a list cell; overflow-space cells take a cold path.
 #[inline(always)]
 pub fn bif_tl<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> {
     let w = list.raw.0;
     if (w & TAG_MASK) == TAG_CONS {
-        let idx = (w >> 5) as usize;
-        let slice_opt: Option<&[RawWord]> = match ((w >> 3) as usize) & 0b11 {
-            SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top),
-            SPACE_OLD => Some(ctx.heap.old),
-            SPACE_LITERAL => Some(ctx.heap.lit),
-            _ => None,
+        return match direct_cons_cell(ctx, w) {
+            Some(&[_, tail]) => BifRet::ok(BifVal::from_raw_unchecked_call(tail)),
+            None => BifRet::err(BifErr::BadArg),
         };
-        if let Some(pair) = slice_opt
-            .and_then(|s| s.get(idx..))
-            .and_then(|s| s.get(..2))
-        {
-            return BifRet::ok(BifVal::from_raw_unchecked_call(pair[1]));
-        }
-        return BifRet::err(BifErr::BadArg);
     }
     if (w & TAG_MASK) == TAG_OVERFLOW {
         return bif_tl_overflow_slow(ctx, list);
@@ -552,7 +543,7 @@ fn bif_tl_overflow_slow<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifR
     }
 }
 
-/// `erlang:element/2` — 1-based tuple indexing returning element in `rax`.
+/// `erlang:element/2`: 1-based tuple indexing.
 #[inline(always)]
 pub fn bif_element<'call>(
     ctx: &BifCtx<'call>,
@@ -610,7 +601,9 @@ pub fn bif_map_put<'call>(
     BifRet::from_heap_result(map_put_raw(&mut ctx.heap, atoms, map.raw, key.raw, val.raw))
 }
 
-/// Inline-cached `%{map | key => new_val}` exact update (`4 × movups` XMM copy on fast path).
+/// Inline-cached `%{map | key => new_val}` exact update of an atom key. `ic_slot` caches
+/// the key's flatmap position. When the key already holds `new_val` the cached path returns
+/// the map itself; otherwise the result is an updated copy.
 #[inline(always)]
 pub fn bif_update_map_exact<'call>(
     ctx: &mut BifCtx<'call>,
@@ -690,15 +683,6 @@ pub fn bif_ok_tuple<'call>(
     BifRet::from_infallible(infallible)
 }
 
-/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs.
-pub fn bif_alloc_flatmap_pairs<'call>(
-    ctx: &mut BifCtx<'call>,
-    pairs: &[(BifVal<'call>, BifVal<'call>)],
-) -> BifRet<'call> {
-    let raw_pairs: Vec<(RawWord, RawWord)> = pairs.iter().map(|(k, v)| (k.raw, v.raw)).collect();
-    BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &raw_pairs))
-}
-
 // --- Zero-`ColdSlot` `bs_match` BIF/Opcode Wrappers ---
 
 #[inline(always)]
@@ -739,11 +723,11 @@ pub fn bif_bs_test_tail(
     bs_test_tail_raw(&ctx.heap, mctx.raw, expected_rem_bits)
 }
 
-/// Bandit WebSocket RFC 6455 4-byte XOR frame masking (`bif_ws_mask_xor4`):
-/// Uses `BifCtx::split_young_for_write` (`young.split_at_mut(young_top)`) to read an input
-/// `HeapBin` from `young[..young_top]` (or `old`/`lit`) while writing the XOR-masked output
-/// `HeapBin` **directly into `young[young_top..]`** (`4x` unrolled `32 B/iter` 64-bit `xor`
-/// loop, **zero `Vec<u8>` heap allocation**, **zero `unsafe`**!).
+/// RFC 6455 WebSocket payload masking: XORs `payload_bin` with the repeating 4-byte
+/// `mask_u32`. A heap binary that fits in the free young space is read through
+/// `BifCtx::split_young_for_write` and masked one 64-bit word at a time straight into a new
+/// young heap binary, without an intermediate byte buffer. Other binaries take a cold path
+/// that copies their bytes.
 #[inline(always)]
 pub fn bif_ws_mask_xor4<'call>(
     ctx: &mut BifCtx<'call>,
@@ -801,15 +785,14 @@ fn bif_ws_mask_xor4_slow<'call>(
     mask_u32: u32,
 ) -> BifRet<'call> {
     cold_path();
-    let Some(bytes) = extract_aligned_bytes_in_heap(&ctx.heap, payload_bin.raw) else {
+    let Some(mut bytes) = extract_aligned_bytes_in_heap(&ctx.heap, payload_bin.raw) else {
         return BifRet::err(BifErr::BadArg);
     };
     let mask_bytes = mask_u32.to_be_bytes();
-    let mut masked = vec![0u8; bytes.len()];
-    for (i, (&b, out)) in bytes.iter().zip(masked.iter_mut()).enumerate() {
-        *out = b ^ mask_bytes[i & 3];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b ^= mask_bytes[i & 3];
     }
-    BifRet::ok(ctx.binary(&masked))
+    BifRet::ok(ctx.binary(&bytes))
 }
 
 // ============================================================================

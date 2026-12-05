@@ -916,10 +916,13 @@ mod tests {
         // interpreter's VirtualNode seam (`node/0` is handler dispatch, not
         // a static slot) is separate coverage in dreamvm-core-exec.
 
-        // Dynamic/external slot bit 1023 disabled below TrustedNode.
+        // Every slot at or above the static range shares the dynamic gate bit, which is
+        // disabled below TrustedNode. `sample_dynamic_slot` is a representative value, not
+        // the registry's current dynamic base.
+        let sample_dynamic_slot = 1 << 22;
         assert!(!m0.is_slot_allowed(1023));
-        assert!(!m3.is_slot_allowed(1 << 22));
-        assert!(m4.is_slot_allowed(1 << 22));
+        assert!(!m3.is_slot_allowed(sample_dynamic_slot));
+        assert!(m4.is_slot_allowed(sample_dynamic_slot));
 
         // DREAM internal/native host namespaces require TrustedNode.
         for mod_name in [

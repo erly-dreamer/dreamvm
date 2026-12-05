@@ -15,12 +15,16 @@ use dreamvm_core_bif::yielding::{
     BifColdOutcome, CoreYieldStep, CoreYieldingBif, ExcClass, decline_call, raise_cold_raw,
     raise_nif_error_raw, take_pending_cold_outcome, trap_to, yield_core_bif,
 };
-use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, RegionOwnerBifExt};
+use dreamvm_core_bif::{
+    BifCtx, BifErr, BifRet, BifVal, RegionOwnerBifExt, bif_hd, bif_tl, bif_ws_mask_xor4,
+};
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, bitstring_referenced_byte_size_raw,
     sub_bitstring_slice_raw,
 };
-use dreamvm_core_heap::bs_match::{bs_get_u16_be_raw, bs_start_match_raw};
+use dreamvm_core_heap::bs_match::{
+    bs_get_u16_be_raw, bs_start_match_raw, extract_aligned_bytes_in_heap,
+};
 use dreamvm_core_heap::cold_resources::{
     ColdResourceTable, MagicRefPayload, SharedColdResourceTable, alloc_cold_handle_in_heap,
 };
@@ -1137,4 +1141,41 @@ fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_heap_and_resources(
         dtor_ran.load(AtomicOrd::SeqCst),
         "destructor must fire once retired ResourceArc drops"
     );
+}
+
+#[test]
+fn hd_tl_and_websocket_mask_fast_and_cold_paths() {
+    let _guard = ORIGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut owner = RegionOwner::with_capacity(256, 64);
+    owner
+        .with_bif_ctx(|ctx| {
+            let cell = ctx.cons(BifVal::small(1), BifVal::small(2));
+            assert_eq!(bif_hd(ctx, cell).into_result(), Ok(BifVal::small(1)));
+            assert_eq!(bif_tl(ctx, cell).into_result(), Ok(BifVal::small(2)));
+            let not_list = BifVal::small(7);
+            assert_eq!(bif_hd(ctx, not_list).into_result(), Err(BifErr::BadArg));
+            assert_eq!(bif_tl(ctx, not_list).into_result(), Err(BifErr::BadArg));
+
+            let mask = 0x1234_5678_u32;
+            let expect = |bytes: &[u8]| -> Vec<u8> {
+                let m = mask.to_be_bytes();
+                bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| b ^ m[i & 3])
+                    .collect()
+            };
+            // A heap binary takes the in-place fast path; a larger binary the cold path.
+            for len in [11, ON_HEAP_BIN_LIMIT + 9] {
+                let payload: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let bin = ctx.binary(&payload);
+                let out = bif_ws_mask_xor4(ctx, bin, mask).into_result().unwrap();
+                assert_eq!(
+                    extract_aligned_bytes_in_heap(&ctx.heap, out.raw()),
+                    Some(expect(&payload)),
+                    "{len}-byte payload"
+                );
+            }
+        })
+        .unwrap();
 }
