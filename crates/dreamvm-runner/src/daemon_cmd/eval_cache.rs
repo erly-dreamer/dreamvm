@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Content-addressed private (`0o700`) `-eval` / `-e` compiled expression cache
-//! for `dreamvm elixir -e '<expr>'`.
+//! Content-addressed compiled expression cache for a single
+//! `dreamvm elixir -e '<expr>'` or `--eval '<expr>'`. On Unix the cache
+//! directory is private to the current user (owner-checked, mode `0o700`);
+//! other targets skip those checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,16 @@ pub(super) fn eval_cache_disabled() -> bool {
     std::env::var("DREAMVM_NO_EVAL_CACHE").as_deref() == Ok("1")
 }
 
+/// The cache key: SHA-256 over a version tag and the three inputs, each field
+/// terminated by a NUL byte except the last.
+///
+/// `otp_sha256` and `elixir_sha256` are the lowercase hex archive digests
+/// (`EmbeddedArchive::sha256`), which never contain NUL, so the framing is
+/// unambiguous; the expression is the final, unterminated field. Archive
+/// digests cover the Elixir compiler that produces the cached module. The
+/// `eval-cache-vN` tag must change with any incompatible change to the
+/// compile wrapper (`try_compile_eval_module` in `dreamvm_boot.erl`) or to the
+/// plan tuples it receives, so old entries stop matching.
 pub(super) fn eval_cache_key(otp_sha256: &str, elixir_sha256: &str, expr: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"eval-cache-v2\0");
@@ -205,6 +217,15 @@ mod tests {
             extract_single_elixir_eval(&ok_args),
             Some(("IO.puts(1)", &ok_args[2..]))
         );
+        let long_args = vec![
+            "--eval".to_owned(),
+            "IO.puts(1)".to_owned(),
+            "arg1".to_owned(),
+        ];
+        assert_eq!(
+            extract_single_elixir_eval(&long_args),
+            Some(("IO.puts(1)", &long_args[2..]))
+        );
 
         let multi_eval = vec![
             "-e".to_owned(),
@@ -298,5 +319,12 @@ mod tests {
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
+        // The same inputs always name the same entry.
+        assert_eq!(k1, eval_cache_key("otp1", "abc", "IO.puts(1)"));
+        // Field boundaries are part of the key, not just the concatenation.
+        assert_ne!(
+            eval_cache_key("otp1", "ab", "cIO.puts(1)"),
+            eval_cache_key("otp1", "abc", "IO.puts(1)")
+        );
     }
 }

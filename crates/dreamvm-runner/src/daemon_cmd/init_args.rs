@@ -63,8 +63,8 @@ pub(super) fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf>
         OtpSource::Embedded(embedded) => {
             let virtual_path = Path::new(dreamvm_core_code::EMBEDDED_OTP_ROOT).join(&rel);
             embedded
-                .read_file(&virtual_path)
-                .is_some()
+                .metadata(&virtual_path)
+                .is_some_and(|meta| meta.file_type == dreamvm_core_code::EmbeddedFileType::Regular)
                 .then_some(virtual_path)
         }
     }
@@ -74,31 +74,24 @@ pub(super) fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf>
 pub(super) fn host_part_for_bare_name(
     mode: NodeNameMode,
 ) -> Result<String, dreamvm_host_runtime::config::BareNameHostError> {
-    #[cfg(feature = "net")]
-    let (raw_host, domain) = {
-        let identity = dreamvm_bif_io::resolver_identity();
-        (identity.hostname, identity.domain)
-    };
-    #[cfg(not(feature = "net"))]
-    let (raw_host, domain) = ("localhost".to_owned(), None);
-    let hostname = shell_hostname_fallback(raw_host);
-    dreamvm_host_runtime::config::bare_name_host_part(&hostname, &domain, mode)
+    let identity = dreamvm_bif_io::resolver_identity();
+    let hostname = shell_hostname_fallback(identity.hostname);
+    dreamvm_host_runtime::config::bare_name_host_part(&hostname, &identity.domain, mode)
 }
 
-/// `$HOSTNAME` then `"localhost"`, for a box whose kernel hostname is unreadable.
-pub(super) fn shell_hostname_fallback(hostname: String) -> String {
-    let shell = std::env::var_os("HOSTNAME")
-        .map(|hostname| hostname.to_string_lossy().trim().to_string())
-        .filter(|hostname| !hostname.is_empty());
-    hostname_or_fallback(hostname, shell)
-}
-
-/// The pure half of [`shell_hostname_fallback`].
-pub(super) fn hostname_or_fallback(hostname: String, shell_hostname: Option<String>) -> String {
+/// The resolver hostname when it is usable, for a box whose kernel hostname
+/// is unreadable: otherwise the first label of `$HOSTNAME`, then `"localhost"`.
+///
+/// Only the label before the first `.` of `$HOSTNAME` is kept, matching the
+/// short resolver hostname; any domain comes separately from the resolver
+/// when [`host_part_for_bare_name`] qualifies the name.
+fn shell_hostname_fallback(hostname: String) -> String {
     if !hostname.is_empty() && hostname != "nohost" {
         return hostname;
     }
-    shell_hostname
+    std::env::var_os("HOSTNAME")
+        .map(|hostname| hostname.to_string_lossy().trim().to_owned())
+        .filter(|hostname| !hostname.is_empty())
         .map(|hostname| match hostname.split_once('.') {
             Some((short, _)) => short.to_owned(),
             None => hostname,
@@ -126,6 +119,10 @@ pub(super) fn vm_program_name() -> String {
 }
 
 /// Resolve the invoked program name (`PROGNAME`, `argv[0]` basename, or `"dreamvm"`).
+///
+/// The result is a display label (init's `-progname` argument, for one): a
+/// name that is not valid Unicode is converted lossily, so distinct native
+/// spellings can share a label.
 #[cfg(feature = "cli")]
 pub(super) fn invoked_program_name() -> String {
     if let Some(name) = explicit_program_name() {
