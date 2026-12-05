@@ -66,13 +66,26 @@ fn case_if_signum_returns_same() {
 }
 
 #[test]
-fn nested_eval_returns_same() {
+fn nested_eval_neg_returns_same() {
     run_realfixture(
         NESTED_BEAM,
         include_str!("../fixtures/nested.erl"),
         "eval",
         2,
         "[neg, 3]",
+    );
+}
+
+#[test]
+fn nested_eval_pos_returns_same() {
+    // The pos branch carries the nested `if`: with a non-positive Y the
+    // guard arm fails and the fallback `true -> false` returns.
+    run_realfixture(
+        NESTED_BEAM,
+        include_str!("../fixtures/nested.erl"),
+        "eval",
+        2,
+        "[pos, -1]",
     );
 }
 

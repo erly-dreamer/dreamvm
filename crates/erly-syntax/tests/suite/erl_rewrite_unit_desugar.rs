@@ -159,25 +159,35 @@ fn andalso_rewrites_to_three_clause_case() {
 
 #[test]
 fn orelse_rewrites_to_three_clause_case() {
-    // `false orelse true` =>
+    // `false orelse rhs` =>
     //   case false of
     //     true  -> true;
-    //     false -> true;
+    //     false -> rhs;
     //     X     -> erlang:error({badarg, X})
     //   end
-    let module = simple_module(vec![binop(BinOpKind::OrElse, atom("false"), atom("true"))]);
+    // The right operand differs from both pattern atoms, so a false arm
+    // that returned the left operand or the short-circuit atom cannot pass.
+    let module = simple_module(vec![binop(BinOpKind::OrElse, atom("false"), atom("rhs"))]);
     let result = DesugarBooleanOps::default().run(module).unwrap();
     let body = first_body(&result);
     match &body[0] {
         Expr::Case { clauses, .. } => {
             assert_eq!(clauses.len(), 3);
-            // Clause 1: true -> true (short-circuit)
+            // Clause 1: pattern true -> body true (short-circuit value).
+            assert!(
+                matches!(&clauses[0].patterns[0], Expr::Atom { value, .. } if value.as_str() == "true")
+            );
             assert!(
                 matches!(&clauses[0].body[0], Expr::Atom { value, .. } if value.as_str() == "true")
             );
-            // Clause 2: false -> right (the B path)
+            // Clause 2: pattern false -> body rhs (the retained B operand).
             assert!(
-                matches!(&clauses[1].body[0], Expr::Atom { value, .. } if value.as_str() == "true")
+                matches!(&clauses[1].patterns[0], Expr::Atom { value, .. } if value.as_str() == "false")
+            );
+            assert!(
+                matches!(&clauses[1].body[0], Expr::Atom { value, .. } if value.as_str() == "rhs"),
+                "the false arm keeps the right operand, not the left operand or \
+                 the short-circuit atom"
             );
         }
         other => panic!("expected Case, got {other:?}"),
@@ -321,7 +331,7 @@ fn guards_are_not_desugared() {
             arity: 1,
             clauses: vec![Clause {
                 patterns: vec![var("X")],
-                guards: vec![vec![andalso_guard]],
+                guards: vec![vec![andalso_guard.clone()]],
                 body: vec![atom("ok")],
                 anno: Anno::new(1),
             }],
@@ -329,13 +339,17 @@ fn guards_are_not_desugared() {
         }],
     };
     let result = DesugarBooleanOps::default().run(module).unwrap();
-    // The guard must still contain the original BinOp::AndAlso.
+    // The guard must still be the original expression, structurally equal.
     match &result.forms[0] {
         Form::Function { clauses, .. } => {
-            let guard = &clauses[0].guards[0][0];
+            assert_eq!(
+                clauses[0].guards,
+                vec![vec![andalso_guard.clone()]],
+                "the guard sequence is preserved verbatim, not desugared"
+            );
             assert!(
                 matches!(
-                    guard,
+                    &clauses[0].guards[0][0],
                     Expr::BinOp {
                         op: BinOpKind::AndAlso,
                         ..
@@ -399,10 +413,14 @@ fn badarg_clause_anno_generated_but_sub_exprs_not() {
 
 #[test]
 fn filter_qualifier_andalso_not_desugared() {
-    // `[X || X <- L, A andalso B]` -- the filter qualifier is a guard-test
-    // context; desugaring `andalso` there would turn a silent guard failure
-    // (element excluded from the list) into a raised exception (case_clause).
-    // Per OTP's sys_coverage.erl:122-187, this position must be left intact.
+    // `[X || X <- L, A andalso B]`: THIS filter is a guard test (bare
+    // variables joined by `andalso`, as `erl_lint:is_guard_test/1` sees
+    // it), so it must stay intact. Desugaring would turn the filter's
+    // silent guard failure (the element is excluded from the list) into
+    // a raised `badarg`, because the default rewrite ends its third case
+    // arm in `erlang:error({badarg, X})`. A filter that is NOT a guard
+    // test is desugared; see the guard-test-aware filter skip section
+    // below.
     let filter_expr = binop(BinOpKind::AndAlso, var("A"), var("B"));
     let filter_expr_clone = filter_expr.clone();
 
@@ -592,10 +610,12 @@ fn type_test_filter_is_not_touched() {
 /// the left operand's line, not the operator's.
 #[test]
 fn generated_nodes_carry_left_operand_anno() {
-    // Left operand on line 5; BinOp operator on line 9.
+    // Left operand on line 5, column 3; BinOp operator on line 9. The
+    // column is non-default so an anno rebuilt from the line alone cannot
+    // reproduce the generated nodes' annotations.
     let left = Expr::Atom {
         value: "true".parse::<Atom>().unwrap(),
-        anno: Anno::new(5),
+        anno: Anno::new(5).with_column(3),
     };
     let right = Expr::Atom {
         value: "true".parse::<Atom>().unwrap(),
@@ -610,37 +630,62 @@ fn generated_nodes_carry_left_operand_anno() {
     let module = simple_module(vec![op]);
     let result = DesugarBooleanOps::default().run(module).unwrap();
     let body = first_body(&result);
+    // The pass copies the left operand's anno verbatim, so every generated
+    // node except the badarg clause must equal the left anno exactly (line,
+    // column, generated flag, and the remaining properties all carried
+    // through or default).
+    let left_anno = Anno::new(5).with_column(3);
     match &body[0] {
         Expr::Case { clauses, anno, .. } => {
-            assert_eq!(anno.line, 5, "case node carries the left operand's line");
-            // Clause 1 (true) and clause 2 (false) annotations.
-            assert_eq!(clauses[0].anno.line, 5, "true-clause anno is the left line");
             assert_eq!(
-                clauses[1].anno.line, 5,
-                "false-clause anno is the left line"
+                anno, &left_anno,
+                "case node carries the left operand's anno"
             );
-            // Clause 3 (badarg) anno: left line + generated.
+            // Clause 1 (true) and clause 2 (false): annotations and pattern
+            // annotations.
             assert_eq!(
-                clauses[2].anno.line, 5,
-                "badarg-clause anno is the left line"
+                clauses[0].anno, left_anno,
+                "true-clause anno is the left anno"
             );
-            assert!(
-                clauses[2].anno.generated,
-                "badarg clause is compiler-generated"
+            assert_eq!(
+                clauses[0].patterns[0].anno(),
+                &left_anno,
+                "true-pattern anno is the left anno"
+            );
+            assert_eq!(
+                clauses[1].anno, left_anno,
+                "false-clause anno is the left anno"
+            );
+            assert_eq!(
+                clauses[1].patterns[0].anno(),
+                &left_anno,
+                "false-pattern anno is the left anno"
+            );
+            // Clause 3 (badarg) anno: left anno + generated; its pattern var
+            // keeps the left anno without generated.
+            assert_eq!(
+                clauses[2].anno,
+                left_anno.clone().with_generated(true),
+                "badarg-clause anno is the left anno plus generated"
+            );
+            assert_eq!(
+                clauses[2].patterns[0].anno(),
+                &left_anno,
+                "badarg pattern var anno is the left anno without generated"
             );
             // Generated false-arm body atom.
             assert_eq!(
-                expr_anno(&clauses[1].body[0]).line,
-                5,
-                "generated false atom carries the left line"
+                expr_anno(&clauses[1].body[0]),
+                &left_anno,
+                "generated false atom carries the left anno"
             );
-            // erlang:error call sub-nodes carry the left line.
+            // erlang:error call sub-nodes carry the left anno verbatim.
             let mut annos = Vec::new();
             all_sub_expr_annos(&clauses[2].body, &mut annos);
             for a in &annos {
                 assert_eq!(
-                    a.line, 5,
-                    "every generated badarg sub-node carries the left line"
+                    **a, left_anno,
+                    "every generated badarg sub-node carries the left anno"
                 );
             }
         }

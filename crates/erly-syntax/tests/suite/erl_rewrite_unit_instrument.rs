@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use erly_symbols::{Atom, FunctionRef, ModuleRef};
-use erly_syntax::erl_ast::{Anno, Clause, Expr, Form, MapEntry, MapEntryKind, Module, Qualifier};
+use erly_syntax::erl_ast::{
+    Anno, BinElement, Clause, Expr, Form, MapEntry, MapEntryKind, Module, Qualifier,
+};
 use erly_syntax::erl_rewrite::{
     BranchKind, BumpArgsTemplate, BumpCall, Instrument, InstrumentContext, InstrumentSite, Pass,
 };
@@ -89,14 +91,21 @@ fn every_clause_body_prepends_bump_to_each_clause() {
     match &result.forms[0] {
         Form::Function { clauses, .. } => {
             assert_eq!(clauses.len(), 2);
-            for clause in clauses {
+            for (clause, original_body) in clauses
+                .iter()
+                .zip([vec![atom_expr("ok1")], vec![atom_expr("ok2")]])
+            {
                 // First expr must be the bump call.
                 assert!(
                     is_remote_call(&clause.body[0], "counters", "add"),
                     "first expr must be counters:add bump"
                 );
-                // Original body still present after the bump.
-                assert!(clause.body.len() >= 2, "original body must follow bump");
+                // The original body follows the bump, verbatim and in order.
+                assert_eq!(
+                    &clause.body[1..],
+                    original_body.as_slice(),
+                    "original body must follow the bump unchanged"
+                );
             }
         }
         _ => panic!("expected Function"),
@@ -105,6 +114,20 @@ fn every_clause_body_prepends_bump_to_each_clause() {
 
 #[test]
 fn functions_site_instruments_only_matching_ref() {
+    // Two functions: the listed f/1 and an unlisted g/0. Only f/1's clause
+    // bodies may gain the bump.
+    let mut module = two_clause_module();
+    module.forms.push(Form::Function {
+        name: "g".parse::<Atom>().unwrap(),
+        arity: 0,
+        clauses: vec![Clause {
+            patterns: vec![],
+            guards: vec![],
+            body: vec![atom_expr("untouched")],
+            anno: Anno::new(7),
+        }],
+        anno: Anno::new(7),
+    });
     let func_ref = FunctionRef::new(
         ModuleRef::Erlang("test".parse::<Atom>().unwrap()),
         "f".parse::<Atom>().unwrap(),
@@ -116,7 +139,7 @@ fn functions_site_instruments_only_matching_ref() {
             refs: vec![func_ref],
         }],
     };
-    let result = pass.run(two_clause_module()).unwrap();
+    let result = pass.run(module).unwrap();
     match &result.forms[0] {
         Form::Function { clauses, .. } => {
             for clause in clauses {
@@ -128,28 +151,70 @@ fn functions_site_instruments_only_matching_ref() {
         }
         _ => panic!("expected Function"),
     }
+    match &result.forms[1] {
+        Form::Function { name, clauses, .. } => {
+            assert_eq!(name.as_str(), "g");
+            assert_eq!(
+                clauses[0].body,
+                vec![atom_expr("untouched")],
+                "a function outside the selection must stay unchanged"
+            );
+        }
+        other => panic!("expected the second function, got {other:?}"),
+    }
 }
 
 #[test]
 fn custom_args_template_invoked() {
-    let called = Arc::new(std::sync::Mutex::new(false));
-    let called_clone = Arc::clone(&called);
+    // The template records how often it ran and emits a distinguishable
+    // argument; the rewritten module must carry that argument in a
+    // my_mod:bump/1 call at every instrumented site.
+    let calls = Arc::new(std::sync::Mutex::new(0_u32));
+    let calls_clone = Arc::clone(&calls);
     let pass = Instrument {
         bump_call: BumpCall {
             module: "my_mod".parse::<Atom>().unwrap(),
             function: "bump".parse::<Atom>().unwrap(),
             args_template: BumpArgsTemplate::Custom(Arc::new(move |_ctx| {
-                *called_clone.lock().unwrap() = true;
-                vec![]
+                *calls_clone.lock().unwrap() += 1;
+                vec![Expr::Integer {
+                    value: 42,
+                    anno: Anno::new(0),
+                }]
             })),
         },
         sites: vec![InstrumentSite::EveryClauseBody],
     };
-    pass.run(two_clause_module()).unwrap();
-    assert!(
-        *called.lock().unwrap(),
-        "Custom args builder must have been called"
+    let result = pass.run(two_clause_module()).unwrap();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        2,
+        "the Custom args builder runs once per instrumented site"
     );
+    match &result.forms[0] {
+        Form::Function { clauses, .. } => {
+            for clause in clauses {
+                assert!(
+                    is_remote_call(&clause.body[0], "my_mod", "bump"),
+                    "each site must call my_mod:bump"
+                );
+                let Expr::Call { args, .. } = &clause.body[0] else {
+                    panic!("expected a call, got {:?}", clause.body[0]);
+                };
+                assert_eq!(
+                    args.len(),
+                    1,
+                    "the bump call carries exactly the template's arguments"
+                );
+                assert!(
+                    matches!(&args[0], Expr::Integer { value: 42, .. }),
+                    "the emitted argument is the template's value, got {:?}",
+                    args[0]
+                );
+            }
+        }
+        _ => panic!("expected Function"),
+    }
 }
 
 /// Verify that `InstrumentContext::index` increases monotonically across sites
@@ -223,14 +288,11 @@ fn instrument_does_not_touch_guards() {
     let result = pass.run(module).unwrap();
     match &result.forms[0] {
         Form::Function { clauses, .. } => {
-            // Guard unchanged.
+            // Guard unchanged: the full guard sequence is preserved verbatim.
             assert_eq!(
-                clauses[0].guards.len(),
-                1,
+                clauses[0].guards,
+                vec![vec![atom_expr("true")]],
                 "guard sequence must not be modified"
-            );
-            assert!(
-                matches!(&clauses[0].guards[0][0], Expr::Atom { value, .. } if value.as_str() == "true")
             );
         }
         _ => panic!("expected Function"),
@@ -891,7 +953,7 @@ fn every_line_lc_generator_source_case_is_instrumented() {
     );
 }
 
-/// f() -> << <<>> || X <= (case y() of A -> <<A>>; _ -> <<>> end) >>.
+/// f() -> << <<>> || <<X>> <= (case y() of A -> <<A>>; _ -> <<>> end) >>.
 ///
 /// The case inside the bitstring generator source must receive bumps.
 #[test]
@@ -941,8 +1003,19 @@ fn every_line_bc_generator_source_case_is_instrumented() {
         }),
         qualifiers: vec![Qualifier::BinGenerate {
             strict: false,
-            pattern: Box::new(Expr::Var {
-                name: "X".parse::<Atom>().unwrap(),
+            // A binary generator's pattern is itself a binary pattern
+            // (erl_parse.yrl:420-421 require `<<...>>` on the left of
+            // `<=`), so the fixture uses `<<X>>`, not a bare variable.
+            pattern: Box::new(Expr::Bin {
+                elements: vec![BinElement {
+                    value: Box::new(Expr::Var {
+                        name: "X".parse::<Atom>().unwrap(),
+                        anno: Anno::new(2),
+                    }),
+                    size: None,
+                    type_specs: vec![],
+                    anno: Anno::new(2),
+                }],
                 anno: Anno::new(2),
             }),
             expr: Box::new(inner_case),
