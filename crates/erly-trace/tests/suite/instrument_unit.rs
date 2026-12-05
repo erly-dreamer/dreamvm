@@ -1,4 +1,4 @@
-//! Unit tests for erly-instrument.
+//! Unit tests for `erly_trace::instrument`.
 
 use erly_etf::{BigInt, Sign, Term, encode_with_prefix};
 use erly_symbols::{Atom, Pid, Port};
@@ -19,7 +19,8 @@ fn proper_list(elements: Vec<Term>) -> Term {
     }
 }
 
-fn small_int(n: i32) -> Term {
+/// An `INTEGER_EXT` term (signed 32-bit), as opposed to `SmallInteger`.
+fn integer(n: i32) -> Term {
     Term::Integer(n)
 }
 
@@ -62,8 +63,8 @@ fn histogram_tuple(values: Vec<u64>) -> Term {
 #[test]
 fn allocations_named_origin_decodes() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(
             Term::Atom(Atom::known("system")),
             Term::Map(vec![
@@ -92,6 +93,7 @@ fn allocations_named_origin_decodes() {
     assert_eq!(origin.types.len(), 2);
     assert_eq!(origin.types[0].block_type.as_str(), "heap");
     assert_eq!(origin.types[0].buckets, vec![1, 2, 3]);
+    assert_eq!(origin.types[1].block_type.as_str(), "binary");
     assert_eq!(origin.types[1].buckets, vec![0, 5]);
 }
 
@@ -100,11 +102,11 @@ fn allocations_mfa_origin_decodes() {
     let mfa = Term::Tuple(vec![
         Term::Atom(Atom::known("my_module")),
         Term::Atom(Atom::known("my_fun")),
-        small_int(2),
+        integer(2),
     ]);
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(mfa, Term::Map(vec![]))]),
     ]));
 
@@ -131,8 +133,8 @@ fn allocations_pid_origin_decodes() {
     // since the default fixtures stay simple.
     let pid = Pid::new(Atom::known("erly@host"), 42, 0, 0);
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(Term::Pid(pid.clone()), Term::Map(vec![]))]),
     ]));
     let allocs = erly_trace::instrument::parse_allocations_term(term).unwrap();
@@ -147,8 +149,8 @@ fn allocations_pid_origin_decodes() {
 fn allocations_port_origin_decodes() {
     let port = Port::new(Atom::known("erly@host"), 7, 0);
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(Term::Port(port.clone()), Term::Map(vec![]))]),
     ]));
     let allocs = erly_trace::instrument::parse_allocations_term(term).unwrap();
@@ -162,8 +164,8 @@ fn allocations_port_origin_decodes() {
 #[test]
 fn allocations_unscanned_size_round_trips() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(4096),
+        integer(128),
+        integer(4096),
         Term::Map(vec![]),
     ]));
     let allocs = erly_trace::instrument::parse_allocations_term(term).unwrap();
@@ -173,8 +175,8 @@ fn allocations_unscanned_size_round_trips() {
 #[test]
 fn allocations_round_trip_through_etf_bytes() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        small_int(4096),
+        integer(512),
+        integer(4096),
         Term::Map(vec![(
             Term::Atom(Atom::known("prim_file")),
             Term::Map(vec![(
@@ -185,9 +187,20 @@ fn allocations_round_trip_through_etf_bytes() {
     ]));
     let bytes = encode_with_prefix(&term);
     let allocs = erly_trace::instrument::parse_allocations_bytes(&bytes).unwrap();
+    // The byte path decodes to exactly what the term path yields.
+    assert_eq!(
+        allocs,
+        erly_trace::instrument::parse_allocations_term(term).unwrap()
+    );
     assert_eq!(allocs.histogram_start(), 512);
     assert_eq!(allocs.unscanned_size(), 4096);
-    assert_eq!(allocs.origins()[0].types[0].buckets, vec![10, 20, 0, 0]);
+    let origin = &allocs.origins()[0];
+    match &origin.origin {
+        AllocationOrigin::Named(a) => assert_eq!(a.as_str(), "prim_file"),
+        other => panic!("expected Named, got {other:?}"),
+    }
+    assert_eq!(origin.types[0].block_type.as_str(), "driver_event_state");
+    assert_eq!(origin.types[0].buckets, vec![10, 20, 0, 0]);
 }
 
 // ===========================================================================
@@ -232,24 +245,24 @@ fn allocations_envelope_not_tuple() {
 
 #[test]
 fn allocations_inner_not_3_tuple() {
-    let term = ok_envelope(Term::Tuple(vec![small_int(128), small_int(0)]));
+    let term = ok_envelope(Term::Tuple(vec![integer(128), integer(0)]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
 
 #[test]
 fn allocations_origins_not_map() {
-    let term = ok_envelope(Term::Tuple(vec![small_int(128), small_int(0), Term::Nil]));
+    let term = ok_envelope(Term::Tuple(vec![integer(128), integer(0), Term::Nil]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
 
 #[test]
 fn allocations_invalid_origin_shape() {
-    let bad = Term::Tuple(vec![small_int(1), small_int(2)]);
+    let bad = Term::Tuple(vec![integer(1), integer(2)]);
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(bad, Term::Map(vec![]))]),
     ]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
@@ -259,8 +272,8 @@ fn allocations_invalid_origin_shape() {
 #[test]
 fn allocations_negative_histogram_start_rejected() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(-1),
-        small_int(0),
+        integer(-1),
+        integer(0),
         Term::Map(vec![]),
     ]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
@@ -276,13 +289,13 @@ fn allocations_negative_histogram_start_rejected() {
 #[test]
 fn allocations_histogram_bucket_negative_rejected() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(
             Term::Atom(Atom::known("system")),
             Term::Map(vec![(
                 Term::Atom(Atom::known("heap")),
-                Term::Tuple(vec![small_int(1), small_int(-3)]),
+                Term::Tuple(vec![integer(1), integer(-3)]),
             )]),
         )]),
     ]));
@@ -299,8 +312,8 @@ fn allocations_histogram_bucket_negative_rejected() {
 #[test]
 fn allocations_histogram_not_tuple_rejected() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(
             Term::Atom(Atom::known("system")),
             Term::Map(vec![(Term::Atom(Atom::known("heap")), Term::Nil)]),
@@ -313,11 +326,11 @@ fn allocations_histogram_not_tuple_rejected() {
 #[test]
 fn allocations_block_type_key_not_atom() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(
             Term::Atom(Atom::known("system")),
-            Term::Map(vec![(small_int(42), histogram_tuple(vec![0]))]),
+            Term::Map(vec![(integer(42), histogram_tuple(vec![0]))]),
         )]),
     ]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
@@ -333,20 +346,20 @@ fn carriers_decode_one_entry() {
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("binary_alloc")),
         Term::Atom(Atom::known("false")),
-        small_int(32768),
-        small_int(0),
+        integer(32768),
+        integer(0),
         proper_list(vec![Term::Tuple(vec![
             Term::Atom(Atom::known("binary_alloc")),
-            small_int(15),
-            small_int(4304),
+            integer(15),
+            integer(4304),
         ])]),
         histogram_tuple(vec![3, 0, 0, 0, 1, 0, 0, 0]),
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
 
+    // These checks pin that each supplied field is retained as given;
+    // the block size each free-block bucket stands for follows from
+    // `histogram_start` and is not checked here.
     let carriers = erly_trace::instrument::parse_carriers_term(term).unwrap();
     assert_eq!(carriers.histogram_start(), 512);
     assert_eq!(carriers.carriers().len(), 1);
@@ -368,15 +381,12 @@ fn carriers_empty_allocations_list_accepted() {
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("eheap_alloc")),
         Term::Atom(Atom::known("true")),
-        small_int(8192),
-        small_int(0),
+        integer(8192),
+        integer(0),
         Term::Nil,
         histogram_tuple(vec![0, 0, 0, 0]),
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
     let carriers = erly_trace::instrument::parse_carriers_term(term).unwrap();
     let c = &carriers.carriers()[0];
     assert!(c.in_pool);
@@ -388,22 +398,33 @@ fn carriers_round_trip_through_etf_bytes() {
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("driver_alloc")),
         Term::Atom(Atom::known("false")),
-        small_int(262144),
-        small_int(0),
+        integer(262144),
+        integer(0),
         proper_list(vec![Term::Tuple(vec![
             Term::Atom(Atom::known("driver_alloc")),
-            small_int(1),
-            small_int(32784),
+            integer(1),
+            integer(32784),
         ])]),
         histogram_tuple(vec![0; 8]),
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
     let bytes = encode_with_prefix(&term);
     let carriers = erly_trace::instrument::parse_carriers_bytes(&bytes).unwrap();
-    assert_eq!(carriers.carriers()[0].total_size, 262144);
+    // The byte path decodes to exactly what the term path yields.
+    assert_eq!(
+        carriers,
+        erly_trace::instrument::parse_carriers_term(term).unwrap()
+    );
+    let c = &carriers.carriers()[0];
+    assert_eq!(c.allocator_type.as_str(), "driver_alloc");
+    assert!(!c.in_pool);
+    assert_eq!(c.total_size, 262144);
+    assert_eq!(c.unscanned_size, 0);
+    assert_eq!(c.allocations.len(), 1);
+    assert_eq!(c.allocations[0].block_type.as_str(), "driver_alloc");
+    assert_eq!(c.allocations[0].count, 1);
+    assert_eq!(c.allocations[0].total_bytes, 32784);
+    assert_eq!(c.free_blocks, vec![0; 8]);
 }
 
 // ===========================================================================
@@ -422,7 +443,7 @@ fn carriers_not_enabled_envelope() {
 
 #[test]
 fn carriers_inner_not_2_tuple() {
-    let term = ok_envelope(Term::Tuple(vec![small_int(512)]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512)]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
@@ -430,7 +451,7 @@ fn carriers_inner_not_2_tuple() {
 #[test]
 fn carriers_carrier_not_6_tuple() {
     let bad = Term::Tuple(vec![Term::Atom(Atom::known("foo")); 5]);
-    let term = ok_envelope(Term::Tuple(vec![small_int(512), proper_list(vec![bad])]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![bad])]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
     assert!(matches!(err, InstrumentError::InvalidShape { .. }));
 }
@@ -440,35 +461,37 @@ fn carriers_in_pool_not_boolean() {
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("eheap_alloc")),
         Term::Atom(Atom::known("maybe")),
-        small_int(0),
-        small_int(0),
+        integer(0),
+        integer(0),
         Term::Nil,
         histogram_tuple(vec![]),
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
-    assert!(matches!(err, InstrumentError::InvalidShape { .. }));
+    assert!(
+        matches!(&err, InstrumentError::InvalidShape { detail }
+            if detail.starts_with("carrier.in_pool is not a boolean atom")),
+        "expected an in_pool shape error, got {err:?}"
+    );
 }
 
 #[test]
 fn carriers_in_pool_not_atom() {
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("eheap_alloc")),
-        small_int(1),
-        small_int(0),
-        small_int(0),
+        integer(1),
+        integer(0),
+        integer(0),
         Term::Nil,
         histogram_tuple(vec![]),
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
-    assert!(matches!(err, InstrumentError::InvalidShape { .. }));
+    assert!(
+        matches!(&err, InstrumentError::InvalidShape { detail }
+            if detail.starts_with("carrier.in_pool is not a boolean atom")),
+        "expected an in_pool shape error, got {err:?}"
+    );
 }
 
 #[test]
@@ -476,19 +499,16 @@ fn carriers_allocation_3tuple_size_negative_rejected() {
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("eheap_alloc")),
         Term::Atom(Atom::known("false")),
-        small_int(0),
-        small_int(0),
+        integer(0),
+        integer(0),
         proper_list(vec![Term::Tuple(vec![
             Term::Atom(Atom::known("heap")),
-            small_int(1),
-            small_int(-1),
+            integer(1),
+            integer(-1),
         ])]),
         histogram_tuple(vec![]),
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
     assert!(matches!(
         err,
@@ -502,7 +522,7 @@ fn carriers_allocation_3tuple_size_negative_rejected() {
 #[test]
 fn carriers_top_list_not_list() {
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
+        integer(512),
         Term::Atom(Atom::known("nope")),
     ]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
@@ -516,15 +536,17 @@ fn carriers_envelope_not_tuple() {
 }
 
 // ===========================================================================
-// histogram_start bounds: OTP enforces 1 <= HistStart <= (1 bsl 28)
+// histogram_start bounds: OTP's `instrument` wrappers accept only
+// 1 <= HistStart <= (1 bsl 28) (the `dispatch_gather/4` guard), so the
+// decoder rejects values outside that range on both result kinds.
 // ===========================================================================
 
 #[test]
 fn allocations_histogram_start_zero_rejected() {
-    // OTP enforces HistStart >= 1 at the BIF input boundary; 0 is invalid.
+    // The wrapper guard requires HistStart >= 1; 0 is invalid.
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(0), // histogram_start = 0 -- out of range
-        small_int(0),
+        integer(0), // histogram_start = 0, out of range
+        integer(0),
         Term::Map(vec![]),
     ]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
@@ -542,10 +564,11 @@ fn allocations_histogram_start_zero_rejected() {
 
 #[test]
 fn allocations_histogram_start_above_max_rejected() {
-    // OTP enforces HistStart <= (1 bsl 28); (1 bsl 28) + 1 is out of range.
+    // The wrapper guard requires HistStart <= (1 bsl 28); (1 bsl 28) + 1 is
+    // out of range.
     let term = ok_envelope(Term::Tuple(vec![
         Term::Integer((1i32 << 28) + 1), // histogram_start = 2^28 + 1
-        small_int(0),
+        integer(0),
         Term::Map(vec![]),
     ]));
     let err = erly_trace::instrument::parse_allocations_term(term).unwrap_err();
@@ -561,26 +584,42 @@ fn allocations_histogram_start_above_max_rejected() {
     );
 }
 
+#[test]
+fn carriers_histogram_start_out_of_range_rejected() {
+    for start in [0, (1i32 << 28) + 1] {
+        let term = ok_envelope(Term::Tuple(vec![integer(start), Term::Nil]));
+        let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                InstrumentError::InvalidInteger {
+                    field: "histogram_start",
+                    ..
+                }
+            ),
+            "start {start}: expected InvalidInteger for histogram_start, got {err:?}"
+        );
+    }
+}
+
 // ===========================================================================
 // histogram_width upper bound: arity > 32 rejected; 0 accepted
 // ===========================================================================
 
 #[test]
 fn histogram_tuple_arity_33_rejected() {
-    // OTP cannot emit a histogram with more than 32 slots (HistWidth <= 32 at
-    // BIF input). A 33-element tuple is structurally invalid output.
+    // OTP cannot emit a histogram with more than 32 slots (the `instrument`
+    // wrapper guard requires HistWidth <= 32). A 33-element tuple is
+    // structurally invalid output.
     let carrier = Term::Tuple(vec![
         Term::Atom(Atom::known("erts_alloc")),
         Term::Atom(Atom::known("false")),
-        small_int(4096),
-        small_int(0),
+        integer(4096),
+        integer(0),
         Term::Nil,
         histogram_tuple(vec![0u64; 33]), // 33 buckets -- over the limit
     ]);
-    let term = ok_envelope(Term::Tuple(vec![
-        small_int(512),
-        proper_list(vec![carrier]),
-    ]));
+    let term = ok_envelope(Term::Tuple(vec![integer(512), proper_list(vec![carrier])]));
     let err = erly_trace::instrument::parse_carriers_term(term).unwrap_err();
     assert!(
         matches!(
@@ -604,8 +643,8 @@ fn histogram_with_value_exceeding_i32_max_decodes() {
     // through histogram_tuple and the term_to_u64 BigInt branch in the decoder.
     let large: u64 = i32::MAX as u64 + 1;
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(
             Term::Atom(Atom::known("system")),
             Term::Map(vec![(
@@ -623,8 +662,8 @@ fn histogram_with_bigint_bucket_decodes() {
     // A u64::MAX bucket exercises the multi-byte BigInt path.
     let very_large: u64 = u64::MAX;
     let term = ok_envelope(Term::Tuple(vec![
-        small_int(128),
-        small_int(0),
+        integer(128),
+        integer(0),
         Term::Map(vec![(
             Term::Atom(Atom::known("system")),
             Term::Map(vec![(
@@ -638,18 +677,19 @@ fn histogram_with_bigint_bucket_decodes() {
 }
 
 // ===========================================================================
-// histogram-arity preservation: decoded length matches encoded arity
+// histogram-arity preservation: decoded length matches the term's tuple arity
 // ===========================================================================
 
 #[test]
-fn histogram_decoded_arity_equals_encoded_arity() {
-    // Construct histograms of varying widths and assert decoded length matches.
-    // Uses the allocations path through a single named origin.
+fn histogram_decoded_len_equals_tuple_arity() {
+    // Construct histogram terms of varying widths directly (no ETF bytes) and
+    // assert the decoded bucket vector keeps each tuple's arity. Uses the
+    // allocations path through a single named origin.
     for n in 0u64..=32 {
         let values: Vec<u64> = (0..n).collect();
         let term = ok_envelope(Term::Tuple(vec![
-            small_int(128),
-            small_int(0),
+            integer(128),
+            integer(0),
             Term::Map(vec![(
                 Term::Atom(Atom::known("system")),
                 Term::Map(vec![(
@@ -671,6 +711,11 @@ fn histogram_decoded_arity_equals_encoded_arity() {
 
 // ===========================================================================
 // property: arbitrary bytes never panic
+//
+// Sampled evidence only: 256 random inputs of at most 512 bytes each, with
+// results discarded. Random bytes rarely form a valid envelope, so these
+// properties check panic freedom on malformed input; the direct-term tests
+// above cover accepted structures.
 // ===========================================================================
 
 use proptest::prelude::*;

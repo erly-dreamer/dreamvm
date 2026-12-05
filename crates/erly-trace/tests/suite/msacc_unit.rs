@@ -1,4 +1,4 @@
-//! Unit tests for erly-msacc.
+//! Unit tests for `erly_trace::msacc`.
 
 use erly_etf::{BigInt, EtfFloat, Sign, Term, encode_with_prefix};
 use erly_symbols::Atom;

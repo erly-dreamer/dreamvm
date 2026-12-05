@@ -1,7 +1,7 @@
-//! Differential oracle (ADR 0008) for erly-msacc.
+//! Differential oracle (ADR 0008) for `erly_trace::msacc`.
 //!
-//! Compares erly-msacc's parsed output against the OTP-driven probe
-//! reduction at `tests/fixtures/msacc_oracle.toml`. Because msacc
+//! Compares `erly_trace::msacc`'s parsed output against the OTP-driven
+//! probe reduction at `tests/fixtures/msacc/msacc_oracle.toml`. Because msacc
 //! counter values drift run-to-run for a fixed workload, we compare
 //! structural shape (kind, thread count, type histogram, state-key
 //! set) rather than absolute counter values.

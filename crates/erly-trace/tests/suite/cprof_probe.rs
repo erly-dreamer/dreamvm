@@ -1,6 +1,6 @@
-// probe() tests for erly-cprof.
+// probe() tests for `erly_trace::cprof`.
 //
-// ADR 0018: erly-cprof::probe must return true for cprof bytes and false for
+// ADR 0018: `erly_trace::cprof::probe` must return true for cprof bytes and false for
 // all other ETF-family formats. This is the load-bearing mutual-exclusion test.
 //
 // ETF tag constants used in discriminators (erts/emulator/beam/external.h):

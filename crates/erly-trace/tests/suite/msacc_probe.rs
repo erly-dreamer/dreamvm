@@ -1,6 +1,6 @@
-// probe() tests for erly-msacc.
+// probe() tests for `erly_trace::msacc`.
 //
-// ADR 0018: erly-msacc::probe must return true for msacc bytes and false for
+// ADR 0018: `erly_trace::msacc::probe` must return true for msacc bytes and false for
 // all other ETF-family formats. This is the load-bearing mutual-exclusion test.
 //
 // ETF tag constants used in discriminators (erts/emulator/beam/external.h):
