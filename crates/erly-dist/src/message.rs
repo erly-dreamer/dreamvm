@@ -30,7 +30,6 @@ use crate::DFlag;
 /// Reference: `erts/emulator/beam/dist.c` spawn-request encoding and
 /// `spawn_opt/4` option descriptions.
 #[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
 pub enum SpawnOption {
     /// Spawn with a link established.
     Link,
@@ -307,7 +306,6 @@ mod tests {
 ///
 /// Reference: `erts/emulator/beam/dist.c` spawn-reply encoding.
 #[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
 pub enum SpawnResult {
     /// Spawn succeeded; the new process's pid.
     Spawned(Pid),
@@ -325,7 +323,6 @@ pub use erly_symbols::MonitorTarget;
 /// (reference); NAME => a registered name. Reference:
 /// `erts/emulator/beam/dist.c:2649-2676`.
 #[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
 pub enum AltactTarget {
     /// Neither ALIAS nor NAME flag set: `To` is a process pid.
     Pid(Pid),
@@ -346,7 +343,6 @@ pub enum AltactTarget {
 /// fail the connection with [`crate::error::DistError::BadOp`], matching
 /// OTP's `goto invalid_message` -> `erts_kill_dist_connection`.
 #[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
 pub enum DistMessage {
     /// Establish a link between two processes. Op 1.
     ///

@@ -10,7 +10,6 @@
 /// sourced verbatim from `erts/emulator/beam/dist.h` in the OTP source
 /// tree; references note the specific `#define` line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum DFlag {
     /// Publication bit. A hidden node clears it, and OTP classifies the
     /// connection from the negotiated (intersected) flags: when the bit
