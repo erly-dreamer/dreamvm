@@ -1,6 +1,10 @@
 //! `term_to_binary/1` and `binary_to_term/1` preserve exact round-trip values,
-//! scale reductions monotonically with term size, and yield cooperatively on
-//! huge terms under `+S 1`.
+//! scale reductions monotonically with term size (binary ENCODING is the
+//! documented exception: OTP copies a contiguous binary in O(1) reductions),
+//! and let a sibling collect scheduler ticks within the window the probe
+//! measures around a huge codec call: from the worker publishing its `inside`
+//! phase marker until it publishes `finished` (so it covers a little of the
+//! wrapper on both sides of `F()` itself), under `+S 1`.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -30,8 +34,8 @@ shapes() ->
     Large = 4000,
     [
      {list_small, lists:seq(1, Small), lists:seq(1, Large)},
-     {list_big_ints, [(1 bsl 40) + I || I <- lists:seq(1, Small)],
-                     [(1 bsl 40) + I || I <- lists:seq(1, Large)]},
+      {list_big_ints, [(1 bsl 80) + I || I <- lists:seq(1, Small)],
+                      [(1 bsl 80) + I || I <- lists:seq(1, Large)]},
      {tuples_of_two, [{I, I} || I <- lists:seq(1, Small)],
                      [{I, I} || I <- lists:seq(1, Large)]},
      {nested_tuple_chain, lists:foldl(fun(I, A) -> {I, A} end, nil, lists:seq(1, Small)),
@@ -286,6 +290,8 @@ fn etf_codecs_do_not_starve_a_sibling_on_huge_terms() {
     );
     assert_eq!(
         dream_p, otp_p,
-        "DREAM sibling starved during huge ETF codec:\n{dream_out}"
+        "DREAM sibling got no ticks in the measured window (from the worker's \
+         `inside` marker to its `finished` marker, which wraps the huge ETF \
+         codec call with a little slack on both sides):\n{dream_out}"
     );
 }
