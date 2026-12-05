@@ -11,7 +11,8 @@ pub struct Limits {
     pub depth: usize,
     /// Scalars, containers, list cells, keys and prepared descriptor roles.
     pub nodes: usize,
-    /// Largest collection admitted by the typed row protocol.
+    /// Largest collection admitted by the typed row protocol and by generic
+    /// list values.
     pub rows: usize,
     /// Largest visible whole-byte binary before copying.
     pub binary_bytes: usize,
@@ -159,6 +160,9 @@ impl ProjectionBudget {
     }
 
     /// Enter one logical container, restoring depth on success or failure.
+    ///
+    /// Depth is restored even when the callback fails, but the node charge and
+    /// any work admitted inside the callback remain charged to the phase ledger.
     ///
     /// # Errors
     /// Returns [`ViewError::LimitExceeded`] at the logical depth/node ceiling, or the callback error.

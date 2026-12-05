@@ -378,9 +378,12 @@ fn text(
     let v = Payload::from_env(env, raw, b).value_ref();
     v.with_binary_bytes_bounded(b.limits.binary_bytes.min(b.remaining_bytes()), |bytes| {
         b.bytes(bytes.len())?;
-        std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| ViewError::InvalidField)
+        let text = std::str::from_utf8(bytes).map_err(|_| ViewError::InvalidField)?;
+        let mut out = String::new();
+        out.try_reserve(text.len())
+            .map_err(|_| ViewError::AllocationRefused)?;
+        out.push_str(text);
+        Ok(out)
     })?
     .ok_or(ViewError::InvalidField)?
 }
@@ -497,7 +500,10 @@ fn encode_value<S: TermSink>(sink: &mut S, v: Value) -> Result<RawWord, EncodeEr
                 }
                 sink.write_tuple(&words[..len])
             } else {
-                let mut words = Vec::with_capacity(values.len());
+                let mut words = Vec::new();
+                words
+                    .try_reserve(values.len())
+                    .map_err(|_| EncodeError::SystemLimit)?;
                 for val in values {
                     words.push(encode_value(sink, val)?);
                 }
@@ -527,7 +533,10 @@ fn encode_fields<S: TermSink>(sink: &mut S, fields: Fields) -> Result<RawWord, E
         }
         sink.write_map_pairs(&pairs[..len])
     } else {
-        let mut pairs = Vec::with_capacity(fields.len());
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve(fields.len())
+            .map_err(|_| EncodeError::SystemLimit)?;
         for (key, v) in fields {
             let kw = intern_static_key(sink, key)?;
             let vw = encode_value(sink, v)?;

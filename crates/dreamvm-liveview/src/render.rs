@@ -231,13 +231,15 @@ impl Dynamic {
         Self(DynamicValue::Text(value))
     }
     pub(crate) fn inline_ascii(bytes: &[u8]) -> Self {
+        // Internal invariant: callers only pass fixed spellings or bounded
+        // integer/float text, so an oversized slice is a bug and fails loudly
+        // (the slice index panics) instead of silently truncating output.
         debug_assert!(bytes.len() <= 23);
         let mut buf = [0u8; 23];
-        let len = bytes.len().min(23);
-        buf[..len].copy_from_slice(&bytes[..len]);
+        buf[..bytes.len()].copy_from_slice(bytes);
         Self(DynamicValue::InlineAscii {
             buf,
-            len: len as u8,
+            len: bytes.len() as u8,
         })
     }
     pub(crate) fn empty() -> Self {

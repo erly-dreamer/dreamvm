@@ -193,6 +193,19 @@ Additional rules:
   clears prior assigns cleanly. Untrusted input keys are never interned as
   atoms.
 
+## Native term decode diagnostics
+
+The native codecs behind `Decode` (`RowKey`, `KeyedRows<A>`, and the text
+wrappers `InternalRoute`, `SvgNumber`, `ViewBox`, `Translate`) report malformed
+BEAM terms as `dreamvm::codec::DecodeError` and never return partial values.
+Text wrappers name themselves on failure: `WrongType` with `expected` set to
+`"validated internal route"`, `"validated SVG number"`, `"validated SVG
+viewBox"`, or `"validated SVG translate"`, and `actual` of `"invalid text"` (or
+`"oversized binary"` for a route past its 65,536-byte cap). `RowKey` keeps the
+integer decoder's diagnostics: an integer past `i64` reports
+`OutOfRange { target: "i64" }`, non-UTF-8 key bytes report `InvalidUtf8`, and
+any other shape reports a generic `WrongType`.
+
 ## Host service protocol and callback contracts
 
 Views that need bounded admission or published snapshots from a VM-local Rust
@@ -200,8 +213,9 @@ service implement `HostProtocol` (otherwise use `NoHost`):
 
 - **`HostService` and `SERVICES`:** `HostProtocol::SERVICES` declares at most
   **8** compile-time `HostService::new(name, timeout)` capabilities. Each
-  `name` is a static registered process name resolved inside the executing VM;
-  each `timeout` must be a positive whole-millisecond duration in
+  `name` is a static registered process name that the adapter resolves through
+  `GenServer.call` inside the executing VM (dispatch validates the declaration
+  only); each `timeout` must be a positive whole-millisecond duration in
   `1..=u32::MAX` (matching OTP `gen_server:call` bounds).
   `HostProtocol::service_index(&Request) -> usize` is a pure selector; client
   or session data cannot supply a dynamic service address.

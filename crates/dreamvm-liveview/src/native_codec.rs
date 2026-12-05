@@ -89,16 +89,22 @@ impl<'a> Decode<'a> for RowKey {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, DecodeError> {
-        if let Ok(v) = i64::decode_beam(dec, word) {
-            return Ok(Self::Integer(v));
+        match i64::decode_beam(dec, word) {
+            Ok(v) => return Ok(Self::Integer(v)),
+            // Only a shape mismatch may fall back to the text key decoder;
+            // `OutOfRange` from the integer path is already the most precise
+            // diagnostic for this word.
+            Err(DecodeError::WrongType { .. }) => {}
+            Err(e) => return Err(e),
         }
-        if let Ok(v) = String::decode_beam(dec, word) {
-            return Ok(Self::Text(v));
+        match String::decode_beam(dec, word) {
+            Ok(v) => Ok(Self::Text(v)),
+            Err(DecodeError::InvalidUtf8) => Err(DecodeError::InvalidUtf8),
+            Err(_) => Err(DecodeError::WrongType {
+                expected: "integer or UTF-8 key",
+                actual: "other value",
+            }),
         }
-        Err(DecodeError::WrongType {
-            expected: "integer or UTF-8 key",
-            actual: "other value",
-        })
     }
 }
 
@@ -106,6 +112,7 @@ fn decode_str<'a, 'turn, R>(
     dec: &TurnDecoder<'a, 'turn>,
     word: BrandWord<'turn>,
     max_bytes: Option<usize>,
+    expected: &'static str,
     parse: impl FnOnce(&str) -> Result<R, crate::ViewError>,
 ) -> Result<R, DecodeError> {
     let raw = word.raw().0;
@@ -157,7 +164,7 @@ fn decode_str<'a, 'turn, R>(
         && visible_len > limit
     {
         return Err(DecodeError::WrongType {
-            expected: "validated internal route",
+            expected,
             actual: "oversized binary",
         });
     }
@@ -167,82 +174,71 @@ fn decode_str<'a, 'turn, R>(
     })?;
     let text = core::str::from_utf8(view.as_slice()).map_err(|_| DecodeError::InvalidUtf8)?;
     parse(text).map_err(|_| DecodeError::WrongType {
-        expected: "validated geometry or internal route",
+        expected,
         actual: "invalid text",
     })
 }
 
 macro_rules! text_codec {
-    ($ty:ty, $max:expr, $parse:expr) => {
-        impl Encode for $ty {
-            fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
-                self.to_string().encode_beam(sink)
-            }
-        }
-
+    ($ty:ty, $max:expr, $parse:expr, $expected:expr) => {
         impl<'a> Decode<'a> for $ty {
             fn decode_beam<'turn>(
                 dec: &TurnDecoder<'a, 'turn>,
                 word: BrandWord<'turn>,
             ) -> Result<Self, DecodeError> {
-                decode_str(dec, word, $max, $parse)
+                decode_str(dec, word, $max, $expected, $parse)
             }
         }
     };
 }
 
+impl Encode for InternalRoute {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.as_str().encode_beam(sink)
+    }
+}
+
+impl Encode for SvgNumber {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.to_string().encode_beam(sink)
+    }
+}
+
+impl Encode for ViewBox {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.to_string().encode_beam(sink)
+    }
+}
+
+impl Encode for Translate {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {
+        self.to_string().encode_beam(sink)
+    }
+}
+
 text_codec!(
     InternalRoute,
     Some(crate::html::MAX_ROUTE_BYTES),
-    |s: &str| { InternalRoute::parse(s) }
+    |s: &str| InternalRoute::parse(s),
+    "validated internal route"
 );
-text_codec!(SvgNumber, None, |s: &str| SvgNumber::new(
-    s.parse().map_err(|_| crate::ViewError::InvalidField)?
-));
-// Compound geometry stays an ordinary canonical binary in both codec families.
-text_codec!(ViewBox, None, |s: &str| {
-    let mut parts = s.split_ascii_whitespace();
-    let mut next = || {
-        SvgNumber::new(
-            parts
-                .next()
-                .ok_or(crate::ViewError::InvalidField)?
-                .parse()
-                .map_err(|_| crate::ViewError::InvalidField)?,
-        )
-    };
-    let result = ViewBox {
-        x: next()?,
-        y: next()?,
-        width: next()?,
-        height: next()?,
-    };
-    if parts.next().is_some() {
-        return Err(crate::ViewError::InvalidField);
-    }
-    Ok(result)
-});
-text_codec!(Translate, None, |s: &str| {
-    let s = s
-        .strip_prefix("translate(")
-        .and_then(|s| s.strip_suffix(')'))
-        .ok_or(crate::ViewError::InvalidField)?;
-    let mut parts = s.split_ascii_whitespace();
-    let mut next = || {
-        SvgNumber::new(
-            parts
-                .next()
-                .ok_or(crate::ViewError::InvalidField)?
-                .parse()
-                .map_err(|_| crate::ViewError::InvalidField)?,
-        )
-    };
-    let result = Translate {
-        x: next()?,
-        y: next()?,
-    };
-    if parts.next().is_some() {
-        return Err(crate::ViewError::InvalidField);
-    }
-    Ok(result)
-});
+text_codec!(
+    SvgNumber,
+    None,
+    |s: &str| SvgNumber::new(s.parse().map_err(|_| crate::ViewError::InvalidField)?),
+    "validated SVG number"
+);
+// Compound geometry stays an ordinary canonical binary in both codec families;
+// `parse_str` keeps the two grammars aligned.
+text_codec!(
+    ViewBox,
+    None,
+    |s: &str| crate::html::ViewBox::parse_str(s),
+    "validated SVG viewBox"
+);
+text_codec!(
+    Translate,
+    None,
+    |s: &str| crate::html::Translate::parse_str(s),
+    "validated SVG translate"
+);

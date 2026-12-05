@@ -273,9 +273,13 @@ impl Display for Translate {
     }
 }
 
-impl Field for ViewBox {
-    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
-        let text = String::read(v, b)?;
+impl ViewBox {
+    /// Parse the canonical whitespace-separated `x y width height` form shared
+    /// by the Field and native codec families.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for missing, unparsable or extra numbers.
+    pub(crate) fn parse_str(text: &str) -> Result<Self, ViewError> {
         let mut parts = text.split_ascii_whitespace();
         let mut next = || {
             SvgNumber::new(
@@ -297,14 +301,24 @@ impl Field for ViewBox {
         }
         Ok(result)
     }
+}
+
+impl Field for ViewBox {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        Self::parse_str(&String::read(v, b)?)
+    }
     fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
         self.to_string().write(b)
     }
 }
 
-impl Field for Translate {
-    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
-        let text = String::read(v, b)?;
+impl Translate {
+    /// Parse the canonical `translate(x y)` form shared by the Field and
+    /// native codec families.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidField`] for a missing wrapper, unparsable or extra numbers.
+    pub(crate) fn parse_str(text: &str) -> Result<Self, ViewError> {
         let inner = text
             .strip_prefix("translate(")
             .and_then(|s| s.strip_suffix(')'))
@@ -328,6 +342,12 @@ impl Field for Translate {
             return Err(ViewError::InvalidField);
         }
         Ok(Self { x, y })
+    }
+}
+
+impl Field for Translate {
+    fn read(v: MapValueRef<'_>, b: &ProjectionBudget) -> Result<Self, ViewError> {
+        Self::parse_str(&String::read(v, b)?)
     }
     fn write(&self, b: &ProjectionBudget) -> Result<Value, ViewError> {
         self.to_string().write(b)

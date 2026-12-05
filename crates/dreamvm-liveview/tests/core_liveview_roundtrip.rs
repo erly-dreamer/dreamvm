@@ -1645,12 +1645,105 @@ fn native_codecs_enforce_row_and_route_limits_before_materialization() {
     let scratch = TurnByteScratch::new();
     let dec = TurnDecoder::new(&read, &atoms, &scratch);
     let route_err = InternalRoute::decode_beam(&dec, read.brand(bin_raw)).unwrap_err();
-    assert!(
-        matches!(route_err, DecodeError::WrongType { .. }),
-        "oversized route binary must fail size check before UTF-8 decode, got {route_err:?}"
+    assert_eq!(
+        route_err,
+        DecodeError::WrongType {
+            expected: "validated internal route",
+            actual: "oversized binary",
+        },
+        "oversized route binary must fail size check before UTF-8 decode"
     );
 
-    // 3. SVG ViewBox keeps its uncapped geometry contract even past 65,536 whitespace bytes.
+    // 3. Each text wrapper reports its own validation diagnostic, not a shared one.
+    let bogus_raw = owner
+        .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, b"bogus"))
+        .unwrap()
+        .0;
+    let read = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let scratch = TurnByteScratch::new();
+    let dec = TurnDecoder::new(&read, &atoms, &scratch);
+    let bogus_checks = [
+        (
+            "validated internal route",
+            InternalRoute::decode_beam(&dec, read.brand(bogus_raw)).unwrap_err(),
+        ),
+        (
+            "validated SVG number",
+            SvgNumber::decode_beam(&dec, read.brand(bogus_raw)).unwrap_err(),
+        ),
+        (
+            "validated SVG viewBox",
+            dreamvm_liveview::ViewBox::decode_beam(&dec, read.brand(bogus_raw)).unwrap_err(),
+        ),
+        (
+            "validated SVG translate",
+            Translate::decode_beam(&dec, read.brand(bogus_raw)).unwrap_err(),
+        ),
+    ];
+    for (expected, err) in bogus_checks {
+        assert_eq!(
+            err,
+            DecodeError::WrongType {
+                expected,
+                actual: "invalid text",
+            },
+            "{expected} must name itself when text fails validation"
+        );
+    }
+
+    // 4. RowKey keeps the integer decoder's precise diagnostics: a bignum past
+    //    i64 reports `OutOfRange`, and non-UTF-8 key bytes report `InvalidUtf8`.
+    let huge_raw = owner
+        .with_bif_ctx(|ctx| {
+            let mut sink = BifCtxSink::new(ctx, &atoms);
+            sink.write_u64(u64::MAX).unwrap()
+        })
+        .unwrap()
+        .0;
+    let read = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let scratch = TurnByteScratch::new();
+    let dec = TurnDecoder::new(&read, &atoms, &scratch);
+    let row_int_err = RowKey::decode_beam(&dec, read.brand(huge_raw)).unwrap_err();
+    assert_eq!(
+        row_int_err,
+        DecodeError::OutOfRange { target: "i64" },
+        "u64::MAX must keep the integer decoder's range diagnostic"
+    );
+    let non_utf8_raw = owner
+        .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, &[0xFF]))
+        .unwrap()
+        .0;
+    let read = TurnRead::new(
+        [
+            &owner.young[..owner.young_top],
+            &owner.old[..owner.old_top],
+            &owner.lit,
+            &[],
+        ],
+        &owner.bins,
+    );
+    let scratch = TurnByteScratch::new();
+    let dec = TurnDecoder::new(&read, &atoms, &scratch);
+    let row_bin_err = RowKey::decode_beam(&dec, read.brand(non_utf8_raw)).unwrap_err();
+    assert_eq!(row_bin_err, DecodeError::InvalidUtf8);
+
+    // 5. SVG ViewBox keeps its uncapped geometry contract even past 65,536 whitespace bytes.
     let padded_vbox = format!("0{}0 1 1", " ".repeat(65_537));
     let vbox_raw = owner
         .with_bif_ctx(|ctx| alloc_binary_raw(&mut ctx.heap, padded_vbox.as_bytes()))

@@ -14,7 +14,9 @@ use dreamvm::prelude::Pid;
 pub enum EventOutcome {
     /// No client reply.
     NoReply,
-    /// String-keyed bounded scalar/record payload pairs.
+    /// String-keyed bounded payload pairs. Each value may be a scalar, record,
+    /// tuple, or bounded list, and only event callbacks (and their host
+    /// resumes) may set this outcome.
     Reply(Vec<(String, Value)>),
 }
 
@@ -55,6 +57,9 @@ fn collect_pairs(
 
 impl ViewEffects {
     /// Queue an event with admission before allocating its collected payload.
+    ///
+    /// A later duplicate payload key overwrites an earlier one when the
+    /// companion adapter builds the client map.
     ///
     /// # Errors
     /// Returns a typed size/work limit or [`ViewError::AllocationRefused`] before collecting excess payload data.
@@ -124,7 +129,10 @@ impl<A> ViewReady<A> {
         }
     }
 
-    /// Add an explicit event acknowledgement with eager budget admission.
+    /// Set the event acknowledgement with eager budget admission, replacing
+    /// any earlier acknowledgement from this builder. When the companion
+    /// adapter builds the client map, a later duplicate key overwrites an
+    /// earlier one.
     ///
     /// # Errors
     /// Returns a typed size/work limit, [`ViewError::InvalidField`], or [`ViewError::AllocationRefused`]
@@ -205,7 +213,9 @@ impl<V: LiveView> ViewAction<V> {
 /// One compiled service capability in the executing VM.
 #[derive(Clone, Copy, Debug)]
 pub struct HostService {
-    /// Static registered name; never derived from client/session text.
+    /// Static service name selected at compile time. Dispatch validates the
+    /// declaration and emits the descriptor; the adapter then resolves the
+    /// name through `GenServer.call` to the process registered under it.
     pub name: &'static str,
     /// Whole-millisecond admission/snapshot deadline in `1..=u32::MAX`, matching OTP.
     pub timeout: Duration,
@@ -223,9 +233,13 @@ impl HostService {
 pub trait HostProtocol: Send + Sync + 'static {
     /// Native service request; its wire shape must match the bounded Field codec.
     type Request: Field + for<'a> Decode<'a> + dreamvm::messaging::Request<Reply = Self::Reply>;
-    /// Native service reply; projection happens before arbitrary decoding.
+    /// Native service reply. Linked LiveView resume projects it through the
+    /// bounded `Field` codec before arbitrary decoding; a native SDK caller
+    /// awaiting a `HostEnvelope<Q>` call receives it through the ordinary
+    /// native decoder.
     type Reply: Field + Encode + for<'a> Decode<'a>;
-    /// Finite serializable continuation enum, never a retained Rust closure.
+    /// Finite serializable continuation value (typically an enum), never a
+    /// retained Rust closure. Only the bounded `Field` contract is required.
     type Continuation: Field;
     /// At most eight compiled capabilities; NoHost uses the empty list.
     const SERVICES: &'static [HostService];
@@ -296,7 +310,8 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-/// Service request envelope manufactured by the BEAM companion, not browser data.
+/// Service request envelope as delivered by the shipped BEAM companion adapter.
+/// Decoding validates the envelope shape only; it cannot establish provenance.
 pub struct HostEnvelope<Q> {
     /// Original connected channel/static-render process address.
     pub subscriber: Pid,
