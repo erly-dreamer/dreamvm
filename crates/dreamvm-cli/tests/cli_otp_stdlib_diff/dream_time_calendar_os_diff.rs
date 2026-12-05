@@ -30,10 +30,14 @@
 //! - `erlang:timestamp/0`: `{MegaSec, Sec, MicroSec}` shape, ranges.
 //! - `erlang:monotonic_time/{0,1}`: non-decreasing, large integer unit, badarg.
 //! - `erlang:system_time/{0,1}`: plausible range, large integer unit, badarg.
-//! - `erlang:time_offset/{0,1}`: non-zero, unit scaling, large unit, badarg.
+//! - `erlang:time_offset/{0,1}`: integer value whose sign is
+//!   environment-dependent, unit scaling, large unit, badarg.
 //! - `erlang:convert_time_unit/3`: exact OTP-pinned values for all flavours
 //!   (positives, negatives, floor-vs-truncate, deprecated aliases,
-//!   custom-Hz, identity, bignum result).
+//!   custom-Hz, identity, bignum result); the runtime-calibrated `native`
+//!   and `perf_counter` rows check each conversion against floor arithmetic
+//!   over that runtime's own `erts_internal:time_unit/0` /
+//!   `perf_counter_unit/0` calibration.
 //! - `erlang:unique_integer/{0,1}`: uniqueness, positivity, strict monotonicity.
 //! - `erlang:date/0`, `time/0`, `localtime/0`, `universaltime/0`: shape only.
 //! - `erlang:universaltime_to_posixtime/1`: epoch, known UTC second, bad month.
@@ -380,11 +384,12 @@ erlang_time_shapes() ->
     p("erl_sysT_big_hz",          norm_int(erlang:system_time(BigHz))),
     p("erl_sysT_bad_unit",        try erlang:system_time(unknown_unit) catch error:badarg -> badarg end),
 
-    %% erlang:time_offset/0,1 -- must be a large positive value
+    %% erlang:time_offset/0,1: an integer whose sign depends on the host's
+    %% time-correction state, which is the same for both runtimes here.
     TO0 = erlang:time_offset(),
-    p("erl_offset_pos_int",       norm_pos_int(TO0)),
-    p("erl_offset_ns_pos_int",    norm_pos_int(erlang:time_offset(nanosecond))),
-    p("erl_offset_sec_pos_int",   norm_pos_int(erlang:time_offset(second))),
+    p("erl_offset_int",           norm_int(TO0)),
+    p("erl_offset_ns_int",        norm_int(erlang:time_offset(nanosecond))),
+    p("erl_offset_sec_int",       norm_int(erlang:time_offset(second))),
     p("erl_offset_big_hz",        norm_int(erlang:time_offset(BigHz))),
     p("erl_offset_bad_unit",      try erlang:time_offset(-1) catch error:badarg -> badarg end).
 
@@ -397,8 +402,16 @@ erlang_convert_time_unit() ->
     p("ctu_neg1500_ms_sec",       erlang:convert_time_unit(-1500, millisecond, second)),
     p("ctu_neg1_sec_ns",          erlang:convert_time_unit(-1, second, nanosecond)),
     p("ctu_999_us_ms",            erlang:convert_time_unit(999, microsecond, millisecond)),
-    p("ctu_1_sec_native",         erlang:convert_time_unit(1, second, native)),
-    p("ctu_1e9_native_sec",       erlang:convert_time_unit(1000000000, native, second)),
+    %% `native` and `perf_counter` are calibrated per runtime: OTP pins that
+    %% they are positive and constant within a run. Each cross-unit row
+    %% therefore checks the conversion against floor arithmetic over this
+    %% runtime's own `erts_internal` calibration (Hz_second = 1, Hz_ns = 1e9)
+    %% instead of a shape tag or a hard-coded value.
+    NativeHz = erts_internal:time_unit(),
+    PerfHz = erts_internal:perf_counter_unit(),
+    p("ctu_identity_native",      erlang:convert_time_unit(12345, native, native)),
+    p("ctu_1_sec_native",         norm_bool(erlang:convert_time_unit(1, second, native) =:= NativeHz)),
+    p("ctu_1e9_native_sec",       norm_bool(erlang:convert_time_unit(1000000000, native, second) =:= (1000000000 div NativeHz))),
     p("ctu_0_sec_ns",             erlang:convert_time_unit(0, second, nanosecond)),
     %% Floor boundary at -1e9 ns / second
     p("ctu_neg1e9_ns_sec",        erlang:convert_time_unit(-1000000000, nanosecond, second)),
@@ -411,10 +424,13 @@ erlang_convert_time_unit() ->
     p("ctu_7_2hz_1hz",            erlang:convert_time_unit(7, 2, 1)),
     p("ctu_neg7_2hz_1hz",         erlang:convert_time_unit(-7, 2, 1)),
     p("ctu_1000_1000hz_1hz",      erlang:convert_time_unit(1000, 1000, 1)),
+    %% Bignum input and result: fixed units, so the exact value is comparable.
+    p("ctu_bignum_ns_sec",        erlang:convert_time_unit(123456789012345678901234567890, nanosecond, second)),
     %% Identity
     p("ctu_identity_ms",          erlang:convert_time_unit(12345, millisecond, millisecond)),
-    %% perf_counter == native (1e9 Hz on 64-bit OTP)
-    p("ctu_1_perf_counter_ns",    erlang:convert_time_unit(1, perf_counter, nanosecond)).
+    %% perf_counter is calibrated per runtime like native
+    p("ctu_identity_perf_counter", erlang:convert_time_unit(12345, perf_counter, perf_counter)),
+    p("ctu_1_perf_counter_ns",    norm_bool(erlang:convert_time_unit(1, perf_counter, nanosecond) =:= (1000000000 div PerfHz))).
 
 %% -------------------------------------------------------------------------
 %% 4. erlang:unique_integer/0,1

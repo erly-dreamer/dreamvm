@@ -655,7 +655,8 @@ fn exit_status_precedes_bounded_trailing_line_units() {
 ///     return SEND_YIELD;
 /// ```
 ///
-/// `Port ! Msg` and `erlang:send/2,3` share `do_send`, so both are covered.
+/// The writer below uses the bang operator. `erlang:send/2,3` reach the same
+/// `do_send` port branch, and the companion resume test drives all three forms.
 ///
 /// The probe floods a port whose child never reads (`/bin/sleep`), so the
 /// child's stdin pipe fills, the port's output queue stays over its high
@@ -704,17 +705,17 @@ fn busy_port_suspends_a_bang_op_sender_like_otp() {
 /// and still evaluate to what OTP says a port send evaluates to.
 ///
 /// The companion to `busy_port_suspends_a_bang_op_sender_like_otp`: that one
-/// proves the writer stops, this one proves it starts again and loses nothing.
-/// The port's child DOES read (`cat > /dev/null`) and the high watermark is two
-/// bytes, so nearly every command in the flood suspends its sender and is then
-/// resumed by the drain. The flood must finish, and every send must yield the
-/// message for `Port ! Msg` and `erlang:send/2` and `ok` for `erlang:send/3` --
-/// the value has to survive a park that resolves off the scheduler thread.
+/// proves the writer stops; this one pins what a send evaluates to and that
+/// the flood completes. The port's child DOES read (`cat > /dev/null`) and the
+/// high watermark is two bytes, so nearly every command in the flood takes the
+/// busy path. Every send must yield the message for `Port ! Msg` and
+/// `erlang:send/2` and `ok` for `erlang:send/3`; the value has to survive a
+/// park that resolves off the scheduler thread.
 ///
-/// This is a ratchet rather than a discriminator: it passed before the suspend
-/// existed, because a sender that never parks trivially keeps its value. It is
-/// here so a later rewrite of the park cannot silently drop the command, wedge
-/// the writer, or hand back the trap's own `true` in place of the send's value.
+/// This is a ratchet rather than a discriminator: the sink discards payloads
+/// and the probe observes only completion and the send's return values, not
+/// the parking itself. It is here so a later rewrite of the park cannot wedge
+/// the writer or hand back the trap's own `true` in place of the send's value.
 #[test]
 fn a_resumed_busy_port_sender_keeps_its_value_like_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -763,7 +764,10 @@ fn a_resumed_busy_port_sender_keeps_its_value_like_otp() {
 /// `0` refused, `1` accepted, `(1 bsl 64) - 2` accepted, `(1 bsl 64) - 1`
 /// (the `disabled` sentinel spelled as an integer) refused, a negative
 /// refused, and a reversed pair silently clamped rather than refused -- plus
-/// the `disabled` atom as the control.
+/// the `disabled` atom as the control. The numeric edges assume a 64-bit
+/// host, which is the only word size DREAM and the pinned OTP run on here;
+/// `_LIM_MAX` is word-size dependent, so a 32-bit oracle would need the
+/// 32-bit endpoints.
 ///
 /// DREAM used to read only the small-integer arm, whose ceiling is `2^60 - 1`,
 /// so every watermark above that was refused as `badarg`.
@@ -905,6 +909,11 @@ fn unlink_and_exit_accept_a_port_like_otp() {
 /// The non-trapping arms pin the other side of the same signal: an owner that
 /// does not trap dies of the reason its own port carried (`killed` for a
 /// `kill`), and an owner that unlinked first survives.
+///
+/// The natural-exit child parks on its first stdin line, so the `eof_unlinked`
+/// arm observes `unlink/1` on a port that is still alive; releasing the line
+/// afterwards lets the port die with its exit deliverable only over links
+/// that are still in place.
 #[test]
 fn port_exit_reaches_only_a_live_link_like_otp() {
     let Some(otp_root) = support::otp_root() else {
@@ -919,16 +928,22 @@ fn port_exit_reaches_only_a_live_link_like_otp() {
          main(_) ->\n\
          \x20\x20\x20\x20process_flag(trap_exit, true),\n\
          \x20\x20\x20\x20E = eof_port(),\n\
+         \x20\x20\x20\x20erlang:port_command(E, <<\"release\\n\">>),\n\
          \x20\x20\x20\x20io:format(\"eof_linked=~p~n\", [drain(E)]),\n\
          \x20\x20\x20\x20U = eof_port(),\n\
          \x20\x20\x20\x20true = erlang:unlink(U),\n\
+         \x20\x20\x20\x20%% The child is still parked on stdin here, so the unlink\n\
+         \x20\x20\x20\x20%% lands on a live port; releasing the line lets it exit.\n\
+         \x20\x20\x20\x20erlang:port_command(U, <<\"release\\n\">>),\n\
          \x20\x20\x20\x20io:format(\"eof_unlinked=~p~n\", [drain(U)]),\n\
          \x20\x20\x20\x20io:format(\"untrapped_linked=~p~n\", [owner_fate(fun(P) -> erlang:exit(P, boom) end)]),\n\
          \x20\x20\x20\x20io:format(\"untrapped_kill=~p~n\", [owner_fate(fun(P) -> erlang:exit(P, kill) end)]),\n\
          \x20\x20\x20\x20io:format(\"untrapped_unlinked=~p~n\",\n\
          \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[owner_fate(fun(P) -> true = erlang:unlink(P), erlang:exit(P, boom) end)]),\n\
          \x20\x20\x20\x20halt(0).\n\
-         eof_port() -> open_port({spawn_executable, \"/bin/echo\"}, [binary, use_stdio]).\n\
+          eof_port() ->\n\
+          \x20\x20\x20\x20open_port({spawn_executable, \"/bin/sh\"},\n\
+          \x20\x20\x20\x20\x20\x20\x20\x20[binary, use_stdio, {args, [\"-c\", \"read _; exit 0\"]}]).\n\
          owner_fate(Act) ->\n\
          \x20\x20\x20\x20Parent = self(),\n\
          \x20\x20\x20\x20{_, Ref} = spawn_monitor(fun() ->\n\
