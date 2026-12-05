@@ -121,15 +121,11 @@ fn arb_module_set() -> impl Strategy<Value = Vec<Atom>> {
 fn arb_op(modules: Vec<Atom>) -> impl Strategy<Value = Op> {
     let module_strat = proptest::sample::select(modules);
     (module_strat, arb_version()).prop_flat_map(|(module, version)| {
-        let m1 = module.clone();
         let m2 = module.clone();
         let m3 = module.clone();
         let m4 = module.clone();
         prop_oneof![
-            Just(Op::Load {
-                module: m1,
-                version
-            }),
+            Just(Op::Load { module, version }),
             Just(Op::Purge { module: m2 }),
             Just(Op::SoftPurge { module: m3 }),
             Just(Op::Delete { module: m4 }),
@@ -169,7 +165,11 @@ proptest! {
     ) {
         let module = module_foo();
         let snap = snap_from_pre_state(&module, current.clone(), old.clone(), holders.clone());
-        prop_assume!(snap.validate().is_ok());
+        prop_assert!(
+            snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            snap.validate()
+        );
 
         let (new_snap, outcome) = would_load(&snap, &module, new_version.clone());
 
@@ -266,7 +266,11 @@ proptest! {
     ) {
         let module = module_foo();
         let snap = snap_from_pre_state(&module, current.clone(), old.clone(), holders.clone());
-        prop_assume!(snap.validate().is_ok());
+        prop_assert!(
+            snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            snap.validate()
+        );
 
         let (new_snap, outcome) = would_purge(&snap, &module);
 
@@ -314,7 +318,11 @@ proptest! {
     ) {
         let module = module_foo();
         let snap = snap_from_pre_state(&module, current.clone(), old.clone(), holders.clone());
-        prop_assume!(snap.validate().is_ok());
+        prop_assert!(
+            snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            snap.validate()
+        );
 
         let (new_snap, outcome) = would_soft_purge(&snap, &module);
 
@@ -367,7 +375,11 @@ proptest! {
     ) {
         let module = module_foo();
         let snap = snap_from_pre_state(&module, current.clone(), old.clone(), holders.clone());
-        prop_assume!(snap.validate().is_ok());
+        prop_assert!(
+            snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            snap.validate()
+        );
 
         let (new_snap, outcome) = would_delete(&snap, &module);
 
@@ -486,7 +498,11 @@ proptest! {
     ) {
         let module = module_foo();
         let snap = snap_from_pre_state(&module, current.clone(), old.clone(), holders.clone());
-        prop_assume!(snap.validate().is_ok());
+        prop_assert!(
+            snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            snap.validate()
+        );
 
         let expected_noop = if current.is_some() {
             PurgeOutcome::NoOld
@@ -541,7 +557,7 @@ proptest! {
         seed_foo in proptest::option::of(arb_pre_state()),
         seed_bar in proptest::option::of(arb_pre_state()),
         seed_baz in proptest::option::of(arb_pre_state()),
-        // Generate 1-4 (module, version) pairs from the fixed module set.
+        // Generate 1-3 (module, version) pairs from the fixed module set.
         module_versions in proptest::collection::vec(
             (proptest::sample::select(fixed_modules()), arb_version()),
             1..4usize,
@@ -561,7 +577,11 @@ proptest! {
             }
         }
         let snap = Snapshot { modules };
-        prop_assume!(snap.validate().is_ok());
+        prop_assert!(
+            snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            snap.validate()
+        );
 
         let ops: Vec<(Atom, ModuleVersion)> = module_versions;
         let mut seen = BTreeSet::new();
@@ -678,7 +698,11 @@ proptest! {
             old.clone(),
             holders.clone(),
         );
-        prop_assume!(initial_snap.validate().is_ok());
+        prop_assert!(
+            initial_snap.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            initial_snap.validate()
+        );
 
         let mut snap = initial_snap;
 
@@ -736,7 +760,11 @@ proptest! {
             old,
             holders,
         );
-        prop_assume!(initial.validate().is_ok());
+        prop_assert!(
+            initial.validate().is_ok(),
+            "generated pre-state must satisfy validate(), got {:?}",
+            initial.validate()
+        );
 
         let mut snap = initial;
         for op in &ops {
