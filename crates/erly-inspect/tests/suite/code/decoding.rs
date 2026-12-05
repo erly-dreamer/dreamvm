@@ -249,7 +249,8 @@ fn which_custom_origin_atom_is_preserved_as_label() {
     );
 }
 
-/// Non-atom / non-list term is `UnexpectedReply`.
+/// Non-atom / non-list term is `UnexpectedReply` naming the call and the
+/// offending term.
 #[test]
 fn which_integer_is_unexpected_reply() {
     let result = parse_which_reply(Term::SmallInteger(42));
@@ -258,20 +259,26 @@ fn which_integer_is_unexpected_reply() {
             result,
             Err(CodeError::UnexpectedReply {
                 call: "code:which",
-                ..
+                got: TermDescription::Integer(42),
             })
         ),
         "{result:?}"
     );
 }
 
-/// Tuple is `UnexpectedReply`.
+/// Tuple is `UnexpectedReply` naming the call and the offending arity.
 #[test]
 fn which_tuple_is_unexpected_reply() {
     let t = Term::Tuple(vec![atom_term("ok"), atom_term("bad")]);
     let result = parse_which_reply(t);
     assert!(
-        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        matches!(
+            result,
+            Err(CodeError::UnexpectedReply {
+                call: "code:which",
+                got: TermDescription::Tuple(2),
+            })
+        ),
         "{result:?}"
     );
 }
@@ -312,7 +319,8 @@ fn module_status_removed_decodes() {
     );
 }
 
-/// Unknown atom -> `UnknownAtomValue`.
+/// Unknown atom -> `UnknownAtomValue` carrying the rejected atom and the
+/// call label.
 #[test]
 fn module_status_unknown_atom_is_error() {
     let result = parse_module_status_reply(atom_term("weird_status"));
@@ -321,14 +329,15 @@ fn module_status_unknown_atom_is_error() {
             result,
             Err(CodeError::UnknownAtomValue {
                 what: "module_status",
-                ..
-            })
+                ref value,
+                call: "code:module_status",
+            }) if value.as_str() == "weird_status"
         ),
         "{result:?}"
     );
 }
 
-/// Non-atom -> `UnexpectedReply`.
+/// Non-atom -> `UnexpectedReply` naming the call and the offending term.
 #[test]
 fn module_status_non_atom_is_unexpected_reply() {
     let result = parse_module_status_reply(Term::SmallInteger(0));
@@ -337,7 +346,7 @@ fn module_status_non_atom_is_unexpected_reply() {
             result,
             Err(CodeError::UnexpectedReply {
                 call: "code:module_status",
-                ..
+                got: TermDescription::Integer(0),
             })
         ),
         "{result:?}"
@@ -367,7 +376,8 @@ fn module_status_list_happy_path_decodes_in_order() {
     );
 }
 
-/// All four status atoms decode correctly.
+/// All four status atoms decode correctly, preserving each entry's name,
+/// order, and the complete list extent.
 #[test]
 fn module_status_list_all_four_status_atoms_decode() {
     let reply = proper_list(vec![
@@ -377,10 +387,15 @@ fn module_status_list_all_four_status_atoms_decode() {
         tuple2(atom_term("d"), atom_term("removed")),
     ]);
     let result = parse_module_status_list_reply(reply, LIST_CALL).unwrap();
-    assert_eq!(result[0].1, ModuleStatus::NotLoaded);
-    assert_eq!(result[1].1, ModuleStatus::Loaded);
-    assert_eq!(result[2].1, ModuleStatus::Modified);
-    assert_eq!(result[3].1, ModuleStatus::Removed);
+    assert_eq!(
+        result,
+        vec![
+            (Atom::known("a"), ModuleStatus::NotLoaded),
+            (Atom::known("b"), ModuleStatus::Loaded),
+            (Atom::known("c"), ModuleStatus::Modified),
+            (Atom::known("d"), ModuleStatus::Removed),
+        ]
+    );
 }
 
 /// Empty list (caller passed an empty module slice) decodes to empty vec.
@@ -481,7 +496,7 @@ fn purge_false_returns_did_kill_false() {
     );
 }
 
-/// Integer -> `UnexpectedReply`.
+/// Integer -> `UnexpectedReply` naming the call and the offending term.
 #[test]
 fn purge_integer_is_unexpected_reply() {
     let result = parse_purge_reply(Term::SmallInteger(1));
@@ -490,7 +505,7 @@ fn purge_integer_is_unexpected_reply() {
             result,
             Err(CodeError::UnexpectedReply {
                 call: "code:purge",
-                ..
+                got: TermDescription::Integer(1),
             })
         ),
         "{result:?}"
@@ -525,7 +540,7 @@ fn soft_purge_false_is_blocked_by_process_not_error() {
     );
 }
 
-/// Integer -> `UnexpectedReply`.
+/// Integer -> `UnexpectedReply` naming the call and the offending term.
 #[test]
 fn soft_purge_integer_is_unexpected_reply() {
     let result = parse_soft_purge_reply(Term::SmallInteger(0));
@@ -534,7 +549,7 @@ fn soft_purge_integer_is_unexpected_reply() {
             result,
             Err(CodeError::UnexpectedReply {
                 call: "code:soft_purge",
-                ..
+                got: TermDescription::Integer(0),
             })
         ),
         "{result:?}"
@@ -542,7 +557,8 @@ fn soft_purge_integer_is_unexpected_reply() {
 }
 
 /// Unknown atom -> `UnexpectedReply` (not `UnknownAtomValue`; the only valid
-/// atoms for boolean BIF returns are `true` and `false`).
+/// atoms for boolean BIF returns are `true` and `false`), naming the call
+/// and the rejected atom.
 #[test]
 fn soft_purge_unknown_atom_is_unexpected_reply() {
     let result = parse_soft_purge_reply(atom_term("maybe"));
@@ -551,8 +567,8 @@ fn soft_purge_unknown_atom_is_unexpected_reply() {
             result,
             Err(CodeError::UnexpectedReply {
                 call: "code:soft_purge",
-                ..
-            })
+                got: TermDescription::Atom(ref value),
+            }) if value.as_str() == "maybe"
         ),
         "{result:?}"
     );
@@ -1251,7 +1267,13 @@ fn delete_false_is_not_deleted() {
 fn delete_unexpected_term_is_error() {
     let result = parse_delete_reply(Term::SmallInteger(1));
     assert!(
-        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        matches!(
+            result,
+            Err(CodeError::UnexpectedReply {
+                call: "code:delete",
+                got: TermDescription::Integer(1),
+            })
+        ),
         "{result:?}"
     );
 }

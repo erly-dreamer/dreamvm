@@ -116,7 +116,7 @@ fn load_oracle() -> Vec<Entry> {
 }
 
 fn decode_reply(entry: &Entry) -> Term {
-    let bytes = hex_decode(&entry.reply_hex);
+    let bytes = hex_decode(&entry.description, &entry.reply_hex);
     decode_with_prefix(&bytes).expect("captured reply decodes via erly-etf")
 }
 

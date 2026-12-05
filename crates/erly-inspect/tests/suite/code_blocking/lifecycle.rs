@@ -6,7 +6,9 @@ use dreamvm_test_support::otp_harness::mock::{
 };
 use erly_dist::DistMessage;
 use erly_etf::Term;
-use erly_inspect::code::blocking::{CodeClient, CodeClientError};
+use erly_inspect::code::blocking::{
+    CodeClient, CodeClientError, ModuleStatus, PurgeResult, SoftPurgeResult,
+};
 use erly_inspect::code::{ModuleEntry, ModuleSource};
 
 fn make_module() -> erly_symbols::Atom {
@@ -47,10 +49,16 @@ fn build_live_with_replies(
     (live, sent)
 }
 
-/// Extract the call target `(M, F)` from a RegSend envelope.
-fn extract_call_target(msg: &DistMessage) -> (String, String) {
+/// Extract the call target `(M, F)` and raw args from a RegSend envelope,
+/// asserting the complete `{'$gen_call', From, {call, M, F, Args, Gleader}}`
+/// request framing: both tuple tags, the `rex` target, and the group-leader
+/// slot (unset override means the synthesised originator pid itself).
+fn extract_call_target(msg: &DistMessage) -> (String, String, Term) {
     let DistMessage::RegSend {
-        to_name, message, ..
+        from,
+        to_name,
+        message,
+        ..
     } = msg
     else {
         panic!("expected RegSend, got {msg:?}");
@@ -60,17 +68,36 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
         panic!("expected envelope tuple");
     };
     assert_eq!(envelope.len(), 3);
+    assert!(
+        matches!(&envelope[0], Term::Atom(a) if a.as_str() == "$gen_call"),
+        "envelope tag must be $gen_call, got {:?}",
+        envelope[0]
+    );
     let Term::Tuple(request) = &envelope[2] else {
         panic!("request is a tuple");
     };
-    assert!(request.len() >= 3);
+    assert_eq!(request.len(), 5, "expected {{call, M, F, Args, Gleader}}");
+    assert!(
+        matches!(&request[0], Term::Atom(a) if a.as_str() == "call"),
+        "request tag must be `call`, got {:?}",
+        request[0]
+    );
+    assert_eq!(
+        &request[4],
+        &Term::Pid(from.clone()),
+        "group leader slot must carry the synthesised originator pid"
+    );
     let Term::Atom(m) = &request[1] else {
         panic!("M is atom");
     };
     let Term::Atom(f) = &request[2] else {
         panic!("F is atom");
     };
-    (m.as_str().to_string(), f.as_str().to_string())
+    (
+        m.as_str().to_string(),
+        f.as_str().to_string(),
+        request[3].clone(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -78,7 +105,8 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 // ---------------------------------------------------------------------------
 
 /// Five sequential calls record five envelopes in order with the correct
-/// (module, function) pair (reentrant-in-sequence invariant).
+/// (module, function) pair, the selected module-atom arguments, and the
+/// decoded reply values (reentrant-in-sequence invariant).
 #[test]
 fn sequential_calls_send_five_envelopes_in_order() {
     let m = make_module();
@@ -91,11 +119,27 @@ fn sequential_calls_send_five_envelopes_in_order() {
     ];
     let (mut live, sent) = build_live_with_replies(replies);
 
-    live.all_loaded().expect("all_loaded");
-    live.which(&m).expect("which");
-    live.module_status(&m).expect("module_status");
-    live.purge(&m).expect("purge");
-    live.soft_purge(&m).expect("soft_purge");
+    let modules = live.all_loaded().expect("all_loaded");
+    assert_eq!(
+        modules,
+        vec![ModuleEntry {
+            module: atom("kernel"),
+            source: ModuleSource::Preloaded,
+        }],
+        "all_loaded must decode its scripted reply exactly"
+    );
+    let which = live.which(&m).expect("which");
+    assert_eq!(which, Some(ModuleSource::Preloaded), "which reply value");
+    let status = live.module_status(&m).expect("module_status");
+    assert_eq!(status, ModuleStatus::Loaded, "module_status reply value");
+    let purge = live.purge(&m).expect("purge");
+    assert_eq!(purge, PurgeResult { did_kill: false }, "purge reply value");
+    let soft_purge = live.soft_purge(&m).expect("soft_purge");
+    assert_eq!(
+        soft_purge,
+        SoftPurgeResult::Purged,
+        "soft_purge reply value"
+    );
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -105,19 +149,30 @@ fn sequential_calls_send_five_envelopes_in_order() {
         messages.len()
     );
 
-    let expected_fns = [
-        "all_loaded",
-        "which",
-        "module_status",
-        "purge",
-        "soft_purge",
+    // Per envelope: the function name and the raw args. `all_loaded` takes
+    // no arguments; the four module calls each select `kernel`.
+    let module_arg = proper_list(vec![atom_term("kernel")]);
+    let expected: [(&str, Term); 5] = [
+        ("all_loaded", Term::Nil),
+        ("which", module_arg.clone()),
+        ("module_status", module_arg.clone()),
+        ("purge", module_arg.clone()),
+        ("soft_purge", module_arg),
     ];
-    for (i, expected_fn) in expected_fns.iter().enumerate() {
-        let (m_name, f_name) = extract_call_target(&messages[i]);
+    for (i, ((m_name, f_name, args), (expected_fn, expected_args))) in messages
+        .iter()
+        .map(extract_call_target)
+        .zip(expected.iter())
+        .enumerate()
+    {
         assert_eq!(m_name, "code", "envelope {i} module should be `code`");
         assert_eq!(
             f_name, *expected_fn,
             "envelope {i} function should be `{expected_fn}`"
+        );
+        assert_eq!(
+            &args, expected_args,
+            "envelope {i} ({expected_fn}) must select {expected_args:?}"
         );
     }
 }

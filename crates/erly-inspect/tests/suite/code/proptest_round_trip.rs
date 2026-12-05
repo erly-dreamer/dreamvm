@@ -1,6 +1,6 @@
-// Round-trip property tests for `erly-code` BIF codec.
+// Round-trip property tests for the `code` RPC codec in `erly-inspect`.
 //
-// The BIF codec pattern is asymmetric: encoders produce RPC *request*
+// The RPC codec pattern is asymmetric: encoders produce RPC *request*
 // envelopes; decoders consume RPC *replies*. Coverage falls into two shapes:
 //
 // Encoder structural assertions (request side):
@@ -20,9 +20,10 @@
 //   - `encode_soft_purge_call`         -- arbitrary module atom
 //   - `parse_module_status_list_reply` -- Vec<(Atom, ModuleStatus)> round-trip
 //   - `parse_get_path_reply`           -- Vec<String> charlist round-trip
+//                                        (ASCII and non-ASCII codepoints)
 //
 // Zero-argument encoders (all_loaded, module_status_all, get_path, get_mode)
-// are covered by the unit tests in `tests/encoding.rs`. Proptest adds no
+// are covered by the unit tests in `suite/code/encoding.rs`. Proptest adds no
 // value for zero-argument encoders.
 
 use erly_etf::Term;
@@ -43,7 +44,9 @@ fn atom_term(s: &str) -> Term {
 // Generators
 // ---------------------------------------------------------------------------
 
-/// Atom-safe module names: OTP module atoms are lower_snake_case.
+/// Generated module names: short lower_snake_case ASCII atoms. This is the
+/// subset this suite selects, well under OTP's atom-length cap and valid as
+/// a module atom, not the full space of atoms OTP accepts as module names.
 fn arb_module_atom() -> impl Strategy<Value = Atom> {
     proptest::string::string_regex("[a-z][a-z0-9_]{0,20}")
         .expect("valid regex")
@@ -62,9 +65,14 @@ fn arb_module_status() -> impl Strategy<Value = ModuleStatus> {
 
 /// ASCII-only path strings: OTP path charlists decode to valid Unicode paths.
 fn arb_path_string() -> impl Strategy<Value = String> {
-    proptest::string::string_regex("[a-zA-Z0-9/._-]{0,40}")
+    proptest::string::string_regex("[a-zA-Z0-9/._-]{0,40}").expect("valid regex")
+}
+
+/// Path strings carrying one non-ASCII scalar, so the round-trip also
+/// exercises the wider `Integer` codepoint branch of the charlist builder.
+fn arb_non_ascii_path_string() -> impl Strategy<Value = String> {
+    proptest::string::string_regex("[a-zA-Z0-9/._-]{0,20}[äåů][a-zA-Z0-9/._-]{0,20}")
         .expect("valid regex")
-        .prop_map(|s| s.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -94,11 +102,12 @@ fn build_module_status_list_term(pairs: &[(Atom, ModuleStatus)]) -> Term {
     }
 }
 
-/// Build a `get_path/0` reply: a list of charlists (list of codepoint u8s).
+/// Build a `get_path/0` reply: a list of charlists.
 ///
-/// OTP returns each path entry as a charlist (list of integer codepoints)
-/// over the distribution protocol. We encode ASCII paths using SmallInteger
-/// (u8) per codepoint -- the same encoding OTP uses for ASCII filenames.
+/// Each path entry is a charlist in the decoder's expected in-memory shape:
+/// byte-valued scalars as `SmallInteger`, wider scalars as `Integer`, the
+/// same shape the production `str_to_charlist` encoder emits before the ETF
+/// writer serializes it onto the wire.
 fn build_get_path_term(paths: &[String]) -> Term {
     if paths.is_empty() {
         return Term::Nil;
@@ -268,11 +277,28 @@ proptest! {
     /// `parse_get_path_reply` round-trip: arbitrary Vec<String> (ASCII paths)
     /// -> list of charlists -> parse -> strings recovered.
     ///
-    /// Exercises the charlist decoder path. OTP sends code paths as charlists
-    /// (list of codepoint integers) over dist; SmallInteger encodes ASCII.
+    /// Exercises the charlist decoder path on the SmallInteger codepoint
+    /// branch. OTP sends code paths as charlists (list of codepoint
+    /// integers) over dist.
     #[test]
     fn roundtrip_get_path(
         paths in prop::collection::vec(arb_path_string(), 0..=6)
+    ) {
+        let term = build_get_path_term(&paths);
+        let decoded = parse_get_path_reply(term)
+            .unwrap_or_else(|e| panic!("decode failed for paths {paths:?}: {e}"));
+        prop_assert_eq!(decoded.len(), paths.len());
+        for (got, expected) in decoded.iter().zip(paths.iter()) {
+            prop_assert_eq!(got, expected);
+        }
+    }
+
+    /// Same round-trip with one non-ASCII scalar per path, exercising the
+    /// wider `Integer` codepoint branch of both the charlist builder and
+    /// the decoder.
+    #[test]
+    fn roundtrip_get_path_non_ascii(
+        paths in prop::collection::vec(arb_non_ascii_path_string(), 1..=6)
     ) {
         let term = build_get_path_term(&paths);
         let decoded = parse_get_path_reply(term)

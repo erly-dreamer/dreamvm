@@ -51,7 +51,7 @@ struct Entry {
 }
 
 fn reply(entry: &Entry) -> Term {
-    decode_with_prefix(&hex_decode(&entry.reply_hex))
+    decode_with_prefix(&hex_decode(&entry.description, &entry.reply_hex))
         .unwrap_or_else(|error| panic!("{}: invalid ETF: {error}", entry.description))
 }
 

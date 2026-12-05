@@ -827,7 +827,9 @@ fn del_paths_encodes_mixed_names_and_directories() {
     ];
     let env = encode_del_paths_call(&values);
     let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 1, "del_paths/1 takes 1 arg (the name/dir list)");
     let values = extract_list_elements(&args[0]);
+    assert_eq!(values.len(), 2, "one entry per requested name or directory");
     assert!(matches!(&values[0], Term::Atom(name) if name.as_str() == "kernel"));
     assert_eq!(values[1], charlist("/tmp/custom"));
     assert_eq!(env.function.as_str(), "del_paths");
