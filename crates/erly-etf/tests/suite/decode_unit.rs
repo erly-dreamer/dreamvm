@@ -828,6 +828,54 @@ fn export_ext_negative_arity_is_rejected() {
 }
 
 #[test]
+fn export_ext_truncated_arity_read_reports_truncated() {
+    // A framing failure while reading the arity field surfaces as
+    // `Truncated`, not `InvalidExportArity`: only the value validation
+    // (outside `0..=255`) is an arity error, matching how the module and
+    // function fields propagate their reader errors.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang"));
+    v.extend_from_slice(&make_node_utf8_atom("abs"));
+    v.extend_from_slice(&[98]); // INTEGER_EXT tag, body missing
+    assert_eq!(decode_with_prefix(&with_prefix(v)), Err(DecodeError::Truncated));
+}
+
+#[test]
+fn export_ext_nil_arity_is_an_arity_error() {
+    // NIL_EXT decodes as a term at its own tag, but the arity slot
+    // requires an integer. Pinned OTP 29.1.2 rejects this vector with
+    // `badarg`, so the classification is the arity error, not
+    // `UnknownTag` for a tag the decoder knows.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang"));
+    v.extend_from_slice(&make_node_utf8_atom("abs"));
+    v.push(106); // NIL_EXT in the arity slot
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)),
+        Err(DecodeError::InvalidExportArity)
+    );
+}
+
+#[test]
+fn export_ext_arity_bignum_above_i32_is_an_arity_error() {
+    // OTP accepts bignum arities (this exact vector decodes on pinned
+    // OTP 29.1.2, displaying the low 32 bits), so rejecting it is part
+    // of erly's documented strict divergence on arity range; the value
+    // classifies as the arity error rather than the shared reader's
+    // storage-range error.
+    let mut v = vec![113]; // EXPORT_EXT
+    v.extend_from_slice(&make_node_utf8_atom("erlang"));
+    v.extend_from_slice(&make_node_utf8_atom("abs"));
+    // SMALL_BIG_EXT: n=5, sign=0, digits little-endian 0xFFFFFFFF0F,
+    // which is 68719476735 and beyond i32.
+    v.extend_from_slice(&[110, 5, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)),
+        Err(DecodeError::InvalidExportArity)
+    );
+}
+
+#[test]
 fn new_fun_ext_small_big_old_fields_accepted_when_in_range() {
     // NEW_FUN_EXT with old_index / old_uniq encoded as SMALL_BIG_EXT. Both
     // values fit i32; both must decode successfully (fidelity with OTP's

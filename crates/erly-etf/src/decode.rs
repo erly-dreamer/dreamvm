@@ -193,7 +193,7 @@ enum BuildFrame {
         module: Option<erly_symbols::Atom>,
         old_index: i32,
         old_uniq: i32,
-        pid: Pid,
+        pid: Option<Pid>,
         free_vars: Vec<Term>,
         remaining_free_vars: usize,
     },
@@ -283,9 +283,11 @@ impl<'a, 'b> Decoder<'a, 'b> {
         Ok(self.read_bytes(n)?.to_vec())
     }
 
-    /// Read the next tag byte and decode an atom; only accepts the four atom
-    /// tags (118, 119, 100, 115). Used for node atoms in identity terms and
-    /// module/function atoms in Export.
+    /// Read the next tag byte and decode an atom. Accepts the four literal
+    /// atom tags (118, 119, 100, 115) plus `ATOM_CACHE_REF`, which resolves
+    /// against the per-message atom table when one is installed. Used for
+    /// node atoms in identity terms, module/function atoms in Export, and
+    /// the module atom in NewFun.
     pub(crate) fn read_atom_term(&mut self) -> Result<erly_symbols::Atom, DecodeError> {
         let t = self.read_u8()?;
         self.decode_atom_for_tag(t)
@@ -298,10 +300,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
         };
         match t {
             tag::ATOM_CACHE_REF => {
-                // ATOM_CACHE_REF in an atom position inside a compound term
-                // (Pid node, Port node, Ref node, NewFun module/function).
-                // Check the table before reading the index byte so both
-                // positions take the same precedence (top-level in
+                // ATOM_CACHE_REF in an atom position inside a compound
+                // term, for example a Pid node or an Export module or
+                // function. Check the table before reading the index
+                // byte so both positions take the same precedence (top-level in
                 // decode_for_tag or nested here): without an attab the
                 // AtomCacheRef error fires before the index is consumed,
                 // and a tag byte with no index is AtomCacheRef rather than
@@ -848,7 +850,10 @@ impl<'a, 'b> Decoder<'a, 'b> {
     }
 
     pub(crate) fn read_new_port_ext_val(&mut self) -> Result<Port, DecodeError> {
-        // NEW_PORT_EXT: node + 4-byte id (only 28 bits significant) + 4-byte creation
+        // NEW_PORT_EXT: node + full 4-byte id + 4-byte creation. The id is
+        // read as a whole u32 and kept; OTP likewise reads all four bytes
+        // (external.c). Any 28-bit significance limit is a local-node
+        // port-id constraint, not a rule of this wire format.
         let node = self.read_atom_term()?;
         let id32 = self.read_u32()?;
         let creation = self.read_u32()?;
@@ -981,9 +986,17 @@ impl<'a, 'b> Decoder<'a, 'b> {
         // path, but it bounds NEW_FUN_EXT num_free in the sizing pass
         // (external.c), mirrored by decode_new_fun below; it never bounds
         // EXPORT_EXT arity.
-        let arity_i32 = self
-            .read_integer_term()
-            .map_err(|_| DecodeError::InvalidExportArity)?;
+        let arity_i32 = self.read_integer_term().map_err(|e| match e {
+            // The value classification follows OTP's validation: a value
+            // of a non-integer type (even a known tag, such as NIL_EXT)
+            // or beyond the shared reader's `i32` range is an arity
+            // error, while a failed read (truncated stream) and the
+            // digit-byte size cap keep their own causes.
+            DecodeError::UnknownTag(_) | DecodeError::IntegerOutOfRangeI32 => {
+                DecodeError::InvalidExportArity
+            }
+            other => other,
+        })?;
         if !(0..=255).contains(&arity_i32) {
             return Err(DecodeError::InvalidExportArity);
         }
@@ -1009,7 +1022,9 @@ impl<'a, 'b> Decoder<'a, 'b> {
             return Err(DecodeError::NewFunTooManyFreeVars { declared: num_free });
         }
         let module = self.read_atom_term()?;
-        // OldIndex and OldUniq are encoded as SMALL_INTEGER_EXT or INTEGER_EXT.
+        // OTP's encoder emits OldIndex / OldUniq as SMALL_INTEGER_EXT or
+        // INTEGER_EXT; the shared reader below (`read_integer_term`) accepts
+        // the wider fixnum-producing contract documented on it.
         let old_index = self.read_integer_term()?;
         let old_uniq = self.read_integer_term()?;
         // The creator is a PID term (new or legacy). Reading it through the
@@ -1040,7 +1055,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
                 module: Some(module),
                 old_index,
                 old_uniq,
-                pid,
+                pid: Some(pid),
                 free_vars: Vec::with_capacity(num_free as usize),
                 remaining_free_vars: num_free as usize,
             },
@@ -1240,7 +1255,7 @@ impl BuildFrame {
                         module: module.take().expect("a new-fun frame retains its module"),
                         old_index: *old_index,
                         old_uniq: *old_uniq,
-                        pid: pid.clone(),
+                        pid: pid.take().expect("a new-fun frame retains its creator"),
                         free_vars: core::mem::take(free_vars),
                     })))
                 } else {

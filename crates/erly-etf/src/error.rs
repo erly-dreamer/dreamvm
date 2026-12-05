@@ -104,11 +104,14 @@ pub enum DecodeError {
         /// The out-of-range first ID word.
         value: u32,
     },
-    /// An `EXPORT_EXT` arity field decoded to a non-integer term, a negative
-    /// integer, or an integer outside `0..=255`. OTP decodes arity via the
-    /// generic term decoder then validates `is_small(temp) && arity >= 0`
-    /// (external.c) without an upper bound; the 255 cap reflects erly's
-    /// `u8` storage for `Export::arity`, not OTP's decode path.
+    /// An `EXPORT_EXT` arity decoded to an integer outside `0..=255`, or
+    /// to a value of a non-integer type or beyond the shared integer
+    /// reader's `i32` range. OTP decodes arity via the generic term
+    /// decoder then validates `is_small(temp) && arity >= 0` (external.c)
+    /// without an upper bound; the 255 cap reflects erly's `u8` storage
+    /// for `Export::arity`, not OTP's decode path. A failed read of the
+    /// field (truncated stream, over-cap digit array) surfaces its own
+    /// error instead.
     InvalidExportArity,
     /// An integer-typed wire value (`SMALL_BIG_EXT` / `LARGE_BIG_EXT`) was a
     /// valid fixnum on OTP but its magnitude exceeded `i32`. Used by the
