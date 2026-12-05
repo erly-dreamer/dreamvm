@@ -2,7 +2,8 @@
 //!
 //! Each actor layout connects to live C BEAM nodes through
 //! the plaintext tokio adapter and exercises connection, fan-out, peer loss, and
-//! reconnect behavior. Tests self-skip when the pinned OTP toolchain is
+//! the scheduling of reconnect attempts (the lost peer stays down, so no
+//! reconnect succeeds). Tests self-skip when the pinned OTP toolchain is
 //! unavailable.
 
 use std::future::Future;
@@ -192,36 +193,41 @@ async fn assert_live_lifecycle(layout: PoolLayout, suffix: &str) {
                 .any(|event| is_reconnect_attempt_for(&peer2, event))
     })
     .await;
+    let down = reconnect_events
+        .iter()
+        .position(|event| is_peer_down_for(&peer2, event));
+    let attempt = reconnect_events
+        .iter()
+        .position(|event| is_reconnect_attempt_for(&peer2, event));
     assert!(
-        reconnect_events
-            .iter()
-            .any(|event| is_peer_down_for(&peer2, event)),
+        down.is_some(),
         "peer loss did not emit PeerDown: {reconnect_events:?}"
     );
     assert!(
-        reconnect_events
-            .iter()
-            .any(|event| is_reconnect_attempt_for(&peer2, event)),
+        attempt.is_some(),
         "peer loss did not schedule reconnect: {reconnect_events:?}"
+    );
+    assert!(
+        down < attempt,
+        "PeerDown must precede ReconnectAttempt: {reconnect_events:?}"
     );
 
     let survivor_fan_out = pool
         .fan_out(|_adapter, _rpc| Box::pin(async move {}), TIMEOUT)
         .await;
-    assert!(
-        survivor_fan_out
-            .successes
-            .iter()
-            .any(|(node, ())| node == &peer1),
-        "surviving peer should remain usable: {survivor_fan_out:?}"
+    let succeeded: Vec<&NodeName> = survivor_fan_out.successes.iter().map(|(n, ())| n).collect();
+    let skipped: Vec<&NodeName> = survivor_fan_out.skipped.iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        succeeded,
+        [&peer1],
+        "only the surviving peer runs: {survivor_fan_out:?}"
     );
-    assert!(
-        survivor_fan_out
-            .skipped
-            .iter()
-            .any(|(node, _)| node == &peer2),
-        "reconnecting peer should be skipped: {survivor_fan_out:?}"
+    assert_eq!(
+        skipped,
+        [&peer2],
+        "only the reconnecting peer is skipped: {survivor_fan_out:?}"
     );
+    assert!(survivor_fan_out.failures.is_empty(), "{survivor_fan_out:?}");
     assert!(matches!(
         pool.peers()
             .into_iter()
@@ -241,6 +247,8 @@ async fn task_per_peer_matches_live_otp_lifecycle() {
     assert_live_lifecycle(PoolLayout::TaskPerPeer, "task").await;
 }
 
+// With room for four peers per task, both peers share one task group;
+// this covers the multiplexed actor, not cross-group behavior.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiplexed_matches_live_otp_lifecycle() {
     assert_live_lifecycle(

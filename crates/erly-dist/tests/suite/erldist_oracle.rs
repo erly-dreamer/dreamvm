@@ -939,9 +939,3 @@ fn erldist_encoder_matches_otp_wire_bytes() {
         }
     }
 }
-
-// Suppress unused-import warning if the test never reaches the post_*
-// arm; DistEvent is used inside check_entry's residual decode block above.
-const _: fn() = || {
-    let _: Option<DistEvent> = None;
-};

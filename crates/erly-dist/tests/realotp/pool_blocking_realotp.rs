@@ -239,26 +239,30 @@ fn peer_down_and_reconnect_events() {
         evs.iter().any(|e| is_peer_down_for(&peer2, e))
             && evs.iter().any(|e| is_reconnect_attempt_for(&peer2, e))
     });
+    // One worker emits peer2's events in order: the loss is reported
+    // before the first reconnect attempt.
+    let down = post_events
+        .iter()
+        .position(|e| is_peer_down_for(&peer2, e))
+        .expect("expected PeerDown for peer2");
+    let attempt = post_events
+        .iter()
+        .position(|e| is_reconnect_attempt_for(&peer2, e))
+        .expect("expected ReconnectAttempt for peer2");
     assert!(
-        post_events.iter().any(|e| is_peer_down_for(&peer2, e)),
-        "expected PeerDown for peer2"
-    );
-    assert!(
-        post_events
-            .iter()
-            .any(|e| is_reconnect_attempt_for(&peer2, e)),
-        "expected ReconnectAttempt for peer2"
+        down < attempt,
+        "PeerDown must precede ReconnectAttempt for peer2: {post_events:?}"
     );
 
-    // peer1 remains Up; peer2 is Reconnecting.
+    // peer1 remains Up; peer2 is Reconnecting, so it is the only skip.
     let result: FanOutResult<(), FanOutError> = pool.fan_out(|_node, _adapter, _rpc| (), TIMEOUT);
+    let succeeded: Vec<&NodeName> = result.successes.iter().map(|(n, _)| n).collect();
+    let skipped: Vec<&NodeName> = result.skipped.iter().map(|(n, _)| n).collect();
+    assert_eq!(succeeded, [&peer1], "fan_out successes");
+    assert_eq!(skipped, [&peer2], "fan_out skipped: {:?}", result.skipped);
     assert!(
-        result.successes.iter().any(|(n, _)| n == &peer1),
-        "peer1 should succeed in fan_out"
-    );
-    assert!(
-        result.skipped.iter().any(|(n, _)| n == &peer2),
-        "peer2 should be skipped in fan_out: {:?}",
-        result.successes
+        result.failures.is_empty(),
+        "fan_out failures: {:?}",
+        result.failures
     );
 }

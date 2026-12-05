@@ -2,7 +2,7 @@
 //!
 //! Tests self-skip via availability checks when `epmd`/`erl` are absent.
 //! Run directly:
-//!   cargo test -p erly-dist --features blocking,tls --test suite
+//!   cargo test -p erly-dist --features blocking,tls --test realotp
 //!
 //! Requires `epmd` and `erl` on PATH (from the `mise.toml`-pinned OTP
 //! toolchain) and a test cert chain committed under
@@ -48,9 +48,9 @@ fn fixtures_dir() -> std::path::PathBuf {
 /// `rpc:call(erlang, node, [])` round trip against a real OTP node configured
 /// with `inet_tls_dist`.
 ///
-/// Verifies the full stack -- `erly-epmd-blocking` +
-/// The blocking TLS adapter plus the RPC state machine -- talking to real OTP 28.x
-/// over TLS.
+/// Verifies the full stack (blocking EPMD lookup, the blocking TLS adapter,
+/// and the RPC state machine) talking to the `mise.toml`-pinned OTP over
+/// TLS.
 #[test]
 fn connect_tls_and_rpc_call_returns_node_name() {
     let fixtures = fixtures_dir();
@@ -106,8 +106,10 @@ fn connect_tls_and_rpc_call_returns_node_name() {
     let epmd_port = fixture.epmd_port();
 
     // Build the client TLS config pointing at the committed cert fixtures.
-    // Override server_name_override to 127.0.0.1 because the test cert's
-    // SAN is an IP address, not a hostname matching the peer's FQDN.
+    // The peer's host is the numeric loopback address. Pin the expected
+    // server identity to `127.0.0.1` so verification matches the committed
+    // certificate's `IP Address:127.0.0.1` SAN entry (it also lists
+    // `DNS:localhost`).
     let mut tls_config = tls_config_mutual_auth_from_pem_files(
         &fixtures.join("ca.pem"),
         &fixtures.join("client.pem"),

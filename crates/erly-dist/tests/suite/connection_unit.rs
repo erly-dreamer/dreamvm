@@ -3563,6 +3563,63 @@ fn native_record_payload_rejected_without_dflag_native_records() {
     }
 }
 
+/// A native record found anywhere after leading leaves (in a tuple, list
+/// element, improper tail, map key or value, or one level deeper) still
+/// gates the send on the negotiated capability.
+#[test]
+fn native_record_after_leaf_prefix_rejected_without_dflag_native_records() {
+    use erly_dist::DFlag;
+    let record = || {
+        Term::native_record(NativeRecord {
+            module: Atom::known("foo"),
+            name: Atom::known("point"),
+            is_exported: false,
+            fields: vec![(Atom::known("x"), Term::SmallInteger(10))],
+        })
+    };
+    let leaf = || Term::Atom(Atom::known("leaf"));
+    let list = |elements: Vec<Term>, tail: Term| Term::List {
+        elements,
+        tail: Box::new(tail),
+    };
+    let cases = [
+        ("tuple", Term::Tuple(vec![leaf(), leaf(), record()])),
+        ("list element", list(vec![leaf(), record()], Term::Nil)),
+        ("list tail", list(vec![leaf(), leaf()], record())),
+        (
+            "map key",
+            Term::Map(vec![(leaf(), leaf()), (record(), leaf())]),
+        ),
+        (
+            "map value",
+            Term::Map(vec![(leaf(), leaf()), (leaf(), record())]),
+        ),
+        (
+            "nested",
+            Term::Tuple(vec![
+                leaf(),
+                Term::Tuple(vec![leaf()]),
+                Term::Tuple(vec![leaf(), list(vec![leaf(), record()], Term::Nil)]),
+            ]),
+        ),
+    ];
+    for (shape, message) in cases {
+        let mut conn = make_connection_without_flag(DFlag::NativeRecords);
+        let msg = DistMessage::SendSender {
+            from: make_pid("a@localhost", 1, 0, 1),
+            to: make_pid("b@localhost", 2, 0, 1),
+            message,
+            trace_token: None,
+        };
+        match conn.send(msg) {
+            Err(DistError::FeatureNotNegotiated {
+                flag: DFlag::NativeRecords,
+            }) => {}
+            other => panic!("{shape}: expected FeatureNotNegotiated(NativeRecords); got {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn deep_outbound_walkers_and_observer_fit_on_a_small_native_stack() {
     use std::sync::Arc;
@@ -4959,8 +5016,9 @@ mod traffic_observer {
 
     #[test]
     fn no_observation_without_an_observer() {
-        // The default connection has no observer; nothing is recorded, and a
-        // round trip still works. (Guards the zero-cost / opt-in default.)
+        // The default connection has no observer (observation is opt-in),
+        // and an unobserved round trip still works. This is a functional
+        // witness only; it does not measure cost.
         let mut conn = no_cache_connection();
         let frame = conn.send(link_msg()).expect("encode");
         let mut consumer = no_cache_connection();
@@ -5009,12 +5067,17 @@ mod traffic_observer {
         let mut conn = no_cache_connection();
         conn.set_traffic_observer(rec.clone());
         conn.send(link_msg()).expect("encode");
+        assert_eq!(
+            rec.outbound.lock().unwrap().len(),
+            1,
+            "the send before clearing is observed"
+        );
         conn.clear_traffic_observer();
         conn.send(link_msg()).expect("encode");
         assert_eq!(
             rec.outbound.lock().unwrap().len(),
             1,
-            "only the pre-clear send is observed"
+            "the send after clearing is not observed"
         );
     }
 
@@ -5146,10 +5209,10 @@ fn frag_cont_with_version_magic_emits_fragment_frame() {
 
 #[test]
 fn frag_frame_followed_by_normal_frame_both_decoded() {
-    // A fragment frame (not the last, so buffered) followed by a LINK message:
-    // the fragment is buffered (no event), the LINK is decoded normally.
-    // This test uses a non-fragments connection so the FRAG_HEADER emits
-    // FragmentFrame (skip) rather than going through reassembly.
+    // A FRAG_HEADER frame (not the last fragment) followed by a LINK message.
+    // The connection did not negotiate fragments, so the FRAG_HEADER is not
+    // buffered for reassembly: it surfaces as a `FragmentFrame` (skip)
+    // event, and the LINK after it is decoded normally.
     //
     // OTP canonical shape: [VERSION_MAGIC(131), 'E', seq_id(8), frag_id(8), ...]
     let mut frag_body = Vec::new();
@@ -5239,47 +5302,45 @@ fn large_message_fragmented_into_correct_frame_count() {
     let mut conn = make_connection_via_handshake();
     let bytes = conn.send(msg).expect("send succeeds");
 
-    // Parse the output as a sequence of length-prefixed frames and verify each.
-    let mut pos = 0;
-    let mut frag_count = 0usize;
-    let mut has_frag_header = false;
-    while pos + 4 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
+    // Parse the output as a sequence of length-prefixed frames and verify each
+    // against the producer contract: one FRAG_HEADER ('E') then FRAG_CONT ('F')
+    // frames sharing one sequence id, fragment ids counting down N..=1, and
+    // every fragment but the last carrying exactly FRAGMENT_SIZE payload bytes.
+    const FRAG_HDR_OVERHEAD: usize = 18; // magic + tag + seq_id(8) + frag_id(8)
+    let frames = split_frames(&bytes);
+    // The binary alone is 3 * FRAGMENT_SIZE bytes; the atom-cache header,
+    // control tuple, and term tags push the payload into a fourth chunk.
+    assert_eq!(frames.len(), 4, "expected exactly four fragments");
+    let n = frames.len() as u64;
+    let mut seq_ids = Vec::new();
+    for (idx, frame) in frames.iter().enumerate() {
+        let body = &frame[4..];
         assert!(
-            pos + 4 + len <= bytes.len(),
-            "frame at pos {pos} extends past end"
+            body.len() > FRAG_HDR_OVERHEAD,
+            "fragment {idx} must carry payload after its header"
         );
-        let body = &bytes[pos + 4..pos + 4 + len];
-        assert!(
-            body.len() >= 2,
-            "fragment frame body must have at least 2 bytes"
+        assert_eq!(
+            body[0], 131u8,
+            "fragment {idx} body[0] must be VERSION_MAGIC"
         );
-        assert_eq!(body[0], 131u8, "fragment body[0] must be VERSION_MAGIC");
-        match body[1] {
-            b'E' => {
-                has_frag_header = true;
-                frag_count += 1;
-            }
-            b'F' => {
-                frag_count += 1;
-            }
-            other => panic!("unexpected tag byte {other} in large-message output"),
+        let expected_tag = if idx == 0 { b'E' } else { b'F' };
+        assert_eq!(body[1], expected_tag, "fragment {idx} tag");
+        seq_ids.push(u64::from_be_bytes(body[2..10].try_into().unwrap()));
+        let frag_id = u64::from_be_bytes(body[10..18].try_into().unwrap());
+        assert_eq!(frag_id, n - idx as u64, "fragment {idx} frag_id");
+        let chunk = body.len() - FRAG_HDR_OVERHEAD;
+        if idx + 1 < frames.len() {
+            assert_eq!(chunk, FRAGMENT_SIZE, "fragment {idx} payload size");
+        } else {
+            assert!(
+                (1..=FRAGMENT_SIZE).contains(&chunk),
+                "last fragment payload size {chunk}"
+            );
         }
-        pos += 4 + len;
     }
-    assert_eq!(
-        pos,
-        bytes.len(),
-        "output bytes must be exactly consumed by frames"
-    );
     assert!(
-        has_frag_header,
-        "output must contain a FRAG_HEADER ('E') frame"
-    );
-    assert!(
-        frag_count >= 3,
-        "3*FRAGMENT_SIZE payload must produce at least 3 fragments, got {frag_count}"
+        seq_ids.iter().all(|&id| id == seq_ids[0]),
+        "all fragments share one sequence id: {seq_ids:?}"
     );
 }
 
@@ -5348,19 +5409,19 @@ fn multiple_fragmented_messages_in_sequence() {
     let msg_a = DistMessage::SendSender {
         from: from.clone(),
         to: to.clone(),
-        message: payload_a.clone(),
+        message: payload_a,
         trace_token: None,
     };
     let msg_b = DistMessage::SendSender {
         from: from.clone(),
         to: to.clone(),
-        message: payload_b.clone(),
+        message: payload_b,
         trace_token: None,
     };
 
     let mut send_conn = make_connection_via_handshake();
-    let mut all_bytes = send_conn.send(msg_a).expect("send msg_a");
-    all_bytes.extend_from_slice(&send_conn.send(msg_b).expect("send msg_b"));
+    let mut all_bytes = send_conn.send(msg_a.clone()).expect("send msg_a");
+    all_bytes.extend_from_slice(&send_conn.send(msg_b.clone()).expect("send msg_b"));
 
     let mut recv_conn = make_connection_via_handshake();
     let events = recv_conn.feed_bytes(&all_bytes);
@@ -5370,18 +5431,11 @@ fn multiple_fragmented_messages_in_sequence() {
         2,
         "expected 2 message events, got: {events:?}"
     );
-    for (i, (evt, expected_payload)) in events
-        .iter()
-        .zip([&payload_a, &payload_b].iter())
-        .enumerate()
-    {
+    for (i, (evt, expected)) in events.iter().zip([&msg_a, &msg_b]).enumerate() {
         match evt {
-            DistEvent::Message(m) => match m.as_ref() {
-                DistMessage::SendSender { message, .. } => {
-                    assert_eq!(message, *expected_payload, "message {i} payload must match");
-                }
-                other => panic!("message {i} expected SendSender, got {other:?}"),
-            },
+            // Every field (sender, receiver, payload, absent token) must
+            // survive reassembly, in send order.
+            DistEvent::Message(m) => assert_eq!(m.as_ref(), expected, "message {i}"),
             other => panic!("event {i} expected Message, got {other:?}"),
         }
     }
@@ -5500,8 +5554,14 @@ fn split_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
     while pos + 4 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
             as usize;
-        frames.push(bytes[pos..pos + 4 + len].to_vec());
-        pos += 4 + len;
+        let end = pos + 4 + len;
+        assert!(
+            end <= bytes.len(),
+            "frame at offset {pos} declares {len} body bytes but only {} remain",
+            bytes.len() - pos - 4
+        );
+        frames.push(bytes[pos..end].to_vec());
+        pos = end;
     }
     assert_eq!(
         pos,
@@ -5674,6 +5734,14 @@ fn fragments_in_correct_descending_order_reassemble() {
         "2*FRAGMENT_SIZE+ payload must produce >= 3 fragments, got {}",
         frames.len()
     );
+    // The wire order under test: frag_id (body bytes 10..18) counts down
+    // N, N-1, ..., 1 across the frames as produced.
+    let frag_ids: Vec<u64> = frames
+        .iter()
+        .map(|frame| u64::from_be_bytes(frame[4 + 10..4 + 18].try_into().unwrap()))
+        .collect();
+    let expected_ids: Vec<u64> = (1..=frames.len() as u64).rev().collect();
+    assert_eq!(frag_ids, expected_ids, "fragment ids in wire order");
 
     let mut recv_conn = make_connection_via_handshake();
     // Feed every fragment but the last: each is buffered, no event, no failure.
@@ -5792,9 +5860,40 @@ fn first_fragment_matches_otp_wire_format() {
         "DIST_HEADER('D') nested inside the FRAG_HEADER fragment body"
     );
 
-    // The atom-cache path with at least the SendSender control-tuple atoms
-    // present yields NumberOfAtomCacheRefs > 0; in any case it is a small count,
-    // never 131, which is the load-bearing assertion above.
+    // Parse the atom-cache header that follows (erl_ext_dist.md "Normal
+    // Distribution Header": NumberOfAtomCacheRefs, N/2+1 flag bytes with one
+    // half byte per reference plus the LongAtoms half byte, then the
+    // references). On a fresh connection the SendSender control tuple's only
+    // atoms are the two pid node names, each taught as a new cache entry.
+    let n = usize::from(after_hdr[0]);
+    assert_eq!(n, 2, "NumberOfAtomCacheRefs: the two pid node names");
+    let flags = &after_hdr[1..1 + n / 2 + 1];
+    let half = |i: usize| {
+        if i.is_multiple_of(2) {
+            flags[i / 2] & 0x0F
+        } else {
+            flags[i / 2] >> 4
+        }
+    };
+    let long_atoms = half(n) & 0x1 != 0;
+    let mut pos = 1 + flags.len();
+    let mut taught = Vec::new();
+    for i in 0..n {
+        assert_ne!(half(i) & 0x8, 0, "reference {i} must be a new cache entry");
+        pos += 1; // InternalSegmentIndex
+        let len = if long_atoms {
+            let len = u16::from_be_bytes([after_hdr[pos], after_hdr[pos + 1]]);
+            pos += 2;
+            usize::from(len)
+        } else {
+            pos += 1;
+            usize::from(after_hdr[pos - 1])
+        };
+        taught.push(String::from_utf8(after_hdr[pos..pos + len].to_vec()).expect("UTF-8 atom"));
+        pos += len;
+    }
+    taught.sort();
+    assert_eq!(taught, ["receiver@host", "sender@host"], "taught atoms");
 }
 
 /// The first fragment must be a FRAG_HEADER('E'); every subsequent fragment
@@ -5826,33 +5925,41 @@ fn continuation_fragments_are_bare_frag_cont() {
     let mut conn = make_connection_via_handshake();
     let wire = conn.send(msg).expect("encode large message");
 
-    let mut tags = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= wire.len() {
-        let len =
-            u32::from_be_bytes([wire[off], wire[off + 1], wire[off + 2], wire[off + 3]]) as usize;
-        let body = &wire[off + 4..off + 4 + len];
-        assert_eq!(body[0], VERSION_MAGIC, "each fragment starts with 131");
-        tags.push(body[1]);
-        off += 4 + len;
-    }
-    assert_eq!(
-        off,
-        wire.len(),
-        "frames must exactly consume the byte stream"
-    );
-
+    let frames = split_frames(&wire);
     assert!(
-        tags.len() >= 3,
+        frames.len() >= 3,
         "2*FRAGMENT_SIZE+ payload must split into >= 3 fragments, got {}",
-        tags.len()
+        frames.len()
     );
-    assert_eq!(tags[0], DIST_FRAG_HEADER, "first fragment is FRAG_HEADER");
-    for (i, t) in tags.iter().enumerate().skip(1) {
-        assert_eq!(
-            *t, DIST_FRAG_CONT,
-            "continuation fragment {i} must be DIST_FRAG_CONT('F')"
-        );
+    let n = frames.len() as u64;
+    let header_seq = u64::from_be_bytes(frames[0][4 + 2..4 + 10].try_into().unwrap());
+    for (i, frame) in frames.iter().enumerate() {
+        let body = &frame[4..];
+        assert_eq!(body[0], VERSION_MAGIC, "fragment {i} starts with 131");
+        let expected_tag = if i == 0 {
+            DIST_FRAG_HEADER
+        } else {
+            DIST_FRAG_CONT
+        };
+        assert_eq!(body[1], expected_tag, "fragment {i} tag");
+        let seq = u64::from_be_bytes(body[2..10].try_into().unwrap());
+        let frag_id = u64::from_be_bytes(body[10..18].try_into().unwrap());
+        assert_eq!(seq, header_seq, "fragment {i} SequenceId");
+        assert_eq!(frag_id, n - i as u64, "fragment {i} FragmentId");
+        if i > 0 {
+            // A bare continuation: raw payload bytes follow the 18-byte
+            // header directly. This message's tail is all 0x5a binary bytes,
+            // so any atom-cache section or nested header would show here.
+            let payload = &body[18..];
+            assert!(!payload.is_empty(), "fragment {i} carries payload");
+            if i + 1 < frames.len() {
+                assert_eq!(payload.len(), FRAGMENT_SIZE, "fragment {i} payload size");
+            }
+            assert!(
+                payload.iter().all(|&b| b == 0x5a),
+                "fragment {i} payload must be raw binary bytes"
+            );
+        }
     }
 }
 

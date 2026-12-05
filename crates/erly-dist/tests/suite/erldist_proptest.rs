@@ -21,7 +21,7 @@
 //     undetected.
 //
 //     Each atom-cache test sends the same message TWICE through the same
-//     Connection pair (Option X from the brief).  The first send teaches
+//     Connection pair.  The first send teaches
 //     atoms via new-entry records; the second send exercises the
 //     cached-ref path because the encoder finds those atoms in its
 //     outbound table.  Both round-trips must decode to the original
@@ -91,6 +91,12 @@ fn atom_cache_connection() -> Connection {
 // ---------------------------------------------------------------------------
 // Identity generators (erly-symbols types)
 // ---------------------------------------------------------------------------
+//
+// These generators sample bounded domains: short lowercase ASCII atoms, pid
+// ids and serials within 16 bits, creations in 0..=100, and depth-limited
+// payload terms built from small integers, `i32` integers, short binaries,
+// atoms, pids, refs, tuples, and proper lists. The properties establish
+// round trips over these samples, not over every identity or term shape.
 
 fn arb_atom_name() -> impl Strategy<Value = Atom> {
     proptest::string::string_regex("[a-z_][a-z0-9_]{0,20}")
@@ -269,17 +275,48 @@ fn assert_pass_through_roundtrip(msg: DistMessage) {
 ///   - Round 2: encoder finds atoms in its outbound table (cached-ref path);
 ///     decoder resolves them from its inbound table.
 ///
-/// Both rounds must decode to the original message.
+/// Both rounds must decode to the original message, and the second round
+/// must reuse round 1's entries instead of teaching new ones.
 fn assert_atom_cache_roundtrip(msg: DistMessage) {
     let mut encoder = atom_cache_connection();
     let mut decoder = atom_cache_connection();
+    let stats = |conn: &Connection| conn.atom_cache_stats().expect("atom cache negotiated");
 
     // Round 1: new-entry path.
     assert_roundtrip_with(&mut encoder, &mut decoder, &msg);
+    let (enc1, dec1) = (stats(&encoder), stats(&decoder));
 
     // Round 2: cached-ref path (encoder sees outbound hits; decoder resolves
     // inbound entries populated by round 1).
     assert_roundtrip_with(&mut encoder, &mut decoder, &msg);
+    let (enc2, dec2) = (stats(&encoder), stats(&decoder));
+
+    // Every generated message carries atoms (at least its pid or ref node
+    // names), so round 1 must teach the cache, and the decoder must learn
+    // exactly what the encoder installed.
+    assert!(
+        enc1.outbound_entries > 0,
+        "round 1 must teach atom-cache entries"
+    );
+    assert_eq!(
+        dec1.inbound_entries, enc1.outbound_entries,
+        "decoder learns exactly the taught entries"
+    );
+    assert_eq!(
+        enc2.outbound_entries, enc1.outbound_entries,
+        "round 2 must not install new outbound entries"
+    );
+    assert_eq!(
+        dec2.inbound_entries, dec1.inbound_entries,
+        "round 2 must not teach new inbound entries"
+    );
+    // Each taught entry is referenced once in round 2's header as a cached
+    // ref; a re-teach into an occupied slot would not count as a hit.
+    assert_eq!(
+        dec2.inbound_hits - dec1.inbound_hits,
+        u64::from(dec1.inbound_entries),
+        "round 2 must resolve every taught entry as a cached ref"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -471,10 +508,14 @@ fn arb_alias_send() -> impl Strategy<Value = DistMessage> {
 }
 
 fn arb_spawn_reply_flags() -> impl Strategy<Value = SpawnReplyFlags> {
-    (any::<bool>(), any::<bool>()).prop_map(|(link_setup, monitor_setup)| SpawnReplyFlags {
-        link_setup,
-        monitor_setup,
-        reserved: 0, // keep bits 2+ zero; extract_u64 handles the SmallInteger range cleanly
+    // `reserved` covers the full opaque bit 2..=63 range, including values
+    // that encode as a bignum on the wire.
+    (any::<bool>(), any::<bool>(), any::<u64>()).prop_map(|(link_setup, monitor_setup, high)| {
+        SpawnReplyFlags {
+            link_setup,
+            monitor_setup,
+            reserved: high & !0x3,
+        }
     })
 }
 
@@ -846,8 +887,10 @@ proptest! {
 //
 // This verifies the specific SpawnRequest shape that triggered the intra-
 // batch collision bug (y_t_29c774 + a + _ as atoms with overlapping cache
-// slots).  The regression seed in proptest_round_trip.proptest-regressions
-// auto-replays the shrunk form; this explicit test ensures a reader sees
+// slots).  The regression seed in
+// `tests/proptest-regressions/erldist_proptest.txt` (proptest's default
+// persistence location for this file) auto-replays the shrunk form; this
+// explicit test ensures a reader sees
 // the case and that it round-trips correctly via the atom-cache path too.
 
 #[test]

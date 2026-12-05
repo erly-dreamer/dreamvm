@@ -22,11 +22,12 @@
 //! OTP's sender-side cache was populated, so the atom-cache header inside the
 //! `DIST_FRAG_HEADER` resolves against the same table state.
 //!
-//! Capture provenance: OTP 29.0.5 (`mise.toml`-pinned), single TCP
-//! connection, acceptor-side handshake mirroring
-//! `crates/xtask/oracles/erldist/probe.erl`. Byte-stable across regenerations
-//! (fixed acceptor challenge + creation; the payload is a deterministic
-//! `N rem 256` ramp). Fixture: `tests/fixtures/otp29_fragmented_reg_send.hex`.
+//! Capture provenance: captured from OTP 29.0.1, the toolchain pin at
+//! capture time (the current pin is in `mise.toml`), over a single TCP
+//! connection with an acceptor-side handshake. The capture probe is not
+//! committed. The capture is byte-stable (fixed acceptor challenge +
+//! creation; the payload is a deterministic `N rem 256` ramp). Fixture:
+//! `tests/fixtures/erldist/otp29_fragmented_reg_send.hex`.
 
 use erly_dist::{
     Connection, DFlags, DistEvent, DistMessage, Handshake, HandshakeEvent, HandshakeIdentity,

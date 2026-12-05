@@ -5,9 +5,10 @@
 //!
 //! Sibling-equivalence oracle (ADR 0016):
 //! both the blocking adapter and the tokio adapter
-//! connect to the same OTP peer and complete the full handshake. This confirms
-//! the tokio adapter drives the same sans-io state machine to the same
-//! post-handshake state (same peer info, same negotiated flags).
+//! connect to the same OTP peer and complete the full handshake. The oracle
+//! compares the peer node name and the mandatory bits of the negotiated
+//! flags (optional bits may legitimately differ), then closes both
+//! connections cleanly.
 
 use std::sync::OnceLock;
 
@@ -120,9 +121,8 @@ async fn connect_poll_close() {
 // ---------------------------------------------------------------------------
 // Test: sibling-equivalence oracle (ADR 0016).
 //
-// Both the blocking and the tokio adapter connect to the same OTP peer and
-// complete the full handshake. Post-handshake state (peer name, negotiated
-// flags) must be identical between the two adapters.
+// Both adapters connect to the same OTP peer; see the module header for the
+// compared fields.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -181,7 +181,9 @@ async fn sibling_equivalence_oracle() {
         .close()
         .await
         .expect("tokio close should succeed");
-    let _ = blocking_conn.close();
+    blocking_conn
+        .close()
+        .expect("blocking close should succeed");
 }
 
 // ---------------------------------------------------------------------------
