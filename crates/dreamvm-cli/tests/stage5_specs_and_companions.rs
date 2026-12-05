@@ -291,9 +291,16 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
         !is_spec_verified(&bytes).unwrap(),
         "a stub derived from source text must not claim spec verification"
     );
+    let exports: Vec<(String, u32)> = erly_beam::ParsedBeam::parse(&bytes)
+        .expect("companion stub parses")
+        .exports()
+        .expect("companion stub export table decodes")
+        .iter()
+        .map(|export| (export.name.as_str().to_owned(), export.arity))
+        .collect();
     assert!(
-        bytes.windows(3).any(|w| w == b"sum"),
-        "the stub must export the discovered `sum` function"
+        exports.contains(&("sum".to_owned(), 2)),
+        "the stub must export the discovered `sum/2`: {exports:?}"
     );
 }
 

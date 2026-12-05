@@ -4,7 +4,7 @@
 //! - `dreamvm top` (`--json`, `--native`, `--sort`, `--limit`, `--dump`)
 //! - Wave G3 runtime observability:
 //!   - `trace:session_create/3` `#{budget => {max_queue, N}}` dropping excess events & reporting `{dropped, N}`
-//!   - `trace:process/4` `[running_ports]` & `process_info(Pid, running_ports)` -> `badarg`
+//!   - `trace:process/4` accepts `[running_ports]`, while `process_info(Pid, running_ports)` -> `badarg`
 //!   - `erlang:statistics(runtime | context_switches | io)`.
 
 mod support;
@@ -68,17 +68,7 @@ handle_call(get, _From, S) ->
     fs::write(
         &probe_erl,
         r#"-module(obs_probe).
--export([run_all/0, worker/1]).
-
-worker(N) ->
-    receive
-        stop -> ok
-    after 1 ->
-        case N > 0 of
-            true -> worker(N - 1);
-            false -> ok
-        end
-    end.
+-export([run_all/0]).
 
 run_all() ->
     %% 1. dreamvm:top/0 and dreamvm:top/1 (including grains => true)
@@ -102,9 +92,8 @@ run_all() ->
     GrainsMap = maps:get(grains, TopGrains),
     true = (maps:get(registered_types, GrainsMap) >= 1),
     true = (maps:get(active_grains, GrainsMap) >= 1),
-    HotGrains = maps:get(hot_grains, GrainsMap),
-    true = (length(HotGrains) >= 1),
-    [Hot0 | _] = HotGrains,
+    [Hot0] = [H || H <- maps:get(hot_grains, GrainsMap),
+                   maps:get(grain_type, H) =:= obs_sample_grain],
     true = is_pid(maps:get(pid, Hot0)),
     true = (maps:get(turns, Hot0) >= 1),
 
@@ -125,10 +114,13 @@ run_all() ->
 
     %% 3. Wave G3: trace:session_create/3 #{budget => {max_queue, 3}}
     Self = self(),
+    %% On `go`, the tracer reports how many retained trace events record a
+    %% `{msg, _}` send to `Sink`, and how many other messages it holds.
     Tracer = spawn_link(fun() ->
-        receive {go, TestPid} ->
+        receive {go, TestPid, SinkPid} ->
             timer:sleep(20),
-            TestPid ! {tracer_qlen, element(2, process_info(self(), message_queue_len))}
+            {Kept, Other} = obs_drain(SinkPid, 0, 0),
+            TestPid ! {tracer_retained, Kept, Other}
         end
     end),
     S = trace:session_create(g3_budget_test, Tracer, #{budget => {max_queue, 3}}),
@@ -140,9 +132,14 @@ run_all() ->
     SessionMeta = trace:session_info(S),
     true = proplists:get_value(dropped, SessionMeta) =:= DroppedCount,
     true = proplists:get_value(max_queue, SessionMeta) =:= 3,
-    Tracer ! {go, Self},
-    QLen = receive {tracer_qlen, Q} -> Q after 2000 -> timeout end,
-    true = (QLen =< 3),
+    %% Stop tracing first so the `go` send cannot add an event of its own.
+    1 = trace:process(S, Self, false, [send]),
+    Tracer ! {go, Self, Sink},
+    {Retained, 0} = receive {tracer_retained, K, O} -> {K, O} after 2000 -> timeout end,
+    %% The tracer is blocked on `go` while the 20 sends are traced, so each send
+    %% event is either retained in its queue or counted as dropped.
+    true = (Retained >= 1 andalso Retained =< 3),
+    20 = Retained + DroppedCount,
     true = trace:session_destroy(S),
 
     %% 4. running_ports trace flag + process_info(self(), running_ports) badarg parity
@@ -165,6 +162,13 @@ run_all() ->
     {{input, InBytes}, {output, OutBytes}} = erlang:statistics(io),
     true = (is_integer(InBytes) andalso InBytes >= 0 andalso is_integer(OutBytes) andalso OutBytes >= 0),
     ok.
+
+obs_drain(Sink, Kept, Other) ->
+    receive
+        {trace, _, send, {msg, _}, Sink} -> obs_drain(Sink, Kept + 1, Other);
+        _ -> obs_drain(Sink, Kept, Other + 1)
+    after 0 -> {Kept, Other}
+    end.
 "#,
     )
     .unwrap();
@@ -236,6 +240,8 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
         code: Some(2_048),
         ..Default::default()
     });
+    // The BEAM process is the largest row, so only the `--native` filter can
+    // make a native process the top `--sort memory` row.
     dump.processes.push(ProcessInfo {
         pid: "<0.10.0>".to_owned(),
         registered_name: Some("beam_worker".to_owned()),
@@ -243,7 +249,7 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
         spawned_as: None,
         current_function: Some("demo:loop/1".to_owned()),
         reductions: Some(9_000),
-        stack_heap_words: Some(128),
+        stack_heap_words: Some(100_000),
         message_queue_len: Some(12),
     });
     dump.processes.push(ProcessInfo {
@@ -349,6 +355,10 @@ fn dreamvm_top_dump_reads_a_live_summary_snapshot() {
 snapshot(Vault) ->
     Vault ! poke,
     receive after 50 -> ok end,
+    Native = dreamvm:top([{{native_only, true}}, {{sort, mailbox}}]),
+    NativePids = [maps:get(pid, P) || P <- maps:get(processes, Native)],
+    true = lists:member(Vault, NativePids),
+    false = lists:member(self(), NativePids),
     Pids = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 80)],
     Written = dreamvm:snapshot(#{{tier => summary, path => <<"{}">>}}),
     [Pid ! stop || Pid <- Pids],
