@@ -106,9 +106,10 @@ pub struct DetsHeader {
     pub fl_base: u32,
 }
 
-/// Parse the 188-byte file header and the trailing 4-byte file-
-/// size word. The slice must contain the full file (header at
-/// front, trailer at back).
+/// Parse the fixed 188-byte file header; the slice needs only those
+/// leading bytes. Reading the trailing 4-byte file-size word is a
+/// separate step (`read_trailer`), owned by the strict parse in
+/// `file.rs` -- this function never touches the trailer.
 pub(crate) fn parse_header(bytes: &[u8]) -> Result<DetsHeader, DetsError> {
     if bytes.len() < HEADEND {
         return Err(DetsError::HeaderTruncated {

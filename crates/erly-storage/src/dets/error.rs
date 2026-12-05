@@ -36,16 +36,16 @@ pub enum DetsError {
         /// The observed version field.
         version: u32,
     },
-    /// Table-type byte was not 1, 2, or 3.
+    /// Table-type word was not 1, 2, or 3.
     #[error("invalid DETS table-type code {code}")]
     InvalidTableType {
-        /// The observed type code.
+        /// The observed type code (a full 32-bit header word).
         code: u32,
     },
-    /// Hash-method byte was not 0 or 1.
+    /// Hash-method word was not 0 or 1.
     #[error("invalid DETS hash-method code {code}")]
     InvalidHashMethod {
-        /// The observed hash-method code.
+        /// The observed hash-method code (a full 32-bit header word).
         code: u32,
     },
     /// The linear-hash header fields cannot describe a valid target slot.

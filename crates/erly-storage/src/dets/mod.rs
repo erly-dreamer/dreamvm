@@ -1,5 +1,7 @@
-//! Read OTP DETS v9 on-disk files (and mnesia `disc_copies` `.DCD`
-//! files, which are DETS v9 under another extension).
+//! Read OTP DETS v9 on-disk files: the format mnesia uses for its
+//! `schema.DAT` and `disc_only_copies` `<tab>.DAT` files.
+//! (`disc_copies` tables are `disk_log` files -- `.DCD` snapshots and
+//! `.DCL` redo logs -- read by `crate::disk_log`, not by this crate.)
 //!
 //! The crate takes a byte slice and returns a typed [`DetsFile`]
 //! carrying the file header plus a lazy iterator over decoded
@@ -45,9 +47,11 @@
 //! DETS is Erlang's on-disk counterpart to ETS, the in-memory term
 //! storage. A DETS file is a hash table of Erlang tuples persisted
 //! to disk; the OTP-side API is `dets:open_file/2` followed by
-//! `dets:traverse/2`. Mnesia stores each `disc_copies` table as a
-//! DETS file with a `.DCD` extension; this crate reads those files
-//! unchanged.
+//! `dets:traverse/2`. Mnesia stores its schema (`schema.DAT`) and
+//! each `disc_only_copies` table (`<tab>.DAT`) as DETS v9 files;
+//! this crate reads those unchanged. Its `disc_copies` tables are
+//! stored as `disk_log` files instead (`.DCD` snapshots plus `.DCL`
+//! redo logs); see `crate::disk_log`.
 //!
 //! The v9 layout (the only version OTP has emitted since R10B) is
 //! a fixed 312-byte header followed by a segment array, slot
@@ -84,8 +88,8 @@
 //!   portable hash used by indexed lookup. The [`erly_etf::Term`]
 //!   values yielded by iteration come from this crate.
 //! - `crate::disk_log` (feature-gated) - the sibling format for
-//!   mnesia `.DCL` transaction-log files, which use `disk_log`
-//!   rather than DETS.
+//!   mnesia `.DCL` transaction redo logs and `.DCD` snapshots, which
+//!   use `disk_log` rather than DETS.
 //!
 //! ## Runtime stance and limitations
 //!

@@ -241,8 +241,13 @@ fn invalid_hash_state(header: &DetsHeader) -> DetsError {
 /// Parse a DETS v9 file. Strict variant: rejects files with
 /// `closed_properly = NotProperlyClosed`, trailer mismatches, and
 /// header MD5 digest mismatches (for v9(c)/v9(d) files where the
-/// stored MD5 is non-zero). Matches OTP's `dets:open_file/2` ->
-/// `dets_v9:check_file_header/2` behavior.
+/// stored MD5 is non-zero).
+///
+/// This mirrors the header checks OTP performs when `dets:open_file/2`
+/// opens an existing file (`dets_v9:check_file_header/2`); it is an
+/// offline validation, not OTP's open path itself -- OTP can
+/// additionally enter repair/recovery for an unclosed file or a bad
+/// free list, which this parser never does.
 ///
 /// Callers wanting to inspect a possibly-corrupt file (one OTP
 /// would refuse to open) call [`parse_permissive`].
