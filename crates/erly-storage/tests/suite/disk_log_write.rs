@@ -15,7 +15,7 @@ use erly_storage::disk_log::{HaltLogEncoder, SegmentStatus, encode_halt_log, par
 
 /// The smallest valid ETF payload of an exact byte length: `<<131,109,
 /// Len:32, [Len bytes]>>` (version + BINARY_EXT). Mirrors the helper in
-/// `unit.rs`; needed for the large-item (>= MIN_MD5_TERM) case.
+/// `disk_log_unit.rs`; needed for the large-item (>= MIN_MD5_TERM) case.
 fn etf_binary_payload(total_len: usize) -> Vec<u8> {
     assert!(total_len >= 6, "ETF binary needs >= 6 bytes of overhead");
     let data_len = total_len - 6;
@@ -104,9 +104,12 @@ fn large_item_carries_md5_and_round_trips() {
     // Frame: 8-byte header + 4 size + 4 magic + 16 md5 + payload.
     assert_eq!(bytes.len(), 8 + 4 + 4 + 16 + big.len());
 
-    // The MD5 between header and payload must be md5(<<Size:32>>); the
-    // parser verifies this and surfaces EntryBadMd5 otherwise, so a clean
-    // parse proves the writer's digest matches OTP's formula.
+    // The MD5 between header and payload is md5(<<Size:32>>). The parser
+    // below verifies the stored digest against that formula, so a clean
+    // parse proves the writer satisfies the reader's rule (reader and
+    // writer share it). Byte-for-byte equality with the OTP-produced
+    // fixture (`reencodes_cbeam_halt_log_byte_for_byte` below) is the
+    // independent OTP-side control for the formula itself.
     let seg = parse_segment(&bytes).expect("parses");
     let entry = seg.entries().next().expect("one entry").expect("clean");
     assert!(

@@ -1,12 +1,12 @@
 // probe() tests for erly_storage::disk_log.
 //
 // `disk_log::probe` checks bytes[0..4] == [0x01, 0x02, 0x03, 0x04]
-// (?LOGMAGIC from disk_log.hrl:47). Within the fixture corpus below no
-// other committed format collides with that prefix.
-//
-// Note: ETS snapshot files (`crate::ets`) share this magic (ETS snapshots
-// are disk_log halt-logs). Both probes return true for ETS bytes;
-// distinguishing them is parse territory.
+// (?LOGMAGIC from disk_log.hrl:47). The magic identifies the disk_log
+// file family, not a single leaf format: ETS snapshot files
+// (`crate::ets`) are disk_log halt-logs, so they share the prefix and
+// both probes return true for their bytes. Within the fixture corpus
+// below no format outside that family collides with the prefix;
+// telling family members apart is parse territory.
 
 use erly_storage::disk_log::probe;
 

@@ -1,5 +1,6 @@
 //! Per-error-variant unit tests using hand-corrupted minimal blobs.
 
+use erly_etf::Term;
 use erly_storage::disk_log::{
     DiskLogError, DiskLogIndex, DiskLogSize, SegmentStatus, parse_index, parse_segment, parse_size,
 };
@@ -119,32 +120,47 @@ fn entry_with_bad_magic_is_skipped_byte_by_byte() {
 #[test]
 fn entry_size_overflow_surfaces_then_iteration_continues() {
     // Closed-segment header, a single entry frame declaring 100
-    // bytes when only 0 bytes follow, and a trailing valid entry
-    // (a small {ok, 1} encoding) so we can verify iteration
-    // continues past the broken frame.
+    // bytes when only the 10 bytes of the following frame are
+    // present, and that trailing valid entry (a small {nil}
+    // encoding) proving iteration continues past the broken frame.
     let mut bytes = segment_header([99, 88, 77, 11]);
     bytes.extend_from_slice(&100u32.to_be_bytes());
     bytes.extend_from_slice(&1_649_888_321u32.to_be_bytes()); // BIGMAGIC
+    let trailing_offset = bytes.len() as u64;
+    let nil_etf: &[u8] = &[131, 106];
+    bytes.extend_from_slice(&(nil_etf.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&1_649_888_321u32.to_be_bytes());
+    bytes.extend_from_slice(nil_etf);
+
     let seg = parse_segment(&bytes).expect("parses");
-    let mut iter = seg.entries();
-    let first = iter.next().unwrap().unwrap_err();
-    assert!(matches!(
-        first,
-        DiskLogError::EntrySizeOverflow { declared: 100, .. }
-    ));
-    // After advancing one byte the scanner has 7 bytes of frame
-    // header left, then 0; subsequent calls should produce
-    // EntryBadMagic items (since the 8 bytes of advance + walk
-    // do not align to a valid frame), then None.
-    let next_results: Vec<_> = iter.collect();
+    let results: Vec<_> = seg.entries().collect();
+
+    // Exactly: the overflow error, the one-byte-advance walk (7
+    // bad-magic items across the broken frame), then the recovered
+    // trailing entry.
+    assert_eq!(results.len(), 9, "expected [overflow, 7x bad magic, nil], got: {results:?}");
     assert!(
-        next_results
-            .iter()
-            .all(|r| matches!(r, Err(DiskLogError::EntryBadMagic { .. })))
-            || next_results.is_empty(),
-        "post-overflow iteration must yield only bad-magic items \
-         (or none), got: {next_results:?}"
+        matches!(
+            &results[0],
+            Err(DiskLogError::EntrySizeOverflow { offset, declared, remaining })
+                if *offset == 8 && *declared == 100 && *remaining == 10
+        ),
+        "first item must be EntrySizeOverflow at the broken frame, got: {:?}",
+        results[0]
     );
+    assert!(
+        results[1..8]
+            .iter()
+            .all(|r| matches!(r, Err(DiskLogError::EntryBadMagic { .. }))),
+        "the one-byte-advance walk must yield only bad-magic items, got: {:?}",
+        &results[1..8]
+    );
+    let recovered = results[8].as_ref().expect("trailing entry must be recovered");
+    assert_eq!(
+        recovered.offset, trailing_offset,
+        "the trailing valid entry must be recovered at its own offset"
+    );
+    assert_eq!(recovered.term, Term::Nil);
 }
 
 /// OTP's `handle_chunk_ro` large-entry clause (`disk_log_1.erl:276-290`)
@@ -189,7 +205,14 @@ fn large_entry_wrong_md5_skips_and_resumes_25_bytes_in() {
     let seg = parse_segment(&file).expect("valid segment");
     let results: Vec<_> = seg.entries().collect();
 
-    // First item: the bad-MD5 skip at the corrupt entry's offset.
+    // Exactly two items: the bad-MD5 skip at the corrupt entry's
+    // offset, then the recovered trailing entry at the OTP resume
+    // offset.
+    assert_eq!(
+        results.len(),
+        2,
+        "expected [EntryBadMd5, recovered entry], got: {results:?}"
+    );
     let first = &results[0];
     assert!(
         matches!(
@@ -203,14 +226,13 @@ fn large_entry_wrong_md5_skips_and_resumes_25_bytes_in() {
     // The trailing valid entry must be recovered, proving the cursor
     // resumed at offset 25 rather than skipping past a fabricated
     // size-byte payload.
-    let recovered = results
-        .iter()
-        .find_map(|r| r.as_ref().ok())
-        .expect("trailing valid entry must be recovered");
+    let recovered = results[1].as_ref().expect("second item must be the recovered entry");
     assert_eq!(
         recovered.offset, resume_offset,
         "recovered entry must sit at the OTP resume offset (25 bytes in)"
     );
+    assert_eq!(recovered.term, Term::Nil, "recovered entry is the nil frame");
+    assert_eq!(recovered.payload_size, 2);
 }
 
 const MIN_MD5_TERM_U32: u32 = 65_528;
@@ -494,11 +516,15 @@ fn v1_idx_bytes(cur_file: u32) -> Vec<u8> {
 fn idx_v2_cur_file_at_max_files_falls_through_to_otp_default() {
     let idx = parse_index(&v2_idx_bytes(65000)).expect("should not error");
     assert_eq!(
-        idx.cur_file, 1,
-        "v2 CurF >= MAX_FILES must fall through to OTP default \
+        idx,
+        DiskLogIndex {
+            version: 0,
+            cur_file: 1,
+            file_counters: Vec::new(),
+        },
+        "v2 CurF >= MAX_FILES must fall through to the complete OTP default \
          {{1,0,0,0}}, not error"
     );
-    assert!(idx.file_counters.is_empty());
 }
 
 /// v2 with `cur_file == 64999` (== MAX_FILES - 1) is within the guard
@@ -508,6 +534,7 @@ fn idx_v2_cur_file_below_max_files_parses() {
     let idx = parse_index(&v2_idx_bytes(64999)).expect("should parse");
     assert_eq!(idx.version, 2);
     assert_eq!(idx.cur_file, 64999);
+    assert!(idx.file_counters.is_empty());
 }
 
 /// OTP falls through for v1 `CurF >= MAX_FILES` for the same reason
@@ -519,11 +546,15 @@ fn idx_v2_cur_file_below_max_files_parses() {
 fn idx_v1_cur_file_at_max_files_falls_through_to_otp_default() {
     let idx = parse_index(&v1_idx_bytes(65000)).expect("should not error");
     assert_eq!(
-        idx.cur_file, 1,
-        "v1 CurF >= MAX_FILES must fall through to OTP default \
+        idx,
+        DiskLogIndex {
+            version: 0,
+            cur_file: 1,
+            file_counters: Vec::new(),
+        },
+        "v1 CurF >= MAX_FILES must fall through to the complete OTP default \
          {{1,0,0,0}}, not error"
     );
-    assert!(idx.file_counters.is_empty());
 }
 
 /// v1 with `cur_file == 64999` (== MAX_FILES - 1) is within the guard
@@ -533,6 +564,7 @@ fn idx_v1_cur_file_below_max_files_parses() {
     let idx = parse_index(&v1_idx_bytes(64999)).expect("should parse");
     assert_eq!(idx.version, 1);
     assert_eq!(idx.cur_file, 64999);
+    assert!(idx.file_counters.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -611,6 +643,13 @@ fn entry_etf_decode_failure_surfaces_etf_variant() {
     let seg = parse_segment(&file).expect("valid segment");
     let results: Vec<_> = seg.entries().collect();
 
+    // Exactly two items: the ETF decode error at the bad payload, then
+    // the recovered trailing entry.
+    assert_eq!(
+        results.len(),
+        2,
+        "expected [Etf error, recovered nil], got: {results:?}"
+    );
     let first = &results[0];
     assert!(
         matches!(
@@ -620,10 +659,13 @@ fn entry_etf_decode_failure_surfaces_etf_variant() {
         "bad ETF payload at offset {bad_payload_offset} must surface Etf, got: {first:?}"
     );
 
-    let recovered = results
-        .iter()
-        .find_map(|r| r.as_ref().ok())
-        .expect("trailing valid nil entry must be recovered");
+    let trailing_offset = bad_payload_offset + bad_payload.len() as u64;
+    let recovered = results[1].as_ref().expect("trailing valid nil entry must be recovered");
+    assert_eq!(
+        recovered.offset, trailing_offset,
+        "recovered entry must sit at the trailing frame's offset"
+    );
+    assert_eq!(recovered.term, Term::Nil, "recovered entry is the nil frame");
     assert_eq!(recovered.payload_size, nil_etf.len() as u32);
 }
 

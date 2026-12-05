@@ -1,6 +1,7 @@
 //! Property tests: arbitrary bytes never panic for any of the
-//! three parser entry points; segment iteration terminates with
-//! a bounded result sequence.
+//! three parser entry points. Segment iteration runs under a
+//! `take` cap so adversarial inputs stay bounded in test time;
+//! the properties assert panic-freedom, not iterator exhaustion.
 
 use erly_storage::disk_log::{parse_index, parse_segment, parse_size};
 use proptest::prelude::*;

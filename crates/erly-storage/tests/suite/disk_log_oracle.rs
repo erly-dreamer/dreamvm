@@ -3,7 +3,11 @@
 //! The committed oracle was captured by historical tooling (an OTP-side
 //! probe that drove `disk_log:chunk/2` over the committed fixtures and
 //! emitted each entry's `term_to_binary/1` as a hex string; that probe
-//! has since been retired from the tree). This test parses the same
+//! has since been retired from the tree). The `.idx` and `.siz` sidecar
+//! rows were captured by the same probe decoding those binary layouts
+//! directly -- OTP exposes no public reader for the sidecars -- so they
+//! pin the raw sidecar layout rather than a runtime `disk_log`
+//! observation. This test parses the same
 //! fixtures, decodes each entry through `erly_etf::decode_with_prefix`,
 //! re-encodes the decoded `Term` through `erly_etf::encode_with_prefix`,
 //! and compares the sorted hex multisets per segment. Entry order
@@ -72,6 +76,16 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+impl OracleEntry {
+    fn fixture(&self) -> &str {
+        match self {
+            OracleEntry::Log { fixture, .. }
+            | OracleEntry::Idx { fixture, .. }
+            | OracleEntry::Siz { fixture, .. } => fixture,
+        }
+    }
+}
+
 fn status_to_str(s: SegmentStatus) -> &'static str {
     match s {
         SegmentStatus::Closed => "closed",
@@ -83,6 +97,36 @@ fn status_to_str(s: SegmentStatus) -> &'static str {
 fn oracle_matches_every_fixture() {
     let oracle = load_oracle();
     assert!(!oracle.entry.is_empty(), "oracle TOML must contain entries");
+
+    // Inventory contract: the oracle names every fixture file in the
+    // fixture directory exactly once (the oracle TOML itself excluded),
+    // so a file added without an oracle row -- or a duplicated row --
+    // fails here rather than being silently uncovered.
+    let mut row_fixtures: Vec<String> = oracle
+        .entry
+        .iter()
+        .map(|entry| entry.fixture().to_string())
+        .collect();
+    row_fixtures.sort();
+    assert!(
+        row_fixtures.windows(2).all(|w| w[0] != w[1]),
+        "oracle rows must not repeat a fixture: {row_fixtures:?}"
+    );
+    let mut on_disk: Vec<String> = fs::read_dir(fixtures_dir())
+        .expect("fixture directory readable")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name != "disk_log_oracle.toml")
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        row_fixtures, on_disk,
+        "oracle must cover every committed fixture file, and only those"
+    );
 
     for entry in &oracle.entry {
         match entry {
