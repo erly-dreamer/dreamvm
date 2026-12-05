@@ -4369,6 +4369,9 @@ fn is_apply_entry(env: &InterpTurnEnv<'_, '_>, fun_atom: u32) -> bool {
 /// The symbolic `[{M, F, A, Location}]` list of `frames`, innermost first
 /// (`erts_build_mfa_item`, beam_common.c), interleaved with `ShadowRing` elided
 /// tail-call frames and `caller_frames` cross-language transitions when armed.
+/// A raw trace's first frame is the raise site, which OTP keeps whatever
+/// `backtrace_depth` is (`build_stacktrace`, beam_common.c), so the cap floors
+/// at one frame.
 fn alloc_symbolic_frames(env: &mut InterpTurnEnv<'_, '_>, mfas: Vec<FrameDesc>) -> RawWord {
     let max_frames = backtrace_depth(env).max(1);
     alloc_symbolic_frames_capped(env, mfas, max_frames)
