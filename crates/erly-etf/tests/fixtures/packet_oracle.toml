@@ -1,6 +1,16 @@
-# packet_oracle.toml -- committed differential oracle for erly-packet
+# packet_oracle.toml: committed differential oracle for erly_etf::packet
 # OTP (mise-pinned canonical): 29.1.2
 otp_version = "29.1.2"
+#
+# Provenance: each `expected_etf_hex` is `term_to_binary` of
+# `erlang:decode_packet/3` for the row's type, input bytes, and
+# `{packet_size, _}` / `{line_length, _}` options on the mise-pinned
+# OTP. Regenerate by replaying the rows through the pinned OTP and
+# recording the result terms' `term_to_binary` bytes. One exception:
+# `line_custom_delim` covers erly's additive custom-delimiter option,
+# which pinned OTP rejects (decode_packet has no `{delimiter, _}`
+# option); its expected bytes are erly's own contract, not an OTP
+# capture.
 
 [[cases]]
 name = "raw_empty"

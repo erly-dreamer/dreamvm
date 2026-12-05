@@ -18,7 +18,9 @@
 #   kind          -- "format", "format_chardata", or "write"
 #   format        -- the format string ('-' for write cases)
 #   output_hex    -- rendered UTF-8, or chardata ETF for format_chardata
-#   args_etf_hex  -- hex of term_to_binary(Args) (the exact Term values)
+#   args_etf_hex  -- hex of term_to_binary(Args) for format rows (the
+#                    exact argument list); for write rows, hex of
+#                    term_to_binary(Term) (the single echoed term)
 
 [[entry]]
 description = "literal: plain text"
@@ -168,7 +170,7 @@ output_hex = "5B317C325D"
 args_etf_hex = "836C000000016C00000001610161026A"
 
 [[entry]]
-description = "w: map"
+description = "w: map (2-pair flatmap; wire order already term-sorted)"
 kind = "format"
 format = "~w"
 output_hex = "237B61203D3E20312C62203D3E20327D"
@@ -294,7 +296,7 @@ output_hex = "3132333435363738393031323334352E30"
 args_etf_hex = "836C000000014642DC12218377DE406A"
 
 [[entry]]
-description = "float: 1.0e15 goes scientific despite being shorter"
+description = "float: 1.0e15 goes scientific past the fixed exponent bound"
 kind = "format"
 format = "~w"
 output_hex = "312E30653135"
