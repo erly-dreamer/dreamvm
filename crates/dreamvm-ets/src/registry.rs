@@ -2110,6 +2110,10 @@ impl CoreEtsTable {
                 if self.table_type == TableType::OrderedSet {
                     Some(RawWord::atom(ATOM_FALSE))
                 } else {
+                    // Keeps OTP's eight-element shape. DREAM's hash storage has
+                    // no OTP chain table, so the slot count, chain averages,
+                    // deviations and chain bounds are nominal figures; only the
+                    // kept-object count and lock count describe this table.
                     // Chains hold the objects kept by a fixation as well.
                     let (kept, len, lock_count) = {
                         let _lock = self.mutation_read();
@@ -2295,7 +2299,8 @@ impl CoreEtsRegistry {
         }
     }
 
-    /// Installs VM process-liveness and `'ETS-TRANSFER'` delivery hooks.
+    /// Replaces every host hook: process liveness, `'ETS-TRANSFER'` delivery,
+    /// the self-message sink, and the scheduler count.
     pub fn set_host_hooks(&self, hooks: CoreEtsHostHooks) {
         *self
             .host_hooks
@@ -2311,6 +2316,11 @@ impl CoreEtsRegistry {
 
     /// Settles all tables owned or fixed by `exiting_pid` and delivers `'ETS-TRANSFER'`
     /// messages to live heirs via the configured [`CoreEtsHostHooks`].
+    ///
+    /// An heir that is the exiting owner itself never inherits. Without an
+    /// `is_alive` hook every other heir counts as live. A live heir set with
+    /// `{heir, Pid}` and no data takes ownership silently: no transfer event is
+    /// produced for it.
     pub fn notify_owner_exit(&self, exiting_pid: RawWord) -> CoreEtsOwnerExitBatch {
         let hooks = self
             .host_hooks
@@ -3750,7 +3760,7 @@ impl CoreEtsRegistry {
             eot,
         )
     }
-    /// Exports `(next_id, tables_in_creation_order)` for `SNAP-1` boot snapshot capture.
+    /// Exports `(next_id, tables_in_creation_order)` for boot snapshot capture.
     ///
     /// The registry directory read guard and each table's metadata guard are
     /// held across the ordered walk, while sharded row storage is read shard by
@@ -4129,10 +4139,15 @@ fn ordered_key_bounds(
 }
 
 /// Which slots a hash select visits (`analyze_pattern` in `erl_db_hash.c`).
+///
+/// Non-wildcard heads without a key at the table's key position cannot match
+/// any object and are ignored when choosing a plan.
 enum HashKeyPlan {
+    /// No head can match any object.
     NothingCanMatch,
-    /// Every head binds its key fully: only those keys' slots.
+    /// Every head that can match binds its key fully: only those keys' slots.
     Keys(Vec<RawWord>),
+    /// Some head is a wildcard or leaves its key partly unbound.
     Scan,
 }
 
@@ -4789,59 +4804,12 @@ fn parse_one_counter_op_against_row(
     target_arity: usize,
     allow_bare_int: bool,
 ) -> Result<CounterOp, HeapErr> {
-    let op = if allow_bare_int && dreamvm_core_heap::bigint::is_integer_in_heap(heap, op_word) {
-        if default_pos > target_arity {
-            set_ets_cause("position");
-            return Err(HeapErr::BadArg);
-        }
-        CounterOp::incr(default_pos, op_word)
-    } else {
-        let tail = heap
-            .object_tail(op_word, TAG_TUPLE)
-            .ok_or(HeapErr::BadArg)?;
-        let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
-        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
-            return Err(HeapErr::BadArg);
-        }
-        let (pos_word, incr, thresh_set) = match RawWord::header_payload(hdr) {
-            2 => {
-                let pos_w = *tail.get(1).ok_or(HeapErr::BadArg)?;
-                let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
-                if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr) {
-                    return Err(HeapErr::BadArg);
-                }
-                (pos_w, incr, None)
-            }
-            4 => {
-                let pos_w = *tail.get(1).ok_or(HeapErr::BadArg)?;
-                let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
-                let thresh = *tail.get(3).ok_or(HeapErr::BadArg)?;
-                let set_v = *tail.get(4).ok_or(HeapErr::BadArg)?;
-                if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, incr)
-                    || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, thresh)
-                    || !dreamvm_core_heap::bigint::is_integer_in_heap(heap, set_v)
-                {
-                    return Err(HeapErr::BadArg);
-                }
-                (pos_w, incr, Some((thresh, set_v)))
-            }
-            _ => return Err(HeapErr::BadArg),
-        };
-        let pos = pos_word.as_small().ok_or(HeapErr::BadArg)?;
-        if usize::try_from(pos).ok() == Some(keypos_1based) {
-            set_ets_cause("keypos");
-            return Err(HeapErr::BadArg);
-        }
-        if pos < 1 || (pos as usize) > target_arity {
-            set_ets_cause("position");
-            return Err(HeapErr::BadArg);
-        }
-        let pos_1based = pos as usize;
-        match thresh_set {
-            Some((thresh, set_v)) => CounterOp::with_threshold(pos_1based, incr, thresh, set_v),
-            None => CounterOp::incr(pos_1based, incr),
-        }
-    };
+    let op =
+        parse_one_counter_op_syntax(heap, op_word, keypos_1based, default_pos, allow_bare_int)?;
+    if op.pos_1based > target_arity {
+        set_ets_cause("position");
+        return Err(HeapErr::BadArg);
+    }
     let elem = tuple_element_1based(heap, target_row, op.pos_1based)?;
     if !dreamvm_core_heap::bigint::is_integer_in_heap(heap, elem) {
         return Err(HeapErr::BadArg);
@@ -4874,6 +4842,10 @@ fn parse_match_var_name(name: &str) -> Option<u8> {
     u8::try_from(val).ok()
 }
 
+/// Whether `w` holds no `'_'` or `'$N'` variable inside atoms, lists and tuples.
+///
+/// Maps are not descended: callers reject map-bearing replacement keys
+/// before asking, as `db_match_eq_body` in `erl_db_util.c` does.
 fn pattern_has_no_match_vars(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> bool {
     let mut stack = vec![w];
     while let Some(cur) = stack.pop() {
