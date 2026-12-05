@@ -617,10 +617,12 @@ fn truncate_panic_message_fits_and_respects_char_boundaries() {
         "a message under the cap is returned unchanged"
     );
 
-    // A string of 3-byte codepoints ('あ' = 3 bytes). 100 * 3 = 300 bytes > cap;
-    // 256 is not a multiple of 3, so a naive byte cut would split a codepoint.
-    // The retained prefix is the first 85 codepoints (255 bytes).
-    let wide = "あ".repeat(100);
+    // A string of 3-byte codepoints over the cap: an 85-codepoint 'あ' prefix
+    // plus a 15-codepoint 'い' suffix = 300 bytes. 256 is not a multiple of 3,
+    // so a naive byte cut would split a codepoint; the retained prefix is the
+    // first 85 codepoints (255 bytes). The suffix codepoints differ from the
+    // prefix, so returning the last 255 bytes cannot pass this fixture.
+    let wide = format!("{}{}", "あ".repeat(85), "い".repeat(15));
     let truncated = truncate_panic_message(&wide);
     assert_eq!(truncated, "あ".repeat(85), "the cap keeps whole codepoints");
     assert!(

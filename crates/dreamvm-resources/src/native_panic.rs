@@ -112,7 +112,10 @@ mod rust_panic_message_tests {
 
     #[test]
     fn construction_truncates_on_the_existing_utf8_boundary() {
-        let wide = "あ".repeat(100);
+        // The trailing codepoints differ from the retained prefix, so a
+        // truncation that returned the last 255 bytes could not reproduce
+        // the expected prefix.
+        let wide = format!("{}{}", "あ".repeat(85), "い".repeat(15));
         let message = RustPanicMessage::new(&wide);
         // The cap retains the first 85 whole 'あ' codepoints (255 bytes).
         assert_eq!(message.as_str(), "あ".repeat(85));
