@@ -17,12 +17,16 @@
 //! - `replace/3,4`: default, `[global]`, `{insert_replaced,Pos}`,
 //!   `{insert_replaced,[Pos]}`, `{scope,_}`, multi-pattern, fun replacement.
 //! - `part/2,3`: positive len, negative len (counts backwards), badarg.
-//! - `bin_to_list/1,2,3`: full, with `{Pos,Len}`, 3-arg, negative Len, badarg.
+//! - `bin_to_list/1,2,3`: full, with `{Pos,Len}`, 3-arg, negative Len, badarg,
+//!   plus `erlang:binary_to_list/3` on an unaligned bitstring view and on the
+//!   empty binary.
 //! - `erlang:bitstring_to_list/1`: partial tail, unaligned view, badarg, and
 //!   a list longer than one yielding slice.
-//! - `copy/1,2`.
-//! - `encode_unsigned/1,2`, `decode_unsigned/1,2` (big + little endian, zero,
-//!   large bignum).
+//! - `copy/1,2` (the long copy is checked over its whole content, not a
+//!   window).
+//! - `encode_unsigned/1,2`; `decode_unsigned/1,2` with the default (big) and
+//!   explicit big/little arities, zero, leading-zero padding, and a large
+//!   bignum.
 //! - `encode_hex/1,2` (uppercase + lowercase), `decode_hex/1` (mixed case, odd
 //!   length badarg, non-hex badarg).
 //! - `longest_common_prefix/1`, `longest_common_suffix/1` (incl. empty-list
@@ -43,7 +47,8 @@
 //!   iolist, latin1 in, UTF-8 out, and the exact `{error,_,_}` /
 //!   `{incomplete,_,_}` shapes (a known divergence-prone surface), including
 //!   surrogate, negative, and bignum list elements and the nested `Rest`.
-//! - `characters_to_list/1,2`: same shape families.
+//! - `characters_to_list/1,2`: same shape families, with paired residual rows
+//!   for binary tails and multi-width incomplete input.
 //! - The remainders of the conversions OTP runs in `unicode.erl` (UTF-16 and
 //!   UTF-32 input, output other than UTF-8): failing integers, fragments
 //!   joined across binaries, and binaries longer than 8,192 bytes converted
@@ -161,8 +166,8 @@ main(_) ->
     Pr("match3_scope_negative", binary:match(<<"hello">>, <<"l">>, [{scope, {5, -3}}])),
     Pr("match3_scope_minimum", Bg(fun() -> binary:match(<<"ab">>, <<"a">>, [{scope, {2, -9223372036854775808}}]) end)),
     Pr("match2_multi",    binary:match(<<"foobar">>, [<<"foo">>, <<"bar">>])),
-    %% The shorter match ends at the selected scan window boundary; the
-    %% longer match completes in the next window.
+    %% Both candidate matches start 39998 bytes into the subject; only the
+    %% returned {Pos, Len} is observable, and it must select the longer match.
     MatchPrefix = binary:copy(<<"x">>, 39998),
     Pr("match2_cross_window_longest",
        binary:match(<<MatchPrefix/binary, "abc">>, [<<"ab">>, <<"abc">>])),
@@ -203,6 +208,10 @@ main(_) ->
     Pr("b2l_zero", binary:bin_to_list(<<"hello">>, 0, 0)),
     Pr("b2l_badarg1", Bg(fun() -> binary:bin_to_list(<<"hi">>, {0, 10}) end)),
     Pr("b2l_badarg2", Bg(fun() -> binary:bin_to_list(<<"hi">>, 0, 10) end)),
+    %% The two `b2l3_unaligned`/`b2l3_empty_badarg` rows call the plain
+    %% `erlang:binary_to_list/3` BIF on an unaligned bitstring view and on the
+    %% empty binary: the boundary underneath the `binary` wrapper, distinct
+    %% from the ordinary-binary calls above.
     <<_:1, Unaligned:24/bitstring, _:7>> = <<1:1, "abc", 0:7>>,
     Pr("b2l3_unaligned", erlang:binary_to_list(Unaligned, 2, 3)),
     Pr("b2l3_empty_badarg", Bg(fun() -> erlang:binary_to_list(<<>>, 1, 1) end)),
@@ -235,7 +244,10 @@ main(_) ->
     Pr("copy2_0", binary:copy(<<"ab">>, 0)),
     Pr("copy2_1", binary:copy(<<"ab">>, 1)),
     LongCopy = binary:copy(<<"ab">>, 25001),
-    Pr("copy2_cross_window", {byte_size(LongCopy), binary:part(LongCopy, 39998, 6)}),
+    %% Check the whole copy: every 2-byte window over all 25001 repetitions
+    %% must be "ab", not just one selected slice past the first window.
+    CopyPairs = [binary:part(LongCopy, 2 * I, 2) || I <- lists:seq(0, 25000)],
+    Pr("copy2_cross_window", {byte_size(LongCopy), lists:usort(CopyPairs), binary:part(LongCopy, 39998, 6)}),
 
     %% --- binary:encode_unsigned/{1,2}, decode_unsigned/{1,2} ---
     Pr("enc_u1_zero",     binary:encode_unsigned(0)),
@@ -248,6 +260,7 @@ main(_) ->
     Pr("dec_u1_small",    binary:decode_unsigned(<<255>>)),
     Pr("dec_u1_multi",    binary:decode_unsigned(<<0, 188, 97, 78>>)),
     Pr("dec_u_le",        binary:decode_unsigned(<<78, 97, 188, 0>>, little)),
+    Pr("dec_u_be",        binary:decode_unsigned(<<0, 188, 97, 78>>, big)),
     Pr("dec_u_empty",     binary:decode_unsigned(<<>>)),
     Pr("dec_u_leading0",  binary:decode_unsigned(<<0, 0, 1>>)),
     Pr("dec_u_long_zero_prefix", binary:decode_unsigned(
@@ -560,7 +573,10 @@ main(_) ->
     Pr("ctl2_utf8",    unicode:characters_to_list(<<"hello">>, utf8)),
     Pr("ctl2_latin1",  unicode:characters_to_list(<<192, 193>>, latin1)),
     Pr("ctl_err_inv",  unicode:characters_to_list(<<128>>, utf8)),
+    Pr("ctl_err_bin_tail", unicode:characters_to_list([$x | <<$a, 255>>])),
     Pr("ctl_inc_2b",   unicode:characters_to_list(<<16#C3>>, utf8)),
+    Pr("ctl_inc_3b",   unicode:characters_to_list(<<16#E2, 16#82>>, utf8)),
+    Pr("ctl_inc_4b",   unicode:characters_to_list(<<16#F0, 16#9F>>, utf8)),
     Pr("ctl_empty",    unicode:characters_to_list(<<>>)),
     Pr("ctl_badarg_atom", Bg(fun() -> unicode:characters_to_list([foo]) end)),
     Pr("ctl_err_surrogate_list",   unicode:characters_to_list([$a, 16#D800, $b])),
