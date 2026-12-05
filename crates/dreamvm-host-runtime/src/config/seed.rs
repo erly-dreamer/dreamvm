@@ -1,61 +1,48 @@
 #![forbid(unsafe_code)]
-//! Seeding the application-environment table (`ac_tab`) from parsed config.
+//! The preboot application-environment view built from parsed config.
 //!
-//! ## Ownership boundary (boot path vs config parsing)
+//! ## Ownership boundary (config parsing vs boot)
 //!
 //! This module owns *ingestion*: turning parsed `sys.config` and `.app`
-//! resources into `(app_name, key_name, val)` tuples ([`EnvTuple`]) that the
-//! boot path can emit as `ets:insert(ac_tab, {{env, App, Key}, Val})` Apply
-//! directives after `application_controller` has started and created `ac_tab`
-//! itself.
+//! resources into `(app_name, key_name, val)` tuples ([`EnvTuple`]). OTP's
+//! real boot seeds `ac_tab` itself: `application_controller:init/2` creates
+//! the table and `application:load` reads each `.app` resource, while the
+//! launcher passes `sys.config` files through as `-config` init flags. The
+//! collected tuples are the launcher's merged preboot view of that
+//! environment, consulted for DREAM's own launch decisions (for example
+//! `dist_listen`, `net_ticktime`, `sync_nodes_timeout`, and `epmd_module`
+//! under `kernel`) via [`kernel_env_value`]. The daemon's collector extends
+//! the view with app-env entries taken from the effective `vm.args` and
+//! inline `erl_flags`, appended after the `sys.config` rows.
 //!
 //! ## Why tuples instead of direct ETS writes
 //!
 //! The real OTP `application_controller:init/2` creates `ac_tab` itself
 //! (`ets:new(ac_tab, [set, public, named_table, {read_concurrency,true}])`).
 //! Pre-creating the table before the AC starts causes the AC's `ets:new` to
-//! `badarg` on an already-present named table. Returning raw tuples from this
-//! module keeps config parsing free of ETS writes; the boot wiring in
-//! `daemon_cmd.rs` emits one
-//! `BootInstruction::Apply(ets:insert(ac_tab, Object))` per tuple, placed
-//! after the `kernelProcess(application_controller, ...)` instruction so the
-//! AC's `init/2` always runs first.
-//!
-//! ## Boot order and precedence
-//!
-//! 1. **`.app` env**: the `{env, [...]}` key of the application resource.
-//!    [`collect_env_tuples_from_app`] extracts these (precedence rung 1).
-//! 2. **`sys.config`**: the operator's per-deployment overrides.
-//!    [`collect_env_tuples_from_sys_config`] extracts these (rung 2).
-//! 3. **`set_env/3` at runtime**: the running code's own writes via the real
-//!    OTP `application_controller` gen_server.
-//!
-//! The net order is `set_env > sys.config > .app env`, matching OTP.
-//!
+//! `badarg` on an already-present named table. This module therefore only
+//! builds the raw tuple view: config parsing stays free of ETS writes and of
+//! VM-owned terms, and consumers read values directly out of the slice (see
+//! [`kernel_env_value`]).
 use erly_release::app_resource::App;
 use erly_release::config::SysConfig;
 
 /// A raw `(application_name, key_name, value)` env triple.
 ///
-/// These are collected from `.app` env sections and `sys.config` files and
-/// handed to the boot wiring layer, which emits one
-/// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
-/// tuple, placed after the `kernelProcess(application_controller, ...)`
-/// instruction so the AC's `ets:new(ac_tab, ...)` in `init/2` runs first.
-///
-/// The value is kept as an [`erly_etf::Term`] so config stays free of
-/// `dreamvm-core-heap` terms in the collection path (conversion to DREAM terms happens
-/// inside the boot-wiring layer when constructing the Apply arg list).
-///
-/// OTP's `application_controller` writes `{{env, App, Key}, Val}` into
-/// `ac_tab` via `set_env_l/2` after the AC is running.
+/// These are collected from `.app` env sections and `sys.config` files into
+/// the launcher's merged preboot view; values stay untouched
+/// [`erly_etf::Term`]s so the collection path stays free of ETS writes and of
+/// `dreamvm-core-heap` terms. Consumers borrow values straight out of the
+/// slice (see [`kernel_env_value`]); OTP's boot owns the real `ac_tab`
+/// contents (`application_controller:init/2` creates the table and writes
+/// `{env, App, Key}` entries; runtime `set_env_l/2` writes follow the AC).
 pub type EnvTuple = (String, erly_etf::Term, erly_etf::Term);
 
 /// Collect env tuples from a `.app` resource's `{env, [...]}` section.
 ///
-/// Returns one `(app_name, key_atom, val)` entry per key in the env list.
-/// The app name is taken from [`App::name`].
-///
+/// Returns one `(app_name, key_atom, val)` entry per input row of the env
+/// list, in input order; duplicate keys are not deduplicated. The app name is
+/// taken from [`App::name`].
 pub fn collect_env_tuples_from_app(app: &App) -> Vec<EnvTuple> {
     let app_name = app.name.as_str().to_owned();
     app.env
@@ -75,7 +62,6 @@ pub fn collect_env_tuples_from_app(app: &App) -> Vec<EnvTuple> {
 /// Walks the merged per-application env (OTP `merge_env/2` last-wins across
 /// duplicate `App` entries) and returns one `(app_name, key_atom, val)` entry
 /// per `(App, Key)` pair.
-///
 pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
     let mut out = Vec::new();
     for (app, env) in config.merged_env() {
@@ -88,7 +74,8 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
     out
 }
 
-/// Borrow an application's final kernel value from the boot seed stream.
+/// Borrow the last value recorded for `name` under the `kernel` application
+/// in the boot seed stream (later rows override earlier ones).
 pub fn kernel_env_value<'env>(env: &'env [EnvTuple], name: &str) -> Option<&'env erly_etf::Term> {
     env.iter().rev().find_map(|(app, key, value)| {
         (app == "kernel" && matches!(key, erly_etf::Term::Atom(atom) if atom.as_str() == name))
@@ -110,9 +97,15 @@ mod tests {
 
         let tuples = collect_env_tuples_from_app(&app);
 
+        assert_eq!(tuples.len(), 1, "one entry per input env row");
+        assert_eq!(tuples[0].0, "demo");
         assert!(matches!(
             &tuples[0].1,
             erly_etf::Term::Atom(atom) if atom.as_str() == key
+        ));
+        assert!(matches!(
+            &tuples[0].2,
+            erly_etf::Term::Atom(atom) if atom.as_str() == "ok"
         ));
     }
 
@@ -124,9 +117,15 @@ mod tests {
 
         let tuples = collect_env_tuples_from_sys_config(&config);
 
+        assert_eq!(tuples.len(), 1, "one entry per merged (app, key) pair");
+        assert_eq!(tuples[0].0, "kernel");
         assert!(matches!(
             &tuples[0].1,
             erly_etf::Term::Atom(atom) if atom.as_str() == key
+        ));
+        assert!(matches!(
+            &tuples[0].2,
+            erly_etf::Term::Atom(atom) if atom.as_str() == "ok"
         ));
     }
 }
