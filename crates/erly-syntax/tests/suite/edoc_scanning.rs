@@ -82,35 +82,9 @@ fn function_header_with_two_tags_gives_one_section() {
     assert_eq!(sec.tags[1].name, TagName::Spec);
 }
 
-#[test]
-fn two_blocks_separated_by_blank_line_give_two_sections() {
-    let src = "%% @doc block one\n\n%% @doc block two\n";
-    let sections = extract_docs(src);
-    assert_eq!(sections.sections.len(), 2, "{sections:?}");
-}
-
-#[test]
-fn two_blocks_separated_by_code_give_two_sections() {
-    let src = "%% @doc block one\nfoo() -> ok.\n%% @doc block two\n";
-    let sections = extract_docs(src);
-    assert_eq!(sections.sections.len(), 2, "{sections:?}");
-}
-
-#[test]
-fn alias_return_normalises() {
-    let src = "%% @return the value\n";
-    let sections = extract_docs(src);
-    assert_eq!(sections.sections.len(), 1);
-    assert_eq!(sections.sections[0].tags[0].name, TagName::Returns);
-}
-
-#[test]
-fn alias_todo_uppercase_normalises() {
-    let src = "%% @TODO clean this up\n";
-    let sections = extract_docs(src);
-    assert_eq!(sections.sections.len(), 1);
-    assert_eq!(sections.sections[0].tags[0].name, TagName::Todo);
-}
+// Section-boundary custody (blank-line and code-line delimiters) lives in
+// `edoc_blocks.rs`; alias-normalisation custody (`@return`, `@TODO`) lives
+// in `edoc_tag_names.rs`. Those suites own those assertions.
 
 #[test]
 fn leading_whitespace_preserved_in_body() {
@@ -140,7 +114,7 @@ fn latin1_body_characters_preserved() {
     let src = "%% @doc Caf\u{00E9} au lait\n";
     let sections = extract_docs(src);
     let body = &sections.sections[0].tags[0].body;
-    assert!(body.contains('\u{00E9}'), "expected latin-1 char in body");
+    assert_eq!(body, "Caf\u{00E9} au lait", "body preserved verbatim");
 }
 
 #[test]
@@ -269,11 +243,15 @@ fn at_sign_not_followed_by_valid_name_char_is_not_a_tag() {
     let sections = extract_docs(src);
     // The block contains `@doc` so it has a section.
     assert_eq!(sections.sections.len(), 1);
-    // `@1nvalid` is treated as body text (in leading_body or current tag body),
+    // `@1nvalid` and the prose line are retained as leading body text;
     // `@doc` starts the actual tag.
     let sec = &sections.sections[0];
     assert_eq!(sec.tags.len(), 1);
     assert_eq!(sec.tags[0].name, TagName::Doc);
+    assert_eq!(
+        sec.leading_body, "@1nvalid tag name\nplain prose",
+        "the rejected marker line must be retained as prose, not dropped: {sec:?}"
+    );
 }
 
 #[test]
