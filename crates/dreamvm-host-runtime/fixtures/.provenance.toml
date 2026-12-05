@@ -12,8 +12,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-12-05T09:15:01Z"
-git_commit       = "c5893ddf8332125df2670d81f614cbe2a278ef15"
+generated_at     = "2026-12-05T12:11:18Z"
+git_commit       = "ec76054caea4d283ab96832b0991bec198175fbd"
 
 [sources]
 "Elixir.DreamVM" = "1be6d58106c9099554448cb221e393ca1bf25a7f47b0e9c8fea4843a320a3569"
@@ -42,6 +42,6 @@ dreamvm_sim = "3fd498893e2b23b84b5d4f704b4fd512e08b8004a7cfd17d2939149f50cb5202"
 on_load_refused = "71fc311f4b5256bd425a68c9f808d4111460cef67d06cf57cf8f2b49a92b87e6"
 on_load_slow = "5e71d1bd9b8c0dd228cb7bc74d0a6448d2c24e137f706a3570462b229c66a7c3"
 port_name_probe = "09b73a800f2ebf2dfd6e10faaf4224b562563095a6044a13d7fa32c904b7011e"
-safe_export_probe = "29ff8c84ea41d3a24201b09ccbe28e948bdbc36ab50be9f77eab9ae018ac1729"
+safe_export_probe = "df5df0bf2d819b8955169077101d30f98da5cffe6cd8f9c5bb3b6d9cbf65fe2a"
 sdk_is_alive_probe = "cec7988cd48f467f65abe054b811d6f6b765bbf401b551aa26d0b797ce944aaf"
 undef_inside = "8dde01fdb97ddb30c94849107fa0bde8494ff760ad7d0bdcba24695978f891ac"

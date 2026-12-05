@@ -109,10 +109,25 @@ fn safe_binary_to_term_requires_an_active_export() {
         .node()
         .eval_blocking::<OwnedTerm, OwnedTerm>("safe_export_probe", "run", &[], TIMEOUT)
         .expect("probe runs");
+    // Pinned OTP 29.1.2 returns {badarg, {m, f}, 1, true} for this probe:
+    // the runtime-interned names match the decoded fun identity, the safe
+    // decode rejects an inactive export even though both atoms are interned,
+    // and an active export still decodes.
+    let (safe, admitted, arity, active) = result
+        .decode::<(Atom, (Atom, Atom), i64, bool)>()
+        .expect("probe tuple");
     assert_eq!(
-        result.decode::<(Atom, bool, bool)>().unwrap(),
-        (atom("badarg"), true, true)
+        safe,
+        atom("badarg"),
+        "inactive export must fail safe decode"
     );
+    assert_eq!(
+        admitted,
+        (atom("m"), atom("f")),
+        "runtime interning must yield exactly the encoded names"
+    );
+    assert_eq!(arity, 1, "ordinary decode must yield the encoded arity");
+    assert!(active, "an active export decodes under safe");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
