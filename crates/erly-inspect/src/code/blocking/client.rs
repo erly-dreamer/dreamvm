@@ -1,4 +1,4 @@
-//! `CodeClient` connection type and BIF wrappers.
+//! `CodeClient` connection type and `code` function wrappers.
 
 use std::time::Duration;
 
@@ -81,7 +81,7 @@ impl<A: Adapter> CodeClient<A> {
     /// already-authenticated `(adapter, rpc, peer_info)` triple produced
     /// elsewhere (for example by another facade that already ran the EPMD
     /// lookup + dist handshake). The parts are **moved into this client**;
-    /// serving several BIF-family clients from one connection requires a
+    /// serving several same-codec clients from one connection requires a
     /// caller-supplied transport that supports sharing. Also the entry
     /// point tests use to drive the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock::MockAdapter`.
@@ -225,14 +225,14 @@ impl<A: Adapter> CodeClient<A> {
     /// process lingers in it (holds a direct reference to the old code).
     ///
     /// Returns:
-    /// - `Ok(SoftPurgeResult::Purged)` -- the purge succeeded; old code is
-    ///   gone.
-    /// - `Ok(SoftPurgeResult::BlockedByProcess)` -- the purge was **not**
+    /// - `Ok(SoftPurgeResult::Purged)`: the purge was not blocked (old
+    ///   code was removed, or no old code existed).
+    /// - `Ok(SoftPurgeResult::BlockedByProcess)`: the purge was **not**
     ///   performed because at least one process is still using the old
     ///   version. This is NOT an error; it is a meaningful signal that the
     ///   caller must handle (retry, wait, alert, etc.).
     ///
-    /// Reference: `lib/kernel/src/code.erl:738-740`.
+    /// Reference: `lib/kernel/src/code.erl:724-740`.
     pub fn soft_purge(&mut self, module: &Atom) -> Result<SoftPurgeResult, CodeClientError> {
         let reply = self.0.run_rpc(encode_soft_purge_call(module))?;
         parse_soft_purge_reply(reply).map_err(Into::into)
@@ -260,9 +260,10 @@ impl<A: Adapter> CodeClient<A> {
     /// Query `code:get_path/0`.
     ///
     /// Returns the code server's current load path -- an ordered list of
-    /// filesystem directories searched for `.beam` files. Empty in
-    /// principle (the wire allows it); in practice the live BEAM has at
-    /// least `kernel` and `stdlib` paths.
+    /// filesystem directories searched for `.beam` files. The list can be
+    /// empty (the code server accepts `set_path([])`, and the wire carries
+    /// an empty list); a freshly booted node has at least the `kernel` and
+    /// `stdlib` directories.
     ///
     /// Reference: `lib/kernel/src/code.erl` `code:get_path/0`.
     pub fn get_path(&mut self) -> Result<Vec<String>, CodeClientError> {
@@ -275,7 +276,7 @@ impl<A: Adapter> CodeClient<A> {
     /// Query `code:get_mode/0`.
     ///
     /// Returns `CodeMode::Interactive` or `CodeMode::Embedded`. The mode is
-    /// fixed at boot via the `-mode` argument; this BIF is informational
+    /// fixed at boot via the `-mode` argument; this call is informational
     /// and never mutates code-server state.
     ///
     /// Reference: `lib/kernel/src/code.erl` `code:get_mode/0`.
@@ -689,8 +690,8 @@ impl<A: Adapter> CodeClient<A> {
 
     /// Return runtime debugger metadata for `module`.
     ///
-    /// Requires OTP 28.0 or later on the peer (the BIF's `-doc` marks it
-    /// `since OTP 28.0`); older peers answer with a badrpc `undef`.
+    /// Requires OTP 28.0 or later on the peer (the function's `-doc` marks
+    /// it `since OTP 28.0`); older peers answer with a badrpc `undef`.
     pub fn get_debug_info(&mut self, module: &Atom) -> Result<DebugInfo, CodeClientError> {
         let reply = self.0.run_rpc(encode_get_debug_info_call(module))?;
         parse_get_debug_info_reply(reply).map_err(Into::into)

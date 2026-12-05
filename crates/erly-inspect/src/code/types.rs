@@ -1,4 +1,4 @@
-//! Typed reply shapes for the `code` BIF family.
+//! Typed reply shapes for the `code` module's RPC API.
 //!
 //! - [`ModuleEntry`] -- one element of the `all_loaded/0` list.
 //! - [`ModuleSource`] -- the file-or-special-atom where a module lives.
@@ -10,7 +10,7 @@
 //!   because a process is still using the old version"; that is why this
 //!   is a sum type rather than a boolean.
 //! - [`PathCache`] -- the `cache | nocache` flag accepted by the cache-aware
-//!   path-management BIFs.
+//!   path-management functions.
 //! - [`PathNameOrDir`] -- the `atom() | file:filename()` union `del_path/1`
 //!   accepts.
 //! - [`AddPathOutcome`] -- result of `add_path/1`, `add_patha/1`,
@@ -18,17 +18,16 @@
 //! - [`SetPathOutcome`] -- result of `set_path/1`.
 //! - [`DelPathOutcome`] -- result of `del_path/1`.
 //! - [`ReplacePathOutcome`] -- result of `replace_path/2,3`.
-//! - [`LoadErrorReason`] -- the shared error-atom family for code-loading
-//!   BIFs (`load_file/1`, `load_abs/1,2`, `load_binary/3`,
+//! - [`LoadErrorReason`] names the shared error-atom family for the
+//!   code-loading functions (`load_file/1`, `load_abs/1,2`, `load_binary/3`,
 //!   `ensure_loaded/1`, `ensure_modules_loaded/1`).
 //! - [`LoadOutcome`] -- `{module, Module} | {error, Reason}` result for the
-//!   single-module load BIFs.
+//!   single-module load functions.
 //! - [`EnsureModulesLoadedOutcome`] -- `ok | {error, [{Module, What}]}`
 //!   result of `ensure_modules_loaded/1`.
 //! - [`DeleteResult`] -- wraps the `delete/1` boolean as `deleted`.
 //!
-//! Reference: `lib/kernel/src/code.erl` and
-//! `lib/kernel/doc/references/code.md`.
+//! Reference: `lib/kernel/src/code.erl`.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -98,7 +97,9 @@ pub struct ModuleEntry {
 /// OTP type: `-type module_status() :: not_loaded | loaded | modified | removed`.
 ///
 /// - `not_loaded` -- the module is not currently loaded.
-/// - `loaded` -- the module is loaded and the on-disk file matches.
+/// - `loaded` is the loaded state. For file-backed modules the on-disk
+///   file also matches what was loaded; preloaded and generated-code
+///   modules report `loaded` without any on-disk comparison.
 /// - `modified` -- the module is loaded but the on-disk file has changed
 ///   since it was loaded.
 /// - `removed` -- the module is loaded but the on-disk file no longer exists.
@@ -108,7 +109,9 @@ pub struct ModuleEntry {
 pub enum ModuleStatus {
     /// `not_loaded` -- the module is not currently loaded.
     NotLoaded,
-    /// `loaded` -- the module is loaded and the on-disk file matches.
+    /// `loaded` names the loaded state. For file-backed modules the
+    /// on-disk file matches what was loaded; preloaded and generated-code
+    /// modules report `loaded` without an on-disk comparison.
     Loaded,
     /// `modified` -- the module is loaded but the on-disk file changed
     /// since it was loaded.
@@ -157,7 +160,8 @@ pub struct PurgeResult {
 /// This is a semantic sum, not a boolean: the two outcomes have different
 /// meanings to the caller and must NOT be collapsed into a single `Ok(bool)`.
 ///
-/// - `Purged` -- OTP returned `true`; the old code has been removed.
+/// - `Purged`: OTP returned `true`; the purge was not blocked (old code
+///   was removed, or no old code existed).
 /// - `BlockedByProcess` -- OTP returned `false`; at least one process
 ///   still lingers in the old version (holds a direct reference to it) and
 ///   the purge was declined. This is
@@ -165,11 +169,12 @@ pub struct PurgeResult {
 ///   retry, wait, or take corrective action. Coercing it to an error would
 ///   hide information the caller needs.
 ///
-/// Reference: `lib/kernel/src/code.erl:738-740`;
-/// `lib/kernel/doc/references/code.md`.
+/// Reference: `lib/kernel/src/code.erl:724-740` (soft_purge/1 -doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SoftPurgeResult {
-    /// `true` from OTP: the old code has been purged.
+    /// `true` from OTP: the purge was not blocked. OTP returns `true` both
+    /// when old code was purged and when there was no old code to purge,
+    /// so this variant does not by itself establish that old code existed.
     Purged,
     /// `false` from OTP: the purge was declined because at least one
     /// process is still using the old version. Not an error; the caller
@@ -187,8 +192,9 @@ pub enum SoftPurgeResult {
 ///
 /// - `Interactive` -- the code server loads modules from the code path
 ///   on demand. This is the normal boot-time mode.
-/// - `Embedded` -- the code server requires modules to be pre-loaded via
-///   `code:load_binary/3`; demand loading is disabled.
+/// - `Embedded`: demand loading is disabled; modules must already be
+///   loaded (e.g. by boot-time loading or an explicit load call) before
+///   they are used.
 ///
 /// Reference: `lib/kernel/src/code.erl:1278-1279`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,10 +209,10 @@ pub enum CodeMode {
 // PathCache
 // ---------------------------------------------------------------------------
 
-/// The `cache | nocache` flag accepted by the explicit-cache arity of the
-/// path-management BIFs (`replace_path/3`, and OTP's `add_path/2`,
-/// `add_patha/2`, `add_pathz/2`, `set_path/2` -- not yet exposed by this
-/// codec; see the crate's scope doc "Known gaps").
+/// The `cache | nocache` flag accepted by the explicit-cache arities of the
+/// code-path functions. This codec exposes encoders for all of them:
+/// `add_path/2`, `add_patha/2`, `add_pathz/2`, the bulk `add_paths/2`,
+/// `add_pathsa/2`, `add_pathsz/2`, `set_path/2`, and `replace_path/3`.
 ///
 /// Controls whether the code server caches the directory's contents on
 /// first traversal. Does not affect the reply shape.
@@ -303,9 +309,9 @@ pub enum DelPathOutcome {
 
 /// Result of `code:replace_path/2` or `code:replace_path/3`.
 ///
-/// `BadArg` does not carry OTP's `{badarg, [Name, Dir]}` payload -- the same
-/// "drop the OTP-internal detail, keep the caller-facing outcome" choice
-/// [`PurgeResult`] makes for `WasOld` (see its docs).
+/// `BadArg` omits OTP's documented `{badarg, [Name, Dir]}` payload, whose
+/// list echoes the two arguments the caller passed, and keeps only the
+/// outcome.
 ///
 /// Reference: `lib/kernel/src/code.erl:1228-1266`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,7 +332,7 @@ pub enum ReplacePathOutcome {
 // LoadErrorReason
 // ---------------------------------------------------------------------------
 
-/// The shared `Reason` / `What` atom family for code-loading BIFs.
+/// The shared `Reason` / `What` atom family for the code-loading functions.
 ///
 /// OTP's `load_error_rsn()` covers `badfile | nofile | not_purged |
 /// on_load_failure | sticky_directory` (`lib/kernel/src/code.erl:459-463`).
@@ -366,8 +372,8 @@ pub enum LoadErrorReason {
 // LoadOutcome
 // ---------------------------------------------------------------------------
 
-/// Result of a single-module code-loading BIF: `load_file/1`, `load_abs/1,2`,
-/// `load_binary/3`, or `ensure_loaded/1`.
+/// Result of a single-module code-loading function: `load_file/1`,
+/// `load_abs/1,2`, `load_binary/3`, or `ensure_loaded/1`.
 ///
 /// OTP type: `load_ret() :: {error, load_error_rsn()} | {module, module()}`
 /// (`lib/kernel/src/code.erl:464-465`), widened per-call as documented on
@@ -386,7 +392,7 @@ pub enum LoadOutcome {
 
 /// Result of `code:ensure_modules_loaded/1`.
 ///
-/// Unlike the single-module load BIFs, this call reports a list of
+/// Unlike the single-module load functions, this call reports a list of
 /// per-module failures rather than stopping at the first one.
 ///
 /// OTP type: `'ok' | {'error', [{Module, What}]}` where

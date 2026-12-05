@@ -1,4 +1,4 @@
-//! `CodeTokioClient` connection type and async BIF wrappers.
+//! `CodeTokioClient` connection type and async `code` function wrappers.
 
 use std::time::Duration;
 
@@ -92,7 +92,7 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// elsewhere (for example by another facade that already ran the EPMD
     /// lookup + dist handshake). The parts are **moved into this client**:
     /// `AsyncClient::spawn` drives the adapter from its own task, so
-    /// serving several BIF-family clients from one connection requires a
+    /// serving several same-codec clients from one connection requires a
     /// caller-supplied transport that supports sharing. Also the entry
     /// point tests use to drive the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
@@ -244,12 +244,13 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// never kills processes.
     ///
     /// Returns:
-    /// - `Ok(SoftPurgeResult::Purged)`: the old code was removed.
+    /// - `Ok(SoftPurgeResult::Purged)`: the purge was not blocked (old code
+    ///   was removed, or no old code existed).
     /// - `Ok(SoftPurgeResult::BlockedByProcess)`: not an error; the purge
     ///   was skipped because at least one process is still using the old
     ///   version.
     ///
-    /// Reference: `lib/kernel/src/code.erl:738-740`.
+    /// Reference: `lib/kernel/src/code.erl:724-740`.
     pub async fn soft_purge(&self, module: &Atom) -> Result<SoftPurgeResult, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_soft_purge_call(module)).await?;
         parse_soft_purge_reply(reply).map_err(Into::into)
@@ -279,9 +280,10 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// Query `code:get_path/0`.
     ///
     /// Returns the code server's current load path, an ordered list of
-    /// filesystem directories searched for `.beam` files. Empty in
-    /// principle (the wire allows it); in practice the live BEAM has at
-    /// least `kernel` and `stdlib` paths.
+    /// filesystem directories searched for `.beam` files. The list can be
+    /// empty (the code server accepts `set_path([])`, and the wire carries
+    /// an empty list); a freshly booted node has at least the `kernel` and
+    /// `stdlib` directories.
     ///
     /// Reference: `lib/kernel/src/code.erl` `code:get_path/0`.
     pub async fn get_path(&self) -> Result<Vec<String>, CodeTokioClientError> {
@@ -294,7 +296,7 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// Query `code:get_mode/0`.
     ///
     /// Returns `CodeMode::Interactive` or `CodeMode::Embedded`. The mode is
-    /// fixed at boot via the `-mode` argument; this BIF is informational
+    /// fixed at boot via the `-mode` argument; this call is informational
     /// and never mutates code-server state.
     ///
     /// Reference: `lib/kernel/src/code.erl` `code:get_mode/0`.
@@ -738,8 +740,8 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Return runtime debugger metadata for `module`.
     ///
-    /// Requires OTP 28.0 or later on the peer (the BIF's `-doc` marks it
-    /// `since OTP 28.0`); older peers answer with a badrpc `undef`.
+    /// Requires OTP 28.0 or later on the peer (the function's `-doc` marks
+    /// it `since OTP 28.0`); older peers answer with a badrpc `undef`.
     pub async fn get_debug_info(&self, module: &Atom) -> Result<DebugInfo, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_get_debug_info_call(module)).await?;
         parse_get_debug_info_reply(reply).map_err(Into::into)

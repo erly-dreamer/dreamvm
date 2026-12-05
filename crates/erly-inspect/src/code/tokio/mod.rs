@@ -22,7 +22,7 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //!
-//! let mut client = CodeTokioClient::connect(
+//! let client = CodeTokioClient::connect(
 //!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).await?;
 //!
@@ -84,9 +84,14 @@
 //! ## Runtime stance
 //!
 //! Tokio. The client drives a per-peer background task. All public async
-//! methods are cancellation-safe: dropping the future leaves the client
-//! state consistent, though a cancellation mid-call may leave the peer-side
-//! code server with an in-flight request that will eventually time out.
+//! methods are cancellation-safe locally: dropping the future leaves the
+//! client state consistent, and the driver retires the pending call so a
+//! late reply is discarded instead of surfacing. Cancellation does not
+//! reach the peer: OTP has no remote cancellation, so a request that was
+//! already sent may still be executing there. It may complete later (the
+//! mutation then lands) or never complete at all (for example when a
+//! peer-side `-on_load` hook waits on a message that never arrives).
+//! Treat a dropped call as having unknown peer-side state.
 mod client;
 mod error;
 

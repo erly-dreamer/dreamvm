@@ -15,10 +15,10 @@ pub(crate) use erly_etf::describe_term;
 // CodeError
 // ---------------------------------------------------------------------------
 
-/// Errors returned by the sans-io codec for the `code` BIF family.
+/// Errors returned by the sans-io codec for the `code` module's RPC API.
 ///
 /// Covers the failure modes that surface without I/O: the `{badrpc, Reason}`
-/// remote-crash envelope (`BadRpc`), decoder-shape mismatches
+/// RPC failure envelope (`BadRpc`), decoder-shape mismatches
 /// (`UnexpectedReply`), malformed list elements (`WrongElementType`),
 /// per-field type mismatches (`WrongValueType`), and unrecognised atoms
 /// where a known set was expected (`UnknownAtomValue`,
@@ -27,16 +27,19 @@ pub(crate) use erly_etf::describe_term;
 /// `erly_inspect::code::blocking::CodeClientError`, which wraps this type.
 #[derive(Debug, thiserror::Error)]
 pub enum CodeError {
-    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    /// The RPC reply arrived as a `{badrpc, Reason}` envelope.
     ///
-    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
-    /// shape (`rpc.erl::execute_call/3` lines 306-323 and
-    /// `rpcify_exception/1` lines 540-563). The `reason` field preserves the
+    /// OTP's RPC machinery produces this shape both for remote crashes and
+    /// for caller-side connection failures: `rpc:call/4` wraps remote
+    /// exceptions (`rpc.erl::execute_call/3` lines 306-323), and the
+    /// caller-side helpers construct `{badrpc, nodedown}` locally when the
+    /// connection to the peer is down (`rpcify_exception/1` lines 540-563
+    /// and `rpc_check/1` lines 583-593). The `reason` field preserves the
     /// full reason term so callers can distinguish `nodedown` from
     /// `{'EXIT', system_limit}` and other crash shapes.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
-        /// The remote call that returned the badrpc envelope.
+        /// The call whose reply arrived as a badrpc envelope.
         call: &'static str,
         /// The reason term from `{badrpc, Reason}`. Boxed so this variant
         /// stays the same size as the others.

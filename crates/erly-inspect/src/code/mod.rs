@@ -1,6 +1,6 @@
 //! Typed request and reply shapes for the OTP `code` module.
 //!
-//! Encodes `code` BIF calls as Erlang terms and decodes the typed
+//! Encodes `code` module calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
 //! connection management. If you want to call a live code server
 //! from Rust, use the `crate::code::blocking` client (or its
@@ -33,7 +33,9 @@
 //! supports hot code loading. A running module can have two versions
 //! alive at once (current and old); `code:purge/1` and
 //! `code:soft_purge/1` retire the old version. `code:module_status/1`
-//! tells you whether the loaded code still matches the file on disk.
+//! reports a loaded module's state (see [`ModuleStatus`]); only
+//! file-backed modules are compared against their on-disk file, and
+//! preloaded code reports `loaded` directly.
 //!
 //! The codec covers read-only inspection (`all_loaded`, `which`,
 //! `get_object_code`, `get_doc`, `get_debug_info`, `module_md5`,

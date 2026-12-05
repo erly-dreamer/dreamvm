@@ -82,12 +82,7 @@ use crate::code::types::{
 /// Reference: `lib/kernel/src/code.erl:794-797`.
 pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeError> {
     let call = "code:all_loaded";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
@@ -152,12 +147,7 @@ pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeEr
 /// Reference: `lib/kernel/src/code.erl:1779-1789`.
 pub fn parse_which_reply(mut term: Term) -> Result<Option<ModuleSource>, CodeError> {
     let call = "code:which";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "non_existing" => return Ok(None),
         Term::Atom(_) | Term::List { .. } | Term::Nil => {}
@@ -190,12 +180,7 @@ pub fn parse_which_reply(mut term: Term) -> Result<Option<ModuleSource>, CodeErr
 /// Reference: `lib/kernel/src/code.erl:2049, 2083-2089`.
 pub fn parse_module_status_reply(mut term: Term) -> Result<ModuleStatus, CodeError> {
     let call = "code:module_status";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_module_status_atom(term, call)
 }
 
@@ -216,12 +201,7 @@ pub fn parse_module_status_reply(mut term: Term) -> Result<ModuleStatus, CodeErr
 /// only `DidKill`).
 pub fn parse_purge_reply(mut term: Term) -> Result<PurgeResult, CodeError> {
     let call = "code:purge";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(PurgeResult { did_kill: true }),
         Term::Atom(a) if a.as_str() == "false" => Ok(PurgeResult { did_kill: false }),
@@ -251,16 +231,10 @@ pub fn parse_purge_reply(mut term: Term) -> Result<PurgeResult, CodeError> {
 /// Coercing it to `Ok(false)` or surfacing it as an error would hide
 /// information the caller needs to make correct decisions.
 ///
-/// Reference: `lib/kernel/src/code.erl:738-740`;
-/// `lib/kernel/doc/references/code.md`.
+/// Reference: `lib/kernel/src/code.erl:724-740` (soft_purge/1 -doc).
 pub fn parse_soft_purge_reply(mut term: Term) -> Result<SoftPurgeResult, CodeError> {
     let call = "code:soft_purge";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(SoftPurgeResult::Purged),
         Term::Atom(a) if a.as_str() == "false" => Ok(SoftPurgeResult::BlockedByProcess),
@@ -457,12 +431,7 @@ pub fn parse_module_status_list_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Vec<(erly_symbols::Atom, ModuleStatus)>, CodeError> {
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_module_status_pair_list(term, call)
 }
 
@@ -487,12 +456,7 @@ pub fn parse_module_status_all_reply(
     mut term: Term,
 ) -> Result<Vec<(erly_symbols::Atom, ModuleStatus)>, CodeError> {
     let call = "code:module_status/0";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_module_status_pair_list(term, call)
 }
 
@@ -510,17 +474,13 @@ pub fn parse_module_status_all_reply(
 /// Returns `Err(CodeError::WrongElementType)` when a list element is not a
 /// charlist (list of integers or `Nil`).
 /// Returns `Err(CodeError::WrongValueType)` when a charlist element is not
-/// a valid codepoint integer.
+/// a valid codepoint integer, or when a charlist itself is improper (its
+/// tail is not `Nil`).
 ///
 /// Reference: `lib/kernel/src/code.erl:1063-1065`.
 pub fn parse_get_path_reply(mut term: Term) -> Result<Vec<String>, CodeError> {
     let call = "code:get_path";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     let elements = match &mut term {
         Term::Nil => return Ok(vec![]),
         Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
@@ -567,12 +527,7 @@ pub fn parse_get_path_reply(mut term: Term) -> Result<Vec<String>, CodeError> {
 /// Reference: `lib/kernel/src/code.erl:1278-1279`.
 pub fn parse_get_mode_reply(mut term: Term) -> Result<CodeMode, CodeError> {
     let call = "code:get_mode";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) => match a.as_str() {
             "interactive" => Ok(CodeMode::Interactive),
@@ -592,12 +547,7 @@ pub fn parse_get_mode_reply(mut term: Term) -> Result<CodeMode, CodeError> {
 /// Parse `code:where_is_file/1` as an optional absolute path.
 pub fn parse_where_is_file_reply(mut term: Term) -> Result<Option<String>, CodeError> {
     let call = "code:where_is_file/1";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "non_existing") {
         return Ok(None);
     }
@@ -607,12 +557,7 @@ pub fn parse_where_is_file_reply(mut term: Term) -> Result<Option<String>, CodeE
 /// Parse `code:is_loaded/1` as an optional loaded-module source.
 pub fn parse_is_loaded_reply(mut term: Term) -> Result<Option<ModuleSource>, CodeError> {
     let call = "code:is_loaded/1";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     if matches!(&term, Term::Atom(atom) if atom.as_str() == "false") {
         return Ok(None);
     }
@@ -642,12 +587,7 @@ pub fn parse_clear_cache_reply(term: Term) -> Result<(), CodeError> {
 }
 
 fn parse_ok_reply(mut term: Term, call: &'static str) -> Result<(), CodeError> {
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match term {
         Term::Atom(ref atom) if atom.as_str() == "ok" => Ok(()),
         other => Err(CodeError::UnexpectedReply {
@@ -666,12 +606,7 @@ fn parse_ok_reply(mut term: Term, call: &'static str) -> Result<(), CodeError> {
 /// Reference: `lib/kernel/src/code.erl:1071`.
 pub fn parse_add_path_reply(mut term: Term) -> Result<AddPathOutcome, CodeError> {
     let call = "code:add_path";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_add_path_outcome(term, call)
 }
 
@@ -680,12 +615,7 @@ pub fn parse_add_path_reply(mut term: Term) -> Result<AddPathOutcome, CodeError>
 /// Reference: `lib/kernel/src/code.erl:1106`.
 pub fn parse_add_patha_reply(mut term: Term) -> Result<AddPathOutcome, CodeError> {
     let call = "code:add_patha";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_add_path_outcome(term, call)
 }
 
@@ -694,12 +624,7 @@ pub fn parse_add_patha_reply(mut term: Term) -> Result<AddPathOutcome, CodeError
 /// Reference: `lib/kernel/src/code.erl:1082`.
 pub fn parse_add_pathz_reply(mut term: Term) -> Result<AddPathOutcome, CodeError> {
     let call = "code:add_pathz";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_add_path_outcome(term, call)
 }
 
@@ -715,12 +640,7 @@ pub fn parse_add_pathz_reply(mut term: Term) -> Result<AddPathOutcome, CodeError
 /// Reference: `lib/kernel/src/code.erl:1209`.
 pub fn parse_del_path_reply(mut term: Term) -> Result<DelPathOutcome, CodeError> {
     let call = "code:del_path";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "true" => return Ok(DelPathOutcome::Deleted),
         Term::Atom(a) if a.as_str() == "false" => return Ok(DelPathOutcome::NotFound),
@@ -759,12 +679,7 @@ pub fn parse_del_path_reply(mut term: Term) -> Result<DelPathOutcome, CodeError>
 /// Reference: `lib/kernel/src/code.erl:1022`.
 pub fn parse_set_path_reply(mut term: Term) -> Result<SetPathOutcome, CodeError> {
     let call = "code:set_path";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "true" => return Ok(SetPathOutcome::Set),
         _ => {}
@@ -804,12 +719,7 @@ pub fn parse_set_path_reply(mut term: Term) -> Result<SetPathOutcome, CodeError>
 /// Reference: `lib/kernel/src/code.erl:1228-1266`.
 pub fn parse_replace_path_reply(mut term: Term) -> Result<ReplacePathOutcome, CodeError> {
     let call = "code:replace_path";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "true" => return Ok(ReplacePathOutcome::Replaced),
         _ => {}
@@ -879,12 +789,7 @@ pub fn parse_replace_path_reply(mut term: Term) -> Result<ReplacePathOutcome, Co
 /// Reference: `lib/kernel/src/code.erl:559`.
 pub fn parse_load_file_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_file";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_load_outcome(term, call)
 }
 
@@ -893,12 +798,7 @@ pub fn parse_load_file_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
 /// Reference: `lib/kernel/src/code.erl:627-628`.
 pub fn parse_load_abs_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_abs/1";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_load_outcome(term, call)
 }
 
@@ -907,12 +807,7 @@ pub fn parse_load_abs_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
 /// Reference: `lib/kernel/src/code.erl:633`.
 pub fn parse_load_abs2_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_abs/2";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_load_outcome(term, call)
 }
 
@@ -921,12 +816,7 @@ pub fn parse_load_abs2_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
 /// Reference: `lib/kernel/src/code.erl:667-668`.
 pub fn parse_load_binary_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:load_binary";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_load_outcome(term, call)
 }
 
@@ -935,12 +825,7 @@ pub fn parse_load_binary_reply(mut term: Term) -> Result<LoadOutcome, CodeError>
 /// Reference: `lib/kernel/src/code.erl:581`.
 pub fn parse_ensure_loaded_reply(mut term: Term) -> Result<LoadOutcome, CodeError> {
     let call = "code:ensure_loaded";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     decode_load_outcome(term, call)
 }
 
@@ -959,12 +844,7 @@ pub fn parse_ensure_modules_loaded_reply(
     mut term: Term,
 ) -> Result<EnsureModulesLoadedOutcome, CodeError> {
     let call = "code:ensure_modules_loaded";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &mut term {
         Term::Atom(a) if a.as_str() == "ok" => return Ok(EnsureModulesLoadedOutcome::AllLoaded),
         _ => {}
@@ -1037,12 +917,7 @@ pub fn parse_ensure_modules_loaded_reply(
 /// Reference: `lib/kernel/src/code.erl:702`.
 pub fn parse_delete_reply(mut term: Term) -> Result<DeleteResult, CodeError> {
     let call = "code:delete";
-    if let Some(reason) = take_badrpc_reason(&mut term) {
-        return Err(CodeError::BadRpc {
-            call,
-            reason: Box::new(reason),
-        });
-    }
+    reject_badrpc(&mut term, call)?;
     match &term {
         Term::Atom(a) if a.as_str() == "true" => Ok(DeleteResult { deleted: true }),
         Term::Atom(a) if a.as_str() == "false" => Ok(DeleteResult { deleted: false }),
@@ -1279,8 +1154,9 @@ fn decode_module_status_pair_list(
 
 /// Decode a `module_status()` atom to a typed `ModuleStatus`.
 ///
-/// Shared by `parse_module_status_reply` (single-module form) and
-/// `parse_module_status_all_reply` (all-modules form).
+/// Shared by `parse_module_status_reply` (single-module form) and by
+/// `decode_module_status_pair_list`, which serves both list forms
+/// (`parse_module_status_list_reply` and `parse_module_status_all_reply`).
 fn decode_module_status_atom(term: Term, call: &'static str) -> Result<ModuleStatus, CodeError> {
     match &term {
         Term::Atom(a) => match a.as_str() {
@@ -1335,10 +1211,14 @@ fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource
 /// Decode an OTP charlist (list of codepoint integers) to a Rust `String`.
 ///
 /// `key` labels the field for `WrongValueType` errors so the caller's context
-/// is preserved: `parse_all_loaded_reply` and `parse_which_reply` pass
-/// `"loaded"` (the path comes from the `{Module, Loaded}` pair); the path-list
-/// caller `parse_get_path_reply` passes `"path_entry"` (each element is a
-/// directory on the code path, not a "loaded" field).
+/// is preserved. Most callers pass `"loaded"` through
+/// [`decode_loaded_filename`], but the shapes differ: `parse_all_loaded_reply`
+/// and `parse_is_loaded_reply` take the path from a pair (`{Module, Loaded}`
+/// and `{file, Loaded}` respectively), while `parse_which_reply` consumes the
+/// charlist as its direct reply. `parse_get_object_code_reply` and
+/// `parse_where_is_file_reply` pass `"filename"`; the path-list caller
+/// `parse_get_path_reply` passes `"path_entry"` (each element is a directory
+/// on the code path, not a "loaded" field).
 fn decode_charlist_path(
     mut term: Term,
     call: &'static str,
@@ -1384,7 +1264,9 @@ fn decode_charlist_path(
         let ch = char::from_u32(code).ok_or(CodeError::WrongValueType {
             key,
             call,
-            got: erly_etf::TermDescription::OtherShape,
+            // The scalar is already extracted, so name it: a shape-only
+            // description would hide which integer failed.
+            got: erly_etf::TermDescription::Integer(i64::from(code)),
         })?;
         s.push(ch);
     }
@@ -1797,6 +1679,29 @@ mod tests {
                 Err(CodeError::WrongValueType {
                     key: "path_entry",
                     ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// A charlist element that is a valid integer but not a valid Unicode
+    /// codepoint surfaces `WrongValueType` carrying the rejected scalar, so
+    /// the caller sees *which* integer was invalid rather than a shape-only
+    /// description.
+    #[test]
+    fn get_path_invalid_codepoint_scalar_is_preserved_in_error() {
+        // U+D800 is a surrogate: an integer OTP could put on the wire,
+        // but not a Unicode codepoint.
+        let reply = proper_list(vec![proper_list(vec![Term::Integer(0xD800)])]);
+        let result = parse_get_path_reply(reply);
+        assert!(
+            matches!(
+                result,
+                Err(CodeError::WrongValueType {
+                    key: "path_entry",
+                    call: "code:get_path",
+                    got: TermDescription::Integer(0xD800),
                 })
             ),
             "{result:?}"

@@ -1,7 +1,7 @@
 //! Blocking client for OTP `code` queries and mutations.
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and
-//! calls `code` BIFs with typed results. Owns the dist connection;
+//! calls `code` functions with typed results. Owns the dist connection;
 //! each method is a synchronous round-trip.
 //!
 //! ## Quick start

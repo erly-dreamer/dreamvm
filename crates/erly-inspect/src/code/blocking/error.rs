@@ -35,14 +35,16 @@ pub enum CodeClientError {
     #[error("control-plane adapter failed: {0}")]
     Adapter(#[source] Box<dyn StdError + Send + Sync>),
 
-    /// The remote node wrapped the reply in a `{badrpc, Reason}` envelope.
+    /// The RPC reply arrived as a `{badrpc, Reason}` envelope.
     ///
-    /// OTP's `rpc:call/4` wraps remote crashes and nodedown failures in this
-    /// shape (`rpc.erl::execute_call/3` lines 306-323). Propagated from
+    /// OTP's RPC machinery produces this shape both for remote crashes and
+    /// for caller-side connection failures (`rpc.erl::execute_call/3` lines
+    /// 306-323; the caller-side `rpcify_exception/1` and `rpc_check/1`
+    /// construct `{badrpc, nodedown}` locally). Propagated from
     /// `erly_inspect::code::CodeError::BadRpc`.
     #[error("remote RPC error in {call}: {{badrpc, {reason:?}}}")]
     BadRpc {
-        /// The remote call that returned the badrpc envelope.
+        /// The call whose reply arrived as a badrpc envelope.
         call: &'static str,
         /// The reason term from `{badrpc, Reason}`. Boxed to keep size even.
         reason: Box<Term>,
