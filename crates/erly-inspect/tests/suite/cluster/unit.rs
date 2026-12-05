@@ -564,10 +564,13 @@ fn whereis_rejects_bad_reply() {
 #[test]
 fn whereis_parses_port() {
     // OTP `erlang:whereis/1` returns `pid() | port() | undefined`
-    // (erts/preloaded/src/erlang.erl whereis/1 spec). A name registered to
-    // a port (e.g. a `gen_tcp:listen` socket via `register/2`) resolves to
-    // a `Term::Port`; the parser must surface that as `WhereisTarget::Port`
-    // rather than reject the shape.
+    // (erts/preloaded/src/erlang.erl whereis/1 spec). With the traditional
+    // inet-driver backend, a name registered to a TCP listener port (e.g.
+    // a `gen_tcp:listen` socket via `register/2`) resolves to a `Term::Port`;
+    // the parser must surface that as `WhereisTarget::Port` rather than
+    // reject the shape. (With the alternative `socket` backend, the listen
+    // result is a term that `register/2` rejects as badarg, so no
+    // registered listener port exists there to query.)
     use erly_inspect::cluster::process::WhereisTarget;
     use erly_symbols::Port;
 
@@ -1271,13 +1274,17 @@ fn ets_info_bad_type_atom_returns_error() {
         Term::Atom(Atom::known("not_a_type")),
     )]);
     let err = parser.parse(reply).expect_err("bad type should fail");
-    assert!(matches!(
-        err,
-        ReplyParseError::UnexpectedShape {
-            context: "ets:info type",
-            ..
+    match err {
+        ReplyParseError::UnexpectedShape { context, got } => {
+            assert_eq!(context, "ets:info type");
+            assert_eq!(
+                got,
+                TermDescription::Atom("not_a_type".to_owned()),
+                "the rejected atom value must be described"
+            );
         }
-    ));
+        other => panic!("expected UnexpectedShape for ets:info type, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1316,14 +1323,20 @@ fn ets_info_id_reference() {
         .parse(reply)
         .expect("parse ets id (ref)")
         .expect("table exists");
-    assert!(
-        matches!(result.id, Some(EtsTableId::Reference(_))),
-        "{result:?}"
+    assert_eq!(
+        result.id,
+        Some(EtsTableId::Reference(r)),
+        "the decoded id must be the supplied reference"
     );
 }
 
 #[test]
 fn ets_info_id_named_atom() {
+    // Compatibility acceptance, not a producer claim: OTP 23+ returns a
+    // reference-typed `tid()` for the `id` key (see the parser's comment),
+    // but the decoder also accepts an atom shape defensively because that
+    // form appears in `ets:all/0` output and as a call argument. This test
+    // pins the defensive decode path only.
     let mut rpc = test_rpc();
     let table = EtsTableId::Name(Atom::known("t"));
     let keys = EtsInfoKeys(vec![EtsInfoKey::Id]);
@@ -1353,13 +1366,17 @@ fn ets_info_id_malformed() {
         Term::Integer(42),
     )]);
     let err = parser.parse(reply).expect_err("integer id should fail");
-    assert!(matches!(
-        err,
-        ReplyParseError::UnexpectedShape {
-            context: "ets:info id",
-            ..
+    match err {
+        ReplyParseError::UnexpectedShape { context, got } => {
+            assert_eq!(context, "ets:info id");
+            assert_eq!(
+                got,
+                TermDescription::Integer,
+                "the rejected integer must be described"
+            );
         }
-    ));
+        other => panic!("expected UnexpectedShape for ets:info id, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1543,9 +1560,10 @@ fn ets_fixation_fixed_with_holders() {
             .expect("ets:fixation");
     // {FixationTime, [{Pid, RefCount}]} -- monotonic time is large, so a BigInt
     // exercises the signed-integer path.
+    let holder = test_pid();
     let reply = tuple2(
         int(-1_000_000_000_000),
-        make_list(vec![tuple2(Term::Pid(test_pid()), int(2))]),
+        make_list(vec![tuple2(Term::Pid(holder.clone()), int(2))]),
     );
     let result = parser.parse(reply).expect("parse fixation");
     match result {
@@ -1554,8 +1572,11 @@ fn ets_fixation_fixed_with_holders() {
             holders,
         }) => {
             assert_eq!(since_monotonic_time, -1_000_000_000_000);
-            assert_eq!(holders.len(), 1);
-            assert_eq!(holders[0].1, 2);
+            assert_eq!(
+                holders,
+                vec![(holder, 2)],
+                "holder identity and refcount must round-trip"
+            );
         }
         other => panic!("expected Fixed, got {other:?}"),
     }
@@ -1572,13 +1593,17 @@ fn ets_fixation_malformed_holder_errors() {
     let err = parser
         .parse(reply)
         .expect_err("malformed holder should fail");
-    assert!(matches!(
-        err,
-        ReplyParseError::UnexpectedShape {
-            context: "ets:info fixation holder",
-            ..
+    match err {
+        ReplyParseError::UnexpectedShape { context, got } => {
+            assert_eq!(context, "ets:info fixation holder");
+            assert_eq!(
+                got,
+                TermDescription::Atom("bogus".to_owned()),
+                "the rejected holder entry must be described"
+            );
         }
-    ));
+        other => panic!("expected UnexpectedShape for fixation holder, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1661,10 +1686,15 @@ fn code_module_status_all_parses_statuses() {
         ),
     ]);
     let result = parser.parse(reply).expect("parse module_status_all");
-    assert_eq!(result.len(), 3);
-    assert_eq!(result[0].1, ModuleStatus::Loaded);
-    assert_eq!(result[1].1, ModuleStatus::Modified);
-    assert_eq!(result[2].1, ModuleStatus::Removed);
+    assert_eq!(
+        result,
+        vec![
+            (Atom::known("kernel"), ModuleStatus::Loaded),
+            (Atom::known("my_app"), ModuleStatus::Modified),
+            (Atom::known("old_app"), ModuleStatus::Removed),
+        ],
+        "each (module, status) pair must round-trip"
+    );
 }
 
 // ---------------------------------------------------------------------------
