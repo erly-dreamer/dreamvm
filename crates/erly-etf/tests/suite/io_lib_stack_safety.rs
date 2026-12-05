@@ -143,7 +143,10 @@ fn explicit_depth_and_invalid_depth_precedence_remain_bounded() {
 }
 
 #[test]
-fn million_element_flat_tuple_uses_the_width_constant_fast_path() {
+fn million_element_flat_tuple_matches_length_and_edges() {
+    // Size stress for the wide-tuple continuation path: the assertions
+    // cover the exact rendered length and the leading and trailing
+    // element runs, not every middle element.
     let element_count = 1_000_000usize;
     let term = Term::Tuple(vec![Term::SmallInteger(7); element_count]);
 

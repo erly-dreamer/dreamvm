@@ -45,6 +45,12 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
+/// Lossless mismatch rendering: two distinct non-UTF-8 byte sequences
+/// must stay distinguishable in the diagnostic.
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
+}
+
 fn decode_term(hex: &str) -> Term {
     let bytes = hex_to_bytes(hex);
     decode_with_prefix(&bytes).expect("oracle args decode as ETF")
@@ -117,11 +123,11 @@ fn io_lib_differential_oracle() {
 
         if got != want {
             failures.push(format!(
-                "{:?}: mismatch\n  format = {:?}\n  want   = {:?}\n  got    = {:?}",
+                "{:?}: mismatch\n  format = {:?}\n  want   = {}\n  got    = {}",
                 e.description,
                 e.format,
-                String::from_utf8_lossy(&want),
-                String::from_utf8_lossy(&got),
+                bytes_to_hex(&want),
+                bytes_to_hex(&got),
             ));
         }
     }

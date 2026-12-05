@@ -203,9 +203,14 @@ fn unicode_char_control_preserves_io_lib_chardata() {
         );
     }
     for valid in [0, 0xD7FF, 0xE000, 0x10FFFF] {
-        assert!(
-            format("~tc", &[i(valid)]).is_ok(),
-            "valid scalar boundary {valid} must still render"
+        let rendered = format("~tc", &[i(valid)])
+            .unwrap_or_else(|e| panic!("valid scalar boundary {valid} must still render: {e}"));
+        assert_eq!(
+            rendered,
+            char::from_u32(u32::try_from(valid).unwrap())
+                .unwrap()
+                .to_string(),
+            "~tc must render the exact character for a valid scalar boundary"
         );
     }
 
@@ -537,11 +542,14 @@ fn tp_under_default_printable_range_is_also_latin1() {
 fn error_paths() {
     assert!(matches!(
         format("~w", &[]),
-        Err(erly_etf::io_lib::IoLibError::NotEnoughArguments { .. })
+        Err(erly_etf::io_lib::IoLibError::NotEnoughArguments {
+            control: 'w',
+            supplied: 0
+        })
     ));
     assert!(matches!(
         format("hi", &[i(1)]),
-        Err(erly_etf::io_lib::IoLibError::TooManyArguments { .. })
+        Err(erly_etf::io_lib::IoLibError::TooManyArguments { extra: 1 })
     ));
     assert!(matches!(
         format("~", &[]),
@@ -650,7 +658,7 @@ fn ignored_i_and_n_fields_accept_arbitrary_integer_metadata() {
 }
 
 #[test]
-fn negative_dynamic_precision_is_rejected_before_rendering() {
+fn negative_dynamic_precision_is_rejected_on_both_formatter_surfaces() {
     for (format_string, mut args) in [
         ("~.*s", vec![i(-1), atom("a")]),
         ("~.*c", vec![i(-1), i('a' as i32)]),
@@ -678,7 +686,8 @@ fn rendered_output_limit_is_cumulative_and_charges_arbitrary_pad_terms() {
         format(&many_controls, &args),
         Err(erly_etf::io_lib::IoLibError::RenderedOutputLimitExceeded {
             limit: 16_777_216,
-            ..
+            // 16 controls fit exactly at the limit; the 17th crosses it.
+            attempted: 17_825_792, // 17 * 1_048_576
         })
     ));
 
@@ -687,7 +696,10 @@ fn rendered_output_limit_is_cumulative_and_charges_arbitrary_pad_terms() {
         format_chardata("~16386..*w", &[large_pad, i(42)]),
         Err(erly_etf::io_lib::IoLibError::RenderedOutputLimitExceeded {
             limit: 16_777_216,
-            ..
+            // One charge for the whole pad run: 16_386 - 2 body chars =
+            // 16_384 pads, each a 1024-byte binary clone costing 1025
+            // units (shape + payload).
+            attempted: 16_793_600, // 16_384 * 1025
         })
     ));
     assert_eq!(
@@ -1009,9 +1021,12 @@ fn field_value_overflow_paths() {
     assert!(
         matches!(
             format("~21474836470w", &[i(1)]),
-            Err(erly_etf::io_lib::IoLibError::FieldValueOverflow { .. })
+            Err(erly_etf::io_lib::IoLibError::FieldValueOverflow {
+                control: '*',
+                value: 21_474_836_470,
+            })
         ),
-        "field width overflowing i32 should be FieldValueOverflow"
+        "field width overflowing i32 should be FieldValueOverflow on the width position"
     );
     // A digit run too large for i64 has no truthful value to report, so
     // it surfaces the unrepresentable-literal error instead of a
@@ -1066,6 +1081,20 @@ fn deeply_nested_chardata_still_reports_a_bad_leaf() {
     let deep = nest_chardata(Term::Tuple(vec![]), 50_000);
     let shallow_error = format("~s", &[shallow]).expect_err("a tuple is not chardata");
     let deep_error = format("~s", &[deep]).expect_err("a tuple is not chardata at depth either");
+    assert!(
+        matches!(
+            &shallow_error,
+            erly_etf::io_lib::IoLibError::WrongArgumentType { control: 's', .. }
+        ),
+        "shallow bad leaf must be the typed ~s argument error"
+    );
+    assert!(
+        matches!(
+            &deep_error,
+            erly_etf::io_lib::IoLibError::WrongArgumentType { control: 's', .. }
+        ),
+        "deep bad leaf must be the typed ~s argument error"
+    );
     assert_eq!(shallow_error.to_string(), deep_error.to_string());
 }
 
@@ -1114,8 +1143,9 @@ fn non_finite_floats_cannot_reach_the_renderer() {
         "ETF decode must reject an Infinity float"
     );
 
-    // 3. Finite floats render through both the write path and the ~e/~f/~g
-    //    fixed-precision path without incident.
+    // 3. Finite floats render through the write path and the `~e`
+    //    fixed-precision path without incident. (`~f`/`~g` finite
+    //    controls are covered by `float_e_f_g` above.)
     assert_eq!(write(&f(1.5)), "1.5");
     assert_eq!(write(&f(-0.0)), "-0.0");
     assert_eq!(format("~e", &[f(1.5)]).unwrap(), "1.50000e+0");
