@@ -1233,6 +1233,13 @@ fn check_list_kind(
             for e in &proper_lists[1..] {
                 e_acc = bdd_and(ctx, e_acc, *e);
             }
+            // An empty merged element set admits no cons cell, so the
+            // only candidate value is [] itself; excluded by the
+            // negative EmptyList, the line is empty regardless of any
+            // negative cons guard.
+            if is_empty_with_assumptions(ctx, e_acc, assumptions, current_module) {
+                return true;
+            }
             let pl_e = ctx.proper_list(e_acc);
             for n in &line.negative {
                 if let AtomKind::Cons(nh, nt) = n
@@ -1931,6 +1938,34 @@ mod tests {
             negative: vec![],
         };
         assert!(line_is_empty(&ctx, &line, &HashMap::new(), None));
+    }
+
+    /// A pure proper-list positive whose merged element set is empty
+    /// admits no cons cell: once `~[]` excludes the empty list, the line
+    /// is empty even though no negative cons guard covers it.
+    #[test]
+    fn proper_list_with_empty_element_and_excluded_nil_is_empty() {
+        let ctx = TypeCtx::new();
+        // [E] with E = [integer()] & [atom()]: the merged element set is
+        // semantically empty while the outer ProperList stays a live
+        // non-canonical handle. The type itself is exactly [].
+        let elem = crate::ops::inf(
+            &ctx,
+            ctx.proper_list(ctx.integer()),
+            ctx.proper_list(ctx.atom_any()),
+        );
+        assert!(!ctx.is_false(elem), "precondition: live list handle");
+
+        // Excluding nil leaves no value: no cons cell can exist and []
+        // itself is excluded.
+        let t = crate::ops::inf(&ctx, elem, crate::ops::negate(&ctx, ctx.empty_list()));
+        assert!(
+            crate::ops::is_empty(&ctx, t),
+            "an empty element set admits no cons cell and nil is excluded"
+        );
+
+        // Control: without excluding nil, [] alone inhabits the type.
+        assert!(!crate::ops::is_empty(&ctx, elem));
     }
 
     /// A reversed (empty) interval in the positive set is a contradiction
