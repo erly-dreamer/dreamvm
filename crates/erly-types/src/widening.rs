@@ -33,7 +33,11 @@
 //! call, resetting on entry and drop. An n-ary union / intersection
 //! reduces through repeated binary calls, so its budget applies per
 //! binary step, not cumulatively; a nested call under an already-owning
-//! operation shares that operation's counter.
+//! operation shares that operation's counter. Only calls inside such an
+//! owning (or nested) scope charge and enforce the budget: the raw apply
+//! primitives used by fixed constructors and by callers building operands
+//! before the first bounded op run uncharged, so a ctx with a small cap
+//! still constructs precise types.
 //!
 //! These knobs are configuration the [`TypeCtx`] is built with
 //! ([`TypeCtx::with_widening`]); the expand-depth / expand-limit knobs are
@@ -162,14 +166,15 @@ impl Drop for ExpandDepthGuard<'_> {
 
 /// Bump the per-op BDD work counter. Called from `bdd_and` / `bdd_or`
 /// for each uncached recursive visit so the top-level guard can decide
-/// when the `expand_limit` cap is tripped. No-op when the cap is `0`
-/// (uncapped), which avoids touching the cell entirely.
+/// when the `expand_limit` cap is tripped. Charges only while a
+/// [`BddOpScope`] is alive (the flag it installs): a raw apply visit
+/// outside any bounded operation runs uncharged, because nothing owns a
+/// counter to reset or consult there.
 pub(crate) fn bump_node_count(ctx: &TypeCtx) {
-    if ctx.widening().expand_limit == 0 {
-        return;
+    if ctx.bdd_op_toplevel.get() {
+        let prev = ctx.bdd_node_count.get();
+        ctx.bdd_node_count.set(prev.saturating_add(1));
     }
-    let prev = ctx.bdd_node_count.get();
-    ctx.bdd_node_count.set(prev.saturating_add(1));
 }
 
 /// Top-level scope guard for a bounded lattice operation. The
@@ -217,14 +222,14 @@ impl<'ctx> BddOpScope<'ctx> {
     }
 }
 
-/// `true` when the shared in-flight op counter has exceeded the
-/// configured `expand_limit` cap (`false` unconditionally when the cap
-/// is `0`, uncapped). Recursive apply walkers consult this to stop
-/// expanding past the budget; the enclosing op's wrapper discards the
-/// over-budget result.
+/// `true` when an owning operation scope is in flight and its counter
+/// has exceeded the configured `expand_limit` cap (`false` unconditionally
+/// outside a scope, where raw apply callers run uncharged). Recursive
+/// apply walkers consult this to stop expanding past the budget; the
+/// enclosing op's wrapper discards the over-budget result.
 pub(crate) fn over_node_budget(ctx: &TypeCtx) -> bool {
     let cap = ctx.widening().expand_limit;
-    cap != 0 && ctx.bdd_node_count.get() > cap
+    cap != 0 && ctx.bdd_op_toplevel.get() && ctx.bdd_node_count.get() > cap
 }
 
 impl Drop for BddOpScope<'_> {

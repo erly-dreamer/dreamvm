@@ -478,14 +478,16 @@ impl TypeCtx {
     }
 
     /// `boolean()` = `true | false`. A fixed builtin: the two literals
-    /// join through the raw apply op so caller-configured union widening
-    /// cannot broaden it (a ctx with `set_size_limit == 1` widens
-    /// caller unions of two distinct literals to `atom()`, but must
-    /// still observe exactly the two-literal boolean).
+    /// join through the raw apply op, outside both the caller-configured
+    /// union widening and the `expand_limit` budget scope, so neither can
+    /// broaden or truncate the two-literal type (a ctx with
+    /// `set_size_limit == 1` widens caller unions of two distinct
+    /// literals to `atom()`, and one with `expand_limit == 1` still
+    /// observes exactly the two-literal boolean).
     pub fn boolean(&self) -> Type {
         let t = self.atom_lit(Atom::from_utf8(b"true").expect("static atom"));
         let f = self.atom_lit(Atom::from_utf8(b"false").expect("static atom"));
-        crate::ops::sup(self, t, f)
+        crate::bdd::apply::bdd_or(self, t, f)
     }
 
     /// A specific integer range.
@@ -1215,11 +1217,12 @@ mod tests {
             ..W::default()
         });
 
-        // Two 300-literal positive chains: the binary union walk visits
-        // one pair per level, so the full walk performs ~300 uncached
-        // visits. Build with the raw apply op so construction stays out
-        // of the probe's budget; the next `sup` enters a fresh top-level
-        // scope that resets the counter.
+        // Two 300-literal positive chains, built once per ctx as faithful
+        // forks of the same procedure. The chains are built with the raw
+        // apply op, which charges only inside a bounded operation scope:
+        // construction stays out of the probe's budget and both ctxs end
+        // up with complete 300-literal chains, so the capped `sup` below
+        // is the op that trips the cap.
         let build = |ctx: &TypeCtx| {
             let chain = |prefix: &str| {
                 let mut t = ctx.none();
@@ -1233,6 +1236,21 @@ mod tests {
         };
         let (ua, ub) = build(&uncapped_ctx);
         let (ca, cb) = build(&capped_ctx);
+
+        // The capped operands must be complete forks of the uncapped ones,
+        // not chains truncated to the any() fallback mid-setup by budget
+        // charging outside any operation scope.
+        assert_ne!(ua, uncapped_ctx.any());
+        assert_ne!(
+            ca,
+            capped_ctx.any(),
+            "capped operand truncated during setup"
+        );
+        assert_ne!(
+            cb,
+            capped_ctx.any(),
+            "capped operand truncated during setup"
+        );
 
         let uncapped_before = uncapped_ctx.nodes.borrow().len();
         let uncapped = ops::sup(&uncapped_ctx, ua, ub);
@@ -1250,6 +1268,47 @@ mod tests {
         assert!(
             capped_delta <= 100,
             "the walk must stop near the cap instead of completing: {capped_delta}"
+        );
+    }
+
+    /// Budget charging and enforcement live inside a bounded operation
+    /// scope. With `expand_limit = 1`, construction outside any scope must
+    /// still be precise: the fixed `boolean()` stays the two literals and
+    /// substituting `P0 := ok` yields `ok` rather than the conservative
+    /// `any()` fallback that unscoped charging used to leak into raw
+    /// apply callers.
+    #[test]
+    fn expand_limit_charges_only_inside_a_bounded_operation_scope() {
+        use crate::widening::WideningParams as W;
+
+        let ctx = TypeCtx::with_widening(W {
+            expand_limit: 1,
+            ..W::default()
+        });
+
+        // The fixed boolean stays exactly true | false.
+        let boolean = ctx.boolean();
+        let t = ctx.atom_lit(Atom::from_utf8(b"true").unwrap());
+        let f = ctx.atom_lit(Atom::from_utf8(b"false").unwrap());
+        let TypeKind::Union(members) = ctx.kind(boolean) else {
+            panic!(
+                "boolean() must stay the two literals, got {:?}",
+                ctx.kind(boolean)
+            );
+        };
+        assert!(
+            members.contains(&t) && members.contains(&f) && members.len() == 2,
+            "boolean() must admit exactly true and false: {members:?}"
+        );
+
+        // Parameter substitution of a body outside any op keeps its
+        // replacement instead of collapsing to the fallback.
+        let ok = ctx.atom_lit(Atom::known("ok"));
+        let body = ctx.param(0);
+        let subst = std::iter::once((ParamId(0), ok)).collect();
+        assert_eq!(
+            crate::bdd::substitute::substitute_params(&ctx, body, &subst),
+            ok
         );
     }
 }
