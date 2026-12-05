@@ -107,24 +107,25 @@ pub fn resolve_dhandle(atoms: &AtomTable, conn_id: u32, ref_id: u64) -> Option<D
 /// `abort_pending_connection(Node, Handle)`: `false` when the handle does not
 /// belong to `node_atom`'s entry (`badarg`), otherwise ends the attempt the
 /// handle names if it is still the pending one and returns `true`.
+///
+/// The entry is resolved and, when current, aborted under one acquisition of
+/// the node table's distribution lock; a stale handle is accepted but clears
+/// nothing.
 pub fn abort_pending(atoms: &AtomTable, node_atom: u32, conn_id: u32, ref_id: u64) -> bool {
-    let Some(resolved) = resolve_dhandle(atoms, conn_id, ref_id) else {
-        return false;
-    };
-    if resolved.node_atom != node_atom {
+    if node_of_ref(ref_id) != Some(node_atom) {
         return false;
     }
     let Some(nodes) = atoms.node_table() else {
         return false;
     };
     nodes.with_dist_entries(|vm| {
-        if let Some(entry) = vm.get_mut(&node_atom)
-            && entry.conn_id == conn_id
-        {
-            entry.pending = false;
-        }
-    });
-    true
+        vm.get_mut(&node_atom).is_some_and(|entry| {
+            if entry.conn_id == conn_id {
+                entry.pending = false;
+            }
+            true
+        })
+    })
 }
 
 #[cfg(test)]
@@ -170,6 +171,7 @@ mod tests {
         // The first attempt's handle is stale but still resolves to the entry,
         // and aborting through it leaves the new attempt pending.
         let stale = resolve_dhandle(&atoms, first, reference).unwrap();
+        assert_eq!(stale.node_atom, node);
         assert!(!stale.current);
         assert!(abort_pending(&atoms, node, first, reference));
         assert_eq!(new_connection(&atoms, node), (second, reference));
@@ -193,7 +195,31 @@ mod tests {
         let node_in_two = two.intern("a@nowhere");
         let (conn, reference) = new_connection(&one, node);
         assert!(resolve_dhandle(&two, conn, reference).is_none());
-        assert_eq!(new_connection(&two, node_in_two).0, 1);
+        let (conn_two, reference_two) = new_connection(&two, node_in_two);
+        assert_eq!(conn_two, 1);
+        assert_eq!(
+            resolve_dhandle(&one, conn, reference),
+            Some(DhandleEntry {
+                node_atom: node,
+                current: true,
+            })
+        );
+        assert_eq!(
+            resolve_dhandle(&two, conn_two, reference_two),
+            Some(DhandleEntry {
+                node_atom: node_in_two,
+                current: true,
+            })
+        );
+        assert!(abort_pending(&one, node, conn, reference));
+        // `current` only compares connection ids, so resolution cannot see a
+        // cleared attempt; a fresh `new_connection` keeps the handle exactly
+        // while the entry it lands on is still pending.
+        assert_eq!(
+            new_connection(&two, node_in_two),
+            (conn_two, reference_two),
+            "abort in one VM must leave the other VM's attempt pending"
+        );
     }
 
     #[test]
