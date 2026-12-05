@@ -6,9 +6,10 @@
 // segment. The decoder must return the same `Term` for both forms, so a
 // decoded `Term::List` is never empty and its tail is never a `Term::List`.
 //
-// The two differential replies are the bytes of a node's replies as
-// rizer's transcript recorded them; the oracle entries give OTP's flat
-// bytes for the same values.
+// The two differential replies are chain-encoded wire bytes captured from
+// a BEAM peer node's replies (one `LIST_EXT` segment per cons cell, as a
+// non-OTP writer may produce); the oracle entries give the pinned OTP's
+// flat bytes for the same values.
 
 use erly_etf::{
     DecodeError, Term, decode_term_resolving_cache_refs, decode_with_prefix, encode_with_prefix,
@@ -39,27 +40,39 @@ fn with_prefix(mut v: Vec<u8>) -> Vec<u8> {
 const ORACLE_TOML: &str = include_str!("../fixtures/etf_oracle.toml");
 
 /// OTP's flat bytes for the entry whose description matches, as produced
-/// against the pinned OTP by the retired `gen-etf-oracle` xtask selector.
+/// against the pinned OTP (see the fixture header).
 fn oracle_bytes(description: &str) -> Vec<u8> {
-    let mut current = String::new();
-    for line in ORACLE_TOML.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("description = ") {
-            current = rest.trim_matches('"').to_owned();
-        } else if line.starts_with("encoded_hex = ") && current == description {
-            let hex = line.trim_start_matches("encoded_hex = ").trim_matches('"');
-            return hex_bytes(hex);
-        }
+    #[derive(serde::Deserialize)]
+    struct Oracle {
+        #[serde(default)]
+        entry: Vec<OracleEntry>,
     }
-    panic!("no oracle entry described {description:?}");
+    #[derive(serde::Deserialize)]
+    struct OracleEntry {
+        description: String,
+        encoded_hex: String,
+    }
+    let oracle: Oracle = toml::from_str(ORACLE_TOML).expect("valid etf_oracle.toml");
+    let mut matches = oracle
+        .entry
+        .iter()
+        .filter(|entry| entry.description == description);
+    let Some(entry) = matches.next() else {
+        panic!("no oracle entry described {description:?}");
+    };
+    assert!(
+        matches.next().is_none(),
+        "duplicate oracle entries described {description:?}"
+    );
+    hex_bytes(&entry.encoded_hex)
 }
 
-/// A node's `process_info/2` reply as rizer's transcript recorded it:
+/// A BEAM peer's `process_info/2` reply as captured on the wire:
 /// every outer cons cell stands in its own `LIST_EXT` segment, and the
 /// stack trace is a one-cell chain inside an element.
 const CHAINED_PROCESS_INFO_HEX: &str = "836c000000016802770f726567697374657265645f6e616d65770f736f636b65745f72656769737472796c0000000168027706737461747573770777616974696e676c00000001680277116d6573736167655f71756575655f6c656e61006c00000001680277066d656d6f727962000007486c000000016802770a726564756374696f6e7361086c000000016802770c696e697469616c5f63616c6c6803770f736f636b65745f72656769737472797705737461727461006c0000000168026802770a64696374696f6e617279770d24696e697469616c5f63616c6c7709756e646566696e65646c000000016802771263757272656e745f737461636b74726163656c000000016804770f736f636b65745f726567697374727977046c6f6f7061016a6a6a";
 
-/// A node's `code:is_loaded/1` reply as rizer's transcript recorded it: a
+/// A BEAM peer's `code:is_loaded/1` reply as captured on the wire: a
 /// chain of one-byte cells whose last tail is a `STRING_EXT` of one byte.
 const CHAINED_STRING_TAIL_HEX: &str = "836802770466696c656c0000000161726c0000000161696c00000001617a6c0000000161656c0000000161726c00000001612d6c0000000161746c0000000161726c0000000161616c0000000161636c0000000161656c00000001612d6c0000000161636c0000000161616c00000001616c6c00000001616c6c0000000161736c00000001612d6c0000000161686c0000000161656c00000001616c6c0000000161706c0000000161656c0000000161726c00000001612e6c0000000161626c0000000161656c0000000161616b00016d";
 
@@ -243,11 +256,12 @@ fn a_chained_proper_list_re_encodes_to_the_flat_form() {
 }
 
 #[test]
-fn a_million_one_cell_segments_decode_in_linear_time() {
+fn a_million_one_cell_segments_decode_within_a_smoke_deadline() {
     // A chain of one-element segments must decode without re-copying the
     // elements decoded so far: a splice that appends each finished tail's
     // elements into its parent is quadratic and cannot finish this input
-    // within the budget.
+    // within the budget. One size plus one wall-clock bound is a smoke
+    // witness for that design, not a scaling measurement.
     const CELLS: usize = 1_000_000;
     let mut bytes = Vec::with_capacity(CELLS * 7 + 2);
     bytes.push(131);
@@ -266,7 +280,7 @@ fn a_million_one_cell_segments_decode_in_linear_time() {
     assert!(matches!(**tail, Term::Nil));
     assert!(
         elapsed.as_secs() < 30,
-        "chained segments must decode in linear time, took {elapsed:?}"
+        "million-segment chain must decode within the smoke deadline, took {elapsed:?}"
     );
 }
 
@@ -318,5 +332,12 @@ fn an_atom_cache_ref_inside_a_chain_resolves() {
     assert_eq!(
         decode_term_resolving_cache_refs(&bytes, &[]).unwrap_err(),
         DecodeError::InvalidAtomCacheRef { tix: 0 }
+    );
+    // With the first reference resolved but the second absent, decoding
+    // fails at the later boundary instead.
+    let first_only = [Atom::known("a")];
+    assert_eq!(
+        decode_term_resolving_cache_refs(&bytes, &first_only).unwrap_err(),
+        DecodeError::InvalidAtomCacheRef { tix: 1 }
     );
 }

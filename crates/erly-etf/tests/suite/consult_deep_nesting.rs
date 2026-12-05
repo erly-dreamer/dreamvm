@@ -140,20 +140,21 @@ fn deeply_nested_keys_fit_on_a_small_stack() {
 #[test]
 fn deep_unterminated_nesting_is_a_typed_error() {
     // Unterminated input at depth surfaces the ordinary end-of-input error
-    // rather than a depth error or a stack abort. Drive all three openers:
-    // `{`, `[`, and `#{` are separate frame paths.
-    for open in ["{", "[", "#{"] {
-        let source = open.repeat(DEPTH);
-        let error = parse_term(source.as_bytes()).expect_err("unterminated input is rejected");
-        assert!(
-            matches!(
-                error.kind,
-                ParseErrorKind::UnexpectedEndOfInput { .. } | ParseErrorKind::EmptyInput
-            ),
-            "{open} repeated: unexpected error {:?}",
-            error.kind
-        );
-    }
+    // rather than a depth error or a stack abort, and it does so from the
+    // same small-stack harness as the success cases: a parser that recursed
+    // per level would abort here instead of returning. Drive all three
+    // openers: `{`, `[`, and `#{` are separate frame paths.
+    on_a_small_stack(|| {
+        for open in ["{", "[", "#{"] {
+            let source = open.repeat(DEPTH);
+            let error = parse_term(source.as_bytes()).expect_err("unterminated input is rejected");
+            assert!(
+                matches!(error.kind, ParseErrorKind::UnexpectedEndOfInput { .. }),
+                "{open} repeated: unexpected error {:?}",
+                error.kind
+            );
+        }
+    });
 }
 
 #[test]
