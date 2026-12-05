@@ -2,8 +2,8 @@
 //!
 //! Each function takes a request *body* (the bytes after the 2-byte
 //! big-endian length prefix; the I/O driver does length framing) and
-//! returns a typed request. These are the server-side mirror of
-//! `erly-epmd`'s client encoders: `decode_alive2_req` parses what
+//! returns a typed request. These are the server-side mirror of this
+//! crate's client encoders: `decode_alive2_req` parses what
 //! `erly_epmd::encode_register` produced, and so on.
 //!
 //! Field offsets and validation mirror `epmd_srv.c::do_request`.
@@ -75,10 +75,12 @@ pub struct Alive2Req {
 /// `want < 3 || want >= INBUF_SIZE`). `want` counts the length prefix
 /// itself, so the largest body OTP will read is `INBUF_SIZE - 3`.
 ///
-/// Drivers apply this *before* allocating a body buffer. The 16-bit prefix
-/// otherwise lets any client that can open a TCP connection make the daemon
-/// allocate 64 KiB per frame for a request the decoder is guaranteed to
-/// reject -- twenty times what OTP would ever read.
+/// Drivers apply this *before* allocating a body buffer (the tokio
+/// driver's `read_frame` gates the declared length against this cap): the
+/// 16-bit prefix otherwise lets any client that can open a TCP connection
+/// make the driver allocate 64 KiB per frame, twenty times what OTP would
+/// ever read. The decoder itself applies no frame-size cap; it sees only
+/// the body the driver hands it after that gate.
 pub const MAX_REQUEST_BODY: usize = 3 * (255 * 4) - 3;
 
 /// Decode one request body (tag byte + payload) into a [`Request`].
@@ -147,10 +149,10 @@ fn decode_alive2_req(body: &[u8]) -> Result<Alive2Req, RequestError> {
     if let Some(position) = name_bytes.iter().position(|&b| b == 0) {
         return Err(RequestError::NameContainsNul { position });
     }
-    let name = std::str::from_utf8(name_bytes)
-        .map_err(|_| RequestError::BadUtf8InName)?
-        .to_owned();
-    let char_count = name.chars().count();
+    // Validate the borrowed name fully before allocating the accepted
+    // representation; a rejected frame never allocates the name.
+    let name_str = std::str::from_utf8(name_bytes).map_err(|_| RequestError::BadUtf8InName)?;
+    let char_count = name_str.chars().count();
     if char_count > ALIVE2_MAX_CHARS {
         return Err(RequestError::NameLengthExceeded {
             kind: NameLimitKind::Chars,
@@ -183,7 +185,7 @@ fn decode_alive2_req(body: &[u8]) -> Result<Alive2Req, RequestError> {
         })?;
 
     Ok(Alive2Req {
-        name,
+        name: name_str.to_owned(),
         port,
         node_type,
         protocol,
@@ -206,19 +208,24 @@ fn decode_port_please2_req(body: &[u8]) -> Result<String, RequestError> {
         name_bytes = &name_bytes[..name_bytes.len() - 1];
     }
     if name_bytes.is_empty() {
+        // A frame of only the tag (or tag + trailing NUL, which OTP strips
+        // before its `bsize > 1` guard, `epmd_srv.c:877-884`) normalizes to
+        // an empty name. `got` reports the normalized extent (tag + name
+        // bytes), so the diagnostic reads as a short frame rather than
+        // "needed 2, got 2".
         return Err(RequestError::Truncated {
             tag: tags::PORT2_REQ,
             needed: 2,
-            got: body.len(),
+            got: name_bytes.len() + 1,
         });
     }
     if let Some(position) = name_bytes.iter().position(|&b| b == 0) {
         return Err(RequestError::NameContainsNul { position });
     }
-    let name = std::str::from_utf8(name_bytes)
-        .map_err(|_| RequestError::BadUtf8InName)?
-        .to_owned();
-    let char_count = name.chars().count();
+    // Validate the borrowed name before allocating the accepted
+    // representation; a rejected frame never allocates the name.
+    let name_str = std::str::from_utf8(name_bytes).map_err(|_| RequestError::BadUtf8InName)?;
+    let char_count = name_str.chars().count();
     if char_count > PORT2_MAX_CHARS {
         return Err(RequestError::NameLengthExceeded {
             kind: NameLimitKind::Chars,
@@ -226,7 +233,7 @@ fn decode_port_please2_req(body: &[u8]) -> Result<String, RequestError> {
             max: PORT2_MAX_CHARS,
         });
     }
-    Ok(name)
+    Ok(name_str.to_owned())
 }
 
 /// Decode a `STOP_REQ` body: tag + name.
@@ -239,10 +246,13 @@ fn decode_stop_req(body: &[u8]) -> Result<String, RequestError> {
         name_bytes = &name_bytes[..position];
     }
     if name_bytes.is_empty() {
+        // A bare tag, or a NUL at the first name byte, normalizes to an
+        // empty name; `got` reports the normalized extent (tag + name
+        // bytes) for the same reason as `decode_port_please2_req`.
         return Err(RequestError::Truncated {
             tag: tags::STOP_REQ,
             needed: 2,
-            got: body.len(),
+            got: name_bytes.len() + 1,
         });
     }
     let name = std::str::from_utf8(name_bytes)

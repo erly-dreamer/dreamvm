@@ -170,12 +170,10 @@ impl<C: CreationClock> EpmdDaemon<C> {
     }
 
     fn handle_names(&self) -> RequestOutcome {
-        let entries: Vec<(&str, u16)> = self
-            .registry
-            .iter()
-            .map(|(name, rec)| (name, rec.port))
-            .collect();
-        let reply = response::encode_names_resp(self.listen_port, entries);
+        let reply = response::encode_names_resp(
+            self.listen_port,
+            self.registry.iter().map(|(name, rec)| (name, rec.port)),
+        );
         RequestOutcome {
             reply: Some(reply),
             directive: ConnDirective::Close,

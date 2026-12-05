@@ -712,20 +712,25 @@ mod tests {
                 name: port2_max_name
             }
         );
-        assert!(matches!(
+        // A bare tag, and a tag plus a stripped trailing NUL, both
+        // normalize to an empty name: `got` reports the normalized
+        // extent (1) so it does not equal `needed`.
+        assert_eq!(
             decode_request(&port2_body(&[])).unwrap_err(),
             RequestError::Truncated {
                 tag: crate::tags::PORT2_REQ,
-                ..
+                needed: 2,
+                got: 1
             }
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             decode_request(&port2_body(&[0])).unwrap_err(),
             RequestError::Truncated {
                 tag: crate::tags::PORT2_REQ,
-                ..
+                needed: 2,
+                got: 1
             }
-        ));
+        );
         assert_eq!(
             decode_request(&port2_body(b"a\0b")).unwrap_err(),
             RequestError::NameContainsNul { position: 1 }
@@ -747,20 +752,23 @@ mod tests {
 
     #[test]
     fn decode_stop_req_rejects_empty_and_bad_utf8_but_treats_nul_as_terminator() {
-        assert!(matches!(
+        // Both empty-name shapes report the normalized extent (1).
+        assert_eq!(
             decode_request(&stop_body(&[])).unwrap_err(),
             RequestError::Truncated {
                 tag: crate::tags::STOP_REQ,
-                ..
+                needed: 2,
+                got: 1
             }
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             decode_request(&stop_body(&[0])).unwrap_err(),
             RequestError::Truncated {
                 tag: crate::tags::STOP_REQ,
-                ..
+                needed: 2,
+                got: 1
             }
-        ));
+        );
         assert_eq!(
             decode_request(&stop_body(&[0xFF])).unwrap_err(),
             RequestError::BadUtf8InName

@@ -48,7 +48,10 @@ pub enum RequestError {
         tag: u8,
         /// The minimum frame length the handler required.
         needed: usize,
-        /// The actual frame length.
+        /// The frame extent the handler compared against `needed`: the
+        /// raw frame length for `ALIVE2_REQ`, the terminator-normalized
+        /// length (tag plus surviving name bytes) for the name-bearing
+        /// tags.
         got: usize,
     },
     /// An internal length field (name length or extra length in an
