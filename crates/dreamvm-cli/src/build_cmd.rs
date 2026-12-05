@@ -218,7 +218,10 @@ pub(crate) struct RuntimeSection {
     /// Pre-warm the assembled bundle at build time and embed a `64 B`-aligned `.rodata`
     /// `PrevalidatedBootImage`.
     pub snapshot: bool,
-    /// Whether `snapshot` was explicitly set via `--snapshot` or `dreamvm.toml` rather than default.
+    /// Whether `snapshot` was explicitly requested: by `--snapshot`, or
+    /// because `build.snapshot` resolved from any rung other than the default.
+    /// An explicit snapshot then fails the build when it cannot be captured,
+    /// instead of silently booting without one.
     pub snapshot_explicit: bool,
 }
 
@@ -428,8 +431,9 @@ pub(crate) enum BuildError {
     /// Unified `dreamvm.toml` parse or schema validation error.
     #[error("dreamvm.toml configuration error: {0}")]
     Config(#[from] UnifiedConfigError),
-    /// A `[rust]` or discovered Cargo package entry is invalid.
-    #[error("dreamvm.toml [rust]: {0}")]
+    /// A `dreamvm.toml` entry or a discovered Cargo package entry is invalid.
+    /// The message names the table that owns it.
+    #[error("dreamvm.toml: {0}")]
     BadEntry(String),
     /// An assembled OTP application declaration or tree is invalid.
     #[error("dreamvm.toml [[project.applications]]: {0}")]
@@ -3692,6 +3696,9 @@ fn materialize_application_bundle(
     })?;
     if manifest.applications.is_empty() && companions.is_empty() {
         remove_generated_directory(&crate_dir.join(".dreamvm/applications"))?;
+        // The nonempty path publishes third-party notices beside the
+        // applications; a generation with none must retire the stale ones.
+        remove_generated_directory(&crate_dir.join(".dreamvm/notices"))?;
         return Ok(MaterializedApplicationBundle::default());
     }
     let destination_dir = crate_dir.join(".dreamvm/applications");
@@ -3888,17 +3895,27 @@ fn materialize_application_bundle(
     dreamvm_build::notices::write_third_party_notices(crate_dir.join(".dreamvm/notices")).map_err(
         |error| BuildError::BadApplication(format!("cannot write third-party notices: {error}")),
     )?;
+    Ok(MaterializedApplicationBundle {
+        bundle_sha256: Some(sha256_hex(
+            application_bundle_identity(&applications).as_bytes(),
+        )),
+        applications,
+    })
+}
+
+/// The versioned preimage of an application bundle's provenance digest: one
+/// `name<TAB>version<TAB>sha256` row per application, in bundle order. Both
+/// publication paths (fresh materialization and post-shake rewrite) hash this
+/// same serialization so the identity convention has one owner.
+fn application_bundle_identity(applications: &[dreamvm_resources::ApplicationBuildInfo]) -> String {
     let mut identity = String::from("DREAM_APPLICATION_BUNDLE_PROVENANCE_V1\n");
-    for application in &applications {
+    for application in applications {
         identity.push_str(&format!(
             "{}\t{}\t{}\n",
             application.name, application.version, application.sha256
         ));
     }
-    Ok(MaterializedApplicationBundle {
-        bundle_sha256: Some(sha256_hex(identity.as_bytes())),
-        applications,
-    })
+    identity
 }
 
 type ShakenRuntimePair = (Option<Vec<u8>>, Option<Vec<u8>>);
@@ -3986,14 +4003,9 @@ fn apply_tree_shaking(
                 sha256: sha256_hex(&shaken.zip_bytes),
             });
         }
-        let mut identity = String::from("DREAM_APPLICATION_BUNDLE_PROVENANCE_V1\n");
-        for info in &new_app_infos {
-            identity.push_str(&format!(
-                "{}\t{}\t{}\n",
-                info.name, info.version, info.sha256
-            ));
-        }
-        application_bundle.bundle_sha256 = Some(sha256_hex(identity.as_bytes()));
+        application_bundle.bundle_sha256 = Some(sha256_hex(
+            application_bundle_identity(&new_app_infos).as_bytes(),
+        ));
         application_bundle.applications = new_app_infos;
     }
 
@@ -4200,8 +4212,16 @@ fn publish_artifact(built_binary: &Path, output: &Path) -> Result<(), u8> {
 
 /// Locate the on-disk source directory of each manifest-named native crate via
 /// `cargo metadata` on the generated crate, so the lint warn hook can scan it.
-/// Best-effort: any failure (no cargo, bad JSON, a crate not in the graph)
-/// yields an empty list and the build proceeds unscanned rather than failing.
+/// Best-effort: when `cargo metadata` cannot run or its output cannot be
+/// parsed, nothing is discovered (and the build says so); a named crate the
+/// graph does not contain is skipped while the discovered ones are still
+/// returned.
+/// The note printed when the native lint warning scan cannot run and the
+/// build continues without it.
+fn lint_scan_skipped_note(reason: &str) -> String {
+    format!("dreamvm build: native lint warning scan skipped: {reason}")
+}
+
 fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(String, PathBuf)> {
     let names: std::collections::HashSet<&str> = manifest
         .native
@@ -4218,11 +4238,20 @@ fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(Str
         .output();
     let stdout = match output {
         Ok(o) if o.status.success() => o.stdout,
-        _ => return Vec::new(),
+        _ => {
+            eprintln!("{}", lint_scan_skipped_note("`cargo metadata` failed"));
+            return Vec::new();
+        }
     };
     let meta: serde_json::Value = match serde_json::from_slice(&stdout) {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            eprintln!(
+                "{}",
+                lint_scan_skipped_note("unreadable `cargo metadata` output")
+            );
+            return Vec::new();
+        }
     };
     let mut result = Vec::new();
     if let Some(packages) = meta.get("packages").and_then(|p| p.as_array()) {
@@ -4300,6 +4329,14 @@ struct SharedTargetLock {
     _file: std::fs::File,
 }
 
+/// The note printed while another build already holds the shared target lock.
+fn build_cache_lock_wait_note(lock_path: &Path) -> String {
+    format!(
+        "dreamvm build: waiting for the build cache lock {} (another dreamvm build holds it)",
+        lock_path.display()
+    )
+}
+
 fn acquire_shared_target_lock(scratch_root: &Path) -> Result<SharedTargetLock, u8> {
     let lock_path = scratch_root.join("cargo-target.lock");
     let file = std::fs::OpenOptions::new()
@@ -4315,13 +4352,28 @@ fn acquire_shared_target_lock(scratch_root: &Path) -> Result<SharedTargetLock, u
             );
             EXIT_BUILD_FAILED
         })?;
-    file.lock().map_err(|error| {
-        eprintln!(
-            "dreamvm build: cannot lock build cache {}: {error}",
-            lock_path.display()
-        );
-        EXIT_BUILD_FAILED
-    })?;
+    // The blocking lock serializes output custody for the whole build. Say
+    // when another build already holds it, so the wait is not silent.
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("{}", build_cache_lock_wait_note(&lock_path));
+            file.lock().map_err(|error| {
+                eprintln!(
+                    "dreamvm build: cannot lock build cache {}: {error}",
+                    lock_path.display()
+                );
+                EXIT_BUILD_FAILED
+            })?;
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            eprintln!(
+                "dreamvm build: cannot lock build cache {}: {error}",
+                lock_path.display()
+            );
+            return Err(EXIT_BUILD_FAILED);
+        }
+    }
     Ok(SharedTargetLock { _file: file })
 }
 
@@ -4897,28 +4949,38 @@ mod tests {
 
     #[test]
     fn runtime_profiles_and_codegen_generate_exact_runner_features() {
-        for (profile, present, absent) in [
+        for (profile, mut expected) in [
             (
                 "none",
-                vec!["actors", "fiber"],
-                vec!["embedded-otp", "embedded-elixir", "server"],
+                vec!["actors", "fiber", "alloc-jemalloc", "global-allocator"],
             ),
             (
                 "minimal",
-                vec!["server"],
-                vec!["embedded-otp", "embedded-elixir"],
+                vec!["server", "alloc-jemalloc", "global-allocator"],
             ),
             (
                 "otp",
-                vec!["server", "embedded-otp"],
-                vec!["embedded-elixir"],
+                vec![
+                    "server",
+                    "alloc-jemalloc",
+                    "global-allocator",
+                    "embedded-otp",
+                ],
             ),
             (
                 "elixir",
-                vec!["server", "embedded-otp", "embedded-elixir"],
-                vec![],
+                vec![
+                    "server",
+                    "alloc-jemalloc",
+                    "global-allocator",
+                    "embedded-otp",
+                    "embedded-elixir",
+                ],
             ),
         ] {
+            if cfg!(feature = "test-observability") {
+                expected.push("test-observability");
+            }
             let manifest =
                 BuildManifest::parse(&format!("[project]\nruntime = {profile:?}\n")).unwrap();
             let generated = generate_cargo_toml(&manifest, Path::new("/tmp"), Path::new("/tmp"));
@@ -4929,18 +4991,32 @@ mod tests {
                 .unwrap();
             assert!(!dependency.contains("\"unsafe-arena\""), "{dependency}");
             assert!(!dependency.contains("\"unsafe-jit\""), "{dependency}");
-            for feature in present {
-                assert!(
-                    dependency.contains(&format!("\"{feature}\"")),
-                    "{dependency}"
-                );
-            }
-            for feature in absent {
-                assert!(
-                    !dependency.contains(&format!("\"{feature}\"")),
-                    "{dependency}"
-                );
-            }
+
+            // The parsed `dreamvm-runner` entry carries exactly this feature
+            // set, in this order: no dropped, reordered, or extra token.
+            let doc: toml::Table =
+                toml::from_str(&generated).expect("the generated manifest is valid TOML");
+            let runner = doc
+                .get("dependencies")
+                .and_then(|deps| deps.get("dreamvm-runner"))
+                .and_then(|runner| runner.as_table())
+                .expect("the generated manifest declares dreamvm-runner");
+            let emitted: Vec<String> = runner
+                .get("features")
+                .and_then(|features| features.as_array())
+                .expect("the runner entry names its features")
+                .iter()
+                .map(|feature| {
+                    feature
+                        .as_str()
+                        .expect("feature names are strings")
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                emitted, expected,
+                "features emitted for the {profile} profile"
+            );
             assert!(!dependency.contains("embedded-source"), "{dependency}");
         }
 
@@ -5083,12 +5159,21 @@ mod tests {
         });
         assert!(is_generated_binary_artifact(&message));
 
+        // Each rejection condition is exercised on its own: a non-bin target
+        // with a real executable, and a bin target with no executable.
         let library = serde_json::json!({
             "reason": "compiler-artifact",
             "target": {"name": "dreamvm", "kind": ["lib"]},
-            "executable": null
+            "executable": "/tmp/generated/target/release/libdreamvm.rlib"
         });
         assert!(!is_generated_binary_artifact(&library));
+
+        let unplanned = serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": "dreamvm", "kind": ["bin"]},
+            "executable": null
+        });
+        assert!(!is_generated_binary_artifact(&unplanned));
     }
 
     #[test]
@@ -5322,7 +5407,7 @@ mod tests {
     }
 
     #[test]
-    fn minimal_profile_accepts_a_self_contained_beam_application() {
+    fn minimal_profile_parses_a_declared_beam_application() {
         let manifest = BuildManifest::parse(
             "[project]\nruntime = \"minimal\"\n[[project.applications]]\nname = \"probe\"\nversion = \"1\"\npath = \"probe\"\n",
         )
@@ -5494,6 +5579,15 @@ mod tests {
                 .to_string()
                 .contains("files; limit")
         );
+
+        // Each limit is inclusive: a bundle at exactly every cap is accepted.
+        enforce_application_bundle_limits(
+            MAX_BUNDLED_APPLICATIONS,
+            MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES,
+            MAX_APPLICATION_BUNDLE_UNCOMPRESSED_BYTES,
+            MAX_APPLICATION_BUNDLE_FILES,
+        )
+        .expect("a bundle at exactly every aggregate limit is accepted");
 
         let mut manifest = String::from("[project]\nruntime = \"minimal\"\n");
         for index in 0..=MAX_BUNDLED_APPLICATIONS {
@@ -5888,7 +5982,7 @@ mod tests {
     }
 
     #[test]
-    fn panic_abort_is_refused_in_any_spelling() {
+    fn panic_abort_is_refused_across_flag_spellings() {
         let flags = |text: &str| -> Vec<RustFlag> {
             text.split_whitespace()
                 .map(|word| ("env", word.to_owned()))
@@ -5944,47 +6038,214 @@ mod tests {
         );
     }
 
+    /// When `cargo metadata` cannot run over the generated crate, the scan
+    /// reports why and returns nothing to scan, so the build continues.
+    #[test]
+    fn a_failed_cargo_metadata_skips_the_native_lint_scan_without_failing_the_build() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::write(root.join("Cargo.toml"), "not [valid toml\n").unwrap();
+        assert_eq!(
+            locate_native_sources(root, &sample_manifest_with_natives()),
+            Vec::<(String, PathBuf)>::new()
+        );
+        assert_eq!(
+            lint_scan_skipped_note("`cargo metadata` failed"),
+            "dreamvm build: native lint warning scan skipped: `cargo metadata` failed"
+        );
+        assert_eq!(
+            lint_scan_skipped_note("unreadable `cargo metadata` output"),
+            "dreamvm build: native lint warning scan skipped: unreadable `cargo metadata` output"
+        );
+    }
+
+    /// A fixture holding the shared target lock makes the acquirer report
+    /// contention and wait; it succeeds once the fixture releases.
+    #[test]
+    fn build_cache_lock_reports_contention_before_it_blocks() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let lock_path = scratch.path().join("cargo-target.lock");
+        let note = build_cache_lock_wait_note(&lock_path);
+        assert!(
+            note.contains("waiting for the build cache lock") && note.contains("another"),
+            "the wait note must name the held lock: {note}"
+        );
+
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open the lock fixture");
+        holder.lock().expect("the fixture holds the scratch lock");
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let dir = scratch.path().to_path_buf();
+        std::thread::spawn(move || {
+            let lock = acquire_shared_target_lock(&dir).expect("acquire after release");
+            drop(lock);
+            done.send(()).expect("report completion");
+        });
+
+        // While the fixture holds the lock, the acquirer has only reported
+        // contention and is still waiting.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_millis(0))
+                .is_err(),
+            "the acquirer must still be waiting while the fixture holds the lock"
+        );
+        drop(holder);
+        finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the acquirer finishes once the fixture releases the lock");
+    }
+
     #[test]
     fn generated_cargo_toml_pins_runner_and_natives_and_unwind() {
         let m = sample_manifest_with_natives();
-        let toml = generate_cargo_toml(
+        let toml_text = generate_cargo_toml(
             &m,
             Path::new("/workspace"),
             Path::new("/workspace/build/dreamvm"),
         );
-        assert!(toml.contains(&format!("version = \"={}\"", env!("CARGO_PKG_VERSION"))));
         assert!(
-            toml.contains("dreamvm-runner = { version ="),
-            "the runner dep must be a path dep carrying its exact version"
-        );
-        assert!(
-            !toml.contains("dreamvm-cli ="),
+            !toml_text.contains("dreamvm-cli ="),
             "assembled binaries must link dreamvm-runner rather than dreamvm-cli"
         );
         assert!(
-            toml.contains("path = \".dreamvm/source/"),
-            "an unpublished runner must resolve through the bundled source"
-        );
-        assert!(toml.contains("default-features = false"));
-        assert!(
-            !toml.contains("\"embedded-source\""),
+            !toml_text.contains("\"embedded-source\""),
             "assembled runtime binaries must not recursively carry assembly sources"
         );
-        assert!(
-            toml.contains("ex_tokenize_native = { version = \"1.3.0\", default-features = false, features = [\"unicode\"] }")
+        let doc: toml::Table =
+            toml::from_str(&toml_text).expect("the generated manifest is valid TOML");
+
+        // The runner entry itself carries the exact version, the bundled
+        // source path, and default-features off: one declaration, all fields.
+        let runner = doc
+            .get("dependencies")
+            .and_then(|deps| deps.get("dreamvm-runner"))
+            .and_then(|runner| runner.as_table())
+            .expect("the generated manifest declares dreamvm-runner");
+        assert_eq!(
+            runner.get("version").and_then(|v| v.as_str()),
+            Some(format!("={}", env!("CARGO_PKG_VERSION"))).as_deref(),
+            "the runner dep must be a path dep carrying its exact version"
         );
-        assert!(toml.contains(
-            "acme_hsm = { git = \"https://example.com/acme_hsm.git\", rev = \"abc123\" }"
-        ));
-        assert!(toml.contains("panic = \"unwind\""));
         assert!(
-            toml.contains("[workspace]\nexclude = [\".dreamvm/source/dreamvm\"]"),
-            "an ejected crate must not be captured by an ancestor workspace"
+            runner
+                .get("path")
+                .and_then(|v| v.as_str())
+                .is_some_and(|path| path.starts_with(".dreamvm/source/")),
+            "an unpublished runner must resolve through the bundled source"
         );
-        assert!(toml.contains(&format!(
-            "dreamvm = {{ version = \"={}\", path = \".dreamvm/source/dreamvm/crates/dreamvm\" }}",
-            env!("CARGO_PKG_VERSION")
-        )));
+        assert_eq!(
+            runner.get("default-features").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let natives = doc
+            .get("dependencies")
+            .and_then(|deps| deps.as_table())
+            .expect("the generated manifest has dependencies");
+        let native_features = natives
+            .get("ex_tokenize_native")
+            .and_then(|v| v.as_table())
+            .expect("a native entry with features is an inline table");
+        assert_eq!(
+            native_features.get("version").and_then(|v| v.as_str()),
+            Some("1.3.0")
+        );
+        assert_eq!(
+            native_features
+                .get("default-features")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        // The parsed features array carries exactly the manifest's features,
+        // in order: no dropped, reordered, or extra token.
+        let emitted_native_features: Vec<&str> = native_features
+            .get("features")
+            .and_then(|features| features.as_array())
+            .expect("the native entry declares a features array")
+            .iter()
+            .map(|feature| feature.as_str().expect("feature names are strings"))
+            .collect();
+        assert_eq!(
+            emitted_native_features,
+            ["unicode"],
+            "the emitted native features must match the parsed manifest"
+        );
+        assert_eq!(
+            natives
+                .get("acme_hsm")
+                .and_then(|v| v.as_table())
+                .and_then(|entry| entry.get("git"))
+                .and_then(|v| v.as_str()),
+            Some("https://example.com/acme_hsm.git")
+        );
+        assert_eq!(
+            natives
+                .get("acme_hsm")
+                .and_then(|v| v.as_table())
+                .and_then(|entry| entry.get("rev"))
+                .and_then(|v| v.as_str()),
+            Some("abc123")
+        );
+
+        // The emitted `[profile.release]` table carries `panic = "unwind"`.
+        let profile = doc
+            .get("profile")
+            .and_then(|profile| profile.get("release"))
+            .and_then(|release| release.as_table())
+            .expect("the generated manifest pins a release profile");
+        assert_eq!(
+            profile.get("panic").and_then(|v| v.as_str()),
+            Some("unwind"),
+            "the emitted release profile must pin unwind"
+        );
+
+        // The emitted `[workspace]` table names the bundled source directory
+        // in its `exclude` list.
+        let workspace = doc
+            .get("workspace")
+            .and_then(|workspace| workspace.as_table())
+            .expect("the generated manifest declares its own workspace");
+        let excluded = workspace
+            .get("exclude")
+            .and_then(|v| v.as_array())
+            .expect("the workspace table names its exclusions")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            excluded.contains(&".dreamvm/source/dreamvm"),
+            "the emitted workspace exclude list must name the bundled source: {excluded:?}"
+        );
+
+        let patch = doc
+            .get("patch")
+            .and_then(|patch| patch.get("crates-io"))
+            .and_then(|patch| patch.as_table())
+            .expect("the SDK facade patch pins the dreamvm crate");
+        assert_eq!(
+            patch
+                .get("dreamvm")
+                .and_then(|v| v.as_table())
+                .and_then(|entry| entry.get("version"))
+                .and_then(|v| v.as_str()),
+            Some(format!("={}", env!("CARGO_PKG_VERSION"))).as_deref(),
+        );
+        assert_eq!(
+            patch
+                .get("dreamvm")
+                .and_then(|v| v.as_table())
+                .and_then(|entry| entry.get("path"))
+                .and_then(|v| v.as_str()),
+            Some(".dreamvm/source/dreamvm/crates/dreamvm"),
+        );
     }
 
     #[test]
@@ -6067,6 +6328,10 @@ mod tests {
             use std::os::unix::fs::MetadataExt as _;
             std::fs::metadata(&unchanged).unwrap().ino()
         };
+        let unchanged_mtime = std::fs::metadata(&unchanged)
+            .unwrap()
+            .modified()
+            .expect("unchanged file mtime");
 
         let second = source_archive(&[
             ("dreamvm/Cargo.toml", b"unchanged"),
@@ -6079,6 +6344,11 @@ mod tests {
         assert!(
             metadata.permissions().readonly(),
             "byte-identical source files must retain their metadata"
+        );
+        assert_eq!(
+            metadata.modified().expect("unchanged file mtime"),
+            unchanged_mtime,
+            "an untouched source file keeps its mtime for incremental Cargo reuse"
         );
         #[cfg(unix)]
         {
@@ -6271,7 +6541,10 @@ mod tests {
             "DREAMVM_EMBED_OTP_ARCHIVE = {{ value = \".dreamvm/runtime/otp-{}.zip\", relative = true, force = true }}",
             sha256_hex(b"exact-otp-archive")
         )));
-        assert!(config.contains("DREAMVM_EMBED_ELIXIR_ARCHIVE"));
+        assert!(config.contains(&format!(
+            "DREAMVM_EMBED_ELIXIR_ARCHIVE = {{ value = \".dreamvm/runtime/elixir-{}.zip\", relative = true, force = true }}",
+            sha256_hex(b"exact-elixir-archive")
+        )));
         assert_eq!(config.matches("relative = true").count(), 2);
         assert_eq!(config.matches("force = true").count(), 2);
         assert_eq!(
@@ -6870,6 +7143,10 @@ mod tests {
         };
         materialize_for_test(&empty, dir.path(), &generated).unwrap();
         assert!(!generated.join(".dreamvm/applications").exists());
+        assert!(
+            !generated.join(".dreamvm/notices").exists(),
+            "a generation without applications retires the notices it published before"
+        );
     }
 
     #[cfg(unix)]
@@ -7853,17 +8130,25 @@ mod tests {
         assert!(!main.contains("compiled_runtime_bundle"));
         assert!(!main.contains("run_with_bundle"));
 
+        // Each refusal names the table that owns the conflict, without the
+        // old blanket `[rust]:` prefix.
+        let none_apps = BuildManifest::parse(
+            "[project]\nruntime = \"none\"\n[[project.applications]]\nname = \"app\"\npath = \"ebin\"\n",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            BuildManifest::parse(
-                "[project]\nruntime = \"none\"\n[[project.applications]]\nname = \"app\"\npath = \"ebin\"\n"
-            )
-            .is_err()
+            none_apps.contains("project.runtime = \"none\"") && !none_apps.contains("[rust]"),
+            "the project.runtime refusal must name its owning table: {none_apps}"
         );
+        let minimal_actors = BuildManifest::parse(
+            "[project]\nruntime = \"minimal\"\n[build]\nruntime_features = [\"actors\"]\n",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            BuildManifest::parse(
-                "[project]\nruntime = \"minimal\"\n[build]\nruntime_features = [\"actors\"]\n"
-            )
-            .is_err()
+            minimal_actors.contains("build.runtime_features") && !minimal_actors.contains("[rust]"),
+            "the runtime_features refusal must name its owning table: {minimal_actors}"
         );
     }
 

@@ -5,6 +5,13 @@
 //! `dreamvm debug bisect` classifies each candidate commit deterministically from the probe's exit
 //! status (`0` = good, `125` = skip on build/compile errors, `126` = scenario input surface
 //! diverged, other non-zero = bad). Output text never changes a verdict. The range must be linear.
+//!
+//! With the built-in probe, only the worktree varies across the search: each
+//! candidate's sources are compiled by the running executable's own `erlc` and
+//! replayed on the running executable's `SimReplayEngine`, so the compiler and
+//! the replay engine stay fixed while the checked-out source and bytecode
+//! change per revision. A `--command` probe runs instead of the built-in
+//! compilation and replay, and its shell command alone decides each verdict.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

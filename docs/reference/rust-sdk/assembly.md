@@ -271,6 +271,8 @@ Re-running an ejected build updates changed files in place while preserving
 unchanged file mtimes for incremental Cargo reuse. Runtime archives are named
 by content (`otp-<sha256>.zip`), so a rebuild that fails leaves the previous
 archives and the Cargo configuration naming them usable; archives the new
-configuration no longer names are removed once it is written. Assembled `otp` and `elixir`
+configuration no longer names are removed once it is written. A generation
+with no applications also retires the previous generation's `.dreamvm/notices`
+third-party license directory. Assembled `otp` and `elixir`
 binaries report manifest, lockfile, application-bundle, and runtime-archive
 SHA-256 digests via `dreamvm:build_info/0` (verified by `dreamvm doctor`).
