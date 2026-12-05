@@ -17,7 +17,8 @@
 # steps to replace it with a real OTP-generated cluster dump.
 #
 # OTP release: 28
-# Probe:       crates/xtask/oracles/crashdump/probe.erl
+# Probe:       crates/xtask/oracles/crashdump/probe.erl (retired; see the
+#              historical note above -- restore it from repository history)
 # Fixtures:    crates/erly-crashdump/tests/fixtures/
 #
 # Schema:
@@ -58,6 +59,20 @@
 #   persistent_terms_present -- whether =persistent_terms is present
 #   literals_present     -- whether =literals is present
 #   binary_count         -- number of =binary:HexAddr sections
+#
+# Field-level slice keys (optional; checked against the first record of
+# each entity when present, skipped otherwise):
+#   first_scheduler_*    -- first =scheduler:N section
+#                           (run_queue_high_length, sleep_info_flags,
+#                           has_current_process)
+#   first_process_*      -- first =proc section
+#                           (state, heap_total_words, links_count,
+#                           monitors_count)
+#   first_port_*         -- first =port section
+#                           (driver, has_slot, state_connected)
+#   first_ets_*          -- first =ets section
+#                           (table_type, protection,
+#                           has_chain_length_stats)
 
 [[entry]]
 fixture = "minimal.dump"

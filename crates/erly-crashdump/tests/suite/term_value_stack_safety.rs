@@ -383,7 +383,7 @@ fn alternate_debug_is_deliberately_compact() {
 }
 
 #[test]
-fn wide_tuple_stays_linear() {
+fn wide_tuple_clone_and_debug_complete() {
     let term = TermValue::Tuple(
         std::iter::repeat_with(|| TermValue::Nil)
             .take(WIDTH)

@@ -64,7 +64,7 @@ fn sample_process() -> ProcessEntry<'static> {
 fn header() -> CrashDumpHeader {
     CrashDumpHeader {
         dump_version: "0.5".to_string(),
-        created: "Tue Jun 10 12:34:56 2026".to_string(),
+        created: "Wed Jun 10 12:34:56 2026".to_string(),
         slogan: "init terminating in do_boot".to_string(),
         system_version: "Erlang/OTP 29 [erts-16.2] [64-bit]".to_string(),
         atom_count: Some(2),

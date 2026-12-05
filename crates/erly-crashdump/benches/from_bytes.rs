@@ -12,7 +12,7 @@ fn synthetic_dump(target_bytes: usize) -> Vec<u8> {
 
     // Header section. `Atoms:` is patched after we know the actual atom count.
     out.push_str("=erl_crash_dump:0.5\n");
-    out.push_str("Fri Jan  1 00:00:00 2025\n");
+    out.push_str("Wed Jan  1 00:00:00 2025\n");
     out.push_str("Slogan: bench\n");
     out.push_str("System version: Erlang/OTP 28 [erts-16.2]\n");
     out.push_str("Taints: \n");
@@ -73,7 +73,7 @@ fn synthetic_dump(target_bytes: usize) -> Vec<u8> {
 fn section_dense_dump(section_count: usize) -> Vec<u8> {
     let mut out = String::with_capacity(section_count * 16);
     out.push_str("=erl_crash_dump:0.5\n");
-    out.push_str("Fri Jan  1 00:00:00 2025\n");
+    out.push_str("Wed Jan  1 00:00:00 2025\n");
     out.push_str("Slogan: bench\n");
     out.push_str("System version: Erlang/OTP 28 [erts-16.2]\n");
     out.push_str("Atoms: 0\n");
@@ -87,14 +87,18 @@ fn section_dense_dump(section_count: usize) -> Vec<u8> {
 }
 
 fn bench_from_bytes(c: &mut Criterion) {
-    let dump_100mb = synthetic_dump(100 * 1024 * 1024);
+    // Scope the 100 MB fixture to its measurement so the later,
+    // section-dense cases do not hold it in memory.
+    {
+        let dump_100mb = synthetic_dump(100 * 1024 * 1024);
 
-    c.bench_function("from_bytes_100mb", |b| {
-        b.iter(|| {
-            let result = erly_crashdump::from_bytes(std::hint::black_box(&dump_100mb));
-            assert!(result.is_ok());
+        c.bench_function("from_bytes_100mb", |b| {
+            b.iter(|| {
+                let result = erly_crashdump::from_bytes(std::hint::black_box(&dump_100mb));
+                assert!(result.is_ok());
+            });
         });
-    });
+    }
 
     let section_dense = section_dense_dump(20_000);
     c.bench_function("from_bytes_20k_sections", |b| {

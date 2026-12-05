@@ -6,10 +6,14 @@
 //! `erly_crashdump::encode::encode`, then re-parsed. The two `CrashDump`
 //! values must carry the same field values.
 //!
-//! This is the fidelity proof: the encoder's output has to satisfy the
-//! reader's per-section line grammar -- the same grammar OTP's
-//! `crashdump_viewer` uses -- or the second parse loses fields and the
-//! assertions fail. A self-invented format would not round-trip.
+//! This is a self-consistency proof: the encoder's output has to satisfy
+//! this crate reader's per-section line grammar, or the second parse
+//! loses fields and the assertions fail. It pins the local
+//! projection's stability across parse -> encode -> parse. It is not by
+//! itself a proof of compatibility with OTP-produced text; that fidelity
+//! comes from the committed OTP-captured fixtures and the
+//! `crashdump_viewer`-extracted oracle (`oracle.rs`, `realfixture.rs`)
+//! plus the OTP source citations in the encoder.
 //!
 //! Pid / port equality is asserted on `id()` / `serial()` (the fields
 //! the crashdump text format carries); the format omits the node atom
@@ -30,7 +34,7 @@ use erly_symbols::{Atom, Port};
 /// line shapes follow OTP source (cited in the encoder).
 const SAMPLE: &[u8] = b"\
 =erl_crash_dump:0.5
-Tue Jun 10 12:34:56 2026
+Wed Jun 10 12:34:56 2026
 Slogan: test crash from round_trip
 System version: Erlang/OTP 28 [erts-16.2] [64-bit]
 Taints: my_nif,my_driver
@@ -355,13 +359,23 @@ fn processes_round_trip() {
     assert_eq!(scheduled_a.function.as_str(), "apply");
     assert_eq!(p0a.last_calls.len(), p0b.last_calls.len());
     assert_eq!(p0a.last_calls.len(), 4);
+    // The three built-in markers must survive on both parsed sides.
     assert!(matches!(p0a.last_calls[0], erly_crashdump::SavedCall::Send));
+    assert!(matches!(p0b.last_calls[0], erly_crashdump::SavedCall::Send));
     assert!(matches!(
         p0a.last_calls[1],
         erly_crashdump::SavedCall::Receive
     ));
     assert!(matches!(
+        p0b.last_calls[1],
+        erly_crashdump::SavedCall::Receive
+    ));
+    assert!(matches!(
         p0a.last_calls[2],
+        erly_crashdump::SavedCall::Timeout
+    ));
+    assert!(matches!(
+        p0b.last_calls[2],
         erly_crashdump::SavedCall::Timeout
     ));
     match (&p0a.last_calls[3], &p0b.last_calls[3]) {
@@ -374,10 +388,14 @@ fn processes_round_trip() {
         other => panic!("expected MFA saved call on both sides, got {other:?}"),
     }
 
-    // Links and the pid monitor survive.
+    // Links and the pid monitor survive, with full ordered identities.
     assert_eq!(p0a.links.len(), p0b.links.len());
     assert_eq!(p0a.links.len(), 1, "one plain link (<0.41.0>)");
-    assert_eq!(p0a.links[0].id(), 41);
+    let link_ids = |links: &[erly_symbols::Pid]| -> Vec<(u32, u32)> {
+        links.iter().map(|p| (p.id(), p.serial())).collect()
+    };
+    assert_eq!(link_ids(&p0a.links), link_ids(&p0b.links));
+    assert_eq!(link_ids(&p0a.links), vec![(41, 0)]);
     assert_eq!(p0a.monitors.len(), p0b.monitors.len());
     assert_eq!(p0a.monitors.len(), 2, "pid monitor + name monitor");
     match (&p0a.monitors[0], &p0b.monitors[0]) {
@@ -449,6 +467,10 @@ fn ports_round_trip() {
     );
     assert_eq!(a.links.len(), b.links.len());
     assert_eq!(a.links.len(), 2);
+    // The complete ordered link identities survive.
+    let link_ids = |links: &[erly_symbols::Pid]| links.iter().map(|p| p.id()).collect::<Vec<_>>();
+    assert_eq!(link_ids(&a.links), link_ids(&b.links));
+    assert_eq!(link_ids(&a.links), vec![42, 43]);
     assert_eq!(a.task_flags, b.task_flags);
     assert_eq!(a.task_flags, Some("0x12"));
     assert_eq!(a.monitors.len(), b.monitors.len());
@@ -476,6 +498,13 @@ fn ports_round_trip() {
     assert_eq!(a.port_data, Some("123"));
     assert_eq!(a.driver, b.driver);
     assert_eq!(a.driver, "forker");
+    // The model carries no port-kind discriminator, so the writer emits
+    // its documented `external process` control label and the reader
+    // keys off the generic `Port controls ` prefix.
+    assert!(
+        text.contains("Port controls external process: forker\n"),
+        "writer emits the documented control label, got:\n{text}"
+    );
 }
 
 #[test]
@@ -628,9 +657,16 @@ fn loaded_modules_round_trip() {
     assert_eq!(a.current_code_size, b.current_code_size);
     assert_eq!(a.old_code_size, b.old_code_size);
     assert_eq!(a.old_code_size, Some(678));
-    // Second module has no Old size.
-    assert_eq!(first.loaded_modules.modules[1].old_code_size, None);
-    assert_eq!(second.loaded_modules.modules[1].old_code_size, None);
+    // Second module: identity, current size, and absent Old size all
+    // survive on both sides.
+    let a1 = &first.loaded_modules.modules[1];
+    let b1 = &second.loaded_modules.modules[1];
+    assert_eq!(a1.module.as_str(), b1.module.as_str());
+    assert_eq!(a1.module.as_str(), "my_server");
+    assert_eq!(a1.current_code_size, b1.current_code_size);
+    assert_eq!(a1.current_code_size, 4321);
+    assert_eq!(a1.old_code_size, None);
+    assert_eq!(b1.old_code_size, None);
 }
 
 #[test]
@@ -706,7 +742,7 @@ fn truncation_bit_survives() {
     // truncation bit round-trips.
     let truncated_src = b"\
 =erl_crash_dump:0.5
-Tue Jun 10 12:34:56 2026
+Wed Jun 10 12:34:56 2026
 Slogan: truncated
 System version: Erlang/OTP 28
 Taints: \nAtoms: 1
@@ -732,22 +768,25 @@ nonode@nohost
     assert!(second.distribution.no_distribution);
 }
 
-/// Round-trip a committed real `erly-crashdump` fixture: parse it,
-/// re-encode, re-parse, and assert the high-value summary fields
-/// survive. This proves the encoder handles a dump shaped the way OTP
-/// actually writes one (here the hand-crafted distribution fixture from
-/// the reader's corpus), not just the synthetic SAMPLE above.
+/// Round-trip the committed hand-crafted `with-distribution.dump`
+/// fixture: parse it, re-encode, re-parse, and assert the high-value
+/// summary fields survive. The fixture is hand-constructed, not an
+/// OTP-produced capture; it exercises the numeric-channel distribution
+/// shape (`=node:<id>` / `=visible_node:<channel>` headings) on a dump
+/// with no real crash behind it, which the synthetic SAMPLE above does
+/// not cover. Fidelity against genuinely OTP-produced dumps is pinned
+/// separately by the oracle and realfixture suites.
 #[test]
 fn real_fixture_distribution_round_trips() {
-    // The fixture lives in the sibling reader crate. Cargo runs tests
-    // with CWD = the crate dir, so reach across to the reader's corpus.
+    // The fixture lives in this crate's corpus. Cargo runs tests with
+    // CWD = the crate dir.
     let bytes = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/with-distribution.dump"
     ))
     .expect("committed with-distribution.dump fixture must exist");
 
-    let first = from_bytes(&bytes).expect("real distribution fixture parses");
+    let first = from_bytes(&bytes).expect("distribution fixture parses");
     let text = encode(&first);
     let second = from_bytes(text.as_bytes()).expect("re-encoded fixture parses back");
 
@@ -755,8 +794,8 @@ fn real_fixture_distribution_round_trips() {
     assert_eq!(first.header.slogan, second.header.slogan);
     assert_eq!(first.header.atom_count, second.header.atom_count);
 
-    // Distribution: local node + the visible/hidden peers survive
-    // (node names, regardless of the channel-id vs name section shape).
+    // Distribution: local node and the visible/hidden peers survive by
+    // name, regardless of the channel-id vs name section shape.
     assert_eq!(
         first
             .distribution
@@ -769,17 +808,20 @@ fn real_fixture_distribution_round_trips() {
             .as_ref()
             .map(|n| n.as_str().to_string())
     );
-    let names = |cd: &CrashDump| -> Vec<String> {
-        cd.distribution
-            .visible_nodes
-            .iter()
-            .map(|n| n.as_str().to_string())
-            .collect()
+    let names = |nodes: &[erly_crashdump::NodeName]| -> Vec<String> {
+        nodes.iter().map(|n| n.as_str().to_string()).collect()
     };
-    assert_eq!(names(&first), names(&second));
     assert_eq!(
-        first.distribution.hidden_nodes.len(),
-        second.distribution.hidden_nodes.len()
+        names(&first.distribution.visible_nodes),
+        names(&second.distribution.visible_nodes)
+    );
+    assert_eq!(
+        names(&first.distribution.hidden_nodes),
+        names(&second.distribution.hidden_nodes)
+    );
+    assert_eq!(
+        names(&first.distribution.not_connected_nodes),
+        names(&second.distribution.not_connected_nodes)
     );
 
     // Atom table order survives.
@@ -810,7 +852,7 @@ fn end_marker_present_for_complete_dump() {
 fn minimal_empty_dump_reparses() {
     let src = b"\
 =erl_crash_dump:0.5
-Tue Jun 10 12:34:56 2026
+Wed Jun 10 12:34:56 2026
 Slogan: minimal
 System version: Erlang/OTP 28
 Atoms: 1
@@ -932,7 +974,7 @@ fn binary_body_round_trips_through_reader() {
     let src = format!(
         "\
 =erl_crash_dump:0.5
-Tue Jun 10 12:34:56 2026
+Wed Jun 10 12:34:56 2026
 Slogan: binary
 System version: Erlang/OTP 28
 Atoms: 1

@@ -1,7 +1,11 @@
 //! Serde round-trip tests under the `serde` feature.
 //!
-//! Validates that public types serialize as expected and that the
-//! identity-type validation invariants survive deserialize per ADR 0014.
+//! Validates that the crate's public projection types serialize and
+//! deserialize as expected: term values, heap entries, process states,
+//! memory statistics, parse warnings, and the warning-tag wire names.
+//! The identity types themselves (`Atom`, `Pid`, `Port`, `Ref`) get
+//! their serde derives from `erly-symbols` (per ADR 0014), whose
+//! validation invariants are owned and tested in that crate.
 
 use erly_crashdump::{
     HeapEntry, MapData, MemoryInfo, ParseWarning, ProcessState, TermValue, WarningTag, from_bytes,

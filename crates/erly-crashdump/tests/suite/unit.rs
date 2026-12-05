@@ -52,7 +52,7 @@ fn empty_input_returns_missing_header() {
 #[test]
 fn newer_dump_version_returns_unsupported_version() {
     let dump = b"=erl_crash_dump:0.6\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 1\n\
@@ -78,10 +78,10 @@ fn newer_dump_version_returns_unsupported_version() {
 
 #[test]
 fn missing_created_returns_error() {
-    // The header body's first non-empty line is the creation timestamp.
-    // An empty first line on a complete (non-truncated) dump yields
-    // `MissingHeaderField { field: "created" }` rather than the
-    // truncation variant.
+    // The header body's first line is the creation timestamp; an empty
+    // first line is an absent timestamp. On a complete (non-truncated)
+    // dump that yields `MissingHeaderField { field: "created" }` rather
+    // than the truncation variant.
     let dump = b"=erl_crash_dump:0.5\n\
                  \n\
                  Slogan: test\n\
@@ -98,7 +98,7 @@ fn missing_created_returns_error() {
 #[test]
 fn missing_slogan_returns_error() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  System version: Erlang/OTP 28 [erts-16.2]\n\
                  Atoms: 5\n\
                  Calling Thread: scheduler:1\n\
@@ -164,7 +164,7 @@ fn local_node_follows_the_distribution_summary() {
 #[test]
 fn missing_system_version_returns_error() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  Atoms: 5\n\
                  Calling Thread: scheduler:1\n\
@@ -185,7 +185,7 @@ fn missing_system_version_returns_error() {
 #[test]
 fn missing_atom_count_reads_as_unknown() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Calling Thread: scheduler:1\n\
@@ -199,7 +199,7 @@ fn missing_atom_count_reads_as_unknown() {
 #[test]
 fn ets_section_without_statistics_reads_as_unknown() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 0\n\
@@ -217,7 +217,7 @@ fn ets_section_without_statistics_reads_as_unknown() {
 #[test]
 fn missing_triggering_thread_returns_error() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 5\n\
@@ -240,7 +240,7 @@ fn missing_triggering_thread_returns_error() {
 #[test]
 fn invalid_atom_count_returns_section_shape() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: not_a_number\n\
@@ -258,7 +258,7 @@ fn invalid_atom_count_returns_section_shape() {
 #[test]
 fn invalid_dump_version_returns_section_shape() {
     let dump = b"=erl_crash_dump:future\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 1\n\
@@ -280,7 +280,7 @@ fn invalid_dump_version_returns_section_shape() {
 #[test]
 fn atom_count_over_cap_returns_section_shape() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 4294967295\n\
@@ -299,15 +299,19 @@ fn atom_count_over_cap_returns_section_shape() {
 
 // ===========================================================================
 // Soft degradation: per-line malformed values record a ParseWarning rather
-// than rejecting the whole dump. Crash dumps in the wild are routinely
-// truncated mid-value by OOM and disk-full conditions; matching
-// `crashdump_viewer`'s "show what is readable" beats fail-hard.
+// than rejecting the whole dump. The fixtures below are complete,
+// end-marked fragments with mangled rows; physical cutoffs (missing `=end`,
+// missing required metadata) are covered in the TruncatedAtRequiredField
+// section above. Crash dumps in the wild carry both damage shapes (OOM and
+// disk-full cut the tail mid-write; corrupted lines mangle values in the
+// middle), and matching `crashdump_viewer`'s "show what is readable" beats
+// fail-hard for both.
 // ===========================================================================
 
 #[test]
 fn malformed_memory_line_records_warning_and_skips() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 5\n\
@@ -340,7 +344,7 @@ fn malformed_atom_line_records_warning_and_skips() {
     let too_long = "x".repeat(300);
     let dump = format!(
         "=erl_crash_dump:0.5\n\
-         Mon Jan  1 00:00:00 2025\n\
+         Wed Jan  1 00:00:00 2025\n\
          Slogan: test\n\
          System version: Erlang/OTP 28\n\
          Atoms: 3\n\
@@ -375,7 +379,7 @@ fn malformed_module_id_records_warning_and_skips() {
     let too_long = "x".repeat(300);
     let dump = format!(
         "=erl_crash_dump:0.5\n\
-         Mon Jan  1 00:00:00 2025\n\
+         Wed Jan  1 00:00:00 2025\n\
          Slogan: test\n\
          System version: Erlang/OTP 28\n\
          Atoms: 2\n\
@@ -408,7 +412,7 @@ fn malformed_module_id_records_warning_and_skips() {
 fn malformed_distribution_node_records_warning_and_skips() {
     // A `=visible_node:N` body with a malformed Name: line is skipped.
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -432,7 +436,7 @@ fn malformed_distribution_node_records_warning_and_skips() {
 #[test]
 fn malformed_proc_id_records_warning_and_skips() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -456,7 +460,7 @@ fn malformed_proc_id_records_warning_and_skips() {
 #[test]
 fn malformed_port_id_records_warning_and_skips() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -480,7 +484,7 @@ fn malformed_port_id_records_warning_and_skips() {
 #[test]
 fn clean_dump_has_no_parse_warnings() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -507,12 +511,12 @@ fn clean_dump_has_no_parse_warnings() {
 fn truncated_dump_missing_slogan_returns_truncated_error() {
     // Truncated: no =end marker, and slogan is absent.
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 5\n\
                  Calling Thread: scheduler:1\n";
     match from_bytes(dump) {
-        Err(CrashDumpError::TruncatedAtRequiredField { tag: "slogan" }) => {}
+        Err(CrashDumpError::TruncatedAtRequiredField { field: "slogan" }) => {}
         other => panic!(
             "expected TruncatedAtRequiredField{{slogan}}, got: {:?}",
             other
@@ -526,7 +530,7 @@ fn truncated_dump_missing_slogan_returns_truncated_error() {
 
 fn minimal_dump() -> Vec<u8> {
     b"=erl_crash_dump:0.5\n\
-      Mon Jan  1 00:00:00 2025\n\
+      Wed Jan  1 00:00:00 2025\n\
       Slogan: test crash\n\
       System version: Erlang/OTP 28 [erts-16.2]\n\
       Taints: \n\
@@ -572,7 +576,7 @@ fn minimal_dump_is_not_truncated() {
 #[test]
 fn dump_without_end_marker_is_truncated() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 1\n\
@@ -603,7 +607,7 @@ fn memory_processes_used_and_atom_used_populate() {
     // erts_memory() (erl_alloc.c:2243-2257). Both must map to typed
     // fields rather than falling through to MemoryInfo::other.
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -652,7 +656,7 @@ fn minimal_dump_atoms() {
 #[test]
 fn quoted_atom_lines_decode_otp_crashdump_escapes() {
     let dump = "=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: quoted atoms\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 13\n\
@@ -699,7 +703,7 @@ fn quoted_atom_lines_decode_otp_crashdump_escapes() {
 #[test]
 fn malformed_quoted_atom_lines_warn_and_do_not_fabricate_names() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: malformed quoted atoms\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 5\n\
@@ -739,7 +743,7 @@ fn minimal_dump_no_distribution() {
 #[test]
 fn distribution_dump_parses_nodes() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: dist test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -772,7 +776,7 @@ fn distribution_dump_parses_nodes() {
 #[test]
 fn single_process_parses() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -805,7 +809,7 @@ fn single_process_parses() {
     let cd = from_bytes(dump).expect("process dump should parse");
     assert_eq!(cd.processes.processes.len(), 1);
     let proc = &cd.processes.processes[0];
-    use erly_crashdump::{ProcessState, SavedCall, VHeapUnused};
+    use erly_crashdump::{MfaArgsKind, ProcessState, SavedCall, VHeapUnused};
 
     assert_eq!(
         proc.registered_name.as_ref().map(|a| a.as_str()),
@@ -842,17 +846,22 @@ fn single_process_parses() {
         }
         other => panic!("expected MFA saved call, got {other:?}"),
     }
+    // The spawned-as field carries the `M:F/arity` shape end-to-end.
+    let spawned = proc.spawned_as.as_ref().expect("spawned_as parses");
+    assert_eq!(spawned.module.as_str(), "erl_init");
+    assert_eq!(spawned.function.as_str(), "start");
+    assert!(matches!(spawned.args, MfaArgsKind::Arity(2)));
 }
 
-/// `Spawned as: M:F([args...])` produces `MfaArgsKind::Source`; the
-/// single_process_parses test only exercises the `Arity(n)` shape via
+/// `Spawned as: M:F([args...])` produces `MfaArgsKind::Source`;
+/// `single_process_parses` pins the `Arity(n)` shape via
 /// `erl_init:start/2`. Pin the Source variant end-to-end through
 /// `from_bytes`.
 #[test]
 fn single_process_spawned_as_source_variant() {
     use erly_crashdump::MfaArgsKind;
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -876,11 +885,15 @@ fn single_process_spawned_as_source_variant() {
         .spawned_as
         .as_ref()
         .expect("spawned_as must be populated");
+    assert_eq!(spawned.module.as_str(), "erl_init");
+    assert_eq!(spawned.function.as_str(), "start");
     match &spawned.args {
         MfaArgsKind::Source(s) => {
-            assert!(
-                s.contains("[1,2,3]"),
-                "Source variant should carry the args text verbatim, got {s:?}"
+            // The parser retains the raw argument text after `M:F`,
+            // including the opening parenthesis.
+            assert_eq!(
+                *s, "([1,2,3])",
+                "Source variant should carry the args text verbatim"
             );
         }
         MfaArgsKind::Arity(n) => {
@@ -896,7 +909,7 @@ fn single_process_spawned_as_source_variant() {
 #[test]
 fn ets_table_parses() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -917,6 +930,15 @@ fn ets_table_parses() {
     let cd = from_bytes(dump).expect("ETS dump should parse");
     assert_eq!(cd.ets_tables.tables.len(), 1);
     let tbl = &cd.ets_tables.tables[0];
+    // Identity fields supplied by the fixture.
+    let owner = tbl.owner.as_ref().expect("owner pid parses");
+    assert_eq!(owner.id(), 10);
+    assert_eq!(owner.serial(), 0);
+    assert_eq!(tbl.table_id, Some("my_table"));
+    assert_eq!(
+        tbl.registered_name.as_ref().map(|a| a.as_str()),
+        Some("my_table")
+    );
     assert_eq!(tbl.size, Some(42));
     assert_eq!(tbl.memory_bytes, Some(8000)); // 1000 words * 8
     assert_eq!(tbl.table_type, "set");
@@ -930,7 +952,7 @@ fn ets_table_parses() {
 #[test]
 fn loaded_modules_parse() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -963,7 +985,7 @@ fn loaded_modules_parse() {
 #[test]
 fn port_parses() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 2\n\
@@ -986,13 +1008,18 @@ fn port_parses() {
         "expected Connected flag, got {:?}",
         port.state
     );
-    assert!(port.connected_pid.is_some());
+    // The fixture's port and connected-pid identities and driver label.
+    assert_eq!(port.port.id(), 5);
+    let connected = port.connected_pid.as_ref().expect("connected pid parses");
+    assert_eq!(connected.id(), 0);
+    assert_eq!(connected.serial(), 0);
+    assert_eq!(port.driver, "forker");
 }
 
 #[test]
 fn port_typed_fields_parse() {
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 3\n\
@@ -1046,22 +1073,15 @@ fn port_typed_fields_parse() {
 fn section_index_covers_all_tags() {
     let dump = minimal_dump();
     let cd = from_bytes(&dump).expect("minimal dump should parse");
+    // The exact source-order sequence: header, no_distribution, memory,
+    // atoms. `=end` is the termination sentinel and is intentionally
+    // excluded from the section list; `is_truncated()` is the consumer
+    // surface for it.
     let tags: Vec<&str> = cd.sections.sections.iter().map(|s| s.tag).collect();
-    assert!(
-        tags.contains(&"erl_crash_dump"),
-        "should have erl_crash_dump section"
-    );
-    assert!(
-        tags.contains(&"no_distribution"),
-        "should have no_distribution section"
-    );
-    assert!(tags.contains(&"memory"), "should have memory section");
-    assert!(tags.contains(&"atoms"), "should have atoms section");
-    // =end is the termination sentinel and is intentionally excluded from
-    // the section list; `is_truncated()` is the consumer surface for it.
-    assert!(
-        !tags.contains(&"end"),
-        "=end sentinel must not appear in section list"
+    assert_eq!(
+        tags,
+        ["erl_crash_dump", "no_distribution", "memory", "atoms"],
+        "minimal dump section sequence"
     );
 }
 
@@ -1069,8 +1089,7 @@ fn section_index_covers_all_tags() {
 fn iter_sections_by_tag() {
     let dump = minimal_dump();
     let cd = from_bytes(&dump).expect("minimal dump should parse");
-    let memory_sections: Vec<_> = cd.sections.iter_sections("memory").collect();
-    assert_eq!(memory_sections.len(), 1);
+    assert_eq!(cd.sections.iter_sections("memory").count(), 1);
 }
 
 #[test]
@@ -1101,16 +1120,43 @@ fn sections_by_tag_unknown_tag_returns_empty() {
 }
 
 #[test]
-fn sections_by_tag_count_matches_iter_sections() {
-    // Verify O(1) accessor gives same result as O(n) iterator for proc sections.
-    let dump = minimal_dump();
-    let cd = from_bytes(&dump).expect("minimal dump should parse");
-    let by_tag_count = cd.sections_by_tag("proc").len();
-    let iter_count = cd.sections.iter_sections("proc").count();
+fn sections_by_tag_matches_iter_entries_for_a_repeated_tag() {
+    // The O(1) tag index must return the same entries, in the same
+    // source order, as the O(n) iterator -- including for a tag that
+    // appears more than once.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Wed Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 1\n\
+                 Calling Thread: scheduler:1\n\
+                 =memory\n\
+                 total: 1\n\
+                 =memory\n\
+                 total: 2\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("repeated-tag dump should parse");
+    let via_index: Vec<_> = cd
+        .sections_by_tag("memory")
+        .iter()
+        .map(|s| (s.tag, s.id, s.body_offset, s.body_len))
+        .collect();
+    let via_iter: Vec<_> = cd
+        .sections
+        .iter_sections("memory")
+        .map(|s| (s.tag, s.id, s.body_offset, s.body_len))
+        .collect();
+    assert_eq!(via_index.len(), 2, "both memory sections are indexed");
     assert_eq!(
-        by_tag_count, iter_count,
-        "sections_by_tag and iter_sections must agree"
+        via_index, via_iter,
+        "sections_by_tag and iter_sections must agree on entries and order"
     );
+    // Source order: the first indexed section carries the first body.
+    let first_body = std::str::from_utf8(cd.sections.body_at(&cd.sections_by_tag("memory")[0]))
+        .expect("memory body is UTF-8");
+    assert_eq!(first_body, "total: 1\n");
 }
 
 #[test]
@@ -1120,9 +1166,18 @@ fn body_at_returns_correct_bytes() {
     let mem_section = cd.sections.iter_sections("memory").next().unwrap();
     let body = cd.sections.body_at(mem_section);
     let body_str = std::str::from_utf8(body).unwrap();
-    assert!(
-        body_str.contains("total: 100000"),
-        "body should contain total memory line"
+    // The body runs exactly from the line after `=memory` to the line
+    // before the next `=tag` line.
+    assert_eq!(
+        body_str,
+        "total: 100000\n\
+         processes: 20000\n\
+         system: 80000\n\
+         atom: 1000\n\
+         binary: 500\n\
+         code: 5000\n\
+         ets: 2000\n",
+        "memory section body boundaries"
     );
 }
 
@@ -1188,7 +1243,7 @@ fn process_state_other() {
 fn build_proc_dump(state: &str) -> Vec<u8> {
     format!(
         "=erl_crash_dump:0.5\n\
-         Mon Jan  1 00:00:00 2025\n\
+         Wed Jan  1 00:00:00 2025\n\
          Slogan: test\n\
          System version: Erlang/OTP 28\n\
          Atoms: 1\n\
@@ -1204,17 +1259,21 @@ fn build_proc_dump(state: &str) -> Vec<u8> {
 }
 
 // ===========================================================================
-// Truncation guard paths: base64 and hex heap-entry payloads
+// Truncation guard paths: base64 heap-entry payloads
 //
 // OTP crash dumps are routinely truncated mid-value by OOM / disk-full.
-// The parsers must return None cleanly rather than panicking.
+// The parsers must return None cleanly rather than panicking. The hex
+// payload paths (Yc/Ys pointer fields) carry fixed-width hex fields and
+// are exercised by the constructed-input tests in `src/parse/term.rs`;
+// this section covers the base64 length guards.
 // ===========================================================================
 
-// Yh (heap binary): declared size = 4 bytes -> b64 must be 8 chars.
+// Yh (heap binary): declared size = 4 bytes -> payload needs 8 b64 chars.
 // Supply only 4 chars -> truncated.
 #[test]
 fn heap_binary_truncated_base64_returns_none() {
-    // Yh4: declares 4 bytes (hex), b64 should be "AAAA" (8 chars); give only 4.
+    // Yh4: declares 4 bytes; 4 bytes need 8 base64 chars ("AAAAAA==");
+    // "AAAA" is only 4 chars (3 bytes).
     let result = parse_heap_entry("AAAA:Yh4:AAAA");
     assert!(
         result.is_none(),
@@ -1307,7 +1366,7 @@ fn distributed_external_term_truncated_atom_table_returns_none() {
     );
 }
 
-// Truncation: atom table present but payload base64 is cut short.
+// Truncation: empty atom table (D0) and no payload at all.
 // D0:E4: declares 4 bytes (b64 must be 8 chars); provide none.
 #[test]
 fn distributed_external_term_truncated_payload_returns_none() {
@@ -1335,7 +1394,7 @@ fn distributed_external_term_empty_returns_none() {
 // ===========================================================================
 
 #[test]
-fn error_display_is_non_empty() {
+fn error_display_is_non_empty_and_carries_context() {
     let errs = [
         CrashDumpError::InvalidUtf8 { offset: 42 },
         CrashDumpError::MissingHeader,
@@ -1349,11 +1408,38 @@ fn error_display_is_non_empty() {
             line: 3,
             detail: "bad value".to_string(),
         },
-        CrashDumpError::TruncatedAtRequiredField { tag: "slogan" },
+        CrashDumpError::TruncatedAtRequiredField { field: "slogan" },
     ];
     for err in &errs {
         let msg = err.to_string();
         assert!(!msg.is_empty(), "Display for {:?} should be non-empty", err);
+        // The Display impl interpolates the structured fields, not just
+        // a variant label, so the rendered text carries the actionable
+        // context.
+        match err {
+            CrashDumpError::InvalidUtf8 { offset } => {
+                assert!(msg.contains(&offset.to_string()), "{msg}");
+            }
+            CrashDumpError::MissingHeader => {}
+            CrashDumpError::UnsupportedVersion {
+                version,
+                max_supported,
+            } => {
+                assert!(msg.contains(version.as_str()), "{msg}");
+                assert!(msg.contains(max_supported), "{msg}");
+            }
+            CrashDumpError::MissingHeaderField { field } => {
+                assert!(msg.contains(field), "{msg}");
+            }
+            CrashDumpError::SectionShape { tag, line, detail } => {
+                assert!(msg.contains(tag), "{msg}");
+                assert!(msg.contains(&line.to_string()), "{msg}");
+                assert!(msg.contains(detail.as_str()), "{msg}");
+            }
+            CrashDumpError::TruncatedAtRequiredField { field } => {
+                assert!(msg.contains(field), "{msg}");
+            }
+        }
     }
 }
 
@@ -1363,10 +1449,11 @@ fn error_display_is_non_empty() {
 
 #[test]
 fn parse_persistent_terms_warns_on_malformed_line() {
-    // Construct a minimal dump with a =persistent_terms section that contains
-    // one valid entry and one malformed line (not a parseable key|value pair).
+    // Construct a minimal dump with a =persistent_terms section that puts
+    // one malformed line (not a parseable key|value pair) BEFORE one valid
+    // entry, so parsing provably continues after the failure.
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Mon Nov 30 19:35:40 2026\n\
                  Slogan: test crash\n\
                  System version: Erlang/OTP 28 [erts-16.2]\n\
                  Taints: \n\
@@ -1378,22 +1465,31 @@ fn parse_persistent_terms_warns_on_malformed_line() {
                  ok\n\
                  crash\n\
                  =persistent_terms\n\
-                 I5|I10\n\
                  not-a-valid-term-entry\n\
+                 I5|I10\n\
                  =end\n";
     let cd = from_bytes(dump).expect("dump with malformed persistent_term line should parse");
     let (entries, warnings) = cd.parse_persistent_terms();
-    // The valid line should have been parsed.
+    // The valid line after the failure is still parsed.
     assert_eq!(entries.len(), 1, "one valid persistent_term entry expected");
-    // The malformed line should have produced a warning.
-    assert!(
-        !warnings.is_empty(),
-        "malformed line should produce a ParseWarning"
+    assert_eq!(entries[0].key, TermValue::SmallInt(5), "surviving key");
+    assert_eq!(entries[0].value, TermValue::SmallInt(10), "surviving value");
+    // The malformed line produced a warning pointing at its own row.
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the malformed line should produce exactly one ParseWarning"
     );
     assert_eq!(
         warnings[0].tag,
         WarningTag::PersistentTerms,
         "warning tag should be PersistentTerms"
+    );
+    assert_eq!(warnings[0].line, 0, "warning points at the malformed row");
+    assert!(
+        warnings[0].detail.contains("not-a-valid-term-entry"),
+        "warning names the rejected line, got {:?}",
+        warnings[0].detail
     );
 }
 
@@ -1406,7 +1502,7 @@ fn iter_binaries_warns_on_malformed_section() {
     // Construct a minimal dump with a =binary:addr section whose body
     // is not the expected <hex_size>:<base64> format.
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test crash\n\
                  System version: Erlang/OTP 28 [erts-16.2]\n\
                  Taints: \n\
@@ -1420,25 +1516,30 @@ fn iter_binaries_warns_on_malformed_section() {
                  this-is-not-valid-binary-body\n\
                  =end\n";
     let cd = from_bytes(dump).expect("dump with malformed binary section should parse");
-    let mut seen_none = false;
-    let mut seen_warning = false;
+    // The callback contract pairs a decode failure with its warning in
+    // the same invocation, and every section is visited exactly once.
+    let mut visits = 0;
+    let mut paired_failures = 0;
     cd.iter_binaries(|data, warnings| {
-        if data.is_none() {
-            seen_none = true;
-        }
-        if !warnings.is_empty() {
-            seen_warning = true;
-            assert_eq!(
-                warnings[0].tag,
-                WarningTag::Binary,
-                "warning tag should be Binary"
-            );
+        visits += 1;
+        match (data, warnings.first()) {
+            (None, Some(warning)) => {
+                paired_failures += 1;
+                assert_eq!(
+                    warning.tag,
+                    WarningTag::Binary,
+                    "warning tag should be Binary"
+                );
+            }
+            (None, None) => panic!("a missing decode must arrive with its warning"),
+            (Some(_), Some(_)) => panic!("a decoded section must not carry warnings"),
+            (Some(_), None) => {}
         }
     });
-    assert!(seen_none, "malformed binary section should yield None data");
-    assert!(
-        seen_warning,
-        "malformed binary section should yield a warning"
+    assert_eq!(visits, 1, "exactly one binary section is visited");
+    assert_eq!(
+        paired_failures, 1,
+        "the malformed section yields missing data and its warning together"
     );
 }
 
@@ -1470,9 +1571,28 @@ fn process_counters_distinguish_absent_malformed_and_zero() {
             "{body:?}"
         );
         assert_eq!(dump.parse_warnings().len(), warning_count, "{body:?}");
-        for warning in dump.parse_warnings() {
+        let warnings = dump.parse_warnings();
+        for warning in warnings {
             assert_eq!(warning.tag, erly_crashdump::WarningTag::Process);
             assert!(warning.detail.contains("invalid"));
+        }
+        if warning_count == 3 {
+            // Each malformed counter row carries its own warning, named
+            // for that field and pointing at its own body line (the
+            // `State:` line occupies body line 0).
+            for (line, field) in [
+                (1, "Reductions"),
+                (2, "Message queue length"),
+                (3, "Stack+heap"),
+            ] {
+                let warning = warnings
+                    .iter()
+                    .find(|w| w.line == line && w.detail.contains(field))
+                    .unwrap_or_else(|| {
+                        panic!("no warning for {field} at line {line}: {warnings:?}")
+                    });
+                assert_eq!(warning.line, line, "{warnings:?}");
+            }
         }
     }
 }
@@ -1488,7 +1608,7 @@ fn scheduler_missing_queue_lines_are_absent_and_corrupt_warn() {
     // missing lines are `None` (no warning), the zero is `Some(0)`,
     // and the malformed value is `None` with one Scheduler warning.
     let dump = b"=erl_crash_dump:0.5\n\
-                 Mon Jan  1 00:00:00 2025\n\
+                 Wed Jan  1 00:00:00 2025\n\
                  Slogan: test\n\
                  System version: Erlang/OTP 28\n\
                  Atoms: 1\n\
@@ -1514,5 +1634,13 @@ fn scheduler_missing_queue_lines_are_absent_and_corrupt_warn() {
     let rq = cd.dirty_cpu_run_queue.as_ref().expect("dirty cpu queue");
     assert_eq!(rq.run_queue_high_length, None);
     assert_eq!(cd.parse_warnings().len(), 1);
-    assert_eq!(cd.parse_warnings()[0].tag, WarningTag::Scheduler);
+    let warning = &cd.parse_warnings()[0];
+    assert_eq!(warning.tag, WarningTag::Scheduler);
+    // The warning identifies the dirty-queue field and its row.
+    assert_eq!(warning.line, 0, "the malformed value is on the first row");
+    assert!(
+        warning.detail.contains("Run Queue High Length"),
+        "warning must name the dirty-queue field, got {:?}",
+        warning.detail
+    );
 }

@@ -1,14 +1,50 @@
 //! Property tests for the section index.
 //!
-//! Tests that the section index invariants hold for any input:
+//! Tests that the section index invariants hold:
 //! - Total function: `from_bytes` never panics on any byte sequence.
-//! - Every section's body range is within the source.
-//! - `iter_sections(tag)` returns the same entries as filtering the full index.
-//! - Body offsets are non-overlapping.
-//! - Every `=tag` line in the source (except `=end`) is indexed.
+//! - For generated dump-shaped text (valid header plus a mix of section
+//!   tags and body lines, so the parser actually admits sections):
+//!   every section's body range is within the source, bodies do not
+//!   overlap, every `=tag` line is indexed, and the O(n) iterator agrees
+//!   with the O(1) tag index.
+//! - AtomHints have no false negatives for atoms injected into the
+//!   term-decoded sections.
 
 use erly_crashdump::from_bytes;
 use proptest::prelude::*;
+
+/// Generates the bytes of a crash dump whose header is valid and whose
+/// remaining lines are drawn from a pool of section tags and body text.
+/// Purely arbitrary bytes almost never form a parsable dump (the UTF-8
+/// and header gates reject them), so the index invariants below are
+/// quantified over this dump-shaped generator instead; totality over
+/// arbitrary bytes is covered by `from_bytes_never_panics`.
+fn generated_dump() -> impl Strategy<Value = Vec<u8>> {
+    let line = prop::strategy::Union::new_weighted(vec![
+        (3u32, Just("key: 1234".to_string())),
+        (3u32, Just("not a section line".to_string())),
+        (2u32, Just("=memory".to_string())),
+        (2u32, Just("=atoms".to_string())),
+        (2u32, Just("=proc:<0.42.0>".to_string())),
+        (1u32, Just("=other:7".to_string())),
+        (1u32, Just("=end".to_string())),
+    ]);
+    prop::collection::vec(line, 0..=300).prop_map(|lines| {
+        let mut dump = String::from(
+            "=erl_crash_dump:0.5\n\
+             Wed Jan  1 00:00:00 2025\n\
+             Slogan: prop\n\
+             System version: Erlang/OTP 28\n\
+             Atoms: 1\n\
+             Calling Thread: scheduler:1\n",
+        );
+        for line in lines {
+            dump.push_str(&line);
+            dump.push('\n');
+        }
+        dump.into_bytes()
+    })
+}
 
 proptest! {
     /// `from_bytes` is total: it never panics on any byte sequence,
@@ -23,19 +59,18 @@ proptest! {
 
     /// Section body ranges must be within the source.
     #[test]
-    fn section_body_offsets_within_source(data in prop::collection::vec(any::<u8>(), 0..=65536)) {
-        if let Ok(cd) = from_bytes(&data) {
-            let source_len = cd.sections.source.len();
-            for section in &cd.sections.sections {
-                prop_assert!(
-                    section.body_offset + section.body_len <= source_len,
-                    "section {:?} body_offset {} + body_len {} > source_len {}",
-                    section.tag,
-                    section.body_offset,
-                    section.body_len,
-                    source_len
-                );
-            }
+    fn section_body_offsets_within_source(data in generated_dump()) {
+        let cd = from_bytes(&data).expect("generated dump must parse");
+        let source_len = cd.sections.source.len();
+        for section in &cd.sections.sections {
+            prop_assert!(
+                section.body_offset + section.body_len <= source_len,
+                "section {:?} body_offset {} + body_len {} > source_len {}",
+                section.tag,
+                section.body_offset,
+                section.body_len,
+                source_len
+            );
         }
     }
 
@@ -43,22 +78,21 @@ proptest! {
     /// body_offset, the earlier section's body must end no later than the
     /// next section's body starts.
     #[test]
-    fn section_bodies_non_overlapping(data in prop::collection::vec(any::<u8>(), 0..=65536)) {
-        if let Ok(cd) = from_bytes(&data) {
-            let mut ordered: Vec<_> = cd.sections.sections.iter().collect();
-            ordered.sort_by_key(|s| s.body_offset);
-            for pair in ordered.windows(2) {
-                let a = pair[0];
-                let b = pair[1];
-                prop_assert!(
-                    a.body_offset + a.body_len <= b.body_offset,
-                    "sections {:?} and {:?} have overlapping bodies: \
-                     [{}, {}) vs [{}, {})",
-                    a.tag, b.tag,
-                    a.body_offset, a.body_offset + a.body_len,
-                    b.body_offset, b.body_offset + b.body_len,
-                );
-            }
+    fn section_bodies_non_overlapping(data in generated_dump()) {
+        let cd = from_bytes(&data).expect("generated dump must parse");
+        let mut ordered: Vec<_> = cd.sections.sections.iter().collect();
+        ordered.sort_by_key(|s| s.body_offset);
+        for pair in ordered.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            prop_assert!(
+                a.body_offset + a.body_len <= b.body_offset,
+                "sections {:?} and {:?} have overlapping bodies: \
+                 [{}, {}) vs [{}, {})",
+                a.tag, b.tag,
+                a.body_offset, a.body_offset + a.body_len,
+                b.body_offset, b.body_offset + b.body_len,
+            );
         }
     }
 
@@ -67,64 +101,49 @@ proptest! {
     ///
     /// This verifies the indexer does not silently drop any section.
     #[test]
-    fn every_tag_line_indexed(data in prop::collection::vec(any::<u8>(), 0..=65536)) {
-        if let Ok(text) = std::str::from_utf8(&data)
-            && let Ok(cd) = from_bytes(&data)
-        {
-            let tag_line_count = text
-                .lines()
-                .filter(|line| line.starts_with('=') && !line.starts_with("=end"))
-                .count();
-            prop_assert_eq!(
-                cd.sections.sections.len(),
-                tag_line_count,
-                "tag line count ({}) != sections.len() ({})",
-                tag_line_count,
-                cd.sections.sections.len()
-            );
-        }
+    fn every_tag_line_indexed(data in generated_dump()) {
+        let cd = from_bytes(&data).expect("generated dump must parse");
+        let text = std::str::from_utf8(&data).expect("generated dump is UTF-8");
+        let tag_line_count = text
+            .lines()
+            .filter(|line| line.starts_with('=') && !line.starts_with("=end"))
+            .count();
+        prop_assert_eq!(
+            cd.sections.sections.len(),
+            tag_line_count,
+            "tag line count ({}) != sections.len() ({})",
+            tag_line_count,
+            cd.sections.sections.len()
+        );
     }
 
-    /// `iter_sections(tag)` returns exactly the same sections as filtering
-    /// `sections.sections` by tag.
+    /// `iter_sections(tag)` returns exactly the entries of the O(1)
+    /// `sections_by_tag(tag)` index, in the same order: the linear scan
+    /// and the secondary tag index must agree on every generated dump.
     #[test]
-    fn iter_sections_matches_manual_filter(data in prop::collection::vec(any::<u8>(), 0..=65536)) {
-        if let Ok(cd) = from_bytes(&data) {
-            // Collect all unique tags.
-            let tags: std::collections::HashSet<&str> = cd
+    fn iter_sections_matches_tag_index(data in generated_dump()) {
+        let cd = from_bytes(&data).expect("generated dump must parse");
+        let tags: std::collections::HashSet<&str> =
+            cd.sections.sections.iter().map(|s| s.tag).collect();
+        for tag in tags {
+            let via_iter: Vec<_> = cd
                 .sections
-                .sections
-                .iter()
-                .map(|s| s.tag)
+                .iter_sections(tag)
+                .map(|s| (s.tag, s.id, s.body_offset, s.body_len))
                 .collect();
-
-            for tag in &tags {
-                let via_iter: Vec<_> = cd.sections.iter_sections(tag).collect();
-                let via_filter: Vec<_> = cd
-                    .sections
-                    .sections
-                    .iter()
-                    .filter(|s| s.tag == *tag)
-                    .collect();
-                prop_assert_eq!(
-                    via_iter.len(),
-                    via_filter.len(),
-                    "iter_sections({:?}) count mismatch",
-                    tag
-                );
-                for (a, b) in via_iter.iter().zip(via_filter.iter()) {
-                    prop_assert_eq!(
-                        a.body_offset, b.body_offset,
-                        "iter_sections({:?}) body_offset mismatch",
-                        tag
-                    );
-                    prop_assert_eq!(
-                        a.body_len, b.body_len,
-                        "iter_sections({:?}) body_len mismatch",
-                        tag
-                    );
-                }
-            }
+            let via_index: Vec<_> = cd
+                .sections
+                .sections_by_tag(tag)
+                .iter()
+                .map(|s| (s.tag, s.id, s.body_offset, s.body_len))
+                .collect();
+            prop_assert_eq!(
+                via_iter,
+                via_index,
+                "iter_sections({:?}) and sections_by_tag({:?}) disagree",
+                tag,
+                tag
+            );
         }
     }
 }
@@ -138,7 +157,7 @@ proptest! {
         // Construct a minimal valid dump with an injected body.
         let dump = format!(
             "=erl_crash_dump:0.5\n\
-             Mon Jan  1 00:00:00 2025\n\
+             Wed Jan  1 00:00:00 2025\n\
              Slogan: test\n\
              System version: Erlang/OTP 28\n\
              Atoms: 1\n\
@@ -181,31 +200,32 @@ proptest! {
     /// bloom-filter design; a regression in the hash function or scan
     /// logic would surface here as a missing hit.
     ///
-    /// We construct a dump that injects a known atom name into each of the
-    /// five term section tags (`proc_heap`, `proc_messages`,
-    /// `proc_dictionary`, `persistent_terms`, `literals` per
-    /// `index::TERM_SECTION_TAGS`) using the crash-dump's text format
-    /// (`A<hex_len>:<name>`), parse it, and assert every such section is
-    /// returned by `sections_containing_atom`. Exercising all five tags
-    /// (not just `proc_dictionary`) catches a `scan_section` regression on
-    /// any one of them.
+    /// Each case injects the generated atom name into all five term
+    /// section tags (`proc_heap`, `proc_messages`, `proc_dictionary`,
+    /// `persistent_terms`, `literals` per `index::TERM_SECTION_TAGS`)
+    /// using the crash-dump's text format (`A<hex_len>:<name>`), parses
+    /// the dump once, and asserts every such section is returned by
+    /// `sections_containing_atom`. Exercising all five tags (not just
+    /// `proc_dictionary`) catches a `scan_section` regression on any one
+    /// of them. Generated names are ASCII identifiers.
     #[test]
-    fn atom_hints_no_false_negatives(
-        atom_name in "[a-zA-Z][a-zA-Z0-9_]{0,30}",
-        tag_idx in 0usize..5,
-    ) {
-        // proc_heap / proc_messages / proc_dictionary carry a `<pid>` id;
-        // persistent_terms / literals are bare section headers.
-        let (tag, header) = match tag_idx {
-            0 => ("proc_heap", "=proc_heap:<0.42.0>".to_string()),
-            1 => ("proc_messages", "=proc_messages:<0.42.0>".to_string()),
-            2 => ("proc_dictionary", "=proc_dictionary:<0.42.0>".to_string()),
-            3 => ("persistent_terms", "=persistent_terms".to_string()),
-            _ => ("literals", "=literals".to_string()),
-        };
+    fn atom_hints_no_false_negatives(atom_name in "[a-zA-Z][a-zA-Z0-9_]{0,30}") {
+        let term_sections = [
+            ("proc_heap", "=proc_heap:<0.42.0>"),
+            ("proc_messages", "=proc_messages:<0.42.0>"),
+            ("proc_dictionary", "=proc_dictionary:<0.42.0>"),
+            ("persistent_terms", "=persistent_terms"),
+            ("literals", "=literals"),
+        ];
+        let mut sections = String::new();
+        for (_, header) in term_sections {
+            sections.push_str(header);
+            sections.push('\n');
+            sections.push_str(&format!("A{:X}:{}\n", atom_name.len(), atom_name));
+        }
         let dump = format!(
             "=erl_crash_dump:0.5\n\
-             Mon Jan  1 00:00:00 2025\n\
+             Wed Jan  1 00:00:00 2025\n\
              Slogan: test\n\
              System version: Erlang/OTP 28\n\
              Atoms: 1\n\
@@ -215,24 +235,22 @@ proptest! {
              total: 100\n\
              =atoms\n\
              nonode@nohost\n\
-             {header}\n\
-             A{len:X}:{name}\n\
-             =end\n",
-            header = header,
-            len = atom_name.len(),
-            name = atom_name,
+             {sections}\
+             =end\n"
         );
         let bytes = dump.as_bytes();
         let cd = from_bytes(bytes).expect("constructed dump should parse");
         let candidates: Vec<_> = cd.sections_containing_atom(&atom_name).collect();
-        // The injected section's body contains the atom token; the bloom
-        // filter must include it.
-        prop_assert!(
-            candidates.iter().any(|s| s.tag == tag),
-            "sections_containing_atom({:?}) missed the {} section that \
-             contains it -- false negative regression",
-            atom_name,
-            tag,
-        );
+        // The injected sections' bodies contain the atom token; the bloom
+        // filter must include every one of them.
+        for (tag, _) in term_sections {
+            prop_assert!(
+                candidates.iter().any(|s| s.tag == tag),
+                "sections_containing_atom({:?}) missed the {} section that \
+                 contains it: false negative regression",
+                atom_name,
+                tag,
+            );
+        }
     }
 }
