@@ -11,7 +11,7 @@ use erly_dist::inet_opts::{
     Active, Deliver, InetOpt, InetOptError, Linger, Mode, Packet, SendTimeout, opts_from_term,
     opts_to_term,
 };
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 use proptest::prelude::*;
 
@@ -202,6 +202,17 @@ fn large_buffer_encodes_as_bigint_and_round_trips() {
     // decode back to the same u32 (no truncation).
     let opt = InetOpt::Buffer(u32::MAX);
     let term = opt.to_term();
+    assert!(
+        matches!(
+            &term,
+            Term::Tuple(fields) if matches!(
+                fields.as_slice(),
+                [_, Term::BigInt(BigInt { sign: Sign::Positive, digits })]
+                    if digits == &u32::MAX.to_le_bytes()
+            )
+        ),
+        "u32::MAX must encode as a positive BigInt; got {term:?}"
+    );
     assert_eq!(InetOpt::from_term(&term), Ok(opt));
 }
 
@@ -326,6 +337,24 @@ fn improper_option_list_is_err() {
         opts_from_term(&term),
         Err(InetOptError::NotOptionList { .. })
     ));
+}
+
+#[test]
+fn proper_option_list_propagates_first_entry_error() {
+    let term = Term::List {
+        elements: vec![
+            opt_tuple("nodelay", atom("true")),
+            opt_tuple("no_such_option", atom("true")),
+            opt_tuple("another_unknown", atom("true")),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    assert_eq!(
+        opts_from_term(&term),
+        Err(InetOptError::UnknownOption {
+            name: "no_such_option".to_owned()
+        })
+    );
 }
 
 #[test]

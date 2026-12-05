@@ -11,7 +11,7 @@
 
 use erly_dist::{
     AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, HandshakeRole, HandshakeState, send_name_peer,
+    HandshakeIdentity, HandshakeRole, HandshakeState, PeerInfo, send_name_peer,
 };
 use erly_symbols::NodeName;
 
@@ -129,11 +129,15 @@ fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
 }
 
 // ---------------------------------------------------------------------------
-// gen_digest: known MD5 vector
+// test_digest helper: known MD5 vectors
+//
+// These calibrate the local `test_digest` helper that later fixtures use to
+// build expected digests. The production digest is checked through the
+// handshake in the next section.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn gen_digest_md5_known_vector_cookie12345() {
+fn test_digest_md5_known_vector_cookie12345() {
     // MD5(Latin-1("cookie") ++ "12345") = 5563360ee47f359fc1cb107e01052d08
     // Verified: printf 'cookie12345' | md5sum
     // ASCII-only cookie: Latin-1 and UTF-8 encodings are identical.
@@ -146,7 +150,7 @@ fn gen_digest_md5_known_vector_cookie12345() {
 }
 
 #[test]
-fn gen_digest_md5_known_vector_secret99999() {
+fn test_digest_md5_known_vector_secret99999() {
     // MD5(Latin-1("secret") ++ "99999") = 966d591d9b2289eb4f2bd3a4ef94bc96
     // Verified: printf 'secret99999' | md5sum
     // ASCII-only cookie: Latin-1 and UTF-8 encodings are identical.
@@ -159,7 +163,7 @@ fn gen_digest_md5_known_vector_secret99999() {
 }
 
 #[test]
-fn gen_digest_latin1_non_ascii_cookie() {
+fn test_digest_latin1_non_ascii_cookie() {
     // Cookie containing U+00E9 (e-acute). OTP hashes the byte 0xE9 (Latin-1),
     // NOT the UTF-8 encoding [0xC3, 0xA9].
     //
@@ -172,12 +176,12 @@ fn gen_digest_latin1_non_ascii_cookie() {
     ];
     assert_eq!(
         got, expected,
-        "gen_digest must hash non-ASCII cookie chars as Latin-1 bytes, not UTF-8"
+        "test_digest must hash non-ASCII cookie chars as Latin-1 bytes, not UTF-8"
     );
 }
 
 #[test]
-fn gen_digest_ascii_regression_latin1_unchanged() {
+fn test_digest_ascii_regression_latin1_unchanged() {
     // ASCII-only cookies: Latin-1 and UTF-8 encodings are identical.
     // This test ensures the Latin-1 fix does not regress ASCII cookies.
     let got = test_digest("mysecret", 999);
@@ -312,8 +316,10 @@ fn send_name_peer_reads_static_names_only() {
 }
 
 #[test]
-fn encode_send_name_with_published_only_flag() {
-    // A flags value of just Published (0x01) to verify non-default flag set.
+fn encode_send_name_with_published_handshake23_unlink_id_flags() {
+    // A custom flag set: Published (0x01), Handshake23 and UnlinkId, and
+    // nothing else. The encoder writes the mask as given; it is not a
+    // complete mandatory set.
     let flags = DFlags::from_bits(
         DFlag::Published.bits() | DFlag::Handshake23.bits() | DFlag::UnlinkId.bits(),
     );
@@ -364,7 +370,8 @@ fn build_named_status(name: &str, creation: u32) -> Vec<u8> {
 fn initiate_dynamic_sends_host_only_and_name_me_without_published() {
     // When DFLAG_NAME_ME is requested, OTP advertises NAME_ME instead of
     // PUBLISHED and the send_name carries only the host (dist_util.erl:148,443).
-    let flags = default_flags().set(DFlag::NameMe);
+    // Start with PUBLISHED set so its absence on the wire proves the clear.
+    let flags = default_flags().set(DFlag::Published).set(DFlag::NameMe);
     let local =
         HandshakeIdentity::new(node("undefined@myhost"), 0, HandshakeRole::Initiator, flags);
     let (_, send_bytes) =
@@ -410,7 +417,8 @@ fn named_status_pauses_before_pipelined_challenge_until_accepted() {
     assert!(
         matches!(
             events.as_slice(),
-            [HandshakeEvent::DynamicNameProposed { creation: 4242, .. }]
+            [HandshakeEvent::DynamicNameProposed { name, creation: 4242 }]
+                if *name == node("dyn-abc123@myhost")
         ),
         "expected only DynamicNameProposed, got {events:?}"
     );
@@ -627,10 +635,9 @@ fn initiator_full_handshake_happy_path() {
 
 #[test]
 fn negotiated_flags_are_peer_and_local() {
-    // Local sends DFlags::default(); peer sends a SUPERSET that includes
-    // DFLAG_FRAGMENTS (out of scope v0.1, not in local default).
-    // The negotiated set keeps flags present in both sides and drops what
-    // only the peer has.
+    // Local sends DFlags::default(); peer sends a SUPERSET that adds
+    // DFLAG_HIDDEN_ATOM_CACHE (not in the local default). The negotiated set
+    // keeps flags present on both sides and drops what only the peer has.
     let local = local_identity("local@host", 1, HandshakeRole::Initiator);
     let peer_name = node("peer@host");
     let cookie = "x";
@@ -642,8 +649,7 @@ fn negotiated_flags_are_peer_and_local() {
 
     hs.feed_bytes(&build_status(b"ok"));
 
-    // Peer advertises the same DFlags::default() (includes Fragments from v0.2).
-    let peer_flags = DFlags::default().bits();
+    let peer_flags = DFlags::default().set(DFlag::HiddenAtomCache).bits();
     let challenge = build_send_challenge(peer_flags, acc_chal, 7, "peer@host");
     hs.feed_bytes(&challenge);
 
@@ -659,7 +665,10 @@ fn negotiated_flags_are_peer_and_local() {
             _ => None,
         })
         .expect("HandshakeComplete should fire");
-    // Fragments is in both defaults from v0.2: survives AND negotiation.
+    assert!(
+        !complete.contains(DFlag::HiddenAtomCache),
+        "a peer-only flag must be dropped by negotiation"
+    );
     assert!(
         complete.contains(DFlag::Fragments),
         "Fragments in both defaults: must survive negotiation"
@@ -1037,6 +1046,15 @@ fn acceptor_bad_cookie_at_reply() {
         )),
         "wrong reply digest should produce AuthFailed(ChallengeReply)"
     );
+    assert!(
+        matches!(
+            events.last(),
+            Some(HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(e)
+            }) if matches!(**e, DistError::BadCookieDigest)
+        ),
+        "authentication failure must end with terminal Closed(BadCookieDigest); got {events:?}"
+    );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
 
@@ -1045,37 +1063,11 @@ fn acceptor_bad_cookie_at_reply() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn acceptor_legacy_n_send_name_rejected() {
+fn acceptor_legacy_n_send_name_rejected_with_terminal_closed() {
     // A legacy 'n' (lowercase) packet: version(2) + flags(4) + name bytes.
-    // We reject with UnsupportedVersion.
-    let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
-    let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
-
-    // Legacy 'n' frame: tag='n', version=5 (2 bytes), flags=0 (4 bytes), name
-    let mut body = vec![b'n'];
-    body.extend_from_slice(&5u16.to_be_bytes()); // version
-    body.extend_from_slice(&0u32.to_be_bytes()); // flags
-    body.extend_from_slice(b"old@node");
-    let legacy_frame = frame(&body);
-
-    let events = hs.feed_bytes(&legacy_frame);
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HandshakeEvent::UnsupportedVersion {
-                peer_supports: Some(5)
-            }
-        )),
-        "legacy 'n' should produce UnsupportedVersion with version 5"
-    );
-    assert!(matches!(hs.state(), HandshakeState::Failed(_)));
-}
-
-#[test]
-fn acceptor_legacy_n_send_name_emits_terminal_closed() {
-    // Every handshake-rejection path emits a terminal Closed event so that
-    // adapters relying on Closed for tear-down receive a terminal signal.
-    // The legacy 'n' path was the lone exception -- this test locks in the fix.
+    // The decoder rejects it with the UnsupportedVersion diagnostic followed
+    // by a terminal Closed, so adapters that tear down on Closed receive
+    // their signal on this path too.
     let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
     let mut hs = Handshake::with_accept_challenge(local, "cookie", 1);
 
@@ -1089,22 +1081,18 @@ fn acceptor_legacy_n_send_name_emits_terminal_closed() {
     let events = hs.feed_bytes(&legacy_frame);
 
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HandshakeEvent::UnsupportedVersion {
-                peer_supports: Some(5)
-            }
-        )),
-        "legacy 'n' must emit UnsupportedVersion"
-    );
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(_)
-            }
-        )),
-        "legacy 'n' must also emit terminal Closed(ProtocolError); got {events:?}"
+        matches!(
+            events.as_slice(),
+            [
+                HandshakeEvent::UnsupportedVersion {
+                    peer_supports: Some(5)
+                },
+                HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(e)
+                },
+            ] if matches!(**e, DistError::BadHandshakeMessage { tag: b'n', .. })
+        ),
+        "legacy 'n' must emit UnsupportedVersion(5) then terminal Closed; got {events:?}"
     );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
@@ -1179,8 +1167,12 @@ fn feed_bytes_handles_two_frames_in_one_call() {
     assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
 }
 
+/// A read holding a complete status frame plus all but the last byte of the
+/// challenge consumes the status and waits; the single remaining byte then
+/// completes the challenge. That progression is the observable witness that
+/// the partial challenge prefix was retained.
 #[test]
-fn complete_frame_before_partial_frame_preserves_only_the_unread_suffix() {
+fn complete_frame_then_partial_frame_resumes_on_the_final_byte() {
     let (mut hs, _) = Handshake::with_initiate_challenge(
         local_identity("local@host", 1, HandshakeRole::Initiator),
         node("peer@host"),
@@ -1272,10 +1264,13 @@ fn initiator_bad_tag_in_status_position() {
     let bad_frame = frame(body);
     let events = hs.feed_bytes(&bad_frame);
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
-        "wrong tag in status position should produce Closed"
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(err)
+            } if matches!(**err, DistError::BadHandshakeMessage { tag: b'x', expected: b"s" })
+        )),
+        "wrong tag in status position should produce Closed(BadHandshakeMessage); got {events:?}"
     );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
@@ -1290,10 +1285,13 @@ fn acceptor_bad_tag_in_name_position() {
     let bad_frame = frame(body);
     let events = hs.feed_bytes(&bad_frame);
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, HandshakeEvent::Closed { .. })),
-        "wrong tag in name position should produce Closed"
+        events.iter().any(|e| matches!(
+            e,
+            HandshakeEvent::Closed {
+                reason: CloseReason::ProtocolError(err)
+            } if matches!(**err, DistError::BadHandshakeMessage { tag: b'x', expected: b"N" })
+        )),
+        "wrong tag in name position should produce Closed(BadHandshakeMessage); got {events:?}"
     );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
@@ -1438,10 +1436,23 @@ fn initiator_peer_sets_atom_cache_flag_negotiates_on() {
     // Peer's default also includes DistHdrAtomCache; both sides have it.
     let peer_flags = DFlags::default().bits();
     let challenge_frame = build_send_challenge(peer_flags, 99, 7, "peer@host");
-    let _events = hs.feed_bytes(&challenge_frame);
-
-    // The state machine proceeds (sends challenge_reply); no fault.
+    hs.feed_bytes(&challenge_frame);
     assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeAck));
+
+    let events = hs.feed_bytes(&build_challenge_ack(&test_digest(cookie, 42)));
+    let negotiated = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                negotiated_flags, ..
+            } => Some(*negotiated_flags),
+            _ => None,
+        })
+        .expect("HandshakeComplete should fire");
+    assert!(
+        negotiated.contains(DFlag::DistHdrAtomCache),
+        "a flag both sides advertise must survive negotiation"
+    );
 }
 
 #[test]
@@ -1454,10 +1465,25 @@ fn acceptor_peer_only_flag_negotiates_off() {
     // Peer sets DFLAG_ETS_COMPRESSED (not in our default); masked out.
     let peer_flags_with_extra = DFlags::default().set(DFlag::EtsCompressed).bits();
     let send_name = build_send_name(peer_flags_with_extra, 9, "initiator@host");
-    let _events = hs.feed_bytes(&send_name);
-
-    // The acceptor proceeds (sends status + challenge); no fault.
+    hs.feed_bytes(&send_name);
     assert!(matches!(hs.state(), HandshakeState::AwaitingChallengeReply));
+
+    let reply = build_challenge_reply(55, &test_digest("cookie", 1));
+    let events = hs.feed_bytes(&reply);
+    let negotiated = events
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                negotiated_flags, ..
+            } => Some(*negotiated_flags),
+            _ => None,
+        })
+        .expect("HandshakeComplete should fire");
+    assert!(
+        !negotiated.contains(DFlag::EtsCompressed),
+        "a peer-only flag must be masked out of the negotiated set"
+    );
+    assert!(negotiated.contains(DFlag::DistHdrAtomCache));
 }
 
 // ---------------------------------------------------------------------------
@@ -1495,8 +1521,8 @@ fn initiator_truncated_challenge_frame() {
 /// `DistError::Truncated` fires when a *complete* frame (length-prefix matches
 /// its body) carries a body shorter than the inner semantic minimum.
 /// `parse_send_challenge` requires the post-tag body to hold at least
-/// Flags(8) + Challenge(4) + Creation(4) + NameLen(2) = 18 bytes
-/// (handshake.rs:1260-1263); we feed a complete 5-byte body (just the `'N'`
+/// Flags(8) + Challenge(4) + Creation(4) + NameLen(2) = 18 bytes before it
+/// reads any field; we feed a complete 5-byte body (just the `'N'`
 /// tag plus 4 bytes of flag prefix) so the framer hands a 4-byte post-tag
 /// body to the inner parser.
 #[test]
@@ -1825,18 +1851,23 @@ fn acceptor_full_handshake_partial_delivery() {
         "initiator@host",
     );
 
-    // Feed one byte at a time until we get events.
-    let mut all_events: Vec<HandshakeEvent> = Vec::new();
-    for &b in &send_name {
+    // Feed one byte at a time: nothing is emitted until the final byte
+    // completes the frame.
+    let (last, prefix) = send_name.split_last().expect("non-empty frame");
+    for (i, &b) in prefix.iter().enumerate() {
         let evs = hs.feed_bytes(&[b]);
-        all_events.extend(evs);
+        assert!(evs.is_empty(), "byte {i} emitted early: {evs:?}");
     }
 
-    // Should produce WriteBytes(status) + WriteBytes(challenge).
-    assert_eq!(
-        all_events.len(),
-        2,
-        "should emit status + challenge after full frame"
+    // The final byte yields WriteBytes(status) then WriteBytes(challenge).
+    let events = hs.feed_bytes(&[*last]);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HandshakeEvent::WriteBytes(status), HandshakeEvent::WriteBytes(challenge)]
+                if status.get(2) == Some(&b's') && challenge.get(2) == Some(&b'N')
+        ),
+        "should emit status then challenge after the full frame; got {events:?}"
     );
     assert!(
         matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
@@ -1847,7 +1878,14 @@ fn acceptor_full_handshake_partial_delivery() {
     let reply_digest = test_digest(cookie, acceptor_challenge);
     let reply_frame = build_challenge_reply(initiator_challenge, &reply_digest);
     let events = hs.feed_bytes(&reply_frame);
-    assert_eq!(events.len(), 2, "should emit ack + HandshakeComplete");
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HandshakeEvent::WriteBytes(ack), HandshakeEvent::HandshakeComplete { .. }]
+                if ack.get(2) == Some(&b'a')
+        ),
+        "should emit ack then HandshakeComplete; got {events:?}"
+    );
 
     assert!(matches!(hs.state(), HandshakeState::Complete));
     let conn = hs.into_connection();
@@ -1895,9 +1933,10 @@ fn feed_bytes_stops_after_failed() {
 fn mandatory_25_digest_expands_before_negotiation() {
     let cookie = "expandcookie";
 
-    // Peer flags: MANDATORY_25_DIGEST shorthand, plus the two explicitly-
-    // required flags to avoid rejection.  BigCreation is NOT set explicitly;
-    // it must appear in the negotiated set via expansion.
+    // Peer flags: the MANDATORY_25_DIGEST shorthand plus the post-25
+    // mandatory bits it does not cover (UnlinkId, V4Nc); Handshake23, which
+    // the shorthand covers, is also set explicitly. BigCreation is NOT set
+    // explicitly; it must appear in the negotiated set via expansion.
     let initiator_dflags = DFlags::from_bits(
         DFlag::Mandatory25Digest.bits()
             | DFlag::Handshake23.bits()
@@ -1950,6 +1989,23 @@ fn mandatory_25_digest_expands_before_negotiation() {
     }
 
     let neg = acceptor_negotiated.expect("acceptor HandshakeComplete not emitted");
+
+    // Deliver the acceptor's final challenge_ack so the initiator completes
+    // too; its own negotiated set expands its local shorthand the same way.
+    let initiator_negotiated = initiator
+        .feed_bytes(&acc_write2)
+        .iter()
+        .find_map(|e| match e {
+            HandshakeEvent::HandshakeComplete {
+                negotiated_flags, ..
+            } => Some(*negotiated_flags),
+            _ => None,
+        })
+        .expect("initiator HandshakeComplete not emitted");
+    assert_eq!(
+        initiator_negotiated, neg,
+        "both sides must negotiate the same flag set"
+    );
 
     // BigCreation is in the MANDATORY_DFLAGS_25 expansion set (0x40000) and
     // also in DFlags::default() (both sides set it).  A peer that only sets
@@ -2009,7 +2065,8 @@ fn initiator_early_status_unknown_body() {
 }
 
 /// Feed a recv_challenge_reply with the wrong digest (acceptor side);
-/// assert both ChallengeReplyMismatch and AuthFailed are emitted, in that order.
+/// assert the exact terminal sequence: ChallengeReplyMismatch, then
+/// AuthFailed(ChallengeReply), then Closed(BadCookieDigest).
 #[test]
 fn acceptor_challenge_reply_mismatch() {
     let acceptor_challenge: u32 = 0xDEAD_BEEF;
@@ -2030,39 +2087,21 @@ fn acceptor_challenge_reply_mismatch() {
     let reply = build_challenge_reply(init_challenge, &wrong_digest);
     let events = hs.feed_bytes(&reply);
 
-    // ChallengeReplyMismatch must come before AuthFailed.
-    let mismatch_pos = events
-        .iter()
-        .position(|e| matches!(e, HandshakeEvent::ChallengeReplyMismatch));
-    let auth_failed_pos = events.iter().position(|e| {
+    assert!(
         matches!(
-            e,
-            HandshakeEvent::AuthFailed {
-                stage: AuthStage::ChallengeReply
-            }
-        )
-    });
-
-    assert!(
-        mismatch_pos.is_some(),
-        "expected ChallengeReplyMismatch; got {events:?}"
-    );
-    assert!(
-        auth_failed_pos.is_some(),
-        "expected AuthFailed(ChallengeReply); got {events:?}"
-    );
-    assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HandshakeEvent::Closed {
-                reason: CloseReason::ProtocolError(_)
-            }
-        )),
-        "expected terminal Closed; got {events:?}"
-    );
-    assert!(
-        mismatch_pos.unwrap() < auth_failed_pos.unwrap(),
-        "ChallengeReplyMismatch must come before AuthFailed"
+            events.as_slice(),
+            [
+                HandshakeEvent::ChallengeReplyMismatch,
+                HandshakeEvent::AuthFailed {
+                    stage: AuthStage::ChallengeReply
+                },
+                HandshakeEvent::Closed {
+                    reason: CloseReason::ProtocolError(err)
+                },
+            ] if matches!(**err, DistError::BadCookieDigest)
+        ),
+        "expected ChallengeReplyMismatch, AuthFailed(ChallengeReply), Closed(BadCookieDigest); \
+         got {events:?}"
     );
     assert!(matches!(hs.state(), HandshakeState::Failed(_)));
 }
@@ -2301,7 +2340,7 @@ fn dist_monitor_flag_bits_match_otp_defines() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 1: typed DistError variants for nok / not_allowed / alive status
+// typed DistError variants for nok / not_allowed / alive status
 // Each test asserts the specific typed variant, not BadFraming { reason }.
 // ---------------------------------------------------------------------------
 
@@ -2424,7 +2463,7 @@ fn initiator_recv_status_alive_typed_error() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 3: correctness-bound cap on handshake frame length
+// correctness-bound cap on handshake frame length
 // A Packet4 length prefix can claim up to ~4 GB.  The state machine must
 // reject oversized declared lengths with a typed error instead of buffering.
 // This mirrors the post-handshake MAX_FRAME_LEN guard in Connection.
@@ -2451,22 +2490,24 @@ fn feed_bytes_rejects_oversized_handshake_frame_length() {
     status_frame.extend_from_slice(b"ok");
     hs.feed_bytes(&status_frame);
 
-    // Now feed a Packet4 frame header claiming 128 KiB + 1 (above the
-    // expected handshake cap of 64 KiB).
+    // Now feed only a Packet4 length prefix declaring 64 KiB + 1, one byte
+    // over the 64 KiB handshake cap. No body follows: the cap check fires on
+    // the declared length before any body is buffered.
     let oversized_len: u32 = 64 * 1024 + 1;
-    let mut oversized_header = oversized_len.to_be_bytes().to_vec();
-    // Provide just the 4-byte prefix; body bytes are absent so the
-    // frame is not processed until the full body is available -- except
-    // the cap check fires on the declared length BEFORE buffering the body.
-    oversized_header.push(b'N'); // one body byte to make length parseable
-    let events = hs.feed_bytes(&oversized_header);
+    let events = hs.feed_bytes(&oversized_len.to_be_bytes());
 
     let has_too_large = events.iter().any(|e| {
         if let HandshakeEvent::Closed {
             reason: CloseReason::ProtocolError(err),
         } = e
         {
-            matches!(err.as_ref(), DistError::HandshakeFrameTooLarge { .. })
+            matches!(
+                err.as_ref(),
+                DistError::HandshakeFrameTooLarge {
+                    len: 65_537,
+                    max: 65_536
+                }
+            )
         } else {
             false
         }
@@ -2482,7 +2523,7 @@ fn feed_bytes_rejects_oversized_handshake_frame_length() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 2: acceptor sends not_allowed before closing on missing mandatory flags
+// acceptor sends not_allowed before closing on missing mandatory flags
 // OTP dist_util.erl ~282-294: when OtherStarted=true and mandatory flags are
 // missing, send_status(HSData, not_allowed) before shutdown.
 // The acceptor path always has the initiator as the sender (OtherStarted=true).
@@ -2490,8 +2531,9 @@ fn feed_bytes_rejects_oversized_handshake_frame_length() {
 
 /// When the acceptor detects missing mandatory flags in the initiator's
 /// send_name, it must emit WriteBytes carrying the `not_allowed` status
-/// frame BEFORE the failure event, so the initiator receives a clean
-/// rejection rather than an unexpected EOF.
+/// frame BEFORE the failure events. This pins the local event order an
+/// adapter acts on (write the status, then tear down); whether the bytes
+/// reach the initiator is a transport property tested by the adapters.
 ///
 /// Verifies OTP dist_util.erl ~282-294: `send_status(HSData, not_allowed)`
 /// when `OtherStarted` is true and mandatory flags are missing.
@@ -2505,33 +2547,20 @@ fn acceptor_missing_mandatory_flag_sends_not_allowed_before_failure() {
     let send_name = build_send_name(bad_flags, 9, "initiator@host");
     let events = hs.feed_bytes(&send_name);
 
-    // A WriteBytes event must appear carrying the "not_allowed" status frame.
-    let not_allowed_write = events.iter().find(|e| {
-        if let HandshakeEvent::WriteBytes(bytes) = e {
-            // Frame: [len:u16][s][not_allowed]
-            // body starts at index 2 (after 2-byte length prefix)
-            bytes.len() >= 3 && bytes[2] == b's' && &bytes[3..] == b"not_allowed"
-        } else {
-            false
-        }
-    });
-    assert!(
-        not_allowed_write.is_some(),
-        "acceptor must emit WriteBytes with 'not_allowed' status when mandatory flags missing; \
-         got events: {events:?}"
-    );
-
-    // WriteBytes(not_allowed) must appear BEFORE the failure events.
+    // A WriteBytes event must carry the complete "not_allowed" status frame:
+    // [len:u16][s][not_allowed].
+    let not_allowed = build_status(b"not_allowed");
     let write_pos = events
         .iter()
-        .position(|e| {
-            if let HandshakeEvent::WriteBytes(bytes) = e {
-                bytes.len() >= 3 && bytes[2] == b's' && &bytes[3..] == b"not_allowed"
-            } else {
-                false
-            }
-        })
-        .unwrap();
+        .position(|e| matches!(e, HandshakeEvent::WriteBytes(bytes) if *bytes == not_allowed))
+        .unwrap_or_else(|| {
+            panic!(
+                "acceptor must emit WriteBytes with 'not_allowed' status when mandatory flags \
+                 missing; got events: {events:?}"
+            )
+        });
+
+    // WriteBytes(not_allowed) must appear BEFORE the failure events.
     let failure_pos = events
         .iter()
         .position(|e| {
@@ -2552,7 +2581,7 @@ fn acceptor_missing_mandatory_flag_sends_not_allowed_before_failure() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 1: into_connection_with_remainder preserves post-handshake bytes
+// into_connection_with_remainder preserves post-handshake bytes
 // ---------------------------------------------------------------------------
 
 /// `into_connection_with_remainder` must return buffered bytes that arrived
@@ -2595,9 +2624,8 @@ fn into_connection_with_remainder_returns_buffered_bytes() {
     let ack_digest = test_digest(cookie, initiator_challenge);
     let ack_frame = build_challenge_ack(&ack_digest);
 
-    // A post-handshake tick frame pipelined immediately after challenge_ack.
-    // Post-handshake tick frame is a 4-byte body of zeroes with a 4-byte
-    // length prefix of zero: [0, 0, 0, 0].
+    // A post-handshake tick pipelined immediately after challenge_ack: a
+    // zero-length frame, i.e. just a 4-byte length prefix of zero.
     let tick_frame: &[u8] = &[0u8, 0, 0, 0];
 
     // Deliver both in the same feed_bytes call, simulating TCP coalescing.
@@ -2673,15 +2701,19 @@ fn into_connection_with_remainder_returns_err_when_incomplete() {
         1,
         42,
     );
-    let result = hs.into_connection_with_remainder();
-    assert!(
-        result.is_err(),
-        "incomplete handshake must return Err from into_connection_with_remainder"
-    );
+    let Err(mut hs) = hs.into_connection_with_remainder() else {
+        panic!("incomplete handshake must return Err from into_connection_with_remainder");
+    };
+    assert!(matches!(hs.state(), HandshakeState::AwaitingStatus));
+
+    // The returned handshake resumes where it stopped.
+    let events = hs.feed_bytes(&build_status(b"ok"));
+    assert!(events.is_empty(), "status ok emits nothing; got {events:?}");
+    assert!(matches!(hs.state(), HandshakeState::AwaitingChallenge));
 }
 
 // ---------------------------------------------------------------------------
-// Finding 3: expand_mandatory_25_flag applied before intersection
+// expand_mandatory_25_flag applied before intersection
 // (manual acceptor path -- unit test at the codec level)
 // ---------------------------------------------------------------------------
 
@@ -2788,8 +2820,8 @@ fn expand_mandatory_25_applied_to_local_side_before_intersection() {
 
 /// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without the individual
 /// flags) must have those flags expanded before the local & peer AND is applied.
-/// This is the state-machine path; the manual-acceptor tests are in
-/// the blocking adapter's unit tests.
+/// This is the state-machine path; the blocking adapter's manual acceptor
+/// applies the peer-side expansion separately.
 ///
 /// This test is distinct from `mandatory_25_digest_expands_before_negotiation`
 /// in that it focuses on a PEER that ONLY sends the digest shorthand -- no
@@ -2803,9 +2835,11 @@ fn expand_mandatory_25_applied_to_local_side_before_intersection() {
 fn expand_mandatory_25_applied_before_intersection_state_machine() {
     let cookie = "cookiex";
 
-    // Peer sends only MANDATORY_25_DIGEST + the two individually-required
-    // flags (Handshake23 + UnlinkId) so mandatory-flag validation passes.
-    // BigCreation is NOT set explicitly -- it must appear via expansion.
+    // Peer sends only the MANDATORY_25_DIGEST shorthand plus the post-25
+    // mandatory bits it does not cover (UnlinkId, V4Nc), so mandatory-flag
+    // validation passes; Handshake23, which the shorthand covers, is also
+    // set explicitly. BigCreation is NOT set explicitly: it must appear via
+    // expansion.
     let peer_flags_raw = DFlag::Mandatory25Digest.bits()
         | DFlag::Handshake23.bits()
         | DFlag::UnlinkId.bits()
@@ -2821,7 +2855,7 @@ fn expand_mandatory_25_applied_before_intersection_state_machine() {
     let challenge_frame = build_send_challenge(peer_flags_raw, 0x5678, 3, "peer@host");
     let _events = hs.feed_bytes(&challenge_frame);
     // State machine proceeds to AwaitingChallengeAck (peer flags are valid
-    // after expansion; mandatory flags Handshake23 + UnlinkId are present).
+    // after expansion; UnlinkId and V4Nc are present).
 
     // Now feed the ack to reach Complete.
     let ack_digest = test_digest(cookie, 0x1234);
@@ -2897,7 +2931,7 @@ fn acceptor_mark_up_pending_sends_alive_on_recv_name() {
         events.iter().any(|e| matches!(
             e,
             HandshakeEvent::AcceptorUpPending { peer }
-            if peer.name.to_string().contains("initiator")
+            if *peer == PeerInfo { name: node("initiator@host"), creation: 9 }
         )),
         "expected AcceptorUpPending with initiator peer; got {events:?}"
     );
@@ -3421,32 +3455,14 @@ fn acceptor_up_pending_emits_wait_pending_before_ack() {
     let reply_frame = build_challenge_reply(initiator_challenge, &digest);
     let events = hs.feed_bytes(&reply_frame);
 
-    // Must emit WaitPending, NOT WriteBytes(ack), NOT HandshakeComplete.
+    // Must emit only WaitPending: no write of any kind and no
+    // HandshakeComplete before resolve_pending.
     assert!(
-        events.iter().any(|e| matches!(
-            e,
-            HandshakeEvent::WaitPending { peer_name }
-            if peer_name.to_string().contains("initiator")
-        )),
-        "up_pending path must emit WaitPending after challenge_reply; got {events:?}"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, HandshakeEvent::HandshakeComplete { .. })),
-        "HandshakeComplete must not be emitted before resolve_pending; got {events:?}"
-    );
-    // The ack WriteBytes must not be present yet.
-    let ack_writes: Vec<_> = events
-        .iter()
-        .filter_map(|e| match e {
-            HandshakeEvent::WriteBytes(b) if b.get(2) == Some(&b'a') => Some(b.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        ack_writes.is_empty(),
-        "WriteBytes(ack) must not be emitted before resolve_pending; got {ack_writes:?}"
+        matches!(
+            events.as_slice(),
+            [HandshakeEvent::WaitPending { peer_name }] if *peer_name == node("initiator@host")
+        ),
+        "up_pending path must emit only WaitPending after challenge_reply; got {events:?}"
     );
 
     // State must be AwaitingPendingResolution.
@@ -3486,35 +3502,23 @@ fn acceptor_resolve_pending_emits_ack_and_complete() {
         HandshakeState::AwaitingPendingResolution
     ));
 
-    // Resolve: must emit WriteBytes(ack) + HandshakeComplete.
+    // Resolve: must emit the complete ack frame, then HandshakeComplete for
+    // the initiator.
     let events = hs.resolve_pending();
-
-    let ack_write = events
-        .iter()
-        .find_map(|e| match e {
-            HandshakeEvent::WriteBytes(b) => Some(b.clone()),
-            _ => None,
-        })
-        .expect("resolve_pending must emit WriteBytes(ack)");
-
-    // Ack frame: [len:u16][a][digest:16]
-    assert_eq!(ack_write[2], b'a', "ack frame tag must be 'a'");
-    assert_eq!(ack_write.len(), 2 + 1 + 16, "ack frame length must be 19");
-
-    let complete = events
-        .iter()
-        .find_map(|e| match e {
-            HandshakeEvent::HandshakeComplete {
-                peer,
-                negotiated_flags,
-            } => Some((peer.clone(), *negotiated_flags)),
-            _ => None,
-        })
-        .expect("resolve_pending must emit HandshakeComplete");
-
+    let expected_ack = build_challenge_ack(&test_digest(cookie, initiator_challenge));
+    let expected_peer = PeerInfo {
+        name: node("initiator@host"),
+        creation: 9,
+    };
     assert!(
-        complete.0.name.to_string().contains("initiator"),
-        "HandshakeComplete peer name must be the initiator"
+        matches!(
+            events.as_slice(),
+            [
+                HandshakeEvent::WriteBytes(ack),
+                HandshakeEvent::HandshakeComplete { peer, .. },
+            ] if *ack == expected_ack && *peer == expected_peer
+        ),
+        "resolve_pending must emit WriteBytes(ack) then HandshakeComplete; got {events:?}"
     );
 
     assert!(
@@ -3737,13 +3741,14 @@ fn acceptor_handles_dynamic_initiator_host_only_name() {
 
     let assigned = NodeName::parse("dyn@myhost").unwrap();
     let events = hs.assign_dynamic_peer(assigned, 44);
-    let write_count = events
-        .iter()
-        .filter(|e| matches!(e, HandshakeEvent::WriteBytes(_)))
-        .count();
-    assert_eq!(
-        write_count, 2,
-        "assignment should emit named status + challenge; got {events:?}"
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HandshakeEvent::WriteBytes(named), HandshakeEvent::WriteBytes(challenge)]
+                if *named == build_named_status("dyn@myhost", 44) && challenge.get(2) == Some(&b'N')
+        ),
+        "assignment should emit the named status for dyn@myhost, then the challenge; \
+         got {events:?}"
     );
     assert!(
         matches!(hs.state(), HandshakeState::AwaitingChallengeReply),
@@ -3810,50 +3815,87 @@ fn published_can_be_set_explicitly() {
     );
 }
 
+/// Acceptor admission paths that reach the deferred cookie selection.
+#[derive(Clone, Copy, Debug)]
+enum Admission {
+    Ordinary,
+    Simultaneous,
+    Alive,
+    Dynamic,
+}
+
+impl Admission {
+    const ALL: [Self; 4] = [
+        Self::Ordinary,
+        Self::Simultaneous,
+        Self::Alive,
+        Self::Dynamic,
+    ];
+
+    /// Configure `hs` for this path, feed the initiator's `send_name` (split
+    /// after its first byte of body), and resolve any intermediate pause,
+    /// asserting the events of each earlier phase. Returns the final phase's
+    /// events and the peer the cookie selection must name.
+    fn drive_to_cookie_selection(self, hs: &mut Handshake) -> (Vec<HandshakeEvent>, NodeName) {
+        match self {
+            Self::Simultaneous => hs.mark_allow_simultaneous(),
+            Self::Alive => hs.mark_up_pending(),
+            Self::Ordinary | Self::Dynamic => {}
+        }
+        let dynamic = matches!(self, Self::Dynamic);
+        let flags = if dynamic {
+            default_flags().set(DFlag::NameMe)
+        } else {
+            default_flags()
+        };
+        let name = if dynamic { "host" } else { "initiator@host" };
+        let name_frame = build_send_name(flags.bits(), 9, name);
+        assert!(hs.feed_bytes(&name_frame[..3]).is_empty());
+        let events = hs.feed_bytes(&name_frame[3..]);
+        match self {
+            Self::Ordinary | Self::Simultaneous => (events, node("initiator@host")),
+            Self::Alive => {
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            HandshakeEvent::WriteBytes(alive),
+                            HandshakeEvent::AcceptorUpPending { peer },
+                        ] if *alive == build_status(b"alive") && peer.name == node("initiator@host")
+                    ),
+                    "{self:?} name phase: {events:?}"
+                );
+                (
+                    hs.feed_bytes(&build_status(b"true")),
+                    node("initiator@host"),
+                )
+            }
+            Self::Dynamic => {
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [HandshakeEvent::DynamicPeerName { host, creation: 9, .. }] if host == "host"
+                    ),
+                    "{self:?} name phase: {events:?}"
+                );
+                (
+                    hs.assign_dynamic_peer(node("assigned@host"), 44),
+                    node("assigned@host"),
+                )
+            }
+        }
+    }
+}
+
 #[test]
 fn accept_cookie_resolution_uses_final_peer_once_at_challenge() {
-    #[derive(Clone, Copy, Debug)]
-    enum Admission {
-        Ordinary,
-        Simultaneous,
-        Alive,
-        Dynamic,
-    }
-    for mode in [
-        Admission::Ordinary,
-        Admission::Simultaneous,
-        Admission::Alive,
-        Admission::Dynamic,
-    ] {
+    for mode in Admission::ALL {
         for selected in [None, Some("selected_cookie_secret"), Some("")] {
             let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
             let mut hs = Handshake::with_accept_challenge(local, "fallback_cookie_secret", 77)
                 .with_deferred_accept_cookie();
-            match mode {
-                Admission::Simultaneous => hs.mark_allow_simultaneous(),
-                Admission::Alive => hs.mark_up_pending(),
-                Admission::Ordinary | Admission::Dynamic => {}
-            }
             assert!(!format!("{hs:?}").contains("fallback_cookie_secret"));
-            let dynamic = matches!(mode, Admission::Dynamic);
-            let flags = if dynamic {
-                default_flags().set(DFlag::NameMe)
-            } else {
-                default_flags()
-            };
-            let name = if dynamic { "host" } else { "initiator@host" };
-            let name_frame = build_send_name(flags.bits(), 9, name);
-            assert!(hs.feed_bytes(&name_frame[..3]).is_empty());
-            let mut events = hs.feed_bytes(&name_frame[3..]);
-            let expected_peer = if dynamic {
-                events = hs.assign_dynamic_peer(node("assigned@host"), 44);
-                node("assigned@host")
-            } else {
-                if matches!(mode, Admission::Alive) {
-                    events = hs.feed_bytes(&build_status(b"true"));
-                }
-                node("initiator@host")
-            };
+            let (events, expected_peer) = mode.drive_to_cookie_selection(&mut hs);
             assert!(
                 matches!(events.as_slice(), [HandshakeEvent::CookieSelection { peer }] if peer == &expected_peer),
                 "{mode:?}: {events:?}"
@@ -3913,7 +3955,7 @@ fn accept_cookie_resolution_uses_final_peer_once_at_challenge() {
 fn accept_cookie_resolution_failure_closes_before_challenge() {
     use erly_dist::CookieResolverError;
 
-    for mode in ["ordinary", "simultaneous", "alive", "dynamic"] {
+    for mode in Admission::ALL {
         for failure in [
             CookieResolverError::InvalidCookie,
             CookieResolverError::Unavailable,
@@ -3921,31 +3963,10 @@ fn accept_cookie_resolution_failure_closes_before_challenge() {
             let local = local_identity("acceptor@host", 3, HandshakeRole::Acceptor);
             let mut hs = Handshake::with_accept_challenge(local, "must_not_fallback", 77)
                 .with_deferred_accept_cookie();
-            if mode == "simultaneous" {
-                hs.mark_allow_simultaneous();
-            } else if mode == "alive" {
-                hs.mark_up_pending();
-            }
-            let dynamic = mode == "dynamic";
-            let flags = if dynamic {
-                default_flags().set(DFlag::NameMe)
-            } else {
-                default_flags()
-            };
-            let name = if dynamic { "host" } else { "initiator@host" };
-            let mut events = hs.feed_bytes(&build_send_name(flags.bits(), 9, name));
-            let expected_peer = if dynamic {
-                events = hs.assign_dynamic_peer(node("assigned@host"), 44);
-                node("assigned@host")
-            } else {
-                if mode == "alive" {
-                    events = hs.feed_bytes(&build_status(b"true"));
-                }
-                node("initiator@host")
-            };
+            let (mut events, expected_peer) = mode.drive_to_cookie_selection(&mut hs);
             assert!(
                 matches!(events.as_slice(), [HandshakeEvent::CookieSelection { peer }] if peer == &expected_peer),
-                "{mode}: {events:?}"
+                "{mode:?}: {events:?}"
             );
             assert!(matches!(
                 hs.state(),
@@ -3957,7 +3978,7 @@ fn accept_cookie_resolution_failure_closes_before_challenge() {
             );
             assert!(
                 matches!(events.as_slice(), [HandshakeEvent::Closed { reason: CloseReason::ProtocolError(error) }] if matches!(error.as_ref(), DistError::CookieResolution { source } if *source == failure)),
-                "{mode}: {events:?}"
+                "{mode:?}: {events:?}"
             );
             assert!(!format!("{hs:?}").contains("must_not_fallback"));
             assert!(hs.feed_bytes(&[]).is_empty());

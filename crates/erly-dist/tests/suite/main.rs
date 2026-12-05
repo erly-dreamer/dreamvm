@@ -23,7 +23,6 @@ mod rpc_blocking_unit;
 #[cfg(all(feature = "blocking", feature = "tls"))]
 mod tls_blocking_adapter_swap;
 #[cfg(all(feature = "blocking", feature = "tls"))]
-#[allow(dead_code)]
 mod tls_blocking_gen_certs;
 #[cfg(all(feature = "blocking", feature = "tls"))]
 mod tls_blocking_unit;
@@ -40,7 +39,6 @@ mod tokio_in_memory;
 mod tokio_unit;
 
 #[cfg(all(feature = "tokio", feature = "tls"))]
-#[allow(dead_code)]
 mod tls_tokio_gen_certs;
 #[cfg(all(feature = "tokio", feature = "tls"))]
 mod tls_tokio_unit;

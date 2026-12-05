@@ -85,7 +85,10 @@ where
     let deadline = Instant::now() + budget;
     let mut all: Vec<PoolEvent> = Vec::new();
     while Instant::now() < deadline {
-        let events = pool.poll_events(Duration::from_millis(10));
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(10));
+        let events = pool.poll_events(slice);
         let found = events.iter().any(&pred);
         all.extend(events);
         if found {
@@ -213,6 +216,10 @@ fn reconnecting_to_up_after_one_failure() {
         matches!(snap.state, PeerState::Up),
         "expected Up after retry; got {:?}",
         snap.state
+    );
+    assert_eq!(
+        snap.failure_count, 1,
+        "exactly the one scripted connect failure must precede Up"
     );
 }
 
