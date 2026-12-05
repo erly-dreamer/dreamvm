@@ -3,9 +3,11 @@
 //! Compile Erlang source text and load it into a running VM.
 //!
 //! [`Node::compile_and_load_blocking`] runs the same OTP stages as compiling a
-//! module in a shell: `erl_scan:string/1`, `erl_parse:parse_form/1` for each
-//! form, `compile:forms/2`, and `erlang:load_module/2`. The OTP `stdlib` and
-//! `compiler` applications must be on the VM's code path.
+//! self-contained module: `erl_scan:string/1`, `erl_parse:parse_form/1` for
+//! each form, `compile:forms/2`, and `erlang:load_module/2`. Like
+//! `compile:forms/2` itself, the pipeline has no preprocessing pass, so the
+//! input must not rely on `-include` file resolution or macro expansion. The
+//! OTP `stdlib` and `compiler` applications must be on the VM's code path.
 
 use std::time::{Duration, Instant};
 
@@ -111,13 +113,14 @@ impl Node {
                 stage: CompileStage::Scan,
                 source,
             })?;
-        let tokens = match tag_of(&scanned).as_deref() {
-            Some("ok") => match scanned.decode::<(Atom, Vec<OwnedTerm>, OwnedTerm)>() {
-                Ok((_, tokens, _)) => tokens,
-                Err(_) => return Err(protocol(CompileStage::Scan, scanned)),
+        let tokens = match scanned.decode::<(Atom, Vec<OwnedTerm>, OwnedTerm)>() {
+            // Single decode on the expected shape; only the failure paths
+            // re-inspect the tag for its classification.
+            Ok((tag, tokens, _)) if tag.as_str() == "ok" => tokens,
+            _ => match tag_of(&scanned).as_deref() {
+                Some("error") => return Err(CompileError::Scan { reply: scanned }),
+                _ => return Err(protocol(CompileStage::Scan, scanned)),
             },
-            Some("error") => return Err(CompileError::Scan { reply: scanned }),
-            _ => return Err(protocol(CompileStage::Scan, scanned)),
         };
 
         let mut forms = Vec::new();
@@ -128,13 +131,12 @@ impl Node {
                 "parse_form",
                 &[form_tokens],
             )?;
-            match (
-                tag_of(&parsed).as_deref(),
-                parsed.decode::<(Atom, OwnedTerm)>(),
-            ) {
-                (Some("ok"), Ok((_, form))) => forms.push(form),
-                (Some("error"), _) => return Err(CompileError::Parse { reply: parsed }),
-                _ => return Err(protocol(CompileStage::Parse, parsed)),
+            match parsed.decode::<(Atom, OwnedTerm)>() {
+                Ok((tag, form)) if tag.as_str() == "ok" => forms.push(form),
+                _ => match tag_of(&parsed).as_deref() {
+                    Some("error") => return Err(CompileError::Parse { reply: parsed }),
+                    _ => return Err(protocol(CompileStage::Parse, parsed)),
+                },
             }
         }
 
@@ -142,29 +144,32 @@ impl Node {
             .map(|option| OwnedTerm::from_atom(Atom::known(option)))
             .to_vec();
         let compiled = run_lists(CompileStage::Compile, "compile", "forms", &[forms, options])?;
-        let (module, binary) = match tag_of(&compiled).as_deref() {
-            Some("ok") => match compiled.decode::<(Atom, Atom, OwnedTerm, OwnedTerm)>() {
-                Ok((_, module, binary, _warnings)) => (module, binary),
-                Err(_) => return Err(protocol(CompileStage::Compile, compiled)),
+        let (module, binary) = match compiled.decode::<(Atom, Atom, OwnedTerm, OwnedTerm)>() {
+            Ok((tag, module, binary, _warnings)) if tag.as_str() == "ok" => (module, binary),
+            _ => match tag_of(&compiled).as_deref() {
+                Some("ok") => return Err(protocol(CompileStage::Compile, compiled)),
+                Some("error") => match compiled.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
+                    Ok((_, errors, warnings)) => {
+                        return Err(CompileError::Compiler { errors, warnings });
+                    }
+                    Err(_) => return Err(protocol(CompileStage::Compile, compiled)),
+                },
+                _ => return Err(protocol(CompileStage::Compile, compiled)),
             },
-            Some("error") => match compiled.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
-                Ok((_, errors, warnings)) => {
-                    return Err(CompileError::Compiler { errors, warnings });
-                }
-                Err(_) => return Err(protocol(CompileStage::Compile, compiled)),
-            },
-            _ => return Err(protocol(CompileStage::Compile, compiled)),
         };
 
         let load_args = [OwnedTerm::from_atom(module.clone()), binary];
         let loaded = run(CompileStage::Load, "erlang", "load_module", &load_args)?;
-        match (
-            tag_of(&loaded).as_deref(),
-            loaded.decode::<(Atom, OwnedTerm)>(),
-        ) {
-            (Some("module"), Ok((_, name))) if name.as_atom() == Some(module.clone()) => Ok(module),
-            (Some("error"), _) => Err(CompileError::Load { reply: loaded }),
-            _ => Err(protocol(CompileStage::Load, loaded)),
+        match loaded.decode::<(Atom, OwnedTerm)>() {
+            Ok((tag, name))
+                if tag.as_str() == "module" && name.as_atom() == Some(module.clone()) =>
+            {
+                Ok(module)
+            }
+            _ => match tag_of(&loaded).as_deref() {
+                Some("error") => Err(CompileError::Load { reply: loaded }),
+                _ => Err(protocol(CompileStage::Load, loaded)),
+            },
         }
     }
 
