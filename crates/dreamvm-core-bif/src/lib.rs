@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! # `dreamvm-core-bif` (Layer 5)
+//! # `dreamvm-core-bif` (Layer 11)
 //!
-//! Zero-`dyn`, single-register `BifRet<'call>` (`8 B` in `rax`, `ERR_SENTINEL_TAG = 0x7D`,
+//! Zero-`dyn`, single-register `BifRet<'call>` (a transparent `8 B` value, `ERR_SENTINEL_TAG = 0x7D`,
 //! zero `sret` stack spills), invariant `'call`-branded `BifVal<'call>` and `BifCtx<'call>`,
 //! zero-copy in-heap `BifCtx::split_young_for_write` (`young.split_at_mut(young_top)`),
 //! Never-type (`!`) infallible BIF adapters, and core BIFs (`hd/1`, `tl/1`,
@@ -159,8 +159,9 @@ impl BifErr {
     }
 }
 
-/// Single-register (`8 B` in `rax`) BIF return value.
-/// Encodes errors via `ERR_SENTINEL_TAG` (`0x7D`, `cmp al, 0x7d`), completely eliminating
+/// Single-register BIF return value: a transparent eight-byte value with no
+/// unconditional `rax` register guarantee. Encodes errors via `ERR_SENTINEL_TAG`
+/// (`0x7D`, `cmp al, 0x7d`), completely eliminating
 /// System V `sret` hidden-pointer stack spills across every BIF call boundary.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]

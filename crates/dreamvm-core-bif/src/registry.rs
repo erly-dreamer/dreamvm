@@ -1,6 +1,6 @@
 //! Static-function-pointer `CoreBifRegistry` (`#![forbid(unsafe_code)]`, zero `dyn`)
 //! covering hot OTP 29 BIFs across `erlang:*`, `lists:*`, `maps:*`, and `binary:*`,
-//! returning single-register `BifRet<'call>` (`8 B` in `rax`, `ERR_SENTINEL_TAG = 0x7D`).
+//! returning single-register `BifRet<'call>` (a transparent `8 B` value, `ERR_SENTINEL_TAG = 0x7D`).
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;
@@ -137,7 +137,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     }
 }
 
-/// Zero-`dyn` static BIF function pointer returning `BifRet<'call>` in `rax`.
+/// Zero-`dyn` static BIF function pointer returning single-register `BifRet<'call>`.
 pub type CoreBifFn = for<'ctx, 'call, 'vm> fn(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -216,7 +216,7 @@ pub struct ReentrantBifEntry {
 }
 
 /// Link-time `inventory` descriptor for direct v2 and compat-v1 `#[bif]` functions
-/// returning single-register `BifRet<'call>` (`8 B` in `%rax`).
+/// returning single-register `BifRet<'call>` (`8 B`).
 #[derive(Clone, Copy)]
 pub struct CoreBifRegistration {
     /// BEAM module name.
@@ -1094,9 +1094,10 @@ impl AdaptiveBifSlot {
     }
 }
 
-/// Computes `O(1)` shallow input byte-weight `W` from argument `RawWord` headers without
-/// deep heap traversal (`0` for immediates/cons; exact `byte_len` for binaries; `arity * 16`
-/// for `Tuple`, `FlatMap`, and `HAMT`).
+/// Computes the shallow input byte-weight `W` from argument `RawWord` headers:
+/// constant-depth per argument, looping over the argument slice without deep
+/// heap traversal (`0` for immediates/cons; exact `byte_len` for binaries;
+/// `arity * 16` for `Tuple`, `FlatMap`, and `HAMT`).
 #[inline(always)]
 pub fn shallow_args_byte_weight(heap: &dreamvm_core_heap::HeapMut<'_>, args: &[BifVal<'_>]) -> u64 {
     let mut total: u64 = 0;
