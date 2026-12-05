@@ -245,7 +245,7 @@ fn invalid_hash_state(header: &DetsHeader) -> DetsError {
 ///
 /// This mirrors the header checks OTP performs when `dets:open_file/2`
 /// opens an existing file (`dets_v9:check_file_header/2`); it is an
-/// offline validation, not OTP's open path itself -- OTP can
+/// offline validation, not OTP's open path itself. OTP can
 /// additionally enter repair/recovery for an unclosed file or a bad
 /// free list, which this parser never does.
 ///

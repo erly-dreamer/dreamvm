@@ -1,7 +1,9 @@
 //! Read OTP DETS v9 on-disk files: the format mnesia uses for its
 //! `schema.DAT` and `disc_only_copies` `<tab>.DAT` files.
-//! (`disc_copies` tables are `disk_log` files -- `.DCD` snapshots and
-//! `.DCL` redo logs -- read by `crate::disk_log`, not by this crate.)
+//! (`disc_copies` tables are `disk_log` files instead: `.DCD`
+//! snapshots and `.DCL` redo logs. This module does not parse them;
+//! they are read by `crate::disk_log` and, for whole mnesia
+//! directories, by `crate::mnesia`'s `parse_dcd` and `parse_dcl`.)
 //!
 //! The crate takes a byte slice and returns a typed [`DetsFile`]
 //! carrying the file header plus a lazy iterator over decoded
