@@ -529,3 +529,22 @@ fn roundtrip_empty_bitstring() {
     let decoded = decode_with_prefix(&encoded).expect("decode empty bitstring");
     assert_eq!(decoded, Term::Binary(vec![]));
 }
+
+// Without the `std` feature the crate has no zlib backend, so a
+// COMPRESSED tag is rejected with the typed unavailable-support
+// diagnostic instead of attempting decompression.
+#[test]
+#[cfg(not(feature = "std"))]
+fn compressed_tag_reports_unavailable_zlib_without_std() {
+    // COMPRESSED (tag 80) directly after the version byte; the
+    // unavailable-support path rejects before reading the stream.
+    let err = erly_etf::decode_with_prefix(&[131, 80]).unwrap_err();
+    assert!(
+        matches!(err, erly_etf::DecodeError::Decompress(_)),
+        "expected Decompress, got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "COMPRESSED term not decoded: compressed ETF decoding requires the `std` feature"
+    );
+}

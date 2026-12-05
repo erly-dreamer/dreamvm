@@ -204,9 +204,11 @@ fn decode_legacy_float_rejects_nan() {
     let mut padded = [0u8; 31];
     padded[..s.len()].copy_from_slice(s);
     v.extend_from_slice(&padded);
+    let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
+    assert_eq!(err, DecodeError::NonFiniteFloat);
     assert_eq!(
-        decode_with_prefix(&with_prefix(v)).unwrap_err(),
-        DecodeError::NonFiniteFloat
+        err.to_string(),
+        "float value was NaN or Infinity; OTP does not emit non-finite floats"
     );
 }
 
@@ -1789,9 +1791,11 @@ fn bit_binary_zero_length_rejected() {
     let mut v = vec![77];
     v.extend_from_slice(&0u32.to_be_bytes()); // len = 0
     v.push(0); // bits_in_last_byte = 0
+    let err = decode_with_prefix(&with_prefix(v)).unwrap_err();
+    assert_eq!(err, DecodeError::InvalidBitCount(0));
     assert_eq!(
-        decode_with_prefix(&with_prefix(v)).unwrap_err(),
-        DecodeError::InvalidBitCount(0),
+        err.to_string(),
+        "BIT_BINARY_EXT payload was empty or trailing-bits count 0 is outside 1..=8"
     );
 
     // A zero-byte payload is rejected regardless of the bits field.
@@ -2110,6 +2114,10 @@ fn new_fun_ext_creator_tuple_header_without_child_is_pid_type_error() {
         err,
         DecodeError::NewFunPidExpected { observed_tag: 104 },
         "expected NewFunPidExpected(104) for a tuple header in Pid position, got {err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "NEW_FUN_EXT Pid position expected a Pid tag (103 PID_EXT or 88 NEW_PID_EXT), got tag 104"
     );
 }
 

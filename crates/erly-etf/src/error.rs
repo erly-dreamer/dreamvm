@@ -70,7 +70,9 @@ pub enum DecodeError {
     /// standalone ETF version byte. OTP does not accept compressed terms
     /// nested in containers or through the no-version decode entry points.
     CompressedNotOuter,
-    /// A `COMPRESSED` term's zlib stream was corrupt or invalid.
+    /// A `COMPRESSED` term was not decoded: its zlib stream was corrupt
+    /// or invalid, or decompression support is unavailable because the
+    /// crate was built without its `std` feature.
     Decompress(String),
     /// An `ATOM_CACHE_REF` reference index was out of range for the
     /// per-message atom translation table.
@@ -189,17 +191,16 @@ impl fmt::Display for DecodeError {
                 f.write_str("COMPRESSED is valid only directly after the ETF version byte")
             }
             Self::Decompress(msg) => {
-                write!(f, "COMPRESSED decompression failed: {msg}")
+                write!(f, "COMPRESSED term not decoded: {msg}")
             }
             Self::InvalidAtomCacheRef { tix } => {
                 write!(f, "ATOM_CACHE_REF index {tix} is out of range for attab")
             }
-            Self::NewFunPidExpected { observed_tag } => {
-                write!(
-                    f,
-                    "NEW_FUN_EXT Pid position contained a non-Pid term (tag {observed_tag})"
-                )
-            }
+            Self::NewFunPidExpected { observed_tag } => write!(
+                f,
+                "NEW_FUN_EXT Pid position expected a Pid tag \
+                 (103 PID_EXT or 88 NEW_PID_EXT), got tag {observed_tag}"
+            ),
             Self::NewFunTooManyFreeVars { declared } => {
                 write!(
                     f,

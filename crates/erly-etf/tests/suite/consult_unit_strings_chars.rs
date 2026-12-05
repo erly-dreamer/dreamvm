@@ -401,6 +401,10 @@ fn raw_fffe_in_string_rejected() {
         ),
         "expected IllegalCharacter(0xFFFE) for raw U+FFFE in string, got {err:?}"
     );
+    assert_eq!(
+        err.kind.to_string(),
+        "illegal character: codepoint U+FFFE is not valid in Erlang source text"
+    );
 }
 
 #[test]
