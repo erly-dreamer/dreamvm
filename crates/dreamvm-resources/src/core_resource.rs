@@ -114,6 +114,12 @@ impl CoreResourceTypeRegistry {
         {
             return existing.id;
         }
+        // A label conversion may re-enter this registry (a custom
+        // `Into<String>` that looks its type up again), so convert while only
+        // the read guard is held; the standard `RwLock` is not reentrant and
+        // converting under the write guard would deadlock. Only the
+        // unregistered slow path pays the conversions.
+        let (module, name) = (module.into(), name.into());
         let mut guard = self
             .by_rust_type
             .write()
@@ -121,9 +127,6 @@ impl CoreResourceTypeRegistry {
         if let Some(existing) = guard.get(&rust_type_id) {
             return existing.id;
         }
-        // Prepare the labels outside the write critical section; only the
-        // unregistered slow path pays the conversions.
-        let (module, name) = (module.into(), name.into());
         let id = ResourceTypeId(self.next_id.fetch_add(1, Ordering::Relaxed));
         guard.insert(
             rust_type_id,

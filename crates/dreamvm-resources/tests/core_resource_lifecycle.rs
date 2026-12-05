@@ -287,3 +287,39 @@ fn resource_alias_boxes_onto_cold_resource_table_and_type_registry_assigns_ids()
         })
         .expect("valid turn read");
 }
+
+/// A label that re-enters the registry while it converts. `register_type`
+/// must convert labels before it takes the write guard: the standard
+/// `RwLock` is not reentrant, so converting under the guard deadlocks the
+/// same-thread read in `lookup_type_id`.
+struct SelfLookingUpLabel<'a> {
+    registry: &'a CoreResourceTypeRegistry,
+}
+
+impl From<SelfLookingUpLabel<'_>> for String {
+    fn from(label: SelfLookingUpLabel<'_>) -> String {
+        let _ = label.registry.lookup_type_id::<CountedCursor>();
+        "Reentrant.Test".to_string()
+    }
+}
+
+#[test]
+fn register_type_converts_labels_outside_the_registry_write_guard() {
+    let type_reg = CoreResourceTypeRegistry::new();
+
+    let id = type_reg.register_type::<CountedCursor>(
+        SelfLookingUpLabel {
+            registry: &type_reg,
+        },
+        "Cursor",
+    );
+    assert_eq!(type_reg.lookup_type_id::<CountedCursor>(), Some(id));
+
+    let id_again = type_reg.register_type::<CountedCursor>(
+        SelfLookingUpLabel {
+            registry: &type_reg,
+        },
+        "Cursor",
+    );
+    assert_eq!(id, id_again);
+}
