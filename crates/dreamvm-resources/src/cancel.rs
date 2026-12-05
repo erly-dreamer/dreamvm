@@ -19,14 +19,16 @@
 //! Cancellation is necessarily cooperative: there is no safe way to abort a
 //! running native closure mid-flight, so a checkpointable dirty closure polls a
 //! shared flag and returns early when it is set. [`CancelToken`] is
-//! that flag ([`Arc`]-shared `AtomicBool`). [`CancelOnDrop`] is the RAII half:
-//! the trap future owns one, so dropping the trap future sets the flag. The
-//! existing teardown (`pending_trap = None`) therefore drives cancellation with
-//! no new scheduler wiring; the drop that already fires on kill is the signal.
+//! that flag ([`Arc`]-shared `AtomicBool`). [`CancelOnDrop`] is the opt-in RAII
+//! half: a caller that arms its closure has the parking trap future own a
+//! guard, so dropping the trap future sets the flag. The existing teardown
+//! (`pending_trap = None`) carries the signal for an armed guard with no new
+//! scheduler wiring; the drop that already fires on kill is the trigger.
 //!
 //! ```text
 //! process killed  ->  pending_trap = None  ->  trap future dropped
-//!                 ->  CancelOnDrop::drop    ->  token flag = true
+//!                 ->  CancelOnDrop::drop (armed callers)
+//!                                           ->  token flag = true
 //!                 ->  closure sees is_cancelled() at its next checkpoint  ->  bails
 //! ```
 //!
@@ -44,9 +46,10 @@
 //! crate stays sans-I/O. The offload owners at the BIF tier do their own
 //! glue, where runtime-specific work is permitted: a cancellable entry takes
 //! a token parameter (for example `dreamvm-bif-io`'s
-//! `disksup::enumerate_local_disks_cancellable`), its owner arms cancellation
-//! by dropping a [`CancelOnDrop`] guard when the parking trap future dies,
-//! and purely synchronous routes hand [`CancelToken::never`].
+//! `disksup::enumerate_local_disks_cancellable`). Arming is opt-in: an owner
+//! that wants cancellation drops a [`CancelOnDrop`] guard when the parking
+//! trap future dies, while the current in-tree routes hand
+//! [`CancelToken::never`] and install a guard only in their tests.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,10 +57,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// A cooperative cancellation flag shared between an offloaded closure and the
 /// scheduler that parked it.
 ///
-/// Clone-shares the underlying flag: the trap future's [`CancelOnDrop`] guard
-/// and the closure running on the pool hold clones of the same token. The
-/// closure polls [`is_cancelled`](Self::is_cancelled) at checkpoints; the guard
-/// flips the flag when it drops. See the module docs for the full lifecycle.
+/// Clone-shares the underlying flag: the [`CancelOnDrop`] guard of a caller
+/// that armed cancellation and the closure running on the pool hold clones of
+/// the same token. The closure polls [`is_cancelled`](Self::is_cancelled) at
+/// checkpoints; the guard flips the flag when it drops. See the module docs
+/// for the full lifecycle.
 #[derive(Clone, Debug)]
 pub struct CancelToken {
     flag: Arc<AtomicBool>,
@@ -112,11 +116,13 @@ impl Default for CancelToken {
 
 /// RAII guard that requests cancellation of its [`CancelToken`] when dropped.
 ///
-/// The dirty-scheduler trap future owns one. Dropping the trap future, which
-/// the scheduler does on kill or exit-signal interrupt by setting
-/// `pending_trap = None`, drops this guard, which flips the token so the
-/// still-running blocking closure bails at its next checkpoint instead of
-/// occupying a worker until natural completion.
+/// A caller arms its offloaded closure by having the dirty-scheduler trap
+/// future own one. Dropping the trap future, which the scheduler does on kill
+/// or exit-signal interrupt by setting `pending_trap = None`, drops this
+/// guard, which flips the token so the still-running blocking closure bails
+/// at its next checkpoint instead of occupying a worker until natural
+/// completion. A caller that does not arm its closure hands
+/// [`CancelToken::never`], and nothing flips the flag.
 ///
 /// A normal completion also drops the guard (the future resolved), which
 /// flips the flag for the ordinary completed closure — a harmless no-op once

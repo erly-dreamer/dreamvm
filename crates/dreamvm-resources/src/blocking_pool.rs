@@ -15,16 +15,17 @@
 //! today; the selected `dreamvm:blocking_pool_info/0` diagnostic reports the
 //! `Thread` thread-home permits and ceiling instead.
 //!
-//! Tokio bounds its worker population but not its submission queue. DREAM adds
-//! a per-VM admission bound before `spawn_blocking`: one reservation per known
-//! worker plus a short queue. A host-lent runtime with an unknown ceiling gets
-//! only the queue allowance.
+//! Tokio bounds its worker population but not its submission queue. A caller
+//! that admits offload work through this module gets a per-VM bound before
+//! `spawn_blocking`: one reservation per known worker plus a short queue. A
+//! host-lent runtime with an unknown ceiling gets only the queue allowance.
 //!
-//! When no Tokio runtime is entered, the same VM handle lazily owns four
-//! reusable standard workers and a bounded waiting queue. Saturation is an
-//! admission error; it never creates another thread. Dropping the VM handle
-//! closes the queue and lets idle workers exit without making VM shutdown wait
-//! for an uninterruptible syscall already in progress.
+//! When a caller drives the fallback utility and no Tokio runtime is entered,
+//! the same VM handle lazily owns four reusable standard workers and a
+//! bounded waiting queue. Saturation is an admission error; it never creates
+//! another thread. Dropping the VM handle closes the queue and lets idle
+//! workers exit without making VM shutdown wait for an uninterruptible
+//! syscall already in progress.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -465,19 +466,21 @@ pub fn current() -> Option<Arc<BlockingPoolAccounting>> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
-/// The one process-wide bounded owner shared by focused attributed tests that
-/// did not install VM accounting; production scheduler paths install their
-/// VM's handle before dispatch.
+/// The one process-wide bounded owner for callers that pass no VM accounting
+/// handle. Focused attributed tests do this; a caller that owns a VM handle
+/// passes that handle instead.
 fn unattributed_accounting() -> &'static Arc<BlockingPoolAccounting> {
     static UNATTRIBUTED: OnceLock<Arc<BlockingPoolAccounting>> = OnceLock::new();
     UNATTRIBUTED.get_or_init(|| Arc::new(BlockingPoolAccounting::default()))
 }
 
-/// Reserve a bounded Tokio submission against the installed VM.
+/// Reserve a bounded Tokio submission against the caller-supplied VM
+/// accounting handle.
 ///
-/// Focused attributed tests which do not install a VM accounting handle share
-/// a process-wide bounded owner; production scheduler paths install their VM's
-/// handle before dispatch.
+/// A caller that installed a VM accounting handle passes it here; a caller
+/// that passes `None` (focused attributed tests do) admits against a
+/// process-wide bounded owner instead. No in-tree scheduler installs a
+/// handle today.
 #[doc(hidden)]
 pub fn admit_tokio(
     accounting: Option<Arc<BlockingPoolAccounting>>,
@@ -496,8 +499,9 @@ pub fn run_tracked<T>(accounting: Option<&BlockingPoolAccounting>, work: impl Fn
     }
 }
 
-/// Submit to the installed VM's bounded fallback, or to a process-wide owner
-/// used by focused attributed tests that did not install VM accounting.
+/// Submit to the caller-supplied VM's bounded fallback, or to a process-wide
+/// owner for callers that pass no VM accounting handle (focused attributed
+/// tests do).
 #[doc(hidden)]
 pub fn spawn_fallback<T, F>(
     accounting: Option<&BlockingPoolAccounting>,
