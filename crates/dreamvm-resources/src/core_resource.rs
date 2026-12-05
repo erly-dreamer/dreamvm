@@ -121,13 +121,16 @@ impl CoreResourceTypeRegistry {
         if let Some(existing) = guard.get(&rust_type_id) {
             return existing.id;
         }
+        // Prepare the labels outside the write critical section; only the
+        // unregistered slow path pays the conversions.
+        let (module, name) = (module.into(), name.into());
         let id = ResourceTypeId(self.next_id.fetch_add(1, Ordering::Relaxed));
         guard.insert(
             rust_type_id,
             RegisteredCoreResourceType {
                 id,
-                module: module.into(),
-                name: name.into(),
+                module,
+                name,
                 rust_type_id,
                 rust_type_name: std::any::type_name::<T>(),
             },
@@ -213,6 +216,10 @@ impl fmt::Debug for CorePid {
 
 impl CorePid {
     /// Construct a [`CorePid`] from `(local_id, generation)` on scheduler home `0`.
+    ///
+    /// Values are normalized to the encoded widths: `generation` wraps to its
+    /// stored 14 bits and scheduler home is `0`; `local_id` fills the encoded
+    /// 32-bit field exactly.
     #[inline(always)]
     #[must_use]
     pub const fn new(local_id: u32, generation: u16) -> Self {
@@ -220,6 +227,10 @@ impl CorePid {
     }
 
     /// Construct a [`CorePid`] with an explicit scheduler home index.
+    ///
+    /// Values are normalized to the encoded widths: `sched_home` wraps to its
+    /// stored 10 bits and `generation` to its 14 bits; `local_id` fills the
+    /// encoded 32-bit field exactly.
     #[inline(always)]
     #[must_use]
     pub const fn with_sched_home(sched_home: u16, local_id: u32, generation: u16) -> Self {
@@ -245,12 +256,21 @@ impl CorePid {
     }
 
     /// Unpack `(sched_home, generation, local_id)` components.
+    ///
+    /// Every constructor of this type stores a validated local PID word, so
+    /// decoding cannot fail.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the stored word does not decode as a local PID — an
+    /// implementation invariant violation that no safe constructor can
+    /// produce.
     #[inline(always)]
     #[must_use]
     pub const fn parts(self) -> LocalPidParts {
         match raw_word_to_local_pid(self.0) {
             Some(parts) => parts,
-            None => LocalPidParts::new(0, 0, 0),
+            None => panic!("CorePid holds a non-PID word"),
         }
     }
 
@@ -432,6 +452,10 @@ struct CoreOwnerLease {
 }
 
 /// Per-VM registry of process-owned resources for deterministic exit-sweep cleanup.
+///
+/// Each registration fires at most once per sweep, but the order in which the
+/// hooks of one owner run within a sweep is unspecified (the bucket is a hash
+/// map and hooks are dispatched outside the registry lock).
 pub struct CoreResourceOwnerRegistry {
     domain: CoreVmDomainId,
     stopped: AtomicBool,
@@ -557,13 +581,17 @@ impl CoreResourceOwnerRegistry {
     /// so late async registrations fail with [`ResourceOwnerError::OwnerExited`].
     ///
     /// Hooks execute outside the registry lock inside [`CaughtDispatch`] +
-    /// `catch_unwind`. Returns the number of live hooks invoked.
+    /// `catch_unwind`. Returns the number of live hook dispatches attempted;
+    /// a dispatch whose resource was concurrently closed or poisoned, or
+    /// whose type carries no owner-down hook, performs no user callback but
+    /// still counts.
     pub fn fire_owner_down(&self, owner: CorePid) -> usize {
         self.fire_owner_down_with_reason(owner, None)
     }
 
     /// Fire all live owner-down hooks registered under `owner`, passing `reason`
-    /// into [`OwnerDownCtx`], and forget `owner`.
+    /// into [`OwnerDownCtx`], and forget `owner`. Returns the number of live
+    /// hook dispatches attempted, as [`Self::fire_owner_down`] documents.
     pub fn fire_owner_down_with_reason(&self, owner: CorePid, reason: Option<&str>) -> usize {
         if let Some(lease) = self
             .leases
@@ -897,6 +925,16 @@ impl<T: ResourceState> CoreResourceInner<T> {
             .unwrap_or(true)
     }
 
+    /// Closed state read without blocking on the value lock; `None` while the
+    /// lock is contended, so diagnostic formatting can skip the field instead
+    /// of deadlocking on a typed access held by the same thread.
+    fn try_is_closed(&self) -> Option<bool> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Some(true);
+        }
+        self.value.try_lock().ok().map(|guard| guard.is_none())
+    }
+
     fn unregister_owner(&self) {
         let mut reg = self
             .owner_registration
@@ -1144,12 +1182,14 @@ enum Voucher {
     Weak,
 }
 
-/// Typed, reference-counted resource handle backed by `dreamvm-core-heap`'s
-/// [`ColdResourceTable`] (`HDR_COLD_HANDLE`) with no term-layer dependency.
+/// Typed, reference-counted resource handle for any `Send + Sync + 'static`
+/// value, with no term-layer dependency.
 ///
-/// Encoding one resource into a [`SharedColdResourceTable`] yields the same BEAM
-/// term every time while the resource lives there: while a handle exists, or
-/// while some term for it does.
+/// Construction owns the value in a local shared allocation; encoding the
+/// resource into a [`SharedColdResourceTable`] publishes the `HDR_COLD_HANDLE`
+/// slot that BEAM terms name. Encoding one resource into a table yields the
+/// same BEAM term every time while the resource lives there: while a handle
+/// exists, or while some term for it does.
 pub struct CoreResource<T: ResourceState> {
     inner: CoreResourceBacking<T>,
     hold: Arc<RustHold>,
@@ -1307,12 +1347,16 @@ impl<T: ResourceState> CoreResource<T> {
 impl<T: ResourceState> fmt::Debug for CoreResource<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let inner = self.inner.inner_ref();
-        f.debug_struct("CoreResource")
+        let mut state = f.debug_struct("CoreResource");
+        state
             .field("type", &inner.type_name)
-            .field("label", &inner.resource_label)
-            .field("closed", &self.is_closed())
-            .field("strong_count", &self.strong_count())
-            .finish()
+            .field("label", &inner.resource_label);
+        // Omit the field rather than block on the value lock a typed access
+        // (including this callback's caller) may hold.
+        if let Some(closed) = inner.try_is_closed() {
+            state.field("closed", &closed);
+        }
+        state.field("strong_count", &self.strong_count()).finish()
     }
 }
 
@@ -1411,10 +1455,14 @@ impl<T: ResourceState> Clone for ColdResourceArc<T> {
 
 impl<T: ResourceState> fmt::Debug for ColdResourceArc<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ColdResourceArc")
-            .field("handle", &self.handle())
-            .field("closed", &self.inner_ref().is_closed())
-            .finish()
+        let mut state = f.debug_struct("ColdResourceArc");
+        state.field("handle", &self.handle());
+        // Omit the field rather than block on the value lock a typed access
+        // may hold.
+        if let Some(closed) = self.inner_ref().try_is_closed() {
+            state.field("closed", &closed);
+        }
+        state.finish()
     }
 }
 
@@ -1605,8 +1653,10 @@ impl<T: ResourceState> CoreResource<T> {
         WeakCoreResource { inner }
     }
 
-    /// Return the current strong reference count across [`CoreResource`] clones
-    /// and live [`ColdResourceTable`] slots.
+    /// Return the strong reference count on the resource's underlying
+    /// allocation: [`CoreResource`] clones, [`ColdResourceArc`] keeps, live
+    /// [`ColdResourceTable`] slots, and transient holders such as an
+    /// in-flight lookup or decode all count.
     #[inline]
     #[must_use]
     pub fn strong_count(&self) -> usize {
@@ -1628,7 +1678,9 @@ impl<T: ResourceState> CoreResource<T> {
     }
 
     /// Idempotently close the resource immediately inside [`CaughtDispatch`] +
-    /// `catch_unwind`. Surviving handles observe [`ResourceError::AlreadyClosed`].
+    /// `catch_unwind`. Surviving handles observe [`ResourceError::AlreadyClosed`],
+    /// or [`ResourceError::Poisoned`] when a panic poisoned the value lock
+    /// before the close.
     pub fn close(&self) {
         self.inner.inner_ref().force_close();
     }
@@ -1723,6 +1775,10 @@ impl<T: ResourceState> CoreResource<T> {
 
     /// Allocate a slot in `table` and write its 2-word `HDR_COLD_HANDLE` boxed
     /// representation (`[header(Resource, generation), slot_idx]`) into `heap`.
+    ///
+    /// The heap words are an untracked coordinate: they acquire no table
+    /// custody, and the slot's lifetime is owned by the table, not by any one
+    /// heap word.
     pub fn alloc_boxed_in_heap(
         &self,
         heap: &mut HeapMut<'_>,
@@ -1945,7 +2001,14 @@ impl<T: ResourceState> CoreResource<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`ResourceError::AlreadyClosed`] or [`ResourceError::TypeMismatch`].
+    /// - [`ResourceError::AlreadyClosed`] if the slot was retired, `id.kind` is
+    ///   not [`ColdKind::Resource`], or the word does not decode to a handle.
+    /// - [`ResourceError::StaleDevResource`] if the handle belongs to an older
+    ///   `dreamvm dev` `cdylib` generation whose layout hash changed.
+    /// - [`ResourceError::TypeMismatch`] if the live slot holds a different type.
+    ///
+    /// The same errors apply to [`Self::from_cold_table`], which the decode
+    /// forwards to.
     pub fn from_heap_word(
         heap: &HeapMut<'_>,
         table: &ColdResourceTable,
@@ -1960,7 +2023,8 @@ impl<T: ResourceState> CoreResource<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`ResourceError::AlreadyClosed`] or [`ResourceError::TypeMismatch`].
+    /// The same errors as [`Self::from_heap_word`]: [`ResourceError::AlreadyClosed`],
+    /// [`ResourceError::StaleDevResource`], or [`ResourceError::TypeMismatch`].
     pub fn from_turn_read<'turn>(
         read: &TurnRead<'_, 'turn>,
         table: &ColdResourceTable,
@@ -2014,9 +2078,11 @@ pub fn remove_monitor_in_cold_table(
     table.remove_monitor(id.slot_idx, id.generation, ref_raw)
 }
 
-/// Non-generic release codegen verification probe: resolves a `CoreResource<u64>`
-/// slot in `ColdResourceTable` and reads its `u64` value with zero `sret` stack
-/// spills and zero `panic_bounds_check` calls.
+/// Non-generic release-codegen inspection probe: resolves a `CoreResource<u64>`
+/// slot in `ColdResourceTable` and reads its `u64` value. Inspect the emitted
+/// assembly for a given target and toolchain (for example under `--emit=asm`)
+/// to check for `sret` spills and panic bounds-check calls; this signature
+/// alone establishes no instruction-level outcome.
 #[inline(never)]
 #[must_use]
 pub fn core_resource_lookup_probe(
@@ -2053,6 +2119,27 @@ mod tests {
         let leases = registry.leases.lock().unwrap().len();
         let buckets = registry.buckets.lock().unwrap().len();
         (leases, buckets)
+    }
+
+    #[test]
+    fn debug_formatting_inside_typed_access_omits_the_contended_field() {
+        let resource = CoreResource::new_unregistered(1_u64);
+        resource
+            .with_value(|_| {
+                // This callback holds the value lock. Debug must not read the
+                // closed state through that lock: it omits the field instead
+                // of deadlocking on the same-thread holder.
+                let rendered = format!("{resource:?}");
+                assert!(rendered.contains("CoreResource"), "got: {rendered}");
+                assert!(!rendered.contains("closed"), "got: {rendered}");
+            })
+            .expect("open");
+        // Uncontended formatting keeps the closed field.
+        assert!(
+            format!("{resource:?}").contains("closed"),
+            "got: {:?}",
+            resource
+        );
     }
 
     #[test]
