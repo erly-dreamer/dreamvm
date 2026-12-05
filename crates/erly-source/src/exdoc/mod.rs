@@ -8,18 +8,23 @@
 //! can consume the structured output without re-implementing the tree-sitter
 //! walk.
 //!
+//! This module is compiled only when the crate's `exdoc` Cargo feature is
+//! enabled; that feature also enables `elixir` (the default build enables
+//! `erlang` only).
+//!
 //! ## Quick start
 //!
 //! ```
-//! # use erly_source::exdoc::{extract_docs, AttributeName, AttributeBody};
+//! use erly_source::exdoc::{extract_docs, AttributeName, AttributeBody};
 //! // Two attributes on separate lines: @doc then @spec.
 //! let src = "@doc \"Does the thing.\"\n@spec foo() :: :ok";
 //! let attrs = extract_docs(src);
 //! assert_eq!(attrs.attributes.len(), 2);
 //! assert_eq!(attrs.attributes[0].name, AttributeName::Doc);
-//! if let AttributeBody::String(body) = &attrs.attributes[0].body {
-//!     assert_eq!(body, "Does the thing.");
-//! }
+//! let AttributeBody::String(body) = &attrs.attributes[0].body else {
+//!     panic!("expected a String body");
+//! };
+//! assert_eq!(body, "Does the thing.");
 //! ```
 //!
 //! ## Background

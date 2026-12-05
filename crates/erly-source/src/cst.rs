@@ -3,10 +3,13 @@
 //! The entry point is `build_green_tree`. It walks the tree-sitter tree
 //! pre-order and produces:
 //!
-//! - A [`rowan::GreenNode`] whose structure mirrors the tree-sitter tree
-//!   with the file as a rowan node and each non-root leaf as a rowan token.
+//! - A [`rowan::GreenNode`] whose structure mirrors the tree-sitter tree:
+//!   the file becomes the root rowan node, tree-sitter interior nodes become
+//!   rowan nodes, every non-root tree-sitter leaf becomes a rowan token, and
+//!   source bytes tree-sitter leaves unassigned become synthetic `"$gap"`
+//!   tokens.
 //! - A `Vec<&'static str>` of raw tree-sitter `kind` strings in pre-order traversal
-//!   order, parallel to the green tree's nodes. Callers that need
+//!   order, parallel to the green tree's nodes and tokens. Callers that need
 //!   grammar-level classification beyond the coarse [`SyntaxKind`] hash can
 //!   index into this vec. Tree-sitter exposes node kinds as grammar-owned
 //!   static strings, so collecting the sequence does not allocate each name.

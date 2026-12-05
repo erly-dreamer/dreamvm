@@ -141,8 +141,8 @@ impl LineMap {
     /// Translate a byte range into a pair of `(start, end)` [`LineColumn`]s.
     ///
     /// Both endpoints are translated independently. The end is the exclusive
-    /// end of the range; callers wanting the last byte's position should
-    /// subtract one from `span.end` before calling.
+    /// end of the range; callers wanting the last byte's position of a
+    /// nonempty range should subtract one from `span.end` before calling.
     pub fn range(&self, span: ByteRange) -> (LineColumn, LineColumn) {
         (self.line_column(span.start), self.line_column(span.end))
     }

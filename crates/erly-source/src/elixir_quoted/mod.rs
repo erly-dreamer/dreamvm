@@ -8,6 +8,9 @@
 //! documentation linters structured access to source-level shape without
 //! re-implementing the tree-sitter walk.
 //!
+//! This module is compiled only when the crate's `elixir` Cargo feature is
+//! enabled (the default build enables `erlang` only).
+//!
 //! ## Quick start
 //!
 //! ```
@@ -55,9 +58,9 @@
 //!
 //! ## Related crates
 //!
-//! - `erly-source`: parses Elixir (and Erlang, Gleam) source into a lossless
-//!   concrete syntax tree. This crate builds on its tree-sitter parse and
-//!   `ByteRange` type.
+//! - `crate::parse`: the tree-sitter parse this module walks. Callers wanting
+//!   the lossless CST, kind strings, or parse diagnostics alongside the
+//!   structural records use `erly-source`'s [`crate::ParsedSource`] directly.
 //! - this crate's sibling module `crate::exdoc`: decodes Elixir module
 //!   attributes (`@doc`, `@moduledoc`, `@typedoc`, `@spec`). This module
 //!   skips module attributes.
@@ -92,8 +95,8 @@ mod scanner;
 mod types;
 
 // `FunctionDef::span` and the other span fields are `ByteRange`s into
-// the scanned source, so a caller reading a span needs to be able to
-// name the type without a direct `erly-source` dependency.
+// the scanned source, so a caller reading a span can name the type
+// directly from `erly_source::elixir_quoted`.
 pub use crate::ByteRange;
 
 pub use scanner::{extract, probe};

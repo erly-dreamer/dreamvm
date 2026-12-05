@@ -1,9 +1,10 @@
 //! Parse Erlang, Elixir, and Gleam source into a lossless concrete syntax
 //! tree (CST), with byte-offset spans and line/column helpers.
 //!
-//! Pass source bytes in, get back a [`ParsedSource`] holding a rowan green
-//! tree (the lossless CST rust-analyzer uses), the live tree-sitter tree for
-//! incremental re-parses, and any recovery errors tree-sitter reported.
+//! Pass UTF-8 source text in, get back a [`ParsedSource`] holding a rowan
+//! green tree (the lossless CST rust-analyzer uses), the live tree-sitter
+//! tree for incremental re-parses, and any recovery errors tree-sitter
+//! reported. Spans remain byte offsets into that text.
 //!
 //! ## Quick start
 //!
@@ -38,8 +39,8 @@
 //!   not compiled in, or a source beyond the crate's `u32` byte-offset
 //!   domain.
 //! - [`ParsedSource`] - the parse result: the source text, the rowan green
-//!   tree, the live tree-sitter tree, the per-node kind strings, and the
-//!   recovered errors.
+//!   tree, the live tree-sitter tree, the per-node-and-token kind strings,
+//!   and the recovered errors.
 //! - [`Language`] - selects the grammar, with [`Language::from_path`] and
 //!   [`Language::from_extension`] for detection.
 //! - [`SyntaxNode`] / [`SyntaxToken`] / [`SyntaxElement`] - typed rowan

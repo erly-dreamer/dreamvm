@@ -42,17 +42,18 @@ pub struct ParsedSource {
     /// `rowan::SyntaxNode::new_root(parsed.green.clone())`.
     pub green: rowan::GreenNode,
     /// Tree-sitter `kind` strings in pre-order traversal order, parallel to
-    /// the green tree's nodes. Callers that want grammar-level classification
-    /// beyond [`crate::SyntaxKind`]'s opaque hash can match on these strings.
-    /// Tree-sitter owns these names as static grammar data, so the vector
-    /// stores them directly without allocating one string per node.
+    /// the green tree's nodes and tokens. Callers that want grammar-level
+    /// classification beyond [`crate::SyntaxKind`]'s opaque hash can match on
+    /// these strings. Tree-sitter owns these names as static grammar data, so
+    /// the vector stores them directly without allocating one string per node.
     ///
     /// Synthetic `"$gap"` entries appear for source bytes not assigned to any
     /// tree-sitter node (whitespace, comments outside named nodes). Filter
     /// these if you want only grammar node kinds.
     pub kind_strings: Vec<&'static str>,
-    /// Parse errors recovered from `ERROR` and `MISSING` nodes. Empty for
-    /// syntactically clean input.
+    /// Parse errors recovered from `ERROR` and `MISSING` nodes in the
+    /// selected grammar's parse. Empty when the grammar reported no recovery
+    /// sites for this input.
     pub errors: Vec<ParseError>,
 }
 
@@ -123,11 +124,14 @@ pub fn parse(language: Language, source: &str) -> ParsedSource {
 /// Panics if `erly-source` was compiled without the Cargo feature for
 /// `language` (`erlang`, `elixir`, or `gleam`), if `source` exceeds the
 /// crate's `u32` byte-offset domain, or on tree-sitter invariant
-/// violations: the linked grammar failing to load (a link-time invariant,
-/// all enabled grammars are statically linked), or `Parser::parse`
-/// returning `None` without cancellation having been set (a library-level
-/// invariant). Neither tree-sitter path can be triggered by user input;
-/// the `expect` calls document the contracts, not runtime failure modes.
+/// violations: the grammar being rejected by `Parser::set_language`
+/// (tree-sitter runs its ABI compatibility check when the language is
+/// assigned; every enabled grammar is statically linked, so a rejection
+/// would be a build-configuration bug, not a runtime failure mode), or
+/// `Parser::parse` returning `None` without cancellation having been set (a
+/// library-level invariant). Neither tree-sitter path can be triggered by
+/// user input; the `expect` calls document the contracts, not runtime
+/// failure modes.
 pub fn parse_with_options(
     language: Language,
     source: &str,

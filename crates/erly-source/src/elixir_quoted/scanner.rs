@@ -39,9 +39,14 @@
 //! With `when` guard (no do block): `defguard is_pos(x) when x > 0`
 //! -> `call(identifier="defguard", arguments(binary_operator(call(identifier="is_pos", ...), when, ...)))`
 //! `body_span` is `None` (the guard expression is the body, within `span`).
+//! This is the only form Elixir's `Kernel.defguard/1` macro supports.
 //!
 //! With do block: `defguard is_pos(x) do ... end`
 //! -> `call(identifier="defguard", arguments(call(identifier="is_pos", ...)), do_block)`
+//! The grammar parses this generic call shape and the scanner surfaces it,
+//! but the compiler rejects it: `Kernel.defguard/1` accepts only the
+//! guarded-head form (the do block parses as an undefined `defguard/2`
+//! call).
 //!
 //! ### alias Foo.{Bar, Baz}
 //! -> `call(identifier="alias", arguments(dot(alias="Foo", ".", tuple(alias="Bar", alias="Baz"))))`
