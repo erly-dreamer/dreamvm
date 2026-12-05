@@ -76,7 +76,7 @@ pub enum CodeTokioClientError {
     ///
     /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(crate::deps::erly_rpc::ZeroCreation),
+    ZeroCreation(#[source] crate::deps::erly_rpc::ZeroCreation),
 
     /// The async driver task exited unexpectedly while the call was in flight.
     #[error("async driver task ended unexpectedly during {call}")]
@@ -248,5 +248,27 @@ mod tests {
         let err = CodeTokioClientError::Connect(DistTokioError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
+        assert!(
+            msg.contains("connection is already closed"),
+            "wrapper display must include the source message: {msg}"
+        );
+        assert!(
+            err.source().is_some(),
+            "Connect must expose its DistTokioError source"
+        );
+    }
+
+    #[test]
+    fn zero_creation_exposes_nested_source() {
+        let err = CodeTokioClientError::ZeroCreation(crate::deps::erly_rpc::ZeroCreation);
+        let source = err
+            .source()
+            .expect("ZeroCreation must expose its typed source");
+        assert!(
+            source
+                .downcast_ref::<crate::deps::erly_rpc::ZeroCreation>()
+                .is_some(),
+            "source chain must retain the ZeroCreation error, got {source:?}"
+        );
     }
 }

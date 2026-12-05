@@ -2,9 +2,14 @@
 //!
 //! Wraps `erly_inspect::code::CodeError` (the sans-io codec error) and adds the
 //! blocking-drive-loop failure modes: `Connect`, `Adapter`, `RpcTimeout`,
-//! `NodeDown`. `From<CodeError>` flattens decoder errors into the matching
-//! variants so call sites can `?`-propagate naturally; `CodeError::BadRpc`
-//! is lifted to a top-level `BadRpc` variant.
+//! `NodeDown`. `From<CodeError>` lifts `CodeError::BadRpc` to the
+//! top-level `BadRpc` variant and wraps every other decoder error as
+//! `Codec`, which stores the typed codec error and delegates its display
+//! via `#[error(transparent)]`; the codec error's variants carry data, not
+//! their own sources, so `Codec` adds no source of its own. The remaining
+//! variants store their failure data inline (`call` labels, reason terms)
+//! and expose a source only where one exists (`Connect`, `Adapter`,
+//! `ZeroCreation`).
 
 use std::error::Error as StdError;
 
@@ -66,7 +71,7 @@ pub enum CodeClientError {
     ///
     /// [`HandshakeIdentity`]: erly_dist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
-    ZeroCreation(crate::deps::erly_rpc::ZeroCreation),
+    ZeroCreation(#[source] crate::deps::erly_rpc::ZeroCreation),
 }
 
 impl crate::deps::erly_rpc_blocking::BlockingError for CodeClientError {
@@ -142,6 +147,14 @@ mod tests {
         let err = CodeClientError::Connect(DistBlockingError::Closed);
         let msg = err.to_string();
         assert!(msg.contains("dist connect failed"), "{msg}");
+        assert!(
+            msg.contains("connection is already closed"),
+            "wrapper display must include the source message: {msg}"
+        );
+        assert!(
+            err.source().is_some(),
+            "Connect must expose its DistBlockingError source"
+        );
     }
 
     #[test]
@@ -163,11 +176,30 @@ mod tests {
         };
         let live_err: CodeClientError = codec_err.into();
         match live_err {
-            CodeClientError::BadRpc { call, .. } => {
+            CodeClientError::BadRpc { call, reason } => {
                 assert_eq!(call, "code:which");
+                assert_eq!(
+                    *reason,
+                    atom_term("nodedown"),
+                    "the lifted BadRpc must retain the reason term"
+                );
             }
             other => panic!("expected BadRpc, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn zero_creation_exposes_nested_source() {
+        let err = CodeClientError::ZeroCreation(crate::deps::erly_rpc::ZeroCreation);
+        let source = err
+            .source()
+            .expect("ZeroCreation must expose its typed source");
+        assert!(
+            source
+                .downcast_ref::<crate::deps::erly_rpc::ZeroCreation>()
+                .is_some(),
+            "source chain must retain the ZeroCreation error, got {source:?}"
+        );
     }
 
     #[test]
