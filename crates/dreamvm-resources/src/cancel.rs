@@ -41,9 +41,12 @@
 //! # Stance
 //!
 //! std-only (an `Arc<AtomicBool>` and a `Drop` impl). No Tokio, no async: this
-//! crate stays sans-I/O. The glue that spawns the blocking closure and builds
-//! the guarded trap future lives at the BIF tier (`dreamvm-bif-io`'s
-//! `trap_io_cancellable`), where runtime-specific work is permitted.
+//! crate stays sans-I/O. The offload owners at the BIF tier do their own
+//! glue, where runtime-specific work is permitted: a cancellable entry takes
+//! a token parameter (for example `dreamvm-bif-io`'s
+//! `disksup::enumerate_local_disks_cancellable`), its owner arms cancellation
+//! by dropping a [`CancelOnDrop`] guard when the parking trap future dies,
+//! and purely synchronous routes hand [`CancelToken::never`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,13 +71,15 @@ impl CancelToken {
         }
     }
 
-    /// A token that will never be cancelled.
+    /// A token for a closure that runs without a cancellation owner: its flag
+    /// stays clear unless a caller installs a [`CancelOnDrop`] guard on it or
+    /// a clone.
     ///
     /// Handed to a closure that runs synchronously off the scheduler (unit
     /// tests, off-slot BIF calls): there is no trap future and therefore no
-    /// [`CancelOnDrop`] guard, so the flag can never flip. Semantically distinct
-    /// from [`new`](Self::new) at the call site even though the value is the
-    /// same; the intent is "no cancellation possible here."
+    /// [`CancelOnDrop`] guard, so nothing flips the flag. Semantically
+    /// distinct from [`new`](Self::new) at the call site even though the
+    /// value is the same; the intent is "no cancellation possible here."
     pub fn never() -> Self {
         Self::new()
     }
@@ -113,10 +118,11 @@ impl Default for CancelToken {
 /// still-running blocking closure bails at its next checkpoint instead of
 /// occupying a worker until natural completion.
 ///
-/// A normal completion also drops the guard (the future resolved), which flips
-/// a flag nothing reads anymore, a harmless no-op since the closure has
-/// already finished. Correctness depends only on the kill drop happening; the
-/// success drop is inert.
+/// A normal completion also drops the guard (the future resolved), which
+/// flips the flag for the ordinary completed closure — a harmless no-op once
+/// that closure has stopped polling. Correctness depends only on the kill
+/// drop happening; the success drop is inert in that lifecycle. (A clone
+/// retained by some other observer can still see the flip.)
 pub struct CancelOnDrop {
     token: CancelToken,
 }
@@ -186,12 +192,22 @@ mod tests {
     #[test]
     fn cancellation_is_visible_across_threads() {
         // The real flip crosses a thread boundary: the guard drops on the
-        // scheduler thread, the closure polls on a worker thread.
+        // scheduler thread, the closure polls on a worker thread. The worker
+        // first reports a clear read from its own thread, so the transition
+        // the main thread arms afterwards is the witnessed event.
         let token = CancelToken::new();
         let closure_side = token.clone();
         let guard = CancelOnDrop::new(token);
 
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
+            assert!(
+                !closure_side.is_cancelled(),
+                "the worker's first checkpoint must read a clear flag"
+            );
+            started_tx
+                .send(())
+                .expect("report the first clear checkpoint");
             // Spin until cancelled (a checkpointing closure). Bounded so the
             // test cannot hang if the mechanism is broken.
             for _ in 0..100_000_000 {
@@ -203,8 +219,10 @@ mod tests {
             false
         });
 
-        // Give the spinner a moment to start, then arm cancellation.
-        std::thread::yield_now();
+        // Arm cancellation only after the worker has observed a clear flag.
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the worker reached its first checkpoint");
         drop(guard);
 
         assert!(
