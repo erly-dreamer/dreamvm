@@ -528,6 +528,8 @@ impl TerminalModeGuard {
             tcsetattr,
         };
 
+        // OTP to_erl.c ignores a failed `tcgetattr` and continues without a
+        // terminal mode, so every query failure selects the unguarded path.
         let saved = match tcgetattr(terminal.as_fd()) {
             Ok(saved) => saved,
             Err(_) => return Ok(None),
@@ -554,6 +556,8 @@ impl TerminalModeGuard {
 
 impl Drop for TerminalModeGuard {
     fn drop(&mut self) {
+        // Best effort, as OTP to_erl.c restores the saved mode on exit without
+        // checking the result.
         let _ = rustix::termios::tcsetattr(
             &self.terminal,
             rustix::termios::OptionalActions::Drain,
@@ -796,15 +800,24 @@ fn report_ready(path: &Path, status: Result<(), String>) -> Result<(), String> {
 enum ControlEvent {
     Attach,
     Frame(Vec<u8>),
-    Input(Vec<u8>),
     Overflow,
 }
 
+/// What one FIFO read yields: its control events in order, and the plain bytes
+/// left once frames are stripped. run_erl.c:742-746 strips the frames from the
+/// whole read before classifying what remains, so the plain bytes stay one
+/// extent.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct ControlRead {
+    events: Vec<ControlEvent>,
+    plain: Vec<u8>,
+}
+
 /// Incremental parser for the small application-program-command stream used
-/// by `to_erl`. An unterminated frame is retained across FIFO reads, but never
-/// beyond [`MAX_CONTROL_FRAME`]. After an overflow, bytes are discarded until
-/// a fresh attach handshake arrives so attacker-controlled residue cannot
-/// reach the PTY as shell input.
+/// by `to_erl`. An unterminated frame is retained across FIFO reads, and no
+/// frame, complete or not, may exceed [`MAX_CONTROL_FRAME`] bytes. After an
+/// overflow, bytes are discarded until a fresh attach handshake arrives so
+/// attacker-controlled residue cannot reach the PTY as shell input.
 struct PipeControl {
     pending: Vec<u8>,
     require_handshake: bool,
@@ -823,9 +836,9 @@ impl PipeControl {
         self.require_handshake = true;
     }
 
-    fn push(&mut self, bytes: &[u8]) -> Vec<ControlEvent> {
+    fn push(&mut self, bytes: &[u8]) -> ControlRead {
         self.pending.extend_from_slice(bytes);
-        let mut events = Vec::new();
+        let mut read = ControlRead::default();
 
         if self.require_handshake {
             let attach = self
@@ -838,7 +851,7 @@ impl PipeControl {
                 if split_escape {
                     self.pending.push(0x1b);
                 }
-                return events;
+                return read;
             };
             self.pending.drain(..attach);
             self.require_handshake = false;
@@ -847,7 +860,7 @@ impl PipeControl {
         loop {
             if self.pending.starts_with(b"\x1bl") {
                 self.pending.drain(..2);
-                events.push(ControlEvent::Attach);
+                read.events.push(ControlEvent::Attach);
                 continue;
             }
 
@@ -856,29 +869,30 @@ impl PipeControl {
                     .pending
                     .windows(2)
                     .position(|window| window == b"\x1b\\");
-                if let Some(end) = end {
+                if let Some(end) = end
+                    && end + 2 <= MAX_CONTROL_FRAME
+                {
                     let payload = self.pending[2..end].to_vec();
                     self.pending.drain(..end + 2);
-                    events.push(ControlEvent::Frame(payload));
+                    read.events.push(ControlEvent::Frame(payload));
                     continue;
                 }
-                if self.pending.len() > MAX_CONTROL_FRAME {
+                if end.is_some() || self.pending.len() > MAX_CONTROL_FRAME {
                     self.detach();
-                    events.push(ControlEvent::Overflow);
+                    read.events.push(ControlEvent::Overflow);
                 }
-                return events;
+                return read;
             }
 
             if self.pending.is_empty() || self.pending == b"\x1b" {
-                return events;
+                return read;
             }
             let stop = self
                 .pending
                 .iter()
                 .position(|byte| *byte == 0x1b)
                 .unwrap_or(self.pending.len());
-            let plain = self.pending.drain(..stop.max(1)).collect();
-            events.push(ControlEvent::Input(plain));
+            read.plain.extend(self.pending.drain(..stop.max(1)));
         }
     }
 }
@@ -968,6 +982,7 @@ impl HeartbeatConfig {
         // run_erl.c:301-309: a custom strftime format, capped at ALIVE_BUFFSIZ.
         let format = match lookup("RUN_ERL_LOG_ALIVE_FORMAT") {
             Some(format) => {
+                // A byte bound like OTP's `strlen`; the diagnostic is OTP's text.
                 if format.len() > MAX_LOG_ALIVE_FORMAT {
                     return Err(format!(
                         "RUN_ERL_LOG_ALIVE_FORMAT can contain a maximum of \
@@ -1203,11 +1218,13 @@ fn open_pty() -> Result<(OwnedFd, OwnedFd, std::ffi::CString), String> {
     Ok((master, slave, slave_name))
 }
 
-/// Read everything already waiting on `fd` and return it, without blocking.
+/// Read what is immediately readable on `fd`, up to `limit` bytes, without
+/// blocking.
 ///
 /// The post-exit flush the supervisor owes its log and its attached `to_erl`
-/// client. Every read is gated on a zero-timeout `poll`, and the loop ends the
-/// moment the fd is no longer readable.
+/// client. Every read is gated on a zero-timeout `poll`, and the loop ends at
+/// `limit`, end-of-file, a read error, or the moment the fd is no longer
+/// readable, so the result is a bounded prefix of the pending output.
 ///
 /// The gate is load-bearing, not defensive dressing. The PTY master is a
 /// BLOCKING fd (`openpt` is called without `O_NONBLOCK`) and a master reports
@@ -1270,10 +1287,8 @@ struct Supervisor {
     child: Child,
     child_pid: Pid,
     master: OwnedFd,
-    input: OwnedFd,
     output: Option<OwnedFd>,
-    pipe_read_path: PathBuf,
-    pipe_write_path: PathBuf,
+    pipes: PipePair,
     log: RotatingLog,
     heartbeat: HeartbeatConfig,
     last_io: Instant,
@@ -1311,19 +1326,9 @@ impl Supervisor {
         // order (create the FIFOs in `main`, open the log inside `pass_on`).
         // A run refused because another run_erl already owns the pipe must not
         // leave a `LOGGING STARTED` banner behind.
-        let (pipe_read_path, pipe_write_path) = create_pipe_pair(&args.target)?;
-        let mut cleanup = PipeCleanup::new(pipe_read_path.clone(), pipe_write_path.clone());
+        let (read, write) = create_pipe_pair(&args.target)?;
+        let pipes = PipePair::open(read, write)?;
         let log = RotatingLog::open(&args.log_dir, log_config, heartbeat.clone())?;
-
-        // Open the client-to-server FIFO read/write so its read side remains
-        // pollable while no client is attached. Clients still open the normal
-        // write-only end and retain the OTP `to_erl` contract.
-        let input = open(
-            &pipe_write_path,
-            OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|error| format!("cannot open {}: {error}", pipe_write_path.display()))?;
 
         let (master, slave, slave_name) = open_pty()?;
 
@@ -1372,15 +1377,12 @@ impl Supervisor {
             return Err("detached VM has an invalid pid".to_string());
         };
 
-        cleanup.disarm();
         Ok(Self {
             child,
             child_pid,
             master,
-            input,
             output: None,
-            pipe_read_path,
-            pipe_write_path,
+            pipes,
             log,
             heartbeat,
             last_io: Instant::now(),
@@ -1454,7 +1456,10 @@ impl Supervisor {
                         &self.master,
                         PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
                     ),
-                    PollFd::new(&self.input, PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+                    PollFd::new(
+                        &self.pipes.input,
+                        PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+                    ),
                 ];
                 match poll(&mut fds, Some(&POLL_INTERVAL)) {
                     Ok(_) => {}
@@ -1494,7 +1499,7 @@ impl Supervisor {
             }
 
             if input_ready.contains(PollFlags::IN) {
-                match rustix::io::read(&self.input, &mut buffer) {
+                match rustix::io::read(&self.pipes.input, &mut buffer) {
                     Ok(0) => {}
                     Ok(count) => self.accept_input(&buffer[..count])?,
                     Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
@@ -1611,14 +1616,14 @@ impl Supervisor {
     }
 
     fn accept_input(&mut self, bytes: &[u8]) -> Result<(), String> {
-        for event in self.control.push(bytes) {
+        let read = self.control.push(bytes);
+        for event in read.events {
             match event {
-                // A refused attach discards the rest of that client's batch,
-                // so none of it reaches the VM.
-                ControlEvent::Attach if !self.attach_client() => break,
+                // A refused attach discards that client's whole read, so
+                // none of it reaches the VM.
+                ControlEvent::Attach if !self.attach_client() => return Ok(()),
                 ControlEvent::Attach => {}
                 ControlEvent::Frame(payload) => self.apply_control(&payload),
-                ControlEvent::Input(plain) => self.forward_input(&plain)?,
                 ControlEvent::Overflow => {
                     let _ = writeln!(
                         self.status_log,
@@ -1631,7 +1636,7 @@ impl Supervisor {
                 }
             }
         }
-        Ok(())
+        self.forward_input(&read.plain)
     }
 
     /// Start a client session and report whether it was accepted. A client
@@ -1640,7 +1645,7 @@ impl Supervisor {
     fn attach_client(&mut self) -> bool {
         if self.output.is_none() {
             match open(
-                &self.pipe_read_path,
+                &self.pipes.read,
                 OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             ) {
@@ -1649,7 +1654,7 @@ impl Supervisor {
                     let _ = writeln!(
                         self.status_log,
                         "client expected on FIFO {}, but cannot open it: {error}",
-                        self.pipe_read_path.display()
+                        self.pipes.read.display()
                     );
                     self.detach_client();
                     return false;
@@ -1725,8 +1730,7 @@ impl Drop for Supervisor {
                 let _ = self.child.wait();
             }
         }
-        let _ = std::fs::remove_file(&self.pipe_read_path);
-        let _ = std::fs::remove_file(&self.pipe_write_path);
+        // The `pipes` field drops after this body and removes both FIFOs.
     }
 }
 
@@ -1884,32 +1888,44 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
     }
 }
 
-struct PipeCleanup {
+/// The FIFO endpoints this run created or adopted, with the reader that marks
+/// them live. Dropping the pair removes both, whether startup fails or the
+/// [`Supervisor`] that owns it retires.
+struct PipePair {
     read: PathBuf,
     write: PathBuf,
-    armed: bool,
+    /// The client-to-server FIFO opened read/write, so its read side remains
+    /// pollable while no client is attached and a second named run refuses
+    /// the pair (`create_named_pipe_pair`). Clients still open the normal
+    /// write-only end and retain the OTP `to_erl` contract.
+    input: OwnedFd,
 }
 
-impl PipeCleanup {
-    fn new(read: PathBuf, write: PathBuf) -> Self {
-        Self {
-            read,
-            write,
-            armed: true,
+impl PipePair {
+    fn open(read: PathBuf, write: PathBuf) -> Result<Self, String> {
+        match open(
+            &write,
+            OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(input) => Ok(Self { read, write, input }),
+            Err(error) => {
+                let message = format!("cannot open {}: {error}", write.display());
+                let _ = std::fs::remove_file(&read);
+                let _ = std::fs::remove_file(&write);
+                Err(message)
+            }
         }
     }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
-impl Drop for PipeCleanup {
+impl Drop for PipePair {
+    /// Unlinks while `input` is still open: the field drops after this body,
+    /// so no second named run can see the pair unowned and adopt names that
+    /// are about to disappear.
     fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.read);
-            let _ = std::fs::remove_file(&self.write);
-        }
+        let _ = std::fs::remove_file(&self.read);
+        let _ = std::fs::remove_file(&self.write);
     }
 }
 
@@ -2022,10 +2038,11 @@ mod tests {
         );
     }
 
-    /// The alive timestamp is produced by the same libc `strftime` run_erl uses
-    /// (via `date`), so a known format renders identically. This is the format
-    /// differential for RUN_ERL_LOG_ALIVE_FORMAT + RUN_ERL_LOG_ALIVE_IN_UTC;
-    /// the end-to-end run_erl log comparison lives in the ignored CLI suite.
+    /// The alive timestamp is rendered by the host `strftime` (via `date`), the
+    /// libc formatter run_erl also uses. These are plumbing checks: the format
+    /// and the RUN_ERL_LOG_ALIVE_IN_UTC zone reach the formatter. They are not
+    /// an independent formatter oracle; the end-to-end run_erl log comparison
+    /// lives in the ignored CLI suite.
     #[test]
     fn alive_timestamp_honors_format_and_utc() {
         // run_erl's gmtime `%Z` is glibc's "GMT" (coreutils `date -u` says
@@ -2037,8 +2054,9 @@ mod tests {
         // A literal format passes through with no trailing newline.
         assert_eq!(format_alive_timestamp(&test_heartbeat("PLAIN")), "PLAIN");
 
-        // A specifier renders exactly as the libc `date` oracle for the same
-        // gmtime zero-offset zone.
+        // A specifier reaches the host formatter in the zero-offset zone. The
+        // expectation samples the same host `date`, so a year boundary between
+        // the two samples could differ; this checks plumbing, not formatting.
         let mut year = test_heartbeat("%Y");
         year.in_utc = true;
         let oracle = String::from_utf8_lossy(
@@ -2098,8 +2116,8 @@ mod tests {
 
     /// Build the exact fd arrangement `Supervisor::start` produces: a blocking
     /// PTY master, a `/bin/sh -c` child holding the slave as its stdio, and no
-    /// slave copy retained by this process. Returns the master and the reaped
-    /// child's status once the direct child has exited.
+    /// slave copy retained by this process. Returns the master once the direct
+    /// child has exited and been reaped.
     fn run_under_a_pty(command: &str) -> OwnedFd {
         use rustix::fs::{Mode, OFlags, open};
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -2192,27 +2210,46 @@ mod tests {
         let mut frame = b"\x1b_".to_vec();
         frame.resize(MAX_CONTROL_FRAME, b'x');
 
-        assert!(control.push(&frame).is_empty());
+        assert_eq!(control.push(&frame), ControlRead::default());
         assert_eq!(control.pending.len(), MAX_CONTROL_FRAME);
-        assert_eq!(control.push(b"x"), vec![ControlEvent::Overflow]);
+        assert_eq!(control.push(b"x").events, vec![ControlEvent::Overflow]);
         assert!(control.pending.is_empty());
 
-        assert!(control.push(b"System.halt(0)\n").is_empty());
-        assert_eq!(control.push(b"\x1b"), Vec::<ControlEvent>::new());
-        assert_eq!(control.push(b"l"), vec![ControlEvent::Attach]);
+        assert_eq!(control.push(b"System.halt(0)\n"), ControlRead::default());
+        assert_eq!(control.push(b"\x1b"), ControlRead::default());
+        assert_eq!(control.push(b"l").events, vec![ControlEvent::Attach]);
+    }
+
+    #[test]
+    fn control_parser_bounds_frames_completed_across_reads() {
+        let mut control = PipeControl::new();
+        let mut frame = b"\x1b_".to_vec();
+        frame.resize(MAX_CONTROL_FRAME - 2, b'x');
+        assert_eq!(control.push(&frame), ControlRead::default());
+        // The terminator lands exactly on the bound: accepted.
+        assert_eq!(
+            control.push(b"\x1b\\").events,
+            vec![ControlEvent::Frame(vec![b'x'; MAX_CONTROL_FRAME - 4])]
+        );
+
+        // One byte more, completed by a later read, overflows instead.
+        frame.push(b'x');
+        assert_eq!(control.push(&frame), ControlRead::default());
+        assert_eq!(control.push(b"\x1b\\").events, vec![ControlEvent::Overflow]);
+        assert!(control.pending.is_empty());
     }
 
     #[test]
     fn control_parser_accepts_fragmented_frames_within_the_bound() {
         let mut control = PipeControl::new();
 
-        assert!(control.push(b"\x1b_winsize=80,").is_empty());
+        assert_eq!(control.push(b"\x1b_winsize=80,"), ControlRead::default());
         assert_eq!(
             control.push(b"24\x1b\\hello"),
-            vec![
-                ControlEvent::Frame(b"winsize=80,24".to_vec()),
-                ControlEvent::Input(b"hello".to_vec()),
-            ]
+            ControlRead {
+                events: vec![ControlEvent::Frame(b"winsize=80,24".to_vec())],
+                plain: b"hello".to_vec(),
+            }
         );
     }
 
@@ -2225,13 +2262,37 @@ mod tests {
         assert!(!is_run_erl_interrupt(b""));
     }
 
+    /// Ctrl-C is classified once over the plain bytes of a whole FIFO read,
+    /// after its frames are stripped, as run_erl.c:742-746 does: a read that is
+    /// only Ctrl-C, alone or beside a frame, interrupts, while Ctrl-C with any
+    /// other plain byte in the same read is written to the PTY.
+    #[test]
+    fn run_erl_interrupt_applies_to_the_plain_bytes_of_one_read() {
+        let plain = |bytes: &[u8]| PipeControl::new().push(bytes).plain;
+
+        assert!(is_run_erl_interrupt(&plain(b"\x03")));
+        assert!(is_run_erl_interrupt(&plain(
+            b"\x1b_winsize=80,24\x1b\\\x03"
+        )));
+        assert!(!is_run_erl_interrupt(&plain(b"io:format(x).\x03")));
+
+        let mixed = PipeControl::new().push(b"x\x1b_winsize=80,24\x1b\\\x03");
+        assert_eq!(
+            mixed.events,
+            vec![ControlEvent::Frame(b"winsize=80,24".to_vec())]
+        );
+        assert_eq!(mixed.plain, b"x\x03");
+        assert!(!is_run_erl_interrupt(&mixed.plain));
+    }
+
     #[test]
     fn log_configuration_matches_otp_defaults_and_bounds() {
         assert_eq!(
             LogConfig::from_lookup(|_| None).unwrap(),
+            // run_erl.c DEFAULT_LOG_GENERATIONS and DEFAULT_LOG_MAXSIZE.
             LogConfig {
-                generations: DEFAULT_LOG_GENERATIONS,
-                max_size: DEFAULT_LOG_MAX_SIZE,
+                generations: 5,
+                max_size: 100_000,
             }
         );
 
@@ -2291,8 +2352,33 @@ mod tests {
         assert!(third.len() <= 1000);
     }
 
+    /// A single write larger than a generation's capacity is not split: like
+    /// run_erl.c `write_to_log`, it opens the next generation and lands whole.
     #[test]
-    fn to_erl_directory_selects_the_highest_live_pipe_number() {
+    fn oversized_write_lands_whole_in_the_next_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut log = RotatingLog::open(
+            temp.path(),
+            LogConfig {
+                generations: 3,
+                max_size: 1000,
+            },
+            test_heartbeat("STAMP"),
+        )
+        .unwrap();
+
+        log.write_chunk(&vec![b'z'; 1500]).unwrap();
+        drop(log);
+
+        let first = std::fs::read(temp.path().join("erlang.log.1")).unwrap();
+        let second = std::fs::read(temp.path().join("erlang.log.2")).unwrap();
+        assert!(!first.contains(&b'z'));
+        assert!(second.ends_with(&vec![b'z'; 1500]));
+        assert!(second.len() > 1000);
+    }
+
+    #[test]
+    fn to_erl_directory_selects_the_highest_numbered_pipe_name() {
         let temp = tempfile::TempDir::new().unwrap();
         for name in [
             "erlang.pipe.2.r",
@@ -2312,6 +2398,47 @@ mod tests {
             resolve_to_erl_pipe("/explicit/erlang.pipe.7").unwrap(),
             PathBuf::from("/explicit/erlang.pipe.7")
         );
+    }
+
+    /// A second named run refuses a pair whose owner is live, and a run racing
+    /// the owner's retirement never adopts names the owner then unlinks.
+    #[test]
+    fn named_pipe_pair_is_never_adopted_while_its_owner_retires() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().join("erlang.pipe");
+
+        let (read, write) = create_named_pipe_pair(&base).unwrap();
+        let owner = PipePair::open(read, write).unwrap();
+        let refusal = create_named_pipe_pair(&base).unwrap_err();
+        assert!(
+            refusal.starts_with("Erlang already running on pipe "),
+            "{refusal}"
+        );
+        drop(owner);
+
+        for _ in 0..2000 {
+            let (read, write) = create_named_pipe_pair(&base).unwrap();
+            let owner = PipePair::open(read, write).unwrap();
+            let probe_base = base.clone();
+            let second = std::thread::spawn(move || {
+                loop {
+                    if let Ok(pair) = create_named_pipe_pair(&probe_base) {
+                        return pair;
+                    }
+                }
+            });
+            drop(owner);
+            // The probed write FIFO is the ownership witness. The read FIFO is
+            // reused before that probe, so it can still be unlinked by the
+            // retiring owner, as run_erl's create-then-probe order allows.
+            let (read, write) = second.join().unwrap();
+            assert!(
+                write.exists(),
+                "the retiring owner unlinked a write FIFO the second run adopted"
+            );
+            let _ = std::fs::remove_file(read);
+            std::fs::remove_file(write).unwrap();
+        }
     }
 
     #[test]
