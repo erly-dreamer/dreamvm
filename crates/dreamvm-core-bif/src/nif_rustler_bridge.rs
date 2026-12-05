@@ -39,7 +39,9 @@ use dreamvm_core_heap::cold_resources::{
     alloc_untracked_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_arith_in_heap, beam_eq_exact_in_heap};
-use dreamvm_core_heap::etf_wire::{RawWordSource, collect_map_pairs_iter, local_ref_wire_numbers};
+use dreamvm_core_heap::etf_wire::{
+    RawWordSource, collect_map_pairs_iter, local_ref_wire_numbers, read_bitstring,
+};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
     alloc_flatmap_pairs_with_atoms_raw, alloc_flatmap_sharing_keys,
@@ -1326,6 +1328,8 @@ impl<'a> NifTerm<'a> {
         ResourceArc::<T>::decode(self).ok()
     }
 
+    /// Portable `erlang:phash2/1` value of this term. The atom table's read view stays open for
+    /// the whole traversal because hashed atoms borrow their names from it.
     pub fn hash_phash2(self) -> NifResult<u32> {
         let st = self.env.0.state.borrow();
         let res = st.atoms.with_read_slice(|atom_slice| {
@@ -1342,6 +1346,9 @@ impl<'a> NifTerm<'a> {
             .map_err(|_| NifError::BadArg)
     }
 
+    /// Salted, non-portable hash derived by mixing [`Self::hash_phash2`] with `salt`. Terms that
+    /// share a portable hash also share this value for any salt, and a term the portable hash
+    /// rejects hashes as if its portable value were `0`.
     pub fn hash_internal(self, salt: u32) -> u32 {
         let h = self.hash_phash2().unwrap_or(0);
         let mut z = ((h as u64) << 32) | (salt as u64);
@@ -1392,7 +1399,7 @@ fn map_lookup_in_state(
             }
             Ok(None)
         }
-        // One trie layout and hash for every large map: core-heap's OTP `HAMT`.
+        // Every large map uses core-heap's 32-way CHAMP trie and its DREAM value hash.
         HDR_HAMT_NODE => {
             Ok(dreamvm_core_heap::hamt::hamt_get_in_heap(heap, Some(atoms), map, key).ok())
         }
@@ -2384,8 +2391,9 @@ impl DetachedTermSlab {
         f(&read, root)
     }
 
-    /// Copies this detached slab into a target `HeapMut` (`SPACE_YOUNG` / `OverflowScratch`),
-    /// sharing off-heap `RefcBin` `Arc<TrackedBinBox>`s zero-copy.
+    /// Copies this detached slab into a target `HeapMut` (`SPACE_YOUNG` / `OverflowScratch`).
+    /// A binary that spans its whole shared off-heap backing shares that `Arc`; a prefix or
+    /// writable backing is copied into new backing.
     pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> NifResult<RawWord> {
         let mut dummy_kept = None;
         copy_dag_iterative(
@@ -2396,8 +2404,9 @@ impl DetachedTermSlab {
         )
     }
 
-    /// Copies this detached slab into a target `Env<'a>`, sharing off-heap `RefcBin` buffers
-    /// zero-copy and transferring all `ResourceArc` keep-ref guards into `env`.
+    /// Copies this detached slab into a target `Env<'a>`. The slab keeps its `ResourceArc`
+    /// keep-refs, and `env` retains its own references to the copied handles. Off-heap
+    /// binaries share or copy their backing as in [`Self::copy_into_heap`].
     pub fn copy_into_env<'a>(&self, env: Env<'a>) -> NifResult<NifTerm<'a>> {
         let mut dst_st = env.0.state.borrow_mut();
         let NifCallState {
@@ -2559,8 +2568,9 @@ impl DetachedArena {
         out
     }
 
-    /// Saves a `NifTerm<'_>` (either from this `OwnedEnv` or from an external `NifEnv`!) into
-    /// this `OwnedEnv`, copying external DAGs iteratively and retaining `ResourceArc` keep-refs.
+    /// Copies `term` from any `Env` into this arena's storage, retaining its `ResourceArc`
+    /// keep-refs, and returns a token valid until the next [`Self::clear`]. Inside a `run`
+    /// frame of this arena, the frame-local `Env::save` records the term without copying.
     pub fn save(&mut self, term: NifTerm<'_>) -> NifResult<SavedTerm> {
         self.ensure_initial_capacity(64);
         let src_st = term.env.0.state.borrow();
@@ -2615,19 +2625,14 @@ impl DetachedArena {
         })
     }
 
-    /// Loads `saved` into an arbitrary `Env<'a>` (zero-copy rebrand if same arena and generation,
-    /// else iterative DAG copy).
+    /// Copies `saved` into another `Env<'a>`. A token from another arena or from before the
+    /// last [`Self::clear`] is rejected with `BadArg`. Inside a `run` frame of this arena,
+    /// read a token with the frame-local `Env::load` instead.
     pub fn load<'a>(&self, saved: &SavedTerm, env: Env<'a>) -> NifResult<NifTerm<'a>> {
         if saved.arena_id != self.arena_id || saved.generation != self.generation {
             return Err(NifError::BadArg);
         }
         let mut dst_st = env.0.state.borrow_mut();
-        if dst_st.owned_arena == Some((self.arena_id, self.generation)) {
-            return Ok(NifTerm {
-                env,
-                raw: saved.root,
-            });
-        }
         let NifCallState {
             ref mut heap,
             atoms: dst_atoms,
@@ -2670,7 +2675,9 @@ impl DetachedArena {
         Ok(slab)
     }
 
-    /// Releases all `OriginAlloc<Processes>`, `OriginAlloc<Binary>`, and `ResourceArc` keep-refs immediately.
+    /// Releases this arena's term words, off-heap binaries, cold custody, and `ResourceArc`
+    /// keep-refs, and invalidates every outstanding `SavedTerm`. The shared atom table,
+    /// literal snapshot, and resource table handles stay with the arena.
     pub fn clear(&mut self) {
         self.words = Vec::new_in(OriginAlloc::new());
         self.old = Vec::new_in(OriginAlloc::new());
@@ -2893,11 +2900,8 @@ impl CopyDst<'_, '_> {
                 if !any_ov
                     && let Some(end) = top.checked_add(words.len())
                     && let Some(dst) = heap.young.get_mut(top..end)
-                    && dst.len() == words.len()
                 {
-                    for (d, s) in dst.iter_mut().zip(words.iter()) {
-                        *d = *s;
-                    }
+                    dst.copy_from_slice(words);
                     heap.young_top = end;
                     return RawWord::direct(ptr_tag, SPACE_YOUNG, top);
                 }
@@ -3955,10 +3959,12 @@ impl Encoder for Truthy {
 impl<'a> Decoder<'a> for Truthy {
     #[inline]
     fn decode(term: NifTerm<'a>) -> NifResult<Self> {
-        let is_falsey = match term.atom_to_string() {
-            Ok(s) => matches!(s.as_str(), "false" | "nil"),
-            Err(_) => false,
-        };
+        let is_falsey = term.raw.as_atom().is_some_and(|id| {
+            let st = term.env.0.state.borrow();
+            st.atoms
+                .with_str(id, |name| matches!(name, "false" | "nil"))
+                == Some(true)
+        });
         Ok(Self(!is_falsey))
     }
 }
@@ -4118,7 +4124,9 @@ fn invoke_rustler_nif_inner<'call>(
     })
 }
 
-/// Non-generic `--emit=asm` verification probe (`0` `sret` spills, `0` `panic_bounds_check`).
+/// Non-generic instance of the NIF bridge for `--emit=asm` inspection of its spill and
+/// bounds-check code. The generated code depends on target and optimization settings, so
+/// this function makes no code-generation guarantee by itself.
 #[inline(never)]
 pub fn nif_add_i64_probe<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
     fn add_i64<'a>(env: Env<'a>, args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
@@ -4308,38 +4316,11 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
                 Ok(TermView::Binary(slice))
             }
             HDR_SUB_BIN => {
-                let sub = s.get(..4).ok_or(HashError::InvalidSource {
-                    detail: "bad subbin",
-                })?;
-                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-                let orig = sub[1];
-                let byte_off = sub[2].0 as usize;
-                let byte_len = sub[3].0 as usize;
-                let total_bits = byte_len * 8 + (bit_len_rem as usize);
-                let base_bit = byte_off * 8 + (bit_off_rem as usize);
-                let out_bytes = total_bits.div_ceil(8);
-                let mut packed = Vec::with_capacity(out_bytes);
-                let mut pos = 0usize;
-                while pos < total_bits {
-                    let chunk = (total_bits - pos).min(8);
-                    let mut acc = 0u8;
-                    for b in 0..chunk {
-                        let abs_bit = base_bit + pos + b;
-                        let src_b = read_root_byte(self.heap, orig, abs_bit >> 3).ok_or(
-                            HashError::InvalidSource {
-                                detail: "bad subbin",
-                            },
-                        )?;
-                        let bit = (src_b >> (7 - (abs_bit & 7))) & 1;
-                        acc = (acc << 1) | bit;
-                    }
-                    packed.push(acc << (8 - chunk));
-                    pos += chunk;
-                }
-                Ok(TermView::BitString(HashBitString {
-                    bytes: Cow::Owned(packed),
-                    bit_len: total_bits,
-                }))
+                let (bytes, bit_len) =
+                    read_bitstring(self.heap, node).ok_or(HashError::InvalidSource {
+                        detail: "bad subbin",
+                    })?;
+                Ok(TermView::BitString(HashBitString { bytes, bit_len }))
             }
             HDR_CLOSURE => {
                 let flags = ((hdr >> 7) & 0xFF) as u8;

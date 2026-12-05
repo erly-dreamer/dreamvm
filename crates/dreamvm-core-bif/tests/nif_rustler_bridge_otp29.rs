@@ -1822,3 +1822,36 @@ fn with_nif_env_preserves_sideband_state_and_existing_atom_uses_lookup() {
         })
         .unwrap();
 }
+
+#[test]
+fn nif_phash2_of_unaligned_sub_bitstrings_matches_otp() {
+    let erl_out = run_erl(
+        r#"
+        Small = <<"abcdef">>,
+        Large = list_to_binary(lists:seq(0, 199)),
+        <<_:3, A:21/bitstring, _/bitstring>> = Small,
+        <<_:5, B:16/bitstring, _/bitstring>> = Small,
+        <<_:7, C:1000/bitstring, _/bitstring>> = Large,
+        io:format("~w~n", [[erlang:phash2(X) || X <- [A, B, C]]]).
+        "#,
+    );
+    let atoms = AtomTable::with_bootstrap();
+    let mut owner = RegionOwner::with_capacity(256, 64);
+    let (hashes, _) = owner
+        .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+            let small = OwnedNifBinary::from_slice(b"abcdef").unwrap().release(env);
+            let large_bytes: Vec<u8> = (0..200u8).collect();
+            let large = OwnedNifBinary::from_slice(&large_bytes)
+                .unwrap()
+                .release(env);
+            [
+                env.alloc_sub_bitstring(small, 3, 21).unwrap(),
+                env.alloc_sub_bitstring(small, 5, 16).unwrap(),
+                env.alloc_sub_bitstring(large, 7, 1000).unwrap(),
+            ]
+            .map(|t| t.hash_phash2().unwrap().to_string())
+            .join(",")
+        })
+        .unwrap();
+    assert_eq!(format!("[{hashes}]"), erl_out);
+}
