@@ -6,7 +6,7 @@ use dreamvm_test_support::otp_harness::mock::{
     MockAdapter, MockError, atom_term, mock_peer_info, mock_rpc,
 };
 use erly_dist::blocking::ConnectOptions;
-use erly_dist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole};
+use erly_dist::{DFlags, DistMessage, HandshakeIdentity, HandshakeRole, NodeDownReason};
 use erly_etf::Term;
 use erly_symbols::NodeName;
 
@@ -108,6 +108,7 @@ fn peer_returns_constructed_peer_info() {
     let (live, _) = build_live_with_replies(vec![]);
     let peer = live.peer();
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
+    assert_eq!(peer.creation, 7, "mock_peer_info creation must round-trip");
 }
 
 /// Drop does not send any cleanup RPC.
@@ -217,9 +218,12 @@ fn channel_close_after_send_surfaces_as_nodedown() {
     assert!(
         matches!(
             result,
-            Err(ClusterClientError::NodeDown { call: "probe", .. })
+            Err(ClusterClientError::NodeDown {
+                call: "probe",
+                reason: Some(NodeDownReason::ConnectionClosed),
+            })
         ),
-        "expected NodeDown {{ call: \"probe\" }}, got {result:?}"
+        "expected NodeDown {{ call: \"probe\", reason: ConnectionClosed }}, got {result:?}"
     );
 }
 
@@ -355,11 +359,13 @@ fn session_cluster_error_retains_call() {
             ClusterClientError::Cluster {
                 call: "process_list",
                 source: SessionError::Cluster(
-                    erly_inspect::cluster::blocking::ClusterError::InvalidArgument { .. }
+                    erly_inspect::cluster::blocking::ClusterError::InvalidArgument {
+                        reason: "test"
+                    }
                 )
             }
         ),
-        "expected contextual Cluster(InvalidArgument), got {live_err:?}"
+        "expected contextual Cluster(InvalidArgument) retaining the reason, got {live_err:?}"
     );
     assert!(live_err.to_string().contains("during process_list"));
 }
@@ -398,7 +404,7 @@ fn session_bad_reply_retains_call() {
     assert!(live_err.to_string().contains("during registered"));
 }
 
-/// `SessionError::BadRpc(_)` retains the originating call.
+/// `SessionError::BadRpc(_)` retains the originating call and reason.
 #[test]
 fn session_bad_rpc_retains_call() {
     use erly_inspect::cluster::SessionError;
@@ -407,15 +413,18 @@ fn session_bad_rpc_retains_call() {
     let inner: SessionError<erly_dist::blocking::DistBlockingError> =
         SessionError::BadRpc(atom_term("undef"));
     let live_err = map_session_error(inner, "process_list");
-    assert!(
-        matches!(
-            live_err,
-            ClusterClientError::Cluster {
-                call: "process_list",
-                source: SessionError::BadRpc(_)
-            }
-        ),
-        "expected contextual BadRpc, got {live_err:?}"
+    let ClusterClientError::Cluster {
+        call,
+        source: SessionError::BadRpc(reason),
+    } = &live_err
+    else {
+        panic!("expected contextual BadRpc, got {live_err:?}");
+    };
+    assert_eq!(*call, "process_list");
+    assert_eq!(
+        reason,
+        &atom_term("undef"),
+        "the transferred BadRpc reason must be preserved"
     );
     assert!(live_err.to_string().contains("during process_list"));
 }

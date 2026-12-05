@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_local_caller};
+use dreamvm_test_support::otp_harness::mock::{MockAdapter, atom_term, mock_local_caller};
 use erly_dist::DistMessage;
 use erly_dist::pool::blocking::{
     ConnectError, PeerState, Pool, PoolConfig, PoolEvent, ReconnectPolicy, SkipReason,
@@ -62,10 +62,6 @@ fn term_list(elements: Vec<Term>) -> Term {
     }
 }
 
-fn atom_term(s: &str) -> Term {
-    Term::Atom(Atom::from_utf8(s.as_bytes()).expect("valid atom in test"))
-}
-
 fn big_uint_term(value: u64) -> Term {
     let mut digits = value.to_le_bytes().to_vec();
     while digits.last() == Some(&0) {
@@ -92,7 +88,7 @@ fn make_pool(adapters: Vec<Result<MockAdapter, ConnectError>>) -> Pool<MockAdapt
         q.lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(Err(ConnectError::message("queue empty".to_owned())))
+            .unwrap_or_else(|| Err(ConnectError::message("queue empty".to_owned())))
     })
 }
 
@@ -134,7 +130,14 @@ fn drain_until_all_up(pool: &mut Pool<MockAdapter>, peers: &[NodeName], budget: 
             return;
         }
     }
-    panic!("peers did not come Up within {:?}", budget);
+    panic!(
+        "peers did not come Up within {:?}; still not Up: {:?}",
+        budget,
+        peers
+            .iter()
+            .filter(|p| !up_set.contains(*p))
+            .collect::<Vec<_>>()
+    );
 }
 
 /// Drive poll_events until `target` has landed in `Failed` state, or until
@@ -195,8 +198,11 @@ fn fan_out_one_timeout() {
 
     let mut fleet = FleetSession::new(&mut pool);
 
-    // Peers are visited in NodeName lexicographic order (fanout_c < fanout_d).
-    // First peer succeeds, second returns Timeout.
+    // Each peer's closure runs on its own worker thread, so callback start
+    // order is not tied to the lexicographic dispatch order: the atomic
+    // counter merely splits the two peers into one success and one timeout,
+    // whichever worker starts first. The bucket-count assertions below are
+    // order-independent by construction.
     let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let counter_c = counter.clone();
     let result = fleet.fan_out::<_, u32>(move |_s| {
@@ -253,11 +259,13 @@ fn fan_out_one_adapter_error() {
     let (_, err) = &result.failures[0];
     match err {
         FleetError::Adapter(e) => {
-            let msg = e.to_string();
-            assert!(
-                msg.contains("broken pipe"),
-                "expected 'broken pipe' in adapter error: {msg}"
-            );
+            // The adapter error must keep its concrete identity, not just
+            // its rendered text: downcast to the exact MockError the
+            // closure returned and compare its payload.
+            let mock = e
+                .downcast_ref::<MockError>()
+                .expect("FleetError::Adapter must carry the concrete MockError");
+            assert_eq!(mock.0, "broken pipe", "adapter payload: {mock:?}");
         }
         other => panic!("expected FleetError::Adapter, got: {other:?}"),
     }
@@ -293,14 +301,16 @@ fn fan_out_node_down_maps_to_node_down() {
 
     let (_, err) = &result.failures[0];
     assert!(
-        matches!(err, FleetError::NodeDown { .. }),
-        "NodeDown should map to FleetError::NodeDown, got: {err:?}"
+        matches!(err, FleetError::NodeDown { reason: None },),
+        "NodeDown without a close reason should map to FleetError::NodeDown \
+         with reason: None, got: {err:?}"
     );
 }
 
-/// Peer that was never Up (connector always fails) is skipped, not failed.
+/// Peer that never came Up (connector always fails, so it lands in
+/// `Failed`) is skipped, not failed.
 #[test]
-fn fan_out_connecting_peer_is_skipped() {
+fn fan_out_failed_peer_is_skipped() {
     let n_up = node("fanout_i@127.0.0.1");
     let n_down = node("fanout_j@127.0.0.1");
 
