@@ -414,8 +414,12 @@ impl NamedVm {
     }
 
     /// Enables distributed grain routing, consistent-hash arbitration, residence caching, and live
-    /// handoffs on this distributed VM (`features = ["grains", "cluster", "tokio"]`).
-    /// Calling it again, or from several tasks at once, returns the same coordinator.
+    /// grain migration on this distributed VM (`features = ["grains", "cluster", "tokio"]`).
+    ///
+    /// Migration moves a grain's live state to another cluster node; existing
+    /// grain references stay valid and later calls route to the new residence
+    /// automatically. Calling it again, or from several tasks at once, returns
+    /// the same coordinator.
     ///
     /// # Errors
     ///

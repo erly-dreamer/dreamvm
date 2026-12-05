@@ -8873,6 +8873,18 @@ impl ProcessHandle {
     }
 
     /// Delivers an explicit exit signal (`reason_atom`) to this process.
+    ///
+    /// Returns `true` when the target's current process slot accepted the
+    /// signal: either the signal entered its inbox or, for `kill`, only the
+    /// untrappable kill mark was set while the slot refused further inbox
+    /// admission — the process stops either way, and the owner decides the
+    /// final disposition in signal order. Returns `false` when that slot is
+    /// gone (the process already exited). It does not wait for termination,
+    /// which [`Self::wait_timeout_blocking`] does. The reason is interned
+    /// before admission without the atom table's name-length or capacity
+    /// checks, so pass reason names (`normal`, `kill`, `shutdown`, ...)
+    /// deliberately and intern a dynamic reason through
+    /// [`Node::intern_atom`] first.
     pub fn exit(&self, reason_atom: &str) -> bool {
         self.core.exit(reason_atom)
     }
@@ -9284,8 +9296,9 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Enforces the 255-byte BEAM atom limit on `G::GRAIN_TYPE` at compile time.
-    /// Cannot panic at runtime for any valid `GRAIN_TYPE`.
+    /// Enforces OTP's 255-character atom cap on `G::GRAIN_TYPE` at compile
+    /// time, conservatively measured as 255 bytes. Cannot panic at runtime for
+    /// any accepted `GRAIN_TYPE`.
     #[cfg(feature = "grains")]
     #[must_use]
     pub fn sync_grain<G: crate::grain_host::SyncGrainSpec>(
@@ -9295,12 +9308,12 @@ impl Node {
         const {
             assert!(
                 G::GRAIN_TYPE.len() <= 255,
-                "SyncGrainSpec::GRAIN_TYPE must fit within the 255-byte BEAM atom limit"
+                "SyncGrainSpec::GRAIN_TYPE must fit within the 255-character BEAM atom cap (conservatively checked as 255 bytes)"
             );
         }
         self.grain_host()
             .sync_grain::<G>(id)
-            .expect("SyncGrainSpec::GRAIN_TYPE must be a valid <= 255-byte UTF-8 atom")
+            .expect("SyncGrainSpec::GRAIN_TYPE must be a valid atom within the character cap")
     }
 
     /// Registers an asynchronous [`crate::grain_host::GrainSpec`] backed by `store`
@@ -9340,8 +9353,9 @@ impl Node {
     ///
     /// # Panics
     ///
-    /// Enforces the 255-byte BEAM atom limit on `G::GRAIN_TYPE` at compile time.
-    /// Cannot panic at runtime for any valid `GRAIN_TYPE`.
+    /// Enforces OTP's 255-character atom cap on `G::GRAIN_TYPE` at compile
+    /// time, conservatively measured as 255 bytes. Cannot panic at runtime for
+    /// any accepted `GRAIN_TYPE`.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     #[must_use]
     pub fn grain<G: crate::grain_host::GrainSpec>(
@@ -9351,12 +9365,12 @@ impl Node {
         const {
             assert!(
                 G::GRAIN_TYPE.len() <= 255,
-                "GrainSpec::GRAIN_TYPE must fit within the 255-byte BEAM atom limit"
+                "GrainSpec::GRAIN_TYPE must fit within the 255-character BEAM atom cap (conservatively checked as 255 bytes)"
             );
         }
         self.grain_host()
             .grain::<G>(id)
-            .expect("GrainSpec::GRAIN_TYPE must be a valid <= 255-byte UTF-8 atom")
+            .expect("GrainSpec::GRAIN_TYPE must be a valid atom within the character cap")
     }
 
     /// Calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVM.Grain`) grain
@@ -9408,9 +9422,17 @@ impl Node {
     /// Sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain
     /// (`features = ["grains", "tokio"]`).
     ///
+    /// `Ok(())` means the cast was submitted for delivery — admitted by a
+    /// resident, buffered behind an in-flight handoff, or handed to a cold
+    /// activation — not that the grain has processed it. Routing is immediate:
+    /// a cold clustered cast can fail its consistency-lease turn admission
+    /// with [`crate::grain_host::GrainError::LeaseExpired`], and a synchronous
+    /// local activation can fail with its own error before the cast is queued.
+    ///
     /// # Errors
     ///
-    /// Returns [`crate::grain_host::GrainError`] on invalid key or codec error.
+    /// Returns [`crate::grain_host::GrainError`] on invalid key or codec error, and
+    /// [`crate::grain_host::GrainError::GrainNotFound`] if no live activation accepts the cast.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub fn cast_dynamic_grain<K, Msg>(
         &self,
@@ -9477,7 +9499,8 @@ impl Node {
     /// Reads the `OriginAlloc` [`MemoryStats`] of the whole host process.
     ///
     /// The counters are shared by every VM in the process, so they are not
-    /// one VM's usage, and they exclude memory owned by Rust code.
+    /// one VM's usage, and they cover only the tracked categories above;
+    /// all other host-process memory is not counted.
     ///
     /// # Errors
     ///
@@ -9523,18 +9546,32 @@ impl Node {
         ))
     }
 
+    /// The distribution route for a `{Name, Node}` destination whose node is
+    /// not this VM, or `None` for every other destination shape.
+    fn remote_name_route(
+        inner: &CoreNodeInner,
+        to: &NodeDest,
+    ) -> Result<Option<SendRoute>, SendError> {
+        if let Some((name, node)) = to.as_name_on_node()
+            && node.as_atom() != &inner.node_atom
+        {
+            return inner
+                .remote_route(RemoteDest::Name {
+                    name: name.clone(),
+                    node: node.clone(),
+                })
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     /// Where a send to `to` goes: a `global`/`via` lookup gets
     /// [`RESOLVE_TIMEOUT`], and a name on another node goes through distribution.
     fn send_route(&self, to: impl IntoNodeDest) -> Result<SendRoute, SendError> {
         let to = to.into_node_dest()?;
         let inner = &self.core.inner;
-        if let Some((name, node)) = to.as_name_on_node()
-            && node.as_atom() != &inner.node_atom
-        {
-            return inner.remote_route(RemoteDest::Name {
-                name: name.clone(),
-                node: node.clone(),
-            });
+        if let Some(route) = Self::remote_name_route(inner, &to)? {
+            return Ok(route);
         }
         inner.send_route(&to.resolve(self, RESOLVE_TIMEOUT)?)
     }
@@ -9571,13 +9608,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
         }
-        if let Some((name, node)) = to.as_name_on_node()
-            && node.as_atom() != &inner.node_atom
-        {
-            let route = inner.remote_route(RemoteDest::Name {
-                name: name.clone(),
-                node: node.clone(),
-            })?;
+        if let Some(route) = Self::remote_name_route(inner, &to)? {
             return self.core.send_routed(route, &msg);
         }
         if let Some(direct) = to.resolve_direct(self) {
@@ -9632,13 +9663,7 @@ impl Node {
         if inner.stopped.load(Ordering::Acquire) {
             return Err(SendError::VmStopped);
         }
-        if let Some((name, node)) = to.as_name_on_node()
-            && node.as_atom() != &inner.node_atom
-        {
-            let route = inner.remote_route(RemoteDest::Name {
-                name: name.clone(),
-                node: node.clone(),
-            })?;
+        if let Some(route) = Self::remote_name_route(inner, &to)? {
             return self.core.cast_routed(route, &msg);
         }
         if let Some(direct) = to.resolve_direct(self) {
