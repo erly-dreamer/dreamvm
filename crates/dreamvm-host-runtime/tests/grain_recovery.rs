@@ -1224,6 +1224,47 @@ fn shutdown_drops_extensions_outside_the_lock() {
         .expect("shutdown dropped the extension without deadlocking");
 }
 
+/// A stateless worker that answers with the epoch of the worker that ran the call.
+#[cfg(feature = "tokio")]
+struct EpochWorker;
+
+#[cfg(feature = "tokio")]
+impl dreamvm_host_runtime::grain_host::GrainSpec for EpochWorker {
+    const GRAIN_TYPE: &'static str = "epoch_worker";
+    const OPTIONS: GrainOptions = GrainOptions::stateless_worker(2);
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = u64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    async fn handle_call(
+        (): (),
+        ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+    ) -> Result<u64, GrainError> {
+        Ok(ctx.epoch().as_u64())
+    }
+}
+
+/// Sequential calls to a full stateless pool go to its workers in turn.
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateless_workers_take_sequential_calls_in_turn() {
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<EpochWorker>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.grain::<EpochWorker>("pool").expect("ref");
+    let mut epochs = Vec::new();
+    for _ in 0..6 {
+        epochs.push(grain.call(()).await.expect("call"));
+    }
+    // The first two calls start the two workers; later calls alternate between them.
+    assert_eq!(epochs, [1, 2, 1, 2, 1, 2]);
+}
+
 #[cfg(feature = "tokio")]
 struct AsyncWalGrain;
 

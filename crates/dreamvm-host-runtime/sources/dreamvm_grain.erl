@@ -28,6 +28,10 @@
 
 -type grain_key() :: {atom(), term()}.
 -type restored_state() :: fresh | {snapshot, term()}.
+%% A call takes a timeout, or a map with `timeout` and `request_id` keys; other atom
+%% keys are ignored. `persist/0,1` stores state by the grain's durability: `none` stores
+%% nothing, `snapshot` writes a fenced snapshot before returning, and `journal` records
+%% the call and writes the snapshot when the turn commits.
 -type call_opts() :: timeout() | map().
 -type call_reply() ::
     {reply, term()}

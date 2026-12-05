@@ -59,11 +59,14 @@ use crate::grain_host::slot_table::{
 };
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
-    ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
+    ReplyResponder, WorkerPool, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
     defer_failed_snapshot, encode_grain_bytes, is_fence_error, mint_128_token, wait_sync_slot,
 };
 
-const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
+/// The first bytes of a grain ID that holds the ETF encoding of an Erlang ID: a zero tag
+/// followed by the ETF version byte. A non-binary ID is stored this way, and so is a binary
+/// ID that starts with these bytes, so a stored ID decodes back to the term it came from.
+const ENCODED_ID_PREFIX: [u8; 2] = [0x00, 131];
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 5_000;
 const DREAMVM_GRAIN_HOST_MODULE_BEAM: &[u8] =
     include_bytes!("../fixtures/__dreamvm_grain_host.beam");
@@ -632,7 +635,7 @@ impl BeamGrainActor {
     }
 }
 
-type BeamWorkerPoolEntry = Vec<Arc<BeamGrainActor>>;
+type BeamWorkerPoolEntry = WorkerPool<Arc<BeamGrainActor>>;
 type BeamActorPidShard = CachePadded<Mutex<HashMap<u64, Arc<BeamGrainActor>>>>;
 
 #[inline]
@@ -863,13 +866,13 @@ impl BeamGrainState {
             }
         }
         let mut pids: Vec<RawWord> = self.clear_all_actor_pids();
-        for (_, workers) in self
+        for (_, pool) in self
             .worker_pools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
         {
-            for w in workers {
+            for w in pool.workers {
                 pids.push(w.pid);
             }
         }
@@ -1287,7 +1290,7 @@ pub(crate) fn encode_beam_grain_key(
     };
     let type_atom = Atom::from_utf8(type_str.as_bytes()).map_err(|_| BifErr::BadArg)?;
     if let Some(bin_bytes) = read_bin_vec(env, id_w)
-        && !bin_bytes.starts_with(&NON_UTF8_ID_MAGIC)
+        && !bin_bytes.starts_with(&ENCODED_ID_PREFIX)
     {
         return Ok(GrainKey::new(type_atom, bin_bytes));
     }
@@ -1305,7 +1308,7 @@ pub(crate) fn decode_grain_id_to_bif<'call>(
     creation: u32,
     id_bytes: &[u8],
 ) -> Result<RawWord, BifErr> {
-    if id_bytes.starts_with(&NON_UTF8_ID_MAGIC) {
+    if id_bytes.starts_with(&ENCODED_ID_PREFIX) {
         return decode_etf_into_bif(env, nodes, node_name, creation, &id_bytes[1..])
             .map_err(|_| BifErr::BadArg);
     }
@@ -1316,52 +1319,29 @@ fn alloc_u128_on_bif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     val: u128,
 ) -> Result<RawWord, BifErr> {
-    if let Ok(v64) = i64::try_from(val) {
-        return Ok(env.alloc_i64(v64));
+    let (lo, hi) = (val as u64, (val >> 64) as u64);
+    if hi == 0 {
+        return Ok(env.alloc_u64(lo));
     }
-    // Encode large u128 (> i64::MAX) via ETF `SMALL_BIG_EXT` (tag 110) so BEAM sees a native bignum!
-    let le = val.to_le_bytes();
-    let mut len = 16usize;
-    while len > 1 && le[len - 1] == 0 {
-        len -= 1;
-    }
-    let mut etf = Vec::with_capacity(4 + len);
-    etf.push(131);
-    etf.push(110);
-    etf.push(len as u8);
-    etf.push(0); // positive sign
-    etf.extend_from_slice(&le[..len]);
-    let dummy_nodes = NodeIdentityTable::new();
-    decode_etf_into_bif(env, &dummy_nodes, "nonode@nohost", 0, &etf)
-        .map_err(|_| BifErr::SystemLimit)
+    env.alloc_bigint_from_limbs(false, &[lo, hi])
 }
 
-fn parse_u128_from_bif(
-    env: &mut CoreBifEnv<'_, '_, '_>,
-    nodes: &NodeIdentityTable,
-    raw: RawWord,
-) -> Option<u128> {
-    if let Some(i) = env.as_i64(raw) {
-        return u128::try_from(i).ok();
+fn parse_u128_from_bif(env: &mut CoreBifEnv<'_, '_, '_>, raw: RawWord) -> Option<u128> {
+    if let Some(n) = env.as_u64(raw) {
+        return Some(u128::from(n));
     }
-    if let Some(b) = read_bin_vec(env, raw)
-        && b.len() == 16
+    if let Some(b) = env.as_aligned_bytes(raw)
+        && let Ok(arr) = <[u8; 16]>::try_from(&*b)
     {
-        let arr: [u8; 16] = b.try_into().ok()?;
         return Some(u128::from_be_bytes(arr));
     }
-    let etf = encode_word_to_etf(env, nodes, "nonode@nohost", 0, raw).ok()?;
-    let term = erly_etf::decode_with_prefix(&etf).ok()?;
-    match term {
-        erly_etf::Term::BigInt(ref bi)
-            if bi.sign == erly_etf::Sign::Positive && bi.digits.len() <= 16 =>
-        {
-            let mut le = [0u8; 16];
-            le[..bi.digits.len()].copy_from_slice(&bi.digits);
-            Some(u128::from_le_bytes(le))
-        }
-        erly_etf::Term::SmallInteger(n) => Some(u128::from(n)),
-        erly_etf::Term::Integer(n) if n >= 0 => Some(n as u128),
+    match env.as_integer_sign_magnitude(raw)? {
+        (false, limbs) if limbs.len() <= 2 => Some(
+            limbs
+                .iter()
+                .rev()
+                .fold(0, |acc, &limb| (acc << 64) | u128::from(limb)),
+        ),
         _ => None,
     }
 }
@@ -2024,14 +2004,14 @@ impl GrainHost {
             self.beam.unregister_actor(self, actor);
         }
         if actor.is_stateless_worker
-            && let Some(workers) = self
+            && let Some(pool) = self
                 .beam
                 .worker_pools
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_mut(&actor.key)
         {
-            workers.retain(|w| w.init_token != actor.init_token);
+            pool.workers.retain(|w| w.init_token != actor.init_token);
         }
     }
 
@@ -2079,10 +2059,11 @@ impl GrainHost {
                 .worker_pools
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let actors = pools.entry(key.clone()).or_default();
-            actors.retain(|a| dir.is_alive(a.pid) && !a.zombie_killed.load(Ordering::Acquire));
-            if actors.len() < cap as usize {
-                let idx = actors.len() as u64 + 1;
+            let pool = pools.entry(key.clone()).or_default();
+            pool.workers
+                .retain(|a| dir.is_alive(a.pid) && !a.zombie_killed.load(Ordering::Acquire));
+            if pool.workers.len() < cap as usize {
+                let idx = pool.workers.len() as u64 + 1;
                 let actor = spawn_beam_grain_actor_process(
                     self,
                     &atoms,
@@ -2095,11 +2076,10 @@ impl GrainHost {
                     None,
                     None,
                 )?;
-                actors.push(Arc::clone(&actor));
+                pool.workers.push(Arc::clone(&actor));
                 return Ok(actor);
             }
-            let rr = (self.next_seq() as usize) % actors.len();
-            return Ok(Arc::clone(&actors[rr]));
+            return Ok(pool.take_turn());
         }
 
         let claim = loop {
@@ -2949,13 +2929,7 @@ const fn reconcile_refusal_atom(why: ReconcileRefusal) -> &'static str {
     }
 }
 
-fn convert_beam_env_to_grain_env(
-    host: &GrainHost,
-    atoms: &AtomTable,
-    dir: &PidSlotDirectory,
-    nodes: &NodeIdentityTable,
-    kind: BeamInboundKind,
-) -> GrainEnvelope {
+fn convert_beam_env_to_grain_env(host: &GrainHost, kind: BeamInboundKind) -> GrainEnvelope {
     match kind {
         BeamInboundKind::Call {
             chain_id,
@@ -2964,7 +2938,7 @@ fn convert_beam_env_to_grain_env(
             caller,
             ..
         } => {
-            let resp = create_forwarding_responder(host, atoms, dir, nodes, caller);
+            let resp = create_forwarding_responder(host, caller);
             GrainEnvelope::Call {
                 chain_id,
                 request_id,
@@ -2991,14 +2965,7 @@ fn convert_beam_env_to_grain_env(
     }
 }
 
-fn create_forwarding_responder(
-    host: &GrainHost,
-    atoms: &AtomTable,
-    dir: &PidSlotDirectory,
-    nodes: &NodeIdentityTable,
-    caller: Option<PendingCaller>,
-) -> ReplyResponder {
-    let _ = (atoms, dir, nodes);
+fn create_forwarding_responder(host: &GrainHost, caller: Option<PendingCaller>) -> ReplyResponder {
     match caller {
         Some(PendingCaller::Host(r)) => r,
         Some(PendingCaller::Beam {
@@ -3043,10 +3010,7 @@ fn create_forwarding_responder(
                 }
             })
         }
-        None => {
-            let (resp, _) = ReplyResponder::new_sync_pub();
-            resp
-        }
+        None => ReplyResponder::detached(),
     }
 }
 
@@ -3199,6 +3163,8 @@ fn parse_beam_grain_options(
                 let path_s = String::from_utf8(bytes).map_err(|_| BifErr::BadArg)?;
                 storage_dir = Some(path_s);
             }
+            // The options merge a module's `__grain_options__/0` defaults with the caller's
+            // map, so a key this host does not use is ignored rather than refused.
             _ => {}
         }
     }
@@ -3363,7 +3329,6 @@ fn impl_bif_pre_outbound_call<'call>(
 
 fn parse_call_opts(
     env: &mut CoreBifEnv<'_, '_, '_>,
-    nodes: &NodeIdentityTable,
     raw: RawWord,
 ) -> Result<(Option<u64>, Option<RequestId>), BifErr> {
     if env.atom_str(raw).as_deref() == Some("infinity") {
@@ -3394,9 +3359,10 @@ fn parse_call_opts(
                     }
                 }
                 "request_id" => {
-                    let parsed = parse_u128_from_bif(env, nodes, v).ok_or(BifErr::BadArg)?;
+                    let parsed = parse_u128_from_bif(env, v).ok_or(BifErr::BadArg)?;
                     req_id = Some(RequestId(parsed));
                 }
+                // Like `register_type/2` options, a key this host does not use is ignored.
                 _ => {}
             }
         }
@@ -3505,7 +3471,7 @@ fn impl_bif_dispatch_call<'call>(
         Ok(k) => k,
         Err(e) => return BifRet::err(e),
     };
-    let (timeout_opt, request_id) = match parse_call_opts(env, &nodes, opts_raw) {
+    let (timeout_opt, request_id) = match parse_call_opts(env, opts_raw) {
         Ok(v) => v,
         Err(e) => return BifRet::err(e),
     };
@@ -3856,7 +3822,7 @@ fn enqueue_beam_call_to_actor(
             cell.pre_ready_env_ids.push((cid, env_id));
         }
     } else {
-        let resp = create_forwarding_responder(host, atoms, dir, nodes, Some(caller_entry));
+        let resp = create_forwarding_responder(host, Some(caller_entry));
         drop(cell);
         host.enqueue_envelope_to_beam_actor(
             target_actor,
@@ -4246,7 +4212,11 @@ fn persist_effect_unit_bytes(atoms: &AtomTable, nodes: &NodeIdentityTable) -> Ve
     .unwrap_or_else(|_| vec![131, 100, 0, 2, b'o', b'k'])
 }
 
-/// Persist a fenced snapshot of the current BEAM grain state mid-turn.
+/// Persist the current BEAM grain state mid-turn, after adopting `{some, State}` as the
+/// turn's state. How depends on the grain's durability: `none` stores nothing, `snapshot`
+/// writes a fenced snapshot before returning, and `journal` records the call as an effect
+/// and writes the snapshot when the turn commits. A minority-branch turn writes its branch
+/// snapshot before returning, and a replayed turn returns its recorded result.
 ///
 /// stability: internal
 #[bif(module = "__dreamvm_host", name = "__bif_persist__", arity = 1)]
@@ -4620,7 +4590,8 @@ fn record_live_effect_bytes(
     bytes: Vec<u8>,
     mark_snapshot: bool,
 ) -> Result<(), GrainError> {
-    let use_cursor = {
+    // The bytes still to journal through the cursor, once the cell lock is released.
+    let cursor_bytes = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let nested = cell.effect_depth > 0;
         let Some(top) = cell.turn_stack.last_mut() else {
@@ -4637,17 +4608,17 @@ fn record_live_effect_bytes(
             return Ok(());
         }
         match &mut top.journal_mode {
-            BeamTurnJournalMode::None => false,
-            BeamTurnJournalMode::Cursor => true,
+            BeamTurnJournalMode::None => None,
+            BeamTurnJournalMode::Cursor => Some(bytes),
             BeamTurnJournalMode::ConcurrentLive { effects, .. }
             | BeamTurnJournalMode::MinorityBranch { effects, .. } => {
-                effects.push(bytes.clone());
-                false
+                effects.push(bytes);
+                None
             }
         }
     };
 
-    if use_cursor {
+    if let Some(bytes) = cursor_bytes {
         let mut cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = cursor.run_or_replay_effect(
             &actor.key,
@@ -5015,7 +4986,7 @@ fn impl_bif_cancel_reminder<'call>(
     let Some(actor) = host.beam.actor_for_pid(env.self_pid) else {
         return env.ret_atom_str("bad_context");
     };
-    let Some(id_u128) = parse_u128_from_bif(env, &nodes, id_raw) else {
+    let Some(id_u128) = parse_u128_from_bif(env, id_raw) else {
         return BifRet::err(BifErr::BadArg);
     };
 
@@ -9194,7 +9165,7 @@ fn finish_beam_passivation_io(
     let (pre_envs, expires_at_ms, done_resp) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pre: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
-            .map(|k| convert_beam_env_to_grain_env(host, atoms, dir, nodes, k))
+            .map(|k| convert_beam_env_to_grain_env(host, k))
             .collect();
         // This activation stops either way: it becomes a stub, so a call that reaches it
         // from here on goes to the next activation, and the mail buffered during the freeze
@@ -9392,7 +9363,7 @@ fn impl_actor_complete_handoff_freeze<'call>(
             .last_turn_seq(),
         // Mail that reaches this activation from here on waits in its buffer until the
         // handoff ends, and then goes wherever the grain runs.
-        drained_envelopes: take_handoff_mail(&host, &atoms, &dir, &nodes, &actor, drained_ids),
+        drained_envelopes: take_handoff_mail(&host, &actor, drained_ids),
     };
     // Work drained from the actor goes with the frozen state, or fails when the migration
     // is no longer there to take it.
@@ -9411,15 +9382,12 @@ fn impl_actor_complete_handoff_freeze<'call>(
 #[cfg(all(feature = "cluster", feature = "tokio"))]
 fn take_handoff_mail(
     host: &GrainHost,
-    atoms: &AtomTable,
-    dir: &PidSlotDirectory,
-    nodes: &NodeIdentityTable,
     actor: &BeamGrainActor,
     drained_ids: Vec<u64>,
 ) -> Vec<GrainEnvelope> {
     let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
     let mut mail: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
-        .map(|k| convert_beam_env_to_grain_env(host, atoms, dir, nodes, k))
+        .map(|k| convert_beam_env_to_grain_env(host, k))
         .collect();
     mail.extend(cell.forwarding.drain_stub_queue());
     mail
@@ -9657,7 +9625,7 @@ kill() ->
         }
 
         // The call resolved the activation before its process exited.
-        let (reply, slot) = ReplyResponder::new_sync_pub();
+        let (reply, slot) = ReplyResponder::new_sync();
         host.enqueue_envelope_to_beam_actor(
             &actor,
             GrainEnvelope::Call {

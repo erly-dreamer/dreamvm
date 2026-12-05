@@ -47,7 +47,7 @@ pub use dreamvm_core_actor::grain::{
     JournalTurnKind, LoadedGrainRecord, MemFaultInjector, PartitionPolicy, PassivationOutcome,
     QuorumLease, ReconcileRefusal, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord,
     ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind,
-    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, StoreId, build_snapshot_record,
+    SnapshotRecord, StaleEpoch, StorageError, StoreId, build_snapshot_record,
     filter_should_journal, reminder_occurrence_id, wake_with_schema_upcast,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
@@ -340,7 +340,7 @@ pub(crate) const fn is_fence_error(err: &GrainError) -> bool {
 }
 
 /// The outcome held by an [`effect_record`].
-fn effect_outcome(record: Vec<u8>) -> Result<Vec<u8>, GrainError> {
+fn effect_outcome(record: &[u8]) -> Result<&[u8], GrainError> {
     match record.split_first() {
         Some((&FAILED_EFFECT_TAG, error)) => {
             Err(effect_error::decode(error).unwrap_or_else(|| {
@@ -799,7 +799,10 @@ pub struct GrainHostInfo {
     pub registered_types: usize,
     /// Number of currently active single-activation grain instances in RAM.
     pub active_grains: usize,
-    /// Active passivation/handoff forwarding stubs still within their drain window.
+    /// Active passivation/handoff forwarding stubs still within their drain window, plus,
+    /// on a clustered host, this node's cached records of grains that moved to another
+    /// node. A record whose grain has a newer residence may stay counted until a lookup
+    /// finds it out of date and removes it.
     pub forwarder_stubs: usize,
     /// Single-activation grains started on this node since VM boot, including grains
     /// moved here. An async Rust or BEAM activation counts when it launches, before its
@@ -868,51 +871,74 @@ pub(crate) fn mint_128_token(seed_a: u64, seed_b: u64, seq: u64) -> u128 {
 }
 
 type SyncReplySlot = Arc<(Mutex<Option<Result<Vec<u8>, GrainError>>>, Condvar)>;
-#[cfg(feature = "tokio")]
-type AsyncReplyTx = Mutex<Option<tokio::sync::oneshot::Sender<Result<Vec<u8>, GrainError>>>>;
-type ReplyCallback = Mutex<Option<Box<dyn FnOnce(Result<Vec<u8>, GrainError>) + Send>>>;
-#[cfg(feature = "tokio")]
-type AsyncWorkerEntry = (StatelessWorkerPool, Vec<AsyncGrainHandle>);
 
-struct ReplyResponderInner {
-    answered: AtomicBool,
-    sync_slot: Option<SyncReplySlot>,
+/// A stateless grain type's local workers for one key, served in turn.
+pub(crate) struct WorkerPool<W> {
+    pub(crate) workers: Vec<W>,
+    next: usize,
+}
+
+impl<W> Default for WorkerPool<W> {
+    fn default() -> Self {
+        Self {
+            workers: Vec::new(),
+            next: 0,
+        }
+    }
+}
+
+impl<W: Clone> WorkerPool<W> {
+    /// The worker whose turn it is. The caller grows the pool to its cap first, so it is
+    /// never empty here.
+    pub(crate) fn take_turn(&mut self) -> W {
+        let worker = self.workers[self.next % self.workers.len()].clone();
+        self.next = self.next.wrapping_add(1);
+        worker
+    }
+}
+
+/// Where a grain reply goes: the one destination a [`ReplyResponder`] was built for.
+enum ReplyRoute {
+    Sync(SyncReplySlot),
     #[cfg(feature = "tokio")]
-    async_tx: Option<AsyncReplyTx>,
-    callback: Option<ReplyCallback>,
+    Async(tokio::sync::oneshot::Sender<Result<Vec<u8>, GrainError>>),
+    Callback(Box<dyn FnOnce(Result<Vec<u8>, GrainError>) + Send>),
+}
+
+impl ReplyRoute {
+    fn deliver(self, res: Result<Vec<u8>, GrainError>) {
+        match self {
+            Self::Sync(pair) => {
+                let (lock, cvar) = &*pair;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+                cvar.notify_all();
+            }
+            #[cfg(feature = "tokio")]
+            Self::Async(tx) => {
+                let _ = tx.send(res);
+            }
+            Self::Callback(cb) => cb(res),
+        }
+    }
+}
+
+/// The route of an unanswered reply. Settling takes it out, so a reply is delivered once,
+/// and the delivery runs after the slot lock is released.
+struct ReplyResponderInner {
+    route: Mutex<Option<ReplyRoute>>,
 }
 
 impl Drop for ReplyResponderInner {
     fn drop(&mut self) {
-        if !self.answered.swap(true, Ordering::AcqRel) {
+        if let Some(route) = self
+            .route
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             // Dropped unanswered: the activation holding it stopped, so the caller resolves
             // the grain again. This is not a fence of the caller's own activation.
-            let fallback = Err(GrainError::GrainNotFound);
-            if let Some(pair) = &self.sync_slot {
-                let (lock, cvar) = &**pair;
-                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.is_none() {
-                    *guard = Some(fallback.clone());
-                    cvar.notify_all();
-                }
-            }
-            #[cfg(feature = "tokio")]
-            if let Some(tx_cell) = &self.async_tx
-                && let Some(tx) = tx_cell
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-            {
-                let _ = tx.send(fallback.clone());
-            }
-            if let Some(cb_cell) = &self.callback
-                && let Some(cb) = cb_cell
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-            {
-                cb(fallback);
-            }
+            route.deliver(Err(GrainError::GrainNotFound));
         }
     }
 }
@@ -929,39 +955,32 @@ impl fmt::Debug for ReplyResponder {
 }
 
 impl ReplyResponder {
-    fn new_sync() -> (Self, SyncReplySlot) {
-        let pair = Arc::new((Mutex::new(None), Condvar::new()));
-        (
-            Self {
-                inner: Arc::new(ReplyResponderInner {
-                    answered: AtomicBool::new(false),
-                    sync_slot: Some(Arc::clone(&pair)),
-                    #[cfg(feature = "tokio")]
-                    async_tx: None,
-                    callback: None,
-                }),
-            },
-            pair,
-        )
+    fn with_route(route: Option<ReplyRoute>) -> Self {
+        Self {
+            inner: Arc::new(ReplyResponderInner {
+                route: Mutex::new(route),
+            }),
+        }
     }
 
-    #[cfg(feature = "beam-core")]
-    pub(crate) fn new_sync_pub() -> (Self, SyncReplySlot) {
-        Self::new_sync()
+    pub(crate) fn new_sync() -> (Self, SyncReplySlot) {
+        let pair = Arc::new((Mutex::new(None), Condvar::new()));
+        (
+            Self::with_route(Some(ReplyRoute::Sync(Arc::clone(&pair)))),
+            pair,
+        )
     }
 
     pub(crate) fn from_callback(
         cb: impl FnOnce(Result<Vec<u8>, GrainError>) + Send + 'static,
     ) -> Self {
-        Self {
-            inner: Arc::new(ReplyResponderInner {
-                answered: AtomicBool::new(false),
-                sync_slot: None,
-                #[cfg(feature = "tokio")]
-                async_tx: None,
-                callback: Some(Mutex::new(Some(Box::new(cb)))),
-            }),
-        }
+        Self::with_route(Some(ReplyRoute::Callback(Box::new(cb))))
+    }
+
+    /// A responder whose reply nobody awaits; resolving it discards the result.
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn detached() -> Self {
+        Self::with_route(None)
     }
 
     #[cfg(feature = "tokio")]
@@ -970,54 +989,18 @@ impl ReplyResponder {
         tokio::sync::oneshot::Receiver<Result<Vec<u8>, GrainError>>,
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (
-            Self {
-                inner: Arc::new(ReplyResponderInner {
-                    answered: AtomicBool::new(false),
-                    sync_slot: None,
-                    async_tx: Some(Mutex::new(Some(tx))),
-                    callback: None,
-                }),
-            },
-            rx,
-        )
-    }
-
-    #[cfg(all(feature = "beam-core", feature = "tokio"))]
-    #[allow(dead_code)]
-    pub(crate) fn new_async_pub() -> (
-        Self,
-        tokio::sync::oneshot::Receiver<Result<Vec<u8>, GrainError>>,
-    ) {
-        Self::new_async()
+        (Self::with_route(Some(ReplyRoute::Async(tx))), rx)
     }
 
     pub(crate) fn resolve(&self, res: Result<Vec<u8>, GrainError>) {
-        if self.inner.answered.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if let Some(pair) = &self.inner.sync_slot {
-            let (lock, cvar) = &**pair;
-            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = Some(res.clone());
-            cvar.notify_all();
-        }
-        #[cfg(feature = "tokio")]
-        if let Some(tx_cell) = &self.inner.async_tx
-            && let Some(tx) = tx_cell
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        {
-            let _ = tx.send(res.clone());
-        }
-        if let Some(cb_cell) = &self.inner.callback
-            && let Some(cb) = cb_cell
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
-        {
-            cb(res);
+        let route = self
+            .inner
+            .route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(route) = route {
+            route.deliver(res);
         }
     }
 }
@@ -1082,6 +1065,22 @@ fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, G
         guard = next_guard;
     }
     guard.take().unwrap_or(Err(GrainError::GrainNotFound))
+}
+
+/// [`wait_sync_reply`] from a thread that may be a Tokio worker: on a multithread runtime
+/// the worker hands its other tasks to the rest of the pool while it blocks.
+fn wait_sync_reply_blocking(
+    slot: &SyncReplySlot,
+    timeout: Duration,
+) -> Result<Vec<u8>, GrainError> {
+    #[cfg(feature = "tokio")]
+    if tokio::runtime::Handle::try_current()
+        .ok()
+        .is_some_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        return tokio::task::block_in_place(|| wait_sync_reply(slot, timeout));
+    }
+    wait_sync_reply(slot, timeout)
 }
 
 /// A frozen activation's state and mailbox, and the channel that thaws it: sending it a
@@ -1485,13 +1484,17 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
             .unwrap_or_else(PoisonError::into_inner);
         if matches!(mode, LocalTurnMode::MinorityBranch(_)) {
             let outcome = run();
+            let value = match &outcome {
+                Ok(bytes) => decode_grain_bytes(bytes),
+                Err(err) => Err(err.clone()),
+            };
             if self.options.durability == DurabilityMode::Journal {
                 self.branch_effects
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(effect_record(outcome.clone()));
+                    .push(effect_record(outcome));
             }
-            return decode_grain_bytes(&outcome?);
+            return value;
         }
         let recorded = self
             .cursor
@@ -1505,7 +1508,7 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
                 || Ok(effect_record(run())),
             )
             .inspect_err(|e| self.note_local_error(e))?;
-        decode_grain_bytes(&effect_outcome(recorded)?)
+        decode_grain_bytes(effect_outcome(&recorded)?)
     }
 
     /// Note an error from one of this activation's own main-copy writes: a fence error
@@ -2224,7 +2227,11 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
                 ))
             },
         );
-        Some(recorded.and_then(effect_outcome))
+        // A recorded error becomes that error; any other record is the reply itself.
+        Some(recorded.and_then(|record| {
+            effect_outcome(&record)?;
+            Ok(record)
+        }))
     }
 
     /// Read current epoch milliseconds, journaled as an `EffectCompletion` in `Journal` mode
@@ -2253,48 +2260,45 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         F: FnOnce() -> Result<T, GrainError>,
     {
         let run = || op_fn().and_then(|val| encode_grain_bytes(&val));
-        let recorded: Result<Vec<u8>, GrainError> = match &self.journal {
-            TurnJournalMode::Cursor(cursor) => cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .run_or_replay_effect(
-                    &self.key,
-                    self.epoch,
-                    self.options.durability,
-                    self.store.as_ref(),
-                    || Ok(effect_record(run())),
-                ),
-            TurnJournalMode::ConcurrentLive { effects, .. }
-                if self.options.durability == DurabilityMode::Journal =>
-            {
-                // The turn's effects are journaled when it commits; an empty append checks
-                // the fence before the effect runs.
+        let journaled = self.options.durability == DurabilityMode::Journal;
+        // The record, and the turn buffer it joins once its value is decoded.
+        let (recorded, buffer) = match &self.journal {
+            TurnJournalMode::Cursor(cursor) => (
+                cursor
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .run_or_replay_effect(
+                        &self.key,
+                        self.epoch,
+                        self.options.durability,
+                        self.store.as_ref(),
+                        || Ok(effect_record(run())),
+                    ),
+                None,
+            ),
+            // The turn's effects are journaled when it commits; an empty append checks the
+            // fence before the effect runs.
+            TurnJournalMode::ConcurrentLive { effects, .. } if journaled => (
                 self.store
                     .append_journal(&self.key, self.epoch.as_u64(), &[])
                     .map_err(GrainError::from)
-                    .map(|()| {
-                        let record = effect_record(run());
-                        effects
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(record.clone());
-                        record
-                    })
-            }
-            TurnJournalMode::ConcurrentLive { .. } => Ok(effect_record(run())),
+                    .map(|()| effect_record(run())),
+                Some(effects),
+            ),
+            TurnJournalMode::ConcurrentLive { .. } => (Ok(effect_record(run())), None),
             TurnJournalMode::MinorityBranch { effects, .. } => {
-                let record = effect_record(run());
-                if self.options.durability == DurabilityMode::Journal {
-                    effects
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(record.clone());
-                }
-                Ok(record)
+                (Ok(effect_record(run())), journaled.then_some(effects))
             }
         };
         let recorded = recorded.inspect_err(|e| self.note_local_error(e))?;
-        decode_grain_bytes(&effect_outcome(recorded)?)
+        let value = effect_outcome(&recorded).and_then(decode_grain_bytes);
+        if let Some(effects) = buffer {
+            effects
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(recorded);
+        }
+        value
     }
 
     /// Call another grain, propagating [`Self::chain_id`] for deadlock-free `CallChain`
@@ -6782,8 +6786,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         let mut ring = dedup_ring.lock().unwrap_or_else(PoisonError::into_inner);
                         inf.complete(&mut ring, req_id, &arc_outcome)
                     };
-                    for w in waiters {
-                        w.resolve(done_turn.outcome.clone());
+                    if let Some((last, rest)) = waiters.split_last() {
+                        for w in rest {
+                            w.resolve(done_turn.outcome.clone());
+                        }
+                        last.resolve(done_turn.outcome);
                     }
                 } else if let Some(reply) = done_turn.primary_reply {
                     reply.resolve(done_turn.outcome);
@@ -7747,11 +7754,11 @@ pub struct GrainHost {
     /// kinds never both claim one name.
     registering: Mutex<()>,
     sync_types: RwLock<HashMap<Atom, Arc<dyn SyncTypeFactory>>>,
-    sync_worker_pools: Mutex<HashMap<GrainKey, Vec<Arc<dyn SyncInstanceDriver>>>>,
+    sync_worker_pools: Mutex<HashMap<GrainKey, WorkerPool<Arc<dyn SyncInstanceDriver>>>>,
     #[cfg(feature = "tokio")]
     async_types: RwLock<HashMap<Atom, Arc<dyn AsyncTypeFactory>>>,
     #[cfg(feature = "tokio")]
-    async_worker_pools: Mutex<HashMap<GrainKey, AsyncWorkerEntry>>,
+    async_worker_pools: Mutex<HashMap<GrainKey, WorkerPool<AsyncGrainHandle>>>,
     #[cfg(feature = "beam-core")]
     pub(crate) beam: crate::grain_beam::BeamGrainState,
     seq_counter: AtomicU64,
@@ -7961,13 +7968,13 @@ impl GrainHost {
                     guards.push(Arc::clone(&h.finished));
                 }
             }
-            for (_, handles) in self
+            for pool in self
                 .async_worker_pools
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .values()
             {
-                for handle in handles {
+                for handle in &pool.workers {
                     guards.push(Arc::clone(&handle.finished));
                 }
             }
@@ -8030,14 +8037,14 @@ impl GrainHost {
 
         #[cfg(feature = "tokio")]
         {
-            let remaining_workers: Vec<(GrainKey, AsyncWorkerEntry)> = self
+            let remaining_workers: Vec<(GrainKey, WorkerPool<AsyncGrainHandle>)> = self
                 .async_worker_pools
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .drain()
                 .collect();
-            for (_, (_, handles)) in remaining_workers {
-                for handle in handles {
+            for (_, pool) in remaining_workers {
+                for handle in pool.workers {
                     async_finish_guards.push(Arc::clone(&handle.finished));
                     let _ = handle.tx.send(GrainEnvelope::EvictWithoutPassivate {
                         reason: GrainError::GrainNotFound,
@@ -8436,8 +8443,9 @@ impl GrainHost {
         self.slots.active_count_for_type(grain_type)
     }
 
-    /// Snapshot top `limit` currently active grains sorted by
-    /// `(turns, mailbox_len, memory_bytes, reductions)`, each descending.
+    /// Snapshot top `limit` currently active single-activation grains sorted by
+    /// `(turns, mailbox_len, memory_bytes, reductions)`, each descending. Stateless worker
+    /// pools are not listed.
     #[must_use]
     pub fn top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot> {
         let mut out = Vec::new();
@@ -8545,9 +8553,10 @@ impl GrainHost {
     /// # Errors
     ///
     /// Returns [`GrainError::MissingMergeHandler`] if `PartitionPolicy::Availability` is
-    /// configured without [`SyncGrainSpec::MERGE`], or [`GrainError::InvalidKey`] if
+    /// configured without [`SyncGrainSpec::MERGE`], [`GrainError::InvalidKey`] if
     /// `G::GRAIN_TYPE` is not a valid atom or already names a grain type of another kind
-    /// (synchronous Rust, async Rust, or Erlang/Elixir).
+    /// (synchronous Rust, async Rust, or Erlang/Elixir), or the error `store` returns while
+    /// listing the type's stored reminders.
     pub fn register_sync_grain<G: SyncGrainSpec>(
         self: &Arc<Self>,
         store: Arc<dyn GrainStorageAdapter>,
@@ -8603,9 +8612,10 @@ impl GrainHost {
     /// # Errors
     ///
     /// Returns [`GrainError::MissingMergeHandler`] if `PartitionPolicy::Availability` is
-    /// configured without [`GrainSpec::MERGE`], or [`GrainError::InvalidKey`] if
+    /// configured without [`GrainSpec::MERGE`], [`GrainError::InvalidKey`] if
     /// `G::GRAIN_TYPE` is not a valid atom or already names a grain type of another kind
-    /// (synchronous Rust, async Rust, or Erlang/Elixir).
+    /// (synchronous Rust, async Rust, or Erlang/Elixir), or the error `store` returns while
+    /// listing the type's stored reminders.
     #[cfg(feature = "tokio")]
     pub fn register_grain<G: GrainSpec>(
         self: &Arc<Self>,
@@ -9269,6 +9279,8 @@ impl GrainHost {
             .reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // A stored reminder does not record the activation that set it, so it is scheduled
+        // under the first activation epoch: a live activation scheduling it again replaces it.
         for (key, rem) in filtered {
             sched.schedule_local(key, GrainEpoch(1), rem);
         }
@@ -9568,9 +9580,9 @@ impl GrainHost {
             if self.is_stopped() {
                 return Err(GrainError::GrainNotFound);
             }
-            let list = pools.entry(key.clone()).or_default();
-            if list.len() < cap {
-                let idx = list.len() as u64 + 1;
+            let pool = pools.entry(key.clone()).or_default();
+            if pool.workers.len() < cap {
+                let idx = pool.workers.len() as u64 + 1;
                 let driver = factory.spawn_sync_instance(
                     Arc::clone(self),
                     key.clone(),
@@ -9578,11 +9590,10 @@ impl GrainHost {
                     None,
                     None,
                 )?;
-                list.push(Arc::clone(&driver));
+                pool.workers.push(Arc::clone(&driver));
                 return Ok(driver);
             }
-            let rr = (self.bump_seq() as usize) % list.len();
-            return Ok(Arc::clone(&list[rr]));
+            return Ok(pool.take_turn());
         }
 
         let claim = loop {
@@ -9789,7 +9800,7 @@ impl GrainHost {
         factory: &Arc<dyn AsyncTypeFactory>,
         max_local_workers: u32,
     ) -> Result<AsyncGrainHandle, GrainError> {
-        let cap = max_local_workers.max(1);
+        let cap = max_local_workers.max(1) as usize;
         let mut pools = self
             .async_worker_pools
             .lock()
@@ -9797,25 +9808,20 @@ impl GrainHost {
         if self.stopped.load(Ordering::Acquire) {
             return Err(GrainError::GrainNotFound);
         }
-        let (pool, handles) = pools
-            .entry(key.clone())
-            .or_insert_with(|| (StatelessWorkerPool::new(cap), Vec::new()));
-        let host_clone = Arc::clone(self);
-        let key_clone = key.clone();
-        let chosen_word = pool.select_or_spawn(cap, |idx| {
-            let h = factory.spawn_async_actor(
-                Arc::clone(&host_clone),
-                key_clone.clone(),
-                GrainEpoch((idx as u64) + 1),
+        let pool = pools.entry(key.clone()).or_default();
+        if pool.workers.len() < cap {
+            let handle = factory.spawn_async_actor(
+                Arc::clone(self),
+                key.clone(),
+                GrainEpoch(pool.workers.len() as u64 + 1),
                 None,
                 None,
                 None,
             );
-            handles.push(h);
-            RawWord::small(idx as i64)
-        });
-        let chosen_idx = chosen_word.as_small().unwrap_or(0).max(0) as usize;
-        Ok(handles[chosen_idx % handles.len()].clone())
+            pool.workers.push(handle.clone());
+            return Ok(handle);
+        }
+        Ok(pool.take_turn())
     }
 
     /// Complete a claimed async grain activation asynchronously, offloading blocking storage
@@ -10878,12 +10884,7 @@ impl GrainHost {
                 reply,
             };
             if handle.tx.send(env).is_ok() {
-                if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
-                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                }) {
-                    return tokio::task::block_in_place(|| wait_sync_reply(&slot, rem));
-                }
-                return wait_sync_reply(&slot, rem);
+                return wait_sync_reply_blocking(&slot, rem);
             }
             // An activation that failed to wake closed its mailbox: report why.
             if let Some(err) = handle.wake_error() {
@@ -10929,8 +10930,11 @@ impl GrainHost {
         }
     }
 
-    /// Advance the durable reminder wheel to `now_epoch_ms` and dispatch any due reminders
-    /// (transparently waking passivated target grains!).
+    /// Advance the durable reminder wheel to `now_epoch_ms` and dispatch any due reminders,
+    /// waking passivated target grains.
+    ///
+    /// Returns how many due reminders this node owns and attempted to dispatch. A dispatch
+    /// that fails to reach its grain still counts; its reminder is retried on a later tick.
     pub fn tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize {
         let (due_list, acknowledgements) = self
             .reminders
@@ -11337,13 +11341,6 @@ impl GrainHost {
                         done: Some(done),
                     })
                     .map_err(|_| GrainError::GrainNotFound)?;
-                if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
-                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                }) {
-                    let _ = tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))?;
-                } else {
-                    let _ = wait_sync_reply(&slot, timeout)?;
-                }
             }
             #[cfg(feature = "beam-core")]
             ResidentHandle::Beam(actor) => {
@@ -11355,14 +11352,6 @@ impl GrainHost {
                         done: Some(done),
                     },
                 );
-                #[cfg(feature = "tokio")]
-                if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
-                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                }) {
-                    let _ = tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))?;
-                    return Ok(());
-                }
-                let _ = wait_sync_reply(&slot, timeout)?;
             }
             ResidentHandle::Sync { driver, .. } => {
                 driver.handle_envelope(GrainEnvelope::PassivateIfIdle {
@@ -11370,10 +11359,9 @@ impl GrainHost {
                     now_mono_ms: current_monotonic_ms(),
                     done: Some(done),
                 });
-                let _ = wait_sync_reply(&slot, timeout)?;
             }
         }
-        Ok(())
+        wait_sync_reply_blocking(&slot, timeout).map(drop)
     }
 
     /// Abruptly drop an in-memory resident grain **without** calling `on_passivate` or writing
@@ -11454,13 +11442,7 @@ impl GrainHost {
                     fenced(true);
                     return Ok(());
                 }
-                let stopped = if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
-                    h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                }) {
-                    tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))
-                } else {
-                    wait_sync_reply(&slot, timeout)
-                };
+                let stopped = wait_sync_reply_blocking(&slot, timeout);
                 fenced(stopped.is_ok());
                 stopped.map(drop)
             }
@@ -14097,6 +14079,9 @@ impl GrainHost {
     /// for the move within five seconds, or that the target refuses, reactivates from
     /// storage on its next call, so a BEAM grain without durability loses its state.
     ///
+    /// Each transfer frame waits up to five seconds for the target's reply; the move as a whole
+    /// has no overall deadline, so a large state takes as long as its frames do.
+    ///
     /// The move runs on the VM's runtime to its outcome even if this future is dropped or the
     /// runtime polling it shuts down, so a grain is never left frozen with no one to finish
     /// its handoff.
@@ -14253,15 +14238,17 @@ impl GrainHost {
                 GrainError::HandoffFailed("cluster routing is not enabled on GrainHost".into())
             })?;
 
-        let ring = cs.coord.current_ring();
-        let target_member = ring
+        if !cs
+            .coord
+            .current_ring()
             .members()
             .iter()
-            .find(|m| &m.node == target_node)
-            .cloned()
-            .ok_or_else(|| {
-                GrainError::HandoffFailed(format!("target node {target_node} is not in live ring"))
-            })?;
+            .any(|m| &m.node == target_node)
+        {
+            return Err(GrainError::HandoffFailed(format!(
+                "target node {target_node} is not in live ring"
+            )));
+        }
         // Before the source freezes: a refused move leaves the grain running here.
         self.check_shared_store_for_move(key)?;
 
@@ -14277,7 +14264,7 @@ impl GrainHost {
                 return Err(branch_handoff_refused());
             }
             return self
-                .migrate_beam_grain_to(&cs, key, &beam_actor, target_node, &target_member)
+                .migrate_beam_grain_to(&cs, key, &beam_actor, target_node)
                 .await;
         }
 
@@ -14361,12 +14348,7 @@ impl GrainHost {
             let total_state_bytes = u32::try_from(bundle_bytes.len()).map_err(|_| {
                 GrainError::HandoffFailed("teleport state exceeds u32::MAX bytes".into())
             })?;
-            let state_chunks: Vec<&[u8]> = if bundle_bytes.is_empty() {
-                Vec::new()
-            } else {
-                bundle_bytes.chunks(chunk_cap).collect()
-            };
-            let total_chunks = u32::try_from(state_chunks.len())
+            let total_chunks = u32::try_from(bundle_bytes.len().div_ceil(chunk_cap))
                 .map_err(|_| GrainError::HandoffFailed("chunk count exceeds u32::MAX".into()))?;
             let handoff_id = self.bump_seq();
 
@@ -14395,7 +14377,7 @@ impl GrainHost {
                 return Err(e);
             }
 
-            for (idx, slice) in state_chunks.into_iter().enumerate() {
+            for (idx, slice) in bundle_bytes.chunks(chunk_cap).enumerate() {
                 let chunk_frame = HandoffFrame::StateChunk {
                     handoff_id,
                     chunk_idx: idx as u32,
@@ -14415,10 +14397,9 @@ impl GrainHost {
                 }
             }
 
-            // 2. Drain all envelopes captured in `rx` during `on_passivate` & chunk streaming
-            //    into `ForwardingBuffer` and stream them as `ForwardedEnvelope`s!
-            let mut forwarder: ForwardingBuffer<Vec<u8>> = ForwardingBuffer::new();
-            forwarder.begin_freeze();
+            // 2. Encode the envelopes captured in `rx` during `on_passivate` and chunk
+            //    streaming, in arrival order, and stream them as `ForwardedEnvelope`s.
+            let mut pre_handoff: Vec<Vec<u8>> = Vec::new();
             let origin_node_str = cs.coord.local_member().node.as_str().to_owned();
             while let Ok(env) = rx.try_recv() {
                 match env {
@@ -14442,7 +14423,7 @@ impl GrainHost {
                             payload: Bytes::from(payload),
                         }
                         .encode_bytes()?;
-                        let _ = forwarder.route_incoming(encoded);
+                        pre_handoff.push(encoded);
                     }
                     GrainEnvelope::Cast { chain_id, payload } => {
                         let encoded = ForwardedGrainEnv::Cast {
@@ -14450,7 +14431,7 @@ impl GrainHost {
                             payload: Bytes::from(payload),
                         }
                         .encode_bytes()?;
-                        let _ = forwarder.route_incoming(encoded);
+                        pre_handoff.push(encoded);
                     }
                     GrainEnvelope::PassivateIfIdle { done, .. } => {
                         if let Some(d) = done {
@@ -14471,12 +14452,6 @@ impl GrainHost {
                 }
             }
 
-            let pre_handoff = forwarder.finish_live_handoff_snapshot(
-                key.clone(),
-                target_member.node_slot,
-                RawWord::pid(1, 0),
-                new_epoch,
-            );
             forwarded_prefix.clone_from(&pre_handoff);
             for (seq, env_bytes) in pre_handoff.iter().enumerate() {
                 let fwd_frame = HandoffFrame::ForwardedEnvelope {
@@ -14652,7 +14627,6 @@ impl GrainHost {
         key: &GrainKey,
         beam_actor: &Arc<crate::grain_beam::BeamGrainActor>,
         target_node: &NodeName,
-        target_member: &RingMember,
     ) -> Result<ClusterGrainResidence, GrainError> {
         // Preflight the target BEFORE freezing the BEAM actor or bumping storage epoch!
         self.preflight_handoff(cs, target_node, key, beam_actor.epoch)
@@ -14727,12 +14701,7 @@ impl GrainHost {
             let total_state_bytes = u32::try_from(bundle_bytes.len()).map_err(|_| {
                 GrainError::HandoffFailed("BEAM teleport state exceeds u32::MAX bytes".into())
             })?;
-            let state_chunks: Vec<&[u8]> = if bundle_bytes.is_empty() {
-                Vec::new()
-            } else {
-                bundle_bytes.chunks(chunk_cap).collect()
-            };
-            let total_chunks = u32::try_from(state_chunks.len())
+            let total_chunks = u32::try_from(bundle_bytes.len().div_ceil(chunk_cap))
                 .map_err(|_| GrainError::HandoffFailed("chunk count exceeds u32::MAX".into()))?;
             let handoff_id = self.bump_seq();
 
@@ -14760,7 +14729,7 @@ impl GrainHost {
                 return Err(e);
             }
 
-            for (idx, slice) in state_chunks.into_iter().enumerate() {
+            for (idx, slice) in bundle_bytes.chunks(chunk_cap).enumerate() {
                 let chunk_frame = HandoffFrame::StateChunk {
                     handoff_id,
                     chunk_idx: idx as u32,
@@ -14780,8 +14749,7 @@ impl GrainHost {
                 }
             }
 
-            let mut forwarder: ForwardingBuffer<Vec<u8>> = ForwardingBuffer::new();
-            forwarder.begin_freeze();
+            let mut pre_handoff: Vec<Vec<u8>> = Vec::new();
             let origin_node_str = cs.coord.local_member().node.as_str().to_owned();
             for env in frozen.drained_envelopes {
                 match env {
@@ -14805,7 +14773,7 @@ impl GrainHost {
                             payload: Bytes::from(payload),
                         }
                         .encode_bytes()?;
-                        let _ = forwarder.route_incoming(encoded);
+                        pre_handoff.push(encoded);
                     }
                     GrainEnvelope::Cast { chain_id, payload } => {
                         let encoded = ForwardedGrainEnv::Cast {
@@ -14813,7 +14781,7 @@ impl GrainHost {
                             payload: Bytes::from(payload),
                         }
                         .encode_bytes()?;
-                        let _ = forwarder.route_incoming(encoded);
+                        pre_handoff.push(encoded);
                     }
                     GrainEnvelope::PassivateIfIdle { done, .. } => {
                         if let Some(d) = done {
@@ -14834,7 +14802,7 @@ impl GrainHost {
                             activate,
                         }
                         .encode_bytes()?;
-                        let _ = forwarder.route_incoming(encoded);
+                        pre_handoff.push(encoded);
                     }
                     other => {
                         abort_envelope(
@@ -14847,17 +14815,12 @@ impl GrainHost {
                 }
             }
 
-            let pre_handoff = forwarder.finish_live_handoff_snapshot(
-                key.clone(),
-                target_member.node_slot,
-                RawWord::pid(1, 0),
-                new_epoch,
-            );
-            for (seq, env_bytes) in pre_handoff.iter().enumerate() {
+            let forwarded_count = pre_handoff.len() as u64;
+            for (seq, envelope_bytes) in pre_handoff.into_iter().enumerate() {
                 let fwd_frame = HandoffFrame::ForwardedEnvelope {
                     handoff_id,
                     seq: seq as u64,
-                    envelope_bytes: env_bytes.clone(),
+                    envelope_bytes,
                 };
                 let fwd_wire = GrainWireMessage::Handoff(fwd_frame).encode_etf()?;
                 if let ClusterGrainRpcResp::Err(e) = self
@@ -14877,7 +14840,7 @@ impl GrainHost {
                 handoff_id,
                 key: key.clone(),
                 new_epoch,
-                forwarded_count: pre_handoff.len() as u64,
+                forwarded_count,
             };
             let flush_wire = GrainWireMessage::Handoff(flush_frame).encode_etf()?;
             let flush_resp = self
@@ -16282,10 +16245,13 @@ mod effect_record_tests {
         ];
         errors.extend(storage.into_iter().map(GrainError::Storage));
         for err in errors {
-            assert_eq!(effect_outcome(effect_record(Err(err.clone()))), Err(err));
+            assert_eq!(effect_outcome(&effect_record(Err(err.clone()))), Err(err));
         }
         let value = encode_grain_bytes(&0_u8).expect("encode");
-        assert_eq!(effect_outcome(effect_record(Ok(value.clone()))), Ok(value));
+        assert_eq!(
+            effect_outcome(&effect_record(Ok(value.clone()))),
+            Ok(value.as_slice())
+        );
     }
 
     #[test]
@@ -16293,7 +16259,7 @@ mod effect_record_tests {
         let mut record = effect_record(Err(GrainError::HandoffFailed("boom".into())));
         record.pop();
         assert!(matches!(
-            effect_outcome(record),
+            effect_outcome(&record),
             Err(GrainError::CorruptSnapshot(_))
         ));
     }

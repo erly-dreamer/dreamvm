@@ -279,9 +279,12 @@ configurations without Tokio:
 
 ### On `GrainHost`, `GrainHostInfo`, and `HotGrainSnapshot`
 
-- `info(&self) -> GrainHostInfo`: snapshots `registered_types`, `active_grains`,
-  `forwarder_stubs` (active passivation or handoff forwarding stubs within
-  `drain_window`), `total_activations` (single-activation grains started,
+- `info(&self) -> GrainHostInfo`: snapshots `registered_types`,
+  `active_grains` (single-activation grains in memory; stateless workers are not
+  counted), `forwarder_stubs` (passivation or handoff forwarding stubs within
+  `drain_window`, plus, on a clustered host, cached records of grains that moved
+  to another node; an out-of-date record may stay counted until a lookup removes
+  it), `total_activations` (single-activation grains started,
   including grains moved here: an async Rust or BEAM activation counts when it
   launches, even if its state then fails to load, a synchronous Rust activation
   once its state has loaded, and stateless worker launches not at all),
@@ -290,7 +293,8 @@ configurations without Tokio:
   `fast_lane_restores` (wakes restored via fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
-  `limit` active grains sorted by `(turns, mailbox_len, memory_bytes,
+  `limit` active single-activation grains (stateless worker pools are not
+  listed) sorted by `(turns, mailbox_len, memory_bytes,
   reductions)`, each descending. Each
   `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
   `"rust_async"`, or `"rust_sync"`), `epoch: u64`, `mailbox_len: u64`,

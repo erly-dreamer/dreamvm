@@ -67,8 +67,9 @@ defmodule DreamVM.Grain do
   Configures the calling module as a `DreamVM.Grain` virtual actor.
 
   Compile-time options passed to `use DreamVM.Grain, ...` (such as `durability:`,
-  `idle_ttl_ms:`, `reentrancy:`, `partition:`, `schema:`, or `store:`) become the
+  `idle_timeout:`, `reentrancy:`, `partition:`, `schema:`, or `storage_dir:`) become the
   module's defaults returned by `__grain_options__/0` and merged by `register_type/0,1`.
+  The host ignores option keys it does not recognize.
   """
   defmacro __using__(opts) do
     quote bind_quoted: [opts: opts] do
@@ -126,6 +127,9 @@ defmodule DreamVM.Grain do
 
   @doc """
   Sends a synchronous request to `target` (`{grain_type, id}`) with timeout or options.
+
+  The options are `timeout:` (milliseconds or `:infinity`) and `request_id:`, which
+  deduplicates retries of the same request. Other atom keys are ignored.
   """
   @spec call(grain_key(), term(), timeout() | keyword() | map()) :: term()
   def call(target, req, opts) when is_list(opts),
@@ -159,13 +163,15 @@ defmodule DreamVM.Grain do
   def put_state(new_state), do: :dreamvm_grain.put_state(new_state)
 
   @doc """
-  Persists a fenced snapshot of the current actor state.
+  Persists the current actor state according to the grain's durability: `:none` stores
+  nothing, `:snapshot` writes a fenced snapshot before returning, and `:journal` records
+  the call and writes the snapshot when the turn commits.
   """
   @spec persist() :: :ok | {:error, term()}
   def persist, do: :dreamvm_grain.persist()
 
   @doc """
-  Updates the actor state cell to `new_state` and persists a fenced snapshot.
+  Updates the actor state cell to `new_state`, then persists it as `persist/0` does.
   """
   @spec persist(term()) :: :ok | {:error, term()}
   def persist(new_state), do: :dreamvm_grain.persist(new_state)
