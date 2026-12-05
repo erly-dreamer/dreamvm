@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = true
 license.workspace = true
-description = "Checked flat templates and event decoding for Rust LiveViews"
+description = "Checked structural templates and event decoding for Rust LiveViews"
 
 [lib]
 proc-macro = true

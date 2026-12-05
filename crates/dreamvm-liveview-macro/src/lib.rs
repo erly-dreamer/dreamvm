@@ -204,21 +204,13 @@ fn is_void(name: &str) -> bool {
             | "wbr"
     )
 }
+/// Raw-text bodies read literally. Runs after the opening-element grammar has
+/// admitted the element, and that grammar admits only static non-SVG
+/// `textarea` here: script/style and the legacy raw-text elements are
+/// rejected outright, and non-SVG title/noscript/math are outside the
+/// admitted HTML element set.
 fn raw_text(name: &str, svg: bool) -> bool {
-    matches!(name, "script" | "style")
-        || (!svg
-            && matches!(
-                name,
-                "textarea"
-                    | "title"
-                    | "xmp"
-                    | "iframe"
-                    | "noembed"
-                    | "noframes"
-                    | "plaintext"
-                    | "noscript"
-                    | "math"
-            ))
+    !svg && name == "textarea"
 }
 fn parse_slot(
     text: &str,
@@ -775,6 +767,7 @@ fn tokenize_in(text: &str, outer_svg: bool) -> Result<ParsedTemplate<'_>, String
 ///
 /// Also implements the bounded `Field` record protocol, so the same struct can
 /// be used in a stateless component, optional child or keyed row collection.
+/// Generic structs are rejected; declare concrete field types.
 #[proc_macro_derive(Assigns)]
 pub fn assigns(input: TokenStream) -> TokenStream {
     derive_assigns(parse_macro_input!(input as DeriveInput))
@@ -1173,6 +1166,45 @@ mod tests {
         assert_eq!(template.statics[0], "<main><a");
         assert_eq!(template.statics.len(), template.slots.len() + 1);
         assert_eq!(template.slots[0].attribute, "href");
+        // Attribute slots consume their ` name=` region, so adjacent attribute
+        // slots leave empty static segments between them.
+        assert_eq!(
+            template.statics,
+            [
+                "<main><a",
+                "",
+                ">",
+                "</a><button",
+                ">Go</button>",
+                "<svg",
+                "><title>",
+                "</title><g",
+                "><rect",
+                "",
+                "/></g></svg>",
+                "</main>",
+            ]
+        );
+        assert_eq!(
+            template
+                .slots
+                .iter()
+                .map(|slot| slot.field.to_string())
+                .collect::<Vec<_>>(),
+            [
+                "route",
+                "class",
+                "title",
+                "busy",
+                "detail",
+                "bounds",
+                "tip",
+                "position",
+                "x",
+                "radius",
+                "rows",
+            ]
+        );
     }
 
     #[test]
@@ -1402,52 +1434,64 @@ mod tests {
 
     #[test]
     fn derives_reject_ambiguous_or_unsupported_schemas() {
+        let duplicate_tag = derive_event(syn::parse_quote!(
+            enum Event {
+                A,
+                #[live_event(rename = "a")]
+                B,
+            }
+        ))
+        .expect_err("duplicate tag must fail")
+        .to_string();
         assert!(
-            derive_event(syn::parse_quote!(
-                enum Event {
-                    A,
-                    #[live_event(rename = "a")]
-                    B,
-                }
-            ))
-            .is_err()
+            duplicate_tag.contains("unique"),
+            "got {duplicate_tag:?}"
         );
+        let tuple_variant = derive_event(syn::parse_quote!(
+            enum Event {
+                Tuple(i64),
+            }
+        ))
+        .expect_err("tuple variant must fail")
+        .to_string();
         assert!(
-            derive_event(syn::parse_quote!(
-                enum Event {
-                    Tuple(i64),
-                }
-            ))
-            .is_err()
+            tuple_variant.contains("require unit or named fields"),
+            "got {tuple_variant:?}"
         );
+        let enum_attr = derive_event(syn::parse_quote!(
+            #[live_event(rename = "x")]
+            enum Event {
+                A,
+            }
+        ))
+        .expect_err("enum-level live_event attribute must fail")
+        .to_string();
         assert!(
-            derive_event(syn::parse_quote!(
-                #[live_event(rename = "x")]
-                enum Event {
-                    A,
-                }
-            ))
-            .is_err()
+            enum_attr.contains("belong on variants, not on the enum"),
+            "got {enum_attr:?}"
         );
+        let struct_field_attr = derive_event(syn::parse_quote!(
+            enum Event {
+                A {
+                    #[live_event(rename = "x")]
+                    value: i64,
+                },
+            }
+        ))
+        .expect_err("variant-field live_event attribute must fail")
+        .to_string();
         assert!(
-            derive_event(syn::parse_quote!(
-                enum Event {
-                    A {
-                        #[live_event(rename = "x")]
-                        value: i64,
-                    },
-                }
-            ))
-            .is_err()
+            struct_field_attr.contains("options belong on variants, not on fields"),
+            "got {struct_field_attr:?}"
         );
-        assert!(
-            derive_assigns(syn::parse_quote!(
-                struct Assigns<T> {
-                    field: T,
-                }
-            ))
-            .is_err()
-        );
+        let generic = derive_assigns(syn::parse_quote!(
+            struct Assigns<T> {
+                field: T,
+            }
+        ))
+        .expect_err("generic assigns struct must fail")
+        .to_string();
+        assert!(generic.contains("generic"), "got {generic:?}");
         let dup_inline = derive_event(syn::parse_quote!(
             enum Event {
                 #[live_event(rename = "first", rename = "second")]
