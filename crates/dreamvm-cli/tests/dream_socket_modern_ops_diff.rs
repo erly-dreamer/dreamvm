@@ -387,9 +387,46 @@ fd_adoption() ->
           _ = socket:cancel(WU, IW2),
           Winners2
       end),
+    %% Cancelling or closing the handle whose select was stolen takes the
+    %% descriptor back (`enif_select` CANCEL and STOP steal too), so the newer
+    %% select on the other handle never fires. `prim_socket` reports both
+    %% stolen selects as already sent.
+    p("cancel_superseded_nodup_drops_newer_select",
+      fun() ->
+          {ok, WA} = socket:open(UFD, #{dup => false}),
+          {ok, WB} = socket:open(UFD, #{dup => false}),
+          {select, IA} = socket:recvfrom(WA, 0, [], nowait),
+          {select, IB} = socket:recvfrom(WB, 0, [], nowait),
+          CancelA = prim_cancel(WA, recvfrom, IA),
+          ok = socket:sendto(SenderU, <<"c1">>, DestU),
+          Winners = collect_select_tags(WA, IA, WB, IB),
+          CancelB = prim_cancel(WB, recvfrom, IB),
+          {ok, {_, <<"c1">>}} = socket:recvfrom(U, 0, [], 1000),
+          socket:close(WA), socket:close(WB),
+          {CancelA, Winners, CancelB}
+      end),
+    p("close_superseded_nodup_drops_newer_select",
+      fun() ->
+          {ok, WC} = socket:open(UFD, #{dup => false}),
+          {ok, WD} = socket:open(UFD, #{dup => false}),
+          {select, IC} = socket:recvfrom(WC, 0, [], nowait),
+          {select, ID} = socket:recvfrom(WD, 0, [], nowait),
+          ok = socket:close(WC),
+          ok = socket:sendto(SenderU, <<"c2">>, DestU),
+          Winners = collect_select_tags(WC, IC, WD, ID),
+          CancelD = prim_cancel(WD, recvfrom, ID),
+          {ok, {_, <<"c2">>}} = socket:recvfrom(U, 0, [], 1000),
+          socket:close(WD),
+          {Winners, CancelD}
+      end),
     socket:close(SenderU),
     socket:close(WU),
     socket:close(AU), socket:close(U).
+
+%% `socket:cancel/2` folds `select_sent` into `ok`; the NIF result tells the
+%% two apart.
+prim_cancel({'$socket', SockRef}, Op, {select_info, _, Handle}) ->
+    prim_socket:cancel(SockRef, Op, Handle).
 
 collect_select_tags(Orig, {select_info, _, OrigH}, Wrap, {select_info, _, WrapH}) ->
     collect_select_tags(Orig, OrigH, Wrap, WrapH, []).
@@ -557,9 +594,9 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
-/// 32 fd-adoption probes, 25 vectored-send probes, 9 stream-message probes,
+/// 34 fd-adoption probes, 25 vectored-send probes, 9 stream-message probes,
 /// 12 IPv4-ancillary probes, 13 IPv6-toggle probes, and 6 timeout probes.
-const PROBE_LINES: usize = 23 + 10 + 12 + 32 + 25 + 9 + 12 + 13 + 6;
+const PROBE_LINES: usize = 23 + 10 + 12 + 34 + 25 + 9 + 12 + 13 + 6;
 
 /// The modern `socket` operation surface produces byte-identical results on
 /// DREAM (`dreamvm escript`) and OTP 29.1.2 (`escript`).
