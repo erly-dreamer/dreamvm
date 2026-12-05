@@ -345,7 +345,8 @@ pub fn encode_add_path_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
 ///
 /// Same as [`encode_add_patha_call`] with an explicit cache flag. Reply
 /// shape and decoder (`parse_add_patha_reply`) are identical to the
-/// 1-arity form.
+/// 1-arity form. The label carries the arity so transport-level
+/// diagnostics can tell the two `add_patha` envelopes apart.
 ///
 /// Reference: `lib/kernel/src/code.erl:1123` (`add_patha/2`).
 pub fn encode_add_patha_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
@@ -353,7 +354,7 @@ pub fn encode_add_patha_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("add_patha"),
         args: proper_list(vec![str_to_charlist(dir), cache_atom(cache)]),
-        label: "code:add_patha",
+        label: "code:add_patha/2",
     }
 }
 
@@ -361,7 +362,8 @@ pub fn encode_add_patha_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
 ///
 /// Same as [`encode_add_pathz_call`] with an explicit cache flag. Reply
 /// shape and decoder (`parse_add_pathz_reply`) are identical to the
-/// 1-arity form.
+/// 1-arity form. The label carries the arity so transport-level
+/// diagnostics can tell the two `add_pathz` envelopes apart.
 ///
 /// Reference: `lib/kernel/src/code.erl:1099` (`add_pathz/2`).
 pub fn encode_add_pathz_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
@@ -369,7 +371,7 @@ pub fn encode_add_pathz_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("add_pathz"),
         args: proper_list(vec![str_to_charlist(dir), cache_atom(cache)]),
-        label: "code:add_pathz",
+        label: "code:add_pathz/2",
     }
 }
 

@@ -15,10 +15,6 @@ use erly_inspect::code::{
     encode_soft_purge_call, encode_where_is_file_call, encode_which_call,
 };
 
-fn make_atom(s: &str) -> erly_symbols::Atom {
-    atom(s)
-}
-
 /// Mirror of the production `str_to_charlist` encoding: byte-valued
 /// scalars as `Term::SmallInteger` (so ETF writes them compactly) and
 /// wider scalars as `Term::Integer`.
@@ -88,7 +84,7 @@ fn all_loaded_label() {
 
 #[test]
 fn which_module_and_function() {
-    let m = make_atom("kernel");
+    let m = atom("kernel");
     let env = encode_which_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "which");
@@ -96,7 +92,7 @@ fn which_module_and_function() {
 
 #[test]
 fn which_args_contains_module_atom() {
-    let m = make_atom("kernel");
+    let m = atom("kernel");
     let env = encode_which_call(&m);
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1, "which/1 takes 1 arg (the module)");
@@ -109,7 +105,7 @@ fn which_args_contains_module_atom() {
 
 #[test]
 fn which_label() {
-    let m = make_atom("kernel");
+    let m = atom("kernel");
     let env = encode_which_call(&m);
     assert_eq!(env.label, "code:which");
 }
@@ -120,7 +116,7 @@ fn which_label() {
 
 #[test]
 fn module_status_module_and_function() {
-    let m = make_atom("kernel");
+    let m = atom("kernel");
     let env = encode_module_status_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "module_status");
@@ -128,7 +124,7 @@ fn module_status_module_and_function() {
 
 #[test]
 fn module_status_args_contains_module_atom() {
-    let m = make_atom("stdlib");
+    let m = atom("stdlib");
     let env = encode_module_status_call(&m);
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1, "module_status/1 takes 1 arg");
@@ -141,7 +137,7 @@ fn module_status_args_contains_module_atom() {
 
 #[test]
 fn module_status_label() {
-    let m = make_atom("stdlib");
+    let m = atom("stdlib");
     let env = encode_module_status_call(&m);
     assert_eq!(env.label, "code:module_status");
 }
@@ -152,7 +148,7 @@ fn module_status_label() {
 
 #[test]
 fn purge_module_and_function() {
-    let m = make_atom("mymod");
+    let m = atom("mymod");
     let env = encode_purge_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "purge");
@@ -160,7 +156,7 @@ fn purge_module_and_function() {
 
 #[test]
 fn purge_args_contains_module_atom() {
-    let m = make_atom("mymod");
+    let m = atom("mymod");
     let env = encode_purge_call(&m);
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1, "purge/1 takes 1 arg");
@@ -173,7 +169,7 @@ fn purge_args_contains_module_atom() {
 
 #[test]
 fn purge_label() {
-    let m = make_atom("mymod");
+    let m = atom("mymod");
     let env = encode_purge_call(&m);
     assert_eq!(env.label, "code:purge");
 }
@@ -184,7 +180,7 @@ fn purge_label() {
 
 #[test]
 fn soft_purge_module_and_function() {
-    let m = make_atom("mymod");
+    let m = atom("mymod");
     let env = encode_soft_purge_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "soft_purge");
@@ -192,7 +188,7 @@ fn soft_purge_module_and_function() {
 
 #[test]
 fn soft_purge_args_contains_module_atom() {
-    let m = make_atom("mymod");
+    let m = atom("mymod");
     let env = encode_soft_purge_call(&m);
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1, "soft_purge/1 takes 1 arg");
@@ -205,7 +201,7 @@ fn soft_purge_args_contains_module_atom() {
 
 #[test]
 fn soft_purge_label() {
-    let m = make_atom("mymod");
+    let m = atom("mymod");
     let env = encode_soft_purge_call(&m);
     assert_eq!(env.label, "code:soft_purge");
 }
@@ -216,7 +212,7 @@ fn soft_purge_label() {
 
 #[test]
 fn module_status_list_module_and_function() {
-    let modules = [make_atom("kernel"), make_atom("stdlib"), make_atom("myapp")];
+    let modules = [atom("kernel"), atom("stdlib"), atom("myapp")];
     let env = encode_module_status_list_call(modules);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "module_status");
@@ -224,7 +220,7 @@ fn module_status_list_module_and_function() {
 
 #[test]
 fn module_status_list_args_wraps_module_list() {
-    let modules = [make_atom("kernel"), make_atom("stdlib"), make_atom("myapp")];
+    let modules = [atom("kernel"), atom("stdlib"), atom("myapp")];
     let env = encode_module_status_list_call(modules);
     // args is [Modules] -- the outer list contains the single argument (the module list).
     let outer = extract_list_elements(&env.args);
@@ -255,7 +251,7 @@ fn module_status_list_args_wraps_module_list() {
 
 #[test]
 fn module_status_list_label() {
-    let modules = [make_atom("kernel")];
+    let modules = [atom("kernel")];
     let env = encode_module_status_list_call(modules);
     assert_eq!(env.label, "code:module_status/1[list]");
 }
@@ -339,12 +335,12 @@ fn get_mode_label() {
 }
 
 // ---------------------------------------------------------------------------
-// Structural: all one-arg callers use the same module "code"
+// Structural: the which/module_status/purge/soft_purge callers target "code"
 // ---------------------------------------------------------------------------
 
 #[test]
-fn all_callers_target_code_module() {
-    let m = make_atom("kernel");
+fn selected_callers_target_code_module() {
+    let m = atom("kernel");
     let envs = [
         encode_which_call(&m),
         encode_module_status_call(&m),
@@ -411,28 +407,37 @@ fn add_pathz_module_function_and_args() {
 #[test]
 fn add_path_cache_args_carries_cache_atom() {
     let env = encode_add_path_cache_call("/tmp", PathCache::Cache);
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "add_path");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "add_path/2 takes 2 args");
+    assert_eq!(elems[0], charlist("/tmp"));
     assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "cache"));
+    assert_eq!(env.label, "code:add_path/2");
 }
 
 #[test]
 fn add_patha_cache_args_carries_nocache_atom() {
     let env = encode_add_patha_cache_call("/tmp", PathCache::NoCache);
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "add_patha");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "add_patha/2 takes 2 args");
+    assert_eq!(elems[0], charlist("/tmp"));
     assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "nocache"));
+    assert_eq!(env.label, "code:add_patha/2");
 }
 
 #[test]
 fn add_pathz_cache_args_carries_cache_atom() {
     let env = encode_add_pathz_cache_call("/tmp", PathCache::Cache);
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "add_pathz");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "add_pathz/2 takes 2 args");
+    assert_eq!(elems[0], charlist("/tmp"));
     assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "cache"));
+    assert_eq!(env.label, "code:add_pathz/2");
 }
 
 // ---------------------------------------------------------------------------
@@ -446,27 +451,33 @@ fn del_path_dir_variant_encodes_charlist() {
     assert_eq!(env.function.as_str(), "del_path");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
-    assert!(matches!(&elems[0], Term::List { .. }));
+    assert_eq!(elems[0], charlist("/tmp"));
     assert_eq!(env.label, "code:del_path");
 }
 
 #[test]
 fn del_path_name_variant_encodes_atom() {
-    let name = make_atom("mnesia");
+    let name = atom("mnesia");
     let env = encode_del_path_call(PathNameOrDir::Name(name));
+    assert_eq!(env.module.as_str(), "code");
+    assert_eq!(env.function.as_str(), "del_path");
     let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1);
     assert!(
         matches!(&elems[0], Term::Atom(a) if a.as_str() == "mnesia"),
         "expected atom `mnesia`, got {:?}",
         elems[0]
     );
+    assert_eq!(env.label, "code:del_path");
 }
 
 #[test]
-fn del_path_name_moves_atom_into_envelope() {
+fn del_path_name_keeps_atom_backing_identity() {
     // Use a >22-byte application name so `Atom` is `Shared(Arc<str>)` rather
-    // than stack-inlined, letting `.as_ptr()` verify zero heap reallocation.
-    let name = make_atom("long_application_name_over_inline_limit");
+    // than stack-inlined, letting `.as_ptr()` verify the encoded atom shares
+    // the source string's backing allocation (no copy of the name bytes),
+    // whether the handle was moved or the `Arc` cloned.
+    let name = atom("long_application_name_over_inline_limit");
     let name_ptr = name.as_str().as_ptr();
 
     let env = encode_del_path_call(PathNameOrDir::Name(name));
@@ -490,7 +501,7 @@ fn set_path_module_function_and_args() {
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1, "set_path/1 takes 1 arg (the path list)");
     let inner = extract_list_elements(&elems[0]);
-    assert_eq!(inner.len(), 2);
+    assert_eq!(inner, &[charlist("/a"), charlist("/b")]);
     assert_eq!(env.label, "code:set_path");
 }
 
@@ -504,10 +515,13 @@ fn set_path_empty_list_encodes_nil_inner_list() {
 #[test]
 fn set_path_cache_args_carries_cache_atom() {
     let env = encode_set_path_cache_call(&["/tmp".to_owned()], PathCache::Cache);
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "set_path");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "set_path/2 takes 2 args");
+    assert_eq!(elems[0], charlist_list(&["/tmp".to_owned()]));
     assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "cache"));
+    assert_eq!(env.label, "code:set_path/2");
 }
 
 // ---------------------------------------------------------------------------
@@ -516,33 +530,34 @@ fn set_path_cache_args_carries_cache_atom() {
 
 #[test]
 fn replace_path_module_function_and_args() {
-    let name = make_atom("mnesia");
+    let name = atom("mnesia");
     let env = encode_replace_path_call(&name, "/new/mnesia/ebin");
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "replace_path");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "replace_path/2 takes 2 args");
     assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "mnesia"));
+    assert_eq!(elems[1], charlist("/new/mnesia/ebin"));
     assert_eq!(env.label, "code:replace_path/2");
 }
 
 #[test]
 fn replace_path_cache_module_function_and_args() {
-    let name = make_atom("mnesia");
-    let env = encode_replace_path_cache_call(&name, "/new/mnesia/ebin", PathCache::Cache);
-    assert_eq!(env.function.as_str(), "replace_path");
-    let elems = extract_list_elements(&env.args);
-    assert_eq!(elems.len(), 3, "replace_path/3 takes 3 args");
-    assert!(matches!(&elems[2], Term::Atom(a) if a.as_str() == "cache"));
-    assert_eq!(env.label, "code:replace_path/3");
-}
-
-#[test]
-fn replace_path_cache_nocache_variant_encodes_nocache_atom() {
-    let name = make_atom("mnesia");
-    let env = encode_replace_path_cache_call(&name, "/x", PathCache::NoCache);
-    let elems = extract_list_elements(&env.args);
-    assert!(matches!(&elems[2], Term::Atom(a) if a.as_str() == "nocache"));
+    for (cache, dir, cache_flag) in [
+        (PathCache::Cache, "/new/mnesia/ebin", "cache"),
+        (PathCache::NoCache, "/replacement/x", "nocache"),
+    ] {
+        let name = atom("mnesia");
+        let env = encode_replace_path_cache_call(&name, dir, cache);
+        assert_eq!(env.module.as_str(), "code");
+        assert_eq!(env.function.as_str(), "replace_path");
+        let elems = extract_list_elements(&env.args);
+        assert_eq!(elems.len(), 3, "replace_path/3 takes 3 args");
+        assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "mnesia"));
+        assert_eq!(elems[1], charlist(dir));
+        assert!(matches!(&elems[2], Term::Atom(a) if a.as_str() == cache_flag));
+        assert_eq!(env.label, "code:replace_path/3");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -551,7 +566,7 @@ fn replace_path_cache_nocache_variant_encodes_nocache_atom() {
 
 #[test]
 fn load_file_module_function_and_args() {
-    let m = make_atom("oracle_eph");
+    let m = atom("oracle_eph");
     let env = encode_load_file_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "load_file");
@@ -572,16 +587,18 @@ fn load_abs_module_function_and_args() {
     assert_eq!(env.function.as_str(), "load_abs");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
+    assert_eq!(elems[0], charlist("/tmp/oracle_eph"));
     assert_eq!(env.label, "code:load_abs/1");
 }
 
 #[test]
 fn load_abs2_module_function_and_args() {
-    let m = make_atom("oracle_eph");
+    let m = atom("oracle_eph");
     let env = encode_load_abs2_call("/tmp/oracle_eph", &m);
     assert_eq!(env.function.as_str(), "load_abs");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 2, "load_abs/2 takes 2 args");
+    assert_eq!(elems[0], charlist("/tmp/oracle_eph"));
     assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "oracle_eph"));
     assert_eq!(env.label, "code:load_abs/2");
 }
@@ -592,7 +609,7 @@ fn load_abs2_module_function_and_args() {
 
 #[test]
 fn load_binary_module_function_and_args() {
-    let m = make_atom("oracle_lb");
+    let m = atom("oracle_lb");
     let bytes = vec![1u8, 2, 3, 4];
     let allocation = bytes.as_ptr();
     let env = encode_load_binary_call(&m, "oracle_lb.beam", bytes);
@@ -601,6 +618,7 @@ fn load_binary_module_function_and_args() {
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 3, "load_binary/3 takes 3 args");
     assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "oracle_lb"));
+    assert_eq!(elems[1], charlist("oracle_lb.beam"));
     let binary = match &elems[2] {
         Term::Binary(binary) => binary,
         other => panic!("expected binary, got {other:?}"),
@@ -620,12 +638,13 @@ fn load_binary_module_function_and_args() {
 
 #[test]
 fn ensure_loaded_module_function_and_args() {
-    let m = make_atom("lists");
+    let m = atom("lists");
     let env = encode_ensure_loaded_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "ensure_loaded");
     let elems = extract_list_elements(&env.args);
     assert_eq!(elems.len(), 1);
+    assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "lists"));
     assert_eq!(env.label, "code:ensure_loaded");
 }
 
@@ -635,7 +654,7 @@ fn ensure_loaded_module_function_and_args() {
 
 #[test]
 fn ensure_modules_loaded_module_function_and_args() {
-    let mods = [make_atom("lists"), make_atom("kernel")];
+    let mods = [atom("lists"), atom("kernel")];
     let env = encode_ensure_modules_loaded_call(mods);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "ensure_modules_loaded");
@@ -643,6 +662,8 @@ fn ensure_modules_loaded_module_function_and_args() {
     assert_eq!(elems.len(), 1, "ensure_modules_loaded/1 takes 1 arg");
     let inner = extract_list_elements(&elems[0]);
     assert_eq!(inner.len(), 2);
+    assert!(matches!(&inner[0], Term::Atom(a) if a.as_str() == "lists"));
+    assert!(matches!(&inner[1], Term::Atom(a) if a.as_str() == "kernel"));
     assert_eq!(env.label, "code:ensure_modules_loaded");
 }
 
@@ -650,6 +671,7 @@ fn ensure_modules_loaded_module_function_and_args() {
 fn ensure_modules_loaded_empty_iterator_encodes_nil_inner_list() {
     let env = encode_ensure_modules_loaded_call(std::iter::empty());
     let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "ensure_modules_loaded/1 takes 1 arg");
     assert_eq!(elems[0], Term::Nil);
 }
 
@@ -659,7 +681,7 @@ fn ensure_modules_loaded_empty_iterator_encodes_nil_inner_list() {
 
 #[test]
 fn delete_module_function_and_args() {
-    let m = make_atom("oracle_lb");
+    let m = atom("oracle_lb");
     let env = encode_delete_call(&m);
     assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "delete");
@@ -684,7 +706,8 @@ fn where_is_file_encodes_filename_charlist() {
 
 #[test]
 fn is_loaded_encodes_module_atom() {
-    let env = encode_is_loaded_call(&make_atom("kernel"));
+    let env = encode_is_loaded_call(&atom("kernel"));
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "is_loaded");
     assert!(matches!(
         extract_list_elements(&env.args),
@@ -696,6 +719,7 @@ fn is_loaded_encodes_module_atom() {
 #[test]
 fn clear_cache_encodes_no_arguments() {
     let env = encode_clear_cache_call();
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "clear_cache");
     assert_eq!(env.args, Term::Nil);
     assert_eq!(env.label, "code:clear_cache/0");
@@ -710,10 +734,12 @@ fn add_paths_encodes_path_list_in_input_order() {
     let dirs = vec!["/first".to_owned(), "/second".to_owned()];
     let env = encode_add_paths_call(&dirs);
     let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 1, "add_paths/1 takes 1 arg (the path list)");
     assert_eq!(
         extract_list_elements(&args[0]),
         &[charlist("/first"), charlist("/second")]
     );
+    assert_eq!(env.module.as_str(), "code");
     assert_eq!(env.function.as_str(), "add_paths");
     assert_eq!(env.label, "code:add_paths/1");
 }
@@ -755,9 +781,28 @@ fn bulk_path_cache_options_encode_exact_atoms_and_arities() {
     for (env, function, cache, label) in cases {
         let args = extract_list_elements(&env.args);
         assert_eq!(args.len(), 2);
+        assert_eq!(
+            args[0],
+            charlist_list(&dirs),
+            "first argument carries the directory list"
+        );
         assert!(matches!(&args[1], Term::Atom(atom) if atom.as_str() == cache));
+        assert_eq!(env.module.as_str(), "code");
         assert_eq!(env.function.as_str(), function);
         assert_eq!(env.label, label);
+    }
+}
+
+/// The bulk path builders wrap directory charlists in one inner list.
+fn charlist_list(items: &[String]) -> Term {
+    let elems: Vec<Term> = items.iter().map(|s| charlist(s)).collect();
+    if elems.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
     }
 }
 
@@ -777,7 +822,7 @@ fn bulk_path_variants_keep_distinct_function_names() {
 #[test]
 fn del_paths_encodes_mixed_names_and_directories() {
     let values = vec![
-        PathNameOrDir::Name(make_atom("kernel")),
+        PathNameOrDir::Name(atom("kernel")),
         PathNameOrDir::Dir("/tmp/custom".to_owned()),
     ];
     let env = encode_del_paths_call(&values);

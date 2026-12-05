@@ -1320,8 +1320,10 @@ fn where_is_file_badrpc_preserves_reason() {
     ));
 }
 
+/// The three canonical source shapes; the custom-label shape is covered by
+/// `is_loaded_rejects_wrong_tuple_tag_and_preserves_custom_source` below.
 #[test]
-fn is_loaded_decodes_false_and_every_loaded_filename_shape() {
+fn is_loaded_decodes_false_and_standard_source_shapes() {
     assert_eq!(parse_is_loaded_reply(atom_term("false")).unwrap(), None);
     assert_eq!(
         parse_is_loaded_reply(tuple2(atom_term("file"), charlist("/otp/kernel.beam"))).unwrap(),
@@ -1372,16 +1374,16 @@ fn bulk_path_reply_accepts_only_ok_and_preserves_call_label() {
         parse_bulk_path_reply(atom_term("true"), "code:add_pathsa/1"),
         Err(CodeError::UnexpectedReply {
             call: "code:add_pathsa/1",
-            ..
-        })
+            got: TermDescription::Atom(atom),
+        }) if atom.as_str() == "true"
     ));
     let badrpc = tuple2(atom_term("badrpc"), atom_term("nodedown"));
     assert!(matches!(
         parse_bulk_path_reply(badrpc, "code:del_paths/1"),
         Err(CodeError::BadRpc {
             call: "code:del_paths/1",
-            ..
-        })
+            reason,
+        }) if *reason == atom_term("nodedown")
     ));
 }
 
@@ -1392,7 +1394,7 @@ fn clear_cache_reply_accepts_ok_and_rejects_other_shapes() {
         parse_clear_cache_reply(Term::Nil),
         Err(CodeError::UnexpectedReply {
             call: "code:clear_cache/0",
-            ..
+            got: TermDescription::List { length: 0 },
         })
     ));
     let badrpc = tuple2(atom_term("badrpc"), atom_term("nodedown"));
@@ -1400,7 +1402,7 @@ fn clear_cache_reply_accepts_ok_and_rejects_other_shapes() {
         parse_clear_cache_reply(badrpc),
         Err(CodeError::BadRpc {
             call: "code:clear_cache/0",
-            ..
-        })
+            reason,
+        }) if *reason == atom_term("nodedown")
     ));
 }
