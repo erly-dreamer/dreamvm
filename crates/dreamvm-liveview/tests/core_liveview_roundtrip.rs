@@ -1,11 +1,13 @@
-//! End-to-end Wave-6 (`CoreBifRegistration` + `TurnRead` + `OverflowScratch`)
-//! round-trip tests for `dreamvm-liveview`:
+//! End-to-end round-trip tests for `dreamvm-liveview`, invoking the registered
+//! `dreamvm_liveview` CoreBIF entry points directly through `CoreBifEnv`:
 //! - Canonical runtime `AtomIndex` map key ordering (`#[derive(Assigns)]` with unsorted fields),
 //! - `> 32`-key `HDR_HAMT_NODE` fallback for both atom-keyed assigns and binary-keyed client payloads,
-//! - Full signed `i64` range (`i64::MIN..=i64::MAX`, covering `TAG_SMALL` and `HDR_BIG_INT`),
-//! - `ViewAction::Ready` (`:ready` 5-tuple), `EventOutcome::NoReply` (`nil`), `EventOutcome::Reply`,
-//!   and `ViewEffects::push_event(...)`,
-//! - HTML-escaped `render_dynamics` with `__changed__` tracking (`nil`, map, invalid list),
+//! - Full signed `i64` range (`i64::MIN..=i64::MAX`) asserting both the decoded value and its
+//!   `TAG_SMALL` or boxed `HDR_BIG_INT` representation,
+//! - `ViewAction::Ready` (`:ready` 5-tuple including reply, push and navigation shapes),
+//!   `EventOutcome::NoReply` (`nil`), and `EventOutcome::Reply` pairs,
+//! - HTML-escaped `render_dynamics` with `__changed__` map tracking and `[]` rejection
+//!   (the tracked `nil`-atom input is covered separately by `scalar_roundtrip.rs`),
 //! - Direct `TAG_OVERFLOW` spilled inputs across `mount/5`, `handle_event/4`, and `render_dynamics/3`.
 
 #![forbid(unsafe_code)]
@@ -22,7 +24,7 @@ use dreamvm::__private::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw}
 use dreamvm::__private::core_heap::region::TurnRead;
 use dreamvm::__private::core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
-    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm::codec::raw::TurnDecoder;
 use dreamvm::codec::{Decode, Encode};
@@ -278,6 +280,26 @@ fn read_flatmap_atom_keys_and_vals(
         .collect()
 }
 
+/// Reply/push payload pairs: a proper list of `{Key::binary(), Value}` 2-tuples.
+fn read_pair_list(owner: &RegionOwner, raw: RawWord) -> Vec<(String, RawWord)> {
+    read_list_elems(owner, raw)
+        .into_iter()
+        .map(|pair| {
+            let elems = read_tuple_elems(owner, pair);
+            assert_eq!(elems.len(), 2, "payload pairs are 2-tuples");
+            (decode_utf8_from_owner(owner, elems[0]), elems[1])
+        })
+        .collect()
+}
+
+/// One `{Name::binary(), Payload}` push entry.
+fn read_push_entry(owner: &RegionOwner, raw: RawWord) -> (String, Vec<(String, RawWord)>) {
+    let tup = read_tuple_elems(owner, raw);
+    assert_eq!(tup.len(), 2, "push entries are name/payload 2-tuples");
+    let name = decode_utf8_from_owner(owner, tup[0]);
+    (name, read_pair_list(owner, tup[1]))
+}
+
 #[test]
 fn core_liveview_template_mount_escape_and_scalar_extremes() {
     let atoms = AtomTable::with_bootstrap();
@@ -317,6 +339,12 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         ]
     );
     assert_eq!(tpl_elems[2], RawWord::atom(ATOM_FALSE));
+    let fingerprint = decode_i64_from_owner(&owner, &atoms, tpl_elems[1]);
+    assert_eq!(
+        fingerprint as u64,
+        DashboardView::template().fingerprint(),
+        "template/1 returns the compiled static-shape fingerprint"
+    );
 
     // 2. Full `i64` scalar extremes round-trip through `mount/5` and `render_dynamics/3`!
     let extremes = [
@@ -381,6 +409,19 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
             1,
             "connected mount pushes `mounted` event"
         );
+        let (push_name, push_pairs) = read_push_entry(&turn, pushes_list[0]);
+        assert_eq!(push_name, "mounted");
+        assert_eq!(push_pairs.len(), 2);
+        assert_eq!(push_pairs[0].0, "initial");
+        assert_eq!(
+            decode_i64_from_owner(&turn, &atoms, push_pairs[0].1),
+            extreme,
+            "mounted push carries the initial value"
+        );
+        assert_eq!(
+            push_pairs[1],
+            ("connected".to_owned(), RawWord::atom(ATOM_TRUE))
+        );
         assert_eq!(ready_tup[4], RawWord::atom(atoms.intern("nil")));
 
         // Atom keys sit in atom-index order, as in OTP; compare them as a set.
@@ -392,6 +433,22 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
             decode_i64_from_owner(&turn, &atoms, kv_value(&kv, "zebra")),
             extreme
         );
+        // Both scalar representations named in the overview: in-range values
+        // stay `TAG_SMALL` immediates, the rest spill to boxed `HDR_BIG_INT`.
+        let zebra_raw = kv_value(&kv, "zebra");
+        if (SMALL_MIN..=SMALL_MAX).contains(&extreme) {
+            assert_eq!(
+                zebra_raw.as_small(),
+                Some(extreme),
+                "in-range scalar must stay a TAG_SMALL immediate"
+            );
+        } else {
+            assert_eq!(
+                zebra_raw.tag(),
+                TAG_BOXED,
+                "out-of-range scalar must spill to a boxed bignum"
+            );
+        }
 
         // Render all dynamic slots (`track = false`) and verify HTML escaping + exact decimal!
         let dyn_raw = turn
@@ -423,7 +480,9 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         );
     }
 
-    // 3. `handle_event/4`: `NoReply` (`nil`), `Reply(pairs)`, `EmptyReply` (`[]`), and `handle_info/3`!
+    // 3. `handle_event/4`: bump (no reply, one push) and `rename_and_reply` (reply
+    //    pairs), plus `handle_info/3` known and unknown routes; the separate
+    //    `EmptyReply` (`[]`) control lives in `scalar_roundtrip.rs`.
     let base_assigns = owner
         .with_bif_ctx(|ctx| {
             let k_alpha = RawWord::atom(atoms.intern("alpha"));
@@ -469,7 +528,11 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
     assert_eq!(bump_tup[1], RawWord::atom(atoms.intern("nil")));
     let fields_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, bump_tup[2]);
     assert_eq!(kv_value(&fields_kv, "zebra"), RawWord::small(125));
-    assert_eq!(read_list_elems(&owner, bump_tup[3]).len(), 1);
+    let bump_pushes = read_list_elems(&owner, bump_tup[3]);
+    assert_eq!(bump_pushes.len(), 1);
+    let (bump_name, bump_pairs) = read_push_entry(&owner, bump_pushes[0]);
+    assert_eq!(bump_name, "bumped");
+    assert_eq!(bump_pairs, vec![("zebra".to_owned(), RawWord::small(125))]);
 
     let reply_out = owner
         .with_bif_ctx(|ctx| {
@@ -501,7 +564,11 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         TAG_CONS,
         "Reply outcome encodes to a pair list"
     );
-    assert_eq!(read_list_elems(&owner, reply_tup[1]).len(), 2);
+    let reply_pairs = read_pair_list(&owner, reply_tup[1]);
+    assert_eq!(reply_pairs.len(), 2);
+    assert_eq!(reply_pairs[0].0, "status");
+    assert_eq!(decode_utf8_from_owner(&owner, reply_pairs[0].1), "updated");
+    assert_eq!(reply_pairs[1], ("code".to_owned(), RawWord::small(200)));
     let rename_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, reply_tup[2]);
     assert_eq!(
         decode_utf8_from_owner(&owner, kv_value(&rename_kv, "alpha")),
@@ -535,7 +602,14 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
     let info_known_tup = read_tuple_elems(&owner, info_known);
     let info_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, info_known_tup[2]);
     assert_eq!(kv_value(&info_kv, "flag"), RawWord::atom(ATOM_TRUE));
-    assert_eq!(read_list_elems(&owner, info_known_tup[3]).len(), 1);
+    let info_pushes = read_list_elems(&owner, info_known_tup[3]);
+    assert_eq!(info_pushes.len(), 1);
+    let (info_name, info_pairs) = read_push_entry(&owner, info_pushes[0]);
+    assert_eq!(info_name, "info_toggled");
+    assert_eq!(
+        info_pairs,
+        vec![("flag".to_owned(), RawWord::atom(ATOM_TRUE))]
+    );
 
     let info_unknown = owner
         .with_bif_ctx(|ctx| {
@@ -561,8 +635,12 @@ fn core_liveview_template_mount_escape_and_scalar_extremes() {
         .expect("bif ctx")
         .0;
     let info_unk_tup = read_tuple_elems(&owner, info_unknown);
+    assert_eq!(info_unk_tup.len(), 5);
+    assert_eq!(info_unk_tup[0], RawWord::atom(atoms.intern("ready")));
+    assert_eq!(info_unk_tup[1], RawWord::atom(atoms.intern("nil")));
     assert!(read_flatmap_atom_keys_and_vals(&owner, &atoms, info_unk_tup[2]).is_empty());
     assert!(info_unk_tup[3].is_nil());
+    assert_eq!(info_unk_tup[4], RawWord::atom(atoms.intern("nil")));
 }
 
 #[test]
@@ -653,7 +731,8 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
     assert_eq!(bad_changed.unwrap_err(), BifErr::BadArg);
 
     // 3. `> 32`-key `HDR_HAMT_NODE` socket assigns AND `> 32`-key `HDR_HAMT_NODE` binary
-    // client event payload both decode cleanly!
+    //    client event payload both decode cleanly; the bump event is the large-map
+    //    lookup and mutation witness.
     let hamt_event_res = owner
         .with_bif_ctx(|ctx| {
             let mut socket_hamt = alloc_empty_hamt_raw(&mut ctx.heap);
@@ -721,8 +800,19 @@ fn core_liveview_changed_tracking_and_large_hamt_socket_maps() {
         .expect("bif ctx")
         .0;
     let hamt_tup = read_tuple_elems(&owner, hamt_event_res);
+    assert_eq!(hamt_tup.len(), 5);
+    assert_eq!(hamt_tup[0], RawWord::atom(atoms.intern("ready")));
+    assert_eq!(hamt_tup[1], RawWord::atom(atoms.intern("nil")));
     let hamt_kv = read_flatmap_atom_keys_and_vals(&owner, &atoms, hamt_tup[2]);
     assert_eq!(kv_value(&hamt_kv, "zebra"), RawWord::small(555));
+    let hamt_pushes = read_list_elems(&owner, hamt_tup[3]);
+    assert_eq!(hamt_pushes.len(), 1);
+    let (hamt_push_name, hamt_push_pairs) = read_push_entry(&owner, hamt_pushes[0]);
+    assert_eq!(hamt_push_name, "bumped");
+    assert_eq!(
+        hamt_push_pairs,
+        vec![("zebra".to_owned(), RawWord::small(555))]
+    );
 }
 
 #[derive(Assigns, Clone, Debug, PartialEq, Eq)]
