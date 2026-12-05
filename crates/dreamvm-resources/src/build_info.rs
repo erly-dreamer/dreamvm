@@ -102,7 +102,7 @@ mod tests {
             "no provenance before the first stamp"
         );
 
-        set_build_info(BuildInfo {
+        let first = BuildInfo {
             runtime_profile: "otp".into(),
             otp_archive_sha256: Some("otp".into()),
             elixir_archive_sha256: None,
@@ -120,28 +120,15 @@ mod tests {
                 source: "1.3.0".into(),
                 rustler_shim: true,
             }],
-        });
+        };
+        set_build_info(first.clone());
 
-        let got = build_info().expect("stamped");
-        assert_eq!(got.manifest_sha256, "aa");
-        assert_eq!(got.runtime_profile, "otp");
-        assert_eq!(got.otp_archive_sha256.as_deref(), Some("otp"));
-        assert_eq!(got.elixir_archive_sha256, None);
-        assert_eq!(got.rust_target, "x86_64-unknown-linux-gnu");
-        assert_eq!(got.lockfile_sha256, "bb");
-        assert_eq!(got.applications[0].sha256, "app");
-        assert_eq!(got.application_bundle_sha256.as_deref(), Some("bundle"));
-        assert_eq!(
-            got.natives,
-            vec![NativeCrate {
-                name: "ex_tokenize_native".into(),
-                source: "1.3.0".into(),
-                rustler_shim: true,
-            }]
-        );
+        // The registry hands back the complete stamped record, application
+        // cohort included.
+        assert_eq!(build_info(), Some(&first));
 
         // A second stamp is a no-op: the composition root wins, a stray later
-        // call cannot rewrite the answer a running node gives.
+        // call cannot rewrite any field of the answer a running node gives.
         set_build_info(BuildInfo {
             runtime_profile: "minimal".into(),
             otp_archive_sha256: None,
@@ -153,6 +140,6 @@ mod tests {
             application_bundle_sha256: None,
             natives: vec![],
         });
-        assert_eq!(build_info().unwrap().manifest_sha256, "aa");
+        assert_eq!(build_info(), Some(&first));
     }
 }
