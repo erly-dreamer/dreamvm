@@ -7,11 +7,13 @@
 //! live metrics would turn a changing population into a fictitious cap.
 //!
 //! The in-flight gauge counts DREAM closures, not every job on a shared Tokio
-//! runtime. Submission sites clone the current VM's accounting handle before
-//! crossing the async or blocking boundary, then call
-//! [`BlockingPoolAccounting::run_tracked`] inside the closure. The charge stays
-//! with the submitting VM even though scheduler thread-local state is absent on
-//! the pool worker.
+//! runtime. An offload site clones its VM's accounting handle before crossing
+//! the async or blocking boundary and calls
+//! [`BlockingPoolAccounting::run_tracked`] inside the closure, so the charge
+//! stays with the submitting VM even though scheduler thread-local state is
+//! absent on the pool worker. No in-tree scheduler installs this accounting
+//! today; the selected `dreamvm:blocking_pool_info/0` diagnostic reports the
+//! `Thread` thread-home permits and ceiling instead.
 //!
 //! Tokio bounds its worker population but not its submission queue. DREAM adds
 //! a per-VM admission bound before `spawn_blocking`: one reservation per known
@@ -276,7 +278,12 @@ impl<T> Future for FallbackTask<T> {
         if let Some(result) = inner.result.take() {
             Poll::Ready(result)
         } else {
-            inner.waker = Some(context.waker().clone());
+            // Re-polls from the same task keep the registered waker instead of
+            // cloning and dropping an equivalent one on every pending poll.
+            match &inner.waker {
+                Some(waker) if waker.will_wake(context.waker()) => {}
+                _ => inner.waker = Some(context.waker().clone()),
+            }
             Poll::Pending
         }
     }
@@ -794,7 +801,7 @@ mod tests {
         );
     }
 
-    // -- Mutex poisoning ----------------------------------------------------
+    // -- Lock poisoning -----------------------------------------------------
     //
     // A contained panic (BIF, native process, fiber) can land while a
     // scheduler holds one of this module's locks. `resilience.md` ("Mutex
