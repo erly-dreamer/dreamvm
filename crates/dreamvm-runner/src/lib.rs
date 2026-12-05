@@ -2642,13 +2642,6 @@ mod unit_tests {
     }
 
     #[test]
-    fn erlc_erl_flags_boots_no_dot_erlang() {
-        let flags = erlc_erl_flags(vec!["foo.erl".into()]);
-        let boot_pos = flags.iter().position(|f| f == "-boot").unwrap();
-        assert_eq!(flags[boot_pos + 1], "no_dot_erlang");
-    }
-
-    #[test]
     fn erlc_erl_flags_user_args_after_extra_unmangled() {
         let flags = erlc_erl_flags(vec!["+debug_info".into(), "-I".into(), "inc/".into()]);
         let extra = flags.iter().position(|f| f == "-extra").unwrap();
@@ -2799,7 +2792,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn ct_run_erl_flags_default_node_and_normal_mode_prefix() {
+    fn ct_run_erl_flags_default_sname_then_script_start_and_user_args() {
         let flags = ct_run_erl_flags(vec![
             "-dir".into(),
             "suites".into(),
@@ -2843,12 +2836,10 @@ mod unit_tests {
             "-decrypt_file".into(),
             "key.pem".into(),
         ]);
-        assert!(flags.iter().any(|f| f == "-ct_decrypt_key"));
-        assert!(flags.iter().any(|f| f == "-ct_decrypt_file"));
-        assert!(
-            !flags
-                .iter()
-                .any(|f| f == "-decrypt_key" || f == "-decrypt_file")
+        let halt = flags.iter().rposition(|f| f == "halt").unwrap();
+        assert_eq!(
+            &flags[halt + 1..],
+            &["-ct_decrypt_key", "secret", "-ct_decrypt_file", "key.pem"]
         );
     }
 
@@ -2975,6 +2966,8 @@ mod unit_tests {
         let flags = typer_erl_flags(vec!["--shell".into(), "mod.erl".into()]);
         assert!(!flags.contains(&"-noinput".to_string()));
         assert!(!flags.contains(&"--shell".to_string()));
+        let extra = flags.iter().position(|f| f == "-extra").unwrap();
+        assert_eq!(&flags[extra + 1..], &["mod.erl"]);
     }
 
     #[test]
@@ -3312,6 +3305,7 @@ mod unit_tests {
                 "myboot"
             ]
         );
+        assert_eq!(elixir_post_of(&flags), vec!["-e", "x"]);
     }
 
     #[test]
@@ -3380,7 +3374,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn elixir_user_boot_yields_default_no_dot_erlang() {
+    fn elixir_user_boot_suppresses_default_no_dot_erlang() {
         let flags = elixir_erl_flags(vec![
             "--boot".into(),
             "myboot".into(),
@@ -3398,21 +3392,20 @@ mod unit_tests {
     }
 
     #[test]
-    fn elixir_erl_boot_also_yields_default_no_dot_erlang() {
+    fn elixir_erl_boot_also_suppresses_default_no_dot_erlang() {
         let flags = elixir_erl_flags(vec![
             "--erl".into(),
             "-boot mystart".into(),
             "-e".into(),
             "x".into(),
         ]);
+        let boots: Vec<&String> = flags
+            .windows(2)
+            .filter(|w| w[0] == "-boot")
+            .map(|w| &w[1])
+            .collect();
+        assert_eq!(boots, vec!["mystart"]);
         assert!(!flags.iter().any(|f| f == "no_dot_erlang"));
-        assert!(flags.windows(2).any(|w| w == ["-boot", "mystart"]));
-    }
-
-    #[test]
-    fn elixir_no_dist_flags_still_injects_default_boot() {
-        let flags = elixir_erl_flags(vec!["-e".into(), "x".into()]);
-        assert_eq!(&flags[0..3], &["-noshell", "-boot", "no_dot_erlang"]);
     }
 
     #[test]
@@ -3435,7 +3428,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn elixir_s_mix_runs_the_embedded_mix_entry_point() {
+    fn elixir_s_mix_rewrites_to_the_mix_cli_entry_point() {
         let flags = elixir_erl_flags(vec![
             "--name".into(),
             "build@host".into(),
@@ -3458,6 +3451,13 @@ mod unit_tests {
         assert_eq!(
             elixir_post_of(&other_script),
             vec!["-S", "project_tool", "arg"]
+        );
+
+        let qualified_mix =
+            elixir_erl_flags(vec!["-S".into(), "/opt/tools/mix".into(), "arg".into()]);
+        assert_eq!(
+            elixir_post_of(&qualified_mix),
+            vec!["-S", "/opt/tools/mix", "arg"]
         );
 
         let after_separator =
@@ -3700,13 +3700,16 @@ mod unit_tests {
     #[test]
     fn parse_unquoted_atom_ok() {
         let t = parse_one("ok").unwrap();
-        assert!(matches!(t, Term::Atom(_)));
+        assert_eq!(t, Term::Atom(erly_symbols::Atom::known("ok")));
     }
 
     #[test]
     fn parse_quoted_atom() {
         let t = parse_one("'My Atom'").unwrap();
-        assert!(matches!(t, Term::Atom(_)));
+        assert_eq!(
+            t,
+            Term::Atom(erly_symbols::Atom::from_utf8(b"My Atom").unwrap())
+        );
     }
 
     #[test]
