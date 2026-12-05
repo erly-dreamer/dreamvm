@@ -1,9 +1,13 @@
+use std::sync::Arc;
+use std::time::Duration;
+
 use dreamvm_test_support::otp_harness::mock_async::{
     MockAsyncAdapter, MockAsyncError, mock_peer_info, mock_rpc,
 };
 use erly_dist::tokio::ConnectOptions;
 use erly_dist::{
-    DFlags, DistEvent, DistMessage, HandshakeIdentity, HandshakeRole, MonitorTarget, NodeDownReason,
+    AsyncAdapter, DFlags, DistEvent, DistMessage, EnqueueError, HandshakeIdentity, HandshakeRole,
+    MonitorTarget, NodeDownReason,
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -28,9 +32,106 @@ fn build_live(replies: Vec<Term>) -> ClusterTokioClient<MockAsyncAdapter> {
     ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
 }
 
+/// Like [`build_live`], but also returns the adapter's recorded outgoing
+/// `DistMessage`s so a fixture can inspect the requests it drove.
+fn build_live_recorded(
+    replies: Vec<Term>,
+) -> (
+    ClusterTokioClient<MockAsyncAdapter>,
+    std::sync::Arc<std::sync::Mutex<Vec<DistMessage>>>,
+) {
+    let (adapter, sent) = MockAsyncAdapter::new(replies);
+    (
+        ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info()),
+        sent,
+    )
+}
+
+/// Extract each outgoing `rpc:call` the adapter recorded, in send order:
+/// `(module, function, args)` from the `{'$gen_call', _, {call, M, F, A, _}}`
+/// envelope.
+fn sent_calls(sent: &[DistMessage]) -> Vec<(String, String, Vec<Term>)> {
+    sent.iter()
+        .filter_map(|msg| {
+            let DistMessage::RegSend { message, .. } = msg else {
+                return None;
+            };
+            let Term::Tuple(envelope) = message else {
+                return None;
+            };
+            let Term::Tuple(request) = &envelope[2] else {
+                return None;
+            };
+            let (Term::Atom(m), Term::Atom(f)) = (&request[1], &request[2]) else {
+                return None;
+            };
+            let args = match &request[3] {
+                Term::List { elements, .. } => elements.clone(),
+                Term::Nil => vec![],
+                _ => return None,
+            };
+            Some((m.as_str().to_owned(), f.as_str().to_owned(), args))
+        })
+        .collect()
+}
+
 fn build_failing_live() -> ClusterTokioClient<MockAsyncAdapter> {
     let (adapter, _sent) = MockAsyncAdapter::failing();
     ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
+}
+
+/// An adapter that delays each `poll` by the next scripted real-time
+/// duration (no delay once the script is exhausted), spending wall clock
+/// so tests can drive a shared per-call deadline to expiry. Everything
+/// else is delegated to [`MockAsyncAdapter`].
+struct SlowPollAdapter {
+    inner: MockAsyncAdapter,
+    poll_delays: Vec<Duration>,
+}
+
+impl SlowPollAdapter {
+    fn new(
+        replies: Vec<Term>,
+        poll_delays: Vec<Duration>,
+    ) -> (Self, Arc<std::sync::Mutex<Vec<DistMessage>>>) {
+        let (inner, sent) = MockAsyncAdapter::new(replies);
+        (Self { inner, poll_delays }, sent)
+    }
+}
+
+impl AsyncAdapter for SlowPollAdapter {
+    type Error = MockAsyncError;
+
+    async fn send(&mut self, msg: DistMessage) -> Result<(), MockAsyncError> {
+        self.inner.send(msg).await
+    }
+
+    fn enqueue(&mut self, msg: DistMessage) -> Result<(), EnqueueError<MockAsyncError>> {
+        self.inner.enqueue(msg)
+    }
+
+    fn try_flush(&mut self) -> Result<usize, MockAsyncError> {
+        self.inner.try_flush()
+    }
+
+    fn pending_write_bytes(&self) -> usize {
+        self.inner.pending_write_bytes()
+    }
+
+    async fn poll(&mut self) -> Result<Vec<DistEvent>, MockAsyncError> {
+        let delay = self.poll_delays.first().copied().unwrap_or(Duration::ZERO);
+        if !self.poll_delays.is_empty() {
+            self.poll_delays.remove(0);
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.inner.poll().await
+    }
+
+    fn negotiated_flags(&self) -> DFlags {
+        self.inner.negotiated_flags()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -43,6 +144,7 @@ async fn peer_returns_constructed_peer_info() {
     let live = build_live(vec![]);
     let peer = live.peer();
     assert_eq!(peer.name.as_str(), "target@127.0.0.1");
+    assert_eq!(peer.creation, 7, "mock_peer_info creation must round-trip");
 }
 
 /// `close()` does not panic or leave anything dangling.
@@ -987,8 +1089,15 @@ async fn memory_round_trip_returns_snapshot() {
     };
     let live = build_live(vec![reply]);
     let result = live.memory().await.expect("memory");
+    // Every supplied metric must survive the round trip.
     assert_eq!(result.total, Some(1_000_000));
     assert_eq!(result.processes, Some(200_000));
+    assert_eq!(result.processes_used, Some(180_000));
+    assert_eq!(result.system, Some(800_000));
+    assert_eq!(result.atom, Some(10_000));
+    assert_eq!(result.atom_used, Some(9_000));
+    assert_eq!(result.binary, Some(50_000));
+    assert_eq!(result.code, Some(300_000));
     assert_eq!(result.ets, Some(20_000));
 }
 
@@ -1032,15 +1141,26 @@ async fn application_master_child_round_trip_returns_some_pid() {
         Term::Atom(Atom::from_utf8(b"my_app").expect("atom")),
     ]);
     let master_pid = Pid::new(node, 50, 0, 1);
-    let live = build_live(vec![reply]);
+    let (live, sent) = build_live_recorded(vec![reply]);
     let result = live
-        .application_master_child(master_pid)
+        .application_master_child(master_pid.clone())
         .await
         .expect("application_master_child");
     assert_eq!(
         result,
         Some(child_pid),
         "expected Some(child_pid) for 2-tuple reply"
+    );
+    // The recorded request must carry the requested master identity, not
+    // just any pid argument.
+    assert_eq!(
+        sent_calls(&sent.lock().expect("sent lock")),
+        vec![(
+            "application_master".to_owned(),
+            "get_child".to_owned(),
+            vec![Term::Pid(master_pid)]
+        )],
+        "the outgoing request must target get_child with the master pid"
     );
 }
 
@@ -1060,16 +1180,16 @@ async fn application_master_child_round_trip_returns_some_pid() {
 async fn drive_codec_badrpc_reply_surfaces_as_cluster_bad_rpc() {
     let live = build_live(vec![badrpc_nodedown_reply()]);
     let err = live.net_kernel_state().await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ClusterTokioClientError::Cluster {
-                call: "net_kernel_state",
-                source: erly_inspect::cluster::SessionError::BadRpc(_)
-            }
-        ),
-        "expected Cluster(BadRpc(_)) from drive_codec is_badrpc check; got {err:?}"
-    );
+    let ClusterTokioClientError::Cluster { call, source } = err else {
+        panic!("expected Cluster wrapper, got a different variant");
+    };
+    assert_eq!(call, "net_kernel_state");
+    // The badrpc guard selects the whole envelope: the reason the mock
+    // supplied must survive the drive_codec path.
+    let erly_inspect::cluster::SessionError::BadRpc(reason) = source else {
+        panic!("expected SessionError::BadRpc from drive_codec is_badrpc check");
+    };
+    assert_eq!(reason, atom_term("nodedown"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,10 +1235,21 @@ async fn nodes_connected_round_trip_returns_node_list() {
         elements: vec![node_atom],
         tail: Box::new(Term::Nil),
     };
-    let live = build_live(vec![reply]);
+    let (live, sent) = build_live_recorded(vec![reply]);
     let result = live.nodes_connected().await.expect("nodes_connected");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].as_str(), "hidden@127.0.0.1");
+    // The request must select the connected-node route (`nodes(connected)`),
+    // not the plain visible-nodes `erlang:nodes/0` call.
+    assert_eq!(
+        sent_calls(&sent.lock().expect("sent lock")),
+        vec![(
+            "erlang".to_owned(),
+            "nodes".to_owned(),
+            vec![atom_term("connected")]
+        )],
+        "nodes_connected must send the connected selector"
+    );
 }
 
 // -- ets_first_keys ----------------------------------------------------------
@@ -1139,12 +1270,76 @@ async fn ets_first_keys_returns_keys_when_companion_present() {
             tail: Box::new(Term::Nil),
         },
     ]);
-    let live = build_live(vec![probe_reply, keys_reply]);
+    let (live, sent) = build_live_recorded(vec![probe_reply, keys_reply]);
     let keys = live
         .ets_first_keys(EtsTableId::Name(Atom::known("my_table")), 5)
         .await
         .expect("ets_first_keys");
     assert_eq!(keys, vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
+    // Both RPC legs went out, in order: the companion probe, then the
+    // companion verb carrying the table and the requested count.
+    assert_eq!(
+        sent_calls(&sent.lock().expect("sent lock")),
+        vec![
+            (
+                "code".to_owned(),
+                "which".to_owned(),
+                vec![atom_term("erly_companion")]
+            ),
+            (
+                "erly_companion".to_owned(),
+                "ets_first_keys".to_owned(),
+                vec![atom_term("my_table"), Term::SmallInteger(5)]
+            ),
+        ],
+        "probe and companion call must be issued in order"
+    );
+}
+
+/// `ets_first_keys` spends ONE budget across the probe and the companion
+/// call: a probe reply that consumes part of it leaves the companion leg
+/// only the remainder, so a companion reply arriving past the shared
+/// deadline times out the whole call. A fresh per-leg deadline at the
+/// companion call would instead deliver the keys, which is the regression
+/// this test pins.
+///
+/// The poll delays are real wall clock against a 500 ms budget: the probe
+/// reply lands at ~100 ms, the companion reply at ~450 ms (within a fresh
+/// 500 ms leg budget, past the ~400 ms shared remainder).
+#[tokio::test]
+async fn ets_first_keys_companion_leg_gets_no_fresh_deadline() {
+    use erly_inspect::cluster::tokio::EtsTableId;
+    let probe_reply = atom_term("preloaded");
+    let keys_reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let (adapter, sent) = SlowPollAdapter::new(
+        vec![probe_reply, keys_reply],
+        vec![Duration::from_millis(100), Duration::from_millis(450)],
+    );
+    let mut live = ClusterTokioClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+    live.set_timeout(Duration::from_millis(500));
+
+    let err = live
+        .ets_first_keys(EtsTableId::Name(Atom::known("my_table")), 5)
+        .await
+        .expect_err("the shared budget must expire during the companion wait");
+    assert!(
+        matches!(&err, ClusterTokioClientError::RpcTimeout { call } if *call == "ets_first_keys"),
+        "expected RpcTimeout from the shared deadline, got {err:?}"
+    );
+    // Raw send count first, so a spurious extra send of any message shape
+    // fails here before the shape-filtered assertions below.
+    assert_eq!(
+        sent.lock().expect("sent lock").len(),
+        2,
+        "the probe and the companion call must both be sent; \
+         the deadline expires waiting for the companion reply"
+    );
 }
 
 /// `ets_first_keys` surfaces `CompanionRequired` when the probe reports the
@@ -1153,21 +1348,38 @@ async fn ets_first_keys_returns_keys_when_companion_present() {
 #[tokio::test]
 async fn ets_first_keys_companion_absent_surfaces_companion_required() {
     use erly_inspect::cluster::tokio::{ClusterError, EtsTableId};
-    let live = build_live(vec![atom_term("non_existing")]);
+    let (live, sent) = build_live_recorded(vec![atom_term("non_existing")]);
     let err = live
         .ets_first_keys(EtsTableId::Name(Atom::known("my_table")), 5)
         .await
         .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ClusterTokioClientError::Cluster {
-                call: "ets_first_keys",
-                source: erly_inspect::cluster::SessionError::Cluster(
-                    ClusterError::CompanionRequired { .. }
-                )
-            }
-        ),
-        "expected Cluster(Cluster(CompanionRequired)), got {err:?}"
+    let ClusterTokioClientError::Cluster { call, source } = err else {
+        panic!("expected Cluster wrapper, got a different variant");
+    };
+    assert_eq!(call, "ets_first_keys");
+    // The raw send count must be exactly the one probe request: a second
+    // recorded send of any message shape means the companion call was not
+    // suppressed.
+    assert_eq!(
+        sent.lock().expect("sent lock").len(),
+        1,
+        "only the companion probe may be sent"
+    );
+    // The diagnostic must name the absent companion module.
+    let erly_inspect::cluster::SessionError::Cluster(ClusterError::CompanionRequired { module }) =
+        source
+    else {
+        panic!("expected Cluster(CompanionRequired), got a different error");
+    };
+    assert_eq!(module.as_str(), "erly_companion");
+    // Only the companion probe was sent; the companion call is suppressed.
+    assert_eq!(
+        sent_calls(&sent.lock().expect("sent lock")),
+        vec![(
+            "code".to_owned(),
+            "which".to_owned(),
+            vec![atom_term("erly_companion")]
+        )],
+        "a missing companion must stop the sequence after the probe"
     );
 }

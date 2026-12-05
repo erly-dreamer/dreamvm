@@ -96,6 +96,8 @@ fn all_loaded_preloaded_atom_decodes() {
     let entry = tuple2(atom_term("erlang"), atom_term("preloaded"));
     let term = proper_list(vec![entry]);
     let result = parse_all_loaded_reply(term).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].module.as_str(), "erlang");
     assert_eq!(result[0].source, ModuleSource::Preloaded);
 }
 
@@ -105,6 +107,8 @@ fn all_loaded_cover_compiled_atom_decodes() {
     let entry = tuple2(atom_term("mymod"), atom_term("cover_compiled"));
     let term = proper_list(vec![entry]);
     let result = parse_all_loaded_reply(term).unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].module.as_str(), "mymod");
     assert_eq!(result[0].source, ModuleSource::CoverCompiled);
 }
 
@@ -136,8 +140,8 @@ fn all_loaded_non_list_is_unexpected_reply() {
             result,
             Err(CodeError::UnexpectedReply {
                 call: "code:all_loaded",
-                ..
-            })
+                got: TermDescription::Atom(ref got),
+            }) if got == "badrpc"
         ),
         "{result:?}"
     );
@@ -153,8 +157,8 @@ fn all_loaded_non_tuple_element_is_wrong_element_type() {
             result,
             Err(CodeError::WrongElementType {
                 call: "code:all_loaded",
-                ..
-            })
+                got: TermDescription::Atom(ref got),
+            }) if got == "not_a_tuple"
         ),
         "{result:?}"
     );
@@ -172,7 +176,7 @@ fn all_loaded_integer_module_is_wrong_value_type() {
             Err(CodeError::WrongValueType {
                 key: "module",
                 call: "code:all_loaded",
-                ..
+                got: TermDescription::Integer(99),
             })
         ),
         "{result:?}"
