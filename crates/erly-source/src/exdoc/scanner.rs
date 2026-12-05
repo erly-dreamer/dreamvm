@@ -47,7 +47,7 @@ pub fn extract_docs(source: &str) -> DocAttributes {
 /// A byte prefilter rejects files without candidate spellings. Candidate
 /// files use a bare tree-sitter parse and early-return walk, avoiding the
 /// green tree, parse diagnostics, and kind-string storage built by the
-/// crate's full [`crate::parse`] result.
+/// crate's full [`crate::parse::parse()`] result.
 pub fn probe(source: &str) -> bool {
     check_source_len(source.len());
     if !has_probe_candidate(source) {

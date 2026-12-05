@@ -90,7 +90,7 @@ pub fn extract(source: &str) -> ElixirSource {
 /// A byte prefilter rejects files without the `defmodule` spelling.
 /// Candidate files use a bare tree-sitter parse and early-return walk,
 /// avoiding the green tree, parse diagnostics, and kind strings built by
-/// the crate's full [`crate::parse`] result.
+/// the crate's full [`crate::parse::parse()`] result.
 ///
 /// A positive probe is a cheap prefilter, not a guarantee: [`extract`]
 /// additionally requires a recognisable body (`do` block or `do:` value)

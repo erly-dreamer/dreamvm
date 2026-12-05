@@ -58,9 +58,9 @@
 //!
 //! ## Related crates
 //!
-//! - `crate::parse`: the tree-sitter parse this module walks. Callers wanting
-//!   the lossless CST, kind strings, or parse diagnostics alongside the
-//!   structural records use `erly-source`'s [`crate::ParsedSource`] directly.
+//! - [`crate::ParsedSource`]: the crate's full parse result (lossless CST,
+//!   kind strings, parse diagnostics) for callers wanting them alongside
+//!   the structural records. This module walks the same tree-sitter parse.
 //! - this crate's sibling module `crate::exdoc`: decodes Elixir module
 //!   attributes (`@doc`, `@moduledoc`, `@typedoc`, `@spec`). This module
 //!   skips module attributes.
