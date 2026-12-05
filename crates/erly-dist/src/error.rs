@@ -54,11 +54,14 @@ pub enum DistError {
         got: usize,
     },
 
-    /// A length-prefixed frame declared a body shorter than the minimum
-    /// valid size.
+    /// A frame or its control message broke a framing or protocol shape
+    /// invariant.
     ///
-    /// For example, a post-handshake frame needs at least one byte for
-    /// the distribution-header tag plus the ETF version magic.
+    /// Covers bodies shorter than their minimum size (for example a
+    /// fragment frame without its 16 bytes of sequence and fragment ids),
+    /// fragment sequencing violations, and control
+    /// tuples whose fields have the wrong shape. `reason` names the
+    /// specific invariant.
     BadFraming {
         /// Human-readable description of the constraint violated.
         reason: &'static str,
@@ -80,12 +83,12 @@ pub enum DistError {
         tag: u8,
     },
 
-    /// A `'D'`-tagged distribution header used an unsupported feature.
+    /// A distribution header used a feature this connection did not
+    /// negotiate.
     ///
-    /// Kept for non-atom-cache header shapes that are still out of scope
-    /// (e.g. fragmentation-related `'E'`/`'F'` bytes inside the `'D'`
-    /// path). Atom-cache-specific failures surface as [`DistError::AtomCache`]
-    /// instead.
+    /// Currently raised when a header carries atom-cache entries although
+    /// `DFLAG_DIST_HDR_ATOM_CACHE` was not negotiated. Failures inside a
+    /// negotiated atom cache surface as [`DistError::AtomCache`] instead.
     UnsupportedDistributionHeader {
         /// Human-readable description of the unsupported feature.
         reason: &'static str,

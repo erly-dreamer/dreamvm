@@ -366,7 +366,8 @@ pub enum DistMessage {
     /// The encoder picks the opcode automatically.
     ///
     /// Wire shape (op 2): `{2, Unused, ToPid}` + payload. The `Unused` slot
-    /// is sent as `nil` and ignored on decode per the spec.
+    /// is sent as the empty atom `''`, as OTP sends it; decoding rejects
+    /// any other value with [`DistError::SendUnusedNotEmpty`](crate::DistError::SendUnusedNotEmpty).
     /// Wire shape (op 12): `{12, Unused, ToPid, Token}` + payload.
     /// Reference: `erl_dist_protocol.md` `SEND` / `SEND_TT`.
     Send {
@@ -385,7 +386,8 @@ pub enum DistMessage {
     /// The encoder picks the opcode automatically.
     ///
     /// Wire shape (op 3): `{3, FromPid, ToPid, Reason}` (4-tuple).
-    /// Wire shape (op 13): `{13, FromPid, ToPid, Reason, Token}` (5-tuple).
+    /// Wire shape (op 13): `{13, FromPid, ToPid, Token, Reason}` (5-tuple;
+    /// the token precedes the reason).
     /// Reference: `erl_dist_protocol.md` `EXIT` / `EXIT_TT`.
     Exit {
         /// The exiting process.
@@ -405,8 +407,8 @@ pub enum DistMessage {
     /// The encoder picks the opcode automatically.
     ///
     /// Wire shape (op 6): `{6, FromPid, Unused, ToName}` + payload. The `Unused`
-    /// slot is a 4-tuple's second element; it is sent as `nil` and ignored
-    /// on decode.
+    /// slot is sent as the empty atom `''` and, as in OTP, not checked on
+    /// decode.
     /// Wire shape (op 16): `{16, FromPid, Unused, ToName, Token}` + payload.
     /// Reference: `erl_dist_protocol.md` `REG_SEND` / `REG_SEND_TT`.
     RegSend {
@@ -444,7 +446,8 @@ pub enum DistMessage {
     /// The encoder picks the opcode automatically.
     ///
     /// Wire shape (op 8): `{8, FromPid, ToPid, Reason}` (4-tuple).
-    /// Wire shape (op 18): `{18, FromPid, ToPid, Reason, Token}` (5-tuple).
+    /// Wire shape (op 18): `{18, FromPid, ToPid, Token, Reason}` (5-tuple;
+    /// the token precedes the reason).
     /// Reference: `erl_dist_protocol.md` `EXIT2` / `EXIT2_TT`.
     Exit2 {
         /// The signalling process.
@@ -505,8 +508,11 @@ pub enum DistMessage {
     /// op 23 (`DOP_SEND_SENDER_TT`) is used when `trace_token` is `Some`.
     /// The encoder picks the opcode automatically.
     ///
-    /// Emitted instead of [`DistMessage::Send`] when `DFLAG_SEND_SENDER`
-    /// is negotiated. Wire shape (op 22): `{22, FromPid, ToPid}` + payload.
+    /// The caller chooses this variant over [`DistMessage::Send`];
+    /// [`Connection::send`](crate::Connection::send) rejects it with
+    /// [`DistError::FeatureNotNegotiated`](crate::DistError::FeatureNotNegotiated)
+    /// unless `DFLAG_SEND_SENDER` was negotiated.
+    /// Wire shape (op 22): `{22, FromPid, ToPid}` + payload.
     /// Wire shape (op 23): `{23, FromPid, ToPid, Token}` + payload.
     /// Reference: `erl_dist_protocol.md` `SEND_SENDER` / `SEND_SENDER_TT`.
     SendSender {
@@ -664,7 +670,9 @@ pub enum DistMessage {
         function: Atom,
         /// Arity of the function.
         arity: u32,
-        /// The argument list as an ETF term (a proper list).
+        /// The argument list as an ETF term. OTP senders emit a proper
+        /// list of `arity` elements; the codec passes the decoded term
+        /// through without checking its shape.
         arg_list: Term,
         /// Spawn options list, carrying an improper tail if the peer sent one.
         options: SpawnOptList,

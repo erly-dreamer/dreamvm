@@ -14,9 +14,8 @@
 //! ```no_run
 //! use erly_dist::{
 //!     DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-//!     HandshakeRole,
+//!     HandshakeRole, NodeName,
 //! };
-//! use erly_symbols::NodeName;
 //! use std::io::{Read, Write};
 //! use std::net::TcpStream;
 //!
@@ -90,8 +89,14 @@
 //! authenticates both nodes via a challenge-response keyed by the
 //! cookie and negotiates capabilities (which message formats, atom
 //! caching, fragmentation). After the handshake, both sides exchange
-//! messages encoded as Erlang external term format with a distribution
-//! header (atom-cache references, fragmentation markers).
+//! messages encoded as Erlang external term format. [`Connection::send`]
+//! frames each message with a distribution header carrying atom-cache
+//! references when the atom cache (`DFLAG_DIST_HDR_ATOM_CACHE`) is
+//! negotiated, and with the plain pass-through framing otherwise; with
+//! fragments also negotiated, a large atom-cache message becomes a
+//! fragment header frame followed by continuation frames as needed.
+//! Inbound, [`Connection::feed_bytes`] decodes each of these shapes,
+//! reassembling fragments when they were negotiated.
 //!
 //! Outbound encoding does not consume Rust call stack in proportion to
 //! [`Term`] nesting depth. [`Connection::send`] uses explicit
@@ -134,7 +139,8 @@
 //!
 //! - `blocking` (`feature = "blocking"`) - blocking dist adapter over TCP.
 //! - `tokio` (`feature = "tokio"`) - async dist adapter over tokio TCP.
-//! - `blocking::tls` / `tokio::tls` (`feature = "tls"`) - TLS variants.
+//! - `blocking::tls` (`features = ["blocking", "tls"]`) /
+//!   `tokio::tls` (`features = ["tokio", "tls"]`) - TLS variants.
 //! - `erly-etf` - the term format used inside dist messages.
 //! - [`rpc`] - higher-level `rpc:call` / `erpc:call` state machine
 //!   layered on top of an established dist connection.

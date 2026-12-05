@@ -93,8 +93,10 @@
 //! - [`Pool::add_peer`] / [`Pool::add_peer_with_policy`] /
 //!   [`Pool::remove_peer`] - register and tear down a peer by node name.
 //! - [`Pool::with_peer`] - run a closure on one peer's adapter and `Rpc`.
-//! - [`Pool::fan_out`] - run a closure on every `Up` peer in parallel and
-//!   collect the results.
+//! - [`Pool::fan_out`] - run a closure in parallel on every `Up` peer and
+//!   collect the results. With [`PoolConfig::fan_out_wait_connecting`],
+//!   peers already `Connecting` when the call snapshots the pool are also
+//!   dispatched if they reach `Up` within the per-peer budget.
 //! - [`Pool::poll_events`] - drain lifecycle events (`PeerUp`, `PeerDown`,
 //!   reconnect transitions, queue overflow).
 //! - [`Pool::peers`] / [`Pool::healthy_count`] - snapshot current state.
@@ -105,16 +107,16 @@
 //!
 //! The shared configuration, event, snapshot, and fan-out types live in
 //! [`crate::pool`] and are re-exported here, so most callers do
-//! not name that crate directly.
+//! not name that module directly.
 //!
 //! ## Related modules
 //!
-//! - `crate::pool::tokio` - async sibling that drives each peer in its
-//!   own tokio task with the same public surface.
+//! - `crate::pool::tokio` (`features = ["pool", "tokio"]`) - the async
+//!   sibling, built on the same shared pool types.
 //! - [`crate::pool`] - shared config, event, snapshot, and result types.
 //! - [`crate`] - the `Adapter` trait and distribution protocol types.
 //! - [`crate::blocking`] - the plaintext TCP adapter most connectors use;
-//!   `crate::blocking::tls` for TLS.
+//!   `crate::blocking::tls` (also needs `feature = "tls"`) for TLS.
 //!
 //! ## Runtime stance
 //!

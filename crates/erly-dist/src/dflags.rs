@@ -6,13 +6,18 @@
 
 /// A named distribution capability flag from `dist.h`.
 ///
-/// Each variant carries its bit value via `as u64`. The bit values are
+/// [`DFlag::bits`] returns each variant's wire mask. The bit values are
 /// sourced verbatim from `erts/emulator/beam/dist.h` in the OTP source
 /// tree; references note the specific `#define` line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DFlag {
-    /// Node is published (visible in EPMD `NAMES_RESP`).
+    /// Publication bit. A hidden node clears it, and OTP classifies the
+    /// connection from the negotiated (intersected) flags: when the bit
+    /// survives negotiation the connection is visible (normal), otherwise
+    /// hidden (`dist_util.erl` `publish_flag/3`, `publish_type/1`). This
+    /// is a distribution handshake capability only; EPMD registration and
+    /// its `NAMES_RESP` listing are separate.
     ///
     /// `dist.h`: `DFLAG_PUBLISHED = 0x01`
     Published,
@@ -157,8 +162,11 @@ pub enum DFlag {
 
     /// Peer supports the `SEND_SENDER` control message (op 22).
     ///
-    /// When negotiated, `SEND` is replaced by `SEND_SENDER` in the
-    /// outbound direction.
+    /// The caller selects [`DistMessage::SendSender`](crate::DistMessage::SendSender)
+    /// over [`DistMessage::Send`](crate::DistMessage::Send);
+    /// [`Connection::send`](crate::Connection::send) rejects `SendSender`
+    /// unless this flag was negotiated, and never rewrites one family into
+    /// the other.
     ///
     /// `dist.h`: `DFLAG_SEND_SENDER = 0x80000`
     SendSender,
@@ -187,9 +195,12 @@ pub enum DFlag {
 
     /// Peer supports the `'E'`/`'F'` fragment distribution header.
     ///
-    /// Asserted in [`DFlags::default`] from v0.1. When negotiated,
-    /// outbound messages exceeding `FRAGMENT_SIZE` (64 KiB) are split
-    /// into `DIST_FRAG_HEADER` + `DIST_FRAG_CONT` frames; the inbound
+    /// Set in [`DFlags::default`]. When negotiated together with
+    /// [`DFlag::DistHdrAtomCache`], [`Connection::send`](crate::Connection::send)
+    /// splits a message body exceeding [`FRAGMENT_SIZE`](crate::FRAGMENT_SIZE)
+    /// (64 KiB) into a `DIST_FRAG_HEADER` frame followed by as many
+    /// `DIST_FRAG_CONT` frames as needed; its pass-through framing (no atom
+    /// cache) is never fragmented. The inbound
     /// reassembler buffers `'F'` continuations by sequence id and
     /// delivers the complete message when the final fragment arrives.
     ///
@@ -198,7 +209,7 @@ pub enum DFlag {
 
     /// Peer supports the version-6 `'N'` handshake packet (OTP 23+).
     ///
-    /// v0.1 targets dist version 6; this flag is mandatory.
+    /// DREAM speaks dist version 6, so this flag is mandatory.
     ///
     /// `dist.h`: `DFLAG_HANDSHAKE_23 = 0x1000000`
     Handshake23,
@@ -234,22 +245,18 @@ pub enum DFlag {
 
     /// Peer supports process aliases (`ALIAS_SEND`, op 33).
     ///
-    /// Required by v0.1: OTP 28's `gen:reply` for an alias-tagged
-    /// `From` lands on the wire as `ALIAS_SEND` (`gen.erl:549-550`),
-    /// so any `gen_server:call` reply (`rpc:call`, `gen_statem:call`,
-    /// ...) from a real BEAM peer arrives via this op. Set in
-    /// [`DFlags::default`].
-    ///
-    /// The replacement `DFLAG_ALTACT_SIG` (op 37) is OTP-28+ only and
-    /// not yet how OTP itself replies; the deprecation note in
-    /// `dist.h` is forward-looking.
+    /// Set in [`DFlags::default`]. A real BEAM peer delivers a message to
+    /// an alias (such as a `gen_server:call` reply, which is tagged with
+    /// the caller's alias) as `ALIAS_SEND` when only this flag is
+    /// negotiated. When [`DFlag::AltactSig`] is negotiated as well, an
+    /// OTP 28+ peer sends alias-targeted messages as `ALTACT_SIG_SEND`
+    /// (op 37) instead (`dist.c` `erts_dsig_send_msg`).
     ///
     /// `dist.h`: `DFLAG_ALIAS = 0x8_0000_0000` (bit 35)
     Alias,
 
     /// Peer supports `SPAWN_REQUEST` / `SPAWN_REPLY` family (ops
-    /// 29-32).  Set in [`DFlags::default`]; encode/decode shipped in
-    /// Wave 1.
+    /// 29-32).  Set in [`DFlags::default`].
     ///
     /// `dist.h`: `DFLAG_SPAWN = 0x1_0000_0000` (bit 32)
     Spawn,
@@ -264,8 +271,8 @@ pub enum DFlag {
     /// negotiation when the peer does not set it). When negotiated, op 37
     /// decodes to
     /// [`crate::DistMessage::AltactSigSend`] and a modern peer delivers
-    /// alias-targeted and priority signals (e.g. `gen_server:call` replies)
-    /// via this op rather than `ALIAS_SEND`.
+    /// alias-targeted and priority signals (such as alias-tagged
+    /// `gen_server:call` replies) via this op rather than `ALIAS_SEND`.
     ///
     /// `dist.h`: `DFLAG_ALTACT_SIG = 0x20 << 32` (bit 37)
     AltactSig,
@@ -370,7 +377,7 @@ impl DFlags {
 }
 
 impl Default for DFlags {
-    /// The recommended outgoing flag set for v0.1.
+    /// The recommended outgoing flag set.
     ///
     /// Mirrors `DFLAG_DIST_DEFAULT` in `dist.h` (`dist.h:113-123`) for a
     /// modern (OTP 23+) peer, minus the flags we explicitly reject or that
@@ -401,8 +408,7 @@ impl Default for DFlags {
     /// `DFLAG_DIST_DEFAULT` from OTP 28); negotiating it is what a modern node
     /// does. Once negotiated, an OTP-28+ peer delivers alias-targeted and
     /// priority signals as `ALTACT_SIG_SEND` (op 37) rather than `ALIAS_SEND`
-    /// (op 33) -- in particular every `rpc:call` / `gen_server:call` reply
-    /// (which is sent to an alias). Callers that decode replies must handle
+    /// (op 33), including alias-tagged `gen_server:call` replies. Callers that decode replies must handle
     /// [`crate::DistMessage::AltactSigSend`] accordingly ([`crate::rpc::Rpc`] does).
     ///
     /// The individual mandatory-25 flag bits (`EXTENDED_REFERENCES`,
