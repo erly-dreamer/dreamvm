@@ -49,6 +49,11 @@ fn source_bundle_excludes_text_and_cbor_crash_dumps() {
     }
 }
 
+/// The forwarded `embedded-otp` feature exposes the production archive: this
+/// test only pins the forwarding (the constant is wired through) and that the
+/// archive carries the measured production policy label with real bytes.
+/// Entry-level membership and compression are validated where the archive is
+/// produced, in `dreamvm-embedded-bundles`' own `build_archive_policy` suite.
 #[cfg(feature = "embedded-otp")]
 #[test]
 fn forwarded_embedded_otp_feature_exposes_production_archive() {

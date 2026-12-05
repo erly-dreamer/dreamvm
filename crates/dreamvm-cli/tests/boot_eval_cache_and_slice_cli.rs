@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use dreamvm_host_runtime::core_vm::PrevalidatedBootImage;
 use dreamvm_test::toolchain::output_bounded;
 
 const DREAMVM_BIN: &str = env!("CARGO_BIN_EXE_dreamvm");
@@ -89,6 +90,12 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
     assert!(stdout1.contains("\"first\""));
     assert!(stdout1.contains("\"val_one\""));
     assert!(stdout1.contains(&cwd_a.path().to_string_lossy().into_owned()));
+    // DREAM reports its own argv[0] basename as the progname (as OTP reports
+    // a bare `erl`), rendered by Elixir as a `~c` charlist.
+    assert!(
+        stdout1.contains(r#"[[~c"dreamvm"]]"#),
+        "progname: {stdout1}"
+    );
 
     let snaps = find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap");
     assert_eq!(snaps.len(), 1, "expected 1 boot snapshot: {snaps:?}");
@@ -103,7 +110,8 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
         );
     }
 
-    // 2. Warm hit in a DIFFERENT cwd, env, and argv never leaks stale values.
+    // 2. A second run with the boot cache present (its count is re-checked
+    // below) in a DIFFERENT cwd, env, and argv never leaks stale values.
     let out2 = Command::new(DREAMVM_BIN)
         .args([
             "elixir",
@@ -127,9 +135,26 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
     assert!(stdout2.contains("\"second_arg\""));
     assert!(stdout2.contains("\"val_two\""));
     assert!(stdout2.contains(&cwd_b.path().to_string_lossy().into_owned()));
+    assert!(
+        stdout2.contains(r#"[[~c"dreamvm"]]"#),
+        "progname: {stdout2}"
+    );
     assert!(!stdout2.contains("val_one"));
+    // The second run still finds exactly one snapshot, so no second image
+    // was minted. That count cannot tell a cache hit from a bypass, so
+    // reuse itself is not observed here; the session values above are the
+    // leak checks.
+    assert_eq!(
+        find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap").len(),
+        1,
+        "the warm run must not create a second boot snapshot"
+    );
 
-    // 3. Corrupting the cached .snap automatically discards and rebuilds it cleanly.
+    // 3. Corrupting the cached .snap automatically discards and rebuilds it.
+    //    The rebuilt file is validated by decoding it as a boot image rather
+    //    than by a size threshold, and no further subprocess runs here: a
+    //    fresh boot would print the same output, so restore-from-rebuild is
+    //    not observed by this fixture.
     fs::write(&snaps[0], b"corrupt_snap_bytes").expect("corrupt snap");
     let out3 = Command::new(DREAMVM_BIN)
         .args(["elixir", "-e", "System.halt(42)"])
@@ -138,12 +163,12 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
         .output()
         .expect("run after corruption");
     assert_eq!(out3.status.code(), Some(42));
-    assert!(
-        fs::metadata(&snaps[0]).expect("rebuilt snap").len() > 1024,
-        "corrupt snapshot should have been replaced cleanly"
-    );
+    let rebuilt = fs::read(&snaps[0]).expect("rebuilt snap");
+    PrevalidatedBootImage::from_bytes(&rebuilt)
+        .expect("corrupt snapshot was not replaced by a decodable boot image");
 
-    // 4. `erl -noshell -eval` warm cache preserves plain args, env, and exit code.
+    // 4. `erl -noshell -eval` preserves plain args, env, and exit code
+    //    (boot-cache reuse across tools is not observed here).
     let erl_out = Command::new(DREAMVM_BIN)
         .args([
             "erl",
@@ -457,7 +482,9 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         r#"["alpha"]|{ok,[["beta"]]}"#
     );
 
-    // 3. `-home <DIR>` with `.erlang` bypasses boot cache and evaluates `.erlang`.
+    // 3. `-home <DIR>` with a `.erlang` startup file evaluates that file. The
+    // boot-cache bypass this exercises is selection-side and is not
+    // independently observed here.
     let custom_home = tempfile::tempdir().expect("custom home");
     fs::write(
         custom_home.path().join(".erlang"),
@@ -483,7 +510,9 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         "from_custom_home_dot_erlang"
     );
 
-    // 4. Eval-cache uncaught exceptions rewrite synthetic module frames cleanly across seen, compile, and hit.
+    // 4. Eval-cache uncaught exceptions keep the synthetic eval module out of
+    // the stacktrace on every run (seen, compile, and hit). The per-phase
+    // cache route itself is not observed here.
     for run in 1..=3 {
         let boom = Command::new(DREAMVM_BIN)
             .args(["elixir", "-e", r#"raise "boom""#])
