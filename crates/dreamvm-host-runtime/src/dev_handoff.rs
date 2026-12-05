@@ -357,12 +357,21 @@ mod tests {
             .expect_err("ephemeral :0 bind must not register for mandatory handoff");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
-        // Fixed-port bind MUST register on `register.sock`.
-        let probe = TcpListener::bind("127.0.0.1:0").expect("reserve free port");
-        let fixed_addr = probe.local_addr().expect("fixed addr");
-        drop(probe);
-        let fixed = take_or_bind_listener_unix(&mut state, fixed_addr, None, Some(reg_str))
-            .expect("bind fixed listener");
+        // Fixed-port bind MUST register on `register.sock`. Reserving a free port by
+        // bind-then-drop can lose it to a concurrent process, so retry with a fresh
+        // reserved port when the rebind reports `AddrInUse`.
+        let (fixed, fixed_addr) = (0..8)
+            .find_map(|_| {
+                let probe = TcpListener::bind("127.0.0.1:0").expect("reserve free port");
+                let addr = probe.local_addr().expect("fixed addr");
+                drop(probe);
+                match take_or_bind_listener_unix(&mut state, addr, None, Some(reg_str)) {
+                    Ok(listener) => Some((listener, addr)),
+                    Err(err) if err.kind() == io::ErrorKind::AddrInUse => None,
+                    Err(err) => panic!("bind fixed listener: {err}"),
+                }
+            })
+            .expect("bind fixed listener after retries");
         assert_eq!(fixed.local_addr().unwrap(), fixed_addr);
         let (stream, _) = reg_listener
             .accept()
