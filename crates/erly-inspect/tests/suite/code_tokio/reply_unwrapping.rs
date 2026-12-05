@@ -4,6 +4,7 @@ use erly_etf::Term;
 use erly_symbols::Atom;
 
 use erly_inspect::code::tokio::{CodeTokioClient, CodeTokioClientError};
+use erly_inspect::code::{CodeError, TermDescription};
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
@@ -515,12 +516,28 @@ async fn advanced_async_methods_preserve_misses_errors_and_badrpc() {
         )])
     );
     assert_eq!(live.module_md5(&[]).await.unwrap(), None);
-    assert!(matches!(
-        live.modified_modules().await,
-        Err(CodeTokioClientError::Codec(_))
-    ));
-    assert!(matches!(
-        live.get_chunk(&[], "Atom").await,
-        Err(CodeTokioClientError::BadRpc { .. })
-    ));
+    // The codec miss carries its call label and the offending term shape.
+    let modified_modules = live.modified_modules().await;
+    assert!(
+        matches!(
+            &modified_modules,
+            Err(CodeTokioClientError::Codec(CodeError::UnexpectedReply {
+                call: "code:modified_modules",
+                got: TermDescription::Atom(atom),
+            })) if atom.as_str() == "wrong"
+        ),
+        "expected Codec(UnexpectedReply) for code:modified_modules, got {modified_modules:?}"
+    );
+    // The badrpc lift carries its call label and the preserved reason term.
+    let chunk = live.get_chunk(&[], "Atom").await;
+    assert!(
+        matches!(
+            &chunk,
+            Err(CodeTokioClientError::BadRpc {
+                call: "code:get_chunk",
+                reason,
+            }) if **reason == atom_term("badarg")
+        ),
+        "expected BadRpc for code:get_chunk preserving badarg, got {chunk:?}"
+    );
 }

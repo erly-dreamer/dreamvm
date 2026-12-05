@@ -4,7 +4,7 @@ use dreamvm_test_support::otp_harness::mock::{atom_term, mock_rpc};
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_dist::DistMessage;
 use erly_etf::Term;
-use erly_inspect::code::tokio::{CodeTokioClient, CodeTokioClientError};
+use erly_inspect::code::tokio::{CodeMode, CodeTokioClient, CodeTokioClientError};
 use erly_symbols::Atom;
 
 fn build_live(
@@ -74,7 +74,8 @@ async fn decode_error_leaves_connection_usable() {
 
     let first = live.all_loaded().await;
     assert!(matches!(first, Err(CodeTokioClientError::Codec(_))));
-    live.get_mode().await.expect("second call");
+    let mode = live.get_mode().await.expect("second call");
+    assert_eq!(mode, CodeMode::Interactive);
     assert_eq!(sent.lock().unwrap().len(), 2);
 }
 
