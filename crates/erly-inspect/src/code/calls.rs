@@ -202,6 +202,10 @@ impl RpcCall for ModifiedModules {
 }
 
 /// Typed `code:clash()` call.
+///
+/// `code:clash/0` writes its clash report to the remote RPC caller's
+/// group leader and returns only the `ok` completion; the report is
+/// delivered separately from this call's return value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Clash;
 
@@ -254,6 +258,32 @@ impl RpcCall for GetDoc {
     }
 
     fn decode(reply: Term) -> Result<Self::Output, Self::Error> {
-        parse_get_doc_reply(reply, "code:get_doc")
+        parse_get_doc_reply(reply, "code:get_doc/1")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code::CodeError;
+
+    /// `GetDoc::decode` names the call with its arity in error contexts,
+    /// matching the envelope label `code:get_doc/1` and the blocking and
+    /// tokio wrappers.
+    #[test]
+    fn get_doc_decode_errors_carry_the_arity() {
+        // A well-formed non-badrpc reply of the wrong shape (arity 3).
+        let reply = Term::Tuple(vec![
+            Term::Atom(Atom::known("ok")),
+            Term::Atom(Atom::known("docs_v1")),
+            Term::Nil,
+        ]);
+        let err = GetDoc::decode(reply).expect_err("wrong reply shape must fail");
+        match err {
+            CodeError::UnexpectedReply { call, .. } => {
+                assert_eq!(call, "code:get_doc/1");
+            }
+            other => panic!("expected UnexpectedReply, got {other:?}"),
+        }
     }
 }

@@ -395,10 +395,12 @@ pub fn parse_get_debug_info_reply(mut term: Term) -> Result<DebugInfo, CodeError
 
 /// Parse `code:module_md5/1`.
 ///
-/// The digest is the BEAM file's checksum field, always 16 bytes
-/// (`CHECKSUM_SIZE` in `erts/emulator/beam/beam_file.h`); any other width is
-/// a typed error. Named chunk extraction (`code:get_chunk/2`) is
-/// variable-size and keeps [`parse_get_chunk_reply`].
+/// The digest is computed from the object code (OTP delegates to
+/// `erts_internal:beamfile_module_md5/1`), so it is always an MD5-sized
+/// 16-byte value; any other width is a typed error, and OTP's
+/// `undefined` reply maps to `Ok(None)`. Named chunk extraction
+/// (`code:get_chunk/2`) is variable-size and keeps
+/// [`parse_get_chunk_reply`].
 pub fn parse_module_md5_reply(term: Term) -> Result<Option<Vec<u8>>, CodeError> {
     let call = "code:module_md5";
     parse_optional_binary(term, call)?.map_or(Ok(None), |bytes| {

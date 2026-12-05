@@ -1,6 +1,6 @@
 //! Error type for the async `code` tokio wrapper.
 //!
-//! Mirrors `erly-code-blocking::CodeClientError`, replacing
+//! Mirrors `crate::code::blocking::CodeClientError`, replacing
 //! `DistBlockingError` with `DistTokioError` and the `BlockingError` impl
 //! with `From<DriveError<A::Error>>` required by `AsyncClient`.
 

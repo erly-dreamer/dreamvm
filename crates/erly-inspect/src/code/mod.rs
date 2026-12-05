@@ -3,8 +3,9 @@
 //! Encodes `code` BIF calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
 //! connection management. If you want to call a live code server
-//! from Rust, use `erly-code-blocking` or `erly-code-tokio` instead,
-//! which drive this codec over a dist connection.
+//! from Rust, use the `crate::code::blocking` client (or its
+//! `crate::code::tokio` sibling, feature `tokio`) instead: those
+//! clients drive this codec over a dist connection.
 //!
 //! ## Quick start
 //!
@@ -111,12 +112,12 @@
 //! variants for specific decoder failures. `BadRpc` retains the peer's
 //! reason term verbatim.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-code-blocking` - blocking client that owns the dist
+//! - `crate::code::blocking` - blocking client that owns the dist
 //!   connection and drives this codec. Start here if you want to call
 //!   a live code server.
-//! - `erly-code-tokio` - async tokio sibling.
+//! - `crate::code::tokio` - async tokio sibling (feature `tokio`).
 //!
 //! ## Runtime stance
 //!

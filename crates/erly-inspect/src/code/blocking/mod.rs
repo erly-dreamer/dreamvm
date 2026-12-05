@@ -8,10 +8,8 @@
 //!
 //! ```no_run
 //! use erly_inspect::code::blocking::{
-//!     CodeClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole,
+//!     Atom, CodeClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, NodeName,
 //! };
-//! use erly_symbols::Atom;
-//! use erly_symbols::NodeName;
 //!
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
@@ -47,7 +45,8 @@
 //! except the reply is typed (`Vec<ModuleEntry>` rather than a raw list
 //! of `{Module, Loaded}` tuples).
 //!
-//! If you need async rather than blocking, use `erly-code-tokio`. If
+//! If you need async rather than blocking, use `crate::code::tokio`
+//! (enable this crate's `tokio` feature). If
 //! you need full protocol control (custom transport, pooling, etc.),
 //! use the [`crate::code`] codec directly.
 //!
@@ -66,29 +65,36 @@
 //!   the old version; returns `SoftPurgeResult::BlockedByProcess`),
 //!   `add_path` / `add_patha` / `add_pathz`, bulk `add_paths` /
 //!   `add_pathsa` / `add_pathsz`, `del_path` / `del_paths`, `set_path`,
-//!   `replace_path` / `replace_path_cache`, `clear_cache`, `load_file`,
+//!   `replace_path`, `clear_cache`, `load_file`,
 //!   `load_abs` / `load_abs2`, `load_binary`, `ensure_loaded`,
-//!   `atomic_load`, `ensure_modules_loaded`, `delete`.
+//!   `atomic_load`, `ensure_modules_loaded`, `delete`. The add, `set_path`,
+//!   and `replace_path` mutations also have explicit-cache counterparts
+//!   taking a [`crate::code::PathCache`] flag: `add_path_cache`,
+//!   `add_patha_cache`, `add_pathz_cache`, `add_paths_cache`,
+//!   `add_pathsa_cache`, `add_pathsz_cache`, `set_path_cache`, and
+//!   `replace_path_cache` (`del_path` / `del_paths` have none).
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
 //! The codec types ([`crate::code::ModuleEntry`], [`crate::code::ModuleSource`],
 //! [`crate::code::ModuleStatus`], [`crate::code::PurgeResult`], etc.) are
-//! re-exported so you do not need a separate `erly-code` dependency for
-//! the common cases.
+//! re-exported so you do not need to reach into the [`crate::code`] codec
+//! module for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-code` - the sans-io codec. Use directly if you drive your
+//! - [`crate::code`] - the sans-io codec. Use directly if you drive your
 //!   own transport.
-//! - `erly-code-tokio` - async tokio sibling with the same API shape.
+//! - `crate::code::tokio` - async tokio sibling with the same API shape
+//!   (enable this crate's `tokio` feature).
 //!
 //! ## Runtime stance
 //!
 //! Blocking. The client owns a TCP connection thread. Each method call
-//! blocks until the reply arrives or the configured timeout expires.
-//! [`CodeClient`] is not `Clone`; share it via `Arc<Mutex<>>` if
-//! multiple callers need access.
+//! blocks until the reply arrives or the per-call timeout expires; that
+//! timeout is a reply-wait budget (see [`CodeClient::rpc_timeout`]) and
+//! does not cover the initial send. [`CodeClient`] is not `Clone`; share
+//! it via `Arc<Mutex<>>` if multiple callers need access.
 mod client;
 mod error;
 
@@ -97,10 +103,10 @@ pub use client::CodeClient;
 pub use error::CodeClientError;
 
 // Re-export the sans-io sibling's typed shapes so blocking-client callers
-// do not need a second dep just to name `CodeError`, `ModuleEntry`, etc.
+// do not need a second import just to name `CodeError`, `ModuleEntry`, etc.
 // Per ADR 0017's API-stability commitment. The codec's `encode_*` /
 // `parse_*` functions are not forwarded: driving the codec by hand means
-// taking the `erly-code` dependency deliberately.
+// importing them from the [`crate::code`] module deliberately.
 pub use crate::code::{
     AddPathOutcome, AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeError, CodeMode,
     DebugInfo, DelPathOutcome, DeleteResult, DocOutcome, DocSource, EnsureModulesLoadedOutcome,

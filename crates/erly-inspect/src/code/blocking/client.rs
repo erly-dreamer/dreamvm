@@ -77,21 +77,23 @@ impl CodeClient<DistConnection> {
 impl<A: Adapter> CodeClient<A> {
     /// Build a `CodeClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`CodeClient::connect`] when the caller already holds
-    /// an authenticated `(adapter, rpc, peer_info)` triple -- chain
-    /// several client constructors on a single connection without
-    /// re-running EPMD lookup + dist handshake. Also the entry point
-    /// tests use to drive the lifecycle through a recording
+    /// Constructor for wiring a non-default transport, or for accepting an
+    /// already-authenticated `(adapter, rpc, peer_info)` triple produced
+    /// elsewhere (for example by another facade that already ran the EPMD
+    /// lookup + dist handshake). The parts are **moved into this client**;
+    /// serving several BIF-family clients from one connection requires a
+    /// caller-supplied transport that supports sharing. Also the entry
+    /// point tests use to drive the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock::MockAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
 
-    /// The per-call RPC timeout (the round-trip deadline each query waits
-    /// for a reply before returning [`CodeClientError::RpcTimeout`]).
-    /// Defaults to 5s.
+    /// The per-call RPC timeout: a reply-wait budget checked between
+    /// driver steps, not a whole-operation deadline. It does not cover
+    /// the initial send, and no individual adapter send is capped by it.
+    /// Defaults to 5s; [`CodeClientError::RpcTimeout`] surfaces when the
+    /// budget elapses before a reply arrives.
     pub fn rpc_timeout(&self) -> Duration {
         self.0.rpc_timeout()
     }
@@ -103,7 +105,11 @@ impl<A: Adapter> CodeClient<A> {
         self.0.set_rpc_timeout(timeout);
     }
 
-    /// The validated identity of the remote peer.
+    /// The identity of the remote peer this client was constructed with.
+    ///
+    /// [`connect`](Self::connect) records the identity the completed
+    /// dist handshake produced; [`with_adapter`](Self::with_adapter)
+    /// stores the caller-supplied [`PeerInfo`] verbatim.
     pub fn peer(&self) -> &PeerInfo {
         self.0.peer()
     }
@@ -118,8 +124,10 @@ impl<A: Adapter> CodeClient<A> {
 
     /// Query `code:all_loaded()`.
     ///
-    /// Returns the list of all currently loaded modules with their source
-    /// locations (`File(path)`, `Preloaded`, or `CoverCompiled`).
+    /// Returns every module the peer currently has loaded, each with the
+    /// recorded origin of its object code (`File(path)`, `Preloaded`, or
+    /// `CoverCompiled`). This is the loaded-module table; path lookup is
+    /// a separate question answered by [`which`](Self::which).
     ///
     /// Reference: `lib/kernel/src/code.erl:794-797`.
     pub fn all_loaded(&mut self) -> Result<Vec<ModuleEntry>, CodeClientError> {
@@ -626,7 +634,11 @@ impl<A: Adapter> CodeClient<A> {
     /// Atomically load every requested module.
     ///
     /// **Destructive.** OTP loads all items together or leaves all modules
-    /// unchanged when preparation fails.
+    /// unchanged when preparation fails. A local [`CodeClientError::RpcTimeout`]
+    /// or [`CodeClientError::NodeDown`] means this caller stopped observing
+    /// the round trip before the reply; the peer may or may not have
+    /// completed the load, and the outcome cannot be established from the
+    /// interruption alone.
     pub fn atomic_load(
         &mut self,
         items: &[AtomicLoadItem],
@@ -670,12 +682,20 @@ impl<A: Adapter> CodeClient<A> {
     }
 
     /// Return runtime debugger metadata for `module`.
+    ///
+    /// Requires OTP 28.0 or later on the peer (the BIF's `-doc` marks it
+    /// `since OTP 28.0`); older peers answer with a badrpc `undef`.
     pub fn get_debug_info(&mut self, module: &Atom) -> Result<DebugInfo, CodeClientError> {
         let reply = self.0.run_rpc(encode_get_debug_info_call(module))?;
         parse_get_debug_info_reply(reply).map_err(Into::into)
     }
 
-    /// Compute the module MD5 recorded by a BEAM binary.
+    /// Compute the module MD5 digest from a BEAM binary's object code.
+    ///
+    /// The digest is computed from the supplied bytes (`code:module_md5/1`
+    /// delegates to `erts_internal:beamfile_module_md5/1`); OTP's
+    /// `undefined` reply maps to `None`, returned for a binary without a
+    /// decodable module MD5.
     pub fn module_md5(&mut self, beam: &[u8]) -> Result<Option<Vec<u8>>, CodeClientError> {
         let reply = self.0.run_rpc(encode_module_md5_call(beam))?;
         parse_module_md5_reply(reply).map_err(Into::into)

@@ -87,13 +87,14 @@ impl CodeTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// Build a `CodeTokioClient` from caller-supplied parts.
     ///
-    /// Constructor for sharing an existing adapter across multiple BIF
-    /// families or wiring a non-default transport (TLS, bespoke).
-    /// Bypasses [`CodeTokioClient::connect`] when the caller already
-    /// holds an authenticated `(adapter, rpc, peer_info)` triple, letting
-    /// several client constructors share a single connection without
-    /// re-running EPMD lookup + dist handshake. Also the entry point
-    /// tests use to drive the lifecycle through a recording
+    /// Constructor for wiring a non-default transport, or for accepting an
+    /// already-authenticated `(adapter, rpc, peer_info)` triple produced
+    /// elsewhere (for example by another facade that already ran the EPMD
+    /// lookup + dist handshake). The parts are **moved into this client**:
+    /// `AsyncClient::spawn` drives the adapter from its own task, so
+    /// serving several BIF-family clients from one connection requires a
+    /// caller-supplied transport that supports sharing. Also the entry
+    /// point tests use to drive the lifecycle through a recording
     /// `dreamvm_test_support::otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(AsyncClient::spawn(adapter, rpc), peer_info)
@@ -113,7 +114,11 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
         self.0.set_rpc_timeout(timeout);
     }
 
-    /// The validated identity of the remote peer.
+    /// The identity of the remote peer this client was constructed with.
+    ///
+    /// `connect` records the identity the completed dist handshake
+    /// produced; [`Self::with_adapter`] stores the caller-supplied
+    /// [`PeerInfo`] verbatim.
     pub fn peer(&self) -> &PeerInfo {
         &self.1
     }
@@ -131,8 +136,10 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
 
     /// Query `code:all_loaded()`.
     ///
-    /// Returns the list of all currently loaded modules with their source
-    /// locations (`File(path)`, `Preloaded`, or `CoverCompiled`).
+    /// Returns every module the peer currently has loaded, each with the
+    /// recorded origin of its object code (`File(path)`, `Preloaded`, or
+    /// `CoverCompiled`). This is the loaded-module table; path lookup is
+    /// a separate question answered by [`which`](Self::which).
     ///
     /// Reference: `lib/kernel/src/code.erl:794-797`.
     pub async fn all_loaded(&self) -> Result<Vec<ModuleEntry>, CodeTokioClientError> {
@@ -674,7 +681,12 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     /// Atomically load every requested module.
     ///
     /// **Destructive.** OTP loads all items together or leaves all modules
-    /// unchanged when preparation fails.
+    /// unchanged when preparation fails. A local
+    /// [`CodeTokioClientError::RpcTimeout`] or
+    /// [`CodeTokioClientError::NodeDown`] means this caller stopped
+    /// observing the round trip before the reply; the peer may or may not
+    /// have completed the load, and the outcome cannot be established from
+    /// the interruption alone.
     pub async fn atomic_load(
         &self,
         items: &[AtomicLoadItem],
@@ -718,12 +730,20 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     }
 
     /// Return runtime debugger metadata for `module`.
+    ///
+    /// Requires OTP 28.0 or later on the peer (the BIF's `-doc` marks it
+    /// `since OTP 28.0`); older peers answer with a badrpc `undef`.
     pub async fn get_debug_info(&self, module: &Atom) -> Result<DebugInfo, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_get_debug_info_call(module)).await?;
         parse_get_debug_info_reply(reply).map_err(Into::into)
     }
 
-    /// Compute the module MD5 recorded by a BEAM binary.
+    /// Compute the module MD5 digest from a BEAM binary's object code.
+    ///
+    /// The digest is computed from the supplied bytes (`code:module_md5/1`
+    /// delegates to `erts_internal:beamfile_module_md5/1`); OTP's
+    /// `undefined` reply maps to `None`, returned for a binary without a
+    /// decodable module MD5.
     pub async fn module_md5(&self, beam: &[u8]) -> Result<Option<Vec<u8>>, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_module_md5_call(beam)).await?;
         parse_module_md5_reply(reply).map_err(Into::into)

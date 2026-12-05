@@ -1,6 +1,6 @@
 //! Async tokio client for OTP `code` server queries and mutations.
 //!
-//! The async counterpart of `erly-code-blocking`. Wraps the same sans-io
+//! The async counterpart of `crate::code::blocking`. Wraps the same sans-io
 //! codec ([`crate::code`]) and exposes the same typed API, but each method
 //! is `async fn` driven over a tokio dist adapter.
 //!
@@ -40,7 +40,7 @@
 //!
 //! ## Background
 //!
-//! This crate mirrors `erly-code-blocking` method-for-method. The
+//! This crate mirrors `crate::code::blocking` method-for-method. The
 //! difference is runtime: the blocking client owns a thread and blocks on
 //! each call; this client drives the same codec over a tokio task and
 //! awaits each call. Use this when your application is already tokio-based
@@ -74,10 +74,11 @@
 //! The codec types are re-exported from [`crate::code`] so you do not need
 //! a separate dependency for the common cases.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-code-blocking` - blocking sibling with the same API.
-//! - `erly-code` - the sans-io codec shared by both clients.
+//! - `crate::code::blocking` - blocking sibling with the same API
+//!   (feature `blocking`).
+//! - [`crate::code`] - the sans-io codec shared by both clients.
 //!
 //! ## Runtime stance
 //!
@@ -95,7 +96,7 @@ pub use error::CodeTokioClientError;
 // Re-export the sans-io sibling's typed shapes so callers do not need a
 // second dep just to name `CodeError`, `ModuleEntry`, etc. The codec's
 // `encode_*` / `parse_*` functions are not forwarded: driving the codec by
-// hand means taking the `erly-code` dependency deliberately.
+// hand means importing them from the [`crate::code`] module deliberately.
 pub use crate::code::{
     AddPathOutcome, AtomicLoadErrorReason, AtomicLoadItem, AtomicLoadOutcome, CodeError, CodeMode,
     DebugInfo, DelPathOutcome, DeleteResult, DocOutcome, DocSource, EnsureModulesLoadedOutcome,
