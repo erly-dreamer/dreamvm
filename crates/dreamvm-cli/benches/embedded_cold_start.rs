@@ -17,11 +17,12 @@
 //   historical row's: the pre-lowered BootImage it was compared against is retired.
 //
 // `BatchSize::PerIteration` makes Criterion end each measurement before it
-// drops the returned `VmIsolate`, so VM teardown is outside the boot rows.
+// drops the returned `VmIsolate`, so VM teardown is outside the boot rows;
+// `iter_with_large_drop` likewise keeps bundle teardown outside the construct
+// row.
 
 #![allow(missing_docs)]
 
-use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -58,8 +59,8 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
 
     let otp = OtpInstallation::discover().unwrap_or_else(|error| {
         panic!(
-            "embedded_cold_start requires the mise.toml-pinned OTP root through \
-             DREAMVM_OTP_ROOT: {error}"
+            "embedded_cold_start requires the mise.toml-pinned OTP, found through \
+             DREAMVM_OTP_ROOT or the `erl` on PATH: {error}"
         )
     });
     let disk_ebins = otp
@@ -98,7 +99,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     });
 
     group.bench_function("embedded_otp_bundle_construct", |b| {
-        b.iter(|| black_box(embedded_otp_bundle()));
+        b.iter_with_large_drop(embedded_otp_bundle);
     });
 
     group.bench_function("embedded_otp_boot_to_ready_image_disabled", |b| {
@@ -120,6 +121,9 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
 /// Boots through OTP's `init:boot/1` with the `no_dot_erlang` script and halts from
 /// `-eval`: the boot script, `init`'s argument handling and its start instructions.
 /// `bindir` is the `-bindir` `erl` passes for `root`.
+///
+/// The halt wait has no local deadline: a boot that never halts stalls the
+/// benchmark, and whoever runs it owns the time limit.
 fn boot_to_halt(vm: &mut VmIsolate, root: &Path, bindir: &Path) {
     let root = root.to_string_lossy();
     let args: Vec<String> = [

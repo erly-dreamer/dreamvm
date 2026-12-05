@@ -40,7 +40,8 @@ fn main() {
     embed_source();
 }
 
-/// Pack the unpublished DREAM + erly workspaces used by `dreamvm build`.
+/// Pack the unpublished crates of the unified DREAM workspace (`erly-*` and
+/// `dreamvm-*`) used by `dreamvm build`.
 ///
 /// The generated application points Cargo at this extracted bundle with a
 /// relative path. That keeps an ejected project buildable after it is copied
