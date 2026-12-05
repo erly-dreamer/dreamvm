@@ -1,9 +1,11 @@
 //! `from_term`: decode a `erly_etf::Term` into a typed [`Module`].
 //!
-//! Each cerl record encodes as a tuple whose first element is the record tag
-//! atom and whose remaining elements are the record fields in definition order
-//! (per the ETF encoding of Erlang records -- `{Tag, Field1, Field2, ...}`).
-//! This matches `core_parse.hrl` field order exactly.
+//! Each `core_parse.hrl` compiler record encodes as a plain tuple whose
+//! first element is the record tag atom and whose remaining elements are
+//! the record fields in definition order (`{Tag, Field1, Field2, ...}`).
+//! This is Erlang record syntax serialised through `term_to_binary/1`
+//! (not ETF's native-record representation), and it matches
+//! `core_parse.hrl` field order exactly.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -408,13 +410,7 @@ fn decode_c_binary(tuple: &[Term]) -> Result<Cerl> {
 
 /// `#c_bitstr{anno, val, size, unit, type, flags}` -> 7-tuple
 fn decode_c_bitstr(tuple: &[Term]) -> Result<CBitstr> {
-    if tuple.len() != 7 {
-        return Err(CoreErlangError::BadShape {
-            node: "c_bitstr",
-            detail: format!("expected 7-tuple, got {}-tuple", tuple.len()),
-        });
-    }
-    let anno = decode_anno(&tuple[1], "c_bitstr")?;
+    let anno = check_and_anno(tuple, "c_bitstr", 7)?;
     let val = decode_cerl(&tuple[2]).map(Box::new)?;
     let size = decode_cerl(&tuple[3]).map(Box::new)?;
     let unit = decode_cerl(&tuple[4]).map(Box::new)?;

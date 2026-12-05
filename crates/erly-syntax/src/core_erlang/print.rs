@@ -115,6 +115,12 @@ fn nl_indent(out: &mut String, ctxt: Ctxt) {
 /// `core_pp`'s prefix convention. A digit-start atom, an atom containing
 /// a character outside Core's variable alphabet, or a negative
 /// integer variable name is rejected.
+///
+/// One shape is not rejected yet still yields output OTP will not accept:
+/// a `c_opaque` node renders as a `%% Opaque: ...` diagnostic comment (the
+/// same convention `core_pp.erl` uses), which OTP's Core parser rejects
+/// before `end`. A module containing one renders without error but is
+/// diagnostic output, not compilable Core Erlang.
 pub fn render(module: &Module) -> Result<String, CoreErlangError> {
     let mut out = String::new();
     let error = Cell::default();
@@ -419,13 +425,8 @@ fn format_catch(n: &CCatch, out: &mut String, ctxt: Ctxt) {
 }
 
 fn format_clause(n: &CClause, out: &mut String, ctxt: Ctxt) {
-    // Pats when Guard -> Body
-    // This is invoked from format_clauses which handles annotation wrapping.
-    format_clause_inner(n, out, ctxt);
-}
-
-fn format_clause_inner(n: &CClause, out: &mut String, ctxt: Ctxt) {
     // <Pats> when Guard ->\n    Body
+    // Reached through `format_cerl`, which handles annotation wrapping.
     let body_ctxt = ctxt.add(ctxt.body_indent);
     format_values_seq(&n.pats, out, ctxt.pattern(true));
     // Check if guard is trivial (a literal atom).
@@ -1006,7 +1007,7 @@ fn format_vseq_bitstrs(segs: &[CBitstr], out: &mut String, ctxt: Ctxt) {
     }
 }
 
-/// Format a sequence of values: `<E1,E2>` or `X` (singleton without brackets).
+/// Format a sequence of values inside angle delimiters: `<E1,E2>`.
 fn format_values_seq(nodes: &[Cerl], out: &mut String, ctxt: Ctxt) {
     out.push('<');
     format_hseq(nodes, ",", ctxt.add(1), out);
@@ -1028,32 +1029,7 @@ fn format_clauses(clauses: &[Cerl], out: &mut String, ctxt: Ctxt) {
             nl_indent(out, ctxt);
         }
         first = false;
-        format_clause_node(clause, out, ctxt);
-    }
-}
-
-/// Format a clause node, handling annotation wrapping.
-fn format_clause_node(node: &Cerl, out: &mut String, ctxt: Ctxt) {
-    let anno = node.anno();
-    let mut stripped = strip_line_annos(anno).peekable();
-    if stripped.peek().is_none() {
-        if let Cerl::Clause(n) = node {
-            format_clause_inner(n, out, ctxt);
-        } else {
-            format_cerl_1(node, out, ctxt);
-        }
-    } else {
-        let inner = ctxt.add(2);
-        out.push_str("( ");
-        if let Cerl::Clause(n) = node {
-            format_clause_inner(n, out, inner);
-        } else {
-            format_cerl_1(node, out, inner);
-        }
-        nl_indent(out, inner);
-        out.push_str("-| ");
-        format_anno_list_refs(stripped, out, inner.add(3));
-        out.push_str(" )");
+        format_cerl(clause, out, ctxt);
     }
 }
 
@@ -1468,6 +1444,10 @@ mod tests {
         assert!(!s.is_empty(), "c_call must render non-empty");
         assert!(s.contains("call"), "c_call must contain 'call': {s}");
         assert!(s.contains("erlang"), "c_call must contain module name: {s}");
+        assert!(
+            s.contains(':'),
+            "c_call must separate module and name with a colon: {s}"
+        );
     }
 
     #[test]

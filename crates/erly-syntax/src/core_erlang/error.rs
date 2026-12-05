@@ -40,8 +40,10 @@ pub enum CoreErlangError {
     },
 
     /// A boolean field (e.g. `c_map.is_pat`) carried a non-boolean value.
-    /// Surfacing this explicitly preserves whether a `c_map` is a pattern
-    /// (`:=`) or an expression (`=>`), which downstream analysis depends on.
+    /// The flag records whether the node appears in pattern position;
+    /// each pair's `:=` / `=>` operator is a separate `c_map_pair.op`
+    /// field. A non-boolean marker is rejected at decode time instead of
+    /// silently coercing to a default.
     #[error("expected boolean in field {field} but found a non-boolean value")]
     NotBoolean {
         /// The field name that carried the non-boolean value (e.g. `"is_pat"`).

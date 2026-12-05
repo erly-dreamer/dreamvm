@@ -240,7 +240,7 @@ pub struct CApply {
 /// `#c_binary{anno, segments}` -- binary constructor or pattern.
 ///
 /// In expression position this builds a binary; in pattern position it
-/// matches one. Segments are `CBitstr` values stored as `Cerl::Bitstr`.
+/// matches one. Segments are stored as typed [`CBitstr`] values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CBinary {
     /// Annotation list.
@@ -388,8 +388,11 @@ pub struct CMap {
     pub arg: Box<Cerl>,
     /// The map pairs. Each element is a `Cerl::MapPair`.
     pub es: Vec<Cerl>,
-    /// True when this node appears in pattern position. Controls whether
-    /// pairs use `:=` (exact match) or `=>` (assoc).
+    /// True when this node appears in pattern position, as decoded from
+    /// the wire record's `is_pat` field. Each pair's `:=` (exact match)
+    /// or `=>` (assoc) operator is carried separately on
+    /// [`CMapPair::op`](CMapPair::op); this flag does not select pair
+    /// spelling.
     pub is_pat: bool,
 }
 
@@ -494,6 +497,7 @@ pub struct CSeq {
 /// `#c_try{anno, arg, vars, body, evars, handler}` -- try/catch.
 ///
 /// Six fields:
+/// - `anno`: annotation list.
 /// - `arg`: the expression to try.
 /// - `vars`: variables bound on success (like let-vars).
 /// - `body`: success continuation.

@@ -79,7 +79,11 @@
 //! `core_pp.erl`'s clean-mode formatting best-effort; byte-for-byte
 //! identity across OTP versions is not guaranteed. The crate's oracle
 //! tests compile the rendered fixtures through OTP's own
-//! `core_scan` / `core_parse` / `from_core` path.
+//! `core_scan` / `core_parse` / `from_core` path. One exception sits
+//! outside that guarantee; see [`render`]'s error docs: a `c_opaque` node
+//! renders as a `%% Opaque: ...` diagnostic comment (the same convention
+//! `core_pp.erl` uses) rather than a Core expression, so a module
+//! containing one is diagnostic output, not compilable Core.
 
 #![deny(clippy::unwrap_used, clippy::panic)]
 
