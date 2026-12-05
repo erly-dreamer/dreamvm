@@ -772,7 +772,14 @@ fn all_loaded_improper_charlist_path_is_error() {
     let entry = tuple2(atom_term("mymod"), improper_charlist);
     let result = parse_all_loaded_reply(proper_list(vec![entry]));
     assert!(
-        matches!(result, Err(CodeError::WrongValueType { key: "loaded", .. })),
+        matches!(
+            result,
+            Err(CodeError::WrongValueType {
+                key: "loaded",
+                call: "code:all_loaded",
+                got: TermDescription::List { length: 2 },
+            })
+        ),
         "expected WrongValueType for improper charlist, got {result:?}"
     );
 }
@@ -804,11 +811,12 @@ fn add_path_unknown_error_atom_is_unknown_atom_value() {
     let result = parse_add_path_reply(error_tuple(atom_term("something_else")));
     assert!(
         matches!(
-            result,
+            &result,
             Err(CodeError::UnknownAtomValue {
                 what: "add_path_error",
-                ..
-            })
+                value,
+                call: "code:add_path",
+            }) if value.as_str() == "something_else"
         ),
         "{result:?}"
     );
@@ -818,7 +826,13 @@ fn add_path_unknown_error_atom_is_unknown_atom_value() {
 fn add_path_unexpected_term_is_error() {
     let result = parse_add_path_reply(Term::SmallInteger(1));
     assert!(
-        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        matches!(
+            result,
+            Err(CodeError::UnexpectedReply {
+                call: "code:add_path",
+                got: TermDescription::Integer(1),
+            })
+        ),
         "{result:?}"
     );
 }
@@ -851,20 +865,27 @@ fn add_pathz_bad_directory_error() {
     assert_eq!(result.unwrap(), AddPathOutcome::BadDirectory);
 }
 
+/// A `{badrpc, nodedown}` reply surfaces as `BadRpc` with the reason term
+/// preserved and the operation-specific call label, for each of the three
+/// single-directory add verbs.
 #[test]
 fn add_path_badrpc_nodedown_returns_bad_rpc() {
-    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
-    let result = parse_add_path_reply(reply);
-    assert!(
-        matches!(
-            result,
-            Err(CodeError::BadRpc {
-                call: "code:add_path",
-                ..
-            })
-        ),
-        "{result:?}"
-    );
+    let expected_reason = atom_term("nodedown");
+    let reply = Term::Tuple(vec![atom_term("badrpc"), expected_reason.clone()]);
+    for (result, expected_call) in [
+        (parse_add_path_reply(reply.clone()), "code:add_path"),
+        (parse_add_patha_reply(reply.clone()), "code:add_patha"),
+        (parse_add_pathz_reply(reply), "code:add_pathz"),
+    ] {
+        assert!(
+            matches!(
+                &result,
+                Err(CodeError::BadRpc { call, reason })
+                    if *call == expected_call && **reason == expected_reason
+            ),
+            "expected BadRpc for {expected_call} with preserved reason, got {result:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -898,11 +919,12 @@ fn del_path_unknown_error_atom_is_unknown_atom_value() {
     let result = parse_del_path_reply(error_tuple(atom_term("weird")));
     assert!(
         matches!(
-            result,
+            &result,
             Err(CodeError::UnknownAtomValue {
                 what: "del_path_error",
-                ..
-            })
+                value,
+                call: "code:del_path",
+            }) if value.as_str() == "weird"
         ),
         "{result:?}"
     );
@@ -965,11 +987,12 @@ fn replace_path_unknown_error_atom_is_unknown_atom_value() {
     let result = parse_replace_path_reply(error_tuple(atom_term("weird")));
     assert!(
         matches!(
-            result,
+            &result,
             Err(CodeError::UnknownAtomValue {
                 what: "replace_path_error",
-                ..
-            })
+                value,
+                call: "code:replace_path",
+            }) if value.as_str() == "weird"
         ),
         "{result:?}"
     );
@@ -1071,12 +1094,6 @@ fn load_file_module_tuple_is_loaded() {
 }
 
 #[test]
-fn load_file_nofile_error() {
-    let result = parse_load_file_reply(error_tuple(atom_term("nofile"))).unwrap();
-    assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::NoFile));
-}
-
-#[test]
 fn load_file_all_error_reasons_decode() {
     let cases = [
         ("badfile", LoadErrorReason::BadFile),
@@ -1095,7 +1112,13 @@ fn load_file_all_error_reasons_decode() {
 fn load_file_unexpected_term_is_error() {
     let result = parse_load_file_reply(atom_term("true"));
     assert!(
-        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        matches!(
+            &result,
+            Err(CodeError::UnexpectedReply {
+                call: "code:load_file",
+                got: TermDescription::Atom(atom),
+            }) if atom.as_str() == "true"
+        ),
         "{result:?}"
     );
 }
@@ -1105,11 +1128,12 @@ fn load_file_unknown_error_reason_is_unknown_atom_value() {
     let result = parse_load_file_reply(error_tuple(atom_term("weird_reason")));
     assert!(
         matches!(
-            result,
+            &result,
             Err(CodeError::UnknownAtomValue {
                 what: "load_error_reason",
-                ..
-            })
+                value,
+                call: "code:load_file",
+            }) if value.as_str() == "weird_reason"
         ),
         "{result:?}"
     );
@@ -1188,7 +1212,13 @@ fn ensure_modules_loaded_non_tuple_element_is_wrong_element_type() {
     let failures = proper_list(vec![atom_term("not_a_tuple")]);
     let result = parse_ensure_modules_loaded_reply(error_tuple(failures));
     assert!(
-        matches!(result, Err(CodeError::WrongElementType { .. })),
+        matches!(
+            &result,
+            Err(CodeError::WrongElementType {
+                call: "code:ensure_modules_loaded",
+                got: TermDescription::Atom(atom),
+            }) if atom.as_str() == "not_a_tuple"
+        ),
         "{result:?}"
     );
 }
@@ -1197,7 +1227,13 @@ fn ensure_modules_loaded_non_tuple_element_is_wrong_element_type() {
 fn ensure_modules_loaded_unexpected_term_is_error() {
     let result = parse_ensure_modules_loaded_reply(Term::SmallInteger(1));
     assert!(
-        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        matches!(
+            result,
+            Err(CodeError::UnexpectedReply {
+                call: "code:ensure_modules_loaded",
+                got: TermDescription::Integer(1),
+            })
+        ),
         "{result:?}"
     );
 }
@@ -1249,17 +1285,32 @@ fn where_is_file_non_existing_decodes_none() {
 
 #[test]
 fn where_is_file_rejects_unknown_atom_and_improper_charlist() {
-    assert!(matches!(
-        parse_where_is_file_reply(atom_term("preloaded")),
-        Err(CodeError::WrongValueType { .. })
-    ));
+    // A non-charlist reply value is keyed on the `filename` field with the
+    // actual atom named in the diagnostic.
+    let first = parse_where_is_file_reply(atom_term("preloaded"));
+    assert!(
+        matches!(
+            &first,
+            Err(CodeError::WrongValueType {
+                key: "filename",
+                call: "code:where_is_file/1",
+                got: TermDescription::Atom(atom),
+            }) if atom.as_str() == "preloaded"
+        ),
+        "{first:?}"
+    );
+    // An improper charlist is rejected with its head length.
     let improper = Term::List {
         elements: vec![Term::SmallInteger(b'x')],
         tail: Box::new(atom_term("tail")),
     };
     assert!(matches!(
         parse_where_is_file_reply(improper),
-        Err(CodeError::WrongValueType { .. })
+        Err(CodeError::WrongValueType {
+            key: "filename",
+            call: "code:where_is_file/1",
+            got: TermDescription::List { length: 1 },
+        })
     ));
 }
 
