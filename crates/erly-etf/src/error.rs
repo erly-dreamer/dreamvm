@@ -12,12 +12,15 @@ use core::fmt;
 pub enum DecodeError {
     /// Input was shorter than the format required.
     Truncated,
-    /// The leading version byte (131) was missing or wrong.
+    /// The leading version byte was not 131 (empty input is
+    /// [`DecodeError::Truncated`]).
     BadVersionByte(u8),
     /// Encountered a tag byte we do not decode.
     UnknownTag(u8),
-    /// `ATOM_CACHE_REF` (tag 82) requires connection state; the dist
-    /// crate must resolve it before bytes reach this decoder.
+    /// `ATOM_CACHE_REF` (tag 82) needs the per-message atom translation
+    /// table. The context-free entry points reject it; the
+    /// `decode_term_resolving_cache_refs` / `visit_term_resolving_cache_refs`
+    /// entry points resolve it inline.
     AtomCacheRef,
     /// `LOCAL_EXT` (tag 121) is a deliberately opaque tag that only
     /// the matching local decoder can read.
@@ -33,9 +36,9 @@ pub enum DecodeError {
     InvalidAtom,
     /// A `FLOAT_EXT` ASCII payload was not a valid float string.
     InvalidLegacyFloat,
-    /// A `NEW_FLOAT_EXT` payload was a non-finite value (NaN or
-    /// Infinity). OTP never emits non-finite floats via
-    /// `term_to_binary/1`.
+    /// A float payload (`NEW_FLOAT_EXT`, or the `FLOAT_EXT` ASCII form)
+    /// decoded to a non-finite value (NaN or Infinity). OTP never emits
+    /// non-finite floats via `term_to_binary/1`.
     NonFiniteFloat,
     /// A `MAP_EXT` payload contained two equal keys.
     DuplicateMapKey,
@@ -49,11 +52,16 @@ pub enum DecodeError {
     /// (tag 109). Trailing-bits must be 1..=8 (8 is accepted for
     /// backwards compat even though canonical encoding uses `BINARY_EXT`).
     InvalidBitCount(u8),
-    /// `decode_with_prefix` decoded a term but bytes remained in
-    /// the input. The standalone `term_to_binary/1` form has a
-    /// single term followed by EOF; trailing bytes signal a framing
-    /// mistake or concatenated payload that the caller should
-    /// handle via [`decode_term`](crate::decode_term) instead.
+    /// `decode_with_prefix` and the visitor's `visit_with_prefix`
+    /// decoded one term but bytes remained in the input (for compressed
+    /// payloads, the visitor also checks bytes after the zlib stream and
+    /// inside the inflated body). The standalone `term_to_binary/1`
+    /// form has a single term followed by EOF; trailing bytes signal a
+    /// framing mistake or a run of concatenated version-free terms,
+    /// which the caller decodes term by term via
+    /// [`decode_term`](crate::decode_term). `decode_term` takes no
+    /// version byte, so runs of standalone version-prefixed payloads
+    /// need per-term framing by the caller instead.
     TrailingBytes(usize),
     /// A `COMPRESSED` term's declared decompressed byte count exceeded
     /// erly's 32 MiB resource-policy cap.
@@ -70,9 +78,9 @@ pub enum DecodeError {
         /// The out-of-range tix byte.
         tix: u8,
     },
-    /// A `NEW_FUN_EXT` Pid position contained a term that is not a
-    /// Pid. The tag byte decoded to a valid ETF term, but that term
-    /// was not a `Pid` as the format requires.
+    /// A `NEW_FUN_EXT` Pid position carried a tag that is neither
+    /// `NEW_PID_EXT` nor `PID_EXT`. The typed pid reader rejects the
+    /// observed tag at the read boundary, before any term decodes.
     NewFunPidExpected {
         /// The tag byte observed at the Pid position.
         observed_tag: u8,
@@ -131,10 +139,11 @@ pub enum DecodeError {
         /// The cap OTP enforces: `BIG_ARITY_MAX * sizeof(ErtsDigit)`.
         cap: usize,
     },
-    /// A `SMALL_TUPLE_EXT` or `LARGE_TUPLE_EXT` declared an arity greater
-    /// than OTP's `ERTS_MAX_TUPLE_SIZE` = `MAX_ARITYVAL` = `(1 << 24) - 1`
+    /// A `LARGE_TUPLE_EXT` declared an arity greater than OTP's
+    /// `ERTS_MAX_TUPLE_SIZE` = `MAX_ARITYVAL` = `(1 << 24) - 1`
     /// = 16777215. This is the hard limit the BEAM tuple header (24-bit
-    /// arityval) imposes. Since OTP 29.0.5 (`c5210b42a9`) the decoder
+    /// arityval) imposes; `SMALL_TUPLE_EXT`'s 1-byte arity cannot
+    /// exceed it. Since OTP 29.0.5 the decoder
     /// rejects oversized arities instead of corrupting the heap pointer
     /// through a `Uint`/`Sint` mismatch.
     TupleArityTooLarge {
@@ -161,14 +170,15 @@ impl fmt::Display for DecodeError {
             Self::InvalidLegacyFloat => {
                 f.write_str("FLOAT_EXT ASCII payload was not a valid float")
             }
-            Self::NonFiniteFloat => f.write_str(
-                "NEW_FLOAT_EXT value was NaN or Infinity; OTP does not emit non-finite floats",
-            ),
+            Self::NonFiniteFloat => {
+                f.write_str("float value was NaN or Infinity; OTP does not emit non-finite floats")
+            }
             Self::DuplicateMapKey => f.write_str("MAP_EXT contained duplicate keys"),
             Self::RefTooManyIds => f.write_str("reference ID-word count exceeds 5"),
-            Self::InvalidBitCount(b) => {
-                write!(f, "BIT_BINARY_EXT trailing-bits count {b} is invalid")
-            }
+            Self::InvalidBitCount(b) => write!(
+                f,
+                "BIT_BINARY_EXT payload was empty or trailing-bits count {b} is outside 1..=8"
+            ),
             Self::TrailingBytes(n) => {
                 write!(f, "{n} trailing byte(s) after decoded term")
             }
@@ -179,7 +189,7 @@ impl fmt::Display for DecodeError {
                 f.write_str("COMPRESSED is valid only directly after the ETF version byte")
             }
             Self::Decompress(msg) => {
-                write!(f, "COMPRESSED zlib decompression failed: {msg}")
+                write!(f, "COMPRESSED decompression failed: {msg}")
             }
             Self::InvalidAtomCacheRef { tix } => {
                 write!(f, "ATOM_CACHE_REF index {tix} is out of range for attab")
