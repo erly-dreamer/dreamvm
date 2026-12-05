@@ -13,6 +13,7 @@ use dreamvm_core_heap::cold_resources::{
     read_cold_handle, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
+use dreamvm_core_heap::etf_wire::{EtfEncodeOpts, VmIdentity, encode_etf_v131};
 use dreamvm_core_heap::ets_full::{
     CounterOp, EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency, WalkFrom,
     hash_term_exact,
@@ -22,8 +23,8 @@ use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::{AllocCategory, Binary, Ets, HeapErr, HeapMut, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, RawWord, SMALL_MAX, SMALL_MIN,
-    TAG_OVERFLOW, decode_vm_local_ref_id,
+    ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, NodeIdentityTable, RawWord,
+    SMALL_MAX, TAG_OVERFLOW, decode_vm_local_ref_id,
 };
 
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
@@ -1043,8 +1044,6 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                     tab.lookup_element_in_heap(heap, a_b, 2).unwrap(),
                     RawWord::small(25)
                 );
-                let _ = ATOM_FALSE;
-                let _ = SMALL_MIN;
             })
             .unwrap();
     }
@@ -1057,7 +1056,9 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
     let _guard = ORIGIN_LOCK.lock().unwrap();
     let base_ets = Ets::live_bytes();
 
-    // Verify all MatchSpec guard ops, repeated var (`{'$1','$1'}` with `1` vs `1.0`), `$$`, `$_`, `match_object` vs OTP 29 erl
+    // The guard-heavy select keeps row 1 only. Row 2 differs from it in several
+    // decisive ways, so a second select with only the repeated `'$1'` isolates
+    // exact-equality binding (`2` vs `2.0`). `match_object` returns row 1 whole.
     let erl_out = run_erl(
         "OS = ets:new(os, [ordered_set]), \
          ets:insert(OS, [{1, 1, ok, [1,2], <<1,2>>, 3.5}, {2, 2.0, err, [], <<1,2,3>>, 4}]), \
@@ -1069,12 +1070,13 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
             {'==', {'band', 6, 3}, 2}, {'==', {'bor', 4, 1}, 5}, \
             {'=:=', {element, 2, {const, {x, y}}}, y}], \
            ['$$']}]), \
+         R2 = ets:select(OS, [{{'$1', '$1', '_', '_', '_', '_'}, [], ['$1']}]), \
          MO = ets:match_object(OS, {'_', '_', ok, '_', '_', '_'}), \
-         io:format(\"~p|~p\", [R1, MO]), halt().",
+         io:format(\"~p|~p|~p\", [R1, R2, MO]), halt().",
     );
     assert_eq!(
         erl_out,
-        "[[1,ok,[1,2],<<1,2>>,3.5]]|[{1,1,ok,[1,2],<<1,2>>,3.5}]"
+        "[[1,ok,[1,2],<<1,2>>,3.5]]|[1]|[{1,1,ok,[1,2],<<1,2>>,3.5}]"
     );
 
     {
@@ -1085,9 +1087,6 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
 
         owner
             .with_heap_mut(|heap| {
-                let l1 = heap.alloc_cons(RawWord::small(1), RawWord::nil());
-                let l12 = heap.alloc_cons(RawWord::small(2), l1);
-                let _ = l12;
                 let list_12 = {
                     let t = heap.alloc_cons(RawWord::small(2), RawWord::nil());
                     heap.alloc_cons(RawWord::small(1), t)
@@ -1172,10 +1171,31 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
                 let sel_list = tab.select_in_heap(heap, &ms, &NO_PROCESS);
                 let selected = collect_list_words(heap, sel_list);
                 assert_eq!(selected.len(), 1);
-                let inner_bindings = collect_list_words(heap, selected[0]);
-                assert_eq!(inner_bindings.len(), 5);
-                assert_eq!(inner_bindings[0], RawWord::small(1));
-                assert_eq!(inner_bindings[1], RawWord::atom(ATOM_OK));
+                let expected_bindings = {
+                    let mut l = RawWord::nil();
+                    for w in [RawWord::small(1), RawWord::atom(ATOM_OK), list_12, b2, f35]
+                        .into_iter()
+                        .rev()
+                    {
+                        l = heap.alloc_cons(w, l);
+                    }
+                    l
+                };
+                assert!(beam_eq_exact_in_heap(
+                    heap,
+                    None,
+                    selected[0],
+                    expected_bindings
+                ));
+
+                // Only the repeated `'$1'` decides here: row 2 binds `2` then `2.0`.
+                let rep_pat = heap.alloc_tuple(&[a("$1"), a("$1"), a("_"), a("_"), a("_"), a("_")]);
+                let rep_body = heap.alloc_cons(a("$1"), RawWord::nil());
+                let rep_clause = heap.alloc_tuple(&[rep_pat, RawWord::nil(), rep_body]);
+                let rep_w = heap.alloc_cons(rep_clause, RawWord::nil());
+                let rep_ms = CompiledMatchSpec::compile_from_heap(heap, &atoms, rep_w).unwrap();
+                let rep_list = tab.select_in_heap(heap, &rep_ms, &NO_PROCESS);
+                assert_eq!(collect_list_words(heap, rep_list), vec![RawWord::small(1)]);
 
                 // match_object
                 let mo_pat = heap.alloc_tuple(&[
@@ -1189,10 +1209,13 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
                 let mo_list = tab.match_object_in_heap(heap, &atoms, mo_pat).unwrap();
                 let mo_items = collect_list_words(heap, mo_list);
                 assert_eq!(mo_items.len(), 1);
+                assert!(beam_eq_exact_in_heap(heap, None, mo_items[0], row1));
             })
             .unwrap();
 
-        // Set tombstone + rehash stress: insert 200, delete 180, verify remaining 20, re-insert 200!
+        // Set delete and reinsert: insert 200, delete 180, read back the 20 survivors,
+        // reinsert all 200 with new values. This checks lengths, survivors and one
+        // reinserted row; it does not observe rehashing or storage reuse.
         let stress_set = EtsTable::new(EtsTableType::Set, 1).unwrap();
         owner
             .with_heap_mut(|heap| {
@@ -1305,11 +1328,13 @@ fn cold_resource_keep_refs_defer_dtor_and_monitors_until_last_arc_drops() {
 }
 
 #[test]
-fn ets_deep_5000_singleton_map_chain_hashes_and_looks_up_in_o1_rust_stack() {
+fn ets_deep_5000_singleton_map_chain_hashes_and_looks_up_on_a_512k_stack() {
     let _guard = ORIGIN_LOCK.lock().unwrap();
     let base_ets = Ets::live_bytes();
 
-    // Run inside a tight 512 KiB stack thread so any residual Rust call recursion on maps would fault.
+    // One 5,000-level map chain is built, hashed, inserted, looked up by an equal
+    // key and dropped on a 512 KiB stack thread; the test shows this workload
+    // completes there.
     std::thread::Builder::new()
         .name("ets-5000-map-hash".to_owned())
         .stack_size(512 * 1024)
@@ -1345,10 +1370,13 @@ fn ets_deep_5000_singleton_map_chain_hashes_and_looks_up_in_o1_rust_stack() {
 }
 
 #[test]
-fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations() {
+fn ets_ordered_set_select_continuation_is_key_bound_under_interleaved_mutations() {
     let _guard = ORIGIN_LOCK.lock().unwrap();
     let base_ets = Ets::live_bytes();
 
+    // Pages and mutations alternate on one process. OTP resumes from its own
+    // continuation term; DREAM resumes the forward walk after the page's last key.
+    // Both must skip deleted keys and keys inserted behind the cursor.
     let erl_out = run_erl(
         "MS = [{{'$1', '$2'}, [], ['$1']}], \
          T1 = ets:new(t1, [ordered_set]), \
@@ -1444,10 +1472,12 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
          M1 = ets:test_ms({BigA, BigB}, [{{'$1', '$2'}, [{'>', {'bsr', '$1', 190}, 1000}], \
                 [{{{'div', '$1', '$2'}, {'rem', '$1', '$2'}, {'bxor', '$1', '$2'}, {'bsl', '$2', 5}, {'bnot', '$1'}}}]}]), \
          ExpBig = {ok, {BigA div BigB, BigA rem BigB, BigA bxor BigB, BigB bsl 5, bnot BigA}}, \
+         BigHex = binary:encode_hex(term_to_binary(element(2, M1))), \
          SDT = ets:new(sdt, [set]), ets:insert(SDT, {k, 0}), \
          DelN = ets:select_delete(SDT, [{{'$1', '$2'}, [], [{'div', 10, '$2'}, true]}]), \
-         io:format(\"~p|~p|~p|~p|~p|~p|~p\", [G1, B1, B2, V1, V2, M1 =:= ExpBig, DelN]).",
+         io:format(\"~p|~p|~p|~p|~p|~p|~p|~s\", [G1, B1, B2, V1, V2, M1 =:= ExpBig, DelN, BigHex]).",
     );
+    let (erl_out, otp_big_hex) = erl_out.rsplit_once('|').unwrap();
     assert_eq!(
         erl_out,
         "{ok,ok}|{ok,{b,'EXIT','EXIT','EXIT'}}|{ok,ok}|{ok,[7]}|{ok,false}|true|1"
@@ -1540,7 +1570,7 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
                 assert_eq!(tab.select_delete(&ms_del, &NO_PROCESS), 1);
                 assert!(tab.is_empty());
 
-                // 3. Leading-zero `$01`, `$00` are literal atoms while `$0` is a valid variable
+                // 3. In the head, leading-zero `$01` is a literal atom while `$0` is a variable.
                 let row_v1 = heap.alloc_tuple2(a("$01"), RawWord::small(7));
                 let row_v2 = heap.alloc_tuple2(a("other"), RawWord::small(7));
                 tab.insert_in_heap(heap, row_v1).unwrap();
@@ -1554,7 +1584,7 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
                     vec![RawWord::small(7)]
                 );
 
-                // Unbound `$01` in body is NOT rejected as an unbound variable (it's a literal atom!)
+                // In the body, leading-zero `$00` is a literal atom, not an unbound variable.
                 let ms_lit_00 = compile_clause(heap, pat_v, &[], &[a("$00")]);
                 assert_eq!(select_vec(heap, &tab, &ms_lit_00), vec![a("$00")]);
 
@@ -1595,6 +1625,21 @@ fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_
                 let exp_bnot = dreamvm_core_heap::bigint::bigint_bnot(heap, big_a).unwrap();
                 let exp_tup = heap.alloc_tuple(&[exp_div, exp_rem, exp_bxor, exp_bsl, exp_bnot]);
                 assert!(beam_eq_exact_in_heap(heap, None, big_sel[0], exp_tup));
+
+                // The selected values themselves, against OTP's results as external terms.
+                let nodes = NodeIdentityTable::new();
+                let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+                let dream_big = encode_etf_v131(
+                    &*heap,
+                    big_sel[0],
+                    &atoms,
+                    &nodes,
+                    &local_id,
+                    EtfEncodeOpts::default(),
+                )
+                .unwrap();
+                let dream_big_hex: String = dream_big.iter().map(|b| format!("{b:02X}")).collect();
+                assert_eq!(dream_big_hex, otp_big_hex);
             })
             .unwrap();
     }
