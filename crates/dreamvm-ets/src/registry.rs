@@ -3005,9 +3005,12 @@ impl CoreEtsRegistry {
                 .access_raw
                 .store(access_to_u8(acc), AtomicOrdering::Release);
         }
-        if let Some(h) = new_heir {
-            meta.heir = h;
-        }
+        // A replaced heir's detached row can carry a resource's last custody, and
+        // an immediate-drop destructor may re-enter this metadata lock, so the
+        // replaced value drops only after the write guard releases.
+        let retired_heir = new_heir.map(|h| core::mem::replace(&mut meta.heir, h));
+        drop(meta);
+        drop(retired_heir);
         Ok(())
     }
 

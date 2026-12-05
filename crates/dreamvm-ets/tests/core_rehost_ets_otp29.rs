@@ -754,6 +754,108 @@ fn heir_transfer_give_away_and_ets_alloc_returns_to_baseline() {
     );
 }
 
+/// An immediate-drop resource whose destructor re-enters its table's metadata
+/// lock the way a real resource destructor may.
+struct HeirLockProbe {
+    table: Arc<dreamvm_ets::registry::CoreEtsTable>,
+    ran: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for HeirLockProbe {
+    fn drop(&mut self) {
+        let _name = self.table.name_atom();
+        self.ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn replacing_heir_data_retires_its_resource_outside_the_metadata_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dreamvm_core_heap::cold_resources::{SharedColdResourceTable, alloc_cold_handle_in_heap};
+    use dreamvm_ets::registry::CoreEtsCreateOptions;
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let cold_table = SharedColdResourceTable::new();
+    let owner = pid(41);
+    let heir = pid(42);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let name_atom = atoms.intern("heir_probe");
+
+    // Region 1 installs the resource as heir data, then dies so the detached
+    // heir row holds the resource's last custody.
+    {
+        let mut region = RegionOwner::with_capacity(2048, 512);
+        let ((table, _handle), overflow) = region
+            .with_heap_mut(|h| {
+                reg.create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    name_atom,
+                    CoreEtsCreateOptions {
+                        access: AccessMode::Public,
+                        named_table: true,
+                        ..CoreEtsCreateOptions::default()
+                    },
+                    None,
+                )
+                .expect("create table")
+            })
+            .expect("heap mut");
+        assert!(overflow.is_none());
+        let probe = HeirLockProbe {
+            table: Arc::clone(&table),
+            ran: Arc::clone(&ran),
+        };
+        let custody = cold_table.alloc_resource_immediate_drop(probe);
+        let (res, overflow) = region
+            .with_heap_mut(|h| {
+                let data = alloc_cold_handle_in_heap(h, &custody);
+                let opt = h.alloc_tuple(&[atom(&atoms, "heir"), heir, data]);
+                reg.setopts_in_heap(h, &atoms, owner, RawWord::atom(name_atom), opt, None)
+            })
+            .expect("heap mut");
+        assert!(overflow.is_none());
+        assert_eq!(res, Ok(()));
+        drop(custody);
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cold_table.live_count(),
+            1,
+            "the heir row holds the resource"
+        );
+    }
+
+    // Replacing the heir drops the detached row, the resource's last custody,
+    // so its immediate-drop destructor runs synchronously inside setopts. It
+    // must not run while setopts still holds the table's metadata write guard.
+    let mut region = RegionOwner::with_capacity(2048, 512);
+    let (res, overflow) = region
+        .with_heap_mut(|h| {
+            let opt = h.alloc_tuple2(atom(&atoms, "heir"), atom(&atoms, "none"));
+            reg.setopts_in_heap(h, &atoms, owner, RawWord::atom(name_atom), opt, None)
+        })
+        .expect("heap mut");
+    assert!(overflow.is_none());
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the replaced heir's destructor ran exactly once"
+    );
+    assert_eq!(cold_table.live_count(), 0);
+    let heir_after = region
+        .with_heap_mut(|h| {
+            reg.resolve_table(h, RawWord::atom(name_atom))
+                .map(|t| t.heir_pid())
+        })
+        .expect("heap mut")
+        .0;
+    assert_eq!(heir_after, Some(None), "the table's heir is cleared");
+}
+
 #[test]
 fn four_table_types_key_equality_and_late_atom_ordering() {
     let mut vm = TestVm::new();
