@@ -1,23 +1,24 @@
-//! Phase 3 iter 11 reproduction: cross-module try-catch over `apply/3`.
+//! Cross-module try-catch over `apply/3`.
 //!
-//! The kernel-boot failure traced in iter 11 showed `master_init`'s
+//! A kernel-boot regression showed `master_init`'s
 //! `(catch apply(Mod, start, [Type, Args]))` failing to catch a
 //! `case_clause` error raised deep in the apply'd module's descent --
 //! the error escaped the master as a process exit instead of being
 //! handed to the catch arm. A self-test inside master_init confirmed
-//! local try-catch fires; the gap is specifically in exception
+//! local try-catch fired; the gap was specifically in exception
 //! propagation across an `apply/3`-dispatched cross-module boundary.
+//! That propagation fix has landed, and this suite pins it.
 //!
-//! This test isolates the four failure modes (error / throw / exit /
+//! The cases isolate the four failure modes (error / throw / exit /
 //! case_clause) without the kernel-boot chain in the way. Each case
 //! calls `cross_module_try_caller:catch_apply_*/0`, which wraps
 //! `apply(cross_module_try_callee, ..., [])` in a `try ... catch
 //! C:R:_ -> {caught, C, R} end`. Expected outcome in OTP: the catch
 //! arm fires with the raising class and reason.
 //!
-//! Before the iter-11 apply/3 propagation fix, one or more of these returned
-//! the unwrapped error (the catch never fired). The assertions below pin the
-//! fixed behaviour: every case returns `{caught, Class, Reason}`.
+//! Before the apply/3 propagation fix, one or more of these returned
+//! the unwrapped error (the catch never fired). The assertions below pin
+//! the fixed behaviour: every case returns `{caught, Class, Reason}`.
 
 #![cfg(feature = "beam-std")]
 
@@ -48,7 +49,7 @@ fn assert_caught(result: selected_value::VmRunValue, expected_class: &str, expec
     let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{caught, {expected_class}, {expected_reason}}}`, got {result:?} \
-             -- the catch arm did not fire (iter-11 bug: cross-module apply/3 \
+             -- the catch arm did not fire (cross-module apply/3 \
              exception propagation)"
         );
     };
@@ -99,7 +100,7 @@ fn cross_module_apply_propagates_exit_to_try_catch() {
 
 #[test]
 fn cross_module_apply_propagates_case_clause_to_try_catch() {
-    // The iter-11 surface: a case_clause raised inside the apply'd module
+    // The kernel-boot surface: a case_clause raised inside the apply'd module
     // must propagate through the apply/3 boundary back to the caller's
     // catch. Returns `{caught, error, {case_clause, {error, callback_crashed}}}`
     // on green.
@@ -118,7 +119,7 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
     let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{caught, error, {{case_clause, _}}}}`, got {result:?} \
-             -- the catch arm did not fire (iter-11 bug)"
+             -- the catch arm did not fire"
         );
     };
     assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
@@ -179,7 +180,7 @@ fn cross_module_call_propagates_case_clause_through_inner_throw_only_try() {
 
 #[test]
 fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
-    // Iter-11 surface verbatim: the callee runs `case_clause` INSIDE its own
+    // Kernel-boot surface verbatim: the callee runs `case_clause` INSIDE its own
     // try-catch that only matches `throw:R`. Class mismatch -> error
     // escapes the inner try -> our outer catch must fire with
     // `error:case_clause`. If this fails today while the simpler
@@ -200,7 +201,7 @@ fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
     let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{caught, error, {{case_clause, _}}}}`, got {result:?} \
-             -- iter-11 inner-try propagation broken"
+             -- inner-try re-raise propagation broken"
         );
     };
     let tag = match &elems[0] {
