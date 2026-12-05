@@ -2,8 +2,10 @@
 //
 // Fixture provenance:
 //   tests/fixtures/test_simple.beam (via erly-symbols/tests/fixtures/)
-//     Source: test_simple.erl compiled against OTP 27 (fixture originally sourced from a sibling Rust/BEAM analyser)
-//     Compiled by OTP 9.0.4 (Erlang/OTP 27) from test_simple.erl
+//     Source: test_simple.erl (fixture originally sourced from a sibling
+//     Rust/BEAM analyser; the producing OTP release is not recorded in the
+//     file). The chunk's own CInf compile info records compiler
+//     application version 9.0.4 and options [debug_info].
 //
 // This test reads the Dbgi chunk from the committed BEAM bytes, feeds the
 // payload to our ETF decoder, and verifies that we get a well-shaped tuple
@@ -17,8 +19,8 @@
 use erly_etf::{Term, decode_with_prefix};
 
 // Include the BEAM file bytes at compile time. The path is relative to this
-// test file, which lives at crates/erly-etf/tests/. The fixture lives in
-// crates/erly-symbols/tests/fixtures/ -- one level up, then across.
+// test file, which lives at crates/erly-etf/tests/suite/. The fixture lives
+// in crates/erly-symbols/tests/fixtures/, three levels up then across.
 const BEAM: &[u8] = include_bytes!("../../../erly-symbols/tests/fixtures/test_simple.beam");
 
 // ---------------------------------------------------------------------------
@@ -85,8 +87,8 @@ fn dbgi_chunk_decodes_to_tuple() {
     let dbgi = find_beam_chunk(BEAM, b"Dbgi").expect("Dbgi chunk not found in test_simple.beam");
 
     // The Dbgi payload is a raw ETF term (with version prefix).
-    // For this OTP 27-compiled file, it starts with 0x83 0x50 (version +
-    // COMPRESSED tag), so our compressed-wrapper path is exercised. Pin
+    // It starts with 0x83 0x50 (version + COMPRESSED tag), so our
+    // compressed-wrapper path is exercised. Pin
     // the tag too, so the claim stays tied to the fixture bytes.
     assert!(
         dbgi.len() >= 2,
@@ -103,9 +105,10 @@ fn dbgi_chunk_decodes_to_tuple() {
 
     let term = decode_with_prefix(dbgi).expect("Dbgi ETF decode failed");
 
-    // OTP debug_info is encoded as a 3-tuple:
-    //   {debug_info_v1, Module :: atom(), {Backend, Data}}
-    // or a 2-tuple in some formats. Either way, the top-level is a tuple.
+    // OTP debug_info is encoded as a 3-tuple
+    //   {debug_info_v1, Backend :: atom(), Metadata}
+    // (compile.erl debug_info_chunk/1; the default backend is
+    // erl_abstract_code). This test asserts the top-level tuple shape.
     match &term {
         Term::Tuple(elements) => {
             // At minimum, the first element should be an atom (typically
@@ -129,7 +132,7 @@ fn dbgi_chunk_decodes_to_tuple() {
 
 #[test]
 fn dbgi_chunk_structure_matches_expected_shape() {
-    // Verify the Dbgi has the expected OTP 27 debug_info_v1 structure:
+    // Verify the Dbgi has the expected debug_info_v1 structure:
     //   {debug_info_v1, erl_abstract_code, ...}
     // The committed fixture is one concrete file, so its shape is pinned
     // exactly: a three-field tuple led by the debug_info_v1 atom

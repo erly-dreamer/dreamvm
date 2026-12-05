@@ -1,12 +1,15 @@
 // Per-variant ETF decoder unit tests.
 //
-// Each test constructs a canonical hand-assembled byte vector and asserts
-// the decoded Term. The version prefix (0x83 = 131) is included via the
-// `with_prefix` helper so tests use `decode_with_prefix`. Where the byte
-// layout needs to be clear, byte values are written as integer literals
-// with inline comments referencing the OTP spec tag numbers.
+// Tests construct hand-assembled byte vectors (canonical wire spellings
+// unless a case says otherwise) and assert the decoded Term, the typed
+// error, or the cache-resolved value. Most wrap the bytes with the version
+// prefix (0x83 = 131) via the `with_prefix` helper and decode through
+// `decode_with_prefix`; some drive `decode_term` or
+// `decode_term_resolving_cache_refs` directly. Where the byte layout needs
+// to be clear, byte values are written as integer literals with inline
+// comments referencing the OTP spec tag numbers.
 //
-// Coverage: every in-scope tag from the scope doc, plus reject cases and
+// Coverage: every in-scope tag, including reject cases and
 // truncated-input cases.
 
 use erly_etf::DecodeError;
@@ -174,7 +177,7 @@ fn float_ext_legacy() {
     padded[..s.len()].copy_from_slice(s);
     v.extend_from_slice(&padded);
     match decode_with_prefix(&with_prefix(v)).unwrap() {
-        Term::Float(ef) => assert!((ef.value() - 1.0f64).abs() < 1e-10),
+        Term::Float(ef) => assert_eq!(ef.value(), 1.0f64),
         _ => panic!("expected Float"),
     }
 }
@@ -262,7 +265,18 @@ fn small_atom_utf8_ext() {
 
 #[test]
 fn atom_ext_latin1() {
-    // tag 100, 2-byte length, Latin-1 bytes
+    // tag 100, 2-byte length, Latin-1 bytes. The non-ASCII case exercises
+    // the Latin-1 -> UTF-8 conversion; the ASCII one pins the common
+    // distributed-atom spelling.
+    let name = b"caf\xe9";
+    let mut v = vec![100];
+    v.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    v.extend_from_slice(name);
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)).unwrap(),
+        Term::Atom(Atom::known("café"))
+    );
+
     let name = b"nonode@nohost";
     let mut v = vec![100];
     v.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -275,13 +289,13 @@ fn atom_ext_latin1() {
 
 #[test]
 fn small_atom_ext_latin1() {
-    // tag 115, 1-byte length
-    let name = b"foo";
+    // tag 115, 1-byte length. Non-ASCII bytes exercise the Latin-1 path.
+    let name = b"na\xefve";
     let mut v = vec![115, name.len() as u8];
     v.extend_from_slice(name);
     assert_eq!(
         decode_with_prefix(&with_prefix(v)).unwrap(),
-        Term::Atom(Atom::known("foo"))
+        Term::Atom(Atom::known("naïve"))
     );
 }
 
@@ -949,14 +963,15 @@ fn new_fun_ext_small_big_old_field_overflow_surfaces_typed_error() {
 }
 
 #[test]
-fn large_big_ext_oversized_digit_count_rejected_before_allocation() {
+fn large_big_ext_oversized_digit_count_rejected_before_body_is_read() {
     // OTP's `decoded_size` pass caps LARGE_BIG_EXT at BIG_ARITY_MAX *
     // sizeof(ErtsDigit) before any allocation (external.c:6115-6121).
-    // 64-bit BEAM: 65535 * 8 = 524280 bytes. We mirror that cap; without
-    // it a crafted input declaring n = 4 GiB would trigger an OOM.
+    // 64-bit BEAM: 65535 * 8 = 524280 bytes. We mirror that cap so an
+    // oversized declaration is rejected like OTP's.
     // Build a minimal LARGE_BIG_EXT header declaring a 1 MiB digit array.
-    // (Actual bytes don't need to be present; the cap check fires before
-    // read_bytes_owned consumes them.)
+    // The fixture supplies no payload bytes at all, so the cap error
+    // firing shows the check precedes the body read; it does not by
+    // itself measure allocation.
     let declared: u32 = 1_048_576;
     let mut v = vec![111]; // LARGE_BIG_EXT
     v.extend_from_slice(&declared.to_be_bytes());
@@ -1575,7 +1590,7 @@ fn deep_completed_sibling_and_cache_failure_clean_up_iteratively() {
 }
 
 // ---------------------------------------------------------------------------
-// Invalid BIT_BINARY_EXT trailing-bits count (review finding #2)
+// Invalid BIT_BINARY_EXT trailing-bits count
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1604,7 +1619,7 @@ fn bit_binary_invalid_bits_nine() {
 }
 
 // ---------------------------------------------------------------------------
-// Trailing bytes after decode_with_prefix (review finding #5)
+// Trailing bytes after decode_with_prefix
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1648,9 +1663,10 @@ fn bigint_sign_byte_nonzero_decodes_as_negative() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn compressed_truncated_zlib_stream() {
-    // COMPRESSED tag with corrupt/unrecognisable bytes that flate2 cannot
-    // decompress. The error must be Decompress, not a generic Truncated.
+fn compressed_headerless_garbage_is_decompress_error() {
+    // COMPRESSED tag with bytes that are not a zlib stream at all (the
+    // header check fails before any inflation). The error must be
+    // Decompress, not a generic Truncated.
     let mut v = vec![80];
     v.extend_from_slice(&5u32.to_be_bytes()); // declared uncompressed_size = 5
     // These bytes are not a valid zlib stream.
@@ -1692,10 +1708,11 @@ fn compressed_size_exceeds_cap() {
 }
 
 #[test]
-fn compressed_size_at_cap_with_tiny_stream_is_bounded() {
-    // A maximum in-policy declaration must not be treated as an up-front
-    // allocation request. This tiny valid stream inflates to one byte and
-    // then fails the exact-size check.
+fn compressed_size_at_cap_with_tiny_stream_fails_exact_size_check() {
+    // A maximum in-policy declaration must not surface as CompressedTooLarge
+    // or Truncated. This tiny valid stream inflates to one byte, so the
+    // size-mismatch path reports Decompress. The fixture observes the
+    // returned error only; it does not measure allocation behaviour.
     use std::io::Write as _;
 
     let mut compressed = Vec::new();
@@ -1785,11 +1802,14 @@ fn bit_binary_zero_length_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// NEW_FUN_EXT nested creator regression
+// NEW_FUN_EXT creator PID at its wire position
 // ---------------------------------------------------------------------------
 
 #[test]
-fn new_fun_ext_creator_decodes_without_recursive_descent() {
+fn new_fun_ext_creator_pid_with_nonzero_creation_decodes() {
+    // Pins that the creator PID is read through the typed pid reader at
+    // its wire position, before any free-var frames open, and that a
+    // non-zero creation decodes.
     let uniq = [1u8; 16];
     let mut payload: Vec<u8> = Vec::new();
     payload.push(2u8); // arity
@@ -1809,7 +1829,6 @@ fn new_fun_ext_creator_decodes_without_recursive_descent() {
     let mut v = vec![112];
     v.extend_from_slice(&size.to_be_bytes());
     v.extend_from_slice(&payload);
-    // Should decode successfully (no panic, no usize::MAX depth).
     let result = decode_with_prefix(&with_prefix(v));
     assert!(result.is_ok(), "decode failed: {:?}", result);
 }
@@ -1925,7 +1944,7 @@ fn record_ext_rejects_reserved_flags() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 2: BitBinary::new rejects non-zero bits_in_last_byte for empty buffer
+// BitBinary::new rejects non-zero bits_in_last_byte for an empty buffer
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1993,18 +2012,28 @@ fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
     use erly_etf::{NewFun, decode_with_prefix, encode_with_prefix};
     use erly_symbols::Pid;
     let pid = Pid::new(Atom::known("nonode@nohost"), 0, 0, 1);
-    let fun = NewFun {
+    // NEW_FUN_EXT wire layout before the legacy fields: prefix(1)
+    // tag(1) size(4) arity(1) uniq(16) index(4) num_free(4), then the
+    // module atom "m" as SMALL_ATOM_UTF8_EXT (3 bytes), so the
+    // old_index tag byte sits at offset 34.
+    const OLD_INDEX_TAG: usize = 34;
+    let fun = |old_index| NewFun {
         size: 0,
         arity: 0,
         uniq: [0u8; 16],
         index: 0,
         module: Atom::known("m"),
-        old_index: 256, // exceeds SMALL_INTEGER_EXT range -> INTEGER_EXT
+        old_index,
         old_uniq: 41_838_893,
-        pid,
+        pid: pid.clone(),
         free_vars: vec![],
     };
-    let bytes = encode_with_prefix(&Term::new_fun(fun.clone()));
+    // 0..=255 encodes as SMALL_INTEGER_EXT (97)...
+    assert_eq!(encode_with_prefix(&Term::new_fun(fun(0)))[OLD_INDEX_TAG], 97);
+    assert_eq!(encode_with_prefix(&Term::new_fun(fun(255)))[OLD_INDEX_TAG], 97);
+    // ...everything else as INTEGER_EXT (98).
+    let bytes = encode_with_prefix(&Term::new_fun(fun(256)));
+    assert_eq!(bytes[OLD_INDEX_TAG], 98);
     let decoded = decode_with_prefix(&bytes).expect("round-trip");
     match &decoded {
         Term::NewFun(d) => {
@@ -2016,7 +2045,7 @@ fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 4: Decoder returns NewFunPidExpected for a non-Pid term in Pid position
+// A non-Pid term in the NewFun creator position is rejected
 // ---------------------------------------------------------------------------
 
 #[test]
