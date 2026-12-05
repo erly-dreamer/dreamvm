@@ -56,7 +56,7 @@ impl XorShift64 {
     }
 }
 
-fn assert_canonical_int(owner: &RegionOwner, w: RawWord, expected_i128: Option<i128>) {
+fn assert_canonical_int(owner: &mut RegionOwner, w: RawWord, expected_i128: Option<i128>) {
     if let Some(v) = expected_i128
         && v >= SMALL_MIN as i128
         && v <= SMALL_MAX as i128
@@ -66,6 +66,10 @@ fn assert_canonical_int(owner: &RegionOwner, w: RawWord, expected_i128: Option<i
         return;
     }
     if let Some(s) = w.as_small() {
+        assert!(
+            expected_i128.is_none(),
+            "Small {s} where boxed {expected_i128:?} was expected"
+        );
         assert!((SMALL_MIN..=SMALL_MAX).contains(&s));
         return;
     }
@@ -88,6 +92,19 @@ fn assert_canonical_int(owner: &RegionOwner, w: RawWord, expected_i128: Option<i
             }
         })
         .unwrap();
+    // A supplied boxed expectation must decode to exactly that value, not merely to any
+    // canonically shaped bigint.
+    if let Some(v) = expected_i128 {
+        owner
+            .with_heap_mut(|heap| {
+                assert_eq!(
+                    to_i128_in_heap(heap, w),
+                    Some(v),
+                    "boxed word must decode to {v}"
+                );
+            })
+            .unwrap();
+    }
 }
 
 fn run_erl(eval: &str) -> String {
@@ -226,7 +243,7 @@ fn bigint_canonical_small_boundaries_and_demotion() {
     assert_eq!(demoted_zero, RawWord::small(0));
 
     for (w, expected) in cases {
-        assert_canonical_int(&owner, w, Some(expected));
+        assert_canonical_int(&mut owner, w, Some(expected));
         owner
             .with_heap_mut(|heap| {
                 assert_eq!(to_i128_in_heap(heap, w), Some(expected));
@@ -274,35 +291,40 @@ fn bigint_randomized_i128_and_knuth_d_multilimb_properties() {
             .unwrap();
         assert!(ov.is_none());
 
-        assert_canonical_int(&owner, ra, Some(a));
-        assert_canonical_int(&owner, rb, Some(b));
+        assert_canonical_int(&mut owner, ra, Some(a));
+        assert_canonical_int(&mut owner, rb, Some(b));
         if let Some(s) = a.checked_add(b) {
-            assert_canonical_int(&owner, sum, Some(s));
+            assert_canonical_int(&mut owner, sum, Some(s));
         }
         if let Some(d) = a.checked_sub(b) {
-            assert_canonical_int(&owner, diff, Some(d));
+            assert_canonical_int(&mut owner, diff, Some(d));
         }
         if let Some(p) = a.checked_mul(b) {
-            assert_canonical_int(&owner, prod, Some(p));
+            assert_canonical_int(&mut owner, prod, Some(p));
         }
-        assert_canonical_int(&owner, neg_a, a.checked_neg());
-        assert_canonical_int(&owner, abs_a, a.checked_abs());
+        assert_canonical_int(&mut owner, neg_a, a.checked_neg());
+        assert_canonical_int(&mut owner, abs_a, a.checked_abs());
 
         if let Some((rq, rr)) = div_res {
-            assert_canonical_int(&owner, rq, a.checked_div(b));
-            assert_canonical_int(&owner, rr, a.checked_rem(b));
+            assert_canonical_int(&mut owner, rq, a.checked_div(b));
+            assert_canonical_int(&mut owner, rr, a.checked_rem(b));
 
             // Algebraic division identity even for > 128-bit values:
             // `q * b + r == a`, `|r| < |b|`, and `r` matches sign of `a` (or 0).
-            let ((recon, abs_r, abs_b), _) = owner
+            let ((recon, abs_r, abs_b, r_sign), _) = owner
                 .with_heap_mut(|heap| {
                     let qb = bigint_mul(heap, rq, rb).unwrap();
                     let recon = bigint_add(heap, qb, rr).unwrap();
                     let abs_r = bigint_abs(heap, rr).unwrap();
                     let abs_b = bigint_abs(heap, rb).unwrap();
-                    (recon, abs_r, abs_b)
+                    let r_sign = bigint_cmp_helper(heap, rr, RawWord::small(0));
+                    (recon, abs_r, abs_b, r_sign)
                 })
                 .unwrap();
+            assert!(
+                r_sign == Ordering::Equal || r_sign == a.cmp(&0),
+                "`rem` must be zero or match the dividend sign: a={a}, sign={r_sign:?}"
+            );
             owner
                 .with_turn_read(recon, |read, _| {
                     assert!(beam_eq_exact(*read, None, recon, ra));
@@ -340,6 +362,9 @@ fn bigint_randomized_i128_and_knuth_d_multilimb_properties() {
             // Verify algebraic reconstruction via `bigint_sub(recon, u) == 0`
             assert_eq!(bigint_sub(heap, recon, u).unwrap(), RawWord::small(0));
             assert_eq!(bigint_cmp_helper(heap, abs_r, abs_v), Ordering::Less);
+            // The remainder is zero or carries the dividend's sign (`u` is positive here).
+            let r_sign = bigint_cmp_helper(heap, r, RawWord::small(0));
+            assert!(r_sign == Ordering::Equal || r_sign == Ordering::Greater);
 
             // Randomized 256..512-bit divisions
             for _ in 0..80 {
@@ -359,6 +384,14 @@ fn bigint_randomized_i128_and_knuth_d_multilimb_properties() {
                 let b_abs_r = bigint_abs(heap, br).unwrap();
                 let b_abs_v = bigint_abs(heap, bv).unwrap();
                 assert_eq!(bigint_cmp_helper(heap, b_abs_r, b_abs_v), Ordering::Less);
+                // The remainder is zero or carries the dividend's sign.
+                let r_sign = bigint_cmp_helper(heap, br, RawWord::small(0));
+                let u_sign = if neg_u {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                assert!(r_sign == Ordering::Equal || r_sign == u_sign);
             }
         })
         .unwrap();
@@ -488,7 +521,7 @@ fn bigint_lossless_f64_conversion_and_comparison() {
             tie_even,
             tie_odd,
         ),
-        _,
+        ov,
     ) = owner
         .with_heap_mut(|heap| {
             let p58 = RawWord::small(1i64 << 58);
@@ -529,6 +562,9 @@ fn bigint_lossless_f64_conversion_and_comparison() {
             )
         })
         .unwrap();
+    // The `TurnRead` comparisons below resolve only young/old/literal slices, so this
+    // fixture's precondition is that no operand spilled into `OverflowScratch`.
+    assert!(ov.is_none());
 
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
@@ -639,34 +675,42 @@ fn bigint_survives_overflow_spill_minor_gc_old_promotion_and_cross_actor_copy() 
 #[test]
 fn compare_deep_10000_element_lists_and_tuples_without_stack_overflow() {
     const DEPTH: usize = 10_000;
-    let mut owner = RegionOwner::with_capacity(DEPTH * 11, 128);
+    // Two equal list chains (2 words each) + two unequal + two equal tuple chains
+    // (3 words each): `2 * 4 + 2 * 3 = 14` words per level.
+    let mut owner = RegionOwner::with_capacity(DEPTH * 15, 128);
 
-    let ((list_a, list_b, tup_a, tup_b), ov) = owner
+    let ((list_a, list_a_dup, list_b, tup_a, tup_a_dup, tup_b), ov) = owner
         .with_heap_mut(|heap| {
             // Deeply nested lists `[[[[1]]]]` vs `[[[[2]]]]` (depth 10,000!)
             let mut la = RawWord::small(1);
+            let mut la_dup = RawWord::small(1);
             let mut lb = RawWord::small(2);
             for _ in 0..DEPTH {
                 la = heap.alloc_cons(la, RawWord::nil());
+                la_dup = heap.alloc_cons(la_dup, RawWord::nil());
                 lb = heap.alloc_cons(lb, RawWord::nil());
             }
 
             // Deeply nested 10,000-element tuple chain `{0, {1, ...}}`
             let mut ta = RawWord::small(100);
+            let mut ta_dup = RawWord::small(100);
             let mut tb = RawWord::small(200);
             for i in (0..DEPTH).rev() {
                 let k = RawWord::small(i as i64);
                 ta = heap.alloc_tuple2(k, ta);
+                ta_dup = heap.alloc_tuple2(k, ta_dup);
                 tb = heap.alloc_tuple2(k, tb);
             }
-            (la, lb, ta, tb)
+            (la, la_dup, lb, ta, ta_dup, tb)
         })
         .unwrap();
     assert!(ov.is_none());
 
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
-            assert!(beam_eq_exact(*read, None, list_a, list_a));
+            // Positive equality must hold across independently allocated, structurally
+            // equal chains, not just the identity path on one shared root.
+            assert!(beam_eq_exact(*read, None, list_a, list_a_dup));
             assert!(!beam_eq_exact(*read, None, list_a, list_b));
             assert_eq!(beam_cmp(*read, None, list_a, list_b, false), Ordering::Less);
             assert_eq!(
@@ -674,7 +718,7 @@ fn compare_deep_10000_element_lists_and_tuples_without_stack_overflow() {
                 Ordering::Greater
             );
 
-            assert!(beam_eq_exact(*read, None, tup_a, tup_a));
+            assert!(beam_eq_exact(*read, None, tup_a, tup_a_dup));
             assert!(!beam_eq_exact(*read, None, tup_a, tup_b));
             assert_eq!(beam_cmp(*read, None, tup_a, tup_b, false), Ordering::Less);
             assert_eq!(beam_cmp(*read, None, tup_b, tup_a, true), Ordering::Greater);
@@ -889,7 +933,9 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
             );
             assert_eq!(beam_cmp(*read, None, bs_1_3, bs_2_4, false), Ordering::Less);
 
-            // Live differential oracle against pinned OTP 29 `erl`!
+            // Live differential oracle against pinned OTP 29 `erl`! Each field is named
+            // after the Erlang expression at the same position, so a mismatch names the
+            // differing operation.
             let erl_out = run_erl(
                 "io:format(\"~p,~p,~p,~p,~p,~p,~p,~p,~p,~p,~p,~p\", [\
                  0.0 =:= -0.0, \
@@ -906,24 +952,32 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
                  [1 | alpha] < [1]\
                  ]), halt().",
             );
-            let mut dream_fields = Vec::new();
-            dream_fields.push(beam_eq_exact(*read, None, pos_zero, neg_zero).to_string());
-            dream_fields.push(beam_eq_arith(*read, None, pos_zero, neg_zero).to_string());
+            let mut dream_fields: Vec<(&str, String)> = Vec::new();
+            dream_fields.push((
+                "0.0 =:= -0.0",
+                beam_eq_exact(*read, None, pos_zero, neg_zero).to_string(),
+            ));
+            dream_fields.push((
+                "0.0 == -0.0",
+                beam_eq_arith(*read, None, pos_zero, neg_zero).to_string(),
+            ));
             let mut f58_owner = RegionOwner::with_capacity(8, 8);
             let (f58_word, _) = f58_owner
                 .with_heap_mut(|h| h.alloc_float((1u64 << 58) as f64))
                 .unwrap();
             f58_owner
                 .with_turn_read(RawWord::nil(), |tr, _| {
-                    dream_fields.push(
+                    dream_fields.push((
+                        "(1 bsl 58) + 1 == float(1 bsl 58)",
                         beam_eq_arith(*tr, None, RawWord::small((1i64 << 58) + 1), f58_word)
                             .to_string(),
-                    );
-                    dream_fields.push(
+                    ));
+                    dream_fields.push((
+                        "(1 bsl 58) + 1 > float(1 bsl 58)",
                         (beam_cmp(*tr, None, RawWord::small((1i64 << 58) + 1), f58_word, false)
                             == Ordering::Greater)
                             .to_string(),
-                    );
+                    ));
                 })
                 .unwrap();
             let mut op_owner = RegionOwner::with_capacity(32, 32);
@@ -935,24 +989,47 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
                     (b, s2)
                 })
                 .unwrap();
-            dream_fields.push(band_res.as_small().unwrap().to_string());
-            dream_fields.push(bsr_res.as_small().unwrap().to_string());
-            dream_fields.push(
+            dream_fields.push(("-17 band 30", band_res.as_small().unwrap().to_string()));
+            dream_fields.push((
+                "(-1 bsl 70) bsr 11",
+                bsr_res.as_small().unwrap().to_string(),
+            ));
+            dream_fields.push((
+                "#{1 => a} < #{1.0 => a}",
                 (beam_cmp(*read, None, map_int_key, map_float_key, false) == Ordering::Less)
                     .to_string(),
-            );
-            dream_fields.push(beam_eq_arith(*read, None, map_int_val, map_float_val).to_string());
-            dream_fields.push(beam_eq_exact(*read, None, map_int_val, map_float_val).to_string());
-            dream_fields
-                .push((beam_cmp(*read, None, bs_1_3, bs_1_4, false) == Ordering::Less).to_string());
-            dream_fields
-                .push((beam_cmp(*read, None, bs_1_3, bs_2_4, false) == Ordering::Less).to_string());
-            dream_fields.push(
+            ));
+            dream_fields.push((
+                "#{1 => 1} == #{1 => 1.0}",
+                beam_eq_arith(*read, None, map_int_val, map_float_val).to_string(),
+            ));
+            dream_fields.push((
+                "#{1 => 1} =:= #{1 => 1.0}",
+                beam_eq_exact(*read, None, map_int_val, map_float_val).to_string(),
+            ));
+            dream_fields.push((
+                "<<1:3>> < <<1:4>>",
+                (beam_cmp(*read, None, bs_1_3, bs_1_4, false) == Ordering::Less).to_string(),
+            ));
+            dream_fields.push((
+                "<<1:3>> < <<2:4>>",
+                (beam_cmp(*read, None, bs_1_3, bs_2_4, false) == Ordering::Less).to_string(),
+            ));
+            dream_fields.push((
+                "[1 | alpha] < [1]",
                 (beam_cmp(*read, Some(&atoms), improper_cons, cons_w, false) == Ordering::Less)
                     .to_string(),
-            );
+            ));
 
-            assert_eq!(dream_fields.join(","), erl_out);
+            let joined = dream_fields
+                .iter()
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(
+                joined, erl_out,
+                "differential oracle mismatch; DREAM field values: {dream_fields:?}"
+            );
         })
         .unwrap();
 }
@@ -1257,32 +1334,32 @@ fn regression_closures_refs_and_external_ids_compare_by_value_not_heap_pointer()
 #[test]
 fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison() {
     const DEPTH: usize = 10_000;
-    // Each 1-pair `FlatMap` + keys tuple consumes `3 + 2 = 5` words (`2 * 5 * 10_000 = 100_000`).
-    let mut owner = RegionOwner::with_capacity(DEPTH * 11, 64);
+    // Three DEPTH-deep 1-pair `FlatMap` chains + two 400-deep chains each consume
+    // `5` words per level: `5 * (3 * DEPTH + 2 * 400)`.
+    let mut owner = RegionOwner::with_capacity(DEPTH * 15 + 4_000, 64);
 
     let ((map_a, map_b, map_a_dup), ov) = owner
         .with_heap_mut(|heap| {
             let mut ka = RawWord::small(1);
             let mut kb = RawWord::small(2);
             let mut ka_dup = RawWord::small(1);
-            for _ in 0..400 {
-                ka_dup = alloc_flatmap_pairs_raw(heap, &[(ka_dup, RawWord::small(0))]).unwrap();
-            }
-            let mut ka_400 = RawWord::small(1);
-            for _ in 0..400 {
-                ka_400 = alloc_flatmap_pairs_raw(heap, &[(ka_400, RawWord::small(0))]).unwrap();
-            }
-            assert!(beam_eq_exact_in_heap(heap, None, ka_400, ka_dup));
-
             for _ in 0..DEPTH {
                 ka = alloc_flatmap_pairs_raw(heap, &[(ka, RawWord::small(7))]).unwrap();
                 kb = alloc_flatmap_pairs_raw(heap, &[(kb, RawWord::small(7))]).unwrap();
+                ka_dup = alloc_flatmap_pairs_raw(heap, &[(ka_dup, RawWord::small(7))]).unwrap();
             }
+            let mut ka_400 = RawWord::small(1);
+            let mut ka_dup_400 = RawWord::small(1);
+            for _ in 0..400 {
+                ka_400 = alloc_flatmap_pairs_raw(heap, &[(ka_400, RawWord::small(0))]).unwrap();
+                ka_dup_400 =
+                    alloc_flatmap_pairs_raw(heap, &[(ka_dup_400, RawWord::small(0))]).unwrap();
+            }
+            assert!(beam_eq_exact_in_heap(heap, None, ka_400, ka_dup_400));
             (ka, kb, ka_dup)
         })
         .unwrap();
     assert!(ov.is_none());
-    let _ = map_a_dup;
 
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
@@ -1290,7 +1367,9 @@ fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison(
                 beam_cmp_probe(*read, RawWord::small(-5), RawWord::small(3), false),
                 Ordering::Less
             );
-            assert!(beam_eq_exact(*read, None, map_a, map_a));
+            // Positive equality at full depth must hold across independently allocated
+            // structurally equal chains, not just the identity path on one shared root.
+            assert!(beam_eq_exact(*read, None, map_a, map_a_dup));
             assert!(!beam_eq_exact(*read, None, map_a, map_b));
             assert_eq!(beam_cmp(*read, None, map_a, map_b, false), Ordering::Less);
             assert_eq!(beam_cmp(*read, None, map_b, map_a, true), Ordering::Greater);
@@ -1341,8 +1420,10 @@ fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison(
 fn regression_adversarial_gc_limbs_bnot_zero_garbage_cross_bin_and_otp29_edges() {
     let mut owner = RegionOwner::with_capacity(512, 512);
 
-    // 1. Verify `bigint_bnot` on `BigInt` allocates exact `1 + limb_count` words (`0` dead garbage!),
-    //    and verify `bigint_div` / `bigint_rem` + `bigint_add_probe`.
+    // 1. Verify `bigint_bnot` on a heap-resident `BigInt` allocates exactly
+    //    `1 + limb_count` young words (`0` dead garbage in that young delta;
+    //    scratch spills, which sit outside the delta, are separate), and verify
+    //    `bigint_div` / `bigint_rem` + `bigint_add_probe`.
     owner
         .with_heap_mut(|heap| {
             assert_eq!(
@@ -1554,6 +1635,11 @@ fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
     // 1. NodeSlot order (`z@x` < `b@x` < `a@x` by slot) NEVER leaks into PID term order, and
     // 2. Local PIDs (`nonode@nohost`, creation 0) interleave between `b@x` and `z@x` by
     //    `(serial, number, node_name_utf8, creation)` (`pid_common` in OTP `utils.c`).
+    //
+    // The case names in the tagged list below and in the Erlang `Items` list are the shared
+    // comparison axes — node order (`z_5_0`/`old_b_5_0`/`a_5_0_c1`), `(serial, number)` order
+    // (`a_4_0`), creation order (`a_5_0_c1` vs `a_5_0_c2`), and local interleaving (`me_*`) —
+    // so keep both lists in the same order to expose drift.
     let nodes = Arc::new(NodeIdentityTable::new());
     let _ = nodes.intern("z@x", 1);
     let _ = nodes.intern("b@x", 1);
@@ -1628,6 +1714,14 @@ fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
          io:format(\"~p\", [Sorted]), halt().",
     );
 
+    // Snapshot taken after the PID decodes above (which legitimately intern node names):
+    // the comparison calls below must not mint any further node, distribution entry, or
+    // local-node identity.
+    let pre_slots: Vec<Option<(String, u32)>> = (0..=6u32)
+        .map(|slot| nodes.resolve(dreamvm_core_word::NodeSlot(slot)))
+        .collect();
+    assert!(pre_slots.iter().any(|s| s.is_none()), "snapshot bound");
+
     owner
         .with_turn_read(RawWord::nil(), |read, _| {
             let mut by_erlang = tagged_pids.clone();
@@ -1668,6 +1762,18 @@ fn cross_node_pid_serial_number_node_creation_order_matches_live_otp29() {
             assert!(
                 nodes.local().is_none(),
                 "comparing terms must not mutate NodeIdentityTable::local"
+            );
+            assert_eq!(
+                nodes.with_dist_entries(|entries| entries.len()),
+                0,
+                "comparing terms must not create distribution entries"
+            );
+            let post_slots: Vec<Option<(String, u32)>> = (0..=6u32)
+                .map(|slot| nodes.resolve(dreamvm_core_word::NodeSlot(slot)))
+                .collect();
+            assert_eq!(
+                post_slots, pre_slots,
+                "comparing terms must not intern or mutate nodes"
             );
         })
         .unwrap();
@@ -1820,7 +1926,10 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
                 hamt_get_in_heap(heap, None, h1, wire_fun_diff_creator),
                 Ok(RawWord::small(777))
             );
-            assert!(hamt_get_in_heap(heap, None, h1, wire_fun_diff_uniq).is_err());
+            assert_eq!(
+                hamt_get_in_heap(heap, None, h1, wire_fun_diff_uniq),
+                Err(HeapErr::BadKey)
+            );
 
             // Populate >32 keys so HAMT stays above `MAX_FLATMAP_ARITY` across `remove`.
             let mut h_loaded = empty_hamt;
@@ -1863,7 +1972,10 @@ fn local_fun_exact_equality_hamt_ets_etf_and_phash2_match_canonical_identity() {
             let h_removed = hamt_remove_raw(heap, Some(&atoms), h_overwritten, wire_fun_a)
                 .unwrap()
                 .expect("key must exist for removal");
-            assert!(hamt_get_in_heap(heap, Some(&atoms), h_removed, loaded_fun).is_err());
+            assert_eq!(
+                hamt_get_in_heap(heap, Some(&atoms), h_removed, loaded_fun),
+                Err(HeapErr::BadKey)
+            );
 
             // Retain `h_loaded` to verify `TurnRead` `map_get_general`.
             hamt_with_loaded = h_loaded;
