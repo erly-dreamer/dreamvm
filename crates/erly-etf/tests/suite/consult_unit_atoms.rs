@@ -96,8 +96,7 @@ fn quoted_atom_escape_hex_two_digit() {
 
 #[test]
 fn quoted_atom_escape_hex_brace() {
-    // \x{1F600} is the grinning face emoji, but atoms must be valid UTF-8.
-    // Test with a simple ASCII codepoint: \x{41} = 'A'
+    // Braced hex escape form: \x{41} = 'A'.
     assert_eq!(parse_term(b"'\\x{41}'."), Ok(atom("A")));
 }
 
@@ -120,42 +119,31 @@ fn quoted_atom_uppercase_start() {
 }
 
 #[test]
-fn atom_too_long_rejected() {
-    // 256 single-byte chars -> 256 characters -> rejected (cap is 255 chars)
-    let long: Vec<u8> = std::iter::once(b'\'')
-        .chain(std::iter::repeat_n(b'a', 256))
-        .chain(std::iter::once(b'\''))
-        .chain(std::iter::once(b'.'))
-        .collect();
-    let err = parse_term(&long).unwrap_err();
-    assert!(matches!(err.kind, ParseErrorKind::AtomTooLong { .. }));
-}
-
-#[test]
-fn atom_256_bytes_128_chars_accepted() {
-    // F-0005: 128 multi-byte UTF-8 chars (2 bytes each = 256 bytes total)
-    // should be accepted because the cap is 255 *characters*, not bytes.
-    // U+00E9 (é) encodes as 2 bytes in UTF-8.
-    let name: String = "\u{00E9}".repeat(128); // 128 chars, 256 bytes
-    assert!(name.len() == 256, "sanity: 256 bytes");
-    assert!(name.chars().count() == 128, "sanity: 128 chars");
-    let src = format!("'{name}'.");
-    let result = parse_term(src.as_bytes());
-    assert!(
-        result.is_ok(),
-        "128 multi-byte chars should be accepted (under 255-char cap), got {result:?}"
-    );
-}
-
-#[test]
 fn atom_256_single_byte_chars_rejected() {
-    // F-0005: 256 single-byte chars -> 256 characters -> rejected.
+    // 256 single-byte chars -> 256 characters -> rejected.
     let name: String = "a".repeat(256);
     let src = format!("'{name}'.");
     let err = parse_term(src.as_bytes()).unwrap_err();
     assert!(
         matches!(err.kind, ParseErrorKind::AtomTooLong { .. }),
         "256 single-byte chars should be rejected, got {err:?}"
+    );
+}
+
+#[test]
+fn atom_256_bytes_128_chars_accepted() {
+    // The quoted-atom cap is on characters, not bytes: 128 two-byte
+    // characters are 256 bytes, still under the 255-character cap.
+    // U+00E9 (é) encodes as 2 bytes in UTF-8. The parsed value must be
+    // the full 128-character name; byte truncation would differ.
+    let name: String = "\u{00E9}".repeat(128);
+    assert!(name.len() == 256, "sanity: 256 bytes");
+    assert!(name.chars().count() == 128, "sanity: 128 chars");
+    let src = format!("'{name}'.");
+    assert_eq!(
+        parse_term(src.as_bytes()),
+        Ok(atom(&name)),
+        "expected the full 128-character quoted atom, byte truncation would differ"
     );
 }
 
@@ -187,8 +175,11 @@ fn unquoted_atom_over_255_bytes_under_255_chars_accepted() {
     assert!(name.len() == 401, "sanity: 401 bytes");
     assert!(name.chars().count() == 201, "sanity: 201 chars");
     let src = format!("{name}.");
-    let result = parse_term(src.as_bytes());
-    assert!(result.is_ok(), "expected accept, got {result:?}");
+    assert_eq!(
+        parse_term(src.as_bytes()),
+        Ok(atom(&name)),
+        "expected the full 201-character atom, byte truncation would differ"
+    );
 }
 
 #[test]
@@ -199,11 +190,9 @@ fn unterminated_quoted_atom() {
 
 #[test]
 fn reserved_keyword_atoms_round_trip_via_quoted_form() {
-    // Reserved keywords must be quoted in source. The parser accepts
-    // the quoted form; the printer must emit the quoted form back.
-    // Locks the bug fix from the atom-quoting consolidation: prior to
-    // 43d653c erly-erl-term's needs_quoting predicate did not check
-    // reserved words, which would have produced un-reparseable output.
+    // Reserved keywords must be quoted in source. This fixture covers the
+    // quoted form only: the parser accepts it, and the printer must emit
+    // the quoted form back so the printed output re-parses.
     use erly_etf::consult::print_term;
     for kw in ["case", "xor", "fun", "end", "receive"] {
         let parsed = parse_term(format!("'{kw}'.").as_bytes())

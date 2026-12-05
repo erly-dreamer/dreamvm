@@ -2,6 +2,10 @@
 //!
 //! Goal: every variant in `ParseErrorKind` must be reachable via at least
 //! one failing parse. This ensures the diagnostic surface is complete.
+//! Most variants are constructed here; the binary-segment variants
+//! (`UnterminatedBinary`, `BadBinarySegment`, `BinarySegmentTooLarge`)
+//! are pinned with their feature fixtures in `consult_unit_binaries.rs`,
+//! and `AdjacentStringLiterals` in `consult_unit_strings_chars.rs`.
 //!
 //! This file is also the stated home of the shapes the differential
 //! oracle's `[[reject]]` corpus deliberately excludes -- the ones where
@@ -255,11 +259,15 @@ fn error_unterminated_atom() {
 }
 
 // ---------------------------------------------------------------------------
-// UnterminatedBinary
+// BadBinarySegment
+//
+// A binary whose term terminator arrives while the segment loop still
+// wants a value. `UnterminatedBinary` (end of input inside `<<...>>`) is
+// pinned exactly in `consult_unit_binaries.rs::unterminated_binary`.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn error_unterminated_binary() {
+fn error_bad_binary_segment_stray_term_terminator() {
     // `<<1,2,3.` -- the `.` terminates the outer term while still inside the
     // binary, so the segment loop sees a `Dot` where it expects an element or
     // `>>`. The parser surfaces this as `BadBinarySegment`; pin that exact

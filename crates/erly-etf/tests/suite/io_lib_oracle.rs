@@ -14,6 +14,11 @@
 //! `gen-io-lib-oracle`; its header says how to refresh it. DO NOT hand-edit
 //! the fixture. The committed fixture makes the test toolchain-free at run
 //! time.
+//!
+//! This module is gated behind the crate's `io-lib` feature: the default
+//! features are `std` alone, so a standalone default build does not compile
+//! it (`cargo test -p erly-etf --features io-lib` runs it; a workspace build
+//! usually unifies the feature on).
 
 use erly_etf::{Term, decode_with_prefix};
 use serde::Deserialize;

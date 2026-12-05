@@ -1,5 +1,7 @@
-//! Property tests: `parse_term(print_term(t)) == Ok(t)` for parser-producible
-//! terms, excluding `Term::Map` (see scope doc Open Q on map equality).
+//! Property tests: `parse_term(&format!("{print_term(t)}.")) == Ok(t)` for
+//! parser-producible terms, excluding `Term::Map` (see scope doc Open Q on
+//! map equality). The appended period is the terminator `parse_term`
+//! requires; `print_term` deliberately emits none.
 //!
 //! The generator produces the `Term` variants our parser can output:
 //! SmallInteger, Integer, BigInt, Float, Atom, Nil, List, Tuple, Binary,
@@ -27,7 +29,8 @@ const MAX_SIZE: usize = 8;
 fn atom_strategy() -> impl Strategy<Value = Term> {
     // Generate valid unquoted bare atoms: lowercase start, body may include
     // uppercase, digits, underscore, and `@` (per the lexer's lex_atom rule).
-    // F-0007: was `[a-z][a-z0-9_]{0,10}` -- missed uppercase body and `@`.
+    // The body character class was once `[a-z][a-z0-9_]{0,10}`, which
+    // missed uppercase body characters and `@`.
     "[a-z][a-zA-Z0-9_@]{0,10}".prop_map(|s| Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap()))
 }
 
@@ -75,7 +78,8 @@ fn bigint_strategy() -> impl Strategy<Value = Term> {
 
 fn float_strategy() -> impl Strategy<Value = Term> {
     // Only finite floats; NaN/Inf are not Erlang term literals.
-    // F-0008: extend beyond -1e15..=1e15 to cover -0.0, subnormals, near-MAX.
+    // The range extends beyond -1e15..=1e15 to cover -0.0, subnormals,
+    // and near-MAX magnitudes.
     prop_oneof![
         // General range -- bulk of values.
         (-1e15f64..=1e15f64)

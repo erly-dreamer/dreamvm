@@ -264,7 +264,7 @@ fn char_literal_255() {
 }
 
 // ---------------------------------------------------------------------------
-// Adjacent string literal concatenation (F-0001)
+// Adjacent string literal concatenation
 // OTP erl_parse.yrl:619-621: `strings -> string strings : '$1' ++ '$2'`
 // ---------------------------------------------------------------------------
 
@@ -290,7 +290,7 @@ fn string_adjacent_empty_lhs() {
 }
 
 // ---------------------------------------------------------------------------
-// Adjacent string literals WITHOUT whitespace: OTP scan error (F-0001)
+// Adjacent string literals WITHOUT whitespace: OTP scan error
 // OTP erl_scan.erl:1502-1505 (scan_string_concat/6): rejects `"abc""def"`.
 // ---------------------------------------------------------------------------
 
@@ -305,7 +305,7 @@ fn adjacent_string_literals_no_whitespace_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// \x{...} UNICODE filter: OTP rejects 0xFFFE, 0xFFFF, surrogates (F-0004)
+// \x{...} UNICODE filter: OTP rejects 0xFFFE, 0xFFFF, surrogates
 // OTP erl_scan.erl:464-468 (?UNICODE macro), erl_scan.erl:1782-1786
 // (scan_hex_end).
 // ---------------------------------------------------------------------------

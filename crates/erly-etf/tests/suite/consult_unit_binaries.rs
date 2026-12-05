@@ -27,10 +27,18 @@ fn binary_string_form() {
 
 #[test]
 fn binary_string_utf8_specifier() {
-    // <<"hello"/utf8>> -> same bytes as raw "hello" since it's all ASCII
+    // <<"hello"/utf8>> -> same bytes as raw "hello" since it's all ASCII.
+    // Non-ASCII content is where /utf8 differs from the default string
+    // segment (one 8-bit field per character): U+00E9 must encode as its
+    // two UTF-8 bytes, not as the truncated single byte 233.
     assert_eq!(
         parse_term(b"<<\"hello\"/utf8>>."),
         Ok(Term::Binary(b"hello".to_vec()))
+    );
+    assert_eq!(
+        parse_term("<<\"\u{00e9}\"/utf8>>.".as_bytes()),
+        Ok(Term::Binary(vec![0xc3, 0xa9])),
+        "/utf8 must emit U+00E9 as its two UTF-8 bytes"
     );
 }
 
@@ -68,7 +76,7 @@ fn binary_byte_wraps_mod_256() {
 }
 
 // ---------------------------------------------------------------------------
-// Default-size typed segments (F-0006a)
+// Default-size typed segments
 // OTP default sizes: integer -> 8 bits, float -> 64 bits.
 // ---------------------------------------------------------------------------
 
@@ -136,20 +144,28 @@ fn binary_non_byte_aligned_produces_bitbinary() {
 
 #[test]
 fn unterminated_binary() {
+    // End of input inside an open `<<...>>` reports `UnterminatedBinary`
+    // at the opener's position. This is the exact-variant pin for the
+    // `ParseErrorKind::UnterminatedBinary` diagnostic.
+    let err = parse_term(b"<<1,2,3").unwrap_err();
+    assert_eq!(err.kind, ParseErrorKind::UnterminatedBinary, "got {err:?}");
+    assert_eq!((err.line, err.col), (1, 1), "got {err:?}");
+}
+
+#[test]
+fn a_stray_term_terminator_inside_a_binary_is_a_segment_error() {
+    // `<<1,2,3.` has no `>>` before the period: the stray `.` reaches the
+    // segment loop in value position, which is a `BadBinarySegment`, not
+    // an end-of-input error.
     let err = parse_term(b"<<1,2,3.").unwrap_err();
     assert!(
-        matches!(
-            err.kind,
-            ParseErrorKind::UnterminatedBinary
-                | ParseErrorKind::UnexpectedToken { .. }
-                | ParseErrorKind::BadBinarySegment { .. }
-        ),
-        "expected binary error, got {err:?}"
+        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
+        "expected BadBinarySegment, got {err:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// F-0002: /binary, /bits, /bitstring on an integer is a badarg in OTP
+// /binary, /bits, /bitstring on an integer is a badarg in OTP
 // OTP eval_bits.erl:169-175: bit_size(Val) raises badarg for integer Val.
 // ---------------------------------------------------------------------------
 
@@ -182,7 +198,7 @@ fn binary_integer_slash_bitstring_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003: <<V:N/float>> -- integer value with explicit size and /float type
+// <<V:N/float>> -- integer value with explicit size and /float type
 // OTP erl_bits.erl:155-156, eval_bits.erl:167-168.
 // ---------------------------------------------------------------------------
 
@@ -230,21 +246,22 @@ fn binary_float_explicit_bad_size_rejected() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0003b: <<V:16/float>> -- IEEE 754 half-precision (binary16).
+// <<V:16/float>> -- IEEE 754 half-precision (binary16).
 // OTP rounds the double directly to binary16 (`FP16_FROM_FP64` in
 // erts/emulator/beam/erl_bits.c), NOT a numeric truncation of the value.
 // These tests use integer values (coerced to float); fractional values that
 // would round differently through `f32` are in
-// `half_floats_round_the_double_once`. Every expected byte pair below was
-// confirmed against live `erl`:
+// `half_floats_round_the_double_once`. The expected byte pairs below are
+// the committed oracle rows `binary: 16-bit half-precision float ...` in
+// tests/fixtures/erl_term_oracle.toml, captured from the pinned OTP:
 //   <<V:16/float>> = <<A,B>>  for V in {1, -2, 65504, 0, 100000}.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn binary_float_16_one() {
     // <<1:16/float>> -> integer 1 coerced to float, half-precision 1.0 = 0x3C00.
-    // This is the exact case the audit found broken: the old truncation
-    // emitted [0x00, 0x01] instead of the IEEE binary16 1.0 = 0x3C00.
+    // A byte truncation would emit [0x00, 0x01] instead of the IEEE binary16
+    // 1.0 = 0x3C00.
     assert_eq!(
         parse_term(b"<<1:16/float>>."),
         Ok(Term::Binary(vec![0x3C, 0x00])),
@@ -304,7 +321,7 @@ fn binary_float_16_little_endian() {
 }
 
 // ---------------------------------------------------------------------------
-// F-0004: /utf8 segment -- value must be in 0..=0x10FFFF before u32 cast
+// /utf8 segment: value must be in 0..=0x10FFFF before u32 cast
 // OTP erts/emulator/beam/erl_bits.c::erts_bs_put_utf8 raises badarg for
 // out-of-range values.  `value as u32` would silently truncate 2^32 -> 0.
 // ---------------------------------------------------------------------------
@@ -595,12 +612,14 @@ fn binary_segment_bit_size_is_capped() {
 }
 
 #[test]
-fn a_segment_size_past_usize_reports_the_same_cap_error() {
+fn a_size_times_unit_product_past_usize_reports_the_same_cap_error() {
     // `Size * Unit` beyond `usize` used to fail the `checked_mul` and surface
     // as the vaguer `BadBinarySegment`, so the *largest* requests were the
     // ones a caller matching `BinarySegmentTooLarge` missed. The product is
     // taken in `u128` now, and the reported figure is what the source asked
-    // for rather than a saturated stand-in.
+    // for rather than a saturated stand-in. The declared size here is
+    // `usize::MAX` itself; it is the size-times-unit product that exceeds
+    // `usize`.
     let source = format!("<<1:{}/unit:256>>.", usize::MAX);
     let err = parse_term(source.as_bytes()).unwrap_err();
     assert_eq!(

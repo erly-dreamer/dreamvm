@@ -1,4 +1,4 @@
-// Differential oracle test for erly-erl-term.
+// Differential oracle test for the consult parser (`erly_etf::consult`).
 //
 // The oracle carries both directions of the parser's contract, distinguished
 // by each entry's `outcome` field:

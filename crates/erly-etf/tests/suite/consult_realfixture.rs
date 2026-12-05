@@ -1,13 +1,14 @@
 //! Real-fixture corpus test.
 //!
-//! Parses each committed `.appup` and `.relup` source file from the consumer
-//! crates, encodes the result via `erly_etf::encode_with_prefix`, and asserts
-//! byte-for-byte equality against the ETF blobs committed in the existing
-//! fixture files (produced by `cargo xtask gen-appup-fixtures` and
-//! `cargo xtask gen-relup-fixtures`).
+//! Parses each committed `.appup` and `.relup` source corpus directly with
+//! [`parse_term`], encodes the result via `erly_etf::encode_with_prefix`,
+//! and asserts byte-for-byte equality against the ETF blobs committed in
+//! the existing fixture files (produced by `cargo xtask gen-appup-fixtures`
+//! and `cargo xtask gen-relup-fixtures`).
 //!
 //! This is the primary correctness gate per the scope doc: the foundation
-//! crate must successfully parse what its three consumers' tests produce.
+//! crate must successfully parse what its consumers parse, here exercised
+//! at the direct parser boundary against two real source corpora.
 
 use erly_etf::consult::parse_term;
 use erly_etf::encode_with_prefix;
@@ -48,15 +49,11 @@ fn load_fixture_file(path: &str) -> Vec<FixtureEntry> {
 }
 
 /// Workspace-relative path -> absolute path via CARGO_MANIFEST_DIR.
+///
+/// `crates/erly-etf` is two levels below the workspace root.
 fn fixture_path(workspace_relative: &str) -> String {
-    // crates/erly-erl-term is two levels below the workspace root.
     let manifest = env!("CARGO_MANIFEST_DIR");
     format!("{manifest}/../../{workspace_relative}")
-}
-
-/// Source path -> absolute path.
-fn source_path(workspace_relative: &str) -> String {
-    fixture_path(workspace_relative)
 }
 
 // ---------------------------------------------------------------------------
@@ -80,7 +77,7 @@ fn appup_sources_parse_and_match_etf_fixtures() {
     let mut failures = 0usize;
 
     for entry in &entries {
-        let src_file = source_path(&format!(
+        let src_file = fixture_path(&format!(
             "{}/{}",
             APPUP_SOURCE_DIR,
             appup_source_filename(&entry.description)
@@ -148,7 +145,7 @@ fn relup_sources_parse_and_match_etf_fixtures() {
     let mut failures = 0usize;
 
     for entry in &entries {
-        let src_file = source_path(&format!(
+        let src_file = fixture_path(&format!(
             "{}/{}",
             RELUP_SOURCE_DIR,
             relup_source_filename(&entry.description)

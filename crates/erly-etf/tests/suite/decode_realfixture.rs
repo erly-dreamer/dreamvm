@@ -86,7 +86,8 @@ fn dbgi_chunk_decodes_to_tuple() {
 
     // The Dbgi payload is a raw ETF term (with version prefix).
     // For this OTP 27-compiled file, it starts with 0x83 0x50 (version +
-    // COMPRESSED tag), so our compressed-wrapper path is exercised.
+    // COMPRESSED tag), so our compressed-wrapper path is exercised. Pin
+    // the tag too, so the claim stays tied to the fixture bytes.
     assert!(
         dbgi.len() >= 2,
         "Dbgi payload too short to be a valid ETF term"
@@ -94,6 +95,10 @@ fn dbgi_chunk_decodes_to_tuple() {
     assert_eq!(
         dbgi[0], 131,
         "Dbgi payload should start with ETF version byte 131"
+    );
+    assert_eq!(
+        dbgi[1], 80,
+        "Dbgi payload should carry the COMPRESSED tag (0x50 = 80)"
     );
 
     let term = decode_with_prefix(dbgi).expect("Dbgi ETF decode failed");

@@ -236,8 +236,19 @@ fn map_duplicate_exact_keys_keep_the_last_value() {
 
 #[test]
 fn mixed_tuple_list_binary() {
-    let t = parse_term(b"{[1, 2], #{a => b}, <<\"binary\">>}.").unwrap();
-    assert!(matches!(t, Term::Tuple(_)));
+    // Pin the complete combined term: list, map, and binary children in
+    // source order, not just the outer tuple shape.
+    assert_eq!(
+        parse_term(b"{[1, 2], #{a => b}, <<\"binary\">>}."),
+        Ok(Term::Tuple(vec![
+            Term::List {
+                elements: vec![int(1), int(2)],
+                tail: Box::new(Term::Nil),
+            },
+            Term::Map(vec![(atom("a"), atom("b"))]),
+            Term::Binary(b"binary".to_vec()),
+        ]))
+    );
 }
 
 #[test]

@@ -1,8 +1,11 @@
-// probe() tests for erly-erl-term.
+// probe() tests for `erly_etf::consult::probe`.
 //
-// ADR 0018: erly-erl-term::probe must return true for Erlang term-source
-// bytes (file:consult/1-compatible text) and false for all binary formats.
-// This is intentionally a weak text probe; consumers run it last.
+// Positive cases are Erlang term-source bytes (`file:consult/1`-compatible
+// text); negative cases are a representative set of binary formats drawn
+// from the workspace fixtures below. The probe is a deliberately weak text
+// heuristic, not a binary-format detector (other text formats can share
+// its term starters), so consumers run it last and confirm with the
+// parser.
 //
 // Term-starter bytes (legal first non-whitespace):
 //   '{' '[' '"' '\'' '0'-'9' '$' '<' 'a'-'z' '-'

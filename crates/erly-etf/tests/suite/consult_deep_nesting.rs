@@ -15,8 +15,9 @@ use erly_etf::consult::{ParseErrorKind, Term, parse_term, parse_terms};
 use erly_symbols::Atom;
 
 /// Depth used by the "does it survive" tests. Two orders of magnitude past
-/// the old 128-level cap, and past what the default 8 MiB stack would carry
-/// recursively either.
+/// the old 128-level cap, and far past what could fit the recursive native
+/// frames of any single stack -- including the 128 KiB one these tests run
+/// on -- if the parser still recursed per level.
 const DEPTH: usize = 50_000;
 
 /// A stack far smaller than the default, so a recursive descent into `DEPTH`
@@ -157,12 +158,14 @@ fn deep_unterminated_nesting_is_a_typed_error() {
 }
 
 #[test]
-fn ordinary_input_parses_to_the_same_terms_as_the_recursive_parser() {
-    // The frame conversion is a restructuring, not a grammar change: these
-    // expectations are the results the recursive-descent parser produced,
-    // covering every arm that had a recursion point (tuple / list separator
-    // and closer handling, improper tails, map key and value positions, and
-    // the leaf productions reached through them).
+fn ordinary_input_parses_to_the_expected_terms_through_every_frame_arm() {
+    // Fixed regression expectations for the frame-driven parser. They were
+    // recorded from the earlier recursive-descent implementation when the
+    // parsing work moved onto the heap frame stack -- a restructuring, not
+    // a grammar change -- and cover every arm that had a recursion point
+    // (tuple / list separator and closer handling, improper tails, map key
+    // and value positions, and the leaf productions reached through them).
+    // OTP-level agreement for these shapes is the oracle's job.
     let cases: Vec<(&[u8], Term)> = vec![
         (b"{}.", Term::Tuple(vec![])),
         (b"{a}.", Term::Tuple(vec![atom("a")])),
@@ -258,11 +261,13 @@ fn ordinary_input_parses_to_the_same_terms_as_the_recursive_parser() {
 }
 
 #[test]
-fn the_frame_stack_is_reused_across_terms_without_leaking_state() {
+fn a_multi_term_file_matches_its_terms_parsed_individually() {
     // `parse_terms` parks the frame-stack buffer on the parser between
-    // terms. A term that errors mid-compound must not leave frames behind
-    // for the next one, and a multi-term file must parse the same as each
-    // term on its own.
+    // terms. What is observable is the value contract: a multi-term file
+    // must parse to exactly the terms it contains -- each equal to the
+    // same source parsed on its own -- with no state leaking from one
+    // compound term into the next. A frame leaked by one term would
+    // misplace a child in a later one.
     let terms =
         parse_terms(b"{a, [1, 2]}. #{k => v}. [x | y]. ok.").expect("multi-term source parses");
     assert_eq!(terms.len(), 4);
@@ -271,8 +276,8 @@ fn the_frame_stack_is_reused_across_terms_without_leaking_state() {
     assert_eq!(terms[2], parse_term(b"[x | y].").unwrap());
     assert_eq!(terms[3], atom("ok"));
 
-    // An error inside a compound stops the whole parse, and the terms that
-    // follow it are not silently absorbed.
+    // The error contract: a term that fails mid-compound stops the whole
+    // parse, and the terms that follow it are not silently absorbed.
     let error = parse_terms(b"{a b}. ok.").expect_err("a bad term rejects the whole source");
     assert!(
         matches!(error.kind, ParseErrorKind::UnexpectedToken { .. }),
