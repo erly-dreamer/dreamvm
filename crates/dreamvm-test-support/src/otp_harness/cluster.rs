@@ -257,7 +257,9 @@ impl OtpFixture {
     /// Returns `None` when the OTP toolchain is unavailable or any
     /// boot/connect step fails, which self-skips the calling test the
     /// same way `OtpFixture::start` does. Panics instead of returning
-    /// `None` when `spec.otp_version` is set (matrix mode).
+    /// `None` when the first node spec's `otp_version` is set (matrix
+    /// mode): availability and the cluster-level skip/panic policy both
+    /// follow node 0's selection.
     ///
     /// Readiness guarantee when `Some(cluster)` is returned:
     /// - All N nodes are EPMD-registered and, unless their spec set
@@ -411,8 +413,8 @@ impl OtpFixture {
 /// target peer. Returns `true` when the call returned the atom `true`,
 /// `false` on any error or when OTP returned `false`.
 ///
-/// Uses the existing `erly-rpc-blocking::drive` pattern borrowed from
-/// `wait_for_registered_name`.
+/// Uses the `erly_dist::blocking::rpc::drive` reply-pump pattern
+/// borrowed from `wait_for_registered_name`.
 fn connect_node_rpc(
     from: &OtpFixture,
     target_node_name: &str,
