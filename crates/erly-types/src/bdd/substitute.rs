@@ -400,9 +400,11 @@ mod tests {
             2 => ctx.binary(),
             3 => ctx.tuple(vec![ctx.integer(), ctx.atom_any()]),
             4 => ctx.union(vec![ctx.integer(), ctx.atom_any()]),
-            // Function top: a `FunctionAnyArity` child replaced by literal
-            // top must reconstruct exactly like any other family.
-            _ => ctx.function_any(),
+            // Top replacement: substituting a `FunctionAnyArity` range
+            // with `any()` must run the constructor's FunctionAny
+            // normalisation (`function_any_arity_atom`), the same
+            // contract the deterministic top-range test pins.
+            _ => ctx.any(),
         }
     }
 
@@ -576,7 +578,12 @@ mod tests {
                 domain.iter().map(|argument| rec(*argument, memo)).collect(),
                 rec(*range, memo),
             ),
-            A::FunctionAnyArity(range) => A::FunctionAnyArity(rec(*range, memo)),
+            A::FunctionAnyArity(range) => {
+                // Normalise through the constructor, matching the
+                // production walk: a range substituted to top must yield
+                // `FunctionAny`, not a `FunctionAnyArity(any)` leaf.
+                ctx.function_any_arity_atom(rec(*range, memo))
+            }
             A::Map(shape) => A::Map(MapShape {
                 required: shape
                     .required
