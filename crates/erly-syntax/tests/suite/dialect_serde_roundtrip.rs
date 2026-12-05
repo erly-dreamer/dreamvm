@@ -1,8 +1,10 @@
 //! Serde round-trip tests for `Dialect`.
 //!
 //! Only compiled when the `serde` feature is enabled. Verifies that `Dialect`
-//! serializes as a lowercase string and deserializes back to the same variant,
-//! consistent with the `FromStr` / `Display` contract.
+//! serializes as a lowercase string and deserializes back to the same
+//! variant. The wire form matches `Display` output exactly; `FromStr`
+//! accepts strictly more (any capitalisation), so only the canonical
+//! lowercase spelling is asserted here.
 
 #[cfg(feature = "serde")]
 mod serde_tests {

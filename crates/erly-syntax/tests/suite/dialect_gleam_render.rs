@@ -229,9 +229,13 @@ fn gleam_function_and_mfa_byte_equal_for_quoted_function_name() {
         0,
     );
     let m = mfa("mod@sub", "odd name", 0);
+    // Pin the shared spelling so a regression on either path that still
+    // keeps the two byte-equal (e.g. both dropping the quoting) fires.
+    let rendered = gleam().function(&fr).to_string();
+    assert_eq!(rendered, "mod/sub.'odd name'/0");
     assert_eq!(
-        gleam().function(&fr).to_string(),
         gleam().mfa(&m).to_string(),
+        rendered,
         "Quoted function name (gleam module): function/mfa must be byte-equal"
     );
 }

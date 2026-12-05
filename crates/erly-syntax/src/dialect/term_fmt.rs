@@ -178,8 +178,11 @@ fn next_child<'a>(
             }
             if !*tail_offered {
                 *tail_offered = true;
-                // A `Nil` tail is the proper-list terminator and prints
-                // nothing; anything else is an improper tail.
+                // A `Nil` tail prints nothing: it is the proper-list
+                // terminator. Any other tail is rendered after `|`. A
+                // list tail is a stored continuation, so `[1|[2]]`
+                // re-reads as the same list as `[1,2]`; only a non-list
+                // tail is an improper tail.
                 if !matches!(tail, Term::Nil) {
                     f.write_str("|")?;
                     return Ok(Some(tail));

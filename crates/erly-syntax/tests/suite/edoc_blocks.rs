@@ -7,6 +7,16 @@ fn blank_line_closes_block() {
     let src = "%% @doc first\n\n%% @doc second\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 2);
+    // The split must fall on the delimiter: the blank line belongs to
+    // neither section, so each side owns its own tag and an inclusive
+    // single-line span.
+    let expected = [((1, 1), "first"), ((3, 3), "second")];
+    for (sec, ((start, end), body)) in sections.sections.iter().zip(expected) {
+        assert_eq!((sec.start_line, sec.end_line), (start, end));
+        assert_eq!(sec.tags.len(), 1);
+        assert_eq!(sec.tags[0].name, TagName::Doc);
+        assert_eq!(sec.tags[0].body, body);
+    }
 }
 
 #[test]
@@ -14,6 +24,15 @@ fn code_line_closes_block() {
     let src = "%% @doc first\nfoo() -> ok.\n%% @doc second\n";
     let sections = extract_docs(src);
     assert_eq!(sections.sections.len(), 2);
+    // The code line is the delimiter: neither section absorbs it, so each
+    // side owns its own tag and an inclusive single-line span.
+    let expected = [((1, 1), "first"), ((3, 3), "second")];
+    for (sec, ((start, end), body)) in sections.sections.iter().zip(expected) {
+        assert_eq!((sec.start_line, sec.end_line), (start, end));
+        assert_eq!(sec.tags.len(), 1);
+        assert_eq!(sec.tags[0].name, TagName::Doc);
+        assert_eq!(sec.tags[0].body, body);
+    }
 }
 
 #[test]
