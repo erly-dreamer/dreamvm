@@ -8466,12 +8466,17 @@ fn finish_commit_turn_io(
     let storage_res = (|| -> Result<(), GrainError> {
         match &frame.journal_mode {
             BeamTurnJournalMode::None => {
-                if let Some(req_id) = frame.dedup_key {
+                // A call's reply is recorded once by its primary's completion
+                // (`resolve_completed_callers`); recording here too would
+                // allocate and insert the same reply twice. A reminder
+                // occurrence has no completion path, so its commit receipt
+                // must be recorded here.
+                if let Some(key @ DedupKey::Reminder(_)) = frame.dedup_key {
                     actor
                         .dedup_ring
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .record(req_id, Arc::from(reply_bytes.as_slice()));
+                        .record(key, Arc::from(reply_bytes.as_slice()));
                 }
                 Ok(())
             }

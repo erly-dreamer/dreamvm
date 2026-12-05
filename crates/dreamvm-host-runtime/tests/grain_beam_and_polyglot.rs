@@ -1602,6 +1602,60 @@ end
         }
         assert_full_ring(&[&vm1, &vm2, &vm3]);
 
+        // Focused discovery check: `refresh_connected_ring_members` must probe
+        // every peer concurrently, so both mute peers' `Hello` requests are in
+        // flight before either times out. A serial loop answers or times out
+        // one peer before it even sends to the next and can never hold two
+        // unanswered requests, and short-lived lease renewals cannot sustain
+        // two pending requests across spaced samples.
+        let mute1 = NodeName::parse("poly_mute1@127.0.0.1").unwrap();
+        let mute2 = NodeName::parse("poly_mute2@127.0.0.1").unwrap();
+        let mute_vm = |name: &NodeName| {
+            NamedVm::start(
+                VmConfig::new().library_dir(otp.root().join("lib")),
+                NamedNodeConfig::new(name.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+            )
+        };
+        let mutes = [
+            mute_vm(&mute1).await.expect("start mute peer 1"),
+            mute_vm(&mute2).await.expect("start mute peer 2"),
+        ];
+        assert!(vm1.connect(&mute1).await.unwrap());
+        assert!(vm1.connect(&mute2).await.unwrap());
+        {
+            let host = vm1.node().grain_host();
+            let refresh = tokio::spawn({
+                let host = Arc::clone(&host);
+                async move {
+                    host.refresh_connected_ring_members().await;
+                }
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut sustained = 0;
+            while std::time::Instant::now() < deadline {
+                if host.pending_cluster_rpc_count() >= 2 {
+                    sustained += 1;
+                    if sustained == 4 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } else {
+                    sustained = 0;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            assert_eq!(
+                sustained, 4,
+                "both mute peers' Hello requests must be in flight together for the \
+                 whole discovery window; a serial loop cannot hold two unanswered \
+                 requests"
+            );
+            refresh.await.expect("the refresh round finishes");
+            // The mute peers only serve this check; stop them so later
+            // discovery rounds do not wait out their 750 ms Hello timeouts.
+            drop(mutes);
+        }
+
         // Verify `Availability` without `merge/3` rejects registration cleanly!
         let ok_merge_chk: Atom = vm1
             .node()
@@ -1674,6 +1728,52 @@ end
         );
 
         // --------------------------------------------------------------------
+        // A2. A handoff's pre-flush drain is bounded by the mailbox snapshot it
+        //     captures when it starts: source-side casts admitted while the
+        //     drain runs stay in the FIFO tail, so casts flowing through the
+        //     move neither stall it nor lose their order. The moved activation
+        //     answers with the recovered total once the stream has drained.
+        // --------------------------------------------------------------------
+        let rust_key = GrainKey::from_static("poly_rust_order", &rust_k_n1);
+        let casting = {
+            let host = vm1.node().grain_host();
+            let id = rust_k_n1.clone();
+            tokio::spawn(async move {
+                for _ in 0..3_000 {
+                    if host
+                        .cast_dynamic_grain::<String, ()>("poly_rust_order", &id, &())
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let moved = tokio::time::timeout(
+            Duration::from_secs(30),
+            vm1.node().grain_host().migrate_grain_to(&rust_key, &n2),
+        )
+        .await
+        .expect("the move must finish while source-side casts keep flowing")
+        .expect("migrate poly_rust_order to n2");
+        assert_eq!(moved.node.as_str(), n2.as_str());
+        casting.await.expect("the cast stream ends");
+        // The moved activation still answers, and the cast stream that raced
+        // the drain arrives behind it without wedging either node.
+        let after_move: i64 = vm1
+            .node()
+            .grain_host()
+            .call_dynamic_grain::<String, _, i64>(
+                "poly_rust_order",
+                &rust_k_n1,
+                &PolyOrderCall::ReadTotal,
+            )
+            .await
+            .expect("the moved grain answers");
+        assert_eq!(after_move, 142, "the moved grain kept its recovered total");
+
+        // --------------------------------------------------------------------
         // B. Live BEAM Grain Teleportation (`TeleportOnly` & `dreamvm_grain:drain/1`)
         //    + `GrainMoved` Redirection + Preserved `RequestId` Deduplication!
         // --------------------------------------------------------------------
@@ -1717,7 +1817,9 @@ end
             "source node vm1 must have 0 resident grains after drain_to(n2)"
         );
 
-        // Calling from `vm3` hits `vm1`'s `GrainMoved` forwarder hint -> redirects to `vm2`!
+        // The grain now lives on `vm2`: a call from `vm3` resolves it there,
+        // whether through `vm1`'s `GrainMoved` hint or through the arbiter's
+        // owner routing, and answers with `vm2` as its host.
         let (ok_tag2, t2, sz2, w2, host2): (Atom, i64, i64, i64, Atom) = vm3
             .node()
             .grain_host()

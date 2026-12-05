@@ -11813,28 +11813,41 @@ impl GrainHost {
                             continue;
                         }
                         if kind == 1 {
-                            let raw_req = body.into_vec();
-                            // Process `Hello` and `Wire` (`HandoffFrame`, `LeaseReq`, `ProbeReq`,
-                            // `CacheHint`) inline in strict mailbox FIFO order so streamed
-                            // `StateChunk` / `ForwardedEnvelope` / `HandoffFlushed` frames NEVER
-                            // race ahead of `BeginHandoff` across spawned tasks!
-                            let inline_resp = match ClusterGrainRpcReq::decode_bytes(&raw_req) {
-                                Ok(ClusterGrainRpcReq::Hello) => {
+                            // Decode once. Process `Hello` and `Wire` (`HandoffFrame`,
+                            // `LeaseReq`, `ProbeReq`, `CacheHint`) inline in strict mailbox
+                            // FIFO order so streamed `StateChunk` / `ForwardedEnvelope` /
+                            // `HandoffFlushed` frames NEVER race ahead of `BeginHandoff`
+                            // across spawned tasks!
+                            let req = match ClusterGrainRpcReq::decode_bytes(body.as_slice()) {
+                                Ok(req) => req,
+                                Err(e) => {
+                                    cs_for_proc
+                                        .reply_rpc(
+                                            &from_node_str,
+                                            rpc_id,
+                                            &ClusterGrainRpcResp::Err(e),
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                            };
+                            let inline_resp = match &req {
+                                ClusterGrainRpcReq::Hello => {
                                     let m = cs_for_proc.coord.local_member();
                                     Some(ClusterGrainRpcResp::Hello {
                                         creation: m.creation,
                                         slot: m.node_slot,
                                     })
                                 }
-                                Ok(ClusterGrainRpcReq::PreflightHandoff {
+                                ClusterGrainRpcReq::PreflightHandoff {
                                     grain_type,
                                     grain_id,
-                                    from_epoch: _,
-                                }) => Some(
+                                    ..
+                                } => Some(
                                     host_for_proc
-                                        .handle_preflight_handoff(&grain_type, grain_id.as_slice()),
+                                        .handle_preflight_handoff(grain_type, grain_id.as_slice()),
                                 ),
-                                Ok(ClusterGrainRpcReq::Wire(wire_bytes)) => {
+                                ClusterGrainRpcReq::Wire(wire_bytes) => {
                                     match host_for_proc.handle_inbound_wire_message(
                                         &cs_for_proc,
                                         wire_bytes.as_slice(),
@@ -11856,8 +11869,7 @@ impl GrainHost {
                                         }
                                     }
                                 }
-                                Ok(_) => None,
-                                Err(e) => Some(ClusterGrainRpcResp::Err(e)),
+                                _ => None,
                             };
                             if let Some(resp) = inline_resp {
                                 cs_for_proc.reply_rpc(&from_node_str, rpc_id, &resp).await;
@@ -11868,9 +11880,8 @@ impl GrainHost {
                             let cs_spawn = Arc::clone(&cs_for_proc);
                             if let Some(th) = host_for_proc.tokio_handle_opt() {
                                 th.spawn(async move {
-                                    let resp = host_spawn
-                                        .handle_inbound_cluster_rpc(&cs_spawn, &raw_req)
-                                        .await;
+                                    let resp =
+                                        host_spawn.handle_inbound_cluster_rpc(&cs_spawn, req).await;
                                     cs_spawn.reply_rpc(&from_node_str, rpc_id, &resp).await;
                                 });
                             }
@@ -12254,6 +12265,24 @@ impl GrainHost {
             .map(|cs| Arc::clone(&cs.coord))
     }
 
+    /// Number of cluster grain RPCs sent from this node that have not received
+    /// their reply yet. Test observability for peer discovery concurrency.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_cluster_rpc_count(&self) -> usize {
+        self.cluster_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |cs| {
+                cs.pending_rpcs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len()
+            })
+    }
+
     /// Discover `(NodeName, creation)` across all currently connected distribution peers and
     /// update the consistent-hash arbiter ring and majority quorum lease.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -12268,20 +12297,29 @@ impl GrainHost {
         };
 
         let peers = cs.core_node.cluster_members();
-        let mut live_members = vec![cs.coord.local_member().clone()];
+        // Probe every peer concurrently: one slow peer must not stretch the
+        // whole discovery round by its timeout.
+        let mut futs = FuturesUnordered::new();
         for peer in peers {
             if peer == cs.coord.local_member().node {
                 continue;
             }
-            if let Ok(ClusterGrainRpcResp::Hello { creation, slot }) = self
-                .send_cluster_rpc(
-                    &cs,
-                    &peer,
-                    &ClusterGrainRpcReq::Hello,
-                    Duration::from_millis(750),
-                )
-                .await
-            {
+            let cs = Arc::clone(&cs);
+            futs.push(async move {
+                let resp = self
+                    .send_cluster_rpc(
+                        &cs,
+                        &peer,
+                        &ClusterGrainRpcReq::Hello,
+                        Duration::from_millis(750),
+                    )
+                    .await;
+                (peer, resp)
+            });
+        }
+        let mut live_members = vec![cs.coord.local_member().clone()];
+        while let Some((peer, res)) = futs.next().await {
+            if let Ok(ClusterGrainRpcResp::Hello { creation, slot }) = res {
                 live_members.push(RingMember::new(peer, creation, slot));
             }
         }
@@ -12552,31 +12590,12 @@ impl GrainHost {
     async fn handle_inbound_cluster_rpc(
         self: &Arc<Self>,
         cs: &Arc<ClusterHostState>,
-        raw_req: &[u8],
+        req: ClusterGrainRpcReq,
     ) -> ClusterGrainRpcResp {
-        let req = match ClusterGrainRpcReq::decode_bytes(raw_req) {
-            Ok(r) => r,
-            Err(e) => return ClusterGrainRpcResp::Err(e),
-        };
+        // `Hello`, `PreflightHandoff`, and `Wire` frames are answered inline by
+        // the grain_dist daemon in mailbox FIFO order; only `Call` and `Cast`
+        // reach this delegated endpoint.
         match req {
-            ClusterGrainRpcReq::Hello => {
-                let m = cs.coord.local_member();
-                ClusterGrainRpcResp::Hello {
-                    creation: m.creation,
-                    slot: m.node_slot,
-                }
-            }
-            ClusterGrainRpcReq::PreflightHandoff {
-                grain_type,
-                grain_id,
-                from_epoch: _,
-            } => self.handle_preflight_handoff(&grain_type, grain_id.as_slice()),
-            ClusterGrainRpcReq::Wire(wire_bytes) => {
-                match self.handle_inbound_wire_message(cs, wire_bytes.as_slice()) {
-                    WireReply::Now(resp) => resp,
-                    WireReply::AfterActivation(pending) => pending.await,
-                }
-            }
             ClusterGrainRpcReq::Call {
                 via_arbiter,
                 grain_type,
@@ -12808,34 +12827,44 @@ impl GrainHost {
                         return ClusterGrainRpcResp::CastOk;
                     }
 
-                    let local_handle = self.local_async_resident(&key, options);
-                    if let Some(h) = local_handle
-                        && h.tx
-                            .send(GrainEnvelope::Cast {
-                                chain_id: chain_id.map(ChainId),
-                                payload: payload.clone().into_vec(),
-                            })
-                            .is_ok()
-                    {
-                        return ClusterGrainRpcResp::CastOk;
+                    // Admit the cast locally. Each refused admission hands the
+                    // envelope back, so its payload feeds the next fallback
+                    // without another copy.
+                    let mut pending = GrainEnvelope::Cast {
+                        chain_id: chain_id.map(ChainId),
+                        payload: payload.into_vec(),
+                    };
+                    if let Some(h) = self.local_async_resident(&key, options) {
+                        match h.tx.send(pending) {
+                            Ok(()) => return ClusterGrainRpcResp::CastOk,
+                            Err(rejected) => pending = rejected.0,
+                        }
                     }
-                    if self
-                        .slots
-                        .buffer_if_migrating_out(
-                            &key,
-                            GrainEnvelope::Cast {
-                                chain_id: chain_id.map(ChainId),
-                                payload: payload.clone().into_vec(),
-                            },
-                        )
-                        .is_ok()
-                    {
-                        return ClusterGrainRpcResp::CastOk;
+                    match self.slots.buffer_if_migrating_out(&key, pending) {
+                        Ok(()) => return ClusterGrainRpcResp::CastOk,
+                        Err(env) => {
+                            let GrainEnvelope::Cast {
+                                chain_id: chain,
+                                payload,
+                            } = env
+                            else {
+                                unreachable!("only Cast envelopes are admitted here");
+                            };
+                            let _ = self.dispatch_async_cast(&key, chain, payload);
+                            return ClusterGrainRpcResp::CastOk;
+                        }
                     }
                 }
                 let _ = self.dispatch_async_cast(&key, chain_id.map(ChainId), payload.into_vec());
                 ClusterGrainRpcResp::CastOk
             }
+            // The grain_dist daemon answers `Hello`, `PreflightHandoff`, and
+            // `Wire` inline, so only `Call` and `Cast` reach this endpoint.
+            ClusterGrainRpcReq::Hello
+            | ClusterGrainRpcReq::PreflightHandoff { .. }
+            | ClusterGrainRpcReq::Wire(_) => ClusterGrainRpcResp::Err(GrainError::HandoffFailed(
+                "inline-only request reached the delegated endpoint".into(),
+            )),
         }
     }
 
@@ -13637,34 +13666,27 @@ impl GrainHost {
             }
         }
 
+        // Admit the cast locally; each refused admission hands the envelope
+        // back, so its payload feeds the next fallback without another copy.
+        let mut pending = GrainEnvelope::Cast { chain_id, payload };
         if let Some(handle) = self.local_async_resident(key, options) {
-            if handle
-                .tx
-                .send(GrainEnvelope::Cast {
-                    chain_id,
-                    payload: payload.clone(),
-                })
-                .is_ok()
-            {
-                return Ok(());
-            }
-            if let Some(err) = handle.wake_error() {
-                return Err(err);
+            match handle.tx.send(pending) {
+                Ok(()) => return Ok(()),
+                Err(rejected) => {
+                    if let Some(err) = handle.wake_error() {
+                        return Err(err);
+                    }
+                    pending = rejected.0;
+                }
             }
         }
-        if self
-            .slots
-            .buffer_if_migrating_out(
-                key,
-                GrainEnvelope::Cast {
-                    chain_id,
-                    payload: payload.clone(),
-                },
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
+        let (chain_id, payload) = match self.slots.buffer_if_migrating_out(key, pending) {
+            Ok(()) => return Ok(()),
+            Err(env) => match env {
+                GrainEnvelope::Cast { chain_id, payload } => (chain_id, payload),
+                _ => unreachable!("only Cast envelopes are admitted here"),
+            },
+        };
 
         let admission =
             cs.coord
@@ -13743,34 +13765,27 @@ impl GrainHost {
             }
         }
 
+        // Admit the cast locally; each refused admission hands the envelope
+        // back, so its payload feeds the next fallback without another copy.
+        let mut pending = GrainEnvelope::Cast { chain_id, payload };
         if let Some(handle) = self.local_async_resident(key, options) {
-            if handle
-                .tx
-                .send(GrainEnvelope::Cast {
-                    chain_id,
-                    payload: payload.clone(),
-                })
-                .is_ok()
-            {
-                return Ok(());
-            }
-            if let Some(err) = handle.wake_error() {
-                return Err(err);
+            match handle.tx.send(pending) {
+                Ok(()) => return Ok(()),
+                Err(rejected) => {
+                    if let Some(err) = handle.wake_error() {
+                        return Err(err);
+                    }
+                    pending = rejected.0;
+                }
             }
         }
-        if self
-            .slots
-            .buffer_if_migrating_out(
-                key,
-                GrainEnvelope::Cast {
-                    chain_id,
-                    payload: payload.clone(),
-                },
-            )
-            .is_ok()
-        {
-            return Ok(());
-        }
+        let (chain_id, payload) = match self.slots.buffer_if_migrating_out(key, pending) {
+            Ok(()) => return Ok(()),
+            Err(env) => match env {
+                GrainEnvelope::Cast { chain_id, payload } => (chain_id, payload),
+                _ => unreachable!("only Cast envelopes are admitted here"),
+            },
+        };
 
         let admission =
             cs.coord
@@ -13993,8 +14008,9 @@ impl GrainHost {
         }
     }
 
-    /// Drain all locally hosted single-activation grains onto `target_node` via live chunked
-    /// teleportation (`features = ["grains", "cluster", "tokio"]`).
+    /// Drain every locally hosted live main copy (async or BEAM, single-activation, not a
+    /// minority branch) onto `target_node` via live chunked teleportation
+    /// (`features = ["grains", "cluster", "tokio"]`). Sync grains are not drained.
     ///
     /// # Errors
     ///
@@ -14415,9 +14431,17 @@ impl GrainHost {
 
             // 2. Encode the envelopes captured in `rx` during `on_passivate` and chunk
             //    streaming, in arrival order, and stream them as `ForwardedEnvelope`s.
+            //    The queue length is captured once: a source-side cast admitted while
+            //    this drain runs stays in `rx`, where the FIFO tail below forwards it
+            //    after `HandoffInstalled`, so a steady producer cannot stretch the
+            //    drain or the `HandoffFlushed` barrier indefinitely.
             let mut pre_handoff: Vec<Vec<u8>> = Vec::new();
             let origin_node_str = cs.coord.local_member().node.as_str().to_owned();
-            while let Ok(env) = rx.try_recv() {
+            let queued = rx.len();
+            for _ in 0..queued {
+                let Ok(env) = rx.try_recv() else {
+                    break;
+                };
                 match env {
                     GrainEnvelope::Call {
                         chain_id,
