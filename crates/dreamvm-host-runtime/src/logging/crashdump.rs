@@ -479,9 +479,6 @@ fn parse_mfa(s: &str) -> Option<MfaArgs<'static>> {
     })
 }
 
-/// Read a [`CrashDump`] back from CBOR on `r`, validating the magic tag and
-/// schema version.
-///
 /// Render a [`CrashDump`] to pretty (indented) JSON for operator consumption.
 ///
 /// This is what `dreamvm inspect crashdump <file>` prints. Serialisation of a plain data
@@ -721,8 +718,12 @@ mod tests {
     use super::*;
     use serde::Serialize;
 
-    /// Build a representative dump exercising every section, including the
-    /// optional fields in both populated and absent forms.
+    /// Build a representative dump populating the header, node, scheduler,
+    /// process, module, ETS, port, memory, and recent-log sections, with the
+    /// optional fields in both populated and absent forms. The remaining
+    /// sections (`build_info`, `preface`, `flight_ring`, `wait_profiles`,
+    /// `incidents`, `native_actors`, `shadow_stacks`, `truncations`,
+    /// `isolate_forensics`) stay absent here and have their own fixtures.
     fn representative_dump() -> CrashDump {
         let mut dump = CrashDump::new(
             "Received SIGUSR1",
@@ -940,15 +941,49 @@ mod tests {
         );
 
         let json = crashdump_to_json(&dump);
-        assert!(json.contains("ex_tokenize_native"), "{json}");
-        assert!(json.contains("deadbeef"), "{json}");
-        assert!(json.contains("appfeed"), "{json}");
-        assert!(json.contains("bundlefeed"), "{json}");
-        assert!(json.contains("otpfeed"), "{json}");
-        assert!(json.contains("elixirfeed"), "{json}");
-        assert!(json.contains("\"rustler_shim\": true"), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let build = &value["build_info"];
+        assert_eq!(
+            build["natives"][0]["name"].as_str(),
+            Some("ex_tokenize_native"),
+            "{json}"
+        );
+        assert_eq!(
+            build["manifest_sha256"].as_str(),
+            Some("deadbeef"),
+            "{json}"
+        );
+        assert_eq!(
+            build["applications"][0]["sha256"].as_str(),
+            Some("appfeed"),
+            "{json}"
+        );
+        assert_eq!(
+            build["application_bundle_sha256"].as_str(),
+            Some("bundlefeed"),
+            "{json}"
+        );
+        assert_eq!(
+            build["otp_archive_sha256"].as_str(),
+            Some("otpfeed"),
+            "{json}"
+        );
+        assert_eq!(
+            build["elixir_archive_sha256"].as_str(),
+            Some("elixirfeed"),
+            "{json}"
+        );
+        assert_eq!(
+            build["natives"][0]["rustler_shim"].as_bool(),
+            Some(true),
+            "{json}"
+        );
     }
 
+    /// Schema v1 `NativeCrateEntry` lacked `rustler_shim`; deserializing the
+    /// nested entry alone must default the flag to `false`. This covers the
+    /// entry's serde default in isolation; the outer versioned dump reader is
+    /// exercised by `round_trips_through_cbor`.
     #[test]
     fn older_schema_v1_native_entry_defaults_the_missing_shim_flag() {
         #[derive(Serialize)]
@@ -1819,11 +1854,20 @@ mod tests {
             assert_eq!(cd.memory.code, src_mem.code, "code memory must round-trip");
             assert_eq!(
                 cd.memory.total, None,
-                "total is honestly absent (DREAM has no full allocator accounting)"
+                "the fixture leaves total unset, so it must stay absent through the round-trip"
             );
-            assert_eq!(cd.memory.system, None, "system memory is honestly absent");
-            assert_eq!(cd.memory.binary, None, "binary memory is honestly absent");
-            assert_eq!(cd.memory.atom, None, "atom memory is honestly absent");
+            assert_eq!(
+                cd.memory.system, None,
+                "the fixture leaves system memory unset, so it must stay absent"
+            );
+            assert_eq!(
+                cd.memory.binary, None,
+                "the fixture leaves binary memory unset, so it must stay absent"
+            );
+            assert_eq!(
+                cd.memory.atom, None,
+                "the fixture leaves atom memory unset, so it must stay absent"
+            );
         }
 
         /// The erly reader formats a parsed pid back to DREAM's `<0.id.serial>`

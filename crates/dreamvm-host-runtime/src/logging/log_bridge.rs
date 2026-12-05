@@ -302,7 +302,12 @@ mod tests {
     }
 
     #[test]
-    fn context_closure_stamps_process_identity() {
+    fn event_for_stamps_supplied_process_metadata() {
+        // The bridge's context closure resolves `pid` metadata and passes it
+        // to `event_for`; this pins the stamping half of that hand-off with
+        // explicitly supplied metadata. The closure resolution half is
+        // exercised by `logging_forwards_into_the_backend_ring` and
+        // `current_vm_bridge_discovers_the_slot_backend`.
         let meta = vec![("pid".to_owned(), "<0.42.0>".to_owned())];
         let args = format_args!("hi");
         let ev = event_for(&record(LogLevel::Error, "m", &args), meta);

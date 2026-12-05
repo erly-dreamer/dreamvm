@@ -14,8 +14,9 @@
 
 /// One of OTP's eight syslog severity levels.
 ///
-/// Ordered most-severe to least-severe; the discriminant matches OTP's
-/// `level_to_int/1` so [`Level::severity_int`] is a direct cast. `none` and
+/// Ordered most-severe to least-severe; [`Level::severity_int`] maps each
+/// variant to OTP's `level_to_int/1` value through an explicit conversion
+/// table. `none` and
 /// `all` are configuration sentinels, not event levels, and are modelled
 /// separately by [`Threshold`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
