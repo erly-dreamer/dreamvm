@@ -62,7 +62,9 @@ fn hex_decode(s: &str, entry: &str) -> Vec<u8> {
 ///   `"module:M|exports:N|functions:[f/A,...]|forms:[tag,...]"`
 ///
 /// The fingerprint is deterministic: exports count, function names/arities
-/// in source order, form tags in source order.
+/// in source order, form tags in source order. It is an inventory
+/// projection: clause bodies, guards, and type bodies are not included.
+/// Nested content is exercised by the real-OTP round-trip suites instead.
 fn fingerprint(module: &erly_syntax::erl_ast::Module) -> String {
     use erly_syntax::erl_ast::{Form, SpecTarget, TypeKind};
 

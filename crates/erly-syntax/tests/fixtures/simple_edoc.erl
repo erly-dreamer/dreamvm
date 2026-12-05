@@ -1,5 +1,5 @@
-%%% Hand-rolled EDoc fixture for erly-edoc tests.
-%%% Edit freely; gen-edoc-fixtures does not overwrite this file.
+%%% Hand-rolled EDoc fixture for the erly-syntax edoc tests.
+%%% Hand-maintained: edit freely; no generator writes this file (tests/suite/edoc_realfixture.rs).
 %%% This is a triple-percent banner line; it is NOT EDoc and should be skipped.
 
 %% @doc A module exercising every EDoc tag in the canonical set.

@@ -90,9 +90,30 @@ fn fixture_classify_has_multiple_clauses() {
         .iter()
         .find(|d| d.name.as_str() == "classify" && d.arity == 1);
     assert!(classify.is_some(), "classify/1 should be in definitions");
-    assert!(
-        classify.unwrap().clauses.len() >= 3,
-        "classify/1 should have 3 clauses"
+    let classify = classify.unwrap();
+    // The source declares exactly three clauses
+    // (`classify(0)`, `classify(n) when n > 0`, `classify(_n)`).
+    assert_eq!(classify.clauses.len(), 3, "classify/1 has 3 clauses");
+    // Guard ownership: only the middle clause carries a guard, and it is a
+    // single guard expression. The guard term's internal shape is Elixir's
+    // pre-translation call tuple; this check pins which clause owns a
+    // guard and how many, not the term itself.
+    assert_eq!(
+        classify.clauses[0].guards,
+        Term::Nil,
+        "the first clause is unguarded"
+    );
+    match &classify.clauses[1].guards {
+        Term::List { elements, tail } => {
+            assert!(matches!(**tail, Term::Nil), "guards are a proper list");
+            assert_eq!(elements.len(), 1, "exactly one guard expression");
+        }
+        other => panic!("the middle clause should carry a guards list, got {other:?}"),
+    }
+    assert_eq!(
+        classify.clauses[2].guards,
+        Term::Nil,
+        "the last clause is unguarded"
     );
 }
 

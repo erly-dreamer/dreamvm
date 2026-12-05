@@ -1,4 +1,4 @@
-%%% Hand-rolled fixture for erly-edoc tests.
+%%% Hand-rolled fixture for the erly-syntax edoc tests.
 %%% Exercises a broad sample of the EDoc tag vocabulary across ~40 comment sections.
 %%% This triple-percent banner is an untagged block: the scanner reads it,
 %%% collects no tag, and commits no section.

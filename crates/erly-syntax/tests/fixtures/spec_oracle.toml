@@ -1,11 +1,12 @@
 # spec_oracle.toml -- committed differential oracle for erly-spec
 #
-# DO NOT HAND-EDIT. Regenerate with:
-#   cargo xtask gen-spec-oracle
+# Static capture: no regeneration command exists today. Entries were
+# captured from the pinned OTP release with an escript probe that
+# compiles each source with debug_info and extracts the absform list.
+# Hand-edit only with care: each entry's fingerprint must match what
+# its absform_etf_hex induces through erly_syntax::spec::from_forms.
 #
 # OTP release: 29
-# Probe:       crates/xtask/oracles/spec/probe.erl
-# Inputs:      crates/xtask/oracles/spec/inputs.toml
 #
 # Schema:
 #   [[entry]]

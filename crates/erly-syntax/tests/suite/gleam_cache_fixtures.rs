@@ -12,7 +12,9 @@
 //! `cargo xtask check-gleam-cache-oracle`.
 
 use erly_syntax::gleam_cache::types::{
-    BinOp, Constant, Deprecation, Opaque, Origin, Publicity, Purity, Type, ValueConstructorVariant,
+    BinOp, Constant, Deprecation, Layer, Opaque, Origin, Publicity, Purity, SrcSpan, TodoKind,
+    Type, TypeVar, UnreachablePatternReason, ValueConstructorVariant, VariableDeclaration,
+    VariableSyntax, Warning,
 };
 use erly_syntax::gleam_cache::{encode, parse};
 
@@ -173,7 +175,10 @@ fn decodes_record_accessors_and_documentation() {
 }
 
 #[test]
-fn decodes_constants_of_every_shape() {
+fn decodes_selected_constant_variants() {
+    // Covers every `Constant` variant family the fixture declares
+    // (gleam_constants.gleam): Int, Float, String, Tuple, List, BitArray,
+    // Record, Var, and BinaryOperator.
     let module = parse(&common::fixture("gleam_constants")).expect("decode");
 
     let literal = |name: &str| -> Constant {
@@ -265,26 +270,124 @@ fn decodes_constants_of_every_shape() {
 
 #[test]
 fn decodes_replayed_warnings() {
+    // The fixture is written to make the compiler emit five warnings; the
+    // cache must replay all of them with their payloads intact.
     let module = parse(&common::fixture("gleam_warnings")).expect("decode");
-    assert!(
-        !module.warnings.is_empty(),
-        "the warnings fixture should carry warnings"
+    assert_eq!(
+        module.warnings.len(),
+        5,
+        "the fixture should carry exactly five warnings, got {module:?}"
     );
-    assert!(
-        module.warnings.iter().any(|warning| matches!(
-            warning,
-            erly_syntax::gleam_cache::types::Warning::DeprecatedItem { .. }
-        )),
-        "expected a DeprecatedItem warning, got {:?}",
-        module.warnings
-    );
-    assert!(
-        module.warnings.iter().any(|warning| matches!(
-            warning,
-            erly_syntax::gleam_cache::types::Warning::UnreachableCasePattern { .. }
-        )),
-        "expected an UnreachableCasePattern warning"
-    );
+
+    // `todo` in unfinished/0: the Keyword spelling standing in for Int.
+    match &module.warnings[0] {
+        Warning::Todo {
+            kind,
+            location,
+            type_,
+            ..
+        } => {
+            assert_eq!(*kind, TodoKind::Keyword);
+            assert_eq!(
+                *location,
+                SrcSpan {
+                    start: 257,
+                    end: 261
+                }
+            );
+            // The todo stands in for the function's declared `Int` return
+            // type: a variable linked to the prelude Int.
+            let Type::Var { type_ } = type_ else {
+                panic!("the todo type is a variable, got {type_:?}")
+            };
+            let TypeVar::Link { type_: linked } = type_.as_ref() else {
+                panic!("the todo variable is linked, got {type_:?}")
+            };
+            let linked = linked.as_ref();
+            assert!(
+                matches!(
+                    linked,
+                    Type::Named {
+                        module,
+                        name,
+                        ..
+                    } if module == "gleam" && name == "Int"
+                ),
+                "the todo stands in for the prelude Int, got {linked:?}"
+            );
+        }
+        other => panic!("warning 0 should be Todo, got {other:?}"),
+    }
+    match &module.warnings[1] {
+        Warning::UnnecessaryDoubleIntNegation { location } => {
+            assert_eq!(
+                *location,
+                SrcSpan {
+                    start: 307,
+                    end: 310
+                }
+            );
+        }
+        other => panic!("warning 1 should be UnnecessaryDoubleIntNegation, got {other:?}"),
+    }
+    match &module.warnings[2] {
+        Warning::UnusedVariable { location, origin } => {
+            assert_eq!(
+                *location,
+                SrcSpan {
+                    start: 382,
+                    end: 388
+                }
+            );
+            // `let unused = 1`: bound by a plain name in a `let` pattern.
+            assert_eq!(
+                origin.syntax,
+                VariableSyntax::Variable("unused".to_string()),
+                "the unused variable is bound by its plain name"
+            );
+            assert_eq!(
+                origin.declaration,
+                VariableDeclaration::LetPattern,
+                "the binding belongs to a let"
+            );
+        }
+        other => panic!("warning 2 should be UnusedVariable, got {other:?}"),
+    }
+    // The duplicate `Ok(_) -> Red` branch is unreachable because the first
+    // arm already covers it.
+    match &module.warnings[3] {
+        Warning::UnreachableCasePattern { location, reason } => {
+            assert_eq!(
+                *location,
+                SrcSpan {
+                    start: 459,
+                    end: 464
+                }
+            );
+            assert_eq!(*reason, UnreachablePatternReason::DuplicatePattern);
+        }
+        other => panic!("warning 3 should be UnreachableCasePattern, got {other:?}"),
+    }
+    // The use of the deprecated `red` constant replays the deprecation
+    // message declared in the fixture source.
+    match &module.warnings[4] {
+        Warning::DeprecatedItem {
+            location,
+            message,
+            layer,
+        } => {
+            assert_eq!(
+                *location,
+                SrcSpan {
+                    start: 518,
+                    end: 521
+                }
+            );
+            assert_eq!(message, "Use `green` instead");
+            assert_eq!(*layer, Layer::Value);
+        }
+        other => panic!("warning 4 should be DeprecatedItem, got {other:?}"),
+    }
 }
 
 #[test]

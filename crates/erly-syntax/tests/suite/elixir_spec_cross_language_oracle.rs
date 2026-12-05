@@ -9,8 +9,11 @@
 //!
 //! The "shared" declarations are those present in both: `@type`/`-type`,
 //! `@opaque`/`-opaque`, `@spec`/`-spec`, and `@callback`/`-callback`.
-//! (`@typep` and `@macrocallback` have no Erlang equivalents and are not
-//! part of the differential; they are covered by the unit tests.)
+//! Elixir-only spellings are excluded: `@typep` marks privacy in the
+//! declaration itself, while Erlang expresses type privacy through
+//! `-export_type` membership (a `-type` omitted from `-export_type` is
+//! private), and `@macrocallback` has no Erlang form. Neither is part of
+//! the differential; they are covered by the unit tests.
 //!
 //! Comparison is structural:
 //!   - Annos are erased before comparison (line numbers differ between

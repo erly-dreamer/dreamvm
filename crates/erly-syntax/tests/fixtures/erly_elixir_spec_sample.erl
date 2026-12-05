@@ -4,8 +4,11 @@
 %% erly-spec::from_forms parses this; erly-elixir-spec::parse parses the
 %% Elixir .beam; the oracle asserts that the TypeExpr / FunctionType bodies
 %% are identical for the shared declarations (shared = types/specs/callbacks
-%% that exist in both languages; @typep and @macrocallback have no Erlang
-%% equivalents and are tested in the Elixir-only path).
+%% that exist in both languages). Elixir-only spellings are excluded:
+%% @typep marks privacy in the declaration itself, while Erlang expresses
+%% type privacy through -export_type membership (this module's -type
+%% declarations are private because none of them is exported), and
+%% @macrocallback has no Erlang form. Both are tested in the Elixir-only path.
 -module(erly_elixir_spec_sample).
 
 %% Types (shared with Elixir @type / @opaque)
