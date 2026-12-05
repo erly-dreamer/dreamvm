@@ -1,10 +1,14 @@
+use erly_dist::{Connection, DFlags};
 use erly_etf::Term;
 use erly_inspect::code::{
     AtomicLoadItem, DocSource, encode_atomic_load_call, encode_clash_call, encode_get_chunk_call,
     encode_get_debug_info_call, encode_get_doc_call, encode_get_doc_with_sources_call,
     encode_get_object_code_call, encode_modified_modules_call, encode_module_md5_call,
+    encode_where_is_file_call,
 };
 use erly_symbols::Atom;
+
+use dreamvm_test_support::otp_harness::mock::mock_rpc;
 
 fn args(term: &Term) -> &[Term] {
     match term {
@@ -18,6 +22,7 @@ fn charlist(term: &Term) -> String {
     args(term)
         .iter()
         .map(|term| match term {
+            Term::SmallInteger(value) => char::from_u32(*value as u32).unwrap(),
             Term::Integer(value) => char::from_u32(*value as u32).unwrap(),
             other => panic!("expected charlist integer, got {other:?}"),
         })
@@ -118,4 +123,86 @@ fn get_chunk_encodes_binary_and_chunk_charlist() {
     let encoded = args(&envelope.args);
     assert_eq!(encoded[0], Term::Binary(vec![70, 79, 82, 49]));
     assert_eq!(charlist(&encoded[1]), "Atom");
+}
+
+/// Byte-valued path charlists ride in OTP's compact `STRING_EXT` ETF
+/// encoding (what the pinned OTP emits for byte lists); a scalar beyond
+/// one byte keeps a full integer element. Pinned against independent
+/// expected bytes, and through the atom-cache distribution-header writer
+/// via `Connection::send`, so a wrong boundary or scalar cannot pass.
+#[test]
+fn path_charlists_use_compact_string_ext_for_byte_values() {
+    // U+00FF is the last scalar that fits a byte: STRING_EXT carrying
+    // the raw byte 0xFF.
+    let envelope = encode_where_is_file_call("/tmp/\u{00ff}");
+    let Term::List { elements, .. } = &envelope.args else {
+        panic!("expected argument list");
+    };
+    let string_ext = [131, 107, 0, 6, 47, 116, 109, 112, 47, 255];
+    assert_eq!(
+        erly_etf::encode_with_prefix(&elements[0]),
+        string_ext,
+        "byte charlist must be STRING_EXT with the pinned byte values"
+    );
+    assert_eq!(
+        erly_etf::decode_with_prefix(&string_ext).unwrap(),
+        elements[0]
+    );
+
+    // U+0100 is the first wide scalar: LIST_EXT with one full INTEGER_EXT
+    // element (tag 98) instead of a STRING_EXT byte.
+    let envelope = encode_where_is_file_call("/tmp/\u{0100}");
+    let Term::List { elements, .. } = &envelope.args else {
+        panic!("expected argument list");
+    };
+    let list_ext = [
+        131, 108, 0, 0, 0, 6, 97, 47, 97, 116, 97, 109, 97, 112, 97, 47, 98, 0, 0, 1, 0, 106,
+    ];
+    assert_eq!(
+        erly_etf::encode_with_prefix(&elements[0]),
+        list_ext,
+        "wide-scalar charlist must be LIST_EXT with a full integer element"
+    );
+    assert_eq!(
+        erly_etf::decode_with_prefix(&list_ext).unwrap(),
+        elements[0]
+    );
+
+    // The same request through `Connection::send` with atom caching
+    // enabled keeps both compact forms on the wire: the cached list
+    // writer substitutes atoms with `ATOM_CACHE_REF` but leaves integer
+    // lists alone, so each frame contains the charlist's ETF bytes
+    // verbatim (the RPC envelope's group-leader pid follows the args).
+    let mut rpc = mock_rpc();
+    let mut conn = Connection::establish(DFlags::default(), 1, 2);
+    assert!(
+        conn.atom_cache_stats().is_some(),
+        "atom cache must be active under default flags"
+    );
+    for (path, payload_bytes) in [
+        (
+            "/tmp/\u{00ff}",
+            &[107u8, 0, 6, 47, 116, 109, 112, 47, 255][..],
+        ),
+        (
+            "/tmp/\u{0100}",
+            &[
+                108, 0, 0, 0, 6, 97, 47, 97, 116, 97, 109, 97, 112, 97, 47, 98, 0, 0, 1, 0, 106,
+            ][..],
+        ),
+    ] {
+        let envelope = encode_where_is_file_call(path);
+        let (_pending, message) = rpc.call(
+            envelope.module.clone(),
+            envelope.function.clone(),
+            envelope.args.clone(),
+        );
+        let frame = conn.send(message).expect("encode succeeds");
+        assert!(
+            frame
+                .windows(payload_bytes.len())
+                .any(|window| window == payload_bytes),
+            "atom-cache frame must keep the compact charlist encoding: frame {frame:?}, expected bytes {payload_bytes:?}"
+        );
+    }
 }

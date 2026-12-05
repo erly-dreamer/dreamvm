@@ -13,7 +13,7 @@ use crate::code_server_model::CodeServerModelError;
 /// version is current, which (if any) is old, and which processes are holding
 /// references to the old version.
 ///
-/// Snapshots are immutable values. The four `would_*` operations each return a
+/// Snapshots are immutable values. The `would_*` operations each return a
 /// new `Snapshot` describing the state after the operation; the original is
 /// unchanged. This lets analyzers explore hypothetical sequences of operations
 /// without defensive cloning at each branch.
@@ -46,8 +46,7 @@ impl Snapshot {
     /// server does.
     ///
     /// Hand-constructed snapshots should call this before passing them to
-    /// operations. Snapshots derived from a live node via `erly_inspect::cluster`
-    /// satisfy the invariant by construction.
+    /// operations; the operations themselves do not validate.
     ///
     /// # Errors
     ///
@@ -88,8 +87,7 @@ pub struct ModuleState {
     pub old: Option<ModuleVersion>,
 
     /// Processes holding a reference to the `old` version. Empty when `old`
-    /// is `None`. Populated by `erly_inspect::cluster` snapshotting a live node, or
-    /// by hand-construction in tests.
+    /// is `None`.
     pub holders_of_old: BTreeSet<Pid>,
 }
 

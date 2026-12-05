@@ -53,6 +53,10 @@
 //! transport you use, and pass the reply term to `parse_*` for a typed
 //! result. The codec does not own a socket or a runtime.
 //!
+//! Charlist arguments use OTP's compact `STRING_EXT` wire form when every
+//! scalar fits a byte, and full integer elements beyond one byte, the
+//! same split the pinned OTP emits for byte lists.
+//!
 //! ## Main entry points
 //!
 //! **Encoding** (build call terms):

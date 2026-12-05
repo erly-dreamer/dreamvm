@@ -38,14 +38,7 @@ fn charlist(s: &str) -> Term {
             }
         })
         .collect();
-    if elems.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: elems,
-            tail: Box::new(Term::Nil),
-        }
-    }
+    proper_list(elems)
 }
 
 fn proper_list(elems: Vec<Term>) -> Term {

@@ -8,8 +8,11 @@ use erly_symbols::{Atom, Pid};
 /// Errors returned by [`Snapshot::validate`](crate::code_server_model::Snapshot::validate).
 ///
 /// The variant represents a construction-time inconsistency that the
-/// `would_*` operations assume can never occur. Hand-built snapshots
-/// should validate before use.
+/// `would_*` operations assume can never occur. Validation is a caller
+/// precondition: the operations accept snapshots as-is, so hand-built
+/// snapshots must call
+/// [`Snapshot::validate`](crate::code_server_model::Snapshot::validate)
+/// before use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeServerModelError {
     /// `holders_of_old` is non-empty but `old` is `None`. A process cannot

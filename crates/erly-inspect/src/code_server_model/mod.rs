@@ -54,11 +54,15 @@
 //! This crate models those rules as pure functions over an immutable
 //! snapshot. Version labels are opaque strings (typically the `-vsn`
 //! module attribute or an MD5 of the `Code` chunk); how a label is
-//! derived from BEAM bytes is a higher-layer concern.
+//! derived from BEAM bytes is a higher-layer concern. The caller owns
+//! label reliability: builds that receive the same label are
+//! indistinguishable to the model, so a label must change whenever the
+//! code it names changes.
 //!
 //! ## Main entry points
 //!
-//! - [`Snapshot`] - the loaded-module table; immutable, cheap to clone.
+//! - [`Snapshot`] - the loaded-module table; immutable; cloning copies
+//!   the backing map.
 //! - [`would_load`] - `code:load_binary/3` (auto-purge) outcome.
 //! - [`would_purge`] / [`would_soft_purge`] - brutal vs. refusing purge.
 //! - [`would_delete`] - `code:delete/1` (current moves to old).
@@ -71,8 +75,9 @@
 //! ## Related crates
 //!
 //! - `erly-symbols` - the `Atom` and pid types this crate reuses.
-//! - `erly_inspect::cluster` - reads code server state from a live node into a
-//!   [`Snapshot`].
+//! - `erly_inspect::cluster` - queries code status and object-code locations
+//!   on live nodes. It does not yet build [`Snapshot`] values, so snapshots
+//!   are currently hand-constructed.
 //!
 //! ## Runtime stance
 //!

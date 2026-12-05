@@ -1,4 +1,4 @@
-use dreamvm_test_support::otp_harness::mock::{atom, charlist};
+use dreamvm_test_support::otp_harness::mock::atom;
 use erly_etf::Term;
 use erly_inspect::code::{
     PathCache, PathNameOrDir, RpcEnvelope, encode_add_path_cache_call, encode_add_path_call,
@@ -17,6 +17,31 @@ use erly_inspect::code::{
 
 fn make_atom(s: &str) -> erly_symbols::Atom {
     atom(s)
+}
+
+/// Mirror of the production `str_to_charlist` encoding: byte-valued
+/// scalars as `Term::SmallInteger` (so ETF writes them compactly) and
+/// wider scalars as `Term::Integer`.
+fn charlist(s: &str) -> Term {
+    let elems: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let n = c as u32;
+            if n <= u8::MAX as u32 {
+                Term::SmallInteger(n as u8)
+            } else {
+                Term::Integer(n as i32)
+            }
+        })
+        .collect();
+    if elems.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: elems,
+            tail: Box::new(Term::Nil),
+        }
+    }
 }
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -362,11 +387,7 @@ fn add_path_module_function_and_args() {
 fn add_path_encodes_dir_as_charlist() {
     let env = encode_add_path_call("/a");
     let elems = extract_list_elements(&env.args);
-    let expected = Term::List {
-        elements: vec![Term::Integer('/' as i32), Term::Integer('a' as i32)],
-        tail: Box::new(Term::Nil),
-    };
-    assert_eq!(elems[0], expected);
+    assert_eq!(elems[0], charlist("/a"));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! ETF encoding for `code:all_loaded/0`, `code:which/1`,
+//! Typed RPC envelope construction for `code:all_loaded/0`, `code:which/1`,
 //! `code:module_status/0`, `code:module_status/1` (single and list forms),
 //! `code:get_path/0`, `code:get_mode/0`, `code:where_is_file/1`,
 //! `code:is_loaded/1`, `code:purge/1`, `code:soft_purge/1`, the code-path
@@ -328,18 +328,16 @@ pub fn encode_add_pathz_call(dir: &str) -> RpcEnvelope {
 ///
 /// Same as [`encode_add_path_call`] with an explicit cache flag. Reply
 /// shape and decoder (`parse_add_path_reply`) are identical to the 1-arity
-/// form.
+/// form. The label carries the arity so transport-level diagnostics can
+/// tell the two `add_path` envelopes apart.
 ///
 /// Reference: `lib/kernel/src/code.erl:1077` (`add_path/2`).
 pub fn encode_add_path_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("add_path"),
-        args: Term::List {
-            elements: vec![str_to_charlist(dir), cache_atom(cache)],
-            tail: Box::new(Term::Nil),
-        },
-        label: "code:add_path",
+        args: proper_list(vec![str_to_charlist(dir), cache_atom(cache)]),
+        label: "code:add_path/2",
     }
 }
 
@@ -354,10 +352,7 @@ pub fn encode_add_patha_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("add_patha"),
-        args: Term::List {
-            elements: vec![str_to_charlist(dir), cache_atom(cache)],
-            tail: Box::new(Term::Nil),
-        },
+        args: proper_list(vec![str_to_charlist(dir), cache_atom(cache)]),
         label: "code:add_patha",
     }
 }
@@ -373,10 +368,7 @@ pub fn encode_add_pathz_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("add_pathz"),
-        args: Term::List {
-            elements: vec![str_to_charlist(dir), cache_atom(cache)],
-            tail: Box::new(Term::Nil),
-        },
+        args: proper_list(vec![str_to_charlist(dir), cache_atom(cache)]),
         label: "code:add_pathz",
     }
 }
@@ -495,11 +487,8 @@ pub fn encode_set_path_cache_call(paths: &[String], cache: PathCache) -> RpcEnve
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("set_path"),
-        args: Term::List {
-            elements: vec![path_list, cache_atom(cache)],
-            tail: Box::new(Term::Nil),
-        },
-        label: "code:set_path",
+        args: proper_list(vec![path_list, cache_atom(cache)]),
+        label: "code:set_path/2",
     }
 }
 
@@ -514,10 +503,7 @@ pub fn encode_replace_path_call(name: &Atom, dir: &str) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("replace_path"),
-        args: Term::List {
-            elements: vec![Term::Atom(name.clone()), str_to_charlist(dir)],
-            tail: Box::new(Term::Nil),
-        },
+        args: proper_list(vec![Term::Atom(name.clone()), str_to_charlist(dir)]),
         label: "code:replace_path/2",
     }
 }
@@ -531,14 +517,11 @@ pub fn encode_replace_path_cache_call(name: &Atom, dir: &str, cache: PathCache) 
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("replace_path"),
-        args: Term::List {
-            elements: vec![
-                Term::Atom(name.clone()),
-                str_to_charlist(dir),
-                cache_atom(cache),
-            ],
-            tail: Box::new(Term::Nil),
-        },
+        args: proper_list(vec![
+            Term::Atom(name.clone()),
+            str_to_charlist(dir),
+            cache_atom(cache),
+        ]),
         label: "code:replace_path/3",
     }
 }
@@ -587,10 +570,7 @@ pub fn encode_load_abs2_call(file: &str, module: &Atom) -> RpcEnvelope {
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("load_abs"),
-        args: Term::List {
-            elements: vec![str_to_charlist(file), Term::Atom(module.clone())],
-            tail: Box::new(Term::Nil),
-        },
+        args: proper_list(vec![str_to_charlist(file), Term::Atom(module.clone())]),
         label: "code:load_abs/2",
     }
 }
@@ -614,14 +594,11 @@ pub fn encode_load_binary_call(
     RpcEnvelope {
         module: Atom::known("code"),
         function: Atom::known("load_binary"),
-        args: Term::List {
-            elements: vec![
-                Term::Atom(module.clone()),
-                str_to_charlist(filename),
-                Term::Binary(binary.into()),
-            ],
-            tail: Box::new(Term::Nil),
-        },
+        args: proper_list(vec![
+            Term::Atom(module.clone()),
+            str_to_charlist(filename),
+            Term::Binary(binary.into()),
+        ]),
         label: "code:load_binary",
     }
 }
@@ -731,8 +708,11 @@ pub fn encode_get_doc_call(module: &Atom) -> RpcEnvelope {
 
 /// Encode `code:get_doc(Module, #{sources => Sources})`.
 ///
-/// OTP tries sources in slice order. An empty slice requests no sources and
-/// therefore produces `{error, missing}` for an existing module.
+/// OTP tries the sources in slice order and falls through to the next
+/// source only on `{error, missing}`; any other result is returned
+/// immediately. An empty slice matches no source clause and returns
+/// `{error, missing}` unconditionally, whether or not the module exists
+/// (pinned OTP 29.1.2 `lib/kernel/src/code.erl` `get_doc/2`).
 pub fn encode_get_doc_with_sources_call(module: &Atom, sources: &[DocSource]) -> RpcEnvelope {
     let sources = proper_list(
         sources
@@ -816,10 +796,7 @@ pub fn encode_get_chunk_call(beam: &[u8], chunk: &str) -> RpcEnvelope {
 // ---------------------------------------------------------------------------
 
 fn list1(elem: Term) -> Term {
-    Term::List {
-        elements: vec![elem],
-        tail: Box::new(Term::Nil),
-    }
+    proper_list(vec![elem])
 }
 
 fn cache_atom(cache: PathCache) -> Term {
@@ -878,31 +855,28 @@ fn atom_list(atoms: impl IntoIterator<Item = Atom>) -> Term {
 }
 
 fn string_list(items: &[String]) -> Term {
-    if items.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: items.iter().map(|s| str_to_charlist(s)).collect(),
-            tail: Box::new(Term::Nil),
-        }
-    }
+    proper_list(items.iter().map(|s| str_to_charlist(s)).collect())
 }
 
 /// Encode a Rust `&str` as an Erlang charlist.
 ///
-/// Each Unicode scalar is encoded as `Term::Integer(codepoint as i32)`.
-/// Empty strings produce `Term::Nil`. Mirrors `erly-file`'s
-/// `str_to_charlist` helper; `code`'s path and filename arguments are
-/// `file:filename()` over dist, the same charlist-only wire shape.
+/// Each Unicode scalar is encoded as `Term::SmallInteger` when it fits a
+/// byte (the shape both `erly-etf`'s STRING_EXT writer and `erly-dist`'s
+/// cached list writer need for OTP's compact byte-list encoding) and as
+/// `Term::Integer(codepoint as i32)` otherwise. Empty strings produce
+/// `Term::Nil`. `code`'s path and filename arguments are `file:filename()`
+/// over dist, the same charlist-only wire shape as `erly-file`'s requests.
 fn str_to_charlist(s: &str) -> Term {
-    let mut elements = Vec::with_capacity(s.len());
-    elements.extend(s.chars().map(|c| Term::Integer(c as i32)));
-    if elements.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements,
-            tail: Box::new(Term::Nil),
-        }
-    }
+    let elements: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let n = c as u32;
+            if n <= u8::MAX as u32 {
+                Term::SmallInteger(n as u8)
+            } else {
+                Term::Integer(n as i32)
+            }
+        })
+        .collect();
+    proper_list(elements)
 }

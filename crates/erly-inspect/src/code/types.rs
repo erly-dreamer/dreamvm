@@ -356,7 +356,8 @@ pub enum LoadErrorReason {
     /// `not_purged` -- an old version of the code already exists and has
     /// not been purged.
     NotPurged,
-    /// `on_load_failure` -- the module's `-on_load` function raised.
+    /// `on_load_failure` -- the module's `-on_load` function raised or
+    /// returned anything other than `ok`.
     OnLoadFailure,
     /// `sticky_directory` -- the object code resides in a sticky directory.
     StickyDirectory,
@@ -433,15 +434,17 @@ pub struct DeleteResult {
 /// Object code returned by `code:get_object_code/1`.
 ///
 /// Move `binary` directly into `code:load_binary/3` on another node without
-/// copying the BEAM bytes. `filename` is the source filename recorded by the
-/// code server.
+/// copying the BEAM bytes. `filename` is the object-code file the code
+/// server located on its code path, which need not match any source path
+/// recorded for a previously loaded module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectCode {
     /// Module named by the returned BEAM file.
     pub module: Atom,
     /// Complete BEAM object-code bytes.
     pub binary: Vec<u8>,
-    /// Source filename associated with the object code.
+    /// Path to the located object-code file. The code server builds it by
+    /// appending the object-file extension during code-path lookup.
     pub filename: String,
 }
 
@@ -485,7 +488,8 @@ pub enum AtomicLoadErrorReason {
 pub enum AtomicLoadOutcome {
     /// Every requested module was loaded at the same instant.
     Loaded,
-    /// No module was loaded; these modules failed preparation.
+    /// No module was loaded; these modules failed either the preparation
+    /// step or the final atomic load step (OTP's `finish_loading`).
     Failed(Vec<(Atom, AtomicLoadErrorReason)>),
 }
 

@@ -1308,14 +1308,7 @@ mod tests {
                 }
             })
             .collect();
-        if elems.is_empty() {
-            Term::Nil
-        } else {
-            Term::List {
-                elements: elems,
-                tail: Box::new(Term::Nil),
-            }
-        }
+        proper_list(elems)
     }
 
     fn proper_list(elems: Vec<Term>) -> Term {
@@ -1756,10 +1749,11 @@ mod tests {
         let Err(CodeError::UnexpectedReply { got, .. }) = result else {
             panic!("expected UnexpectedReply");
         };
-        assert!(matches!(got, TermDescription::Atom(_)));
+        assert_eq!(got, TermDescription::Atom("badrpc".to_owned()));
     }
 
-    // ---- badrpc detection across all 8 parsers ----
+    // ---- badrpc detection across the inventory, status, path, mode,
+    // ---- and purge parsers ----
 
     fn badrpc(reason: Term) -> Term {
         Term::Tuple(vec![atom_term("badrpc"), reason])
