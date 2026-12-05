@@ -178,6 +178,8 @@ fn fold_update_counter_increments_existing_record() {
     assert_eq!(result.len(), 1, "still one record");
     match &result[0] {
         Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(fields[0], small_atom("counters"), "record name preserved");
+            assert_eq!(fields[1], small_atom("hits"), "key preserved");
             assert_eq!(fields[2], integer(15), "counter incremented to 15");
         }
         other => panic!("expected 3-tuple, got {other:?}"),
@@ -203,6 +205,8 @@ fn fold_update_counter_clamps_underflow_to_zero() {
     assert_eq!(result.len(), 1, "still one record");
     match &result[0] {
         Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(fields[0], small_atom("counters"), "record name preserved");
+            assert_eq!(fields[1], small_atom("hits"), "key preserved");
             assert_eq!(fields[2], integer(0), "counter clamped to 0 on underflow");
         }
         other => panic!("expected 3-tuple, got {other:?}"),
@@ -245,6 +249,8 @@ fn fold_update_counter_inserts_zero_on_negative_incr_for_missing_key() {
     assert_eq!(result.len(), 1, "record inserted for missing key");
     match &result[0] {
         Term::Tuple(fields) if fields.len() == 3 => {
+            assert_eq!(fields[0], small_atom("counters"), "record name");
+            assert_eq!(fields[1], small_atom("hits"), "key");
             assert_eq!(
                 fields[2],
                 integer(0),
@@ -278,19 +284,13 @@ fn fold_set_write_replaces_same_key_and_delete_removes() {
         },
     ];
     let result = fold_disc_copies(TableType::Set, &records, &ops);
+    // One record, and it is the write replacement for key 1; the count
+    // and identity together prove the deleted key 2 is gone.
     assert_eq!(result.len(), 1, "one record after replace + delete");
     assert_eq!(
         result[0],
         Term::Tuple(vec![small_atom("t"), integer(1), small_atom("new")]),
         "the write replacement won for key 1"
-    );
-    // Key 2 must be gone.
-    assert!(
-        !result.iter().any(|r| matches!(
-            r,
-            Term::Tuple(fields) if fields.get(1) == Some(&integer(2))
-        )),
-        "deleted key 2 must be absent"
     );
 }
 
@@ -307,15 +307,20 @@ fn fold_bag_delete_object_keeps_other_same_key_object() {
         value: obj_a.clone(),
     }];
     let result = fold_disc_copies(TableType::Bag, &records, &ops);
+    // One record, and it is the non-deleted object; the count and
+    // identity together prove the delete_object target is gone.
     assert_eq!(result.len(), 1, "one of two same-key objects survives");
     assert_eq!(result[0], obj_b, "the non-deleted object survives");
-    assert!(!result.contains(&obj_a), "the delete_object target is gone");
 }
 
 // ordered_set: out-of-order writes fold to the full membership,
 // re-sorted by key in Erlang standard term order via the canonical
-// `erly_etf::compare_terms`. Keys are written 3, 1, 2; the current-
-// state view returns them 1, 2, 3.
+// `erly_etf::compare_terms`. Keys here are small integers, written
+// 3, 1, 2; the current-state view returns them 1, 2, 3.
+// Cross-representation ordering (integer vs float keys of equal
+// value) is exercised separately by the replay property in
+// `crate::mnesia::directory`'s tests, whose key generator mixes
+// both representations.
 #[test]
 fn fold_ordered_set_sorts_by_key() {
     let records: Vec<Term> = vec![];
@@ -428,7 +433,7 @@ fn oracle_matches_every_fixture() {
                     .map(|t| hex(&erly_etf::encode_with_prefix(t)))
                     .collect();
 
-                let mut our_sorted = our_hex.clone();
+                let mut our_sorted = our_hex;
                 our_sorted.sort();
                 let mut oracle_sorted = records_hex.clone();
                 oracle_sorted.sort();
@@ -486,8 +491,9 @@ fn oracle_matches_every_fixture() {
 
                 // The four open-shape fields are compared as
                 // term_to_binary hex: erly re-encodes its decoded Term
-                // through erly_etf and must match OTP's stored bytes
-                // exactly. Absent fields decode to Term::Nil, which
+                // through erly_etf, and the result must match the
+                // oracle's recorded term_to_binary/1 of OTP's field
+                // value. Absent fields decode to Term::Nil, which
                 // OTP also stores as [] (836a), so the comparison holds
                 // for both the populated and the default case.
                 assert_eq!(
@@ -517,6 +523,12 @@ fn oracle_matches_every_fixture() {
                 node,
                 storage,
             } => {
+                // The committed rows cover the replica classes recorded
+                // at capture time: the native classes and the external
+                // backends the fixtures declare. The absent-node
+                // `unknown` answer has no differential row; the unit
+                // test `storage_for_node_unknown_node_is_none` (in
+                // `crate::mnesia::cstruct`) pins it.
                 let dir = openers.get(fixture).unwrap();
                 let name: Atom = table.parse().expect("valid atom name");
                 let cstruct = dir

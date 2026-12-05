@@ -953,14 +953,20 @@ mod tests {
         ));
 
         match cs.storage_for_node(&Atom::known("a@host")) {
-            Some(Storage::External { backend, .. }) => {
-                assert_eq!(backend, Atom::known("leveldb_copies"))
+            Some(Storage::External { backend, nodes }) => {
+                assert_eq!(backend, Atom::known("leveldb_copies"));
+                assert_eq!(
+                    nodes,
+                    vec![Atom::known("a@host")],
+                    "the returned backend carries its own node list"
+                );
             }
             other => panic!("expected leveldb_copies External for a@host, got {other:?}"),
         }
         match cs.storage_for_node(&Atom::known("b@host")) {
-            Some(Storage::External { backend, .. }) => {
-                assert_eq!(backend, Atom::known("rocksdb_copies"))
+            Some(Storage::External { backend, nodes }) => {
+                assert_eq!(backend, Atom::known("rocksdb_copies"));
+                assert_eq!(nodes, vec![Atom::known("b@host")]);
             }
             other => panic!("expected rocksdb_copies External for b@host, got {other:?}"),
         }
@@ -1004,6 +1010,7 @@ mod tests {
         let result = decode_index_list(&input).expect("2-tuple is valid");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].attribute, Term::SmallInteger(3));
+        assert_eq!(result[0].kind, Term::Atom(Atom::known("ordered")));
     }
 
     #[test]
@@ -1012,6 +1019,11 @@ mod tests {
         let result = decode_index_list(&input).expect("bare integer is valid");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].attribute, Term::SmallInteger(3));
+        assert_eq!(
+            result[0].kind,
+            Term::Atom(Atom::known("ordered")),
+            "shape 1 substitutes the persisted `ordered` default kind"
+        );
     }
 
     #[test]
@@ -1020,6 +1032,11 @@ mod tests {
         let result = decode_index_list(&input).expect("bare atom is valid");
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].attribute, Term::Atom(Atom::known("email")));
+        assert_eq!(
+            result[0].kind,
+            Term::Atom(Atom::known("ordered")),
+            "shape 1 substitutes the persisted `ordered` default kind"
+        );
     }
 
     #[test]
@@ -1030,6 +1047,11 @@ mod tests {
         assert_eq!(
             result[0].attribute,
             Term::Tuple(vec![Term::Atom(Atom::known("email"))])
+        );
+        assert_eq!(
+            result[0].kind,
+            Term::Atom(Atom::known("ordered")),
+            "shape 2 substitutes erly's offline `ordered` default kind"
         );
     }
 
@@ -1156,6 +1178,11 @@ mod tests {
             Term::Atom(Atom::known("read_only")),
         ));
         props.push((Atom::known("majority"), Term::Atom(Atom::known("true"))));
+        // majority=true together with local_content=true is a combination
+        // OTP's schema validation rejects (`mnesia_schema.erl:1182-1185`,
+        // `combine_error`). It is a deliberate synthetic here: this test
+        // pins raw proplist field preservation at decode level, which is
+        // independent of schema admission.
         props.push((
             Atom::known("local_content"),
             Term::Atom(Atom::known("true")),
