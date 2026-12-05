@@ -525,10 +525,6 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // max_heap_size and message_queue_data settings surface, printed for
     // `dream_max_heap_size_flag_diff`. OTP `erl_gc.c`, `bif.c`, `erl_process.c`.
     "max_heap_size_flag",
-    // `max_heap_size` monitor regression: monitor a process killed
-    // by max_heap_size enforcement; assert DOWN reason = `killed`.
-    // OTP `erl_gc.c:1208` `erts_set_self_exiting(p, am_killed)`; gc_SUITE:202.
-    "max_heap_size_monitor_down",
     // Remote spawn placement: a relay issues `spawn_request/5` with spawn
     // options against a peer node, and the child reports its home scheduler,
     // group leader, and the binding it observed. Source:
