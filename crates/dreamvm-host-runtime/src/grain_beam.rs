@@ -6,7 +6,7 @@
 //! and `OriginAlloc` memory accounting) through the VM's shared [`crate::grain_host::GrainHost`],
 //! providing:
 //! - `state_rev: u64` lost-update protection across `call_chain` and `interleave` reentrancy,
-//! - `DREAM_GRAIN_SNAP_V1` (`< 50 us` `[RawWord]` fast-lane slice + portable ETF fallback),
+//! - `DREAM_GRAIN_SNAP_V1` (direct `[RawWord]` fast-lane slice with a portable ETF fallback),
 //! - deterministic `EffectCompletion` journal replay (`effect/2` and outbound `call/2,3`),
 //! - `PartitionPolicy::Consistency` lease fencing and `PartitionPolicy::Availability` `merge/3`,
 //! - rolling `v1 -> v2` `upcast/2` + `upcast_entry/2` + background `rewrite/1`,
@@ -830,6 +830,11 @@ impl BeamGrainState {
         Ok(())
     }
 
+    /// Best-effort passivates each resident BEAM grain within the remaining
+    /// `timeout` (a passivation error does not stop shutdown), sends
+    /// `evict_zombie` to its actor processes, then observes them all against
+    /// one shared `50 ms` window before killing any actor still alive, so
+    /// shutdown can outlast `timeout` by up to that observation window.
     pub(crate) fn shutdown_all_actors(
         &self,
         host: &Arc<GrainHost>,
@@ -1081,33 +1086,20 @@ fn encode_slab_to_etf(
     node_name: &str,
     creation: u32,
 ) -> Result<Vec<u8>, GrainError> {
-    let mut owner = RegionOwner::with_capacity(slab.words.len().saturating_add(16), 0);
-    let (copy_res, overflow) = owner
-        .with_heap_mut(|heap| slab.copy_into_heap(heap))
-        .ok_or_else(|| GrainError::CorruptSnapshot("heap materialization failed".into()))?;
-    let mut root =
-        copy_res.map_err(|_| GrainError::CorruptSnapshot("slab copy into owner failed".into()))?;
-    if overflow.is_some() {
-        owner.collect_minor(core::slice::from_mut(&mut root), overflow.as_ref());
-    }
+    // The slab is self-contained (`SPACE_DETACHED` words plus its binary
+    // table), so encode it in place instead of copying it back into a fresh
+    // heap.
     let local_id = VmIdentity::new(atoms, node_name, creation);
-    let read = TurnRead::new(
-        [
-            &owner.young[..owner.young_top],
-            &owner.old[..owner.old_top],
-            &owner.lit,
-            &[],
-        ],
-        &owner.bins,
-    );
-    encode_etf_v131(
-        &read,
-        root,
-        atoms,
-        nodes,
-        &local_id,
-        EtfEncodeOpts::default(),
-    )
+    slab.with_turn_read(&[], |read, root| {
+        encode_etf_v131(
+            read,
+            root.raw(),
+            atoms,
+            nodes,
+            &local_id,
+            EtfEncodeOpts::default(),
+        )
+    })
     .map_err(|e| GrainError::CorruptSnapshot(format!("ETF encode failed: {e:?}")))
 }
 

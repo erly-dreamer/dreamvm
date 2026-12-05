@@ -839,7 +839,9 @@ pub struct HotGrainSnapshot {
     pub turns: u64,
     /// Approximate reductions consumed (BEAM grains only; `0` for Rust grains).
     pub reductions: u64,
-    /// Approximate memory footprint in bytes (BEAM grains only; `0` for Rust grains).
+    /// Approximate process heap footprint in bytes (BEAM grains sample total
+    /// heap words; `0` for Rust grains and for an actor whose slot cannot be
+    /// sampled). Off-heap allocations are not included.
     pub memory_bytes: u64,
 }
 
