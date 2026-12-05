@@ -10,8 +10,8 @@
 // other leaf variants. NewFun is included at depth > 0.
 
 use erly_etf::{
-    BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term, decode_with_prefix,
-    encode_with_prefix,
+    BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term, compare_terms_exact,
+    decode_with_prefix, encode_with_prefix, terms_identical,
 };
 use erly_symbols::{Atom, Pid, Port, Ref};
 use proptest::prelude::*;
@@ -223,8 +223,16 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
     let map_strat =
         prop::collection::vec((arb_term(child_depth), arb_term(child_depth)), 0..=4usize)
             .prop_filter("map keys must be unique", |pairs| {
-                let mut seen = std::collections::HashSet::new();
-                pairs.iter().all(|(k, _)| seen.insert(k.clone()))
+                // OTP map keys identify by term identity, not tag: value-equal
+                // integers across `SmallInteger`/`Integer`/`BigInt` spellings
+                // are one key, and flatmaps also reject exact-order-equal keys
+                // (the decoder pins `DuplicateMapKey` for both).
+                pairs.iter().enumerate().all(|(index, (key, _))| {
+                    pairs[index + 1..].iter().all(|(other_key, _)| {
+                        !(terms_identical(key, other_key)
+                            || compare_terms_exact(key, other_key).is_eq())
+                    })
+                })
             })
             .prop_map(Term::Map)
             .boxed();
