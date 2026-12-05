@@ -9,13 +9,12 @@
 //! Diagnostic-only spellings (used when Erlang source has no faithful
 //! form): negation renders as `not T` (parenthesised when `T` is itself a
 //! union, intersection, or negation: `not (T1 | T2)`); one-sided integer
-//! ranges render as `-inf..N` / `N..inf`; a cons cell renders as the
-//! conventional `[H | T]`.
-//!
-//! Erlang's list bracket syntax cannot express a bare cons: `[T1 | T2]`
-//! parses as a proper list of the union `T1 | T2` (`erl_parse.yrl`). A
-//! proper list whose element type is a union therefore renders as
-//! `list(T)` so it never shares displayed text with the cons spelling.
+//! ranges render as `-inf..N` / `N..inf`; a cons cell renders as
+//! `cons(H, T)` and the raw improper-list spine fixpoint as
+//! `improper_list_tail(H, T)`, so neither shares displayed text with the
+//! bracket forms Erlang re-parses as proper lists (`[T1 | T2]` parses as
+//! a list of the union `T1 | T2`, `erl_parse.yrl`). Proper lists render
+//! as `[T]` regardless of the shape of their element type.
 //!
 //! Remote type calls always carry their parentheses, including the
 //! zero-argument form `m:t()` (`erl_parse.yrl`'s `remote_type` rules have
@@ -35,7 +34,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::bdd::node::BddNode;
 use crate::ctx::{Type, TypeCtx};
 use crate::kind::{AtomKind, IntBound, IntRange, TypeKind};
 
@@ -268,44 +266,27 @@ impl<'ctx> Printer<'ctx> {
             AtomKind::EmptyList => self.out.push_str("[]"),
             AtomKind::Cons(head, tail) => {
                 // Diagnostic cons spelling; see the module docs. Erlang's
-                // bracket syntax would re-parse `[T1 | T2]` as a proper
-                // list of the union `T1 | T2`, which is why the
-                // `ProperList` arm switches to `list(T)` for union
-                // elements rather than rendering both shapes identically.
-                self.out.push('[');
+                // bracket syntax would re-parse a bracket rendering as a
+                // proper list, so the cons keeps its own notation and the
+                // `ProperList` arm keeps the brackets.
+                self.out.push_str("cons(");
                 self.write(*head);
-                self.out.push_str(" | ");
+                self.out.push_str(", ");
                 self.write(*tail);
-                self.out.push(']');
+                self.out.push(')');
             }
             AtomKind::ProperList(element) => {
-                // A union element must not render inside plain brackets:
-                // `[T1 | T2]` re-parses as the cons spelling above, so
-                // the union form renders through the `list/1` builtin.
-                let element_is_union = self.ctx.with_node(*element, |node| match node {
-                    BddNode::Branch { if_in, if_out, .. } => {
-                        self.ctx.is_true(*if_in) && !self.ctx.is_false(*if_out)
-                    }
-                    _ => false,
-                });
-                if element_is_union {
-                    self.out.push_str("list(");
-                    self.write(*element);
-                    self.out.push(')');
-                } else {
-                    self.out.push('[');
-                    self.write(*element);
-                    self.out.push(']');
-                }
+                self.out.push('[');
+                self.write(*element);
+                self.out.push(']');
             }
             AtomKind::ImproperList(il) => {
-                // The raw fixpoint `mu X. term | Cons(head, X)` is exactly
-                // OTP's two-argument `maybe_improper_list(head, term)`
-                // (`?list(head, term, ?unknown_qual)`): the bare
-                // terminator is a member, so `nonempty_improper_list(...)`
-                // (the one-or-more cons wrapper) would render a narrower
-                // value set than the atom admits.
-                self.out.push_str("maybe_improper_list(");
+                // Diagnostic spelling for the raw spine fixpoint
+                // `mu X. term | Cons(head, X)`. It is not a list type
+                // (it admits the bare terminator), so it must not share
+                // displayed text with the `maybe_improper_list(H, T)`
+                // constructor or the `cons(H, T)` cons spelling.
+                self.out.push_str("improper_list_tail(");
                 self.write(il.head());
                 self.out.push_str(", ");
                 self.write(il.term());
@@ -595,22 +576,55 @@ mod tests {
     }
 
     #[test]
-    fn renders_cons_distinct_from_proper_list_of_union() {
-        // `Cons(a, b)` renders as the cons spelling `[a | b]`, while a
-        // proper list whose element type is the same union renders as
-        // `list(a | b)`: Erlang's bracket syntax would re-parse
-        // `[a | b]` as the list-of-union form, so the two shapes must not
-        // share displayed text.
+    fn renders_cons_and_proper_list_with_distinct_notation() {
+        // Cons cells use the diagnostic `cons(H, T)` spelling and proper
+        // lists keep the brackets whatever shape their element type has,
+        // so the two shapes never share displayed text. A union with a
+        // negative branch (`1 | not integer()`) has no root-only union
+        // marker, which is exactly why the notation stays distinct by
+        // construction instead of by inspection.
         let ctx = TypeCtx::new();
-        let a = ctx.atom_lit("a".parse().unwrap());
-        let b = ctx.atom_lit("b".parse().unwrap());
-        let ab = ctx.union(vec![a, b]);
-        let cons = ctx.cons(a, b);
-        assert_eq!(render(&ctx, cons), "[a | b]");
-        let list_of_union = ctx.proper_list(ab);
-        assert_eq!(render(&ctx, list_of_union), "list(a | b)");
+        let one = ctx.int_range(IntRange {
+            low: IntBound::Value(1),
+            high: IntBound::Value(1),
+        });
+        let integer = ctx.integer();
+        let not_integer = ctx.negation(integer);
+        let tail_union = ctx.union(vec![one, not_integer]);
+        let cons = ctx.cons(one, not_integer);
+        assert_eq!(render(&ctx, cons), "cons(1, not integer())");
+        let list_of_union = ctx.proper_list(tail_union);
+        assert_eq!(render(&ctx, list_of_union), "[1 | not integer()]");
         // A single-type element keeps the bracket form.
-        assert_eq!(render(&ctx, ctx.proper_list(a)), "[a]");
+        assert_eq!(render(&ctx, ctx.proper_list(one)), "[1]");
+    }
+
+    #[test]
+    fn renders_raw_tail_spine_distinct_from_public_list_constructors() {
+        // The `ImproperList` spine atom is the raw fixpoint: it admits
+        // the bare terminator, so it renders with its own diagnostic
+        // spelling instead of sharing the public constructor shapes.
+        let ctx = TypeCtx::new();
+        let atom = ctx.atom_any();
+        let done = ctx.atom_lit("done".parse().unwrap());
+        let raw = ctx.improper_list_tail(atom, done);
+        assert_eq!(render(&ctx, raw), "improper_list_tail(atom(), done)");
+
+        // The public one-or-more form wraps the spine in a cons, so it
+        // must not render as the bare spine spelling.
+        let nonempty = ctx.improper_list(atom, done);
+        let rendered = render(&ctx, nonempty);
+        assert!(rendered.contains("improper_list_tail(atom(), done)"));
+        assert_ne!(rendered, "improper_list_tail(atom(), done)");
+
+        // With `done` excluding nil, the maybe form is the same value set
+        // as the nonempty improper list and renders identically.
+        assert_eq!(render(&ctx, ctx.maybe_improper_list(atom, done)), rendered);
+
+        // `[]` as the terminator admits the empty list, rendered as part
+        // of the union.
+        let maybe_nil = ctx.maybe_improper_list(atom, ctx.empty_list());
+        assert!(render(&ctx, maybe_nil).contains("[]"));
     }
 
     #[test]

@@ -13,6 +13,24 @@ fn atom(s: &str) -> erly_symbols::Atom {
     s.parse().unwrap()
 }
 
+/// Conservative limit pinned as-is: the bitstring leaf decides subtype
+/// only against a single negative whose progression contains the
+/// positive's. A union of residues whose progressions jointly cover the
+/// positive whole — every length is even or odd, so
+/// `bitstring(1, 0) <: bitstring(2, 0) | bitstring(2, 1)` holds
+/// set-theoretically — is not recognised, and the check stays
+/// conservatively `false` (not a proven subtype).
+#[test]
+fn complementary_bitstring_residues_are_not_recognized() {
+    let ctx = TypeCtx::new();
+    let any_bits = ctx.bitstring(1, 0);
+    let even = ctx.bitstring(2, 0);
+    let odd = ctx.bitstring(2, 1);
+    assert!(ops::is_subtype(&ctx, even, any_bits));
+    assert!(ops::is_subtype(&ctx, odd, any_bits));
+    assert!(!ops::is_subtype(&ctx, any_bits, ctx.union_pair(even, odd)));
+}
+
 #[test]
 fn integer_tails_extend_past_i128() {
     let ctx = TypeCtx::new();

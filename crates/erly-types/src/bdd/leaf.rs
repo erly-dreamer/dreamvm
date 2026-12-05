@@ -1408,6 +1408,19 @@ fn unfold_improper(ctx: &TypeCtx, head: Type, term: Type) -> Type {
 // Bitstring kind: gcd-based emptiness
 // ---------------------------------------------------------------------
 
+/// Bitstring emptiness within one line.
+///
+/// A line's positive bitstrings intersect to one progression; the line is
+/// empty when that progression is empty or a negative subsumes it.
+///
+/// Conservative limit: coverage by a *union* of residues is not
+/// recognised. Negatives are checked one at a time via
+/// [`bitstring_subset`], so a family of residues whose progressions
+/// jointly cover the positive whole (every length is even or odd, e.g.
+/// `bitstring(1, 0)` against `bitstring(2, 0) | bitstring(2, 1)`) stays
+/// "not a proven subtype" rather than deciding. Recognising complementary
+/// residue pairs would be a new special case in the leaf; the behaviour
+/// is pinned by the suite's `complementary_bitstring_residues_are_not_recognized`.
 fn check_bitstring_kind(line: &Line) -> bool {
     let mut bits: Vec<(u32, u32)> = Vec::new();
     for p in &line.positive {

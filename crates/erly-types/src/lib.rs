@@ -64,7 +64,10 @@
 //!   the structural view reconstructed on demand for pattern-matching
 //!   callers. Named user types and opaques expose their immutable arguments
 //!   through [`NamedTypeArgs`], which dereferences to `[Type]`.
-//! - [`pretty::render`] - render a type back to Erlang typespec syntax.
+//! - [`pretty::render`] - render a type back to Erlang typespec syntax,
+//!   with documented diagnostic spellings for shapes Erlang source
+//!   cannot express (`cons(H, T)`, `improper_list_tail(H, T)`, `not T`,
+//!   one-sided ranges); see the module docs.
 //! - [`WideningParams`] / [`WideningPreset`] - configure how eagerly the
 //!   lattice collapses large unions and bounds recursive unfolding.
 //!
