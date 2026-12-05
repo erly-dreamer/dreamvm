@@ -266,9 +266,9 @@ fn own_creation_of<S: NodeSubstrate>(s: &mut S) -> u32 {
 /// terminated pid, stale-incarnation self pid, unregistered name) and
 /// the trap-exit message
 /// path, plus the basic `send` round-trip in both pid-targeted and
-/// name-targeted forms, plus the reply-tier round-trips
-/// (`reply_gen_call` and `reply_spawn_request`), which pin that both
-/// ops are infallible across all conforming substrates.
+/// name-targeted forms, plus the accepted results of `reply_gen_call`
+/// and `reply_spawn_request`, which pin that both ops are infallible
+/// across all conforming substrates.
 pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     monitor_down_on_terminate(subject);
     monitor_down_on_exit(subject);
@@ -291,9 +291,9 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     send_to_local_pid_delivers_message(subject);
     send_to_registered_name_delivers_to_pid(subject);
     send_to_unregistered_name_fails(subject);
-    send_to_remote_pid_records_attempt(subject);
-    send_to_remote_name_records_attempt(subject);
-    send_to_alias_ref_records_attempt(subject);
+    send_to_remote_pid_is_accepted(subject);
+    send_to_remote_name_is_accepted(subject);
+    send_to_alias_ref_is_accepted(subject);
     spawn_local_named_name_collision_returns_error(subject);
     reply_gen_call_returns_ok(subject);
     reply_spawn_request_returns_ok(subject);
@@ -758,10 +758,10 @@ pub fn monitor_terminated_local_pid_fires_noproc<C: ConformanceSubject>(subject:
 /// `erts_proc_sig_send_monitor_down(NULL, target, &mdp->u.target, am_noproc)`
 /// with no wire traffic at all (`bif.c:806-818`).
 ///
-/// Note the deliberate asymmetry with liveness: `is_process_alive` reports a
-/// stale-incarnation pid *alive*, because it routes remote and the owning node
-/// is authoritative. `monitor` does not follow that convention -- there is no
-/// owning node to ask.
+/// Note the deliberate asymmetry with liveness, asserted below:
+/// `is_process_alive` reports a stale-incarnation pid *alive*, because it
+/// routes remote and the owning node is authoritative. `monitor` does not
+/// follow that convention: there is no owning node to ask.
 pub fn monitor_stale_incarnation_pid_fires_noproc<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (watcher, mut wb) = s
@@ -778,6 +778,10 @@ pub fn monitor_stale_incarnation_pid_fires_noproc<C: ConformanceSubject>(subject
         !s.is_local_pid(&stale),
         "sanity: a different creation is not this incarnation"
     );
+    assert!(
+        s.is_process_alive(&stale),
+        "a non-local pid reads as alive; its owning node is authoritative"
+    );
     s.monitor(watcher, MonitorTarget::Pid(stale))
         .expect("monitor returns a ref even for a stale-creation target");
     assert_eq!(
@@ -791,13 +795,14 @@ pub fn monitor_stale_incarnation_pid_fires_noproc<C: ConformanceSubject>(subject
     );
 }
 
-/// `monitor(self, Name(registered_pid))` records the monitor indexed by
-/// the resolved pid, so a subsequent exit on that pid fires
-/// `DOWN(Reason)` to the watcher: OTP captures the pid at monitor
-/// creation and the DOWN object stays `{Name, node()}` (not the
-/// resolved pid) even if the name later re-registers; the monitor is
-/// conceptually on the name. `DownTarget::Name` pins the structural
-/// shape (atom-stable across substrates).
+/// `monitor(self, Name(registered_pid))` monitors the pid the name resolves
+/// to, so an exit on that pid fires `DOWN(Reason)` to the watcher with the
+/// DOWN object `{Name, node()}` rather than the pid. `DownTarget::Name`
+/// pins that structural shape (atom-stable across substrates).
+///
+/// The name stays bound to the same target throughout; this scenario does
+/// not rebind it, and the observer compares the reason and target shape,
+/// not the monitor reference.
 pub fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubject>(
     subject: &mut C,
 ) {
@@ -828,6 +833,8 @@ pub fn monitor_by_registered_name_fires_down_on_target_exit<C: ConformanceSubjec
 /// `demonitor` after a name-resolved monitor stops the `DOWN`: the watcher
 /// receives nothing when the target later dies. Same contract as the pid-target
 /// `demonitor_stops_down` scenario, but exercises the name-resolution path.
+/// One monitor is taken and removed; preserving a second monitor is not
+/// exercised.
 pub fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
@@ -851,8 +858,8 @@ pub fn demonitor_by_name_stops_down<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `demonitor` stops the `DOWN`: a process that dropped its monitor receives no
-/// `DOWN` when the target dies.
+/// `demonitor` stops the `DOWN`: a process that dropped its only monitor
+/// receives no `DOWN` when the target dies.
 pub fn demonitor_stops_down<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let (target, _tb) = s
@@ -936,10 +943,9 @@ pub fn send_to_unregistered_name_fails<C: ConformanceSubject>(subject: &mut C) {
 /// The substrate-level contract is that the op itself does not fail;
 /// only local name resolution can return an error from `send`.
 ///
-/// The stub records the attempt and returns `Ok`; a real node routes
-/// it to the peer's dist connection (which drops silently if the
-/// peer is absent).
-pub fn send_to_remote_pid_records_attempt<C: ConformanceSubject>(subject: &mut C) {
+/// This scenario checks only the accepted result; it observes no routing
+/// attempt.
+pub fn send_to_remote_pid_is_accepted<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let remote_node = NodeName::parse("remote@127.0.0.1").expect("valid node name");
     let remote_pid = Pid::new(
@@ -963,9 +969,9 @@ pub fn send_to_remote_pid_records_attempt<C: ConformanceSubject>(subject: &mut C
 /// exists the message is silently dropped and `Ok(())` is returned. Same
 /// fire-and-forget contract as `RemotePid`.
 ///
-/// The stub records the attempt and returns `Ok`; a real node routes it to
-/// the peer's dist connection.
-pub fn send_to_remote_name_records_attempt<C: ConformanceSubject>(subject: &mut C) {
+/// This scenario checks only the accepted result; it observes no routing
+/// attempt.
+pub fn send_to_remote_name_is_accepted<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let remote_node = NodeName::parse("remote@127.0.0.1").expect("valid node name");
     let msg = Term::Atom(Atom::known("hello_remote_name"));
@@ -989,9 +995,9 @@ pub fn send_to_remote_name_records_attempt<C: ConformanceSubject>(subject: &mut 
 /// `Ok(())` is returned (`dist.h:140-183`). Same fire-and-forget contract as
 /// the other remote send variants.
 ///
-/// The stub records the attempt and returns `Ok`; a real node routes it via
-/// `DOP_ALIAS_SEND` to the peer connection.
-pub fn send_to_alias_ref_records_attempt<C: ConformanceSubject>(subject: &mut C) {
+/// This scenario checks only the accepted result; it observes no routing
+/// attempt.
+pub fn send_to_alias_ref_is_accepted<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let peer_node = NodeName::parse("peer@127.0.0.1").expect("valid node name");
     let alias_ref = Ref::new(
@@ -1018,7 +1024,8 @@ pub fn send_to_alias_ref_records_attempt<C: ConformanceSubject>(subject: &mut C)
 /// A second `spawn_local_named("X", _)` call returns an error when "X" is
 /// already registered: OTP `register/2` rejects a collision atomically
 /// (`bif.c` `register_2`). The first pid remains alive and still resolves
-/// via `whereis`.
+/// via `whereis`. Whether the refused spawn reserved and released a process
+/// slot is not observable here.
 pub fn spawn_local_named_name_collision_returns_error<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let name = Atom::known("collision_test");
@@ -1029,6 +1036,10 @@ pub fn spawn_local_named_name_collision_returns_error<C: ConformanceSubject>(sub
     assert!(
         second.is_err(),
         "spawn_local_named with an already-registered name must return an error"
+    );
+    assert!(
+        s.is_process_alive(&first_pid),
+        "the first pid must remain alive after the collision"
     );
     assert_eq!(
         s.whereis(&name),
@@ -1050,15 +1061,15 @@ pub fn spawn_local_named_name_collision_returns_error<C: ConformanceSubject>(sub
 /// An error would be misleading: the reply was dispatched; the
 /// caller's reachability is the caller's concern.
 ///
-/// This scenario pins the bare-Mref (local) path and the Alias (OTP
-/// 24+ remote) path. Both must succeed regardless of whether the
-/// caller node is connected.
+/// This scenario checks that both envelope shapes, a bare monitor-ref tag
+/// and an alias tag, are accepted for a synthetic caller. It observes no
+/// destination, route, tag, or reply term.
 pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
     let caller_node = Atom::known("caller@127.0.0.1");
     let from_pid = Pid::new(caller_node.clone(), 7, 0, 1);
 
-    // Bare monitor-ref path (local gen_call, `gen.erl:553-554`).
+    // Bare monitor-ref tag (`gen.erl:553-554`).
     let mref = Ref::new(caller_node.clone(), 1, &[1, 0, 0]).expect("valid ref");
     let mref_envelope = GenCallEnvelope {
         from_pid: from_pid.clone(),
@@ -1072,7 +1083,7 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
          replying to an absent caller is a fire-and-forget no-op"
     );
 
-    // Alias path (OTP 24+ remote gen_call, `gen.erl:549-552`).
+    // Alias tag (OTP 24+, `gen.erl:549-552`).
     let alias_ref = Ref::new(caller_node, 1, &[2, 0, 0]).expect("valid ref");
     let reply_tag = Term::List {
         elements: vec![Term::Atom(Atom::known("alias"))],
@@ -1097,27 +1108,21 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     );
 }
 
-/// `reply_spawn_request` is infallible: replying to a ref that is not
-/// in the substrate's stash (unknown ref, or already replied) is a
-/// no-op returning `Ok(())`.
+/// `reply_spawn_request` returns `Ok(())` for a ref the substrate never
+/// surfaced, for both `Accepted` and `Refused` responses.
 ///
-/// The blocking node's `reply_spawn_request` removes the entry from
-/// `pending_spawn_requests`; if the ref is absent it dispatches
-/// nothing and returns `Ok(())`. The trait's docstring captures this:
-/// "Replying to an unknown ref (already replied, or never requested)
-/// is a no-op." This scenario pins both the `Accepted` and `Refused`
-/// paths.
-///
-/// The substrate contract mirrors OTP: an `erpc:call`-driven
-/// `SPAWN_REQUEST` that arrives after the requesting peer disconnects
-/// (peer gone, ref stash pruned) must not surface as an error; it is
-/// simply dropped.
+/// A substrate that stashes a reply slot per request treats an unknown
+/// ref as a no-op; a stash-free substrate (such as the stub) routes by the
+/// explicit requester instead. Either way the call must not surface an
+/// error: a reply whose requester is gone is dropped, as in OTP. This
+/// scenario checks only the returned result, not dispatch, routing, or
+/// duplicate completion.
 pub fn reply_spawn_request_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let s = subject.substrate();
 
     // The requester pid (OTP `DOP_SPAWN_REPLY` `To`) the host threads through
-    // from `request.from`. A synthetic pid stands in here -- the ref is unknown
-    // to every substrate's stash, so the call is a no-op regardless of routing.
+    // from `request.from`. A synthetic pid stands in here, and neither ref was
+    // surfaced by a request.
     let requester: Pid = s.local_pid();
 
     // Accepted path: a freshly-spawned pid as the reply payload.

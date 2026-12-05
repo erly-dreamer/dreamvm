@@ -1,9 +1,8 @@
 //! [`EchoHost`]: a minimal gen_server-style host, generic over the
 //! substrate.
 //!
-//! The host is the fixture for cross-substrate tests: the same code
-//! runs unchanged over any [`NodeSubstrate`] implementation and over
-//! [`StubSubstrate`](super::StubSubstrate).
+//! The host is generic over [`NodeSubstrate`]; the in-tree cross-substrate
+//! tests drive it with typed events over [`StubSubstrate`](super::StubSubstrate).
 
 use dreamvm_core_actor::substrate::{
     GenCallEnvelope, NodeSubstrate, SpawnOptions, SpawnResponse, SubstrateEvent, SystemMessage,
@@ -14,10 +13,9 @@ use erly_symbols::{Atom, NodeName, Pid, Ref};
 /// A recorded observation from `EchoHost::handle_event`.
 ///
 /// Cross-substrate tests feed synthetic events into [`EchoHost`] and
-/// assert that the same event shape is observed regardless of which
-/// substrate drives the host. Identity fields (pids, refs) that differ
-/// between implementations are stripped; only the content the host
-/// observes is retained.
+/// assert on what it recorded. Each observation keeps the event's own
+/// identities (the exit source, the monitor ref and target), so tests can
+/// compare them exactly; reply observations keep only the payload.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EchoObservation {
     /// A plain message was delivered to the mailbox.
@@ -25,7 +23,8 @@ pub enum EchoObservation {
     /// A `'$gen_cast'` was delivered (fire-and-forget; the host records the
     /// stripped inner payload).
     Cast(Term),
-    /// A trapped exit signal was delivered (the host traps exits).
+    /// An `Exit` event was fed in. The host records it as given; it does
+    /// not install exit trapping (it spawns with default options).
     Exit {
         /// The pid the exit came from.
         from: Pid,
@@ -55,14 +54,9 @@ pub enum EchoObservation {
         /// The reply payload sent to the caller.
         reply: Term,
     },
-    /// An inbound `SPAWN_REQUEST` was handled and a reply was dispatched.
-    ///
-    /// `accepted` is `true` when the host replied `SpawnResponse::Accepted`
-    /// with a freshly-spawned pid, `false` when it refused.
-    SpawnRequestReplied {
-        /// Whether the host accepted (`true`) or refused (`false`).
-        accepted: bool,
-    },
+    /// An inbound `SPAWN_REQUEST` was accepted and the reply dispatched.
+    /// The host never refuses.
+    SpawnRequestAccepted,
     /// A peer node came up.
     NodeUp(NodeName),
     /// A peer node went down.
@@ -82,11 +76,9 @@ pub enum EchoObservation {
 ///
 /// Beyond `GenCall`, the host records `Message`, `Cast`, `Exit`,
 /// `MonitorDown`, `SysCall`, `SpawnRequest`, `NodeUp`, and `NodeDown`
-/// events in an observation log so cross-substrate tests can assert the
-/// same event shape lands regardless of which substrate drives the host.
+/// events in an observation log.
 ///
-/// Generic over `S: NodeSubstrate`: the same code runs unchanged over
-/// any substrate implementation and over
+/// Generic over `S: NodeSubstrate`; the in-tree tests drive it over
 /// [`StubSubstrate`](super::StubSubstrate).
 pub struct EchoHost<S: NodeSubstrate> {
     pid: Pid,
@@ -134,17 +126,18 @@ impl<S: NodeSubstrate> EchoHost<S> {
 
     /// Handle one driver-fed event.
     ///
-    /// On `GenCall { {echo, X} }` the host replies `X` and records an
-    /// [`EchoObservation::GenCallReplied`]. `Message`, `Cast`, `Exit`,
-    /// and `MonitorDown` events are recorded directly. A `SysCall` is
-    /// answered via [`NodeSubstrate::reply_gen_call`] (the sys reply
-    /// shares the gen_call reply shape); a `SpawnRequest` is accepted
-    /// with a freshly-spawned local pid; `NodeUp` / `NodeDown` are
-    /// recorded.
+    /// Only three events produce a reply: `GenCall { {echo, X} }` (replies
+    /// `X` and records [`EchoObservation::GenCallReplied`]), `SysCall`
+    /// (answered via [`NodeSubstrate::reply_gen_call`], since the sys reply
+    /// shares the gen_call reply shape), and `SpawnRequest`. A `GenCall`
+    /// with any other request is ignored. `Message`, `Cast`, `Exit`,
+    /// `MonitorDown`, `NodeUp`, and `NodeDown` are only recorded.
     ///
-    /// `Cast` is the one inbound shape that produces no reply: OTP casts
-    /// are fire-and-forget, so the host records the payload and replies
-    /// nothing.
+    /// This is acceptance and reply-dispatch fixture policy, not a process
+    /// lifecycle: a `SpawnRequest` always spawns a default child (the
+    /// request's MFA and options are ignored) and is never refused, a reply
+    /// failure returns without cleaning up that child, and the sys replies
+    /// change no state.
     pub fn handle_event(
         &mut self,
         substrate: &mut S,
@@ -212,7 +205,7 @@ impl<S: NodeSubstrate> EchoHost<S> {
                     SpawnResponse::accepted(pid),
                 )?;
                 self.observations
-                    .push(EchoObservation::SpawnRequestReplied { accepted: true });
+                    .push(EchoObservation::SpawnRequestAccepted);
             }
             SubstrateEvent::NodeUp(node) => {
                 self.observations.push(EchoObservation::NodeUp(node));
@@ -229,9 +222,9 @@ impl<S: NodeSubstrate> EchoHost<S> {
 /// The reply payload the host returns for a `sys`-protocol message.
 ///
 /// `get_state` / `get_status` carry a state term in a real OTP host; this
-/// fixture answers a fixed `ok` for the no-payload control messages and
-/// echoes the requested-reason term for `terminate`, which is enough to
-/// prove the reply lands on the caller through
+/// fixture answers a fixed `ok` for the other control messages and echoes
+/// the requested reason for `terminate` without terminating, which is
+/// enough to check the reply goes out through
 /// [`NodeSubstrate::reply_gen_call`].
 fn sys_reply_payload(message: &SystemMessage) -> Term {
     match message {

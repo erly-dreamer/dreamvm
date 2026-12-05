@@ -295,7 +295,7 @@ fn spawn_request_accepted_on_stub() {
 
     assert_eq!(
         observations,
-        vec![EchoObservation::SpawnRequestReplied { accepted: true }],
+        vec![EchoObservation::SpawnRequestAccepted],
         "SpawnRequest must be accepted and observed identically on StubSubstrate"
     );
 }

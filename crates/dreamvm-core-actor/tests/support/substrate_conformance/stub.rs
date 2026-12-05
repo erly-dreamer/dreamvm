@@ -3,12 +3,19 @@
 //!
 //! It keeps an in-memory process table (a pid allocator counter, a
 //! live-pid set, and a name-to-pid map), a monitor table (`monitor`
-//! records, `demonitor` releases), and records every outbound
-//! operation (sends, gen_call replies, terminations) in a queue the
-//! test can assert on. That is enough to prove the host called the
-//! substrate's ops, that `terminate_local` actually frees the
-//! process slot, and that a host released the monitors it took; real
-//! delivery is exercised by the node crates' own test suites.
+//! records, `demonitor` releases), and a deterministic timer list.
+//!
+//! The op log records invocations of `send`, `terminate_local`,
+//! `reply_gen_call`, `reply_spawn_request`, and `request_apply`. A log
+//! entry shows that the host made the call, not that anything was
+//! delivered: `send` and the replies only record and return `Ok`, and
+//! `terminate_local` records even when the pid was not live. `link`,
+//! `unlink`, and `exit` succeed without recording or effect.
+//!
+//! Registry checks differ by entry point: `register` applies the OTP
+//! `register/2` rules, `spawn_local_named` rejects only a name that is
+//! already bound, and `unregister` succeeds whether or not the name was
+//! bound. Real delivery is exercised by the node crates' own suites.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -24,8 +31,8 @@ use super::{ConformanceSubject, Observed};
 
 /// The stub's typed error.
 ///
-/// Every variant is a registry rule mirror; the stub's other ops are
-/// recorded no-ops that never fail.
+/// Every variant is a registry rule mirror; the stub's other ops never
+/// fail.
 #[derive(Debug)]
 pub enum StubError {
     /// A name was already registered to another pid.
@@ -75,12 +82,13 @@ impl std::error::Error for StubError {}
 pub enum StubSubstrateOp {
     /// A `send` call.
     Send {
-        /// Where it was sent (rendered as the pid / name).
+        /// Where it was sent, rendered as text, including the peer node of
+        /// a remote name or alias; see `render_target`.
         target: String,
         /// The message term.
         message: Term,
     },
-    /// A `reply_gen_call` call.
+    /// A `reply_gen_call` call. The envelope's reply tag is not kept.
     GenCallReply {
         /// The caller pid the reply was addressed to.
         to: Pid,
@@ -103,11 +111,9 @@ pub enum StubSubstrateOp {
     },
     /// A `request_apply` call (a `get_until` VM-apply yield).
     ///
-    /// The stub does not host a VM, so it cannot evaluate the MFA itself.
-    /// It records the request so a test driver can resolve it inline
-    /// (apply its own tokenizer closure to `args`) and feed the
-    /// apply-result message back to the device's mailbox. The substrate
-    /// records the yield; the driver supplies the VM.
+    /// The stub hosts no VM: it only records the request and returns `Ok`.
+    /// It evaluates nothing and re-delivers no apply-result; a test that
+    /// needs a result would have to read this op and feed one back itself.
     RequestApply {
         /// The device pid the apply-result must be re-delivered to.
         device: Pid,
@@ -122,9 +128,10 @@ pub enum StubSubstrateOp {
     },
 }
 
-/// The shared, `Send + Sync` op log: the stub records each outbound op
-/// (send / gen_call reply / spawn reply / terminate) here so a test can assert
-/// on them. Cloning shares the same queue.
+/// The shared, `Send + Sync` op log: the stub records each logged call
+/// (send, gen_call reply, spawn reply, terminate, apply request) here so a
+/// test can assert on them. Cloning shares the same queue; the log is never
+/// drained or bounded.
 #[derive(Clone, Default)]
 pub struct StubOpLog {
     ops: Arc<Mutex<Vec<StubSubstrateOp>>>,
@@ -135,7 +142,7 @@ impl StubOpLog {
         self.ops.lock().expect("stub op log poisoned").push(op);
     }
 
-    /// Snapshot the recorded ops.
+    /// A clone of every op recorded so far.
     pub fn ops(&self) -> Vec<StubSubstrateOp> {
         self.ops.lock().expect("stub op log poisoned").clone()
     }
@@ -171,14 +178,15 @@ pub struct StubSubstrate {
     /// released monitor stops being visible here -- which is what lets a
     /// substrate-generic test observe the release.
     monitors: Vec<StubMonitor>,
-    /// Monitors that answered an immediate `noproc` instead of being recorded,
-    /// in issue order.
+    /// Diagnostic history of monitors that answered an immediate `noproc`,
+    /// in issue order: the requester, the target as supplied (a name is not
+    /// resolved), and the ref.
     ///
     /// A real substrate delivers a `DOWN(noproc)` on the ref it just handed
     /// back; the stub delivers nothing, so a test driving a host's noproc path
-    /// has to synthesise that DOWN -- and needs the ref the host was given.
-    /// Kept apart from `monitors` so the held-monitor accessors stay honest:
-    /// a noproc monitor is exactly the row that does *not* exist.
+    /// has to synthesise that DOWN and needs the ref the host was given.
+    /// This is not held monitor state: the held-monitor accessors ignore it,
+    /// and neither `demonitor` nor `terminate_local` removes its entries.
     noproc_monitors: Vec<StubMonitor>,
     log: StubOpLog,
     /// The deterministic timer engine: a monotonic millisecond clock and
@@ -351,7 +359,8 @@ impl StubSubstrate {
     }
 
     /// The ref of the most recent monitor on `pid` that answered an immediate
-    /// `noproc` -- the target was already gone, so nothing was recorded.
+    /// `noproc` (the target was already gone, so no monitor is held), read
+    /// from the noproc diagnostic history.
     ///
     /// A real substrate delivers `DOWN(noproc)` on this ref straight away. The
     /// stub delivers no signals, so a test that drives a host's noproc path
@@ -371,7 +380,7 @@ impl StubSubstrate {
     }
 
     /// Whether monitoring `target` must answer with an immediate
-    /// `DOWN(noproc)` and record nothing.
+    /// `DOWN(noproc)` and hold no monitor.
     ///
     /// Mirrors the rule both nodes implement: OTP's `monitor/2` BIF installs
     /// the monitor at the target with `erts_proc_sig_send_monitor` and, when
@@ -421,13 +430,13 @@ impl StubSubstrate {
     fn alloc_ref(&mut self) -> Ref {
         let id = self.next_id;
         self.next_id += 1;
-        Ref::new(self.node.clone(), 1, &[id, 0, 0]).expect("valid ref")
+        Ref::new(self.node.clone(), self.creation, &[id, 0, 0]).expect("valid ref")
     }
 
     fn render_target(target: &SendTarget) -> String {
-        // Local and remote pid targets render distinctly so a foreign-driver
-        // test can assert which routing branch a host's `send` selected (the
-        // `is_local_pid` classification), not merely that a send happened.
+        // Local and remote pid targets render distinctly so a test can tell
+        // which routing branch a host's `send` selected (the `is_local_pid`
+        // classification). Remote names and aliases keep their peer node.
         match target {
             SendTarget::LocalPid(p) => format!("local_pid:{p:?}"),
             SendTarget::RemotePid(p) => format!("remote_pid:{p:?}"),
@@ -435,7 +444,10 @@ impl StubSubstrate {
             SendTarget::RemoteName { node, name } => {
                 format!("name:{}@{:?}", name.as_str(), node)
             }
-            SendTarget::AliasRef { alias_ref, .. } => format!("alias:{alias_ref:?}"),
+            SendTarget::AliasRef {
+                peer_node,
+                alias_ref,
+            } => format!("alias:{alias_ref:?}@{peer_node:?}"),
         }
     }
 }
@@ -490,11 +502,12 @@ impl NodeSubstrate for StubSubstrate {
     }
 
     fn monitor(&mut self, from: Pid, target: MonitorTarget) -> Result<Ref, Self::Error> {
-        // OTP hands back a ref either way; what differs is whether anything is
-        // recorded. A target that is already gone answers with an immediate
-        // `DOWN(noproc)` and records nothing, so a caller cannot leave one
+        // OTP hands back a ref either way; what differs is whether a monitor
+        // is held. A target that is already gone answers with an immediate
+        // `DOWN(noproc)` and holds nothing, so a caller cannot leave one
         // permanently unfireable row behind per dead-target monitor. The stub
-        // delivers no signals, so it models the "records nothing" half; the
+        // delivers no signals: it holds no monitor and appends the request to
+        // its noproc diagnostic history so a test can synthesise the DOWN. The
         // "fires noproc" half is pinned for the real substrates by the
         // battery's signal tier.
         let ref_ = self.alloc_ref();
@@ -625,10 +638,8 @@ impl NodeSubstrate for StubSubstrate {
         function: Atom,
         args: Vec<Term>,
     ) -> Result<(), Self::Error> {
-        // The stub hosts no VM, so it records the apply yield rather than
-        // evaluating the MFA. A test driver reads this op, resolves it inline
-        // with its own tokenizer closure, and feeds the apply-result back via
-        // `FileHost::handle_device_event` -- the DREAM trampoline in miniature.
+        // The stub hosts no VM: it records the apply yield and returns. It
+        // evaluates nothing and re-delivers no apply-result.
         self.log.record(StubSubstrateOp::RequestApply {
             device,
             token,
@@ -692,8 +703,9 @@ impl ConformanceSubject for StubSubstrate {
     /// The stub delivers no mailbox events.
     ///
     /// Its mailbox handle is `()` and its exit, link, and monitor ops
-    /// are recorded no-ops, so it runs only the identity tier and never
-    /// observes. Returns an empty vector.
+    /// deliver nothing, so it runs the identity and timer tiers (timer
+    /// delivery is checked through its op log) and never observes here.
+    /// Returns an empty vector.
     fn observe(_mailbox: &mut ()) -> Vec<Observed> {
         Vec::new()
     }

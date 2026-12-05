@@ -22,9 +22,9 @@
 //!
 //! [`StubSubstrate`] is the in-memory reference substrate: a
 //! `NodeSubstrate` impl with no real I/O, used as a test double by
-//! these suites. It records every outbound op in a queue so a test can
-//! assert the host called the right substrate method without spinning
-//! up a real node.
+//! these suites. It records selected calls (sends, replies, terminations,
+//! apply requests) in an op log so a test can assert the host made the
+//! call without spinning up a real node; a log entry is not a delivery.
 //!
 //! ## Quick start
 //!
@@ -72,8 +72,8 @@
 //! - [`run_all`] / [`run_identity`] / [`run_signals`] / [`run_timers`]
 //!   - the battery entry points, one per tier plus the umbrella.
 //! - [`EchoHost`] - a minimal gen_server-style host, generic over the
-//!   substrate, used by the cross-substrate harness to prove one host
-//!   code path runs over any substrate and the stub.
+//!   substrate, that the cross-substrate tests drive with typed events
+//!   over the stub.
 //! - [`Observed`] / [`DownTarget`] - the identity-free vocabulary the
 //!   signal tier asserts on.
 //!
@@ -93,8 +93,8 @@
 //!
 //! The signal tier ([`run_signals`]) observes through mailbox
 //! delivery, so it requires a substrate that actually delivers
-//! signals. The [`StubSubstrate`]'s exit, link, and monitor ops are
-//! recorded no-ops, so it runs only [`run_identity`] and
+//! signals. The [`StubSubstrate`]'s exit, link, and monitor ops
+//! deliver nothing, so it runs only [`run_identity`] and
 //! [`run_timers`]; signal delivery is exercised by the delivering
 //! substrates' own suites.
 
@@ -117,9 +117,9 @@ pub use battery::{
     register_undefined_name_fails, register_whereis_unregister_round_trip,
     remote_pid_classifies_not_local_but_alive, reply_gen_call_returns_ok,
     reply_spawn_request_returns_ok, run_all, run_identity, run_signals, run_timers,
-    send_to_alias_ref_records_attempt, send_to_local_pid_delivers_message,
-    send_to_registered_name_delivers_to_pid, send_to_remote_name_records_attempt,
-    send_to_remote_pid_records_attempt, send_to_unregistered_name_fails,
+    send_to_alias_ref_is_accepted, send_to_local_pid_delivers_message,
+    send_to_registered_name_delivers_to_pid, send_to_remote_name_is_accepted,
+    send_to_remote_pid_is_accepted, send_to_unregistered_name_fails,
     spawn_local_named_name_collision_returns_error, stale_incarnation_classifies_not_local,
     terminate_local_marks_pid_dead, timer_ops_report_support_consistently,
     trap_exit_delivers_signal, unlink_stops_propagation,
