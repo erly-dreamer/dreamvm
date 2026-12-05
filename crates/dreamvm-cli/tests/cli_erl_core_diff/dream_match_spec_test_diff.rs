@@ -4,7 +4,10 @@
 //!
 //! The probe is committed bytecode (`sources/match_spec_test_probe.erl`) run by
 //! the `dreamvm` binary and OTP's own `erl`; the assertion is that DREAM's stdout
-//! equals OTP's, line for line, including each diagnostic's exact text and order.
+//! equals OTP's, line for line, including each diagnostic's exact text and
+//! order, after the probe's explicit normalization of the map rows (whose
+//! iteration order is unspecified: their result value is sorted, and map
+//! error diagnostics are sorted before printing).
 //!
 //! Skips when the mise-pinned OTP is not installed.
 

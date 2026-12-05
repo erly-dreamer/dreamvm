@@ -304,18 +304,20 @@ metadata_precedence() ->
 filters_extra() ->
     EvP = #{level => info, msg => {string, "p"}, meta => #{}},
     EvD = #{level => info, msg => {string, "d"}, meta => #{domain => [otp, sasl]}},
-    %% domain/2 returns the event on a match -- assert `log` (matched) by mapping
-    %% the echoed event to a stable token, never `~p`-printing the map.
-    M = fun(R) -> case R of E when is_map(E) -> log; X -> X end end,
-    p("flt_dom_sub_log",  fun() -> M(logger_filters:domain(EvD, {log, sub, [otp]})) end),
+    %% domain/2 (and level/progress with a `log` action) return the event
+    %% itself on a logged match, and `stop`/`ignore` otherwise. Emit the
+    %% stable `log` token only when the returned term EQUALS the supplied
+    %% event; tag any other result so a wrong payload cannot pass as `log`.
+    M = fun(Expect, R) -> case R =:= Expect of true -> log; false -> {other, R} end end,
+    p("flt_dom_sub_log",  fun() -> M(EvD, logger_filters:domain(EvD, {log, sub, [otp]})) end),
     p("flt_dom_sub_stop", fun() -> logger_filters:domain(EvD, {stop, sub, [otp, sasl, extra]}) end),
-    p("flt_dom_super",    fun() -> M(logger_filters:domain(EvD, {log, super, [otp, sasl, more]})) end),
-    p("flt_dom_equal",    fun() -> M(logger_filters:domain(EvD, {log, equal, [otp, sasl]})) end),
+    p("flt_dom_super",    fun() -> M(EvD, logger_filters:domain(EvD, {log, super, [otp, sasl, more]})) end),
+    p("flt_dom_equal",    fun() -> M(EvD, logger_filters:domain(EvD, {log, equal, [otp, sasl]})) end),
     p("flt_dom_nd",       fun() -> logger_filters:domain(EvP, {log, sub, [otp]}) end),
-    p("flt_lvl_lt",       fun() -> M(logger_filters:level(EvP, {log, lt, error})) end),
+    p("flt_lvl_lt",       fun() -> M(EvP, logger_filters:level(EvP, {log, lt, error})) end),
     p("flt_lvl_gteq",     fun() -> logger_filters:level(EvP, {stop, gteq, info}) end),
     PEv = #{level => info, msg => {report, #{label => {supervisor, progress}}}, meta => #{}},
-    p("flt_prog",    fun() -> M(logger_filters:progress(PEv, log)) end),
+    p("flt_prog",    fun() -> M(PEv, logger_filters:progress(PEv, log)) end),
     p("flt_prog_np", fun() -> logger_filters:progress(EvP, stop) end).
 "#;
 

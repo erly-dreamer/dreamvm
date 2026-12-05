@@ -25,8 +25,10 @@ fn run_ok(label: &str, command: Command, wall: Duration) -> support::Run {
 }
 
 fn result(output: &support::Run) -> String {
-    // This fixture returns only a list of atoms and booleans, so whitespace is
-    // formatting rather than data. Keep every element and its original order.
+    // This fixture returns a list of atoms and booleans, plus the
+    // `{Class, Reason}` diagnostic tuples its error rows produce when a call
+    // fails with an unexpected exception class, so whitespace is formatting
+    // rather than data. Keep every element and its original order.
     output
         .stdout
         .chars()

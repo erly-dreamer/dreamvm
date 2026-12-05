@@ -46,8 +46,9 @@ probe(Limit, Mode, Count, ListLen) ->
          #{size => Limit, kill => true, error_logger => false}},
         {message_queue_data, Mode}
     ],
-    Pid = spawn_opt(?MODULE, park, [], Options),
-    Monitor = erlang:monitor(process, Pid),
+    %% One atomic monitored startup: the monitor exists before the child can
+    %% run, so a `killed` verdict always carries its real exit reason.
+    {Pid, Monitor} = spawn_opt(?MODULE, park, [], [monitor | Options]),
     fill_stepwise(Pid, Count, ListLen),
     _ = try erlang:garbage_collect(Pid)
         catch
@@ -62,8 +63,7 @@ probe_consumed(Limit, Count, ListLen) ->
         {message_queue_data, on_heap}
     ],
     Parent = self(),
-    Pid = spawn_opt(?MODULE, consumer, [Parent], Options),
-    Monitor = erlang:monitor(process, Pid),
+    {Pid, Monitor} = spawn_opt(?MODULE, consumer, [Parent], [monitor | Options]),
     Message = lists:duplicate(ListLen, 0),
     lists:foreach(fun(_) ->
         Pid ! {msg, Parent, Message},

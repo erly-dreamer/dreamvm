@@ -141,6 +141,10 @@ stdh_olp_defaults(WorkDir) ->
     io:format("OLPD_OKQ=~w~n",   [maps:get(overload_kill_qlen, Inner)]),
     io:format("OLPD_OKM=~w~n",   [maps:get(overload_kill_mem_size, Inner)]),
     io:format("OLPD_OKRA=~w~n",  [maps:get(overload_kill_restart_after, Inner)]),
+    %% filesync_repeat_interval was supplied in the add_handler config above
+    %% (no_repeat, to keep background file syncs out of the diff), so unlike
+    %% the rows above this one witnesses retention of a supplied option,
+    %% not a default.
     io:format("OLPD_FSYNC=~w~n", [maps:get(filesync_repeat_interval, Inner)]),
     io:format("OLPD_MOD=~w~n",   [maps:get(module, HC)]),
     io:format("OLPD_LVL=~w~n",   [maps:get(level, HC)]),
@@ -183,7 +187,7 @@ olp_config_roundtrip(WorkDir) ->
     {ok, HC2} = logger:get_handler_config(olprt),
     Inner2 = maps:get(config, HC2),
     io:format("ORT_SYNC2=~w~n", [maps:get(sync_mode_qlen, Inner2)]),
-    %% other keys survive the partial update unchanged
+    %% the drop threshold survives the partial update unchanged
     io:format("ORT_DROP2=~w~n", [maps:get(drop_mode_qlen, Inner2)]),
     %% 200-message burst: handler must stay alive; lines written >= 1, <= N
     N = 200,
