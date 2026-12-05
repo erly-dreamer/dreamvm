@@ -510,10 +510,9 @@ mod tests {
             );
             #[cfg(not(unix))]
             assert_eq!(
-                std::fs::metadata(&entry).unwrap().len(),
-                std::fs::metadata(std::env::current_exe().unwrap())
-                    .unwrap()
-                    .len()
+                std::fs::read(&entry).unwrap(),
+                std::fs::read(std::env::current_exe().unwrap()).unwrap(),
+                "child-command entry {entry:?} must carry the executable's contents"
             );
         }
     }
