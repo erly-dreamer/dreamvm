@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Feature-invariant errors for embedded runtime startup.
+//! Errors for embedded runtime startup, shared by every feature set. The
+//! matchable shape follows the selected feature graph: builds without the
+//! `tokio` feature omit the `HostTaskCancelled` / `HostTaskPanicked` variants.
 
 use std::fmt;
 

@@ -4,9 +4,9 @@
 //! hold, against the ceiling.
 //!
 //! Work that may block an OS thread runs in a `Thread` home, and every such
-//! home holds one permit of the VM's `ThreadTierPool` for as long as its thread
-//! lives. The permits in use are the in-flight count and the pool's size is
-//! the ceiling:
+//! home occupies one permit of the VM's `ThreadTierPool` from admission until
+//! the home has published its result and drains idle. The permits in use are
+//! the in-flight count and the pool's size is the ceiling:
 //!
 //! ```erlang
 //! #{in_flight := InFlight, pool_size := PoolSize} = dreamvm:blocking_pool_info().
@@ -17,6 +17,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv};
+use dreamvm_core_word::RawWord;
 
 use crate::native_children::NativeChildHost;
 
@@ -37,23 +38,23 @@ fn blocking_pool_info<'call>(
     let in_flight = env.alloc_u64(pool.map_or(0, |(in_flight, _)| in_flight as u64));
     let pool_size = match pool {
         Some((_, ceiling)) => env.alloc_u64(ceiling as u64),
-        None => match env.intern_atom("unknown") {
-            Ok(w) => w,
-            Err(e) => return BifRet::err(e),
-        },
+        // Fixed atom names intern through the infallible table path; the only
+        // `intern_atom` failure is an over-long name.
+        None => RawWord::atom(env.atoms.intern("unknown")),
     };
     let pairs = [
-        (env.intern_atom("in_flight").unwrap(), in_flight),
-        (env.intern_atom("pool_size").unwrap(), pool_size),
+        (RawWord::atom(env.atoms.intern("in_flight")), in_flight),
+        (RawWord::atom(env.atoms.intern("pool_size")), pool_size),
     ];
     match env.alloc_map_from_pairs(&pairs) {
-        Ok(m) => env.ret_raw(m),
+        Ok(map) => env.ret_raw(map),
         Err(e) => BifRet::err(e),
     }
 }
 
 /// Keeps the `dreamvm:blocking_pool_info/0` and `dreamvm:compat_report/0`
-/// registrations linked into every VM that uses this crate.
+/// registrations linked into BEAM-enabled builds of this crate (`runtime-base`
+/// plus `beam-core`).
 pub(crate) fn link_anchor() -> usize {
     core::hint::black_box([blocking_pool_info_shim as *const ()]).len()
         + crate::compat_report::link_anchor()

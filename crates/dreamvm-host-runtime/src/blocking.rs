@@ -134,12 +134,12 @@ mod tests {
 
     #[cfg(feature = "fiber")]
     #[test]
-    fn fiber_step_is_rejected() {
+    fn installed_fiber_channel_is_rejected() {
         dreamvm_fiber::channel::install(dreamvm_fiber::FiberResume::Start);
         let result = std::panic::catch_unwind(|| run(|| 42));
         let _ = dreamvm_fiber::channel::take_down();
 
-        let panic = result.expect_err("parked fiber step must reject blocking calls");
+        let panic = result.expect_err("installed fiber channel must reject blocking calls");
         assert!(panic_message(panic).contains("scheduler or fiber"));
     }
 }
