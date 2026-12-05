@@ -35,6 +35,11 @@ use crate::elixir_dbgi::types::{
 ///
 /// - [`DbgiError::UnknownVersion`] -- version atom not `:elixir_v1`.
 /// - [`DbgiError::UnexpectedShape`] -- a term did not match expected structure.
+///   The optional `file` / `relative_file` metadata keys accept a binary or a
+///   charlist: a non-integer charlist element is attributed to its field, and
+///   a charlist element outside the Unicode scalar range yields a reason
+///   naming both the field and the scalar requirement, distinct from the
+///   non-binary, non-list shape error at the same key.
 /// - [`DbgiError::MissingKey`] -- a required metadata map key was absent.
 /// - [`DbgiError::InvalidUtf8`] -- a binary path or deprecation reason was
 ///   not valid UTF-8.
@@ -70,12 +75,20 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
     let anno = map_take(&mut pairs, "anno").unwrap_or(Term::Nil);
 
     let file = match map_take(&mut pairs, "file") {
-        Some(t) => decode_binary_or_charlist_path(&t, "metadata:file")?,
+        Some(t) => decode_binary_or_charlist_path(
+            &t,
+            "metadata:file",
+            "metadata:file: charlist element is not a Unicode scalar",
+        )?,
         None => None,
     };
 
     let relative_file = match map_take(&mut pairs, "relative_file") {
-        Some(t) => decode_binary_or_charlist_path(&t, "metadata:relative_file")?,
+        Some(t) => decode_binary_or_charlist_path(
+            &t,
+            "metadata:relative_file",
+            "metadata:relative_file: charlist element is not a Unicode scalar",
+        )?,
         None => None,
     };
 
@@ -124,7 +137,9 @@ pub fn parse_module(metadata: Term, specs: Term, version: Atom) -> Result<Elixir
     let (decoded_specs, decoded_types, mut decoded_callbacks, optional_set) =
         decode_specs_term(specs)?;
 
-    // Fix 4: cross-reference optional_callbacks into Callback.is_optional.
+    // Cross-reference optional_callbacks into Callback.is_optional: a
+    // callback whose (name, arity) appears in any -optional_callbacks
+    // form in the same specs list is marked optional.
     for cb in &mut decoded_callbacks {
         let key = (cb.name.clone(), cb.arity);
         if optional_set.contains(&key) {
@@ -581,13 +596,18 @@ fn collect_export_type_names(
 ///
 /// - `Term::Nil` -> `Ok(None)` (legitimately empty path).
 /// - `Term::Binary` with invalid UTF-8 -> `Err(InvalidUtf8)`.
-/// - charlist with a non-integer element or invalid codepoint ->
-///   `Err(UnexpectedShape)`. A malformed codepoint surfaces as a typed
-///   error rather than a fabricated partial path.
+/// - charlist with a non-integer element -> `Err(UnexpectedShape)` carrying
+///   the caller's field `context`.
+/// - charlist element outside the Unicode scalar range -> `Err(UnexpectedShape)`
+///   carrying `scalar_context`, which names the field and the scalar
+///   requirement, so a surrogate element is diagnosable apart from a
+///   non-charlist term at the same key. A malformed element surfaces as a
+///   typed error rather than a fabricated partial path.
 /// - non-binary, non-list term -> `Err(UnexpectedShape)`.
 fn decode_binary_or_charlist_path(
     term: &Term,
     context: &'static str,
+    scalar_context: &'static str,
 ) -> Result<Option<String>, DbgiError> {
     match term {
         Term::Binary(bytes) => utf8_string(bytes, context).map(Some),
@@ -599,16 +619,15 @@ fn decode_binary_or_charlist_path(
                 return Ok(None);
             }
             // Charlist: list of codepoint integers. The carrier rule is the
-            // shared u32 helper; `char::from_u32` keeps the Unicode scalar
-            // validation.
+            // shared u32 helper and keeps the caller's field `context`; the
+            // scalar check uses `scalar_context` so its diagnostic names
+            // both the field and the requirement, mirroring every other
+            // decoder's field attribution in this module.
             let mut chars = String::with_capacity(elements.len());
             for e in elements {
-                let cp = expect_u32(
-                    e,
-                    "charlist path: element not a non-negative integer that fits u32",
-                )?;
+                let cp = expect_u32(e, context)?;
                 let ch = char::from_u32(cp).ok_or(DbgiError::UnexpectedShape {
-                    reason: "charlist path: invalid Unicode codepoint",
+                    reason: scalar_context,
                     payload: TermDescription::Integer(cp.into()),
                 })?;
                 chars.push(ch);

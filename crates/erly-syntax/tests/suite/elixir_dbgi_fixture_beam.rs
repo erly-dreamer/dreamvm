@@ -10,6 +10,9 @@
 
 use erly_beam::{DebugInfo, ParsedBeam};
 
+use erly_etf::Term;
+use erly_symbols::Atom;
+
 use erly_syntax::elixir_dbgi::{Callback, DefinitionKind, TypeVisibility, parse_module, probe};
 
 const BEAM_BYTES: &[u8] = include_bytes!("../fixtures/Elixir.ErlyElixirDbgiSample.beam");
@@ -100,19 +103,21 @@ fn fixture_struct_decoded() {
         .struct_def
         .as_ref()
         .expect("sample module defines a struct");
-    // Fields: name, value, optional
-    let field_names: Vec<_> = s.fields.iter().map(|f| f.name.as_str()).collect();
-    assert!(
-        field_names.contains(&"name"),
-        "struct should have :name field"
-    );
-    assert!(
-        field_names.contains(&"value"),
-        "struct should have :value field"
-    );
-    assert!(
-        field_names.contains(&"optional"),
-        "struct should have :optional field"
+    // Fields in declaration order with their declared defaults
+    // (`defstruct name: nil, value: 0, optional: nil`).
+    let defaults: Vec<(&str, &Term)> = s
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), &f.default))
+        .collect();
+    assert_eq!(
+        defaults,
+        vec![
+            ("name", &Term::Atom(Atom::known("nil"))),
+            ("value", &Term::SmallInteger(0)),
+            ("optional", &Term::Atom(Atom::known("nil"))),
+        ],
+        "field names and defaults must match the defstruct declaration"
     );
     // enforce_keys should include :name (declared with @enforce_keys [:name])
     assert!(

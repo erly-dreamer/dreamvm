@@ -13,7 +13,7 @@
 //! attribute identities, and `elixir_spec_cross_language_oracle.rs`
 //! compares normalized type and callback clause bodies.
 //!
-//! This test: reads each committed `.beam` via `erly-beam-format`, runs
+//! This test: reads each committed `.beam` via `erly_beam`, runs
 //! `parse_module`, computes a matching fingerprint from the decoded value,
 //! and asserts it equals the committed oracle fingerprint. A mismatch means
 //! our decoder's structural output diverges from Elixir's own view.
@@ -169,10 +169,15 @@ fn fingerprint(dbgi: &ElixirDbgi) -> String {
 }
 
 /// Render an `erl_anno` annotation, matching the Elixir probe's
-/// `describe_anno/1`. The compiler emits `?ann(Meta) = erl_anno:new(Loc)`;
-/// `Loc` is either a line integer or a `{line, column}` 2-tuple in OTP 27+.
-/// The probe runs `:erl_anno.line/1` to flatten both shapes to the line
-/// integer; we mirror that here.
+/// `describe_anno/1` for the shapes this corpus contains. The compiler
+/// emits `?ann(Meta) = erl_anno:new(Loc)`; `Loc` is either a line integer
+/// or a `{line, column}` 2-tuple in OTP 27+, and both flatten to the line
+/// integer here. Keyword-list annotations fall back to `complex`, which
+/// is this projection's own simplification: the probe would flatten such
+/// an annotation through `:erl_anno.line/1` when it carries a `location`
+/// property (per `erl_anno.erl`'s line/location accessors). The committed
+/// rows only use scalar line annotations, so nothing today depends on the
+/// rich-shape branch.
 fn describe_anno(anno: &Term) -> String {
     match anno {
         Term::Nil => "none".to_owned(),
@@ -192,11 +197,13 @@ fn describe_anno(anno: &Term) -> String {
     }
 }
 
-/// Return the basename of a path (the segment after the last `/`).
+/// Return the basename of a Unix path (the segment after the last `/`).
 ///
-/// Mirrors the Elixir probe's `Path.basename/1`. We strip the directory
-/// prefix so the fingerprint stays stable across the tempdir paths that
-/// the oracle generator compiles fixtures into.
+/// This is the slice of the Elixir probe's `Path.basename/1` behaviour the
+/// generator needs: its fixture paths are POSIX, so splitting on `/` is
+/// sufficient and the fingerprint stays stable across the tempdir paths
+/// that the oracle generator compiles fixtures into. Windows separators
+/// are not modelled.
 fn path_basename(path: Option<&str>) -> String {
     match path {
         None | Some("") => String::new(),

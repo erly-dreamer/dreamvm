@@ -8,7 +8,7 @@ use std::str::FromStr;
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-use erly_syntax::elixir_dbgi::{DbgiError, parse_module, probe};
+use erly_syntax::elixir_dbgi::{DbgiError, TermDescription, parse_module, probe};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -238,11 +238,16 @@ fn elixir_v1_succeeds() {
 #[test]
 fn completely_unknown_version_preserves_raw_payload() {
     let raw_meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
-    match parse_module(raw_meta, nil_term(), Atom::known("some_future_version")) {
+    match parse_module(
+        raw_meta.clone(),
+        nil_term(),
+        Atom::known("some_future_version"),
+    ) {
         Err(DbgiError::UnknownVersion { version, raw }) => {
             assert_eq!(version.as_str(), "some_future_version");
-            // raw is the metadata map; it should be a map term (boxed for size).
-            assert!(matches!(*raw, Term::Map(_)), "raw payload should be a map");
+            // raw is the metadata map, preserved verbatim for
+            // forward-compatible inspection: compare it against the input.
+            assert_eq!(*raw, raw_meta, "raw payload must equal the input metadata");
         }
         other => panic!("expected UnknownVersion, got {other:?}"),
     }
@@ -283,10 +288,10 @@ fn clause_body_is_raw_term() {
     assert_eq!(dbgi.definitions.len(), 1);
     let def = &dbgi.definitions[0];
     assert_eq!(def.clauses.len(), 1);
-    // Body is kept as-is.
-    assert!(
-        matches!(&def.clauses[0].body, Term::Tuple(elems) if elems.len() == 2),
-        "body should be a 2-tuple"
+    // Body is kept as-is: the full term must round-trip, not just its shape.
+    assert_eq!(
+        &def.clauses[0].body, &body_term,
+        "clause body must equal the input term"
     );
 }
 
@@ -364,7 +369,17 @@ fn attributes_decoded_as_keyword_pairs() {
     let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.attributes.len(), 2);
     assert_eq!(dbgi.attributes[0].name.as_str(), "vsn");
+    assert_eq!(
+        dbgi.attributes[0].value,
+        Term::Binary(b"1.0".to_vec()),
+        "attribute value must be retained"
+    );
     assert_eq!(dbgi.attributes[1].name.as_str(), "behaviour");
+    assert_eq!(
+        dbgi.attributes[1].value,
+        atom("gen_server"),
+        "attribute value must be retained"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +404,12 @@ fn spec_form_decoded_correctly() {
     assert_eq!(dbgi.specs[0].name.as_str(), "foo");
     assert_eq!(dbgi.specs[0].arity, 1);
     assert_eq!(dbgi.specs[0].line, 5);
+    // The raw declaration payload is retained verbatim.
+    assert_eq!(
+        dbgi.specs[0].spec,
+        list(vec![atom("any")]),
+        "spec payload must equal the input exprs"
+    );
 }
 
 #[test]
@@ -423,6 +444,12 @@ fn type_form_decoded_correctly() {
         dbgi.types[0].visibility,
         erly_syntax::elixir_dbgi::TypeVisibility::Type
     ));
+    // The raw declaration payload is retained verbatim.
+    assert_eq!(
+        dbgi.types[0].definition,
+        atom("integer"),
+        "type body must equal the input expression"
+    );
 }
 
 #[test]
@@ -552,6 +579,12 @@ fn callback_form_decoded_correctly() {
     assert_eq!(dbgi.callbacks[0].arity, 2);
     assert_eq!(dbgi.callbacks[0].line, 10);
     assert!(!dbgi.callbacks[0].is_macro);
+    // The raw declaration payload is retained verbatim.
+    assert_eq!(
+        dbgi.callbacks[0].spec,
+        list(vec![atom("any")]),
+        "callback payload must equal the input exprs"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -560,10 +593,19 @@ fn callback_form_decoded_correctly() {
 
 #[test]
 fn definition_line_extracted_from_meta() {
-    let def = simple_def("run", 0, "def", 42);
+    // Definition meta and clause meta are separate owners: give them
+    // distinct lines so the test proves the definition's own value is
+    // read from the definition meta rather than inherited from the clause.
+    let def = tuple(vec![
+        tuple(vec![atom("run"), u32_term(0)]),
+        atom("def"),
+        list(vec![tuple(vec![atom("line"), u32_term(42)])]),
+        list(vec![simple_clause(43)]),
+    ]);
     let meta = minimal_metadata("Elixir.Test", vec![def], vec![], atom("nil"));
     let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     assert_eq!(dbgi.definitions[0].line, Some(42));
+    assert_eq!(dbgi.definitions[0].clauses[0].line, Some(43));
 }
 
 #[test]
@@ -575,7 +617,7 @@ fn definition_with_no_definitions_list() {
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 2: fail-loud on known-kind malformed payloads
+// Fail loud on known-kind malformed payloads
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -590,8 +632,13 @@ fn malformed_spec_payload_returns_unexpected_shape() {
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
     let result = parse_module(meta, list(vec![bad_spec]), Atom::known("elixir_v1"));
     assert!(
-        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
-        "malformed spec payload should return UnexpectedShape, got {result:?}"
+        matches!(
+            result,
+            Err(DbgiError::UnexpectedShape { reason, ref payload })
+                if reason == "spec payload not a 2-tuple"
+                    && *payload == TermDescription::Atom("not_a_tuple".to_owned())
+        ),
+        "malformed spec payload should attribute the error to the spec payload, got {result:?}"
     );
 }
 
@@ -607,8 +654,13 @@ fn malformed_type_payload_returns_unexpected_shape() {
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
     let result = parse_module(meta, list(vec![bad_type]), Atom::known("elixir_v1"));
     assert!(
-        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
-        "malformed type payload should return UnexpectedShape, got {result:?}"
+        matches!(
+            result,
+            Err(DbgiError::UnexpectedShape { reason, ref payload })
+                if reason == "type payload not a 3-tuple"
+                    && *payload == TermDescription::Atom("not_a_tuple".to_owned())
+        ),
+        "malformed type payload should attribute the error to the type payload, got {result:?}"
     );
 }
 
@@ -624,13 +676,18 @@ fn malformed_callback_payload_returns_unexpected_shape() {
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
     let result = parse_module(meta, list(vec![bad_cb]), Atom::known("elixir_v1"));
     assert!(
-        matches!(result, Err(DbgiError::UnexpectedShape { .. })),
-        "malformed callback payload should return UnexpectedShape, got {result:?}"
+        matches!(
+            result,
+            Err(DbgiError::UnexpectedShape { reason, ref payload })
+                if reason == "callback payload not a 2-tuple"
+                    && *payload == TermDescription::Atom("not_a_tuple".to_owned())
+        ),
+        "malformed callback payload should attribute the error to the callback payload, got {result:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// BLOCKER 3: fail-loud on malformed required Line field
+// Fail loud on malformed required Line field
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -748,7 +805,7 @@ fn optional_callbacks_malformed_entry_returns_unexpected_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// NIT 3: struct field missing :default key -> MissingKey
+// A struct field missing the :default key is a MissingKey error
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -769,7 +826,7 @@ fn struct_field_missing_default_returns_missing_key() {
 }
 
 // ---------------------------------------------------------------------------
-// NIT 4: is_macro derived from the MACRO- name prefix
+// is_macro is derived from the MACRO- name prefix
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -820,7 +877,7 @@ fn callback_without_macro_prefix_has_is_macro_false() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 2: extract_atom_from_pairs uses the actual key parameter in MissingKey
+// A missing struct-field descriptor key reports the actually-absent key
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -863,9 +920,8 @@ fn struct_missing_field_key_reports_correct_key_name() {
 
 #[test]
 fn definition_with_no_line_in_meta_has_none_line() {
-    // A definition whose meta list carries no :line key.
-    // Before Fix 3 this would produce line = 0 (sentinel). After Fix 3 it
-    // produces line = None.
+    // A definition whose meta list carries no :line key produces
+    // line = None, never a 0 sentinel.
     let def_no_line = tuple(vec![
         tuple(vec![atom("generated"), u32_term(0)]),
         atom("def"),
@@ -891,7 +947,7 @@ fn definition_with_no_line_in_meta_has_none_line() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 4: optional_callbacks cross-reference sets is_optional
+// The optional_callbacks cross-reference sets is_optional
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -965,6 +1021,40 @@ fn callback_not_in_optional_callbacks_has_is_optional_false() {
 }
 
 #[test]
+fn optional_callbacks_same_name_different_arity_does_not_match() {
+    // The cross-reference joins on (name, arity), not name alone: a
+    // callback sharing the optional entry's name but not its arity must
+    // stay required.
+    let cb_form = tuple(vec![
+        atom("attribute"),
+        u32_term(5),
+        atom("callback"),
+        tuple(vec![tuple(vec![atom("handle"), u32_term(2)]), nil_term()]),
+    ]);
+    // optional_callbacks lists handle/3, the callback declares handle/2.
+    let optional_form = tuple(vec![
+        atom("attribute"),
+        u32_term(6),
+        atom("optional_callbacks"),
+        list(vec![tuple(vec![atom("handle"), u32_term(3)])]),
+    ]);
+    let meta = minimal_metadata("Elixir.Test", vec![], vec![], atom("nil"));
+    let dbgi = parse_module(
+        meta,
+        list(vec![cb_form, optional_form]),
+        Atom::known("elixir_v1"),
+    )
+    .unwrap();
+    assert_eq!(dbgi.callbacks.len(), 1);
+    let cb = &dbgi.callbacks[0];
+    assert_eq!(cb.arity, 2);
+    assert!(
+        !cb.is_optional,
+        "same name with a different arity must not mark the callback optional: {cb:?}"
+    );
+}
+
+#[test]
 fn no_optional_callbacks_form_leaves_all_callbacks_non_optional() {
     // When there are no optional_callbacks forms at all, every callback has
     // is_optional = false.
@@ -984,14 +1074,14 @@ fn no_optional_callbacks_form_leaves_all_callbacks_non_optional() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 5: extract_bool_from_pairs fails loud on non-boolean values
+// A non-boolean :required value fails loud
 // ---------------------------------------------------------------------------
 
 #[test]
 fn struct_field_with_non_boolean_required_returns_unexpected_shape() {
     // A struct field descriptor map where :required is set to a non-boolean
-    // atom. Before Fix 5 this silently treated any non-"true" as false.
-    // After Fix 5 it surfaces UnexpectedShape.
+    // atom must surface UnexpectedShape rather than silently treating any
+    // non-"true" as false.
     let field_bad_required = Term::Map(vec![
         (atom("field"), atom("myfield")),
         (atom("default"), atom("nil")),
@@ -1008,7 +1098,7 @@ fn struct_field_with_non_boolean_required_returns_unexpected_shape() {
 
 #[test]
 fn struct_field_with_required_true_is_enforce_key() {
-    // Sanity-check: :required = true atom still works after Fix 5 change to Result.
+    // Sanity-check: the :required = true atom still classifies as an enforce key.
     let field_required_true = Term::Map(vec![
         (atom("field"), atom("important")),
         (atom("default"), atom("nil")),
@@ -1082,9 +1172,11 @@ fn file_path_with_invalid_utf8_returns_invalid_utf8() {
 
 #[test]
 fn meta_line_with_non_integer_value_returns_unexpected_shape() {
-    // Definition clause meta whose :line value is not a non-negative integer
-    // (e.g. an atom from malformed metadata) must surface UnexpectedShape.
-    // Before the fix the `_ => {}` arm in `meta_line` silently treated a
+    // Definition meta (not clause meta) whose :line value is not a
+    // non-negative integer (e.g. an atom from malformed metadata) must
+    // surface UnexpectedShape; the clause in the same definition carries a
+    // valid line so only the definition-level path is exercised.
+    // The `_ => {}` arm in `meta_line` must not silently treat a
     // malformed :line value as "no :line key", masking the malformation.
     let def_bad_line = tuple(vec![
         tuple(vec![atom("foo"), u32_term(0)]),
@@ -1249,7 +1341,10 @@ fn defines_behaviour_with_non_boolean_returns_unexpected_shape() {
 fn charlist_path_with_invalid_codepoint_returns_unexpected_shape() {
     // A charlist :file whose elements include an invalid Unicode codepoint
     // (e.g. a surrogate) must surface UnexpectedShape, not become None.
-    // 0xD800 is a high-surrogate, not a valid scalar value.
+    // 0xD800 is a high-surrogate, not a valid scalar value. Its diagnostic
+    // keeps both the field name and the scalar requirement, so it stays
+    // distinct from the non-charlist shape error an integer :file term
+    // produces at the same key.
     let charlist = Term::List {
         elements: vec![Term::Integer(0xD800)],
         tail: Box::new(Term::Nil),
@@ -1263,14 +1358,107 @@ fn charlist_path_with_invalid_codepoint_returns_unexpected_shape() {
         kv_pair("file", charlist),
     ]);
     let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
-    assert!(
-        matches!(
-            result,
-            Err(DbgiError::UnexpectedShape { reason, .. })
-                if reason.contains("charlist") || reason.contains("codepoint")
-        ),
-        "charlist with invalid codepoint should return UnexpectedShape, got {result:?}"
+    match result {
+        Err(DbgiError::UnexpectedShape { reason, payload }) => {
+            assert_eq!(
+                reason, "metadata:file: charlist element is not a Unicode scalar",
+                "the surrogate must attribute the scalar requirement to the file field"
+            );
+            assert_eq!(
+                payload,
+                TermDescription::Integer(0xD800),
+                "the payload must carry the offending codepoint"
+            );
+        }
+        other => panic!("charlist with invalid codepoint must be rejected, got {other:?}"),
+    }
+}
+
+#[test]
+fn charlist_path_surrogate_diagnostic_distinct_from_noncharlist_term() {
+    // `file = [0xD800]` (a surrogate charlist element) and `file = 0xD800`
+    // (an integer term where a binary or charlist was expected) are two
+    // different defects and must produce different diagnostics.
+    let base = |file: Term| {
+        map(vec![
+            kv_pair("module", atom("Elixir.Test")),
+            kv_pair("definitions", nil_term()),
+            kv_pair("attributes", nil_term()),
+            kv_pair("struct", atom("nil")),
+            kv_pair("compile_opts", nil_term()),
+            kv_pair("file", file),
+        ])
+    };
+    let surrogate = parse_module(
+        base(list(vec![Term::Integer(0xD800)])),
+        nil_term(),
+        Atom::known("elixir_v1"),
     );
+    let noncharlist = parse_module(
+        base(Term::Integer(0xD800)),
+        nil_term(),
+        Atom::known("elixir_v1"),
+    );
+    match (surrogate, noncharlist) {
+        (
+            Err(DbgiError::UnexpectedShape {
+                reason: surrogate_reason,
+                payload: surrogate_payload,
+            }),
+            Err(DbgiError::UnexpectedShape {
+                reason: shape_reason,
+                payload: shape_payload,
+            }),
+        ) => {
+            assert_eq!(
+                surrogate_reason,
+                "metadata:file: charlist element is not a Unicode scalar"
+            );
+            assert_eq!(shape_reason, "metadata:file");
+            assert_ne!(
+                surrogate_reason, shape_reason,
+                "the two failure modes must stay diagnosable apart"
+            );
+            assert_eq!(surrogate_payload, shape_payload);
+            assert_eq!(
+                surrogate_payload,
+                TermDescription::Integer(0xD800),
+                "both payloads carry the same offending integer"
+            );
+        }
+        other => panic!("both inputs must be rejected with UnexpectedShape, got {other:?}"),
+    }
+}
+
+#[test]
+fn charlist_relative_file_with_noninteger_element_attributes_field() {
+    // A charlist :relative_file with a non-integer element must attribute
+    // the error to the relative_file field and describe the offending
+    // element, not a generic charlist failure.
+    let charlist = list(vec![atom("src")]);
+    let meta = map(vec![
+        kv_pair("module", atom("Elixir.Test")),
+        kv_pair("definitions", nil_term()),
+        kv_pair("attributes", nil_term()),
+        kv_pair("struct", atom("nil")),
+        kv_pair("compile_opts", nil_term()),
+        kv_pair("relative_file", charlist),
+    ]);
+    let result = parse_module(meta, nil_term(), Atom::known("elixir_v1"));
+    match result {
+        Err(DbgiError::UnexpectedShape { reason, payload }) => {
+            assert_eq!(
+                reason, "metadata:relative_file",
+                "the non-integer element must attribute the error to the relative_file field"
+            );
+            assert_eq!(
+                payload,
+                TermDescription::Atom("src".to_owned()),
+                "the payload must describe the offending element"
+            );
+        }
+        other => panic!("charlist with a non-integer element must be rejected, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1285,6 +1473,9 @@ fn struct_field_with_required_false_is_not_enforce_key() {
     let meta = minimal_metadata("Elixir.Test", vec![], vec![], struct_val);
     let dbgi = parse_module(meta, nil_term(), Atom::known("elixir_v1")).unwrap();
     let s = dbgi.struct_def.as_ref().expect("struct should be present");
+    // Exclusion from enforce_keys must not lose the field itself.
+    assert_eq!(s.fields.len(), 1, "the field must be retained");
+    assert_eq!(s.fields[0].name.as_str(), "optional_field");
     assert!(
         !s.enforce_keys
             .iter()
