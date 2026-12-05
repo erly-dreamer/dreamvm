@@ -12,8 +12,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-12-05T08:51:41Z"
-git_commit       = "4db49b2dc40e1d75b67fb08ff2eebbc6ee36d157"
+generated_at     = "2026-12-05T09:15:01Z"
+git_commit       = "c5893ddf8332125df2670d81f614cbe2a278ef15"
 
 [sources]
 "Elixir.DreamVM" = "1be6d58106c9099554448cb221e393ca1bf25a7f47b0e9c8fea4843a320a3569"
@@ -29,7 +29,7 @@ dreamvm = "ee97448bd9c7d11425988477feef1c5f383184190d262d166c4a3f96b48bb40a"
 dreamvm_boot = "2721acb46bdd66802b6e8b18aa19074b37636bd1c804046ca004c07796feb78f"
 dreamvm_boot_driver = "22135956c8efc4b4f76b5252a9cf95e0a8706bc687f9711c0ac8d1e4d2671151"
 dreamvm_debug = "46fe566d5e44d971983c33f037b0b8df3652bbaf0543110770d12f1d87e56738"
-dreamvm_dist_ac = "2463d3ea68eec17193d77d14a3aeb222c7e1f96eea6b5b363bde56329f41ceb6"
+dreamvm_dist_ac = "9a6e809ea5f71ebeef096a6ad348683a6ab91bac2c1eff6118ab7ec8f41217a1"
 dreamvm_grain = "6ec73a4653b66c38ed0371699f78a98b43714ee8f0f1a411884c3f5be029ca48"
 dreamvm_host_init = "50a5d2b5e6298aea6416727cca31cc86ca766cef36f8818e4fef4f32e77a33fa"
 dreamvm_info_contract = "dac4902fba8028ac6306be82a38e57ffe8a1a70e47c9502ffd1005b71417e13a"

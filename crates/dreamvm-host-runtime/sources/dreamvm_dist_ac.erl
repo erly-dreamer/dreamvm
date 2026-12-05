@@ -129,9 +129,8 @@
 %%     (`handle_info(_, S) -> {noreply, S}`); takeover after a healed partition
 %%     requires explicit `application:takeover/2` or `application:permit/2`.
 %%
-%% OTP source reference:
-%%   ~/github/erlang/otp/lib/kernel/src/dist_ac.erl
-%%     start_link/0 (line 108), init/1 (line 199), handle_cast(init_sync, ...)
+%% OTP source reference (OTP `lib/kernel/src/dist_ac.erl`):
+%%   start_link/0 (line 108), init/1 (line 199), handle_cast(init_sync, ...)
 %%     (line 268), handle_info({nodedown, Node}, S) (line 621),
 %%     restart_appls/1 (line 954), restart_appl/2 (line 961),
 %%     ac_failover/3 (line 947), ac_started/3 (line 925),
@@ -450,12 +449,22 @@ handle_info({ac_application_unloaded, AppName}, S) ->
 %% here instead of spawning the starter itself.  We decide whether THIS node is
 %% the primary start node for the app and reply accordingly:
 %%
-%%   start_it     -- this node is the first reachable node in the list; the AC
-%%                   should start the app locally (OTP `:1101` ->
-%%                   `spawn_starter`).
-%%   not_started  -- another node is the primary (or no reachable node yet); the
-%%                   AC marks the app `started` but not `running`, leaving it
-%%                   loaded on this standby node (OTP `:1109`).
+%%   start_it     -- this node is the first reachable node in the list and no
+%%                   live peer already runs the app; the AC starts it locally
+%%                   (OTP `:1101` -> `spawn_starter`).
+%%   {started, Node} -- a peer is the primary: a reachable higher-priority peer
+%%                   won the walk (configured order `[Peer, Self]`), the walk
+%%                   caught a known holder, or the walk winner sat below this
+%%                   node and the follow-up lookup found the live holder; the
+%%                   AC records the app as running on `Node` and this node
+%%                   stays a loaded standby (OTP `:1109`).
+%%   {takeover, Node} -- this node won the walk and the follow-up holder lookup
+%%                   found a live peer already running the app (with
+%%                   `[Self, Peer]` a known holder triggers exactly this)
+%%                   (`do_start_application_req/2`).
+%%   not_started  -- no configured node is reachable yet; the AC marks the app
+%%                   `started` but not `running`, leaving it loaded on this
+%%                   standby node (OTP `:1109`).
 %%
 %% OTP equivalent: `handle_info({ac_start_application_req, AppName}, S)` ->
 %% `start_appl/3` -> `start_distributed/6` -> `find_start_node/4` (`dist_ac.erl:409,
@@ -653,8 +662,12 @@ handle_info({internal_restart_appl, Name}, S) ->
                     %% Another surviving node is the new primary; stay standby.
                     {distributed, NewPrimary};
                 not_started ->
-                    %% No reachable surviving node; leave it failover-pending so
-                    %% a later reconnect or takeover can re-drive placement.
+                    %% No reachable surviving node; leave it failover-pending.
+                    %% Nothing here retries: a later node-up is ignored (see the
+                    %% header's partition-heal note). A peer's `{started, _}`
+                    %% broadcast, an unload/reload of the app, or a delayed
+                    %% nonempty introduction folded in by `merge_started/2`
+                    %% moves the id from this state.
                     {failover, FoNode}
             end,
             NAppls = lists:keyreplace(Name, #appl.name, S#state.appls,
@@ -701,17 +714,25 @@ mark_sync_done() ->
 %% answers the AC.
 %%
 %% OTP `dist_ac.erl:409` -> `start_appl/3` -> `start_distributed/6` ->
-%% `find_start_node/5`.  Two inputs, in OTP's priority order:
+%% `find_start_node/5`.  The decision walk, in the order implemented here:
 %%
-%%   1. `remote_started` -- a peer has ALREADY told us (through the `sync_dacs`
-%%      introduction or a `dist_ac_app_started` broadcast) that it is running
-%%      this app.  OTP's `find_start_node/5` checks exactly this before the
-%%      positional walk (`dist_ac.erl:1069-1078`, the `{already_started, Node}`
-%%      results) and answers `ac_started` (`dist_ac.erl:843-851, 925`).  This is
-%%      what stops a node joining a RUNNING cluster from starting a second copy
-%%      -- the case the positional election alone cannot see, because a
-%%      late-joining node's own list order may put it first.
-%%   2. Otherwise the positional election over the reachable configured nodes.
+%%   1. `find_start_node_priority/3` walks the configured nodes in priority
+%%      order.  The first REACHABLE node wins, unless that node is already
+%%      known to run the app (`remote_started` entry and still in `known`),
+%%      in which case the walk answers `{already_started, Node}` (OTP's
+%%      `{already_started, Node}` results, `dist_ac.erl:1069-1078`).  This is
+%%      what stops a node joining a RUNNING cluster from starting a second
+%%      copy: a peer that announced through the `sync_dacs` introduction or a
+%%      `dist_ac_app_started` broadcast is caught inside the walk.
+%%   2. If this node wins the walk, `already_started_elsewhere/2` is consulted
+%%      before answering `start_it`: a live peer known to run the app turns the
+%%      reply into `{takeover, RNode}` -- the lookup, not the walk, is what
+%%      triggers the takeover (OTP: dist_ac.erl:831-837 & :814).
+%%   3. If a peer wins the walk (its configured position can sit above or below
+%%      this node's), the same lookup replaces the walk winner with the actual
+%%      holder in the `{started, Node}` reply.
+%%   4. No configured node is reachable: answer `not_started`, leaving it
+%%      loaded.
 %%
 %% The standby reply is `{started, Node}`, NOT `not_started`: OTP's standby path
 %% is `start_distributed` -> `ac_started(Type, Name, Node)` ->
