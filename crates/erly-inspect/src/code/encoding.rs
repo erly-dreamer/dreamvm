@@ -69,8 +69,9 @@ pub use crate::deps::erly_rpc::RpcEnvelope;
 /// Encode a `code:all_loaded()` envelope.
 ///
 /// Returns a list of `{Module, Loaded}` tuples for all currently loaded
-/// modules. `Loaded` is a `loaded_filename()`: an absolute path string,
-/// or the atom `preloaded` or `cover_compiled`.
+/// modules. `Loaded` is the module's recorded origin: a path string, the
+/// atom `preloaded` or `cover_compiled`, or another atom label accepted
+/// by `load_binary/3`.
 ///
 /// Reference: `lib/kernel/src/code.erl:794-797`.
 pub fn encode_all_loaded_call() -> RpcEnvelope {
@@ -85,9 +86,11 @@ pub fn encode_all_loaded_call() -> RpcEnvelope {
 /// Encode a `code:which(Module)` envelope.
 ///
 /// Returns the location of the object code for `Module`. OTP returns:
-/// - An absolute path string when the module is loaded from a file.
+/// - A path string when the module is loaded from a file (recorded
+///   verbatim from the loading call, so it need not be absolute).
 /// - The atom `preloaded` for preloaded modules.
 /// - The atom `cover_compiled` for Cover-compiled modules.
+/// - Any other atom label recorded by `load_binary/3`.
 /// - The atom `non_existing` when the module is not loaded and cannot be
 ///   found on the code path. The decoder surfaces this as `Ok(None)`.
 ///

@@ -693,9 +693,9 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// Call `code:all_loaded/0`.
     ///
     /// Returns a list of all loaded modules with the location of each
-    /// module's loaded object code: a file path, `preloaded`, or
-    /// `cover_compiled` (OTP's `loaded_filename()`), not the module's
-    /// source-tree location.
+    /// module's loaded object code: a file path, `preloaded`,
+    /// `cover_compiled`, or another atom label recorded by
+    /// `code:load_binary/3`, not the module's source-tree location.
     pub fn code_all_loaded(
         &mut self,
         timeout: Duration,

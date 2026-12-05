@@ -41,8 +41,10 @@ pub use crate::code::ModuleStatus;
 
 /// Build a request for `code:all_loaded/0`.
 ///
-/// Reply is a list of `{Module, Filename}` pairs where `Filename` is a
-/// charlist path, or one of the origin atoms `preloaded` / `cover_compiled`.
+/// Reply is a list of `{Module, Filename}` pairs where `Filename` is the
+/// module's recorded origin: a charlist path, one of the origin atoms
+/// `preloaded` / `cover_compiled`, or any other atom label accepted by
+/// `load_binary/3`.
 /// Reference: `lib/kernel/src/code.erl::all_loaded/0`.
 pub fn all_loaded(
     rpc: &mut Rpc,
@@ -83,15 +85,16 @@ pub fn module_status_all(
 
 /// Build a request for `code:which(Module)`.
 ///
-/// Returns the module's source location: `Some(ModuleSource)` when the module
-/// is loaded (its recorded origin: an absolute file path, `Preloaded`, or
-/// `CoverCompiled`), or -- for a module that is not loaded -- the first
-/// code-path hit for it. `None` when the code server replies `non_existing`
-/// (neither loaded nor found on the code path).
+/// Returns the module's source location: `Some(ModuleSource)` when the
+/// module is loaded (its recorded origin: a file path, a custom atom
+/// label, `Preloaded`, or `CoverCompiled`), or, for a module that is not
+/// loaded, the first code-path hit for it. `None` when the code server
+/// replies `non_existing` (neither loaded nor found on the code path).
 ///
 /// Note that a `Some` reply reflects the loaded origin without proving
 /// current code-path membership: `code:which/1` consults the code path only
-/// when the module is not loaded.
+/// when the module is not loaded. The recorded path is not guaranteed
+/// absolute: `load_binary/3` stores its `Filename` argument verbatim.
 ///
 /// Delegates its wire shape to the crate-local `crate::code` codec's
 /// `encode_which_call` / `parse_which_reply` (the same codec module as

@@ -183,15 +183,20 @@ fn all_loaded_integer_module_is_wrong_value_type() {
     );
 }
 
-/// Unknown atom in the `loaded` field is `WrongValueType`.
+/// A custom origin atom is preserved as `ModuleSource::Label`: pinned OTP
+/// 29.1.2 accepts `code:load_binary(Module, custom_origin, Beam)` and lists
+/// `{Module, custom_origin}` in `all_loaded/0`.
 #[test]
-fn all_loaded_unknown_atom_loaded_is_wrong_value_type() {
-    let entry = tuple2(atom_term("mymod"), atom_term("some_atom_that_isnt_a_path"));
+fn all_loaded_custom_origin_atom_is_preserved_as_label() {
+    let entry = tuple2(atom_term("mymod"), atom_term("custom_origin"));
     let term = proper_list(vec![entry]);
-    let result = parse_all_loaded_reply(term);
-    assert!(
-        matches!(result, Err(CodeError::WrongValueType { key: "loaded", .. })),
-        "{result:?}"
+    let result = parse_all_loaded_reply(term).unwrap();
+    assert_eq!(
+        result,
+        vec![ModuleEntry {
+            module: Atom::known("mymod"),
+            source: ModuleSource::Label(Atom::known("custom_origin")),
+        }]
     );
 }
 
@@ -239,13 +244,15 @@ fn which_empty_charlist_returns_some_empty_file() {
     assert_eq!(result, Some(ModuleSource::File("".to_owned())));
 }
 
-/// Unknown atom is `WrongValueType`.
+/// A custom origin atom is preserved as `ModuleSource::Label`: pinned OTP
+/// 29.1.2 answers `which/1` with the atom passed to
+/// `code:load_binary/3`.
 #[test]
-fn which_unknown_atom_is_wrong_value_type() {
-    let result = parse_which_reply(atom_term("some_alien_atom"));
-    assert!(
-        matches!(result, Err(CodeError::WrongValueType { key: "loaded", .. })),
-        "{result:?}"
+fn which_custom_origin_atom_is_preserved_as_label() {
+    let result = parse_which_reply(atom_term("custom_origin")).unwrap();
+    assert_eq!(
+        result,
+        Some(ModuleSource::Label(Atom::known("custom_origin")))
     );
 }
 
@@ -1287,15 +1294,18 @@ fn is_loaded_decodes_false_and_every_loaded_filename_shape() {
 }
 
 #[test]
-fn is_loaded_rejects_wrong_tuple_tag_and_malformed_source() {
+fn is_loaded_rejects_wrong_tuple_tag_and_preserves_custom_source() {
     assert!(matches!(
         parse_is_loaded_reply(tuple2(atom_term("module"), charlist("/otp/kernel.beam"))),
         Err(CodeError::UnexpectedReply { .. })
     ));
-    assert!(matches!(
-        parse_is_loaded_reply(tuple2(atom_term("file"), atom_term("unknown_source"))),
-        Err(CodeError::WrongValueType { .. })
-    ));
+    // A custom origin label travels verbatim inside the `{file, Loaded}`
+    // tuple on pinned OTP 29.1.2 (`is_loaded/1` after `load_binary/3`
+    // with an atom filename).
+    assert_eq!(
+        parse_is_loaded_reply(tuple2(atom_term("file"), atom_term("custom_origin"))).unwrap(),
+        Some(ModuleSource::Label(Atom::known("custom_origin")))
+    );
 }
 
 #[test]

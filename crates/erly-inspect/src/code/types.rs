@@ -44,11 +44,16 @@ use erly_symbols::Atom;
 ///
 /// OTP declares this as `loaded_filename() | non_existing` where
 /// `loaded_filename() = file:filename() | 'cover_compiled' | 'preloaded'`.
+/// `load_binary/3` accepts any atom as its `Filename` argument, though,
+/// and the code server stores and reports such a label verbatim, so a
+/// loaded module's origin can be an atom outside that documented family.
 ///
 /// Reference: `lib/kernel/src/code.erl:466-467`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModuleSource {
-    /// The module was loaded from this absolute file path.
+    /// The file path recorded for the module. Not guaranteed absolute:
+    /// `load_binary/3` records its `Filename` argument verbatim, so a
+    /// relative name can surface here.
     File(String),
     /// The module is preloaded (embedded in the VM boot image).
     /// OTP returns the atom `preloaded`.
@@ -56,6 +61,12 @@ pub enum ModuleSource {
     /// The module is Cover-compiled (see `m:cover`).
     /// OTP returns the atom `cover_compiled`.
     CoverCompiled,
+    /// The module was loaded under this atom label. `load_binary/3`
+    /// accepts any atom as its `Filename` argument, and the code server
+    /// reports such a label back verbatim from `which/1`, `is_loaded/1`,
+    /// and `all_loaded/0` even though it is outside the documented
+    /// `loaded_filename()` family. Observed on pinned OTP 29.1.2.
+    Label(Atom),
 }
 
 // ---------------------------------------------------------------------------
@@ -65,8 +76,9 @@ pub enum ModuleSource {
 /// One entry from the `code:all_loaded/0` list.
 ///
 /// OTP returns `[{Module, Loaded}]` where `Module` is an atom and `Loaded`
-/// is a `loaded_filename()` (`file:filename() | 'cover_compiled' |
-/// 'preloaded'`).
+/// is the module's recorded origin: a path string, one of the sentinel
+/// atoms `'cover_compiled'` / `'preloaded'`, or (via `load_binary/3`'s
+/// atom-accepting `Filename`) any other atom label.
 ///
 /// Reference: `lib/kernel/src/code.erl:794-797`.
 #[derive(Debug, Clone, PartialEq, Eq)]

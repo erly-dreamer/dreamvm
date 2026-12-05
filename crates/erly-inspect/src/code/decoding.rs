@@ -145,6 +145,8 @@ pub fn parse_all_loaded_reply(mut term: Term) -> Result<Vec<ModuleEntry>, CodeEr
 /// - `Ok(Some(ModuleSource::File(path)))` for a file path.
 /// - `Ok(Some(ModuleSource::Preloaded))` for the atom `preloaded`.
 /// - `Ok(Some(ModuleSource::CoverCompiled))` for the atom `cover_compiled`.
+/// - `Ok(Some(ModuleSource::Label(atom)))` for any other atom: a custom
+///   origin recorded by `code:load_binary/3`.
 /// - `Err(...)` on any other shape.
 ///
 /// Reference: `lib/kernel/src/code.erl:1779-1789`.
@@ -1299,28 +1301,25 @@ fn decode_module_status_atom(term: Term, call: &'static str) -> Result<ModuleSta
     }
 }
 
-/// Decode a `loaded_filename()` term: path string, `preloaded`, or
-/// `cover_compiled`. Returns a typed `CodeError` on any other shape.
+/// Decode a `loaded_filename()` term: path string, `preloaded`,
+/// `cover_compiled`, or any other atom label.
 ///
-/// Per the OTP source, the code-server module table stores the label the
-/// module was loaded under. The documented `loaded_filename()` type is a
-/// `file:filename()` charlist (a proper list of Unicode codepoint integers
-/// on this wire path) plus the two sentinel atoms `preloaded` and
-/// `cover_compiled`; the decoder accepts exactly that family. OTP's
-/// `load_binary/3` guard is wider than that type (any atom or any integer
-/// list passes, per `modp`/`int_list` and the `XXX Filename is also an
-/// atom()` note in `code.erl`), so a label stored outside the documented
-/// family surfaces here as a typed `WrongValueType` rather than being
-/// silently reinterpreted as path text.
+/// The documented `loaded_filename()` type is a `file:filename()` charlist
+/// (a proper list of Unicode codepoint integers on this wire path) plus the
+/// two sentinel atoms `preloaded` and `cover_compiled`. OTP's `load_binary/3`
+/// guard is wider than that type: any atom passes as the `Filename` argument
+/// (the `XXX Filename is also an atom()` note in `code.erl`), and the code
+/// server stores and reports such a label verbatim. Verified on pinned OTP
+/// 29.1.2: `code:load_binary(Module, custom_origin, Beam)` succeeds,
+/// `which/1` replies with the atom `custom_origin`, and `all_loaded/0`
+/// lists `{Module, custom_origin}`. The decoder therefore preserves such
+/// a label as [`ModuleSource::Label`] instead of rejecting the reply or
+/// reinterpreting it as path text.
 fn decode_loaded_filename(term: Term, call: &'static str) -> Result<ModuleSource, CodeError> {
     match &term {
         Term::Atom(a) if a.as_str() == "preloaded" => Ok(ModuleSource::Preloaded),
         Term::Atom(a) if a.as_str() == "cover_compiled" => Ok(ModuleSource::CoverCompiled),
-        Term::Atom(_) => Err(CodeError::WrongValueType {
-            key: "loaded",
-            call,
-            got: describe_term(&term),
-        }),
+        Term::Atom(a) => Ok(ModuleSource::Label(a.clone())),
         Term::List { .. } | Term::Nil => {
             let path = decode_charlist_path(term, call, "loaded")?;
             Ok(ModuleSource::File(path))
@@ -1547,11 +1546,13 @@ mod tests {
     }
 
     #[test]
-    fn which_unknown_atom_is_wrong_value_type() {
-        let result = parse_which_reply(atom_term("some_unknown_atom"));
-        assert!(
-            matches!(result, Err(CodeError::WrongValueType { key: "loaded", .. })),
-            "{result:?}"
+    fn which_custom_origin_atom_is_preserved() {
+        // `load_binary/3` accepts any atom as its Filename argument and the
+        // code server reports that label verbatim (pinned OTP 29.1.2).
+        let result = parse_which_reply(atom_term("custom_origin")).unwrap();
+        assert_eq!(
+            result,
+            Some(ModuleSource::Label(Atom::known("custom_origin")))
         );
     }
 

@@ -234,16 +234,19 @@ fn all_loaded_non_list_reply_is_codec_error() {
     );
 }
 
-/// `which` with an unknown atom reply surfaces as `Codec`.
+/// `which` with a custom origin atom reply preserves the label: pinned OTP
+/// 29.1.2 accepts `code:load_binary(Module, custom_origin, Beam)` and
+/// answers `which/1` with `custom_origin`.
 #[test]
-fn which_unknown_atom_reply_is_codec_error() {
+fn which_custom_origin_atom_reply_preserves_label() {
     let m = atom("kernel");
-    let reply = atom_term("alien_atom_not_recognized_here");
+    let reply = atom_term("custom_origin");
     let mut live = build_live(vec![reply]);
-    let err = live.which(&m).unwrap_err();
-    assert!(
-        matches!(err, CodeClientError::Codec(_)),
-        "expected Codec error, got {err:?}"
+    let result = live.which(&m).expect("which custom origin");
+    assert_eq!(
+        result,
+        Some(ModuleSource::Label(Atom::known("custom_origin"))),
+        "a custom origin label must surface as ModuleSource::Label"
     );
 }
 
