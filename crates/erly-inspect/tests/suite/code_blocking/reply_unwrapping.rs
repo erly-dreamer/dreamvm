@@ -14,6 +14,7 @@ use erly_inspect::code::blocking::{
     EnsureModulesLoadedOutcome, LoadErrorReason, LoadOutcome, ModuleSource, ModuleStatus,
     PathCache, PathNameOrDir, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
 };
+use erly_inspect::code::{CodeError, TermDescription};
 
 fn build_live(replies: Vec<Term>) -> CodeClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -199,10 +200,12 @@ fn soft_purge_true_reply_returns_purged() {
 /// `Ok(SoftPurgeResult::BlockedByProcess)`, NOT an error.
 ///
 /// OTP returns `false` from `soft_purge/1` to signal that the purge was
-/// declined because at least one process is still executing the old version.
-/// This is a valid, meaningful outcome: callers must be able to detect and
-/// handle it. Coercing it to an error would force callers to treat a
-/// recoverable situation as a hard failure.
+/// declined because at least one process still lingers in the old version
+/// (holds a direct reference to it, which is broader than still executing
+/// it; see `lib/kernel/src/code.erl:724-736`). This is a valid, meaningful
+/// outcome: callers must be able to detect and handle it. Coercing it to
+/// an error would force callers to treat a recoverable situation as a
+/// hard failure.
 #[test]
 fn soft_purge_false_wire_reply_returns_blocked_by_process_not_error() {
     let m = atom("busy_module");
@@ -250,7 +253,8 @@ fn which_custom_origin_atom_reply_preserves_label() {
     );
 }
 
-/// `module_status` with an unknown atom reply surfaces as `Codec`.
+/// `module_status` with an unknown atom reply surfaces as
+/// `Codec(UnknownAtomValue)` carrying the rejected atom and call label.
 #[test]
 fn module_status_unknown_atom_reply_is_codec_error() {
     let m = atom("kernel");
@@ -258,13 +262,20 @@ fn module_status_unknown_atom_reply_is_codec_error() {
     let mut live = build_live(vec![reply]);
     let err = live.module_status(&m).unwrap_err();
     assert!(
-        matches!(err, CodeClientError::Codec(_)),
-        "expected Codec error, got {err:?}"
+        matches!(
+            &err,
+            CodeClientError::Codec(CodeError::UnknownAtomValue {
+                what: "module_status",
+                value,
+                call: "code:module_status",
+            }) if value.as_str() == "totally_unknown_status"
+        ),
+        "expected Codec(UnknownAtomValue), got {err:?}"
     );
 }
 
 // ---------------------------------------------------------------------------
-// Live-only failure paths
+// Mocked-client failure paths
 // ---------------------------------------------------------------------------
 
 /// Adapter `send` failure surfaces as `Adapter`.
@@ -823,12 +834,28 @@ fn advanced_methods_preserve_domain_misses_codec_errors_and_badrpc() {
         )])
     );
     assert_eq!(live.module_md5(&[]).unwrap(), None);
-    assert!(matches!(
-        live.modified_modules(),
-        Err(CodeClientError::Codec(_))
-    ));
-    assert!(matches!(
-        live.get_chunk(&[], "Atom"),
-        Err(CodeClientError::BadRpc { .. })
-    ));
+    // The codec miss carries its call label and the offending term shape.
+    let modified_modules = live.modified_modules();
+    assert!(
+        matches!(
+            &modified_modules,
+            Err(CodeClientError::Codec(CodeError::UnexpectedReply {
+                call: "code:modified_modules",
+                got: TermDescription::Atom(atom),
+            })) if atom.as_str() == "wrong"
+        ),
+        "expected Codec(UnexpectedReply) for code:modified_modules, got {modified_modules:?}"
+    );
+    // The badrpc lift carries its call label and the preserved reason term.
+    let chunk = live.get_chunk(&[], "Atom");
+    assert!(
+        matches!(
+            &chunk,
+            Err(CodeClientError::BadRpc {
+                call: "code:get_chunk",
+                reason,
+            }) if **reason == atom_term("badarg")
+        ),
+        "expected BadRpc for code:get_chunk preserving badarg, got {chunk:?}"
+    );
 }

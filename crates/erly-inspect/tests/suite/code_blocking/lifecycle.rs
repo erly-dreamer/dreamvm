@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use dreamvm_test_support::otp_harness::mock::{
-    MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
+    MockAdapter, MockError, atom, atom_term, mock_peer_info, mock_rpc, proper_list,
 };
 use erly_dist::DistMessage;
 use erly_etf::Term;
 use erly_inspect::code::blocking::{CodeClient, CodeClientError};
+use erly_inspect::code::{ModuleEntry, ModuleSource};
 
 fn make_module() -> erly_symbols::Atom {
     atom("kernel")
@@ -147,7 +148,15 @@ fn codec_error_connection_remains_usable() {
     );
 
     let second = live.all_loaded();
-    assert!(second.is_ok(), "second call should succeed, got {second:?}");
+    let modules = second.expect("second call should succeed");
+    assert_eq!(
+        modules,
+        vec![ModuleEntry {
+            module: atom("kernel"),
+            source: ModuleSource::Preloaded,
+        }],
+        "the recovered call must decode the scripted reply exactly"
+    );
 
     let messages = sent.lock().unwrap();
     assert_eq!(
@@ -158,46 +167,45 @@ fn codec_error_connection_remains_usable() {
     );
 }
 
-/// `MockAdapter::failing()` surfaces as `CodeClientError::Adapter`.
+/// `MockAdapter::failing()` surfaces as `CodeClientError::Adapter`, with the
+/// adapter's own error preserved as the source.
 #[test]
 fn send_failure_surfaces_as_adapter_variant() {
     let (adapter, _) = MockAdapter::failing();
     let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let err = live.all_loaded().unwrap_err();
-    assert!(
-        matches!(err, CodeClientError::Adapter(_)),
-        "expected Adapter error, got {err:?}"
-    );
+    let CodeClientError::Adapter(source) = &err else {
+        panic!("expected Adapter error, got {err:?}");
+    };
+    let mock = source
+        .downcast_ref::<MockError>()
+        .expect("adapter source must be the mock's error");
+    assert_eq!(mock.0, "send failure", "source must carry the mock failure");
 }
 
-/// `peer()` returns the peer info that was passed at construction.
+/// `peer()` returns the peer info that was passed at construction, name and
+/// creation both.
 #[test]
 fn peer_returns_constructed_peer_info() {
     let (live, _) = build_live_with_replies(vec![]);
-    let peer = live.peer();
-    assert_eq!(peer.name.as_str(), "target@127.0.0.1");
+    assert_eq!(live.peer(), &mock_peer_info());
 }
 
-/// `Status::Unknown` -> `CodeClientError::NodeDown` routing path.
+/// `Status::Unknown` -> `CodeClientError::NodeDown` routing path, labelled
+/// with the call that was in flight.
 #[test]
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
     let mut live = CodeClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     let result = live.all_loaded();
     assert!(
-        matches!(result, Err(CodeClientError::NodeDown { .. })),
-        "expected NodeDown after channel closure, got {result:?}"
-    );
-}
-
-/// Unknown `module_status` atom surfaces as `Codec(UnknownAtomValue)`.
-#[test]
-fn unknown_module_status_atom_surfaces_as_codec_error() {
-    let m = make_module();
-    let (mut live, _) = build_live_with_replies(vec![atom_term("totally_unknown_status")]);
-    let err = live.module_status(&m).unwrap_err();
-    assert!(
-        matches!(err, CodeClientError::Codec(_)),
-        "expected Codec error for unknown atom, got {err:?}"
+        matches!(
+            result,
+            Err(CodeClientError::NodeDown {
+                call: "code:all_loaded",
+                ..
+            })
+        ),
+        "expected NodeDown for code:all_loaded after channel closure, got {result:?}"
     );
 }
