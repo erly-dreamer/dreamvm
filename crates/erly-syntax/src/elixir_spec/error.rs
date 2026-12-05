@@ -32,8 +32,9 @@ pub enum ElixirSpecError {
         /// Zero-based position of the failing clause, when the failure
         /// is tied to one.
         clause: Option<usize>,
-        /// Underlying parse error.
-        source: crate::erl_ast::ParseError,
+        /// Underlying parse error. Boxed so the error stays small
+        /// enough to return by value.
+        source: Box<crate::erl_ast::ParseError>,
     },
 
     /// A decoded Dbgi term did not have the shape the adapter requires,
@@ -66,7 +67,7 @@ impl fmt::Display for ElixirSpecError {
                 if let Some(position) = clause {
                     write!(f, " clause {position}")?;
                 }
-                write!(f, " parse failed: {source}")
+                write!(f, " parse failed: {}", **source)
             }
             ElixirSpecError::UnexpectedShape { reason, .. } => {
                 write!(f, "unexpected shape ({reason})")

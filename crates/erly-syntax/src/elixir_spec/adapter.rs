@@ -162,7 +162,7 @@ fn parse_type_def(
         kind: visibility_kind_str(td.visibility),
         declaration: format!("{}/{}", td.name, td.arity),
         clause: None,
-        source: e,
+        source: Box::new(e),
     })?;
 
     // The decoder preserves the declaration-order var list from the
@@ -292,7 +292,7 @@ fn parse_ft_list(
             kind,
             declaration: format!("{name}/{arity}"),
             clause: Some(position),
-            source: e,
+            source: Box::new(e),
         })?;
         clauses.push(ft);
     }
@@ -1142,7 +1142,7 @@ mod tests {
                     assert_eq!(declaration, expected_key);
                     assert_eq!(clause, expected_clause);
                     assert!(
-                        matches!(source, ParseError::ExpectedTuple { .. }),
+                        matches!(*source, ParseError::ExpectedTuple { .. }),
                         "the typed parse error must stay attached as the source"
                     );
                     assert!(
