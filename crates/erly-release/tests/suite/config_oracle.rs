@@ -45,7 +45,7 @@
 //!
 //! See ADR 0008 for the oracle discipline.
 
-use erly_etf::{Term, decode_with_prefix};
+use erly_etf::{Term, decode_string, decode_with_prefix};
 use erly_release::config::{VmFlag, parse_vm_args};
 
 const ORACLE_TOML: &str = include_str!("../fixtures/vm_args_oracle.toml");
@@ -163,41 +163,21 @@ fn otp_flag_tuple(entry: &Entry, mut term: Term) -> OtpFlag {
 
 /// Decode an Erlang charlist `Term` (list of code-point integers, or a
 /// `STRING_EXT`-decoded list of small integers) into a Rust `String`.
-fn charlist_to_string(entry: &Entry, mut term: Term) -> String {
-    let elements = match &mut term {
-        Term::Nil => return String::new(),
-        Term::List { elements, tail } => {
-            assert!(
-                matches!(tail.as_ref(), Term::Nil),
-                "{}: charlist must be a proper list",
-                entry.description
-            );
-            std::mem::take(elements)
-        }
-        other => panic!(
-            "{}: init arg element must be a charlist, got {other:?}",
+///
+/// `init:get_arguments/0` reports charlists, so a binary is rejected here
+/// before the shared strict decoder (which also accepts binaries) runs.
+fn charlist_to_string(entry: &Entry, term: Term) -> String {
+    assert!(
+        !matches!(term, Term::Binary(_)),
+        "{}: init arg element must be a charlist, got {term:?}",
+        entry.description
+    );
+    decode_string(&term).unwrap_or_else(|got| {
+        panic!(
+            "{}: init arg element must be a proper charlist of code points, got {got:?}",
             entry.description
-        ),
-    };
-    elements
-        .into_iter()
-        .map(|e| {
-            let code = match e {
-                Term::SmallInteger(n) => u32::from(n),
-                Term::Integer(n) if n >= 0 => n as u32,
-                other => panic!(
-                    "{}: charlist element must be a non-neg integer, got {other:?}",
-                    entry.description
-                ),
-            };
-            char::from_u32(code).unwrap_or_else(|| {
-                panic!(
-                    "{}: charlist code point {code} is not a valid char",
-                    entry.description
-                )
-            })
-        })
-        .collect()
+        )
+    })
 }
 
 /// True for flags OTP's `init` never reports: `+`-prefixed emulator

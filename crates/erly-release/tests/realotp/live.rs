@@ -20,9 +20,12 @@
 //! cache has not been primed yet, or the tool is present but cannot run to a
 //! usable result (e.g. Hex not installed so `mix deps.tree` cannot resolve a
 //! hex dependency, or fixture deps not fetched). They do not perform networked
-//! resolution themselves. A `ProbeError::Parse` -- the tool ran and emitted
-//! output our parser could not handle -- is the one failure that is a real
-//! regression and panics; every other failure is an environment gap and skips.
+//! resolution themselves. Once the tool and fixture cache checks pass, two
+//! outcomes are real regressions and panic: `ProbeError::Parse` (the tool ran
+//! and emitted output our parser could not handle) and
+//! `ProbeError::NotARebar3Project` (rebar3 found no project in a committed
+//! rebar3 fixture). Spawn failures and non-zero exits are environment gaps
+//! and skip.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,7 +54,9 @@ const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Returns true if `name` is available on PATH.  Used to self-skip live tests
 /// when the required build tool has not been installed (e.g. `mise install` not
-/// yet run in a fresh checkout).
+/// yet run in a fresh checkout). It checks presence only: the `--version`
+/// output is discarded, so the tool version is whatever `mise` (or `PATH`)
+/// selects, not a pin this suite verifies.
 ///
 /// The child runs through the bounded subprocess owner, so a hung tool
 /// (and any process it starts) is killed with its process group at the
@@ -129,17 +134,21 @@ fn fixture_cache_ready(root: &std::path::Path, relative: &str, hint: &str) -> bo
 /// Decide whether a tree-command failure is a real regression or an
 /// environment gap.
 ///
-/// `ProbeError::Parse` is the only variant that indicts our own code: the tool
-/// ran and produced output our parser could not handle. That panics. Every
-/// other variant -- `Spawn` (not on PATH), `NonZeroExit` (e.g. Hex not
-/// installed so the hex SCM is unresolvable, or deps not fetched),
-/// `NotARebar3Project` -- means the tool could not run to a usable result in
-/// this environment, so the live smoke test skips rather than fails.
+/// Callers have already checked that the tool is present and the fixture
+/// cache is primed. Two variants then indict our own code or fixture and
+/// panic: `Parse` (the tool produced output our parser could not handle)
+/// and `NotARebar3Project` (rebar3 exited 0 with no project line for a
+/// committed rebar3 fixture). `Spawn` and `NonZeroExit` (e.g. Hex not
+/// installed so the hex SCM is unresolvable) mean the tool could not run
+/// to a usable result in this environment, so the live smoke test skips.
 ///
-/// Returns `()` so call sites can `return skip_unless_parse_regression(...)`.
-fn skip_unless_parse_regression(test: &str, err: ProbeError) {
-    if let ProbeError::Parse { .. } = err {
-        panic!("{test}: parser regression on live tool output: {err}");
+/// Returns `()` so call sites can `return skip_unless_regression(...)`.
+fn skip_unless_regression(test: &str, err: ProbeError) {
+    if matches!(
+        err,
+        ProbeError::Parse { .. } | ProbeError::NotARebar3Project { .. }
+    ) {
+        panic!("{test}: regression on live tool output: {err}");
     }
     eprintln!(
         "{test}: build tool could not produce a usable result ({err}) -- skipping \
@@ -168,7 +177,7 @@ fn live_mix() {
     }
     let tree = match mix_deps_tree(&root) {
         Ok(t) => t,
-        Err(e) => return skip_unless_parse_regression("live_mix", e),
+        Err(e) => return skip_unless_regression("live_mix", e),
     };
 
     assert_eq!(tree.roots[0].name, "mix_demo");
@@ -213,7 +222,7 @@ fn live_rebar3() {
     }
     let tree = match rebar3_tree(&root) {
         Ok(t) => t,
-        Err(e) => return skip_unless_parse_regression("live_rebar3", e),
+        Err(e) => return skip_unless_regression("live_rebar3", e),
     };
 
     assert_eq!(tree.roots[0].name, "probe_demo");
@@ -252,7 +261,7 @@ fn live_gleam_tree() {
     }
     let tree = match gleam_deps_tree(&root) {
         Ok(t) => t,
-        Err(e) => return skip_unless_parse_regression("live_gleam_tree", e),
+        Err(e) => return skip_unless_regression("live_gleam_tree", e),
     };
 
     assert_eq!(tree.roots[0].name, "probe_demo");
@@ -281,7 +290,7 @@ fn live_gleam_list() {
     }
     let deps = match gleam_deps_list(&root) {
         Ok(d) => d,
-        Err(e) => return skip_unless_parse_regression("live_gleam_list", e),
+        Err(e) => return skip_unless_regression("live_gleam_list", e),
     };
 
     let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();

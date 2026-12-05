@@ -1,17 +1,16 @@
-//! Real-fixture tests for erly-config.
+//! Real-fixture tests for the `config` module.
 //!
-//! Loads committed sys.config / vm.args fixtures from
-//! `crates/erly-config/tests/fixtures/` and asserts per-fixture
-//! parsed shape.
+//! Loads committed sys.config / vm.args fixtures from `tests/fixtures/`
+//! and asserts per-fixture parsed shape. These tests do not run OTP.
 //!
 //! Per ADR 0010 (view-crate inheritance), sys.config inherits its
 //! oracle from `erly_etf::consult`: the parse-Term path is already
 //! oracle-validated upstream, and this crate's structural validator
 //! is exercised by the assertions below plus the per-error unit
-//! tests in `src/sys_config.rs`. vm.args is structurally novel; the
-//! ADR 0008 oracle for it (driving `erl -args_file` and capturing
-//! `init:get_arguments/0`) is deferred per the scope doc with an
-//! engineering reason.
+//! tests in `src/config/sys_config.rs`. vm.args has its own ADR 0008
+//! oracle in `config_oracle.rs`: a committed capture of OTP's
+//! `init:get_arguments/0` after `erl -args_file`, compared on the
+//! init-visible `-` flags with their arguments in order.
 
 use erly_release::config::{SysConfigEntry, parse_sys_config, parse_vm_args};
 use erly_symbols::Atom;
@@ -49,23 +48,26 @@ fn sys_typical_three_apps_visible() {
 #[test]
 fn sys_with_include_surfaces_include_entry() {
     let cfg = parse_sys_config(&fixture_bytes("sys-with-include.config")).expect("parses");
-    assert_eq!(cfg.entries.len(), 3);
-    let includes: Vec<&str> = cfg.includes().collect();
-    assert_eq!(includes, vec!["extras.config"]);
-    // App entries are still present.
-    let app_count = cfg
+    // The include keeps its source position between the two app entries.
+    let shape: Vec<&str> = cfg
         .entries
         .iter()
-        .filter(|e| matches!(e, SysConfigEntry::App { .. }))
-        .count();
-    assert_eq!(app_count, 2);
+        .map(|e| match e {
+            SysConfigEntry::App { name, .. } => name.as_str(),
+            SysConfigEntry::Include { path } => path.as_str(),
+        })
+        .collect();
+    assert_eq!(shape, ["kernel", "extras.config", "myapp"]);
+    assert!(matches!(&cfg.entries[1], SysConfigEntry::Include { .. }));
+    let includes: Vec<&str> = cfg.includes().collect();
+    assert_eq!(includes, vec!["extras.config"]);
 }
 
 #[test]
 fn vmargs_typical_carries_expected_flags() {
     let v = parse_vm_args(&fixture_bytes("vmargs-typical.args")).expect("parses");
-    // 9 flags after comments / blanks elided: -name, -setcookie, +K,
-    // +P, +W, two -pa, -noshell. Plus blank lines, no flag.
+    // 8 flags after comments / blanks elided: -name, -setcookie, +K,
+    // +P, +W, two -pa, -noshell.
     assert_eq!(
         v.flags.len(),
         8,

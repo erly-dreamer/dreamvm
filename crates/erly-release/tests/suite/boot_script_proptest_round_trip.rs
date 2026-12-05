@@ -4,14 +4,21 @@
 //! proptest-generated `BootScript` values.
 //!
 //! Generators are bounded to keep the search space tractable:
-//! - Atom names: lowercase alphanumeric, length 1..=12.
-//! - MFA arg depth: <= 3 (no recursive term generation).
-//! - Collections: 0..=4 entries.
+//! - Atom names: a lowercase letter then up to 11 of `[a-z0-9_]`.
+//! - Terms (`progress` payloads and MFA arguments): an atom, an integer
+//!   `0..=255`, `[]`, or a proper list or tuple of up to 3 such leaves.
+//!   Binaries, floats, maps, negative or large integers, improper lists,
+//!   and deeper nesting are not generated.
+//! - Strings (name, vsn, paths): 1..=30 of `[a-zA-Z0-9$._/-]`.
+//! - Atom lists: 0..=4; path lists and MFA argument lists: 0..=3;
+//!   instruction lists: 0..=8.
 //!
 //! Per ADR 0010 (view-crate oracle-inheritance criterion): no separate
-//! oracle is required. The real-fixture round-trip in `realfixture.rs`
-//! covers byte-level wire-shape fidelity; the proptest here covers the
-//! `BootScript`-level projection invariant across arbitrary inputs.
+//! oracle is required. The real-fixture tests in
+//! `boot_script_realfixture.rs` check that the committed OTP `.boot` files
+//! reparse to the same `BootScript` after encoding (a typed round trip,
+//! not byte equality); the proptest here covers the same projection
+//! invariant across the generated domain above.
 
 use erly_etf::Term;
 use erly_release::boot_script::{ApplyMfa, BootScript, Instruction, encode_bytes, parse_bytes};

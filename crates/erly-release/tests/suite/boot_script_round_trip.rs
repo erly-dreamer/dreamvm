@@ -146,10 +146,13 @@ fn apply_multi_arg_round_trip() {
 
 #[test]
 fn utf8_name_vsn_round_trip() {
+    // Latin-1 and beyond-Latin-1 code points in the charlist strings.
     let s = BootScript {
-        name: "Erlang/OTP".to_string(),
-        vsn: "27.0.1".to_string(),
-        instructions: vec![],
+        name: "Erlang/OTP \u{e9}\u{4e16}".to_string(),
+        vsn: "27.0.1-\u{fc}".to_string(),
+        instructions: vec![Instruction::Path(vec![
+            "/opt/\u{e5}pp/\u{1f600}/ebin".to_string(),
+        ])],
     };
     round_trip(&s);
 }

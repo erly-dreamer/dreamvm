@@ -1,8 +1,10 @@
 // probe() tests for erly_release::boot_script.
 //
-// ADR 0018: boot_script::probe must return true for .boot bytes and
-// false for all other ETF-family formats. This is the load-bearing
-// mutual-exclusion test.
+// ADR 0018: boot_script::probe is a prefix discriminator. It must return
+// true for the committed .boot fixtures and false for the other
+// ETF-family fixtures and hand-built prefixes checked here. It is not an
+// exhaustive exclusion: any `{script, _, _}` prefix probes true (see the
+// probe rustdoc for the known overlap).
 //
 // ETF tag constants used in discriminators (erts/emulator/beam/external.h):
 //   VERSION_MAGIC       = 131 (0x83)
@@ -211,8 +213,17 @@ fn probe_false_for_wrong_version_byte() {
 
 #[test]
 fn probe_false_for_3tuple_wrong_atom_name() {
-    // 3-tuple with atom tag but name is "sript" (not "script", 5 bytes).
+    // 3-tuple with atom tag but name is "sript" (not "script", 5 bytes):
+    // rejected by the length check.
     let bytes = [0x83u8, 104, 3, 119, 5, b's', b'r', b'i', b'p', b't'];
+    assert!(!probe(&bytes));
+}
+
+#[test]
+fn probe_false_for_3tuple_same_length_wrong_atom_name() {
+    // "scrapt" has the same 6-byte length as "script", so only the name
+    // comparison rejects it.
+    let bytes = [0x83u8, 104, 3, 119, 6, b's', b'c', b'r', b'a', b'p', b't'];
     assert!(!probe(&bytes));
 }
 

@@ -132,15 +132,12 @@ fn no_dot_erlang_boot_round_trip_stable() {
 
 #[test]
 fn all_fixtures_same_name_vsn() {
-    for fixture_name in &["start.boot", "no_dot_erlang.boot"] {
-        let bytes = fixture(fixture_name);
-        let script =
-            parse_bytes(&bytes).unwrap_or_else(|e| panic!("{fixture_name}: parse failed: {e:?}"));
-        assert_eq!(
-            script.name, "Erlang/OTP",
-            "{fixture_name}: expected name 'Erlang/OTP'"
-        );
-    }
+    let start = parse_bytes(&fixture("start.boot")).expect("start.boot must parse");
+    let no_dot =
+        parse_bytes(&fixture("no_dot_erlang.boot")).expect("no_dot_erlang.boot must parse");
+    assert_eq!(start.name, "Erlang/OTP");
+    assert_eq!(no_dot.name, start.name);
+    assert_eq!(no_dot.vsn, start.vsn);
 }
 
 // ---------------------------------------------------------------------------
@@ -171,15 +168,29 @@ fn all_fixtures_have_non_empty_preloaded() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn start_boot_apply_instructions_have_atoms() {
+fn start_boot_apply_instructions_name_known_mfas() {
     let bytes = fixture("start.boot");
     let script = parse_bytes(&bytes).expect("start.boot must parse");
 
-    for inst in &script.instructions {
-        if let Instruction::Apply(mfa) = inst {
-            // All module and function fields must be non-empty atoms.
-            assert!(!mfa.module.as_str().is_empty());
-            assert!(!mfa.function.as_str().is_empty());
-        }
-    }
+    let mfas: Vec<(&str, &str, usize)> = script
+        .instructions
+        .iter()
+        .filter_map(|inst| match inst {
+            Instruction::Apply(mfa) => {
+                Some((mfa.module.as_str(), mfa.function.as_str(), mfa.args.len()))
+            }
+            _ => None,
+        })
+        .collect();
+    // start.boot loads stdlib, boots kernel and stdlib, then runs the
+    // `.erlang` file via `c:erlangrc/0`; no_dot_erlang.boot omits the last.
+    assert_eq!(
+        mfas,
+        [
+            ("application", "load", 1),
+            ("application", "start_boot", 2),
+            ("application", "start_boot", 2),
+            ("c", "erlangrc", 0),
+        ]
+    );
 }
