@@ -5,13 +5,15 @@
 //      bytes the C probe fed to the real ei_print_term).
 //   2. Run erly_etf::ei::ei_print::print_term on that Term.
 //   3. Assert the text equals `result` STRING-FOR-STRING (or, when
-//      `result` is "ERR", assert the term is one ei_print_term rejects
-//      -- not currently exercised; the corpus is all printable shapes).
+//      `result` is "ERR", record a loud failure and continue: the port
+//      has no rejection path, and the corpus is all printable shapes).
 //
 // String-for-string (not structural) is the right discipline here: the
 // deliverable is the exact text `erl_call` prints, and `ei_print_term`
-// is the authority for that text. The oracle pins the identity
-// `print_term(t) == ei_print_term(encode_term(t))`.
+// is the authority for that text. Each row compares the port's
+// rendering of the term decoded from the captured wire bytes against
+// the text `ei_print_term` produced for those same bytes, recorded in
+// the fixture; no encoder participates.
 //
 // The oracle was generated against the real OTP `libei` by the retired
 // xtask selector `gen-ei-print-oracle`; its header says how to refresh it. See
@@ -39,6 +41,10 @@ fn parse_oracle(text: &str) -> Vec<OracleEntry> {
 }
 
 fn hex_to_bytes(hex: &str) -> Vec<u8> {
+    assert!(
+        hex.len() % 2 == 0,
+        "oracle etf_hex must be whole hex digit pairs, got {hex:?}"
+    );
     (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("oracle etf_hex is valid hex"))
@@ -49,11 +55,23 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
 fn differential_oracle() {
     let text = include_str!("../fixtures/ei_print_oracle.toml");
     let entries = parse_oracle(text);
-    assert!(
-        entries.len() >= 50,
+    // The pinned count is a corpus size check. Row descriptions must be
+    // unique so a swapped row cannot hide behind the size, and every
+    // present row is still compared against its recorded text below.
+    assert_eq!(
+        entries.len(),
+        66,
         "expected the full curated oracle corpus, found {} entries",
         entries.len()
     );
+    let mut seen = std::collections::HashSet::new();
+    for entry in &entries {
+        assert!(
+            seen.insert(entry.description.as_str()),
+            "oracle row descriptions must be unique, found duplicate {:?}",
+            entry.description
+        );
+    }
 
     let mut failures: Vec<String> = Vec::new();
 
