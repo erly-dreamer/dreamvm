@@ -1223,7 +1223,14 @@ pub fn compiled_runtime_bundle(
 /// without inspecting the remaining arguments or resolving `provider`.
 #[cfg(feature = "beam-std")]
 pub(crate) fn dispatch_program(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
-    let mut raw_args = std::env::args_os();
+    dispatch_program_args(std::env::args_os(), provider)
+}
+
+#[cfg(feature = "beam-std")]
+fn dispatch_program_args(
+    mut raw_args: impl Iterator<Item = std::ffi::OsString>,
+    provider: &mut RuntimeBundleProvider,
+) -> Option<ExitCode> {
     let argv0 = raw_args.next()?;
     let program = argv0_basename(&argv0)?;
 
@@ -3670,6 +3677,24 @@ mod unit_tests {
     #[test]
     fn parse_mfa_bad_arity() {
         assert!(parse_mfa("factorial:fact/xyz").is_err());
+    }
+
+    /// Launcher help through an `argv[0]` basename is answered without
+    /// building the lazy default runtime bundle.
+    #[test]
+    fn compat_basename_help_leaves_the_lazy_bundle_unbuilt() {
+        let mut provider = RuntimeBundleProvider::LazyDefault(None);
+        let args = ["/usr/local/bin/iex", "--help"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        assert!(dispatch_program_args(args, &mut provider).is_some());
+        assert!(matches!(provider, RuntimeBundleProvider::LazyDefault(None)));
+
+        let not_a_launcher = ["/usr/local/bin/myapp", "--help"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        assert!(dispatch_program_args(not_a_launcher, &mut provider).is_none());
+        assert!(matches!(provider, RuntimeBundleProvider::LazyDefault(None)));
     }
 
     #[test]

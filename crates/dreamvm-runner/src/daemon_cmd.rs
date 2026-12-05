@@ -514,7 +514,6 @@ pub(crate) fn prepare_erl_tool_daemon_args(
     tool: &'static str,
     mut args: DaemonArgs,
 ) -> Result<(DaemonArgs, DaemonLaunchState), std::process::ExitCode> {
-    mark_quiet_launcher();
     let elixir_cli_startup =
         args.vm_args.is_none() && elixir_cli_startup_eligible(tool, &args.erl_flags);
     let erl_flags = prepare_erlexec_args(tool, args.erl_flags)?;
@@ -531,6 +530,7 @@ pub(crate) fn prepare_erl_tool_daemon_args(
         elixir_cli_startup,
         ..DaemonLaunchState::default()
     };
+    mark_quiet_launcher();
     Ok((args, launch_state))
 }
 
@@ -757,6 +757,9 @@ fn run_inner(
         } else {
             dreamvm_host_runtime::logging::Format::Text
         };
+        // A quiet launch replaces the configured level with `warn`, so routed
+        // notes stay out of the terminal; `DREAMVM_LOG` and `RUST_LOG` still
+        // override this fallback.
         let default_directive = if notes_quiet() {
             "warn"
         } else {
@@ -859,6 +862,51 @@ fn install_fatal_panic_hook(crashdump: &dreamvm_host_runtime::config::CrashdumpC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REFUSED_PREPARATION_CHILD_ENV: &str = "DREAMVM_RUNNER_TEST_REFUSED_PREPARATION";
+
+    /// A launch whose `-args_file` cannot be read is refused without marking
+    /// the process quiet. It runs in a fresh process: quiet mode is global.
+    #[test]
+    fn refused_launcher_preparation_leaves_quiet_mode_clear() {
+        if let Some(missing) = std::env::var_os(REFUSED_PREPARATION_CHILD_ENV) {
+            let args = DaemonArgs::default_for_launcher(vec![
+                "-args_file".to_owned(),
+                missing.into_string().unwrap(),
+            ]);
+            assert!(prepare_erl_tool_daemon_args("erl", args).is_err());
+            assert!(
+                !notes_quiet(),
+                "a refused launch must not mark the process quiet"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon_cmd::tests::refused_launcher_preparation_leaves_quiet_mode_clear",
+                "--nocapture",
+            ])
+            .env(
+                REFUSED_PREPARATION_CHILD_ENV,
+                dir.path().join("missing.args"),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: status={:?}\nstdout={}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the child must run the refused-preparation case"
+        );
+    }
 
     const CRASHDUMP_HOOK_CHILD_CASE_ENV: &str = "DREAMVM_RUNNER_TEST_CRASHDUMP_HOOK_CASE";
     const CRASHDUMP_HOOK_CHILD_TOML_ENV: &str = "DREAMVM_RUNNER_TEST_CRASHDUMP_HOOK_TOML";
