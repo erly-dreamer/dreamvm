@@ -31,6 +31,11 @@ fn launcher(otp: &Path, dream: bool) -> Command {
     };
     command.args(["+S", "1"]);
     command.env_remove("DREAMVM_OTP_ROOT");
+    // Every fixture here pins an exact boot argument set, so ambient emulator
+    // flag sources must not reach the child through this shared launcher.
+    command.env_remove("ERL_FLAGS");
+    command.env_remove("ERL_AFLAGS");
+    command.env_remove("ERL_ZFLAGS");
     command
 }
 
@@ -262,7 +267,7 @@ fn failed_auth_initialization_retires_original_cookie_owner() {
         std::fs::write(&cookie_file, "original_cookie\n").unwrap();
         std::fs::set_permissions(&cookie_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let expression = format!(
-            "original_cookie=erlang:get_cookie(),ok=file:write_file({:?},<<>>),ok=supervisor:terminate_child(net_sup,auth),R=supervisor:restart_child(net_sup,auth),Rejected=case R of {{error,_}}->true; _->false end,erlang:display({{auth_init_failure,Rejected,auth:get_cookie(),erlang:get_cookie()}}),halt().",
+            "original_cookie=erlang:get_cookie(),A0=whereis(auth),ok=file:write_file({:?},<<>>),ok=supervisor:terminate_child(net_sup,auth),R=supervisor:restart_child(net_sup,auth),Dead=is_process_alive(A0)=:=false,Rejected=case R of {{error,{{\"Too short cookie string\",_}}}}->true; _->false end,Retired=whereis(auth),erlang:display({{auth_init_failure,Dead,Rejected,Retired,auth:get_cookie(),erlang:get_cookie()}}),halt().",
             cookie_file.to_str().unwrap()
         );
         let name = format!("dream_boot_auth_failure_{}_{}", std::process::id(), dream);
@@ -285,7 +290,10 @@ fn failed_auth_initialization_retires_original_cookie_owner() {
             .map(str::trim)
             .filter(|line| line.starts_with("{auth_init_failure,"))
             .collect();
-        assert_eq!(results, ["{auth_init_failure,true,nocookie,nocookie}"]);
+        assert_eq!(
+            results,
+            ["{auth_init_failure,true,true,undefined,nocookie,nocookie}"]
+        );
     }
 }
 
@@ -385,9 +393,7 @@ fn registered_init_argument_queries_keep_original_mailbox_order() {
                 "plain_alpha",
                 "plain_beta",
             ])
-            .env("DREAMVM_OTP_ROOT", &otp)
-            .env_remove("ERL_FLAGS")
-            .env_remove("ERL_AFLAGS"));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{init_query_owner,queued,true}"
@@ -420,9 +426,7 @@ fn original_init_pid_answers_queries_after_name_removal() {
                 "plain_alpha",
                 "plain_beta",
             ])
-            .env("DREAMVM_OTP_ROOT", &otp)
-            .env_remove("ERL_FLAGS")
-            .env_remove("ERL_AFLAGS"));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{init_retained_pid,true,true}"
@@ -454,6 +458,8 @@ fn native_cookie_read_waits_for_original_auth_initialization() {
         } else {
             Command::new(otp.join("bin/erl"))
         };
+        // Same environment policy as the shared launcher above (this fixture
+        // needs its own scheduler count, so it builds its own command).
         let output = run(command
             .args([
                 "+S",
@@ -470,7 +476,8 @@ fn native_cookie_read_waits_for_original_auth_initialization() {
             .env("HOME", &home)
             .env("DREAMVM_OTP_ROOT", &otp)
             .env_remove("ERL_FLAGS")
-            .env_remove("ERL_AFLAGS"));
+            .env_remove("ERL_AFLAGS")
+            .env_remove("ERL_ZFLAGS"));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{auth_init_access,queued,initial_cookie}"
@@ -641,7 +648,11 @@ fn boot_script_starts_selected_custom_user_once() {
     ] {
         for dream in [false, true] {
             let log = scratch.join(if dream { "dream.log" } else { "stock.log" });
-            let _ = std::fs::remove_file(&log);
+            match std::fs::remove_file(&log) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("remove stale custom-user log {}: {error}", log.display()),
+            }
             let output = run(launcher(&otp, dream)
                 .args(["-sname", &name, "-boot", "no_dot_erlang", "-pa"])
                 .arg(&*scratch)
@@ -656,12 +667,20 @@ fn boot_script_starts_selected_custom_user_once() {
                 String::from_utf8_lossy(&output.stdout).trim(),
                 "boot_evaluated"
             );
-            let actual_log = match std::fs::read_to_string(&log) {
-                Ok(log) => log,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(error) => panic!("read custom-user start log: {error}"),
-            };
-            assert_eq!(actual_log, expected_log);
+            if expected_log.is_empty() {
+                // An inactive selector must not start the probe at all: no log
+                // file, not merely an empty one.
+                assert!(
+                    !log.exists(),
+                    "inactive custom-user selector must not create {}: {:?}",
+                    log.display(),
+                    std::fs::read(&log)
+                );
+            } else {
+                let actual_log = std::fs::read_to_string(&log)
+                    .unwrap_or_else(|error| panic!("read custom-user start log: {error}"));
+                assert_eq!(actual_log, expected_log);
+            }
         }
     }
 }

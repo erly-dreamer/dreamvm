@@ -8,7 +8,8 @@
 //! observable: a pattern installed at the top of a script covers a module on
 //! one engine and not the other, purely because one booted with it loaded.
 //!
-//! The fixed common-module sample is captured before the first output call.
+//! The fixed common-module sample and the io-at-boot flag are captured
+//! before the first output call.
 //! It must match OTP, as must every later trace-pattern and call-count row.
 //! This checks the real boot assembly rather than changing loaded-module
 //! observations to disguise a missing startup consumer.
@@ -31,14 +32,17 @@ const PROBE_SRC: &str = r#"-module(dream_boot_module_probe).
 
 line(Label, Value) -> io:format("~s|~w~n", [Label, Value]).
 
-%% Install a pattern, read it back, then remove it. Reports both halves,
-%% because a match count of 1 with a `false` read-back would mean something
+%% Install a pattern, read it back, then remove it and read again. Reports
+%% all four halves, because a match count of 1 with a `false` read-back, an
+%% unconfirmed removal whose pattern survives into the next phase, or a
+%% removal that leaves the counter live would each mean something
 %% different from either alone.
 pattern(Mfa) ->
     Matched = erlang:trace_pattern(Mfa, true, [call_count]),
     Info = erlang:trace_info(Mfa, call_count),
-    _ = erlang:trace_pattern(Mfa, false, [call_count]),
-    {matched, Matched, info, Info}.
+    Removed = erlang:trace_pattern(Mfa, false, [call_count]),
+    Gone = erlang:trace_info(Mfa, call_count),
+    {matched, Matched, info, Info, removed, Removed, gone, Gone}.
 
 %% A fixed list rather than `code:all_loaded/0`: the two engines' full loaded
 %% sets differ in ways that have nothing to do with this row (boot scripts,
@@ -59,15 +63,18 @@ tty_locale() ->
     halt(0).
 
 main() ->
-    %% --- the boot module set ---------------------------------------------
+    %% The boot observations are sampled before the first output call:
+    %% printing a row itself touches io, so a sample taken after it would
+    %% measure the print, not the boot.
     NotLoaded = [M || M <- probed_modules(), code:is_loaded(M) =:= false],
+    IoLoadedAtBoot = code:is_loaded(io) =/= false,
     line("a_not_loaded_at_boot", lists:sort(NotLoaded)),
+    line("b_io_loaded_at_boot", IoLoadedAtBoot),
 
-    %% --- a pattern installed before first use ----------------------------
-    line("b_io_loaded_at_boot", code:is_loaded(io) =/= false),
+    %% A pattern installed right after boot (io is already loaded)...
     line("c_pattern_before_load", pattern({io, format, 2})),
 
-    %% --- and after the module is loaded on demand ------------------------
+    %% ...and again after the explicit on-demand load round-trip.
     line("d_ensure_loaded", code:ensure_loaded(io)),
     line("e_io_loaded_after", code:is_loaded(io) =/= false),
     line("f_pattern_after_load", pattern({io, format, 2})),
@@ -155,9 +162,9 @@ fn initial_common_modules_and_loaded_trace_patterns_match_otp() {
     );
     assert_eq!(
         row(&otp, "c_pattern_before_load"),
-        "{matched,1,info,{call_count,0}}",
+        "{matched,1,info,{call_count,0},removed,1,gone,{call_count,false}}",
         "pinned OTP must install a call_count breakpoint on `io:format/2` \
-         straight away:\n{oracle_text}"
+         straight away and drop it cleanly:\n{oracle_text}"
     );
     assert_eq!(row(&otp, "done"), "ok", "OTP probe did not finish");
 
@@ -204,8 +211,8 @@ fn initial_common_modules_and_loaded_trace_patterns_match_otp() {
     // into agreeing on something wrong.
     assert_eq!(
         row(&dream, "f_pattern_after_load"),
-        "{matched,1,info,{call_count,0}}",
-        "a loaded `io` must accept the breakpoint on both engines\n{dream_text}"
+        "{matched,1,info,{call_count,0},removed,1,gone,{call_count,false}}",
+        "a loaded `io` must accept and then drop the breakpoint on both engines\n{dream_text}"
     );
     assert_eq!(
         row(&dream, "g_count_after_one_call"),
