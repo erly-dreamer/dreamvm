@@ -8,11 +8,14 @@
 //! empty one. `erlang:raise/3`'s cap on a caller-*supplied* trace
 //! (`bif.c:1617-1627`) has the same floor.
 //!
-//! DREAM's `cap_provided_stacktrace` (the `raise/3` recap path) already had
-//! this floor; `build_stacktrace_term` (the path for every auto-generated
-//! exception -- `erlang:error/1,2,3`, `badarg`, `badmatch`, ...) did not,
-//! producing an EMPTY stacktrace at `backtrace_depth` 0 where OTP keeps one
-//! frame (observability/introspection parity regression).
+//! This differential pins that floor on both engines: at `backtrace_depth` 0
+//! an auto-generated exception must carry exactly the raise-site frame, and
+//! the DREAM and OTP transcripts must agree.
+//!
+//! The same probe also pins the `min_heap_size` flag/info rounding pair on
+//! the transcript (`234` flags/reads as `376`; `377` rounds up to `610`), so
+//! a divergence there fails this test rather than hiding behind the
+//! stacktrace rows.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -31,8 +34,11 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   _ = erlang:system_flag(min_heap_size, OriginalHeap),\n\
     \x20   io:format(\"MIN_HEAP=~p~n\", [{RoundedHeap,PreviousHeap,UpperHeap}]),\n\
     \x20   _ = erlang:system_flag(backtrace_depth, 0),\n\
-    \x20   R = (try level(20) catch C:E:S -> {C,E,length(S)} end),\n\
-    \x20   io:format(\"R=~p~n\", [R]),\n\
+    \x20   R = (try level(20) catch C:E:S ->\n\
+    \x20       {C, E, [{element(2, F), element(3, F),\n\
+    \x20                proplists:get_value(line, element(4, F))} || F <- S]}\n\
+    \x20   end),\n\
+    \x20   io:format(\"R=~w~n\", [R]),\n\
     \x20   halt(0).\n\
     \n\
     level(0) -> erlang:error(boom);\n\
@@ -50,9 +56,9 @@ fn dream_backtrace_depth_zero_keeps_one_frame_like_otp() {
     let otp = run_otp_escript(&otp_root, &script, &[]);
     let dream = run_dream_escript(&otp_root, &script, &[]);
 
-    // Bindings-aware compare: escript's compiled module name embeds a
-    // non-deterministic pid/random suffix that differs run to run, so
-    // normalize it before diffing the actual content.
+    // The escript runtime compiles the script to a module whose name embeds a
+    // non-deterministic pid/random suffix, so normalize module names before
+    // diffing the two transcripts.
     let otp_norm = normalize_escript_module_names(&otp);
     let dream_norm = normalize_escript_module_names(&dream);
 
@@ -62,18 +68,20 @@ fn dream_backtrace_depth_zero_keeps_one_frame_like_otp() {
     );
 
     // Oracle sanity: a 20-level-deep non-tail recursive raise, with
-    // backtrace_depth forced to 0, still reports a ONE-frame stacktrace
-    // (the raise site), never zero.
+    // backtrace_depth forced to 0, still reports exactly the ONE raise-site
+    // frame (level/1 at its line), never zero and never deeper frames.
     assert!(
-        otp_norm.contains("R={error,boom,1}"),
-        "OTP oracle drifted: backtrace_depth 0 must still keep one frame\n\
+        otp_norm.contains("R={error,boom,[{level,1,18}]}"),
+        "OTP oracle drifted: backtrace_depth 0 must keep the single raise-site \
+         frame {{level,1,18}}\n\
          OTP output:\n{otp}"
     );
 
     assert_eq!(
         dream_norm, otp_norm,
         "DREAM's auto-generated stacktrace at backtrace_depth 0 does not match \
-         OTP's one-frame floor (expected {{error,boom,1}}).\n\
+         OTP's one-frame floor (expected the single raise-site frame \
+         {{error,boom,[{{level,1,18}}]}}).\n\
          DREAM output:\n{dream}\n---\nOTP output:\n{otp}"
     );
 }
