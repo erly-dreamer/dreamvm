@@ -70,9 +70,10 @@ fn tail_ho_bif_closure_resumes_in_closure_module() {
     let result = selected_value::into_etf(result);
     let EtfTerm::Tuple(elems) = &result else {
         panic!(
-            "expected `{{3, 1}}`, got {result:?} -- the closure ran against \
-             the caller's module instead of its own (tail-HO-BIF cross-module \
-             closure dispatch bug)"
+            "expected the `{{3, 1}}` tuple, got the non-tuple {result:?}; \
+             one known cause of a shape this wrong is the tail-HO-BIF \
+             cross-module closure dispatch bug (closure entered against \
+             the caller's module)"
         );
     };
     assert_eq!(elems.len(), 2, "expected a 2-tuple, got {result:?}");

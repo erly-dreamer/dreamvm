@@ -47,9 +47,11 @@
 //!    filesync interval, overload and burst limits) are defaulted by the
 //!    handler. The sorted key set and the resolved values are diffed.
 //!
-//! The overload-protection mode machinery (`logger_olp` sync/drop/flush under a
-//! burst) is exercised by `crates/dreamvm-host-runtime/tests/logger_olp_smoke.rs`
-//! (its BIF primitives) and is functionally correct here (the handler survives
+//! The `logger_olp` BIF primitives are exercised by
+//! `crates/dreamvm-host-runtime/tests/logger_olp_smoke.rs` (its primitive
+//! probes plus the module load check); the sync/drop/flush mode machinery
+//! under a burst has no dedicated differential. The handler is
+//! functionally correct here (the handler survives
 //! and renders every event); the *drop accounting under a fixed-time flood*
 //! differs only because DREAM's interpreted dispatch is the documented
 //! substrate perf ceiling (ADR 0017/0018), not a handler-runtime defect, so it

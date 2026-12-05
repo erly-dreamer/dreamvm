@@ -368,7 +368,7 @@ fn auth_retains_recognized_raw_cookie_terms() {
 }
 
 #[test]
-fn registered_init_argument_queries_keep_original_mailbox_order() {
+fn registered_init_argument_queries_are_all_admitted_to_inits_mailbox() {
     let Some(otp) = otp_root() else { return };
     let scratch = tempdir("init-query-owner");
     std::fs::write(

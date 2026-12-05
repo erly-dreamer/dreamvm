@@ -1,5 +1,6 @@
 //! Recursive calls preserve the original argument across resident construction
-//! and collection, in the interpreter and in Cranelift-compiled code.
+//! and collection, in the interpreter and with the tiered Cranelift backend
+//! enabled.
 
 #![cfg(feature = "beam-std")]
 
@@ -81,9 +82,12 @@ fn check(len: i64, jit: bool) {
         );
     }
     if let Some(engine) = engine {
+        // Compilation evidence, not proof the hot builder itself ran as
+        // compiled code: the count covers every module the tiered backend
+        // compiled once its queue settles, OTP preloads included.
         assert!(
             engine.compiled_module_count() > 0,
-            "the hot builder must run as compiled code"
+            "the tiered backend must have compiled at least one module"
         );
     }
 }

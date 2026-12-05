@@ -117,6 +117,18 @@ fn os_cmd_wait_and_caller_lifecycle_match_otp() {
         WALL,
     );
     let actual = require_complete("DREAM os:cmd lifecycle", &dream_run, 6);
+    // The fixture confirms the shell is up before its timed receive, so
+    // both engines must observe scheduler progress while the caller is
+    // parked in os:cmd; command_finished inside the 200 ms window would
+    // mean the call returned without running the sleep.
+    for (label, rows) in [("OTP", &expected), ("DREAM", &actual)] {
+        assert!(
+            rows.iter()
+                .any(|row| row == "same_scheduler_progress|scheduler_progress"),
+            "{label} os:cmd lifecycle did not observe scheduler progress \
+             while the caller was parked: {rows:?}"
+        );
+    }
     support::assert_result_lines_match(
         &actual,
         &expected,
