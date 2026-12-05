@@ -215,9 +215,32 @@ fn debug_info_distinguishes_none_lines_and_errors() {
         DebugInfo::None
     );
     let line = Term::Tuple(vec![Term::SmallInteger(7), Term::Map(Vec::new())]);
+    // OTP debug-line maps carry `frame_size`, `vars`, and `calls` keys
+    // (pinned OTP 29.1.2 `lib/kernel/src/code.erl` `debug_info()`).
+    let annotated_line = Term::Tuple(vec![
+        Term::SmallInteger(9),
+        Term::Map(vec![
+            (atom("frame_size"), Term::SmallInteger(8)),
+            (
+                atom("vars"),
+                list(vec![Term::Tuple(vec![
+                    Term::SmallInteger(1),
+                    Term::Tuple(vec![atom("x"), Term::SmallInteger(0)]),
+                ])]),
+            ),
+            (
+                atom("calls"),
+                list(vec![Term::Tuple(vec![
+                    atom("erlang"),
+                    atom("hd"),
+                    Term::SmallInteger(1),
+                ])]),
+            ),
+        ]),
+    ]);
     assert_eq!(
-        parse_get_debug_info_reply(list(vec![line.clone()])).unwrap(),
-        DebugInfo::Lines(vec![line])
+        parse_get_debug_info_reply(list(vec![line.clone(), annotated_line.clone()])).unwrap(),
+        DebugInfo::Lines(vec![line, annotated_line])
     );
     assert!(matches!(
         parse_get_debug_info_reply(atom("unexpected")),
