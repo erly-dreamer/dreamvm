@@ -117,20 +117,23 @@ register_type(GrainType, Opts0) when is_atom(GrainType), is_map(Opts0) ->
         false ->
             erlang:error(badarg);
         true ->
-            ensure_module_available(Mod0),
+            ensure_module_load_attempted(Mod0),
             BaseOpts =
                 case erlang:function_exported(Mod0, '__grain_options__', 0) of
                     true ->
                         case Mod0:'__grain_options__'() of
                             M when is_map(M) -> M;
-                            _ -> #{}
+                            Other ->
+                                %% A misdeclared options callback would otherwise
+                                %% drop the module's own declaration silently.
+                                erlang:error({invalid_grain_options, Mod0, Other})
                         end;
                     false ->
                         #{}
                 end,
             Opts = maps:merge(BaseOpts, Opts0),
             Module = maps:get(module, Opts, Mod0),
-            ensure_module_available(Module),
+            ensure_module_load_attempted(Module),
             case maps:get(partition, Opts, consistency) of
                 availability ->
                     case erlang:function_exported(Module, merge, 3) of
@@ -153,7 +156,10 @@ ensure_grain_host_loaded() ->
             ensure_grain_host_loaded()
     end.
 
-ensure_module_available(Module) ->
+%% Best-effort code load: a failed load stays `ok` here. Callers (and the
+%% callbacks they invoke next) surface the real failure when the module is
+%% actually needed.
+ensure_module_load_attempted(Module) ->
     case erlang:module_loaded(Module) of
         true ->
             ok;
@@ -450,7 +456,7 @@ rewrite_loop(GrainType, Cursor, AccCount) ->
                 Next when is_integer(Next) -> rewrite_loop(GrainType, Next, NextAcc)
             end;
         {batch, Module, TargetSchema, Items, NextCursor} ->
-            ensure_module_available(Module),
+            ensure_module_load_attempted(Module),
             case rewrite_beam_batch(Module, TargetSchema, Items, AccCount) of
                 {ok, NextAcc} ->
                     case NextCursor of

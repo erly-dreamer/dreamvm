@@ -80,7 +80,9 @@ defmodule DreamVM.Grain do
       def __grain_options__, do: @__dreamvm_grain_opts__
 
       @doc """
-      Registers this grain module with the local DREAM grain host.
+      Registers this grain module with the local DREAM grain host. Raises
+      `error:{invalid_grain_options, module, value}` if the module redefines
+      `__grain_options__/0` to return a non-map.
       """
       def register_type(extra_opts \\ %{}) do
         merged = Map.merge(@__dreamvm_grain_opts__, Map.new(extra_opts))
@@ -97,13 +99,17 @@ defmodule DreamVM.Grain do
   end
 
   @doc """
-  Registers `grain_type` with default or module-declared options.
+  Registers `grain_type` with default or module-declared options. Raises
+  `error:{invalid_grain_options, module, value}` when the module's
+  `__grain_options__/0` callback returns a non-map.
   """
   @spec register_type(atom()) :: :ok | {:error, term()}
   def register_type(grain_type), do: :dreamvm_grain.register_type(grain_type)
 
   @doc """
-  Registers `grain_type` with explicit `opts` (keyword list or map).
+  Registers `grain_type` with explicit `opts` (keyword list or map). Raises
+  `error:{invalid_grain_options, module, value}` when the module's
+  `__grain_options__/0` callback returns a non-map.
   """
   @spec register_type(atom(), keyword() | map()) :: :ok | {:error, term()}
   def register_type(grain_type, opts) when is_list(opts),
@@ -135,13 +141,19 @@ defmodule DreamVM.Grain do
   def cast(target, msg), do: :dreamvm_grain.cast(target, msg)
 
   @doc """
-  Reloads the latest actor state inside a grain turn and refreshes `observed_rev`.
+  Reads the actor's current state cell inside a grain turn. Under reentrant
+  modes it picks up writes from turns that ran while this turn was suspended,
+  and refreshes the turn's observed revision so returning the reloaded state
+  in `{reply, reply, state}` is not rejected as a stale overwrite.
   """
   @spec state() :: term()
   def state, do: :dreamvm_grain.state()
 
   @doc """
-  Updates the actor state cell inside a grain turn, advancing `state_rev`.
+  Updates the actor's state cell inside a grain turn. The update applies
+  immediately and advances the state revision, so a suspended outer turn that
+  later overwrites it with stale state fails with `reentrant_state_conflict`.
+  The updated state persists when the turn commits.
   """
   @spec put_state(term()) :: :ok
   def put_state(new_state), do: :dreamvm_grain.put_state(new_state)
@@ -159,7 +171,15 @@ defmodule DreamVM.Grain do
   def persist(new_state), do: :dreamvm_grain.persist(new_state)
 
   @doc """
-  Executes `fun` once during live execution and replays its recorded result during crash recovery.
+  Executes `fun` once during live execution and replays the recorded result
+  during crash recovery. Recording is journal-mode behaviour: under
+  `durability: :journal` the result is journaled for replay, while other
+  durability modes run `fun` without recording it. `fun` runs before the
+  record is journaled, so a crash in that window can leave an external side
+  effect applied while replay runs `fun` again: give external effects a
+  deterministic idempotency key. A result that cannot be encoded raises
+  before any journal I/O, while a journal-write failure stops the activation
+  before the turn commits.
   """
   @spec effect(term(), (-> term())) :: term()
   def effect(label, fun), do: :dreamvm_grain.effect(label, fun)

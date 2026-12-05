@@ -453,14 +453,18 @@ handle_cast(passivate_now, Count) ->
   storage). Erlang modules pass their options map explicitly to
   `register_type/2`; in Elixir, `use DreamVM.Grain` embeds the module's options
   and generates `MyGrain.register_grain/0` and `MyGrain.register_grain/1`.
-  A type name already registered as a Rust grain is refused with
+  When a module's `__grain_options__/0` callback returns a non-map,
+  `register_type` raises `error:{invalid_grain_options, Module, Value}`
+  instead of registering the type with empty options. A type name already
+  registered as a Rust grain is refused with
   `{error, {invalid_key, Reason}}`.
 - `call({GrainType, GrainId}, Request)` and `call({GrainType, GrainId}, Request, TimeoutOrOpts)`:
   invoke a grain by identity (accepting optional `request_id` for deduplication).
 - `cast({GrainType, GrainId}, Message)`: send an asynchronous cast, waking the
   grain if cold.
 - `state()` and `put_state(NewState)`: read or update the actor-owned state cell
-  during a turn.
+  during a turn; `put_state` applies immediately and the updated state persists
+  when the turn commits.
 - `persist()` and `persist(NewState)`: write a fenced snapshot mid-turn with
   `durability => snapshot`. With `durability => journal` they compact the
   journal into a snapshot when the turn commits; as in Rust, a failed

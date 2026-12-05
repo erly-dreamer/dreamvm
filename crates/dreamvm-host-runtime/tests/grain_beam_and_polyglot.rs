@@ -2694,6 +2694,40 @@ check(Dir, Alias) ->
     );
 }
 
+#[test]
+fn beam_register_type_rejects_a_misdeclared_grain_options_callback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bad_erl = r#"
+-module(bad_grain_options).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, '__grain_options__'/0]).
+
+%% A non-map return is a misdeclaration, not an empty options map.
+'__grain_options__'() -> not_a_map.
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+handle_call(_Req, _From, S) -> {reply, S, S}.
+"#;
+    let probe_erl = r#"
+-module(bad_grain_options_probe).
+-export([check/0]).
+
+check() ->
+    try dreamvm_grain:register_type(bad_grain_options) of
+        ok -> unexpected_ok
+    catch
+        error:{invalid_grain_options, bad_grain_options, not_a_map} -> ok
+    end.
+"#;
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[("bad_grain_options", bad_erl), ("bad_grain_options_probe", probe_erl)],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "bad_grain_options_probe", "check");
+}
+
 /// Schema 1 counts whole units; schema 2 counts hundredths.
 const RW_ACCT_ERL: &str = r#"
 -module(rw_acct).

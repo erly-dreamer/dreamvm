@@ -21,7 +21,7 @@
         {ok,
             {Module, IdTerm, ReentrancyMode, TargetSchema, RestoredSpec, BranchesSpec,
                 ReplayTurns}} ->
-            ensure_module_available(Module),
+            ensure_module_load_attempted(Module),
             case
                 boot_activate_and_replay(
                     InitToken,
@@ -45,7 +45,9 @@
             end
     end.
 
-ensure_module_available(Module) ->
+%% Best-effort code load: a failed load stays `ok` here. The boot callbacks
+%% invoked next surface the real failure when the module is actually needed.
+ensure_module_load_attempted(Module) ->
     case erlang:module_loaded(Module) of
         true ->
             ok;
