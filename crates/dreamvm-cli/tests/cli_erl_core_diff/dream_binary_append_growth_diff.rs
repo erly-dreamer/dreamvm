@@ -402,6 +402,9 @@ fn dream_binary_append_growth_matches_otp_geometric_contract() {
         ("late_capacity", "integer"),
         ("utf8_ref", "utf8"),
         ("utf16_ref", "utf16"),
+        ("eep_resident_y", "integer"),
+        ("eep_activated", "binary"),
+        ("eep_float_width", "float"),
     ] {
         let marker = format!("{{function,{function},");
         let start = disasm
@@ -450,6 +453,19 @@ fn dream_binary_append_growth_matches_otp_geometric_contract() {
         ("utf_sizing", "true"),
         ("fail_branch", "{true,true,true,true}"),
         ("init_hints", "true"),
+        (
+            "eep_resident",
+            "{true,true,{badarg,{dream_binary_append_probe,eep_resident_y,2},{2,integer,type,not_integer},format_bs_fail,erl_erts_errors}}",
+        ),
+        (
+            "eep_activated",
+            "{true,{badarg,{dream_binary_append_probe,eep_activated,1},{2,binary,unit,<<1:1>>},format_bs_fail,erl_erts_errors}}",
+        ),
+        (
+            "eep_resolved",
+            "{true,{badarg,{dream_binary_append_probe,eep_float_width,2},{2,float,invalid,1},format_bs_fail,erl_erts_errors}}",
+        ),
+        ("value", "{11200,1887158262,true}"),
     ] {
         assert_eq!(
             oracle_map.get(key).map(String::as_str),
