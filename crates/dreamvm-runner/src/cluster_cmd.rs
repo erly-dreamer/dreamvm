@@ -227,7 +227,10 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
 fn parse_epmd_address(epmd_address: Option<&str>) -> Result<SocketAddr, u8> {
     match epmd_address {
         Some(addr) => addr.parse().map_err(|e| {
-            eprintln!("error: --epmd-address must be an ip:port address, got {addr:?}: {e}");
+            eprintln!(
+                "error: --epmd-address must be a numeric ip:port socket address (no hostname \
+                 resolution), got {addr:?}: {e}"
+            );
             EXIT_USAGE
         }),
         None => Ok(SocketAddr::from(([127, 0, 0, 1], 4369))),

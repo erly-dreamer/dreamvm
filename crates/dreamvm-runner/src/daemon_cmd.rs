@@ -316,7 +316,7 @@ pub struct DaemonArgs {
     #[cfg_attr(feature = "cli", arg(long = "listen-port", value_name = "PORT"))]
     pub listen_port: Option<u16>,
 
-    /// EPMD daemon address (`ip:port`; no hostname resolution).
+    /// EPMD daemon address (numeric `ip:port`; no hostname resolution).
     #[cfg_attr(feature = "cli", arg(long = "epmd-address", value_name = "ADDR"))]
     pub epmd_address: Option<String>,
 

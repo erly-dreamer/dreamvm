@@ -319,10 +319,10 @@ pub(super) fn prepend_missing_beam_environment_defaults(
     args: &mut DaemonArgs,
     defaults: impl IntoIterator<Item = (&'static str, String)>,
 ) {
-    let explicit_names: std::collections::HashSet<String> = args
+    let explicit_names: std::collections::HashSet<&str> = args
         .beam_env_set
         .iter()
-        .filter_map(|assignment| assignment.split_once('=').map(|(name, _)| name.to_owned()))
+        .filter_map(|assignment| assignment.split_once('=').map(|(name, _)| name))
         .collect();
     let mut missing = Vec::new();
     for (name, value) in defaults {
@@ -340,15 +340,21 @@ pub(super) fn prepend_missing_beam_environment_defaults(
 ///
 /// Precedence (highest first): explicit `--name`/`--cookie`/`--log-level`
 /// flags, then the projected `vm.args` flags (same CLI rung, explicit wins via
-/// `merge_over`), then environment, then `dreamvm.toml`, then defaults. B2 owns
-/// the fold; this only assembles the override structs.
+/// `merge_over`), then environment, then `dreamvm.toml`, then defaults.
+/// `resolve_from_unified` owns the fold; this only assembles the override
+/// structs.
 ///
 /// Release layout: when an OTP release tree is detected (via `--release-root`,
 /// `DREAMVM_RELEASE_ROOT`, or auto-detect), the discovered `sys.config` and
-/// `vm.args` are inserted as *defaults* below any explicit CLI flags. The full
-/// precedence for those two sources is therefore:
+/// `vm.args` are inserted as *defaults* below any explicit CLI flags, and the
+/// `RELEASE_SYS_CONFIG` / `RELEASE_VM_ARGS` environment selections fill the
+/// gap between an empty CLI field and those defaults (`RELEASE_NODE` and
+/// `RELEASE_COOKIE` are consulted only when the environment rung and the
+/// config file are both silent for their setting). The full precedence
+/// for those two sources is therefore:
 ///
-///   CLI `--sys-config` / `--vm-args` > release-discovered defaults > nothing
+///   CLI `--sys-config` / `--vm-args` > `RELEASE_SYS_CONFIG` / `RELEASE_VM_ARGS`
+///   environment > release-discovered defaults > nothing
 ///
 /// The `+P`/`+e`/`+S`/`+K`/`+stbt` capacity flags from `vm.args` are parsed
 /// here and threaded into `resolve` so `VmConfig::scheduler` reflects the
@@ -385,11 +391,14 @@ pub(super) fn resolve_config(
     // Validate an explicit `--epmd-address` up front so a typo'd `ip:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
     // resolve time (dreamvm.toml's own `[node] epmd` is validated by `parse`).
+    // Parsing requires a numeric IPv4/IPv6 address and port: hostnames are
+    // never resolved here, matching the `-epmd_address` kernel setting.
     if let Some(addr) = &args.epmd_address
         && addr.parse::<SocketAddr>().is_err()
     {
         return Err(DaemonError::usage(format!(
-            "--epmd-address must be an ip:port address, got {addr:?}"
+            "--epmd-address must be a numeric ip:port socket address (no hostname \
+             resolution), got {addr:?}"
         )));
     }
 
@@ -445,7 +454,8 @@ pub(super) fn resolve_config(
         slice_reductions,
     };
 
-    // The forward-compat OTP flags, projected into CLI-rung overrides via B2.
+    // The forward-compat OTP flags, projected into CLI-rung overrides via
+    // `CliOverrides::from_vm_args`.
     // Two sources, merged in this order (explicit wins): an `--vm-args` file
     // (the `-args_file` mechanism) and any inline `-- -name ...` trailing flags.
     // `effective_vm_args` carries the release-discovered path when no explicit
@@ -891,7 +901,7 @@ pub(crate) fn load_unified_for_runtime(
 }
 
 /// Parse the forward-compat OTP flags (a `--vm-args` file plus any inline
-/// trailing `-- -name ...` tokens) and project them through B2's
+/// trailing `-- -name ...` tokens) and project them through
 /// `CliOverrides::from_vm_args`. The inline flags layer over the file (inline
 /// wins) at the same CLI precedence rung.
 ///
@@ -955,9 +965,13 @@ pub(super) fn read_vm_args(path: &Path) -> Result<erly_release::config::VmArgs, 
 /// `vm.args`-style one-flag-per-line text (`"-name n@h\n-setcookie c\n"`).
 ///
 /// A token starting with `-` or `+` opens a new flag line; subsequent
-/// non-flag tokens are that flag's arguments. Leading non-flag tokens (none in
-/// well-formed input) are dropped. This is the bridge between an `erl`-style
-/// command line and the typed [`VmArgs`] model B2 consumes.
+/// non-flag tokens are that flag's arguments. Bare non-flag tokens that open
+/// no flag line are not dropped: like OTP's
+/// `init:parse_boot_args/1`, they are collected into plain-argument groups --
+/// published as a synthetic `--` flag ahead of a `++S` marker, folded into the
+/// `-extra` flag's arguments, or carried by a synthetic `-extra` group when no
+/// boundary exists. This is the bridge between an `erl`-style
+/// command line and the typed [`VmArgs`] model.
 ///
 /// `-extra` terminates flag recognition (`init.erl::parse_boot_args/1`:
 /// everything after it is a plain argument for
@@ -1078,10 +1092,16 @@ pub(super) fn build_beam_environment(
 /// calls `Port.open({:spawn_executable, ...})`. The resulting path must keep the
 /// `elixir` basename because this multi-call binary dispatches by `argv[0]`.
 ///
-/// An installed layout already has the links beside `dreamvm`. For a standalone
-/// binary, create a private temporary link directory and keep its guard alive
-/// for the VM's lifetime. The names come from the same list as `dreamvm link`.
-/// Returning the guard lets the caller control that lifetime explicitly.
+/// On Unix with an inherited BEAM environment and a usable home directory the
+/// links come from a retained source: an installed layout already has them
+/// beside `dreamvm`, and their directory joins the VM-owned `PATH` as is;
+/// otherwise they are published into a private per-user cache tree under
+/// `XDG_CACHE_HOME` (or `$HOME/.cache`) that survives across runs. Inherited
+/// mode can reuse the adjacent directory even without a usable `HOME`, and a
+/// cache miss falls back to the installer, which either reuses that adjacent
+/// directory or creates a private temporary link directory whose guard is
+/// returned so the caller controls its lifetime. The names come from the same
+/// list as `dreamvm link`.
 ///
 /// An empty BEAM environment always gets a private directory. Reusing an
 /// installed `bin` directory there would also expose unrelated programs from
@@ -1104,10 +1124,10 @@ pub(super) fn expose_self_tool_commands(
     // instead of DREAM. `slave:start/5` and `ct_slave` re-exec the same way.
     //
     // Compatibility tool launches report `erl`, which the standard names below
-    // already map to this executable; daemon launches honor `$PROGNAME` when
-    // set, and that name joins the standard ones. A rejected name is SKIPPED,
-    // not fatal: `$PROGNAME` may hold a path, which is not a valid command
-    // basename.
+    // already map to this executable; daemon launches honor `$PROGNAME`
+    // verbatim when set (matching `erlexec`), and that name joins the standard
+    // ones. A rejected name is SKIPPED, not fatal: `$PROGNAME` may hold a path,
+    // which is not a valid command basename.
     let base = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
     let policy = base
         .clone()
