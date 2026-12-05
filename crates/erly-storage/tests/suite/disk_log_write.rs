@@ -104,12 +104,21 @@ fn large_item_carries_md5_and_round_trips() {
     // Frame: 8-byte header + 4 size + 4 magic + 16 md5 + payload.
     assert_eq!(bytes.len(), 8 + 4 + 4 + 16 + big.len());
 
-    // The MD5 between header and payload is md5(<<Size:32>>). The parser
-    // below verifies the stored digest against that formula, so a clean
-    // parse proves the writer satisfies the reader's rule (reader and
-    // writer share it). Byte-for-byte equality with the OTP-produced
-    // fixture (`reencodes_cbeam_halt_log_byte_for_byte` below) is the
-    // independent OTP-side control for the formula itself.
+    // The 16 digest bytes between magic word and payload are pinned to
+    // the exact bytes OTP 29.1.2 `disk_log_1:logl/1` writes for a
+    // 65,528-byte item (`erlang:md5(<<Size:32>>)`, captured by probe).
+    // This holds even when reader and writer agree on a wrong formula,
+    // so the byte pin is the OTP control; the round-trip parse below
+    // only proves writer and reader agree with each other.
+    assert_eq!(
+        &bytes[16..32],
+        &[
+            0x59, 0x87, 0x93, 0x6f, 0x3b, 0x3c, 0x0f, 0xd2, 0x0f, 0xae, 0x23, 0xdb, 0x01, 0x43,
+            0x3c, 0xfa,
+        ][..],
+        "digest bytes must match OTP 29.1.2 disk_log_1:logl/1 for a 65528-byte item \
+         (md5(<<Size:32>>))"
+    );
     let seg = parse_segment(&bytes).expect("parses");
     let entry = seg.entries().next().expect("one entry").expect("clean");
     assert!(
