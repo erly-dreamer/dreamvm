@@ -1,9 +1,17 @@
 /// Returns `true` if `bytes` look like a `.boot` file: an ETF-encoded
 /// `{script, {Name, Vsn}, Instructions}` 3-tuple.
 ///
-/// # Structural check
+/// # The rule
 ///
-/// All checks are raw byte reads; no ETF decode is performed.
+/// The probe reads raw bytes with no ETF decode and matches exactly one
+/// shape: the uncompressed ETF prefix `0x83` (VERSION_MAGIC), outer tag
+/// `SMALL_TUPLE_EXT` (104) with arity 3, followed by one of the four
+/// atom encodings spelling the 6-byte literal `script`. That is the
+/// prefix `systools_make.erl` writes for a boot script; any other
+/// version byte, outer tag, arity, or first element returns `false`.
+/// An outer `LARGE_TUPLE_EXT` (105, 4-byte arity) tuple or a compressed
+/// ETF wrapper is rejected even when the term is a `script` 3-tuple;
+/// `erly-etf`'s full decoder handles those shapes.
 ///
 /// OTP ETF tag constants (from `erts/emulator/beam/external.h`):
 /// - `VERSION_MAGIC`       = 131 (0x83)
@@ -25,26 +33,18 @@
 ///                         : must spell "script" (6 ASCII/UTF-8 bytes)
 /// ```
 ///
-/// Both the one-byte and two-byte length prefix forms are handled. A
-/// `LARGE_TUPLE_EXT` (tag 105) outer is rejected; `systools_make.erl` never
-/// emits arity > 255.
+/// Both the one-byte and two-byte atom-length prefix forms are handled.
 ///
-/// # Mutual exclusion
+/// # Profiler overlap
 ///
-/// Returns `false` for `erly-cprof` bytes:
-/// - 2-tuple `{AllCallCount, [...]}`: arity is 2, not 3.
-/// - 3-tuple `{Mod, ModCallCount, [...]}`: the atom name is the module name,
-///   not the 6-byte literal `"script"`.
-///
-/// Returns `false` for `erly-msacc` bytes (top-level is `LIST_EXT`/`NIL_EXT`).
-///
-/// # False positives and negatives
-///
-/// False positives: any ETF 3-tuple whose first element is the atom `script`
-/// will probe `true`, even if the rest of the structure would fail full parse.
-///
-/// False negatives: a 3-tuple with `LARGE_TUPLE_EXT` (arity encoded in 4
-/// bytes) outer is rejected; this encoding is never produced by `systools`.
+/// Profiler snapshots pass or fail by the same rule; there is no
+/// profiler-specific exclusion logic. `erly-msacc` snapshots are
+/// top-level lists, so the arity check rejects them. An `erly-cprof`
+/// snapshot is a tuple `{Mod, ModCallCount, [...]}` whose atom first
+/// element matches the shape, so only the `script` literal rejects it,
+/// and a module literally named `script` probes `true`: at this byte
+/// depth it is indistinguishable from a boot script, and telling them
+/// apart needs a full ETF decode.
 ///
 /// # Never panics
 pub fn probe(bytes: &[u8]) -> bool {

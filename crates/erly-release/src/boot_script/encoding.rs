@@ -94,9 +94,9 @@ pub(crate) fn encode_string(s: &str) -> Term {
         return Term::Nil;
     }
     // `Chars::size_hint` reports a lower bound of `len / 4`, so `collect`
-    // reserves a quarter of what an ASCII path needs and grows from there.
-    // Sizing to the byte count is exact for ASCII (every boot-script string
-    // is a module name or a path) and an over-reserve otherwise.
+    // reserves a quarter of what an ASCII string needs and grows from there.
+    // Sizing to the byte count is exact for ASCII (release name, version,
+    // and path entries are ASCII in practice) and an over-reserve otherwise.
     let mut elements: Vec<Term> = Vec::with_capacity(s.len());
     elements.extend(s.chars().map(|c| {
         let cp = c as u32;

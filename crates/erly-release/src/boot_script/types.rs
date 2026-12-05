@@ -43,9 +43,11 @@ pub struct BootScript {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {
     /// `{preLoaded, [Modules]}`: modules already loaded into the runtime
-    /// by ERTS before any boot-script instruction runs. Informational at
-    /// this point in `eval_script`; reserved so `init` can answer
-    /// `code:all_loaded/0`-style queries.
+    /// by ERTS before any boot-script instruction runs. `init.erl::
+    /// eval_script/2` skips the instruction without reading the module
+    /// list, so the payload is informational metadata this reader
+    /// preserves; which-modules-are-preloaded queries are answered by
+    /// `code_server`'s own registry, not from this instruction.
     PreLoaded(Vec<Atom>),
 
     /// `{progress, Info}`: a milestone marker.
@@ -58,34 +60,41 @@ pub enum Instruction {
     /// `init:get_status/0` can surface boot progress.
     Progress(Term),
 
-    /// `{path, [Paths]}`: additions to the code-search path.
+    /// `{path, [Paths]}`: replaces the code-search path.
     ///
     /// Each entry is a string (often containing `$ROOT` or `$<Var>`
-    /// substitution placeholders). `init` may ignore the instruction
-    /// entirely if the runtime was started with a `-path` command-line
-    /// flag.
+    /// substitution placeholders). `init` resolves the entries and calls
+    /// `erl_prim_loader:set_path/1` with the result: the loader path is
+    /// replaced, not appended. If the runtime was started with a `-path`
+    /// command-line flag, `init` ignores the instruction entirely
+    /// (`init.erl::eval_script/2`).
     Path(Vec<String>),
 
     /// `{primLoad, [Modules]}`: modules to load via the primitive loader.
     ///
-    /// In embedded mode `init` loads them eagerly; in interactive mode
-    /// loading is deferred to the code server. Order within the list is
-    /// preserved.
+    /// `init` starts with primitive loading enabled, so every `primLoad`
+    /// before `{kernel_load_completed}` loads eagerly regardless of mode.
+    /// At `{kernel_load_completed}` the boot's load mode settles: embedded
+    /// mode keeps eager loading, interactive mode defers the remaining
+    /// entries to the code server (`init.erl::eval_script/2`). Order
+    /// within the list is preserved.
     PrimLoad(Vec<Atom>),
 
-    /// `{kernel_load_completed}`: a 0-element tag tuple marking the
-    /// transition from kernel-load to user-load phase.
+    /// `{kernel_load_completed}`: a one-element tag tuple (no payload
+    /// fields) marking the transition from kernel-load to user-load phase.
     ///
-    /// `init` switches `prim_load` mode based on the embedded flag at
-    /// this point.
+    /// `init` switches primitive loading on or off according to the boot
+    /// mode at this point (`prim_load = mode == embedded`).
     KernelLoadCompleted,
 
-    /// `{kernelProcess, Server, {Mod, Fun, Args}}`: a kernel process to
-    /// start in the kernel supervision tree.
+    /// `{kernelProcess, Server, {Mod, Fun, Args}}`: a process for `init`
+    /// to start and supervise during boot.
     ///
-    /// `init` monitors and registers it under `Server`.
+    /// `init` links the returned pid and records `{Server, Pid}` in its
+    /// internal kernel list (`init.erl::new_kernelpid/3`); it does not
+    /// register the name with `whereis/1`.
     KernelProcess {
-        /// The name under which `init` registers the process.
+        /// The kernel-process name `init` records for the started process.
         server: Atom,
         /// The MFA to call to start the process.
         mfa: ApplyMfa,

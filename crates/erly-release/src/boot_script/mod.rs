@@ -71,8 +71,10 @@
 //!   Byte-level decode and encode happen there.
 //! - [`erly_symbols`]: the [`erly_symbols::Atom`] identity type carried by
 //!   module names and tags.
-//! - `erly-release` (`relup`, `appup`, release assembly): modules that
-//!   *generate* boot scripts from release specs; this module *reads* them.
+//! - `erly-release`'s sibling modules (`relup`, `appup`, the tarball
+//!   walker): the other release artifacts this crate parses. OTP's
+//!   `systools` *generates* boot scripts from release specs; this module
+//!   *reads* them.
 //!
 //! ## Runtime stance and limitations
 //!

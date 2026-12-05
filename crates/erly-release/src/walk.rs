@@ -27,7 +27,8 @@
 //! lib/<App>-<Vsn>/<other>                   -> extras (per app)
 //! releases/<RelName>.rel                    -> extras (top-level .rel copy)
 //! releases/<RelVsn>/<Name>.rel              -> parsed .rel
-//! releases/<RelVsn>/start.boot              -> boot_bytes
+//! releases/<RelVsn>/start.boot              -> boot_bytes (any <name>.boot
+//!                                              occupies the slot)
 //! releases/<RelVsn>/relup                   -> relup_bytes
 //! releases/<RelVsn>/sys.config              -> sys_config_bytes
 //! releases/<RelVsn>/sys.config.src          -> sys_config_bytes
@@ -50,7 +51,9 @@
 //! tarball -- only the binary `start.boot` is included.  Callers using the
 //! standard OTP toolchain should expect `script_bytes` to always be `None`.
 //!
-//! Path traversal (`..` segments or absolute paths) is always rejected.
+//! Path traversal (`..` segments or absolute paths) is rejected for every
+//! classified data entry. Bare directory entries carry no data and are
+//! skipped before path validation and classification.
 //! The release descriptor identifies matching application directories.
 //! Separate directories that claim the same application name are rejected.
 
@@ -910,9 +913,9 @@ mod tests {
             reject_path_traversal("./lib/kernel-10.5/ebin/kernel.beam").unwrap(),
             "lib/kernel-10.5/ebin/kernel.beam"
         );
-        // Multiple consecutive slashes collapsed via empty-component skip.
+        // Consecutive separators collapse via the empty-component skip.
         assert_eq!(
-            reject_path_traversal("releases/1.0/myapp.rel").unwrap(),
+            reject_path_traversal("releases//1.0/myapp.rel").unwrap(),
             "releases/1.0/myapp.rel"
         );
     }

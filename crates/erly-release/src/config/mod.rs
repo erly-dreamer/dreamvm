@@ -3,9 +3,9 @@
 //!
 //! Two independent parsers cover the two config-file formats OTP
 //! releases use: [`parse_sys_config`] reads Erlang-term-shaped
-//! application environment files, [`parse_vm_args`] reads the
-//! line-oriented BEAM startup flag file. Both take bytes and return
-//! typed values; neither performs I/O.
+//! application environment files, [`parse_vm_args`] reads the BEAM
+//! startup flag file conventionally written one flag per line. Both
+//! take bytes and return typed values; neither performs I/O.
 //!
 //! ## Quick start
 //!
@@ -27,10 +27,14 @@
 //! OTP releases carry configuration in two files. `sys.config` (and
 //! its per-application sibling `app.config`) is a single Erlang term:
 //! a list of `{AppName, EnvList}` tuples, optionally interspersed
-//! with string-include directives. `vm.args` is the line-oriented
-//! flag file the BEAM launcher reads at startup, one flag per line.
-//! Together they describe how a release boots and what environment
-//! each application starts with.
+//! with string-include directives. `vm.args` is the BEAM startup flag
+//! file, conventionally written one flag per line. The `erl` launcher
+//! itself tokenizes `-args_file` content as one flat argv-like stream
+//! (`erlexec.c` `build_args_from_string`); [`parse_vm_args`] follows
+//! the release-file convention of line-based flag grouping instead
+//! (the known divergences are documented there). Together the two
+//! files describe how a release boots and what environment each
+//! application starts with.
 //!
 //! If you are coming from Rust and have not worked with OTP releases:
 //! these files are to an Erlang release what `Cargo.toml` plus CLI
