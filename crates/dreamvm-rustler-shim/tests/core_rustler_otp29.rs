@@ -1007,7 +1007,7 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
             // Dirty NIFs returning panicking `Error::Term` / `Error::RaiseTerm` also complete
             // cleanly with `DirtyCoreNifOutcome::Panicked`.
             let (tx1, rx1) = mpsc::channel();
-            assert!(spawn_dirty_core_nif(
+            spawn_dirty_core_nif(
                 SchedulerFlags::DirtyCpu,
                 ctx,
                 &domain,
@@ -1017,7 +1017,7 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx1.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            ));
+            );
             assert_eq!(
                 rx1.recv_timeout(Duration::from_secs(5)),
                 Ok(true),
@@ -1025,7 +1025,7 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
             );
 
             let (tx2, rx2) = mpsc::channel();
-            assert!(spawn_dirty_core_nif(
+            spawn_dirty_core_nif(
                 SchedulerFlags::DirtyCpu,
                 ctx,
                 &domain,
@@ -1035,7 +1035,7 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx2.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            ));
+            );
             assert_eq!(
                 rx2.recv_timeout(Duration::from_secs(5)),
                 Ok(true),
@@ -1043,7 +1043,7 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
             );
 
             let (tx3, rx3) = mpsc::channel();
-            assert!(spawn_dirty_core_nif(
+            spawn_dirty_core_nif(
                 SchedulerFlags::DirtyCpu,
                 ctx,
                 &domain,
@@ -1053,7 +1053,7 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
                 move |outcome| {
                     let _ = tx3.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            ));
+            );
             assert_eq!(
                 rx3.recv_timeout(Duration::from_secs(5)),
                 Ok(true),
@@ -1061,19 +1061,21 @@ fn panicking_error_term_and_raise_term_encoders_are_contained() {
             );
 
             let (tx4, rx4) = mpsc::channel();
-            assert!(spawn_dirty_core_nif(
+            spawn_dirty_core_nif(
                 SchedulerFlags::DirtyCpu,
                 ctx,
                 &domain,
                 None,
                 &[],
-                |_, _| Err(Error::RaiseTerm(Box::new(
-                    BothEncodeAndDropPanickingEncoder
-                ))),
+                |_, _| {
+                    Err(Error::RaiseTerm(Box::new(
+                        BothEncodeAndDropPanickingEncoder,
+                    )))
+                },
                 move |outcome| {
                     let _ = tx4.send(matches!(outcome, DirtyCoreNifOutcome::Panicked));
                 },
-            ));
+            );
             assert_eq!(
                 rx4.recv_timeout(Duration::from_secs(5)),
                 Ok(true),

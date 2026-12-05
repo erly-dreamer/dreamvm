@@ -2161,8 +2161,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
     args: &[BifVal<'call>],
     nif_fn: F,
     complete: C,
-) -> bool
-where
+) where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     C: FnOnce(DirtyCoreNifOutcome) + Send + 'static,
 {
@@ -2344,7 +2343,6 @@ where
         });
         complete_guard.finish(outcome);
     }));
-    true
 }
 
 /// Resume a completed [`DirtyCoreNifOutcome`] onto `ctx` if `caller_alive` is `true`,
@@ -2431,7 +2429,7 @@ where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
 {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let _ = spawn_dirty_core_nif(
+    spawn_dirty_core_nif(
         opts.flags,
         ctx,
         domain,

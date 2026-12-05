@@ -483,8 +483,9 @@ static ATTACH_GENERATION: AtomicU64 = AtomicU64::new(1);
 static ATTACHED_VM_HOSTS: LazyLock<Mutex<HashMap<usize, Weak<AttachedCoreVmState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Per-thread callsite cache holding only a [`Weak`] reference to the last attached VM
-/// so dropped VMs release all `OriginAlloc` bytes immediately.
+/// Per-thread callsite cache holding only a [`Weak`] reference to the last attached VM,
+/// so thread-local storage never keeps a dropped VM's state alive. In-flight dirty work
+/// and other owners hold their own strong references under their own lifecycles.
 struct NifCallCache {
     attach_gen: u64,
     resources_key: usize,
@@ -849,7 +850,7 @@ where
                 };
                 let Some(outcome) = finished else {
                     let state = Arc::clone(vm_state);
-                    let _ = spawn_dirty_core_nif(
+                    spawn_dirty_core_nif(
                         schedule,
                         env.ctx,
                         domain,
@@ -1165,6 +1166,7 @@ mod tests {
     use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_word::{AtomTable, NodeIdentityTable};
+    use std::sync::atomic::AtomicBool;
 
     fn test_callbacks(
         atoms: Arc<AtomTable>,
@@ -1226,14 +1228,28 @@ mod tests {
         out
     }
 
-    fn assert_cold_exception_atom(atoms: &AtomTable, expected: &str) {
+    fn assert_cold_error_atom(atoms: &AtomTable, expected: &str) {
         let pending = take_pending_cold_outcome().expect("pending cold exception");
         match *pending {
-            BifColdOutcome::Exception { reason_raw, .. } => {
+            BifColdOutcome::Exception {
+                class, reason_raw, ..
+            } => {
+                assert_eq!(class, ExcClass::Error);
                 let atom_id = reason_raw.as_atom().expect("atom reason");
                 assert_eq!(atoms.resolve(atom_id).as_deref(), Some(expected));
             }
             _ => panic!("expected raw cold exception `{expected}`"),
+        }
+    }
+
+    /// A NIF body that records whether admission let it run.
+    fn tracked_body(
+        ran: &Arc<AtomicBool>,
+    ) -> impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static {
+        let ran = Arc::clone(ran);
+        move |env, _| {
+            ran.store(true, Ordering::SeqCst);
+            Ok(42_i64.encode(env))
         }
     }
 
@@ -1254,12 +1270,23 @@ mod tests {
 
         let mut owner = RegionOwner::with_capacity(2048, 64);
 
-        // Before module load, `invoke_core_nif_on_env` raises `nif_not_loaded`.
-        let ret = run_nif_via_private(&mut owner, &atoms, &resources, TEST_MOD, &[], |env, _| {
-            Ok(42_i64.encode(env))
-        });
+        // Before module load, `invoke_core_nif_on_env` raises `nif_not_loaded`
+        // without running the body.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ret = run_nif_via_private(
+            &mut owner,
+            &atoms,
+            &resources,
+            TEST_MOD,
+            &[],
+            tracked_body(&ran),
+        );
         assert!(ret.is_err());
-        assert_cold_exception_atom(&atoms, "nif_not_loaded");
+        assert_cold_error_atom(&atoms, "nif_not_loaded");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "unloaded NIF body must not run"
+        );
 
         // Commit `TEST_MOD` via `CoreModuleNifLoader`.
         let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
@@ -1278,7 +1305,8 @@ mod tests {
         assert!(epoch_after > epoch_before);
         drop(host);
 
-        // First call populates the TLS cache; subsequent calls hit it lock-free.
+        // Admitted calls return the body's value and leave the TLS cache keyed
+        // to this VM, module, and epoch. Lock-path selection is not observed.
         for i in 0..8_i64 {
             let ret = run_nif_via_private(
                 &mut owner,
@@ -1306,11 +1334,21 @@ mod tests {
         // Deactivating the module bumps `module_epoch` and immediately rejects calls.
         assert!(vm_state.domain.deactivate_module(TEST_MOD));
         assert!(vm_state.domain.module_epoch() > epoch_after);
-        let ret = run_nif_via_private(&mut owner, &atoms, &resources, TEST_MOD, &[], |env, _| {
-            Ok(99_i64.encode(env))
-        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let ret = run_nif_via_private(
+            &mut owner,
+            &atoms,
+            &resources,
+            TEST_MOD,
+            &[],
+            tracked_body(&ran),
+        );
         assert!(ret.is_err());
-        assert_cold_exception_atom(&atoms, "nif_not_loaded");
+        assert_cold_error_atom(&atoms, "nif_not_loaded");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "deactivated NIF body must not run"
+        );
 
         // Dropping the lease + local `Arc` MUST leave zero strong references in TLS!
         drop(vm_state);
@@ -1491,7 +1529,7 @@ mod tests {
                 move |_, _| Err(Error::RaiseAtom(name)),
             );
             assert!(ret.is_err());
-            assert_cold_exception_atom(&atoms, name);
+            assert_cold_error_atom(&atoms, name);
 
             let ret_term = run_nif_via_private(
                 &mut owner,
@@ -1505,7 +1543,7 @@ mod tests {
                 },
             );
             assert!(ret_term.is_err());
-            assert_cold_exception_atom(&atoms, name);
+            assert_cold_error_atom(&atoms, name);
         }
 
         drop(vm_state);
@@ -1517,16 +1555,21 @@ mod tests {
         let atoms = AtomTable::with_bootstrap();
         let resources = SharedColdResourceTable::new();
         let mut owner = RegionOwner::with_capacity(256, 16);
+        let ran = Arc::new(AtomicBool::new(false));
         let ret = run_nif_via_private(
             &mut owner,
             &atoms,
             &resources,
             "Elixir.NoLeaseProbe",
             &[],
-            |env, _| Ok(1_i64.encode(env)),
+            tracked_body(&ran),
         );
         assert!(ret.is_err());
-        assert_cold_exception_atom(&atoms, "nif_not_loaded");
+        assert_cold_error_atom(&atoms, "nif_not_loaded");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "unleased NIF body must not run"
+        );
     }
 
     #[test]
