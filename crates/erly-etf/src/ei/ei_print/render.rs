@@ -797,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn deeply_nested_compounds_render_on_a_small_stack() {
+    fn deeply_nested_tuple_list_and_map_render_on_a_small_stack() {
         fn nested_tuple(mut term: Term, depth: usize) -> Term {
             for _ in 0..depth {
                 term = Term::Tuple(vec![term]);

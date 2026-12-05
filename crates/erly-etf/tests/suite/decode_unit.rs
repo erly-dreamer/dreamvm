@@ -851,7 +851,10 @@ fn export_ext_truncated_arity_read_reports_truncated() {
     v.extend_from_slice(&make_node_utf8_atom("erlang"));
     v.extend_from_slice(&make_node_utf8_atom("abs"));
     v.extend_from_slice(&[98]); // INTEGER_EXT tag, body missing
-    assert_eq!(decode_with_prefix(&with_prefix(v)), Err(DecodeError::Truncated));
+    assert_eq!(
+        decode_with_prefix(&with_prefix(v)),
+        Err(DecodeError::Truncated)
+    );
 }
 
 #[test]
@@ -2029,8 +2032,14 @@ fn encode_new_fun_old_index_above_255_round_trips_via_integer_ext() {
         free_vars: vec![],
     };
     // 0..=255 encodes as SMALL_INTEGER_EXT (97)...
-    assert_eq!(encode_with_prefix(&Term::new_fun(fun(0)))[OLD_INDEX_TAG], 97);
-    assert_eq!(encode_with_prefix(&Term::new_fun(fun(255)))[OLD_INDEX_TAG], 97);
+    assert_eq!(
+        encode_with_prefix(&Term::new_fun(fun(0)))[OLD_INDEX_TAG],
+        97
+    );
+    assert_eq!(
+        encode_with_prefix(&Term::new_fun(fun(255)))[OLD_INDEX_TAG],
+        97
+    );
     // ...everything else as INTEGER_EXT (98).
     let bytes = encode_with_prefix(&Term::new_fun(fun(256)));
     assert_eq!(bytes[OLD_INDEX_TAG], 98);
