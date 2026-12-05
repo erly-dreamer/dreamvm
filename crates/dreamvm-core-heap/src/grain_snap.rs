@@ -10,7 +10,6 @@
 //! `ExternalId`, `ColdHandle`, `MatchCtx`, or `NativeRecord`) use portable ETF v131
 //! when the encoder supports those terms.
 
-use core::cmp::Ordering;
 use core::fmt;
 use std::collections::{HashMap, HashSet};
 
@@ -1642,11 +1641,12 @@ fn rekey_remapped_maps_in_young(
                     let old_ro = &target.old[..target.old_top];
                     let read = TurnRead::new([young_ro, old_ro, &target.lit, &[]], &target.bins);
                     crate::compare::beam_cmp(read, Some(atoms), *ka, *kb, true)
-                        .then(Ordering::Equal)
                 });
 
-                // Reserve worst-case CHAMP trie capacity so `alloc_hamt_from_pairs`
-                // never overflows or triggers `collect_minor` mid-rekey.
+                // Reserve staging capacity so `alloc_hamt_from_pairs` never spills or runs
+                // `collect_minor` mid-rekey; the young region may grow geometrically past the
+                // requested free words, and the replaced trie's words stay until the next
+                // collection reclaims them.
                 let est_words = pairs.len().saturating_mul(64).saturating_add(128);
                 target.reserve_young(est_words);
                 let (new_ptr, overflow) = target

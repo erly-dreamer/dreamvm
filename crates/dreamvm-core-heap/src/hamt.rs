@@ -1579,22 +1579,22 @@ fn hamt_insert_collision(
     val: RawWord,
     pair_cnt: usize,
 ) -> Result<Option<(RawWord, bool)>, HeapErr> {
-    let mut kvs = {
+    // Scan the stored body by borrow first: an unchanged or missing key must not pay for a clone.
+    let body = {
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
         tail.get(2..2 + 2 * pair_cnt)
             .ok_or(HeapErr::BadMap)?
-            .to_vec()
     };
     let mut at_pair: Option<usize> = None;
+    let mut replace_at: Option<usize> = None;
     for i in 0..pair_cnt {
-        let leaf_key = kvs[2 * i];
-        let leaf_val = kvs[2 * i + 1];
+        let leaf_key = body[2 * i];
+        let leaf_val = body[2 * i + 1];
         match crate::compare::beam_cmp_in_heap(heap, atoms, key, leaf_key, true) {
             core::cmp::Ordering::Equal if leaf_val == val => return Ok(None),
             core::cmp::Ordering::Equal => {
-                kvs[2 * i] = key;
-                kvs[2 * i + 1] = val;
-                return Ok(Some((pack_collision_node(heap, &kvs), false)));
+                replace_at = Some(i);
+                break;
             }
             core::cmp::Ordering::Less => {
                 if at_pair.is_none() {
@@ -1603,6 +1603,12 @@ fn hamt_insert_collision(
             }
             core::cmp::Ordering::Greater => {}
         }
+    }
+    let mut kvs = body.to_vec();
+    if let Some(i) = replace_at {
+        kvs[2 * i] = key;
+        kvs[2 * i + 1] = val;
+        return Ok(Some((pack_collision_node(heap, &kvs), false)));
     }
     let insert_at = at_pair.unwrap_or(pair_cnt);
     kvs.splice(2 * insert_at..2 * insert_at, [key, val]);
@@ -1723,23 +1729,29 @@ fn hamt_update_existing_collision(
     val: RawWord,
     pair_cnt: usize,
 ) -> Result<UpdateExisting, HeapErr> {
-    let mut kvs = {
+    // Scan the stored body by borrow first: an absent key must not pay for a clone.
+    let body = {
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
         tail.get(2..2 + 2 * pair_cnt)
             .ok_or(HeapErr::BadMap)?
-            .to_vec()
     };
+    let mut at: Option<usize> = None;
     for i in 0..pair_cnt {
-        if hamt_keys_eq_in_heap(heap, atoms, kvs[2 * i], key) {
-            if kvs[2 * i + 1] == val {
-                return Ok(UpdateExisting::Unchanged);
-            }
-            kvs[2 * i] = key;
-            kvs[2 * i + 1] = val;
-            return Ok(UpdateExisting::Replaced(pack_collision_node(heap, &kvs)));
+        if hamt_keys_eq_in_heap(heap, atoms, body[2 * i], key) {
+            at = Some(i);
+            break;
         }
     }
-    Ok(UpdateExisting::Absent)
+    let Some(i) = at else {
+        return Ok(UpdateExisting::Absent);
+    };
+    if body[2 * i + 1] == val {
+        return Ok(UpdateExisting::Unchanged);
+    }
+    let mut kvs = body.to_vec();
+    kvs[2 * i] = key;
+    kvs[2 * i + 1] = val;
+    Ok(UpdateExisting::Replaced(pack_collision_node(heap, &kvs)))
 }
 
 /// Path-copying removal of the key `=:=` to `key` from a large map: `None` when absent.
@@ -1829,20 +1841,22 @@ fn hamt_remove_rec(
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
         match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
             HamtNodeView::Collision { pair_cnt, .. } => {
-                let mut kvs = tail
-                    .get(2..2 + 2 * pair_cnt)
-                    .ok_or(HeapErr::BadMap)?
-                    .to_vec();
+                // Scan the stored body by borrow first: an absent key must not pay for a clone.
+                let body = {
+                    let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+                    tail.get(2..2 + 2 * pair_cnt).ok_or(HeapErr::BadMap)?
+                };
                 let mut found = None;
                 for i in 0..pair_cnt {
-                    if hamt_keys_eq_in_heap(heap, atoms, kvs[2 * i], key) {
-                        found = Some((i, kvs[2 * i + 1]));
+                    if hamt_keys_eq_in_heap(heap, atoms, body[2 * i], key) {
+                        found = Some((i, body[2 * i + 1]));
                         break;
                     }
                 }
                 let Some((at, removed_val)) = found else {
                     return Ok(Removal::Absent);
                 };
+                let mut kvs = body.to_vec();
                 kvs.drain(2 * at..2 * at + 2);
                 return Ok(if kvs.len() == 2 {
                     Removal::Singleton {
