@@ -25,9 +25,6 @@ const EMBEDDED_RUST_TOOLCHAIN_TOML: &str = include_str!("../../../rust-toolchain
 const EMBEDDED_COMPAT_MATRIX_MD: &str =
     include_str!("../../../docs/reference/beam-compat-matrix.md");
 
-/// ERTS release shipped by the `mise.toml`-pinned OTP (`OTP 29.1.2` -> `erts-17.1.1`).
-pub const PINNED_ERTS_VERSION: &str = "17.1.1";
-
 /// OTP-unspecified traversal orders, table identifiers, and internal sizing
 /// counters where DREAM uses its own safe-Rust representation rather than
 /// reproducing ERTS layout details.
@@ -85,7 +82,7 @@ pub struct RuntimeCapabilities {
     pub jit: bool,
     /// Tier-1 `.text` object AOT emission and static binding support on this target.
     pub aot: bool,
-    /// Erlang distribution protocol support (`erly-dist` / `net_kernel`).
+    /// Erlang distribution protocol support (`cluster` Cargo feature / `net_kernel`).
     pub distribution: bool,
     /// Source-compatible Rustler NIF bridge (`dreamvm-rustler-shim`).
     pub rustler: bool,
@@ -208,7 +205,7 @@ fn cached_toolchain_pins() -> &'static ToolchainPins {
         dreamvm_version: env!("CARGO_PKG_VERSION"),
         otp_release: extract_toml_string(EMBEDDED_OTP_MATRIX_TOML, "canonical", "erlang")
             .unwrap_or("unknown"),
-        erts_version: PINNED_ERTS_VERSION,
+        erts_version: crate::config_pins::PINNED_ERTS_VERSION,
         elixir_version: extract_toml_string(EMBEDDED_OTP_MATRIX_TOML, "canonical", "elixir")
             .unwrap_or("unknown"),
         gleam_version: extract_toml_string(EMBEDDED_OTP_MATRIX_TOML, "canonical", "gleam")
@@ -225,6 +222,12 @@ fn cached_doc_matrix_counts() -> ParsedDocMatrixCounts {
     *COUNTS.get_or_init(|| parse_compat_matrix_counts(EMBEDDED_COMPAT_MATRIX_MD))
 }
 
+/// Extract one `key = "value"` entry from an embedded pin file.
+///
+/// Only the plain grammar the embedded pins use is recognized: single-line
+/// `[section]` headers and one-line string values; a `#` inside a value would
+/// be treated as a comment start. Missing entries return `None` (the report
+/// falls back to `unknown`).
 fn extract_toml_string(source: &'static str, section: &str, key: &str) -> Option<&'static str> {
     let mut in_section = false;
     for raw_line in source.lines() {
