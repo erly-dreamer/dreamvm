@@ -69,6 +69,15 @@ use erly_symbols::Atom;
 /// every branch that matches the shape are accumulated; branches that
 /// do not match are classified as `Completeness::Partial`. Identical
 /// specs appearing in several branches are appended, not deduplicated.
+///
+/// The analysis recurses once per nested cerl node. Modules decoded by
+/// [`crate::core_erlang::from_term`] arrive nested at most
+/// [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH) levels deep; a
+/// `Module` assembled by hand is not depth-checked (the same stance as
+/// `core_erlang` itself). That decoder limit is an input bound, not a
+/// bound on this walk: binding right-hand sides are resolved eagerly at
+/// their binding, and substitution can expand the body past its decoded
+/// nesting, so the walk is bounded only by the tree the caller hands in.
 pub fn extract_child_specs(module: &Module) -> Option<SupervisorChildSpecs> {
     let init1 = FunctionName {
         name: Atom::known("init"),
@@ -784,8 +793,8 @@ impl ExtractCtx {
     /// Parse one child spec term into a `ChildSpec`.
     fn extract_one_child(&self, term: &Term) -> Result<ChildSpec, &'static str> {
         match term {
-            Term::Map(pairs) => self.extract_map_form(pairs),
-            Term::Tuple(elems) if elems.len() == 6 => self.extract_tuple_form(elems),
+            Term::Map(pairs) => Ok(self.extract_map_form(pairs)),
+            Term::Tuple(elems) if elems.len() == 6 => Ok(self.extract_tuple_form(elems)),
             _ => Err("unrecognised child spec shape (neither map nor 6-tuple)"),
         }
     }
@@ -805,7 +814,10 @@ impl ExtractCtx {
     /// - `type` defaults to `worker`.
     /// - `modules` defaults to the start module when the start MFA is known,
     ///   otherwise `Unknown`.
-    fn extract_map_form(&self, pairs: &[(Term, Term)]) -> Result<ChildSpec, &'static str> {
+    ///
+    /// A literal map always has a fully-known key set, so absent keys always
+    /// get their defaults.
+    fn extract_map_form(&self, pairs: &[(Term, Term)]) -> ChildSpec {
         // Build a key->value lookup by atom key.
         let mut map: HashMap<&str, &Term> = HashMap::new();
         for (k, v) in pairs {
@@ -857,7 +869,7 @@ impl ExtractCtx {
             None => Resolved::Known(false), // OTP default
         };
 
-        Ok(ChildSpec {
+        ChildSpec {
             id,
             start,
             restart,
@@ -865,7 +877,7 @@ impl ExtractCtx {
             child_type,
             modules,
             significant,
-        })
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -873,7 +885,7 @@ impl ExtractCtx {
     // ---------------------------------------------------------------------------
 
     /// Extract from `{Id, {M,F,Args}, Restart, Shutdown, Type, Modules}`.
-    fn extract_tuple_form(&self, elems: &[Term]) -> Result<ChildSpec, &'static str> {
+    fn extract_tuple_form(&self, elems: &[Term]) -> ChildSpec {
         let id = Resolved::Known(elems[0].clone());
         let start = extract_start_mfa(&elems[1]);
         let restart = extract_restart(&elems[2]);
@@ -884,7 +896,7 @@ impl ExtractCtx {
         // tuple->map conversion (`supervisor.erl::check_childspec/2`).
         let significant = Resolved::Known(false);
 
-        Ok(ChildSpec {
+        ChildSpec {
             id,
             start,
             restart,
@@ -892,7 +904,7 @@ impl ExtractCtx {
             child_type,
             modules,
             significant,
-        })
+        }
     }
 
     fn mark_partial(&mut self, reason: &'static str) {
@@ -965,9 +977,9 @@ fn extract_shutdown(term: &Term) -> Resolved<Shutdown> {
         // Any non-negative integer is a valid OTP shutdown timeout per
         // `supervisor.erl::validShutdown/1`; `term_to_u64` covers all three
         // integer wire shapes (SmallInteger, Integer, BigInt that fits u64).
-        // BigInt values that exceed `u64::MAX` collapse to `Unknown` -- the
-        // typed representation can't carry them, and they are nonsensical as
-        // millisecond timeouts.
+        // BigInt values that exceed `u64::MAX` collapse to `Unknown` --
+        // the typed `Shutdown::Timeout(u64)` representation cannot carry
+        // them.
         _ => match erly_etf::term_to_u64(term) {
             Some(n) => Resolved::Known(Shutdown::Timeout(n)),
             None => Resolved::Unknown,
@@ -1383,12 +1395,10 @@ fn is_match_fail_primop(name: &Cerl) -> bool {
 /// return `true` (conservative): the runtime value might be a list, so we
 /// treat the branch as a potential supervisor and let `extract_child_list`
 /// mark it `Partial`. This preserves the existing `Partial` behaviour for
-/// helper-function-built child lists while still rejecting cases where the
-/// second element is provably not a list (e.g. `make_ref()` whose return is
-/// a `Cerl::Call` node -- which is NOT this function's false case; we return
-/// true there too). The decisive rejection is for literal non-lists: a
-/// gen_server that returns `{ok, some_atom}` or `{ok, {Pid, Ref}}` where
-/// `Ref` is a literal ref term, etc.
+/// helper-function-built child lists. The decisive rejection is for
+/// statically-known non-lists: a gen_server that returns
+/// `{ok, some_atom}` or `{ok, {Pid, Ref}}` where `Ref` is a literal ref
+/// term, etc.
 ///
 /// In practice the important distinction is `{ok, {SupFlags, ChildList}}`
 /// (where ChildList is a literal-list or cons-spine) vs. `{ok, non_tuple}`
@@ -1786,6 +1796,21 @@ mod tests {
         assert!(ctx.found_sup_shape);
         assert_eq!(ctx.specs.len(), 1);
         assert_eq!(ctx.completeness, Completeness::Complete);
+        // Identity: the one spec must be the empty-map child from the
+        // inner binding's singleton list, not anything derived from the
+        // outer `Nil` binding it shadows.
+        assert_eq!(
+            ctx.specs[0],
+            ChildSpec {
+                id: Resolved::Unknown,
+                start: Resolved::Unknown,
+                restart: Resolved::Known(RestartType::Permanent),
+                shutdown: Resolved::Known(Shutdown::Timeout(5000)),
+                child_type: Resolved::Known(ChildType::Worker),
+                modules: Resolved::Unknown,
+                significant: Resolved::Known(false),
+            }
+        );
     }
 
     #[test]
@@ -1891,21 +1916,27 @@ mod tests {
     fn multi_var_let_resolves_all_bound_vars() {
         // The compiler can emit a multi-value `let` when several bindings
         // are computed together:
-        //   let <Id, ChildSpecs> =
-        //         <worker_x,
-        //          [ {Id, {my_worker,start_link,[]},
-        //             permanent, 5000, worker, [my_worker]} ]>
-        //   in {ok, {#{}, ChildSpecs}}
+        //   let <Id, Other> = <worker_x, 5000>
+        //   in  let <ChildSpecs> =
+        //             [ {Id, {my_worker,start_link,[]},
+        //                permanent, Other, worker, [my_worker]} ]
+        //       in  {ok, {#{}, ChildSpecs}}
         // The `arg` is a c_values node whose arity matches the var count.
-        // Both bindings are load-bearing: `ChildSpecs` is needed to reach
-        // the child list at all, and `Id` is needed for the 6-tuple's id
-        // field to resolve. This exercises the multi-var env extension end
-        // to end through `analyse_with_env`.
+        // Core Erlang is SSA, so the c_values elements reference only
+        // enclosing bindings; the later `Id` and `Other` reads happen in the
+        // inner let's right-hand side, through the environment the multi-var
+        // let installed. All three bindings are load-bearing: `Id` and
+        // `Other` feed the 6-tuple's id and shutdown fields and
+        // `ChildSpecs` is needed to reach the child list at all. This
+        // exercises the multi-var env extension end to end through
+        // `analyse_with_env`.
         let id_var = cerl_var("Id");
+        let other_var = cerl_var("Other");
         let child_specs_var = cerl_var("ChildSpecs");
 
         // A partially-literal 6-tuple whose id element is the bound `Id`
-        // var; every other element is a literal.
+        // var and whose shutdown element is the bound `Other` var; every
+        // other element is a literal.
         let spec_tuple = Cerl::Tuple(CTuple {
             anno: Vec::new(),
             es: vec![
@@ -1916,7 +1947,7 @@ mod tests {
                     Term::Nil,
                 ])),
                 lit_atom("permanent"),
-                lit_term(Term::Integer(5000)),
+                other_var.clone(),
                 lit_atom("worker"),
                 lit_term(Term::List {
                     elements: vec![Term::Atom(Atom::known("my_worker"))],
@@ -1933,14 +1964,24 @@ mod tests {
             tl: Box::new(lit_term(Term::Nil)),
         });
 
+        // Inner single-var let: binding `ChildSpecs` reads `Id` through the
+        // environment the outer multi-var let installed (SSA-legal: free
+        // variables of a right-hand side are bound before the binding).
+        let inner = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![child_specs_var.clone()],
+            arg: Box::new(child_list),
+            body: Box::new(cerl_supervisor_return(child_specs_var)),
+        });
+
         let node = Cerl::Let(CLet {
             anno: Vec::new(),
-            vars: vec![id_var, child_specs_var.clone()],
+            vars: vec![id_var, cerl_var("Other")],
             arg: Box::new(Cerl::Values(CValues {
                 anno: Vec::new(),
-                es: vec![lit_atom("worker_x"), child_list],
+                es: vec![lit_atom("worker_x"), lit_term(Term::Integer(5000))],
             })),
-            body: Box::new(cerl_supervisor_return(child_specs_var)),
+            body: Box::new(inner),
         });
 
         let mut ctx = ExtractCtx::default();
@@ -1956,6 +1997,8 @@ mod tests {
             spec.id,
             Resolved::Known(Term::Atom(Atom::known("worker_x")))
         );
+        // `Other` resolved through the second binding of the multi-var let.
+        assert_eq!(spec.shutdown, Resolved::Known(Shutdown::Timeout(5000)));
         // The rest of the tuple resolved (proving `ChildSpecs` reached the
         // list and every field folded).
         assert_eq!(spec.restart, Resolved::Known(RestartType::Permanent));

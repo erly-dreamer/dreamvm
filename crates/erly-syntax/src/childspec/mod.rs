@@ -11,7 +11,7 @@
 //!
 //! ```
 //! use erly_syntax::childspec::{extract_child_specs, Modules, Resolved};
-//! use erly_syntax::core_erlang::{Cerl, CFun, CLiteral, FunctionName, Module};
+//! use erly_syntax::core_erlang::{CVar, Cerl, CFun, CLiteral, FunctionName, Module, VarName};
 //! use erly_etf::Term;
 //! use erly_symbols::Atom;
 //!
@@ -42,7 +42,10 @@
 //!         FunctionName { name: Atom::known("init"), arity: 1 },
 //!         Cerl::Fun(CFun {
 //!             anno: Vec::new(),
-//!             vars: Vec::new(),
+//!             vars: vec![Cerl::Var(CVar {
+//!                 anno: Vec::new(),
+//!                 name: VarName::Atom(Atom::known("_Config")),
+//!             })],
 //!             body: Box::new(Cerl::Literal(CLiteral {
 //!                 anno: Vec::new(),
 //!                 val: init_return,
@@ -74,9 +77,11 @@
 //! specs straight off the IR, the same way a Rust const-evaluator
 //! reads literal arguments off an AST. A spec built at run time from
 //! some literal and some computed parts (a map or tuple with a variable
-//! value) keeps its literal fields as `Known`; every field that is not a
-//! literal (a variable, a helper-call result) surfaces as
-//! [`Resolved::Unknown`] rather than a fabricated value. A map spec whose
+//! value) keeps its literal fields as `Known`; a variable bound by a
+//! `let` to a literal value resolves to that value, while any field
+//! that is genuinely non-literal (a helper-call result, an unresolvable
+//! variable) surfaces as [`Resolved::Unknown`] rather than a fabricated
+//! value. A map spec whose
 //! key set is not fully literal (an updated base map, a computed key) gets
 //! no OTP defaults for absent keys: those fields are `Unknown` too.
 //!
@@ -101,11 +106,11 @@
 //!   free-form `id` field and for literal child specs at the cerl level.
 //! - `erly-symbols` - identity types ([`erly_symbols::Atom`]) used by
 //!   the typed fields.
-//! - `erly-supervisor` - the sibling BIF codec for talking to a running
+//! - `erly-inspect` - live supervisor clients (`erly_inspect::supervisor`,
+//!   with `blocking` and `tokio` submodules) for talking to a running
 //!   supervisor over a dist connection (e.g. `which_children/1`). Use
 //!   this crate when you want the static spec from the source; use
-//!   `erly-supervisor-blocking` / `erly-supervisor-tokio` when you want
-//!   the live child list at runtime.
+//!   `erly-inspect` when you want the live child list at runtime.
 //!
 //! ## Runtime stance and limitations
 //!
