@@ -472,10 +472,17 @@ fn error_instruction_shape_prim_load_not_list() {
     ])];
     let term = script_term("t", "1", insts);
     let err = from_term(term).unwrap_err();
-    assert!(
-        matches!(err, BootScriptError::InstructionShape { tag, field: "payload", .. } if tag == "primLoad"),
-        "primLoad payload failure must name the payload slot: {err}"
-    );
+    match err {
+        BootScriptError::InstructionShape { tag, field, got } => {
+            assert_eq!(tag, "primLoad", "instruction tag carried");
+            assert_eq!(field, "payload", "failing slot named");
+            assert!(
+                matches!(got, erly_etf::TermDescription::Atom(ref a) if a == "not_a_list"),
+                "offending term described, got {got}"
+            );
+        }
+        other => panic!("expected InstructionShape, got {other:?}"),
+    }
 }
 
 #[test]
@@ -487,32 +494,149 @@ fn error_instruction_shape_kernel_process_wrong_arity() {
     ])];
     let term = script_term("t", "1", insts);
     let err = from_term(term).unwrap_err();
-    assert!(
-        matches!(err, BootScriptError::InstructionShape { tag, field: "payload", .. } if tag == "kernelProcess"),
-        "kernelProcess arity failure must name the payload slot: {err}"
-    );
+    match err {
+        BootScriptError::InstructionShape { tag, field, got } => {
+            assert_eq!(tag, "kernelProcess", "instruction tag carried");
+            assert_eq!(field, "payload", "failing slot named");
+            assert!(
+                matches!(got, erly_etf::TermDescription::Tuple(2)),
+                "2-tuple described, got {got}"
+            );
+        }
+        other => panic!("expected InstructionShape, got {other:?}"),
+    }
 }
 
 /// An MFA-internal failure must carry the failing field role alongside the
-/// instruction tag, so `{apply, {42, start, []}}` reports the module slot
-/// rather than a bare payload shape.
+/// instruction tag, in the typed variant and in its Display output, so
+/// `{apply, {42, start, []}}` reports the module slot rather than a bare
+/// payload shape.
 #[test]
 fn error_instruction_shape_names_the_mfa_field() {
-    let mfa = Term::Tuple(vec![
-        Term::SmallInteger(42),
-        atom_term("start"),
-        list_term(vec![atom_term("normal")]),
-    ]);
-    let insts = vec![Term::Tuple(vec![atom_term("apply"), mfa])];
-    let term = script_term("t", "1", insts);
-    let err = from_term(term).unwrap_err();
-    match err {
-        BootScriptError::InstructionShape { tag, field, got } => {
-            assert_eq!(tag, "apply", "instruction tag carried");
-            assert_eq!(field, "mfa module", "failing MFA slot named");
+    let cases = [
+        (
+            Term::Tuple(vec![
+                Term::SmallInteger(42),
+                atom_term("start"),
+                list_term(vec![atom_term("normal")]),
+            ]),
+            "mfa module",
+        ),
+        (
+            Term::Tuple(vec![
+                atom_term("user_drv"),
+                Term::SmallInteger(42),
+                list_term(vec![atom_term("normal")]),
+            ]),
+            "mfa function",
+        ),
+        (
+            Term::Tuple(vec![
+                atom_term("user_drv"),
+                atom_term("start"),
+                Term::SmallInteger(42),
+            ]),
+            "mfa args",
+        ),
+    ];
+
+    for (mfa, field) in cases {
+        let insts = vec![Term::Tuple(vec![atom_term("apply"), mfa])];
+        let term = script_term("t", "1", insts);
+        let err = from_term(term).unwrap_err();
+        let displayed = err.to_string();
+        match err {
+            BootScriptError::InstructionShape {
+                tag,
+                field: slot,
+                got,
+            } => {
+                assert_eq!(tag, "apply", "instruction tag carried");
+                assert_eq!(slot, field, "failing MFA slot named");
+                assert!(
+                    matches!(got, erly_etf::TermDescription::Integer(42)),
+                    "offending term described, got {got}"
+                );
+            }
+            other => panic!("expected InstructionShape, got {other:?}"),
+        }
+        // The Display must render the slot name too, so a reader of the
+        // message alone can tell which MFA slot was rejected.
+        assert_eq!(
+            displayed,
+            format!("instruction `apply` has wrong payload shape ({field}): integer 42"),
+            "display must name the failing slot"
+        );
+    }
+}
+
+/// A charlist carrying a non-integer element must report the offending
+/// element itself, not just the enclosing list: `{script, {[bad], "1"}, []}`
+/// names `atom bad` in the identifier error, and a malformed path entry
+/// names its element in the instruction-shape error.
+#[test]
+fn error_malformed_charlist_reports_the_offending_element() {
+    let bad_charlist = list_term(vec![atom_term("bad")]);
+
+    let name_err = from_term(Term::Tuple(vec![
+        atom_term("script"),
+        Term::Tuple(vec![bad_charlist.clone(), str_term("1")]),
+        Term::Nil,
+    ]))
+    .unwrap_err();
+    match name_err {
+        BootScriptError::BadIdentifier { detail, got } => {
             assert!(
-                matches!(got, erly_etf::TermDescription::Integer(42)),
-                "offending term described, got {got}"
+                detail.starts_with("Name slot"),
+                "name slot named in detail, got: {detail}"
+            );
+            assert_eq!(
+                got,
+                erly_etf::TermDescription::Atom("bad".to_string()),
+                "offending element described, got {got}"
+            );
+        }
+        other => panic!("expected BadIdentifier, got {other:?}"),
+    }
+
+    let vsn_err = from_term(Term::Tuple(vec![
+        atom_term("script"),
+        Term::Tuple(vec![str_term("app"), bad_charlist.clone()]),
+        Term::Nil,
+    ]))
+    .unwrap_err();
+    match vsn_err {
+        BootScriptError::BadIdentifier { detail, got } => {
+            assert!(
+                detail.starts_with("Vsn slot"),
+                "vsn slot named in detail, got: {detail}"
+            );
+            assert_eq!(
+                got,
+                erly_etf::TermDescription::Atom("bad".to_string()),
+                "offending element described, got {got}"
+            );
+        }
+        other => panic!("expected BadIdentifier, got {other:?}"),
+    }
+
+    let path_err = from_term(script_term(
+        "t",
+        "1",
+        vec![Term::Tuple(vec![
+            atom_term("path"),
+            list_term(vec![bad_charlist]),
+        ])],
+    ))
+    .unwrap_err();
+    match path_err {
+        BootScriptError::InstructionShape { tag, field, got } => {
+            assert_eq!(tag, "path", "instruction tag carried");
+            assert_eq!(field, "entry", "failing path entry named");
+            assert_eq!(
+                got,
+                erly_etf::TermDescription::Atom("bad".to_string()),
+                "offending element described, got {got}"
             );
         }
         other => panic!("expected InstructionShape, got {other:?}"),
@@ -566,7 +690,30 @@ fn decode_all_seven_instructions() {
     ];
     let term = script_term("Erlang/OTP", "27", insts);
     let script = from_term(term).unwrap();
-    assert_eq!(script.instructions.len(), 7);
+    // The seven instructions decode in source order with their full values.
+    assert_eq!(
+        script.instructions,
+        vec![
+            Instruction::PreLoaded(vec![Atom::known("erlang")]),
+            Instruction::Progress(atom_term("preloaded")),
+            Instruction::Path(vec!["$ROOT/lib".to_string()]),
+            Instruction::PrimLoad(vec![Atom::known("kernel")]),
+            Instruction::KernelLoadCompleted,
+            Instruction::KernelProcess {
+                server: Atom::known("application_controller"),
+                mfa: ApplyMfa {
+                    module: Atom::known("kernel"),
+                    function: Atom::known("start"),
+                    args: vec![atom_term("normal"), Term::Nil],
+                }
+            },
+            Instruction::Apply(ApplyMfa {
+                module: Atom::known("application"),
+                function: Atom::known("start_boot"),
+                args: vec![atom_term("kernel"), atom_term("permanent")],
+            }),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +741,6 @@ fn parse_bytes_minimal_valid() {
     };
     let bytes = erly_release::boot_script::encode_bytes(&script);
     let parsed = erly_release::boot_script::parse_bytes(&bytes).unwrap();
-    assert_eq!(parsed.name, "test");
-    assert_eq!(parsed.vsn, "1.0");
+    // Byte round trip of the complete typed value, empty list included.
+    assert_eq!(parsed, script);
 }

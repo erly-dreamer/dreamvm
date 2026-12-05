@@ -11,6 +11,40 @@ fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
 }
 
+/// The exact term shape `encode_string` produces: codepoints <= 255 as
+/// `SmallInteger`, larger codepoints as `Integer`, empty as `Nil`.
+fn string_term(s: &str) -> Term {
+    if s.is_empty() {
+        return Term::Nil;
+    }
+    let elements: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let cp = c as u32;
+            if cp <= 255 {
+                Term::SmallInteger(cp as u8)
+            } else {
+                Term::Integer(cp as i32)
+            }
+        })
+        .collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn list_term(elements: Vec<Term>) -> Term {
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
 /// Build a script with a single instruction for to_term shape assertions.
 fn script_with(name: &str, vsn: &str, inst: Instruction) -> BootScript {
     BootScript {
@@ -59,6 +93,8 @@ fn to_term_identifier_is_2_tuple_of_strings() {
     match id {
         Term::Tuple(ref elems) => {
             assert_eq!(elems.len(), 2);
+            assert_eq!(&elems[0], &string_term("Test"), "name slot");
+            assert_eq!(&elems[1], &string_term("1.2.3"), "vsn slot");
         }
         other => panic!("expected id Tuple, got {:?}", other),
     }
@@ -83,6 +119,11 @@ fn to_term_preloaded() {
         Term::Tuple(elems) => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "preLoaded"));
             assert_eq!(elems.len(), 2);
+            assert_eq!(
+                &elems[1],
+                &list_term(vec![atom_term("erlang"), atom_term("erts_internal")]),
+                "module list payload"
+            );
         }
         other => panic!("expected Tuple, got {:?}", other),
     }
@@ -96,6 +137,7 @@ fn to_term_progress() {
 
     match &insts[0] {
         Term::Tuple(elems) => {
+            assert_eq!(elems.len(), 2);
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "progress"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "preloaded"));
         }
@@ -116,8 +158,13 @@ fn to_term_path() {
     match &insts[0] {
         Term::Tuple(elems) => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "path"));
-            // Path entries are encoded as string terms (list or Nil).
-            assert!(matches!(&elems[1], Term::List { .. }));
+            assert_eq!(elems.len(), 2);
+            // Path entries are encoded as a list of string terms (or Nil).
+            assert_eq!(
+                &elems[1],
+                &list_term(vec![string_term("$ROOT/lib/kernel/ebin")]),
+                "encoded path list"
+            );
         }
         other => panic!("expected Tuple, got {:?}", other),
     }
@@ -137,6 +184,11 @@ fn to_term_prim_load() {
         Term::Tuple(elems) => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "primLoad"));
             assert_eq!(elems.len(), 2);
+            assert_eq!(
+                &elems[1],
+                &list_term(vec![atom_term("kernel"), atom_term("stdlib")]),
+                "module list payload"
+            );
         }
         other => panic!("expected Tuple, got {:?}", other),
     }
@@ -179,8 +231,15 @@ fn to_term_kernel_process() {
             assert_eq!(elems.len(), 3);
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "kernelProcess"));
             assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "application_controller"));
-            // MFA is a 3-tuple.
-            assert!(matches!(&elems[2], Term::Tuple(inner) if inner.len() == 3));
+            // MFA: {kernel, start, [normal, nil]} as a 3-tuple of exact terms.
+            assert_eq!(
+                &elems[2],
+                &Term::Tuple(vec![
+                    atom_term("kernel"),
+                    atom_term("start"),
+                    list_term(vec![atom_term("normal"), Term::Nil]),
+                ])
+            );
         }
         other => panic!("expected Tuple, got {:?}", other),
     }
@@ -204,7 +263,14 @@ fn to_term_apply() {
         Term::Tuple(elems) => {
             assert_eq!(elems.len(), 2);
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "apply"));
-            assert!(matches!(&elems[1], Term::Tuple(inner) if inner.len() == 3));
+            assert_eq!(
+                &elems[1],
+                &Term::Tuple(vec![
+                    atom_term("application"),
+                    atom_term("start_boot"),
+                    list_term(vec![atom_term("kernel"), atom_term("permanent")]),
+                ])
+            );
         }
         other => panic!("expected Tuple, got {:?}", other),
     }
@@ -222,7 +288,39 @@ fn to_term_empty_prim_load_produces_nil() {
 
     match &insts[0] {
         Term::Tuple(elems) => {
-            assert!(matches!(&elems[1], Term::Nil));
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "primLoad"));
+            assert_eq!(&elems[1], &Term::Nil);
+        }
+        other => panic!("expected Tuple, got {:?}", other),
+    }
+}
+
+#[test]
+fn to_term_empty_path_produces_nil() {
+    let script = script_with("t", "1", Instruction::Path(vec![]));
+    let term = to_term(&script);
+    let insts = extract_instructions(term);
+
+    match &insts[0] {
+        Term::Tuple(elems) => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "path"));
+            assert_eq!(elems.len(), 2);
+            assert_eq!(&elems[1], &Term::Nil, "empty path list encodes as Nil");
+        }
+        other => panic!("expected Tuple, got {:?}", other),
+    }
+}
+
+#[test]
+fn to_term_empty_preloaded_produces_nil() {
+    let script = script_with("t", "1", Instruction::PreLoaded(vec![]));
+    let term = to_term(&script);
+    let insts = extract_instructions(term);
+
+    match &insts[0] {
+        Term::Tuple(elems) => {
+            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "preLoaded"));
+            assert_eq!(&elems[1], &Term::Nil);
         }
         other => panic!("expected Tuple, got {:?}", other),
     }
@@ -254,7 +352,16 @@ fn extract_instructions(mut term: Term) -> Vec<Term> {
             let mut insts_term = elems.remove(2);
             match &mut insts_term {
                 Term::Nil => vec![],
-                Term::List { elements, .. } => std::mem::take(elements),
+                Term::List { elements, tail } => {
+                    // The instruction list must be proper; establish that
+                    // before handing the elements to the caller.
+                    assert!(
+                        matches!(tail.as_ref(), Term::Nil),
+                        "instruction list must be a proper list, tail: {:?}",
+                        tail
+                    );
+                    std::mem::take(elements)
+                }
                 other => panic!("expected List or Nil, got {:?}", other),
             }
         }
