@@ -813,7 +813,16 @@ fn parse_line(bytes: &[u8], opts: &Options) -> DecodeResult {
     let trunc = opts.line_length;
     let max = opts.packet_size;
 
-    let Some(nl_pos) = bytes.iter().position(|&b| b == opts.delimiter) else {
+    // Only the capped prefix can hold an admitted delimiter: a delimiter
+    // at or past the cap exceeds `max` either way, so the scan stops at
+    // the cap and the delimiter-free rejection below applies without
+    // walking the rest of the buffer. An admitted line therefore never
+    // exceeds `max` (`nl_pos + 1 <= max` by construction).
+    let search_end = max.map_or(n, |m| n.min(m));
+    let Some(nl_pos) = bytes[..search_end]
+        .iter()
+        .position(|&b| b == opts.delimiter)
+    else {
         if let Some(m) = max
             && n > m
         {
@@ -831,11 +840,6 @@ fn parse_line(bytes: &[u8], opts: &Options) -> DecodeResult {
     };
 
     let len = nl_pos + 1;
-    if let Some(m) = max
-        && len > m
-    {
-        return DecodeResult::Invalid;
-    }
     let take = match trunc {
         Some(t) if len > t => t,
         _ => len,
@@ -954,31 +958,33 @@ fn http_line_length(bytes: &[u8], opts: &Options, in_headers: bool) -> Result<us
         return Ok(n);
     }
     let max_plen = http_effective_max(opts);
-    let checked = |plen: usize| match max_plen {
-        Some(m) if plen > m => Err(HttpLineStop::Invalid),
-        _ => Ok(plen),
-    };
+    // Only the capped prefix can hold an admitted `\n`: a line break at
+    // or past the cap exceeds `max_plen` either way, so the scan stops
+    // at the cap and the delimiter-free rejection below applies without
+    // walking the rest of the buffer. An admitted line therefore never
+    // exceeds `max_plen` (`from + rel + 1 <= max_plen` by construction).
+    let search_end = max_plen.map_or(n, |m| n.min(m));
     let mut search_from = 0;
     loop {
-        let Some(rel) = bytes[search_from..].iter().position(|&b| b == b'\n') else {
+        let from = search_from.min(search_end);
+        let Some(rel) = bytes[from..search_end].iter().position(|&b| b == b'\n') else {
             return match max_plen {
                 Some(m) if n >= m => Err(HttpLineStop::Invalid),
                 _ => Err(HttpLineStop::More),
             };
         };
-        let plen = search_from + rel + 1;
+        let plen = from + rel + 1;
         if !in_headers {
-            return checked(plen);
+            return Ok(plen);
         }
         if plen == n {
-            checked(plen)?;
             return Err(HttpLineStop::More);
         }
         if is_sp(bytes[plen]) && plen > 2 {
             search_from = plen;
             continue;
         }
-        return checked(plen);
+        return Ok(plen);
     }
 }
 
@@ -1620,6 +1626,20 @@ mod tests {
             ..opts()
         };
         assert_eq!(decode(line, b"ab|cd\n", &pipe), ok_bin(b"ab|", b"cd\n"));
+    }
+
+    #[test]
+    fn line_mode_rejects_delimiter_free_buffers_over_the_cap() {
+        let line = PacketType::Line;
+        // Delimiter-free input past the cap is rejected without scanning
+        // the whole buffer: only the capped prefix can hold an admitted
+        // delimiter.
+        let long = vec![b'x'; 1 << 20];
+        assert_eq!(decode(line, &long, &sized(1)), invalid());
+        // A delimiter sitting exactly at the cap stays admitted.
+        assert_eq!(decode(line, b"ab\ncd", &sized(3)), ok_bin(b"ab\n", b"cd"));
+        // The HTTP modes share the capped scan.
+        assert_eq!(decode(PacketType::Http, &long, &sized(1)), invalid());
     }
 
     fn request(method: PacketValue, uri: PacketValue, version: (i64, i64)) -> PacketValue {
