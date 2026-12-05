@@ -213,7 +213,7 @@ fn positives_disjoint_in_kind(
     if check_list_kind(ctx, line, assumptions, current_module) {
         return true;
     }
-    if check_bitstring_kind(line) {
+    if check_bitstring_kind(ctx, line) {
         return true;
     }
     if check_user_type_kind(ctx, line, assumptions, current_module) {
@@ -1418,37 +1418,58 @@ fn unfold_improper(ctx: &TypeCtx, head: Type, term: Type) -> Type {
 /// [`bitstring_subset`], so a family of residues whose progressions
 /// jointly cover the positive whole (every length is even or odd, e.g.
 /// `bitstring(1, 0)` against `bitstring(2, 0) | bitstring(2, 1)`) stays
-/// "not a proven subtype" rather than deciding. Recognising complementary
-/// residue pairs would be a new special case in the leaf; the behaviour
-/// is pinned by the suite's `complementary_bitstring_residues_are_not_recognized`.
-fn check_bitstring_kind(line: &Line) -> bool {
+/// undecided rather than deciding. Recognising complementary residue
+/// pairs would be a new special case in the leaf; instead the answer is
+/// recorded as undecided (two or more negatives the positives do not
+/// individually fall into) so enclosing subset proofs do not read it as
+/// a decided "non-empty" — see the suite's vacuous-arrow regression.
+fn check_bitstring_kind(ctx: &TypeCtx, line: &Line) -> bool {
     let mut bits: Vec<(u32, u32)> = Vec::new();
     for p in &line.positive {
         if let AtomKind::Bitstring { unit, base } = p {
             bits.push((*unit, *base));
         }
     }
-    if bits.len() >= 2 {
-        let mut acc = bits[0];
-        for (u, b) in &bits[1..] {
-            match bitstring_intersection(acc.0, acc.1, *u, *b) {
-                BitstringInter::NonEmpty(uu, bb) => acc = (uu, bb),
-                BitstringInter::Empty => return true,
-                // The intersection is non-empty (the GCD base-alignment
-                // check passed) but cannot be represented as a (u32, u32)
-                // progression. Be conservative: do not claim emptiness
-                // here, and skip the negative-subset check (which needs a
-                // concrete acc to be sound).
-                BitstringInter::Unknown => return false,
+    if bits.is_empty() {
+        return false;
+    }
+    // Narrow the positives to their intersection. `Empty` decides the
+    // line empty; `Unknown` means the intersection exists but has no
+    // `(u32, u32)` encoding, so the negative-subset reasoning below
+    // cannot run and the line's answer stays undecided.
+    let mut acc = bits[0];
+    for (u, b) in &bits[1..] {
+        match bitstring_intersection(acc.0, acc.1, *u, *b) {
+            BitstringInter::NonEmpty(uu, bb) => acc = (uu, bb),
+            BitstringInter::Empty => return true,
+            BitstringInter::Unknown => {
+                ctx.bdd_unfold_gave_up.set(true);
+                return false;
             }
         }
-        for n in &line.negative {
-            if let AtomKind::Bitstring { unit: nu, base: nb } = n
-                && bitstring_subset(acc.0, acc.1, *nu, *nb)
-            {
-                return true;
-            }
+    }
+    for n in &line.negative {
+        if let AtomKind::Bitstring { unit: nu, base: nb } = n
+            && bitstring_subset(acc.0, acc.1, *nu, *nb)
+        {
+            return true;
         }
+    }
+    // One negative the positives do not fall into leaves a witness, so
+    // the line is decided non-empty. Two or more negatives may jointly
+    // cover the positives (e.g. even and odd lengths covering every
+    // bitstring); the leaf does not decide that, so `false` below is an
+    // undecided answer rather than a decided "non-empty".
+    let uncovered = line
+        .negative
+        .iter()
+        .filter(|n| match n {
+            AtomKind::Bitstring { unit, base } => !bitstring_subset(acc.0, acc.1, *unit, *base),
+            _ => false,
+        })
+        .count();
+    if uncovered >= 2 {
+        ctx.bdd_unfold_gave_up.set(true);
     }
     false
 }
@@ -1654,15 +1675,23 @@ fn user_types_empty(
     current_module: Option<&ModuleRef>,
 ) -> Option<bool> {
     if ctx.no_active_body() {
+        // Without a body table every reference here is unresolved, so
+        // the answer is undecided, not a decided "not empty".
+        ctx.bdd_unfold_gave_up.set(true);
         return None;
     }
     // `expand_depth` cap on recursive body unfolding; `None` keeps the
-    // line alive structurally (conservative).
+    // line alive structurally (conservative). A refused entry records
+    // the give-up in the flag.
     let _expand_guard = crate::widening::ExpandDepthGuard::enter(ctx)?;
     let mut acc = ctx.any();
     let mut user_atom_types: Vec<Type> = Vec::new();
     for (r, args) in user {
-        let body = ctx.resolve_user_type(r, args.len())?;
+        let Some(body) = ctx.resolve_user_type(r, args.len()) else {
+            // An unresolvable body leaves the line undecided.
+            ctx.bdd_unfold_gave_up.set(true);
+            return None;
+        };
         let substituted = if args.is_empty() {
             body
         } else {

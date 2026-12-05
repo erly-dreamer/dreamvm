@@ -13,22 +13,52 @@ fn atom(s: &str) -> erly_symbols::Atom {
     s.parse().unwrap()
 }
 
-/// Conservative limit pinned as-is: the bitstring leaf decides subtype
-/// only against a single negative whose progression contains the
-/// positive's. A union of residues whose progressions jointly cover the
-/// positive whole — every length is even or odd, so
-/// `bitstring(1, 0) <: bitstring(2, 0) | bitstring(2, 1)` holds
-/// set-theoretically — is not recognised, and the check stays
-/// conservatively `false` (not a proven subtype).
+/// The bitstring leaf does not decide a union of residues whose
+/// progressions jointly cover the positive whole — every length is even
+/// or odd, so `bitstring(1, 0) <: bitstring(2, 0) | bitstring(2, 1)`
+/// holds set-theoretically, but the leaf stays conservatively undecided.
+/// The function-kind domain proof must honour that undecided answer:
+/// the arrow over `bitstring() & ~(even | odd)` with an empty range
+/// stays non-empty (its domain emptiness is undecided, so no subset can
+/// prove the line empty), never empty.
 #[test]
-fn complementary_bitstring_residues_are_not_recognized() {
+fn vacuous_arrow_with_undecided_bitstring_domain_is_not_empty() {
     let ctx = TypeCtx::new();
-    let any_bits = ctx.bitstring(1, 0);
     let even = ctx.bitstring(2, 0);
     let odd = ctx.bitstring(2, 1);
-    assert!(ops::is_subtype(&ctx, even, any_bits));
-    assert!(ops::is_subtype(&ctx, odd, any_bits));
-    assert!(!ops::is_subtype(&ctx, any_bits, ctx.union_pair(even, odd)));
+    let dom = ops::inf(
+        &ctx,
+        ctx.bitstring(1, 0),
+        ctx.negation(ctx.union_pair(even, odd)),
+    );
+    let arrow = ctx.function(vec![dom], ctx.none());
+    assert!(!ops::is_empty(&ctx, arrow));
+}
+
+/// A function domain naming an unregistered user type has an undecided
+/// emptiness; it must not be read as inhabited to prove the arrow empty
+/// against an empty range. Once the body registers as `none()`, the
+/// domain is provably empty and the arrow is inhabited by the vacuous
+/// function — still not empty.
+#[test]
+fn vacuous_arrow_with_unresolved_alias_domain_is_not_empty() {
+    let ctx = TypeCtx::new();
+    let r = erly_symbols::TypeRef::new(
+        erly_symbols::ModuleRef::erlang("algebra_probe"),
+        atom("unresolved"),
+        0,
+    );
+    let unresolved = ctx.user_type(r.clone(), Vec::new());
+    let arrow = ctx.function(vec![unresolved], ctx.none());
+    assert!(
+        !ops::is_empty(&ctx, arrow),
+        "an undecided domain must not prove the arrow empty"
+    );
+    ctx.define_body(&r, 0, ctx.none());
+    assert!(
+        !ops::is_empty(&ctx, arrow),
+        "a registered empty domain inhabits the arrow vacuously"
+    );
 }
 
 #[test]
