@@ -12,8 +12,12 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use erly_trace::ttb::open;
 //!
-//! // A directory written by `ttb:stop/0`, e.g. "ttb_upload_node@host".
-//! let session = open("ttb_upload_node@host")?;
+//! // A directory fetched by `ttb:stop/0`. By default OTP names it
+//! // `ttb_upload_<basename>-<yyyymmdd-hhmmss>`, where `<basename>` is
+//! // the file name part of the `{file, File}` tracer option (so
+//! // `logs/mytrace` gives `ttb_upload_mytrace-...`); this path is
+//! // illustrative.
+//! let session = open("ttb_upload_mytrace-20260101-120000")?;
 //!
 //! // Every node's events, merged in timestamp order (each node's
 //! // own file order is preserved):
@@ -27,8 +31,9 @@
 //! ## Background
 //!
 //! OTP's Trace Tool Builder (`ttb`) records distributed traces from a
-//! live BEAM cluster. A tracer is started with `ttb:start_trace/2`,
-//! runs against one or more nodes, and on `ttb:stop/0` writes a
+//! live BEAM cluster. A tracer is started with `ttb:tracer/2` (or
+//! `ttb:start_trace/4`, which also sets patterns and flags), runs
+//! against one or more nodes, and on `ttb:stop/0` writes a
 //! session directory holding one `.ti` metadata sidecar and one
 //! binary trace file per traced node. OTP's own tooling formats these
 //! with `ttb:format/1`; this crate is the Rust reader for the same

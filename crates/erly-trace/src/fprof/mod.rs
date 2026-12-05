@@ -82,7 +82,11 @@
 //! timestamps advance the call stack but contribute no time to
 //! OWN/ACC. Unknown `trace_ts` tags surface as [`FprofEvent::Unknown`]
 //! rather than producing an error, so a trace containing a tag this
-//! crate does not model is still readable.
+//! crate does not model is still readable. The envelope is checked
+//! before that fallback: a tuple needs an atom tag, a `trace_ts` tuple
+//! needs at least four elements, and for a pid tracee the inner tag
+//! must be an atom and the trailing timestamp must decode. A frame
+//! failing those checks is an error, not [`FprofEvent::Unknown`].
 
 mod analysis;
 mod error;
@@ -204,7 +208,8 @@ pub fn probe(bytes: &[u8]) -> bool {
 ///   discontinuity.
 ///
 /// Unrecognised `trace_ts` tags surface as [`FprofEvent::Unknown`]
-/// rather than an error.
+/// once the frame passes the envelope checks described in the
+/// [module documentation](self).
 ///
 /// Use [`parse`] for the eager `Vec<FprofEvent>` convenience path.
 pub fn iter_events(bytes: &[u8]) -> EventStream<'_> {

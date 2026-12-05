@@ -259,29 +259,35 @@ fn invalid_tag_payload_call_bad_mfa() {
 }
 
 // ---------------------------------------------------------------------------
-// InvalidTagPayload: gc_minor_start with non-list payload
+// InvalidTagPayload: gc_minor_start with GC info that is not a proplist
 // ---------------------------------------------------------------------------
 
 #[test]
-fn invalid_tag_payload_gc_not_a_list() {
-    // {trace, Pid, gc_minor_start, not_a_list}
-    let t = tuple(vec![
-        atom("trace"),
-        pid_term(),
-        atom("gc_minor_start"),
+fn invalid_tag_payload_gc_info_not_a_proplist() {
+    // {trace, Pid, gc_minor_start, Info} with Info a non-list, and with
+    // Info a proper list whose pair has a non-atom key.
+    for info in [
         atom("bad"),
-    ]);
-    let err = parse_event(t).unwrap_err();
-    assert!(
-        matches!(
+        list(vec![tuple(vec![
+            Term::SmallInteger(1),
+            Term::SmallInteger(2),
+        ])]),
+    ] {
+        let t = tuple(vec![
+            atom("trace"),
+            pid_term(),
+            atom("gc_minor_start"),
+            info,
+        ]);
+        let err = parse_event(t).unwrap_err();
+        assert_eq!(
             err,
             TraceError::InvalidTagPayload {
                 tag: "gc_minor_start",
-                ..
+                detail: "GC info is not a proper list of {atom, value} pairs",
             }
-        ),
-        "got {err:?}"
-    );
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

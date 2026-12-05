@@ -188,9 +188,10 @@ pub fn decode_event(body: &[u8]) -> Result<TraceEvent, TraceError> {
 /// Yields [`StreamItem<TraceEvent>`].
 ///
 /// - [`StreamItem::Event`]: successfully decoded trace event.
-/// - [`StreamItem::Error`]: well-framed payload that failed ETF decode
-///   or typed-event projection. The iterator continues from the next
-///   frame.
+/// - [`StreamItem::Error`]: a well-framed payload that failed ETF
+///   decode or typed-event projection (the iterator continues), or a
+///   terminal framing error with no resync candidate; see
+///   [`StreamItem::Error`].
 /// - [`StreamItem::Corruption`]: framing was lost; the scanner found
 ///   the next candidate frame header. Treat the gap as a timing
 ///   discontinuity.

@@ -45,9 +45,11 @@ pub enum StreamItem<E, Err = TraceError> {
     /// A successfully decoded event.
     Event(E),
 
-    /// A frame was read and its bytes were valid at the framing layer,
-    /// but the payload did not decode into a typed event. The iterator
-    /// advances past the bad frame and continues.
+    /// Either a frame was valid at the framing layer but its payload
+    /// did not decode into a typed event (the iterator advances past
+    /// the bad frame and continues), or framing was lost and no resync
+    /// candidate exists before end-of-input (the error is terminal and
+    /// the iterator yields nothing further).
     Error(Err),
 
     /// Framing was lost. The scanner advanced `bytes_skipped` bytes
@@ -55,9 +57,9 @@ pub enum StreamItem<E, Err = TraceError> {
     /// header. Any events in the gap are unrecoverable.
     Corruption {
         /// Bytes skipped past the error point to reach the next
-        /// candidate frame header. Zero means the candidate was found
-        /// immediately at the current position (unlikely but possible
-        /// if the op byte itself was the corruption).
+        /// candidate frame header. Always at least one: the header that
+        /// failed cannot itself be accepted as a candidate. This counts
+        /// bytes, not lost events.
         bytes_skipped: usize,
         /// The framing error that triggered the resync scan.
         cause: Err,
@@ -202,9 +204,9 @@ impl std::iter::FusedIterator for FrameStream<'_> {}
 /// Yields [`StreamItem<crate::events::TraceEvent>`].
 ///
 /// - [`StreamItem::Event`]: successfully decoded trace event.
-/// - [`StreamItem::Error`]: well-framed body that failed ETF decode
-///   or typed event projection. The iterator continues from the next
-///   frame.
+/// - [`StreamItem::Error`]: a well-framed body that failed ETF decode
+///   or typed event projection (the iterator continues), or a terminal
+///   framing error with no resync candidate; see [`StreamItem::Error`].
 /// - [`StreamItem::Corruption`]: framing was lost; the scanner found
 ///   the next candidate frame header and continues from there.
 ///
@@ -309,10 +311,11 @@ fn plausible_frame_start(bytes: &[u8]) -> bool {
 /// on success, or `None` if no candidate was found before end-of-input.
 ///
 /// The plausibility bound is a heuristic to reduce false-positive
-/// frame starts. It is not a security cap; fprof call records and
-/// trace-event tuples are small (a few hundred bytes at most). If a
-/// genuine frame exceeds 16 MiB in a future OTP release, raise
-/// `MAX_FRAME_SIZE` without changing the API.
+/// frame starts, not a protocol limit or security cap: the main
+/// scanner accepts a frame of any declared size, and a send or receive
+/// event carrying a large message term can exceed it. Only a resync
+/// scan applies the bound, so it skips a genuine larger frame as
+/// corruption.
 fn resync<E>(bytes: &[u8], scan_start: usize, cause: TraceError) -> Option<(usize, StreamItem<E>)> {
     let mut p = scan_start;
     while p + 5 <= bytes.len() {

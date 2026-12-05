@@ -22,8 +22,9 @@ use crate::fprof::parse::parse_event;
 /// Per-frame framing errors are wrapped in [`FprofError::Framing`]; ETF
 /// decode errors in [`FprofError::Etf`]; structural fprof projection
 /// failures in [`FprofError::FrameShape`] or [`FprofError::FieldShape`].
-/// Unknown `trace_ts` tags surface as [`FprofEvent::Unknown`] so a trace
-/// containing a tag this crate does not model is still readable.
+/// Unknown `trace_ts` tags surface as [`FprofEvent::Unknown`] once the
+/// frame passes the envelope checks in the [`crate::fprof`] module
+/// documentation.
 pub struct EventStream<'a> {
     frames: crate::events::FrameStream<'a>,
     frame_index: usize,

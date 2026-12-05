@@ -46,8 +46,10 @@
 //! big are the memory blocks each allocator is handing out, and what
 //! does each carrier look like?" A histogram groups allocated block
 //! sizes into power-of-two buckets; a carrier is a contiguous memory
-//! region an allocator owns. Heap allocations, binary storage, and
-//! message-queue buffers each live in separate carriers.
+//! region an allocator owns. A carrier usually holds one allocator's
+//! blocks, but when carrier pools are shared between allocator types
+//! one carrier can hold several block types, so each
+//! [`CarrierEntry`] lists its allocations per block type.
 //!
 //! ## Main entry points
 //!
@@ -93,8 +95,8 @@
 //! `thiserror`.
 //!
 //! Read-only: this crate decodes recorded `instrument` output.
-//! Triggering and collecting a scan live is the job of the sibling
-//! client crates.
+//! Triggering and collecting a scan live is the job of the
+//! `erly-inspect` instrument clients.
 //!
 //! The histogram bucket-boundary formulas described on
 //! [`Allocations::histogram_start`] and [`Carriers::histogram_start`]

@@ -1369,7 +1369,7 @@ fn parse_gc_info(term: &mut Term, tag: &'static str) -> Result<GcInfo, TraceErro
     // unknown keys. OTP's gc_info emitter writes each key once.
     let items = take_proplist_items(term).ok_or(TraceError::InvalidTagPayload {
         tag,
-        detail: "GC info is not a list",
+        detail: "GC info is not a proper list of {atom, value} pairs",
     })?;
 
     let mut heap_size = None;
