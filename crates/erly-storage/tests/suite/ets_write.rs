@@ -1,6 +1,6 @@
 //! Writer tests for the ETS snapshot encoder.
 //!
-//! Three proof layers, strongest last:
+//! Two proof layers, strongest last:
 //!
 //! 1. **Round-trip via our own reader** -- build a header + objects, encode,
 //!    [`parse`] back, assert the header, objects, and trailer match. Covers
@@ -10,12 +10,14 @@
 //! 2. **Read -> write -> read on a C-BEAM fixture** -- open a committed
 //!    OTP-produced `.ets`, re-encode it from its parsed header + objects,
 //!    and confirm the re-encoded bytes parse back to an equivalent snapshot,
-//!    preserving the runtime `extras` (id / owner / node / ...) verbatim.
-//! 3. **GOLD: live OTP `ets:file2tab/1`** -- erly writes a `.ets`, real
-//!    `escript` on the pinned OTP loads it with `ets:file2tab/1` and prints
-//!    the rows back; the test asserts OTP read exactly what we wrote. This
-//!    is the authoritative OTP-compat proof. Skipped (not failed) when
-//!    `escript` is absent from `PATH`.
+//!    preserving the runtime `extras` (id / owner / node / ...) as decoded
+//!    `Term` values.
+//!
+//! The authoritative OTP-compat proof lives in the separate `realotp`
+//! test target (`tests/realotp`): erly writes a `.ets`, real `escript`
+//! on the pinned OTP loads it with `ets:file2tab/2` and prints the rows
+//! back, and the test asserts OTP read exactly what we wrote. That GOLD
+//! test is skipped (not failed) when `escript` is absent from `PATH`.
 
 use std::path::PathBuf;
 
@@ -126,9 +128,10 @@ fn fixtures_dir() -> PathBuf {
 
 /// Read a committed C-BEAM fixture, re-encode it from its parsed header +
 /// objects, and confirm the re-encoded snapshot parses back equivalent --
-/// preserving the runtime `extras` (id / owner / node / ...) the writer
-/// echoes verbatim. This exercises the writer against real OTP-shaped
-/// headers, not just hand-built minimal ones.
+/// preserving the runtime `extras` (id / owner / node / ...) as decoded
+/// `Term` values, compared through the typed header. This exercises the
+/// writer against real OTP-shaped headers, not just hand-built minimal
+/// ones.
 #[test]
 fn reencode_cbeam_fixtures_round_trips() {
     for fixture in [

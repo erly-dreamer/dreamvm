@@ -1,8 +1,11 @@
 //! Per-error-variant unit tests using hand-built byte sequences.
 //!
-//! Each test constructs the smallest valid (or intentionally broken)
-//! disk_log binary that exercises one `EtsSnapshotError` variant and
-//! asserts the correct error is returned.
+//! The error-variant tests construct the smallest valid (or
+//! intentionally broken) disk_log binary that exercises one
+//! `EtsSnapshotError` variant and assert the correct error is returned.
+//! The happy-path and verification tests below build valid snapshots
+//! and pin the parsed header, objects, trailer, and the `verify_count`
+//! / `verify_md5` results.
 //!
 //! Helper: `frame_term(term)` encodes a `Term` to ETF and wraps it in
 //! a disk_log item frame (4-byte size + BIGMAGICHEAD + payload). The
@@ -257,8 +260,8 @@ fn malformed_trailer_atom_not_end_of_table() {
     };
     let bytes = multi_item_file(&header, &[bad_trailer]);
     let err = parse(&bytes).unwrap_err();
-    // Parser treats the bad item as an object; then extended_info is non-empty
-    // but no real trailer was found -> MissingTrailer.
+    // The bad item is not recognised as a trailer, and extended_info is
+    // non-empty, so the missing real trailer surfaces as MissingTrailer.
     assert!(
         matches!(err, EtsSnapshotError::MissingTrailer { .. }),
         "expected MissingTrailer, got: {err:?}"
@@ -353,6 +356,8 @@ fn happy_path_set_table() {
     assert!(snap.header().named_table);
     assert_eq!(snap.header().keypos, 1);
     assert_eq!(snap.objects().len(), 2);
+    // Objects come back in file order with their full contents.
+    assert_eq!(snap.objects(), [row1, row2].as_slice());
     assert_eq!(snap.trailer(), None);
 }
 
@@ -369,13 +374,26 @@ fn happy_path_bag_table() {
         kv("minor_version", Term::SmallInteger(0)),
         kv("extended_info", Term::Nil),
     ]);
-    let rows: Vec<Term> = (1..=4)
-        .map(|i| Term::Tuple(vec![Term::SmallInteger(i), atom("val")]))
-        .collect();
+    // Two objects share key 1: a bag keeps both distinct objects per
+    // key, so all four written rows come back verbatim in file order.
+    let rows: Vec<Term> = [
+        (1, "first"),
+        (1, "second"),
+        (2, "val"),
+        (3, "val"),
+    ]
+    .into_iter()
+    .map(|(k, v)| Term::Tuple(vec![Term::SmallInteger(k), atom(v)]))
+    .collect();
     let bytes = multi_item_file(&header, &rows);
     let snap = parse(&bytes).expect("parses");
     assert_eq!(snap.header().kind, EtsKind::Bag);
     assert_eq!(snap.objects().len(), 4);
+    assert_eq!(
+        snap.objects(),
+        rows.as_slice(),
+        "bag keeps both same-key objects, in file order"
+    );
 }
 
 #[test]
@@ -435,6 +453,9 @@ fn happy_path_ordered_set_with_trailer() {
     assert_eq!(tr.object_count, Some(2));
     assert_eq!(tr.md5, Some([0u8; 16]));
     assert!(snap.verify_count());
+    // The all-zero digest cannot match the real content: verification
+    // must reject it rather than treating digest presence as validity.
+    assert_eq!(snap.verify_md5(), Some(false));
     assert_eq!(
         snap.header().extended_info,
         vec![EtsExtendedInfo::ObjectCount, EtsExtendedInfo::Md5Sum]
@@ -566,7 +587,11 @@ fn verify_md5_returns_some_true_for_correct_digest() {
     //
     // We use frame_term() to get the framed bytes, but the MD5 input is just
     // the raw ETF payload (the frame header is NOT part of the hash). We
-    // re-encode the terms to get the payload bytes.
+    // re-encode the terms to get the payload bytes. Because that digest
+    // input is our own re-encoding of the same terms the writer frames,
+    // this test pins the reader's digest rule, not byte-identity with an
+    // independent producer; the OTP-produced fixtures in
+    // `ets_oracle::verify_md5_real_fixtures` provide that producer control.
     let header_term = Term::Tuple(vec![
         kv("name", atom("t")),
         kv("type", atom("set")),

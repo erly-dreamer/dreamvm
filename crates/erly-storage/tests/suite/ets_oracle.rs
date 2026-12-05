@@ -2,11 +2,12 @@
 //! `erly_storage::ets`.
 //!
 //! The committed oracle was captured by historical tooling (an OTP-side
-//! probe that drove `ets:tabfile_info/1` against each fixture `.ets`
-//! file and wrote a structured TOML oracle capturing: name, kind,
-//! protection, named_table, keypos, size, major_version, minor_version,
-//! extended_info, and trailer values (object_count and md5 hex) when
-//! present; that probe has since been retired from the tree).
+//! probe, since retired from the tree). The probe drove
+//! `ets:tabfile_info/1` against each fixture `.ets` file for the header
+//! metadata (name, kind, protection, named_table, keypos, size,
+//! major_version, minor_version, extended_info), then separately opened
+//! each snapshot's underlying `disk_log` to extract the trailer values
+//! (object_count and md5 hex) when present.
 //!
 //! This oracle pins header and trailer metadata only. Object payload
 //! coverage comes from the trailer MD5 where a fixture carries
@@ -99,6 +100,12 @@ fn verify_md5_real_fixtures() {
         Some(true),
         "ordered-set-typical md5 must verify as Some(true)"
     );
+    // The same fixture carries object_count; the OTP-recorded count must
+    // match the parsed objects too.
+    assert!(
+        snap_with_md5.verify_count(),
+        "ordered-set-typical trailer count must verify against the parsed objects"
+    );
 
     // set-typical has no extended_info -> no md5 trailer.
     let path_no_md5 = fixtures_dir.join("set-typical/snapshot.ets");
@@ -114,6 +121,34 @@ fn verify_md5_real_fixtures() {
 fn oracle_matches_every_fixture() {
     let oracle = load_oracle();
     assert!(!oracle.entry.is_empty(), "oracle TOML must contain entries");
+
+    // Inventory contract: the oracle names every fixture directory that
+    // holds a snapshot, exactly once (the oracle TOML itself excluded),
+    // so a fixture added without an oracle row -- or a duplicated row --
+    // fails here rather than being silently uncovered.
+    let mut row_fixtures: Vec<&str> =
+        oracle.entry.iter().map(|entry| entry.fixture.as_str()).collect();
+    row_fixtures.sort_unstable();
+    assert!(
+        row_fixtures.windows(2).all(|w| w[0] != w[1]),
+        "oracle rows must not repeat a fixture: {row_fixtures:?}"
+    );
+    let mut on_disk: Vec<String> = fs::read_dir(fixtures_dir())
+        .expect("fixture directory readable")
+        .map(|e| {
+            e.expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name != "ets_oracle.toml")
+        .collect();
+    on_disk.sort();
+    assert_eq!(
+        row_fixtures,
+        on_disk.iter().map(String::as_str).collect::<Vec<_>>(),
+        "oracle must cover every committed fixture, and only those"
+    );
 
     for entry in &oracle.entry {
         let fixture_path = fixtures_dir().join(&entry.fixture).join("snapshot.ets");
@@ -201,5 +236,18 @@ fn oracle_matches_every_fixture() {
             "{}: trailer_md5_hex mismatch",
             entry.fixture
         );
+
+        // Trailer presence. A fixture without extended_info must have no
+        // trailer item at all; a fixture with extended_info gets its
+        // trailer presence from the parser itself (it fails with
+        // MissingTrailer otherwise), so the field projections above
+        // cannot mask a fabricated empty trailer in either direction.
+        if entry.extended_info.is_empty() {
+            assert!(
+                snap.trailer().is_none(),
+                "{}: no extended_info -> no trailer expected",
+                entry.fixture
+            );
+        }
     }
 }

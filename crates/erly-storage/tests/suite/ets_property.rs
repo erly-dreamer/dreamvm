@@ -4,6 +4,7 @@
 //! Either an `Ok(EtsSnapshot)` or a typed `EtsSnapshotError` is acceptable.
 //! A panic is not.
 
+use erly_storage::ets::EtsSnapshotError;
 use proptest::prelude::*;
 
 proptest! {
@@ -15,20 +16,28 @@ proptest! {
         let _ = erly_storage::ets::parse(&bytes);
     }
 
-    /// `parse` never panics on completely empty input.
+    /// The outer disk_log *file* header is valid but the ETS table
+    /// header and everything after it are arbitrary bytes: `parse` must
+    /// stay panic-free through the framing, object, and trailer walk.
+    /// (The ETS table header itself is not fixed here; valid-table
+    /// behaviour is pinned by the unit and oracle suites.)
     #[test]
-    fn parse_never_panics_on_empty(_dummy in 0u8..1) {
-        let _ = erly_storage::ets::parse(&[]);
-    }
-
-    /// `parse` never panics on inputs that start with the valid disk_log
-    /// file header magic but have arbitrary content after it.
-    #[test]
-    fn parse_never_panics_on_valid_header_arbitrary_body(
+    fn parse_never_panics_on_valid_file_header_arbitrary_body(
         body in proptest::collection::vec(any::<u8>(), 0..=1024)
     ) {
         let mut bytes = vec![0x01, 0x02, 0x03, 0x04, 0x63, 0x58, 0x4d, 0x0b];
         bytes.extend_from_slice(&body);
         let _ = erly_storage::ets::parse(&bytes);
     }
+}
+
+/// Fixed empty input: not a disk_log segment, so `parse` must return
+/// the typed disk-log error rather than panicking.
+#[test]
+fn parse_empty_input_reports_typed_disk_log_error() {
+    let err = erly_storage::ets::parse(&[]).expect_err("empty input cannot parse");
+    assert!(
+        matches!(err, EtsSnapshotError::DiskLog(_)),
+        "expected DiskLog error, got: {err:?}"
+    );
 }
