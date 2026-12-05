@@ -91,7 +91,7 @@ pub enum ClusterTokioClientError {
 ///
 /// Variant mapping:
 /// - `Timeout`        -> `RpcTimeout { call }`
-/// - `NodeDown`       -> `NodeDown { call }`
+/// - `NodeDown`       -> `NodeDown { call, reason }`
 /// - `Adapter(e)`     -> `Adapter { call, source: Box::new(e) }`
 /// - `Cluster(e)`     -> `Cluster { call, source: SessionError::Cluster(e) }`
 /// - `BadReply { r }` -> `Cluster { call, source: SessionError::BadReply { reason: r } }`

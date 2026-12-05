@@ -71,8 +71,9 @@ impl Drop for PendingCall<'_> {
 /// reply arrives.
 ///
 /// Methods take `&self` -- the adapter and rpc are wrapped in a
-/// `tokio::sync::Mutex` so concurrent calls are sound (though in practice the
-/// BEAM RPC model is request-reply and calls are sequential).
+/// `tokio::sync::Mutex`, so concurrent callers serialize on this client's
+/// local lock: a second call waits for the in-flight one to release the
+/// mutex before it can start driving.
 ///
 /// Dropping a method future cancels its local [`Rpc`] entry before releasing
 /// the mutex. This does not retract work already sent to the peer, but any
@@ -124,9 +125,11 @@ impl ClusterTokioClient<crate::deps::erly_erldist_tokio::DistConnection> {
     /// from `DistConnection::close` are ignored; the connection is going away
     /// regardless.
     ///
-    /// Use this instead of [`close`] when you want to guarantee that all
-    /// pending dist-protocol writes (including auto-replies from the drive
-    /// loop) land on the wire before the OS-level close.
+    /// Use this instead of [`close`] when you want pending dist-protocol
+    /// writes (including auto-replies from the drive loop) drained onto
+    /// the wire before the OS-level close. The drain is best-effort:
+    /// outbound send and close errors are ignored, so completion does not
+    /// prove every write was delivered.
     ///
     /// [`close`]: ClusterTokioClient::close
     pub async fn close_graceful(self) {
@@ -158,7 +161,11 @@ where
         }
     }
 
-    /// The validated identity of the remote peer.
+    /// The identity of the remote peer this client was constructed with.
+    ///
+    /// [`connect`](ClusterTokioClient::connect) records the identity the
+    /// completed dist handshake produced; [`Self::with_adapter`] stores
+    /// the caller-supplied [`PeerInfo`] verbatim.
     pub fn peer(&self) -> &PeerInfo {
         &self.peer_info
     }

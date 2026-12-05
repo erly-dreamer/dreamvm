@@ -63,10 +63,12 @@
 //! - **Application verbs**: `which_applications`, `loaded_applications`,
 //!   `supervision_tree`, `application_master`, `application_master_child`,
 //!   `count_children`.
-//! - **ETS verbs**: `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`.
+//! - **ETS verbs**: `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`,
+//!   `ets_first_keys`.
 //! - **System verbs**: `system_info_one`, `memory`, `statistics`,
-//!   `schedulers_online`, `nodes`, `nodes_filtered`, `system_flag`.
-//! - **Code verbs**: `code_all_loaded`, `code_module_status_all`.
+//!   `schedulers_online`, `nodes`, `nodes_filtered`, `nodes_connected`,
+//!   `system_flag`.
+//! - **Code verbs**: `code_all_loaded`, `code_which`, `code_module_status_all`.
 //! - **Distribution verbs**: `net_kernel_state`, `peer_node_name`,
 //!   `net_ticktime`.
 //! - **Global verbs**: `globally_registered_names`, `whereis_globally`.
@@ -107,7 +109,7 @@ pub use crate::deps::erly_erldist::AsyncAdapter;
 // `DistConnection` is the default adapter of `ClusterTokioClient<A>`, so
 // a caller storing the value `connect` returns has to spell it;
 // `DistTokioError` and `NodeDownReason` are carried by
-// `ClusterTokioClientError::{Connect, Session, NodeDown}`.
+// `ClusterTokioClientError::{Connect, Cluster, NodeDown}`.
 pub use crate::deps::erly_erldist::{
     DFlags, HandshakeIdentity, HandshakeRole, NodeDownReason, PeerInfo,
 };
