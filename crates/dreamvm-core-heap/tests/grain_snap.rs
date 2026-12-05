@@ -141,7 +141,7 @@ fn pure_data_fast_lane_and_dual_lane_roundtrip_all_types() {
         .unwrap();
 
     // 1. TeleportOnly emits ONLY fast lane (zero ETF bytes).
-    let teleport_bytes = pack_grain_snapshot_v1(
+    let (teleport_bytes, teleport_fast) = pack_grain_snapshot_v1(
         &owner,
         None,
         root,
@@ -153,6 +153,7 @@ fn pure_data_fast_lane_and_dual_lane_roundtrip_all_types() {
         &local_id,
     )
     .unwrap();
+    assert!(teleport_fast);
     let hdr_tp = inspect_grain_snapshot_v1(&teleport_bytes).unwrap();
     assert_eq!(hdr_tp.flags, FLAG_HAS_FAST_LANE);
     assert_eq!(hdr_tp.etf_lane_len, 0);
@@ -184,7 +185,8 @@ fn pure_data_fast_lane_and_dual_lane_roundtrip_all_types() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let hdr_dl = inspect_grain_snapshot_v1(&dual_bytes).unwrap();
     assert_eq!(hdr_dl.flags, FLAG_HAS_FAST_LANE | FLAG_HAS_PORTABLE_ETF);
     assert!(hdr_dl.fast_lane_len > 0);
@@ -315,7 +317,8 @@ fn evacuates_space_literal_and_space_old_and_relocates_onto_non_empty_young() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     // Drop source owner & retire literal pool blocks completely before restoring!
     pool.retire(lit_tup.base);
@@ -468,7 +471,8 @@ fn cross_vm_delta_atom_remapping_preserves_flatmap_and_hamt_lookups() {
         &nodes_a,
         &local_a,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     // Target VM B interns dynamic atoms in a completely different order!
     let atoms_b = AtomTable::new();
@@ -588,7 +592,8 @@ fn atom_refusal_keeps_interned_prefix_and_leaves_target_heap_untouched() {
         &nodes_a,
         &local_a,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     // Bootstrap and the local node name use 49 slots.
     let limited = AtomTable::with_limit(AtomLimit::from_exact_cap(50));
@@ -640,7 +645,7 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
 
     // Even in TeleportOnly mode, Pid/Port/Ref/Closure omit fast lane and emit PortableEtf.
     for term in [pid, port, closure_root, ref_root] {
-        let snap = pack_grain_snapshot_v1(
+        let (snap, has_fast) = pack_grain_snapshot_v1(
             &owner,
             None,
             term,
@@ -652,6 +657,7 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
             &local_id,
         )
         .unwrap();
+        assert!(!has_fast);
         let hdr = inspect_grain_snapshot_v1(&snap).unwrap();
         assert_eq!(hdr.flags, FLAG_HAS_PORTABLE_ETF);
         assert_eq!(hdr.fast_lane_len, 0);
@@ -683,7 +689,8 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let mut dst_hash_mismatch = RegionOwner::with_capacity(64, 0);
     let res_fallback = restore_grain_snapshot_v1(
         &dual,
@@ -710,7 +717,8 @@ fn non_fast_lane_terms_and_code_hash_mismatch_use_portable_etf_fallback() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let mut dst_tp_err = RegionOwner::with_capacity(64, 0);
     let err = restore_grain_snapshot_v1(
         &tp,
@@ -782,7 +790,8 @@ fn resilience_verifier_rejects_corrupt_truncated_and_forged_snapshots() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     let try_restore = |bytes: &[u8]| {
         let mut target = RegionOwner::with_capacity(64, 0);
@@ -1143,7 +1152,8 @@ fn fast_lane_restore_meets_sub_50us_latency_budget() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     // Warm up once, then measure 1,000 restores of this one warmed, pre-sized state. The
     // `50 us` average bound applies under `acceptance_strict_perf`; every other build
@@ -1284,7 +1294,8 @@ fn nested_remapped_maps_on_non_empty_target_preserve_lookups_and_survive_gc() {
         &nodes_a,
         &local_a,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     // Target VM B has reversed/shifted dynamic atom IDs and a small pre-populated heap (`base_idx > 0`)
     // that forces young growth during `rekey_remapped_maps_in_young` without running `collect_minor`.
@@ -1450,7 +1461,8 @@ fn restored_snapshot_survives_minor_and_full_gc_across_all_types() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     let mut target = RegionOwner::with_capacity(4096, 0);
     let restored = restore_grain_snapshot_v1(
@@ -1524,7 +1536,8 @@ fn portable_restore_requires_an_empty_target() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let before = target.young_top;
     assert_eq!(
         restore_grain_snapshot_v1(
@@ -1556,7 +1569,8 @@ fn invalid_portable_term_does_not_reserve_for_the_frame_length() {
         &nodes,
         &local_id,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let etf_len = inspect_grain_snapshot_v1(&frame).unwrap().etf_lane_len as usize;
     let etf_tag = frame.len() - 4 - etf_len + 1;
     frame[etf_tag] = 0;
@@ -1606,7 +1620,8 @@ fn frozen_atom_slots_must_have_the_same_names_for_fast_restore() {
             &nodes,
             &local_source,
         )
-        .unwrap();
+        .unwrap()
+        .0;
         restore_grain_snapshot_v1(
             &frame,
             &mut RegionOwner::with_capacity(64, 0),

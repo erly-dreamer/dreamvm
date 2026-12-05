@@ -79,17 +79,26 @@ impl JournalReplayCursor {
         loaded: &LoadedGrainRecord,
         dedup_capacity: usize,
     ) -> Result<(Self, RequestDedupRing), GrainError> {
-        let mut dedup_ring = match &loaded.snapshot {
+        Self::from_snapshot_and_journal(loaded.snapshot.as_ref(), &loaded.journal, dedup_capacity)
+    }
+
+    /// [`Self::from_loaded`] over a snapshot and journal held elsewhere, such as a branch's.
+    pub fn from_snapshot_and_journal(
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+        dedup_capacity: usize,
+    ) -> Result<(Self, RequestDedupRing), GrainError> {
+        let mut dedup_ring = match snapshot {
             Some(snap) => {
                 RequestDedupRing::from_snapshot_entries(dedup_capacity, &snap.dedup_entries)
             }
             None => RequestDedupRing::new(dedup_capacity),
         };
-        let snapshot_frontier = loaded.snapshot.as_ref().map_or(0, |s| s.last_turn_seq);
+        let snapshot_frontier = snapshot.map_or(0, |s| s.last_turn_seq);
         let mut last_turn_seq = snapshot_frontier;
         let mut turns: VecDeque<ReplayTurn> = VecDeque::new();
 
-        for rec in &loaded.journal {
+        for rec in journal {
             if rec.turn_seq() <= snapshot_frontier {
                 continue;
             }

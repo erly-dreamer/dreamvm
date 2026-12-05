@@ -1182,13 +1182,10 @@ fn pack_slab_snapshot_v1(
         owner.collect_minor(core::slice::from_mut(&mut root), overflow.as_ref());
     }
     let local_id = VmIdentity::new(atoms, node_name, creation);
-    let bytes = pack_grain_snapshot_v1(
+    let (bytes, has_fast) = pack_grain_snapshot_v1(
         &owner, None, root, schema, code_hash, mode, atoms, nodes, &local_id,
     )
     .map_err(|e| GrainError::CorruptSnapshot(e.to_string()))?;
-    let hdr = dreamvm_core_heap::grain_snap::inspect_grain_snapshot_v1(&bytes)
-        .map_err(|e| GrainError::CorruptSnapshot(e.to_string()))?;
-    let has_fast = (hdr.flags & dreamvm_core_heap::grain_snap::FLAG_HAS_FAST_LANE) != 0;
     let kind = if has_fast {
         SnapshotPayloadKind::FastLaneAndEtf
     } else {
@@ -6165,13 +6162,9 @@ fn alloc_branch_restore_on_bif(
     let turns = match branch {
         Some(br) => {
             // A branch fold needs only the branch's turns, not their deduplication.
-            let (cursor, _) = JournalReplayCursor::from_loaded(
-                &LoadedGrainRecord {
-                    epoch: 1,
-                    snapshot: br.snapshot.clone(),
-                    journal: br.journal_entries.clone(),
-                    reminders: Vec::new(),
-                },
+            let (cursor, _) = JournalReplayCursor::from_snapshot_and_journal(
+                br.snapshot.as_ref(),
+                &br.journal_entries,
                 0,
             )?;
             build_replay_turns_list_on_bif(

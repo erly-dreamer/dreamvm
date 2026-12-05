@@ -547,6 +547,8 @@ fn encode_fast_lane(data: &FastLaneData) -> Result<Vec<u8>, GrainSnapError> {
 /// `NativeRecord`), packing uses the portable ETF encoder and returns its error if the
 /// term cannot be encoded. A fast lane that exceeds the size or count limits returns
 /// [`GrainSnapError::HeapInvalid`].
+///
+/// Returns the container and whether it carries a fast lane.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_grain_snapshot_v1(
     owner: &RegionOwner,
@@ -558,7 +560,7 @@ pub fn pack_grain_snapshot_v1(
     atoms: &AtomTable,
     nodes: &NodeIdentityTable,
     local_id: &VmIdentity,
-) -> Result<Vec<u8>, GrainSnapError> {
+) -> Result<(Vec<u8>, bool), GrainSnapError> {
     let young = owner
         .young
         .get(..owner.young_top)
@@ -640,7 +642,7 @@ pub fn pack_grain_snapshot_v1(
 
     let checksum = crc32c(&out);
     out.extend_from_slice(&checksum.to_le_bytes());
-    Ok(out)
+    Ok((out, fast_bytes.is_some()))
 }
 
 // ============================================================================
