@@ -102,7 +102,7 @@ source files. Because `Atom`, `Pid`, `Port`, `Ref`, and `NodeName` live once in
 | `erly-types` | Set-theoretic type checking (union, intersection, negation, subtyping, and emptiness checks) | `TypeCtx`, `IntRange`, `ops::{sup, inf, negate, is_subtype, is_empty}` |
 | `erly-types-stdlib` | Type signatures for the Erlang/OTP standard library | `register_stdlib_types`, `build_signature` |
 | `erly-crashdump` | Parser for OTP text `erl_crash.dump` files and DREAM CBOR snapshots | `CrashDump`, `from_bytes`, `cbor` |
-| `erly-storage` | Offline readers and writers for ETS `tab2file`, DETS v9, `disk_log`, and Mnesia files | `ets`, `dets`, `disk_log`, `mnesia` |
+| `erly-storage` | Offline readers and writers for ETS `tab2file`, DETS v9, `disk_log`, and Mnesia files | `ets`, `dets`, `disk-log`, `mnesia` |
 | `erly-trace` | Codecs and file readers for BEAM trace streams, `cprof`/`eprof`/`fprof`/`msacc`, `cover`, and `instrument` | `events`, `cprof`, `eprof`, `fprof`, `cover`, `instrument` |
 | `erly-epmd` | Sans-I/O codec for EPMD `ALIVE2_REQ` registration and `PORT_PLEASE2_REQ` port lookups | `RegisterRequest`, `encode_register`, `decode_register_response` |
 | `erly-dist` | Sans-I/O Erlang distribution handshake and connection state machine (optional TCP, mTLS, and QUIC drivers) | `Handshake`, `Connection`, `DistMessage`, `DFlags` |
