@@ -928,14 +928,19 @@ impl<T: ResourceState> CoreResourceInner<T> {
             .unwrap_or(true)
     }
 
-    /// Closed state read without blocking on the value lock; `None` while the
-    /// lock is contended, so diagnostic formatting can skip the field instead
-    /// of deadlocking on a typed access held by the same thread.
+    /// Closed state read without blocking on the value lock. A poisoned lock
+    /// reports closed, matching blocking access; only a contended lock yields
+    /// `None`, so diagnostic formatting can skip the field instead of
+    /// deadlocking on a typed access held by the same thread.
     fn try_is_closed(&self) -> Option<bool> {
         if self.poisoned.load(Ordering::Acquire) {
             return Some(true);
         }
-        self.value.try_lock().ok().map(|guard| guard.is_none())
+        match self.value.try_lock() {
+            Ok(guard) => Some(guard.is_none()),
+            Err(std::sync::TryLockError::Poisoned(_)) => Some(true),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn unregister_owner(&self) {
@@ -2142,6 +2147,38 @@ mod tests {
             format!("{resource:?}").contains("closed"),
             "got: {:?}",
             resource
+        );
+    }
+
+    /// A poisoned value lock must format as `closed: true` in both Debug
+    /// formatters: blocking access reports a poisoned resource closed, so the
+    /// lock-free read must agree instead of omitting the field. Only an
+    /// actively contended lock omits it.
+    #[test]
+    fn debug_formatting_reports_a_poisoned_resource_as_closed() {
+        let resource = CoreResource::new_unregistered(1_u64);
+        let panicker = {
+            let resource = resource.clone();
+            std::thread::spawn(move || {
+                let _ = resource.with_value(|_| panic!("poison the value lock"));
+            })
+        };
+        let _ = panicker.join();
+        assert!(resource.is_closed(), "poison reads as closed");
+
+        let rendered = format!("{resource:?}");
+        assert!(
+            rendered.contains("closed: true"),
+            "CoreResource Debug must report a poisoned resource closed: {rendered}"
+        );
+
+        let mut table = ColdResourceTable::new();
+        let id = resource.alloc_in_cold_table(&mut table);
+        let cold = CoreResource::<u64>::get_keep_from_cold_table(&table, id).expect("keep guard");
+        let cold_rendered = format!("{cold:?}");
+        assert!(
+            cold_rendered.contains("closed: true"),
+            "ColdResourceArc Debug must report a poisoned resource closed: {cold_rendered}"
         );
     }
 
