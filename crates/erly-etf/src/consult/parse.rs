@@ -1325,11 +1325,6 @@ fn cons_list(mut elements: Vec<Term>, mut tail: Term) -> Term {
 // Integer parsing helpers
 // ---------------------------------------------------------------------------
 
-/// Parse a raw integer string (possibly with leading `-`) into a `Term`.
-///
-/// OTP source integers are arbitrary precision: common values accumulate
-/// directly into `i128`, while validated overflow falls back to
-/// [`num_bigint::BigInt`].
 /// The atom an `Atom` or `QuotedAtom` token spells.
 fn atom_from_token(t: &Token) -> Result<Atom, ParseError> {
     let name = match &t.kind {
@@ -1355,6 +1350,11 @@ fn atom_from_token(t: &Token) -> Result<Atom, ParseError> {
     Ok(atom)
 }
 
+/// Parse a raw integer string (possibly with leading `-`) into a `Term`.
+///
+/// OTP source integers are arbitrary precision: common values accumulate
+/// directly into `i128`, while validated overflow falls back to
+/// [`num_bigint::BigInt`].
 fn parse_integer_str(raw: &str, line: u32, col: u32) -> Result<Term, ParseError> {
     let parsed = split_integer_text(raw, line, col)?;
     match parse_integer_i128(parsed) {
@@ -2226,22 +2226,13 @@ pub(crate) fn term_from_i128(value: i128) -> Term {
     }
 }
 
-/// Convert a [`NumBigInt`] into the smallest [`Term`] integer variant that
-/// holds it: `SmallInteger` (`0..=255`), `Integer` (`i32` range), or a
-/// wire-shape [`BigInt`] (base-256 little-endian sign-magnitude) for any
-/// magnitude beyond `i32`. This mirrors the variant boundaries OTP uses on
-/// the wire (`SMALL_INTEGER_EXT` / `INTEGER_EXT` / `SMALL_BIG_EXT`).
+/// Convert a [`NumBigInt`] whose magnitude exceeds `i128` into a wire-shape
+/// [`BigInt`] (base-256 little-endian sign-magnitude). Both callers reach
+/// here only after [`parse_integer_i128`] reported an `i128` overflow, so no
+/// narrowing back to `SmallInteger` / `Integer` is attempted; this mirrors
+/// the variant OTP uses on the wire (`SMALL_BIG_EXT` / `LARGE_BIG_EXT`) for
+/// magnitudes of that width.
 fn term_from_num_bigint(value: &NumBigInt) -> Term {
-    // Narrow through i128 only as a fast path for in-range values; the
-    // arbitrary-precision branch handles everything beyond it.
-    if let Ok(small) = i128::try_from(value)
-        && (i32::MIN as i128..=i32::MAX as i128).contains(&small)
-    {
-        return term_from_i128(small);
-    }
-    // `to_bytes_le` yields the little-endian base-256 magnitude that the ETF
-    // BigInt carries. `NoSign` (zero) never reaches here -- zero narrows to
-    // SmallInteger above -- but normalise it to positive for completeness.
     let (num_sign, digits) = value.to_bytes_le();
     let sign = match num_sign {
         NumSign::Minus => Sign::Negative,

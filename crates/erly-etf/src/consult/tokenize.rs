@@ -86,13 +86,15 @@ pub(crate) enum TokenKind {
     /// position, so `a.b.` is one parse error rather than a two-term
     /// consult file.
     MidTermDot,
-    /// `:` (used in `fun M:F/A`)
+    /// `:` (segment size `Value:Size`, `unit:N`, and `fun M:F/A`)
     Colon,
-    /// `/` (used in `fun M:F/A` and binary size specs)
+    /// `/` (binary type specifiers `Value/Type` and `fun M:F/A`)
     Slash,
     /// `fun`
     Fun,
-    /// `>` (used in bit-size specs after `:`)
+    /// A `>` not followed by another `>`. The term grammar has no use for
+    /// a lone `>` (`>>` scans as [`TokenKind::GtGt`]), so it surfaces as
+    /// an unexpected-token error.
     Gt,
     /// `:=` (map update, not supported but tokenised to give a better error)
     ColonEq,
@@ -456,23 +458,12 @@ impl<'a> Lexer<'a> {
             c if is_atom_start(c) => self.lex_atom(),
             c if is_variable_start(c) => {
                 // Variable or _ -- surface as UnsupportedSyntax, reported at
-                // the variable's first character. The position is captured
-                // before the identifier is consumed: reporting it afterwards
-                // pointed one past the end of the name, so `Foo.` blamed
-                // column 4. Every other error site in the parser blames the
-                // offending token's own start, and so does OTP -- `erl_parse`
-                // answers `bad term` at `first_location(Expr)`
-                // (erl_parse.yrl:1494).
+                // the variable's first character. Every error site in the
+                // lexer and parser blames the offending token's own start,
+                // and so does OTP -- `erl_parse` answers `bad term` at
+                // `first_location(Expr)` (erl_parse.yrl:1494). The error is
+                // fatal, so the rest of the identifier is never consumed.
                 let (line, col) = self.cur_pos();
-                self.advance();
-                // consume rest of ident
-                while let Some(c) = self.peek() {
-                    if is_identifier_char(c) {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
                 Err(self.err_at(
                     line,
                     col,
@@ -561,7 +552,11 @@ impl<'a> Lexer<'a> {
     /// `:2036-2037`). Every one of those reports at
     /// `Col` -- the literal's own first column, not the offending character
     /// -- so all failures here are reported at the position captured on
-    /// entry. Splitting instead would make `parse_terms(b"1.a.")` two terms
+    /// entry. For a signed literal (`-12abc`) the scan unit is the digits
+    /// after the sign: OTP scans `-` as its own punctuation token, so
+    /// `erl_scan:string("-12abc.")` answers `{illegal,integer}` at the
+    /// digit's column (verified on OTP 29.1.2), and so do we. Splitting
+    /// instead would make `parse_terms(b"1.a.")` two terms
     /// where OTP has a scan error.
     fn lex_number_raw(&mut self) -> Result<String, ParseError> {
         let (line, col) = self.cur_pos();
@@ -700,7 +695,7 @@ impl<'a> Lexer<'a> {
     fn lex_quoted_atom(&mut self) -> Result<TokenKind, ParseError> {
         let (start_line, start_col) = self.cur_pos();
         self.advance(); // consume opening '
-        let mut s = Vec::<u8>::new();
+        let mut name = String::new();
         loop {
             match self.advance_literal_char() {
                 None => {
@@ -714,7 +709,7 @@ impl<'a> Lexer<'a> {
                 // backslash arms below cannot match one.
                 Some(('\'', false)) => break,
                 Some(('\\', false)) => {
-                    let (byte, folded_lf) = self.parse_escape().map_err(|e| ParseError {
+                    let (cp, folded_lf) = self.parse_escape().map_err(|e| ParseError {
                         line: e.line,
                         col: e.col,
                         kind: match e.kind {
@@ -724,12 +719,13 @@ impl<'a> Lexer<'a> {
                             other => other,
                         },
                     })?;
-                    // Escape may produce multi-byte UTF-8 for high codepoints.
-                    encode_codepoint(byte, &mut s);
+                    // `parse_escape` only returns Unicode scalar values, so
+                    // the push is total.
+                    name.push(codepoint_char(cp));
                     // A folded raw \r\n keeps both characters in the
                     // literal; the fold is line accounting only.
                     if folded_lf {
-                        encode_char_utf8('\n', &mut s);
+                        name.push('\n');
                     }
                 }
                 Some((c, folds_lf)) => {
@@ -737,20 +733,13 @@ impl<'a> Lexer<'a> {
                     if !is_unicode_scalar(cp) {
                         return Err(self.err(ParseErrorKind::IllegalCharacter { codepoint: cp }));
                     }
-                    encode_char_utf8(c, &mut s);
+                    name.push(c);
                     if folds_lf {
-                        encode_char_utf8('\n', &mut s);
+                        name.push('\n');
                     }
                 }
             }
         }
-        let name = String::from_utf8(s).map_err(|e| ParseError {
-            line: start_line,
-            col: start_col,
-            kind: ParseErrorKind::InvalidUtf8 {
-                detail: e.to_string(),
-            },
-        })?;
         // OTP: atom length is capped at 255 Unicode characters
         // (MAX_ATOM_CHARACTERS, per erts/emulator/beam/atom.h:29).
         // `erlang:atom_length/1` returns the character length, not byte length.
@@ -995,11 +984,11 @@ impl<'a> Lexer<'a> {
                     }
                     _ => {
                         // \xhh -- exactly 2 hex digits
-                        let mut hex = String::new();
+                        let mut val = 0u8;
                         for _ in 0..2 {
                             match self.peek() {
                                 Some(c) if c.is_ascii_hexdigit() => {
-                                    hex.push(c);
+                                    val = val * 16 + c.to_digit(16).unwrap() as u8;
                                     self.advance();
                                 }
                                 Some(c) => {
@@ -1024,32 +1013,24 @@ impl<'a> Lexer<'a> {
                                 }
                             }
                         }
-                        Ok((u8::from_str_radix(&hex, 16).unwrap() as u32, false))
+                        Ok((val as u32, false))
                     }
                 }
             }
             Some(c) if ('0'..='7').contains(&c) => {
-                // Octal: 1-3 digits
-                let mut octal = String::new();
-                octal.push(c);
+                // Octal: 1-3 digits, at most 0o777, which fits any integer
+                // wide enough for the accumulator. The leading digit `c` is
+                // already consumed by the `advance()` above.
+                let mut val = c.to_digit(8).unwrap();
                 for _ in 0..2 {
                     match self.peek() {
                         Some(d) if ('0'..='7').contains(&d) => {
-                            octal.push(d);
+                            val = val * 8 + d.to_digit(8).unwrap();
                             self.advance();
                         }
                         _ => break,
                     }
                 }
-                let val = u32::from_str_radix(&octal, 8).map_err(|_| {
-                    self.err_at(
-                        line,
-                        col,
-                        ParseErrorKind::BadStringEscape {
-                            detail: format!("octal escape \\{octal} out of range"),
-                        },
-                    )
-                })?;
                 Ok((val, false))
             }
             Some(c) => {
@@ -1105,23 +1086,13 @@ fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '@'
 }
 
-/// Encode a Unicode codepoint into UTF-8 bytes.
+/// The `char` for a codepoint an escape sequence produced.
 ///
-/// Every caller validates `cp` upstream -- the quoted-atom, string, and char
-/// paths via [`is_unicode_scalar`], the `\x{...}` escape via the same check,
-/// and the octal / `\xhh` escapes by construction (bounded to <= 0o777 and
-/// <= 0xFF respectively, both well inside the scalar range). `char::from_u32`
-/// therefore never returns `None` here.
-fn encode_codepoint(cp: u32, out: &mut Vec<u8>) {
-    let c = char::from_u32(cp).expect("caller validated cp as a Unicode scalar value");
-    let mut buf = [0u8; 4];
-    let s = c.encode_utf8(&mut buf);
-    out.extend_from_slice(s.as_bytes());
-}
-
-/// Encode a `char` into UTF-8 bytes appended to `out`.
-fn encode_char_utf8(c: char, out: &mut Vec<u8>) {
-    let mut buf = [0u8; 4];
-    let s = c.encode_utf8(&mut buf);
-    out.extend_from_slice(s.as_bytes());
+/// Every escape path in [`Lexer::parse_escape`] validates its result --
+/// `\x{...}` via [`is_unicode_scalar`], and the octal / `\xhh` escapes by
+/// construction (bounded to <= 0o777 and <= 0xFF respectively, both well
+/// inside the scalar range) -- so `char::from_u32` never returns `None`
+/// here.
+fn codepoint_char(cp: u32) -> char {
+    char::from_u32(cp).expect("caller validated cp as a Unicode scalar value")
 }
