@@ -1411,14 +1411,11 @@ pub(crate) fn alloc_grain_error_term<'call>(
             let id_w = alloc_u128_on_bif(env, id.as_u128())?;
             env.alloc_tuple(&[tag, id_w])?
         }
+        GrainError::CallTimedOut => env.intern_atom("timeout")?,
         GrainError::HandoffFailed(msg) => {
-            if msg == "grain call timed out" || msg.ends_with("timed out") {
-                env.intern_atom("timeout")?
-            } else {
-                let tag = env.intern_atom("handoff_failed")?;
-                let bin = env.alloc_bytes(msg.as_bytes())?;
-                env.alloc_tuple(&[tag, bin])?
-            }
+            let tag = env.intern_atom("handoff_failed")?;
+            let bin = env.alloc_bytes(msg.as_bytes())?;
+            env.alloc_tuple(&[tag, bin])?
         }
         GrainError::InvalidKey(msg) => {
             let tag = env.intern_atom("invalid_key")?;
@@ -1784,14 +1781,11 @@ fn alloc_error_on_heap_mut(
             let n = from_u128(heap, id.as_u128());
             heap.alloc_tuple(&[t, n])
         }
+        GrainError::CallTimedOut => RawWord::atom(atoms.intern("timeout")),
         GrainError::HandoffFailed(msg) => {
-            if msg == "grain call timed out" || msg.ends_with("timed out") {
-                RawWord::atom(atoms.intern("timeout"))
-            } else {
-                let t = RawWord::atom(atoms.intern("handoff_failed"));
-                let b = dreamvm_core_heap::binary::alloc_binary_raw(heap, msg.as_bytes());
-                heap.alloc_tuple(&[t, b])
-            }
+            let t = RawWord::atom(atoms.intern("handoff_failed"));
+            let b = dreamvm_core_heap::binary::alloc_binary_raw(heap, msg.as_bytes());
+            heap.alloc_tuple(&[t, b])
         }
         GrainError::InvalidKey(msg) => {
             let t = RawWord::atom(atoms.intern("invalid_key"));
@@ -3615,7 +3609,7 @@ fn impl_bif_dispatch_call<'call>(
             let res = match timeout_opt {
                 Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
                     Ok(r) => r,
-                    Err(_) => Err(GrainError::HandoffFailed("grain call timed out".into())),
+                    Err(_) => Err(GrainError::CallTimedOut),
                 },
                 None => fut.await,
             };

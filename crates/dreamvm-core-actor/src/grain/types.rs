@@ -586,6 +586,8 @@ pub enum GrainError {
     GrainNotFound,
     ReminderNotFound(ReminderId),
     HandoffFailed(String),
+    /// The caller's deadline passed before the call's reply arrived.
+    CallTimedOut,
     InvalidKey(String),
     ReconcileRefused(ReconcileRefusal),
     /// Replaying journal turn `turn_seq` asked for different effects than the turn recorded.
@@ -640,6 +642,7 @@ impl fmt::Display for GrainError {
             Self::GrainNotFound => f.write_str("grain not found"),
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),
+            Self::CallTimedOut => f.write_str("grain call timed out"),
             Self::InvalidKey(msg) => write!(f, "invalid grain key: {msg}"),
             Self::ReplayDiverged { turn_seq } => write!(
                 f,

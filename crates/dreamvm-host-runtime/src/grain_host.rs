@@ -432,6 +432,7 @@ mod effect_error {
                 text(grain_type.as_str(), out);
                 text(node.as_str(), out);
             }
+            GrainError::CallTimedOut => out.push(18),
         }
     }
 
@@ -530,6 +531,7 @@ mod effect_error {
                 grain_type: Atom::from_utf8(r.text()?.as_bytes()).ok()?,
                 node: NodeName::parse(&r.text()?).ok()?,
             },
+            18 => GrainError::CallTimedOut,
             _ => return None,
         };
         r.0.is_empty().then_some(err)
@@ -1049,6 +1051,9 @@ pub(crate) fn defer_failed_snapshot(
     }
 }
 
+/// Waits up to `timeout` for a call's reply; an empty slot at the deadline is
+/// [`GrainError::CallTimedOut`]. Waits for other operations report their own deadline
+/// through [`op_timed_out`].
 fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, GrainError> {
     let deadline = Instant::now() + timeout;
     let (lock, cvar) = &**slot;
@@ -1056,7 +1061,7 @@ fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, G
     while guard.is_none() {
         let now = Instant::now();
         if now >= deadline {
-            return Err(GrainError::HandoffFailed("grain call timed out".into()));
+            return Err(GrainError::CallTimedOut);
         }
         let rem = deadline.saturating_duration_since(now);
         let (next_guard, _) = cvar
@@ -1065,6 +1070,14 @@ fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, G
         guard = next_guard;
     }
     guard.take().unwrap_or(Err(GrainError::GrainNotFound))
+}
+
+/// The error for an operation other than a call whose wait in [`wait_sync_reply`] ran out.
+fn op_timed_out(op: &str) -> impl FnOnce(GrainError) -> GrainError + '_ {
+    move |err| match err {
+        GrainError::CallTimedOut => GrainError::HandoffFailed(format!("grain {op} timed out")),
+        other => other,
+    }
 }
 
 /// [`wait_sync_reply`] from a thread that may be a Tokio worker: on a multithread runtime
@@ -1725,7 +1738,7 @@ impl<G: SyncGrainSpec> SyncGrainRef<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on timeout, `StaleEpoch`, quorum/lease rejection, or codec error.
+    /// Returns [`GrainError::CallTimedOut`] on timeout, or [`GrainError`] on `StaleEpoch`, quorum/lease rejection, or codec error.
     pub fn call_blocking(&self, req: G::Call, timeout: Duration) -> Result<G::Reply, GrainError> {
         if !self.host.in_cluster() && G::options().durability != DurabilityMode::Journal {
             let reply = self.host.dispatch_sync_local_call(
@@ -1746,7 +1759,7 @@ impl<G: SyncGrainSpec> SyncGrainRef<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on timeout, `StaleEpoch`, quorum/lease rejection, or codec error.
+    /// Returns [`GrainError::CallTimedOut`] on timeout, or [`GrainError`] on `StaleEpoch`, quorum/lease rejection, or codec error.
     pub fn call_blocking_with_id(
         &self,
         req_id: RequestId,
@@ -2707,7 +2720,7 @@ impl<G: GrainSpec> GrainRef<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError::HandoffFailed`] if `timeout` elapses before a reply arrives, or
+    /// Returns [`GrainError::CallTimedOut`] if `timeout` elapses before a reply arrives, or
     /// [`GrainError`] on `StaleEpoch`, quorum/lease rejection, or handler failure.
     pub async fn call_with_timeout<Req>(
         &self,
@@ -2720,7 +2733,7 @@ impl<G: GrainSpec> GrainRef<G> {
         let Some(runtime) = self.host.tokio_handle_opt() else {
             return tokio::time::timeout(timeout, self.call(req))
                 .await
-                .map_err(|_| GrainError::HandoffFailed("grain call timed out".to_owned()))?;
+                .map_err(|_| GrainError::CallTimedOut)?;
         };
         let sleep = {
             let _guard = runtime.enter();
@@ -2735,9 +2748,7 @@ impl<G: GrainSpec> GrainRef<G> {
             }
             let _guard = runtime.enter();
             if let std::task::Poll::Ready(()) = sleep.as_mut().poll(cx) {
-                return std::task::Poll::Ready(Err(GrainError::HandoffFailed(
-                    "grain call timed out".to_owned(),
-                )));
+                return std::task::Poll::Ready(Err(GrainError::CallTimedOut));
             }
             std::task::Poll::Pending
         })
@@ -2754,7 +2765,7 @@ impl<G: GrainSpec> GrainRef<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on timeout, `StaleEpoch`, quorum/lease rejection, or handler failure.
+    /// Returns [`GrainError::CallTimedOut`] on timeout, or [`GrainError`] on `StaleEpoch`, quorum/lease rejection, or handler failure.
     pub fn call_blocking<Req>(&self, req: Req, timeout: Duration) -> Result<Req::Reply, GrainError>
     where
         Req: GrainCall<G>,
@@ -2774,7 +2785,7 @@ impl<G: GrainSpec> GrainRef<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on timeout, `StaleEpoch`, quorum/lease rejection, or handler failure.
+    /// Returns [`GrainError::CallTimedOut`] on timeout, or [`GrainError`] on `StaleEpoch`, quorum/lease rejection, or handler failure.
     pub fn call_blocking_with_id<Req>(
         &self,
         req_id: RequestId,
@@ -4223,7 +4234,7 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
             done,
             activate,
         });
-        match wait_sync_reply(&slot, Duration::from_secs(30)) {
+        match wait_sync_reply(&slot, Duration::from_secs(30)).map_err(op_timed_out("merge")) {
             // The activation stopped before merging: resolve the grain again, or leave it
             // to the caller's routing when this host may not activate it.
             Err(GrainError::GrainNotFound) if !activate => return Ok(None),
@@ -7619,6 +7630,7 @@ impl HealMerges {
                             | GrainError::StaleEpoch(_)
                             | GrainError::ActivationQueueFull
                             | GrainError::HandoffFailed(_)
+                            | GrainError::CallTimedOut
                     )
             }
         };
@@ -10126,7 +10138,7 @@ impl GrainHost {
                                 wait_sync_slot_until(&pair, deadline)
                             };
                         if !waited {
-                            return Err(GrainError::HandoffFailed("grain call timed out".into()));
+                            return Err(GrainError::CallTimedOut);
                         }
                     }
                 }
@@ -10333,7 +10345,8 @@ impl GrainHost {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on invalid key, timeout, codec failure, or grain error.
+    /// Returns [`GrainError::CallTimedOut`] on timeout, or [`GrainError`] on invalid key,
+    /// codec failure, or grain error.
     #[cfg(feature = "tokio")]
     pub fn call_dynamic_grain_blocking<K, Req, Resp>(
         self: &Arc<Self>,
@@ -10366,9 +10379,7 @@ impl GrainHost {
         });
         let reply_bytes = crate::blocking::run(|| match rx.recv_timeout(timeout) {
             Ok(res) => res,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GrainError::HandoffFailed(
-                "dynamic grain call timed out".to_owned(),
-            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(GrainError::CallTimedOut),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(GrainError::GrainNotFound),
         })?;
         decode_grain_bytes(&reply_bytes)
@@ -11361,7 +11372,9 @@ impl GrainHost {
                 });
             }
         }
-        wait_sync_reply_blocking(&slot, timeout).map(drop)
+        wait_sync_reply_blocking(&slot, timeout)
+            .map(drop)
+            .map_err(op_timed_out("passivation"))
     }
 
     /// Abruptly drop an in-memory resident grain **without** calling `on_passivate` or writing
@@ -11442,7 +11455,8 @@ impl GrainHost {
                     fenced(true);
                     return Ok(());
                 }
-                let stopped = wait_sync_reply_blocking(&slot, timeout);
+                let stopped =
+                    wait_sync_reply_blocking(&slot, timeout).map_err(op_timed_out("eviction"));
                 fenced(stopped.is_ok());
                 stopped.map(drop)
             }
@@ -11459,7 +11473,7 @@ impl GrainHost {
                     },
                 );
                 fenced(true);
-                wait_sync_reply(&slot, timeout)?;
+                wait_sync_reply(&slot, timeout).map_err(op_timed_out("eviction"))?;
                 self.beam.wait_for_actor_exit(&actor, deadline)
             }
             ResidentHandle::Sync { driver, .. } => {
@@ -11468,7 +11482,9 @@ impl GrainHost {
                     done,
                 });
                 fenced(true);
-                wait_sync_reply(&slot, timeout).map(drop)
+                wait_sync_reply(&slot, timeout)
+                    .map(drop)
+                    .map_err(op_timed_out("eviction"))
             }
         }
     }
@@ -11630,7 +11646,7 @@ impl GrainHost {
                                 Ok(Err(_)) => {}
                                 Err(_) => {
                                     return Err(GrainError::HandoffFailed(
-                                        "grain call timed out".into(),
+                                        "grain eviction timed out".into(),
                                     ));
                                 }
                             }
@@ -11652,7 +11668,7 @@ impl GrainHost {
                             Ok(Err(_)) => {}
                             Err(_) => {
                                 return Err(GrainError::HandoffFailed(
-                                    "grain call timed out".into(),
+                                    "grain eviction timed out".into(),
                                 ));
                             }
                         }
@@ -11689,7 +11705,7 @@ impl GrainHost {
                             Ok(Err(_)) => {}
                             Err(_) => {
                                 return Err(GrainError::HandoffFailed(
-                                    "grain call timed out".into(),
+                                    "grain eviction timed out".into(),
                                 ));
                             }
                         }
@@ -16238,6 +16254,7 @@ mod effect_record_tests {
             GrainError::GrainNotFound,
             GrainError::ReminderNotFound(ReminderId(u128::MAX)),
             GrainError::HandoffFailed("timed out".into()),
+            GrainError::CallTimedOut,
             GrainError::InvalidKey("k".into()),
             GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn),
             GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal),
@@ -16263,6 +16280,16 @@ mod effect_record_tests {
             Err(GrainError::CorruptSnapshot(_))
         ));
     }
+}
+
+/// An empty reply slot whose wait has run out is a typed call timeout.
+#[test]
+fn an_expired_reply_wait_is_a_call_timeout() {
+    let slot: SyncReplySlot = Arc::new((Mutex::new(None), Condvar::new()));
+    assert_eq!(
+        wait_sync_reply(&slot, Duration::ZERO),
+        Err(GrainError::CallTimedOut)
+    );
 }
 
 #[cfg(test)]

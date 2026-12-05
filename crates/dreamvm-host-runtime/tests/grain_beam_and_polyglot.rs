@@ -5900,6 +5900,56 @@ run() ->
     assert_eval_ok(&mut vm, "timeout_mailbox_probe", "run");
 }
 
+/// Only a call whose deadline passed reaches BEAM as `{error, timeout}`; a grain's own
+/// error keeps its reason even when its text mentions a timeout.
+#[test]
+fn beam_caller_tells_a_call_timeout_from_a_grain_error() {
+    struct TimeoutTextGrain;
+
+    impl SyncGrainSpec for TimeoutTextGrain {
+        const GRAIN_TYPE: &'static str = "timeout_text_grain";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        fn handle_call(_req: i64, _ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            Err(GrainError::HandoffFailed("handoff timed out".into()))
+        }
+    }
+
+    let source = r#"
+-module(timeout_cause_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call(slow, _From, S) ->
+    receive after 200 -> ok end,
+    {reply, late, S}.
+
+run() ->
+    {error, {handoff_failed, <<"handoff timed out">>}} =
+        dreamvm_grain:call({timeout_text_grain, <<"k">>}, 1),
+    ok = dreamvm_grain:register_type(timeout_cause_probe, #{durability => none}),
+    {error, timeout} = dreamvm_grain:call({timeout_cause_probe, <<"k">>}, slow, 20),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("timeout_cause_probe", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.register_sync_grain::<TimeoutTextGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    assert_eval_ok(&mut vm, "timeout_cause_probe", "run");
+}
+
 #[test]
 fn beam_cast_after_actor_exit_retries_and_delivers_to_new_activation() {
     let source = r#"
