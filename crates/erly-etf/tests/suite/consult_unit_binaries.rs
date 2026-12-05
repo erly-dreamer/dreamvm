@@ -128,6 +128,18 @@ fn binary_negative_integer_segment() {
 }
 
 #[test]
+fn segment_conversion_errors_on_fused_negatives_report_at_the_digits() {
+    // Inside `<<...>>` the digits of a fused negative literal start one
+    // column later; OTP blames them, not the `-` (`erl_scan:string("<<-2#2>>",
+    // {1,1})` answers `{illegal,integer}` at `{1,4}` and `"<<-1.0e999>>"`
+    // `{illegal,float}` at the same position on OTP 29.1.2).
+    let err = parse_term(b"<<-2#2>>.").unwrap_err();
+    assert_eq!((err.line, err.col), (1, 4), "got {err:?}");
+    let err = parse_term(b"<<-1.0e999>>.").unwrap_err();
+    assert_eq!((err.line, err.col), (1, 4), "got {err:?}");
+}
+
+#[test]
 fn binary_non_byte_aligned_produces_bitbinary() {
     // <<1:7>> is a 7-bit bitstring: value 1 packed MSB-first into the top of
     // a byte -> 0b0000001 in bits 6..0 -> 0b00000010 = 0x02, with 7 bits
@@ -146,22 +158,12 @@ fn binary_non_byte_aligned_produces_bitbinary() {
 fn unterminated_binary() {
     // End of input inside an open `<<...>>` reports `UnterminatedBinary`
     // at the opener's position. This is the exact-variant pin for the
-    // `ParseErrorKind::UnterminatedBinary` diagnostic.
+    // `ParseErrorKind::UnterminatedBinary` diagnostic; the stray
+    // term-terminator shape is pinned as `BadBinarySegment` in
+    // `consult_unit_errors.rs`.
     let err = parse_term(b"<<1,2,3").unwrap_err();
     assert_eq!(err.kind, ParseErrorKind::UnterminatedBinary, "got {err:?}");
     assert_eq!((err.line, err.col), (1, 1), "got {err:?}");
-}
-
-#[test]
-fn a_stray_term_terminator_inside_a_binary_is_a_segment_error() {
-    // `<<1,2,3.` has no `>>` before the period: the stray `.` reaches the
-    // segment loop in value position, which is a `BadBinarySegment`, not
-    // an end-of-input error.
-    let err = parse_term(b"<<1,2,3.").unwrap_err();
-    assert!(
-        matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
-        "expected BadBinarySegment, got {err:?}"
-    );
 }
 
 // ---------------------------------------------------------------------------

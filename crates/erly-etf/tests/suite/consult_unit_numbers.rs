@@ -414,6 +414,27 @@ fn signed_literal_scan_error_reports_at_the_first_digit() {
     );
 }
 
+#[test]
+fn fused_negative_conversion_errors_report_at_the_digits() {
+    // A fused negative literal whose digits fail conversion blames the
+    // digits, not the sign: OTP scans `-` separately, so both
+    // `erl_scan:string("-2#2.", {1,1})` (`{illegal,integer}`) and
+    // `erl_scan:string("-1.0e999.", {1,1})` (`{illegal,float}`) answer at
+    // `{1,2}` on OTP 29.1.2.
+    let err = parse_term(b"-2#2.").unwrap_err();
+    assert_eq!((err.line, err.col), (1, 2), "got {err:?}");
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadInteger { .. }),
+        "expected BadInteger, got {err:?}"
+    );
+    let err = parse_term(b"-1.0e999.").unwrap_err();
+    assert_eq!((err.line, err.col), (1, 2), "got {err:?}");
+    assert!(
+        matches!(err.kind, ParseErrorKind::BadFloat { .. }),
+        "expected BadFloat, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Arbitrary-precision source integers (beyond i128)
 // OTP integers are arbitrary precision; `erl_scan` calls list_to_integer/1

@@ -14,10 +14,9 @@
 use erly_etf::consult::{ParseErrorKind, Term, parse_term, parse_terms};
 use erly_symbols::Atom;
 
-/// Depth used by the "does it survive" tests. Two orders of magnitude past
-/// the old 128-level cap, and far past what could fit the recursive native
-/// frames of any single stack -- including the 128 KiB one these tests run
-/// on -- if the parser still recursed per level.
+/// Depth used by the "does it survive" tests: 50,000 levels, two orders
+/// of magnitude past the old 128-level cap, on the 128 KiB worker stack
+/// configured below.
 const DEPTH: usize = 50_000;
 
 /// A stack far smaller than the default, so a recursive descent into `DEPTH`
@@ -161,8 +160,8 @@ fn deep_unterminated_nesting_is_a_typed_error() {
 fn ordinary_input_parses_to_the_expected_terms_through_every_frame_arm() {
     // Fixed regression expectations for the frame-driven parser. They were
     // recorded from the earlier recursive-descent implementation when the
-    // parsing work moved onto the heap frame stack -- a restructuring, not
-    // a grammar change -- and cover every arm that had a recursion point
+    // parsing work moved onto the heap frame stack (a restructuring, not
+    // a grammar change) and cover every arm that had a recursion point
     // (tuple / list separator and closer handling, improper tails, map key
     // and value positions, and the leaf productions reached through them).
     // OTP-level agreement for these shapes is the oracle's job.
@@ -264,8 +263,8 @@ fn ordinary_input_parses_to_the_expected_terms_through_every_frame_arm() {
 fn a_multi_term_file_matches_its_terms_parsed_individually() {
     // `parse_terms` parks the frame-stack buffer on the parser between
     // terms. What is observable is the value contract: a multi-term file
-    // must parse to exactly the terms it contains -- each equal to the
-    // same source parsed on its own -- with no state leaking from one
+    // must parse to exactly the terms it contains (each equal to the
+    // same source parsed on its own), with no state leaking from one
     // compound term into the next. A frame leaked by one term would
     // misplace a child in a later one.
     let terms =

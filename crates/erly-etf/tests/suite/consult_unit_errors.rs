@@ -2,10 +2,10 @@
 //!
 //! Goal: every variant in `ParseErrorKind` must be reachable via at least
 //! one failing parse. This ensures the diagnostic surface is complete.
-//! Most variants are constructed here; the binary-segment variants
-//! (`UnterminatedBinary`, `BadBinarySegment`, `BinarySegmentTooLarge`)
-//! are pinned with their feature fixtures in `consult_unit_binaries.rs`,
-//! and `AdjacentStringLiterals` in `consult_unit_strings_chars.rs`.
+//! Most variants are constructed here; `UnterminatedBinary` and
+//! `BinarySegmentTooLarge` are pinned with their feature fixtures in
+//! `consult_unit_binaries.rs`, and `AdjacentStringLiterals` in
+//! `consult_unit_strings_chars.rs`.
 //!
 //! This file is also the stated home of the shapes the differential
 //! oracle's `[[reject]]` corpus deliberately excludes -- the ones where
@@ -277,6 +277,19 @@ fn error_bad_binary_segment_stray_term_terminator() {
         matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
         "expected BadBinarySegment, got {err:?}"
     );
+}
+
+#[test]
+fn unexpected_token_diagnostics_stay_small_for_large_literals() {
+    // The `found` field names the kind of the unexpected token; it must
+    // not copy the token's value, or a megabyte string literal would
+    // produce a megabyte diagnostic.
+    let src = format!("{{ok \"{}\"}}.", "a".repeat(1 << 20));
+    let err = parse_term(src.as_bytes()).unwrap_err();
+    let ParseErrorKind::UnexpectedToken { found, .. } = &err.kind else {
+        panic!("expected UnexpectedToken, got {err:?}");
+    };
+    assert!(found.len() < 64, "found was {} bytes: {found}", found.len());
 }
 
 // ---------------------------------------------------------------------------
