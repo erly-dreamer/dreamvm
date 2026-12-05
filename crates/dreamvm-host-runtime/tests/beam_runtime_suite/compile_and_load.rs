@@ -70,5 +70,19 @@ fn each_stage_reports_its_own_error() {
             (atom("undefined_function"), (atom("missing"), 0))
         )
     );
+
+    // `on_load` refuses the image, so `erlang:load_module/2` answers
+    // `{error, on_load_failure}`:
+    let load =
+        node.compile_and_load_blocking(include_str!("../../sources/on_load_refused.erl"), TIMEOUT);
+    let Err(CompileError::Load { reply }) = load else {
+        panic!("expected a load error, got {load:?}");
+    };
+    let (tag, reason): (Atom, Atom) = reply.decode().expect("load reply shape");
+    assert_eq!(
+        (tag.as_str(), reason.as_str()),
+        ("error", "on_load_failure")
+    );
+
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
