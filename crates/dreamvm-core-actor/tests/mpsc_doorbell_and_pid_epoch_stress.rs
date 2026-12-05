@@ -1,19 +1,20 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! **CR-5 (`mpsc_doorbell_and_pid_epoch_stress`) + Wave 4.1 `IoTrapHost` & `PortTable` Proofs**
+//! `PidSlot` mailbox, `SchedulerDoorbell`, and `PortTable` stress and fixture tests.
 //!
-//! 1. Deterministic schedule-permutation & multi-threaded MPSC `PidSlot` + `SchedulerDoorbell`
-//!    conservation proofs (0 lost wakeups, 100% envelope delivery, strict per-producer FIFO).
-//! 2. Rapid `spawn -> exit -> reuse slot` stale `Pid` and `Port` generation isolation (including
-//!    14-bit wraparound across `0x3FFF -> 1`, never `0`).
-//! 3. Synchronous nonblocking `port_command` fast path (`{inet_reply, Port, ok}`), `Partial`/
-//!    `WouldBlock` accounting (zero double-counting), `NOSUSPEND`, `FORCE` FIFO ordering,
-//!    hysteresis watermark `busy_waiters` resumption, `MAX_PORTS`/`MAX_PORT_BUFFER_BYTES` caps,
-//!    and single-home `SchedulerDoorbell` wakeups.
-//! 4. Active `connect_owner` Home 0 -> Home 3 concurrent race proof (2,000 transfers, 0 stranded
-//!    packets) + cross-scheduler `set_active_mode` wakeup guarantee.
-//! 5. Differential oracle verification against `the pinned OTP` (`mise exec -- erl`).
+//! 1. Sampled producer/consumer interleavings on one `PidSlot` and multi-producer envelope
+//!    conservation with strict per-producer FIFO. Consumers recheck the inbox after timed
+//!    parks, so these tests check delivery, not that every notification wakes a parker.
+//! 2. Repeated reserve/release and open/close cycles past the 14-bit generation range,
+//!    checking that the immediately previous `Pid` or `Port` is stale.
+//! 3. The simulated TCP driver's synchronous `port_command` path, `Partial`/`WouldBlock`
+//!    byte accounting, `NOSUSPEND`, `FORCE` FIFO bytes, busy-waiter resumption, the
+//!    configured table and buffer limits, and per-home wake counters.
+//! 4. Concurrent `connect_owner` transfers between two homes racing active packet pushes,
+//!    checking that the summed owner message count equals the pushed packet count.
+//! 5. A selected-outcome comparison of port monitor, connect, close, and nosuspend results
+//!    between the pinned OTP (live port) and `PortTable` with the simulated driver.
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -174,9 +175,11 @@ fn queued_port_command_keeps_caller_only_until_its_first_driver_call() {
 }
 
 #[test]
-fn cr5_mpsc_doorbell_schedule_permutation_and_envelope_conservation() {
-    // Part A: Deterministic schedule-permutation interleaving across 512 producer/consumer
-    // race windows (producer enqueue+notify vs consumer drain+park) — 0 lost wakeups.
+fn doorbell_sampled_interleavings_conserve_envelopes_in_producer_fifo() {
+    // Part A: 512 producer/consumer pairs whose start delays sample a repeating 7x7 grid;
+    // the OS still schedules the threads. Each consumer rechecks the inbox after a timed
+    // park, so this checks that the one envelope arrives intact, not that a notification
+    // woke the parker.
     let dir = PidSlotDirectory::new(2, 10, 11, 12);
     let (_, pid, slot_idx) = dir.reserve_pid_on(0);
     let slot = dir.shards[0].slot_arc(slot_idx).unwrap();
@@ -236,7 +239,9 @@ fn cr5_mpsc_doorbell_schedule_permutation_and_envelope_conservation() {
         cons.join().unwrap();
     }
 
-    // Part B: 4-producer MPSC contention -> 8,000 envelopes conserved in strict per-producer FIFO!
+    // Part B: 4 producers send 8,000 envelopes; the consumer sees each producer's sequence
+    // in strict order and the exact total. Parks are timed and producers notify on exit,
+    // so wake delivery is not what this checks.
     const PRODUCERS: usize = 4;
     const PER_PROD: usize = 2_000;
     let done_producers = Arc::new(AtomicUsize::new(0));
@@ -304,8 +309,10 @@ fn cr5_mpsc_doorbell_schedule_permutation_and_envelope_conservation() {
 }
 
 #[test]
-fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
-    // 1. PidSlot generation isolation across >16,384 wraparound cycles (`0x3FFF -> 1`).
+fn reuse_cycles_isolate_previous_pid_and_port_generations() {
+    // 1. 17,000 reserve/release cycles on one PidSlot, past the 14-bit generation range
+    //    (generation never 0). Each cycle checks that the immediately previous PID is
+    //    stale; a PID retained across a full generation cycle is out of scope.
     let dir = PidSlotDirectory::new(1, 10, 11, 12);
     let mut prev_pid: Option<RawWord> = None;
     for cycle in 0..17_000u32 {
@@ -335,13 +342,15 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
         dir.release_pid(pid);
     }
 
-    // 2. PortTable generation isolation across >16,384 wraparound cycles (`0x3FFF -> 0`).
+    // 2. 17,000 open/close cycles on port slot 0, past the 14-bit generation range
+    //    (`0x3FFF -> 0`), again against the immediately previous port only.
     // A slot's first port has generation 0, so its number is the slot number.
     let table = PortTable::new(MAX_PORTS, MAX_PORT_BUFFER_BYTES, 104, 105);
     let host = LocalIoTrapHost::new(2);
     let owner = RawWord::local_pid(0, 1, 7);
     let watcher = RawWord::local_pid(1, 1, 9);
     let mut prev_port = None;
+    let mut stale_ports = Vec::new();
 
     for cycle in 0..17_000u32 {
         let drv = PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new()));
@@ -372,22 +381,34 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
         }
 
         prev_port = Some(port);
+        stale_ports.push(port);
         table.close_port(port, ATOM_NORMAL, &host).unwrap();
     }
 
-    // Confirm dead-port monitors immediately produced `noproc` DOWNs!
-    let evs = host.take_events();
-    assert!(evs.iter().any(|e| matches!(
-        e,
-        LocalPortEvent::PortDown {
-            reason_atom: 104,
-            ..
-        }
-    )));
+    // Each stale-port monitor produced exactly one `noproc` DOWN naming its own
+    // watcher, reference, and port, in registration order.
+    let downs: Vec<_> = host
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            LocalPortEvent::PortDown {
+                watcher_pid,
+                mon_ref_id,
+                port_word,
+                reason_atom,
+                ..
+            } => Some((watcher_pid, mon_ref_id, port_word, reason_atom)),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = (1..17_000u32)
+        .map(|cycle| (watcher, u64::from(cycle) + 1, stale_ports[cycle as usize - 1], 104))
+        .collect();
+    assert_eq!(downs, expected);
 }
 
 #[test]
-fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home_wake() {
+fn io_port_driver_sync_path_wouldblock_nosuspend_force_fifo_and_home_wake_counts() {
     let dir = PidSlotDirectory::new(4, 10, 11, 12);
     let atoms = make_port_atoms();
     let host = DirectoryIoTrapHost::new(Arc::clone(&dir), atoms);
@@ -417,8 +438,8 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
         )
         .unwrap();
 
-    // 1. Uncontended sync fast path (`PENDING_OUTPUT == 0`, `Completed`) -> 0 trap tickets +
-    //    auto-`Link` from `open_port` + `{inet_reply, Port, ok}`!
+    // 1. Uncontended synchronous path (nothing pending, `Completed`): no trap ticket,
+    //    the `open_port` link signal, then `{inet_reply, Port, ok}`.
     let res = table
         .port_command(port, owner_pid, Some(b"hello"), 0, 0, &host)
         .unwrap();
@@ -442,7 +463,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
         other => panic!("expected inline {{inet_reply, Port, ok}}, got {other:?}"),
     }
 
-    // 2. Partial write -> `Partial { written: 4 }` on 10 bytes => `pending_output_bytes == 6` (zero double-counting!)
+    // 2. A 4-byte partial write of 10 bytes leaves 6 pending and counts 4 as output.
     drv.set_write_cap(4);
     let res2 = table
         .port_command(port, owner_pid, Some(b"0123456789"), 0, 0, &host)
@@ -460,7 +481,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     assert_eq!(info.pending_output_bytes, 6);
     assert!(!info.busy);
 
-    // 3. Push past `high_watermark = 16` via `WouldBlock` (12 more bytes -> pending = 18 >= 16 -> busy!)
+    // 3. `WouldBlock` queues 12 more bytes: pending 18 reaches `high_watermark = 16`, so busy.
     drv.set_would_block(true);
     let res3 = table
         .port_command(port, owner_pid, Some(b"ABCDEFGHIJKL"), 0, 0, &host)
@@ -474,7 +495,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     ));
     assert!(table.port_info(port).unwrap().busy);
 
-    // 4. `PORT_CMD_FLAG_NOSUSPEND` returns `BusyFalse` immediately without suspending caller!
+    // 4. `PORT_CMD_FLAG_NOSUSPEND` returns `BusyFalse` without queuing the caller.
     assert_eq!(
         table
             .port_command(
@@ -499,7 +520,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     );
     assert_eq!(table.port_info(port).unwrap().busy_waiter_count, 1);
 
-    // 6. `PORT_CMD_FLAG_FORCE` bypasses busy suspension while preserving strict FIFO wire order!
+    // 6. `PORT_CMD_FLAG_FORCE` bypasses busy suspension; its bytes queue behind earlier ones.
     let res_force = table
         .port_command(
             port,
@@ -518,7 +539,8 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
         }
     ));
 
-    // 7. SystemLimit on buffer bytes (> 1024) & SystemLimit on MAX_PORTS (> 4)
+    // 7. `SystemLimit` from this table's configured limits (1024 buffer bytes, 4 ports),
+    //    not the production `MAX_PORT_BUFFER_BYTES` / `MAX_PORTS` values.
     assert_eq!(
         table.port_command(
             port,
@@ -557,8 +579,9 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
     owner_slot.drain_into(&mut owner_msgs);
     assert_eq!(owner_msgs.len(), 3, "3 extra open_port auto-Link signals");
 
-    // 8. Clear `would_block`, drain writable -> verifies FIFO order, `{inet_reply, Port, ok}`,
-    //    `busy_waiters` resume, and ONLY owner home (2) + waiter home (3) woken (homes 0 & 1 == 0)!
+    // 8. Clear `would_block` and drain: exact FIFO bytes, the queued replies, the waiter's
+    //    resume, and the host's per-home wake counters (homes 2 and 3 counted, 0 and 1
+    //    untouched). Wake counters record notifications; no scheduler runs here.
     let home0_before = host.wake_count_for(0);
     let home1_before = host.wake_count_for(1);
     let home2_before = host.wake_count_for(2);
@@ -587,15 +610,34 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
         "waiter home 3 must wake"
     );
 
+    // One `{inet_reply, Port, ok}` from the port per queued command, in command order
+    // (the replies are identical, so their order is not distinguishable here).
     owner_msgs.clear();
     owner_slot.drain_into(&mut owner_msgs);
     assert_eq!(owner_msgs.len(), 3, "3 queued inet_reply completions");
+    for msg in owner_msgs.iter() {
+        match msg {
+            SignalEnvelope::Message {
+                from,
+                payload: DetachedTerm::InlineWords { len: 4, words, .. },
+            } => {
+                assert_eq!(*from, port);
+                assert_eq!(words[1], RawWord::atom(atoms.inet_reply));
+                assert_eq!(words[2], port);
+                assert_eq!(words[3], RawWord::atom(ATOM_OK));
+            }
+            other => panic!("expected inline {{inet_reply, Port, ok}}, got {other:?}"),
+        }
+    }
 
     let mut waiter_msgs = Vec::new_in(OriginAlloc::new());
     waiter_slot.drain_into(&mut waiter_msgs);
-    assert_eq!(waiter_msgs.len(), 1, "busy waiter resumed");
+    assert!(
+        matches!(&waiter_msgs[..], [SignalEnvelope::PollHome]),
+        "busy waiter resumed by one PollHome, got {waiter_msgs:?}"
+    );
 
-    // Probe check (16-byte register return)
+    // The probe's returned fields (its 16-byte size is a compile-time check in the crate).
     let probe = table.lookup_probe(port);
     assert!(probe.is_alive());
     assert!(!probe.is_busy());
@@ -617,7 +659,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
 }
 
 #[test]
-fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000_races() {
+fn io_port_driver_connect_owner_races_keep_total_owner_message_count() {
     let dir = PidSlotDirectory::new(4, 10, 11, 12);
     let atoms = make_port_atoms();
     let host = Arc::new(DirectoryIoTrapHost::new(Arc::clone(&dir), atoms));
@@ -633,7 +675,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
     let s0 = dir.shards[0].slot_arc(slot_h0).unwrap();
     let s3 = dir.shards[3].slot_arc(slot_h3).unwrap();
 
-    // First test synchronous pre-buffered packet handoff under `ActiveMode::Once` and `Passive -> True`!
+    // A packet buffered while passive reaches the new owner once it sets `ActiveMode::Once`.
     let drv = PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new()));
     let port_once = table
         .open_port(
@@ -666,7 +708,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
     s3.drain_into(&mut drained_once);
     assert_eq!(drained_once.len(), 2);
     assert!(matches!(&drained_once[0], SignalEnvelope::Link { from } if *from == port_once));
-    assert!(matches!(&drained_once[1], SignalEnvelope::Message { .. }));
+    assert!(matches!(&drained_once[1], SignalEnvelope::Message { from, .. } if *from == port_once));
     table
         .close_port(port_once, atoms.normal, host.as_ref())
         .unwrap();
@@ -675,8 +717,10 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
     drained_once.clear();
     s3.drain_into(&mut drained_once);
 
-    // Now run 2,000 concurrent `connect_owner` transfers Home 0 <-> Home 3 racing against
-    // active packet pushes (`ActiveMode::True`)!
+    // 2,000 `connect_owner` transfers between homes 0 and 3 race 2,000 active packet
+    // pushes (`ActiveMode::True`). The consumers count `Message` envelopes only: the final
+    // check is that the summed count equals the pushed count, which does not identify
+    // individual packets or which owner received each one.
     const TOTAL_PACKETS: usize = 2_000;
     const TRANSFERS: usize = 2_000;
     let drv2 = PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new()));
@@ -784,7 +828,8 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
     t_reader.join().unwrap();
     t_transfer.join().unwrap();
 
-    // Allow consumers to drain any final signals after threads join.
+    // After the threads join, notify both homes until the consumers catch up (bounded),
+    // then stop them.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while count_h0.load(Ordering::Acquire) + count_h3.load(Ordering::Acquire) < TOTAL_PACKETS
         && std::time::Instant::now() < deadline
@@ -802,7 +847,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
     let got = count_h0.load(Ordering::Acquire) + count_h3.load(Ordering::Acquire);
     assert_eq!(
         got, TOTAL_PACKETS,
-        "stranded packets detected! got={got}, expected={TOTAL_PACKETS}"
+        "owner message count {got} differs from pushed packet count {TOTAL_PACKETS}"
     );
     assert!(
         host.wake_count_for(3) >= TRANSFERS / 2,
@@ -847,18 +892,17 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erl = otp.executable("erl").expect("erl executable");
-    let out = Command::new(erl)
-        .args([
-            "-noshell",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-            "-eval",
-            eval_expr,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run erl");
+    let mut cmd = Command::new(erl);
+    cmd.args([
+        "-noshell",
+        "-env",
+        "ERL_CRASH_DUMP",
+        "/dev/null",
+        "-eval",
+        eval_expr,
+    ])
+    .stdin(Stdio::null());
+    let out = dreamvm_test_toolchain::output_bounded(&mut cmd, Duration::from_secs(60));
     assert!(out.status.success(), "erl failed: {out:?}");
     let stdout = String::from_utf8(out.stdout).unwrap();
     let line = stdout
@@ -867,7 +911,10 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         .expect("missing OTP_PORT_DIFF line");
     assert_eq!(line, "normal noproc badarg busy_false");
 
-    // Verify exact parity in PortTable!
+    // The OTP leg above checks one summary of four selected outcomes on a live port; its
+    // busy result depends on observed socket backpressure. The DREAM leg checks the
+    // matching `PortTable` states and results with a local host stub and the simulated
+    // TCP driver.
     let atoms = make_port_atoms();
     let table = PortTable::new(MAX_PORTS, MAX_PORT_BUFFER_BYTES, atoms.noproc, atoms.closed);
     let host = LocalIoTrapHost::new(2);
@@ -934,7 +981,7 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
         Err(PortError::BadArg)
     );
 
-    // Busy nosuspend check
+    // A nosuspend command on a busy simulated port returns `BusyFalse`.
     let drv2 = Arc::new(TcpSocketSimDriver::new());
     drv2.set_would_block(true);
     let busy_port = table
@@ -997,8 +1044,7 @@ impl PortDriver for ReentrantControlDriver {
 
     fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
         let port = self.port_cell.lock().unwrap().unwrap();
-        // Re-enters `PortTable::port_info` while inside `port_control`: would self-deadlock if
-        // `slot.inner` were still held across `Custom` `control`/`call`!
+        // Re-enters `PortTable::port_info` from inside `port_control`/`port_call`.
         let info = self.table.port_info(port).expect("live port_info");
         Ok(vec![command as u8, info.links.len() as u8])
     }
@@ -1066,8 +1112,8 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     let mut wheel = LocalTimerWheel::new(0);
 
     // -------------------------------------------------------------------------
-    // 1. Real boxed `HDR_LOCAL_REF` port `'DOWN'` materialization + `open_port`
-    //    auto-link `'EXIT'` folding on `Actor` (`trap_exit = true`).
+    // 1. Folding a port `'DOWN'` with a boxed local reference into the watcher's
+    //    mailbox, and the `open_port` link's `'EXIT'` into a trapping owner.
     // -------------------------------------------------------------------------
     let (_, owner_pid, _) = dir.reserve_pid_on(0);
     let (_, watcher_pid, _) = dir.reserve_pid_on(1);
@@ -1098,8 +1144,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
 
     table.close_port(p1, atom_boom, &host).unwrap();
 
-    // Fold watcher's `PidSlot` -> `DetachedTerm::materialize_into` must materialize a valid
-    // `SPACE_YOUNG` `HDR_LOCAL_REF` inside `{'DOWN', Ref, port, Port, boom}` without panicking!
+    // The folded `{'DOWN', Ref, port, Port, boom}` carries the monitor's own reference.
     assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
     let down_msg = watcher_actor
         .exec
@@ -1120,8 +1165,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     assert_eq!(down_elems[3], p1);
     assert_eq!(down_elems[4], RawWord::atom(atom_boom));
 
-    // Fold owner's `PidSlot` (`trap_exit = true`) -> removes `p1` from `links` and enqueues
-    // `{'EXIT', p1, boom}`!
+    // The trapping owner drops `p1` from its links and receives `{'EXIT', p1, boom}`.
     assert!(drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel).is_none());
     assert!(owner_actor.exec.links.is_empty());
     let exit_msg = owner_actor
@@ -1138,7 +1182,8 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     );
 
     // -------------------------------------------------------------------------
-    // 2. `demonitor(Ref, [flush])` flushes unread port `'DOWN'` from mailbox!
+    // 2. `demonitor_port_flush` removes a port `'DOWN'` already folded into the
+    //    watcher's mailbox (the in-flight signal case is a separate test below).
     // -------------------------------------------------------------------------
     let p2 = table
         .open_port(
@@ -1185,8 +1230,8 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     );
 
     // -------------------------------------------------------------------------
-    // 3. `trap_exit = false`: normal port close keeps actor alive; abnormal
-    //    close terminates linked actor; `unlink_port` cancels link exit!
+    // 3. `trap_exit = false`: a normal port close keeps the actor alive, an abnormal
+    //    close terminates a linked actor, and `unlink_port` cancels the link exit.
     // -------------------------------------------------------------------------
     let (_, worker_pid, _) = dir.reserve_pid_on(1);
     let mut worker_actor = make_test_actor(worker_pid, false);
@@ -1241,8 +1286,9 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     assert_eq!(term_reason.as_atom(), Some(atom_boom));
 
     // -------------------------------------------------------------------------
-    // 4. Dead-port `link_port(dead_port, ...)` answers `NoProc` and sends no signal;
-    //    the `link/1` BIF raises `noproc` or hands a trapping caller its own EXIT.
+    // 4. `PortTable::link_port` on a dead port answers `NoProc` and sends no signal.
+    //    Turning that into the `link/1` BIF's `noproc` error or trapped EXIT belongs to
+    //    the BIF layer and is not exercised here.
     // -------------------------------------------------------------------------
     assert_eq!(
         table.link_port(p5, owner_pid, &host),
@@ -1270,10 +1316,11 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     assert!(drain_and_fold_signals(&mut worker2_actor, &dir, &mut wheel).is_none());
 
     // -------------------------------------------------------------------------
-    // 5. `on_linked_process_exit`: OTP 29 `erts_deliver_port_exit` parity!
-    //    - Non-owner `normal` exit keeps port alive.
-    //    - Non-owner abnormal `boom` exit closes port with `boom`.
-    //    - Linked `connected_owner` `normal` exit closes port with `normal`.
+    // 5. `on_linked_process_exit`, called directly as the exit hook (the rules of
+    //    OTP's `erts_deliver_port_exit`):
+    //    - a non-owner `normal` exit keeps the port alive;
+    //    - a non-owner abnormal `boom` exit closes the port with `boom`;
+    //    - the linked connected owner's `normal` exit closes the port with `normal`.
     // -------------------------------------------------------------------------
     let (_, peer_norm_pid, _) = dir.reserve_pid_on(1);
     let (_, peer_boom_pid, _) = dir.reserve_pid_on(1);
@@ -1292,7 +1339,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     let mon_id_6 = alloc_kernel_ref_id();
     assert!(table.monitor_port(p6, watcher_pid, mon_id_6, 0, &host));
 
-    // Non-owner `normal` exit -> port stays alive!
+    // Non-owner `normal` exit: the port stays alive.
     assert_eq!(
         table.on_linked_process_exit(
             peer_norm_pid,
@@ -1303,7 +1350,8 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     );
     assert!(table.lookup_probe(p6).is_alive());
 
-    // Non-owner `boom` exit -> port closes with `boom`, notifying `owner_pid` and `watcher_pid`!
+    // Non-owner `boom` exit: the port closes with `boom`; the owner gets the exact EXIT
+    // and the watcher's DOWN carries reason `boom` (only the reason is checked here).
     assert_eq!(
         table.on_linked_process_exit(
             peer_boom_pid,
@@ -1340,7 +1388,7 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         RawWord::atom(atom_boom)
     );
 
-    // Linked `connected_owner` `normal` exit -> port closes with `normal`!
+    // Linked connected owner's `normal` exit: the port closes.
     let (_, temp_owner_pid, _) = dir.reserve_pid_on(0);
     let p7 = table
         .open_port(
@@ -1362,8 +1410,8 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     assert!(!table.lookup_probe(p7).is_alive());
 
     // -------------------------------------------------------------------------
-    // 6. `MINOR-1..3`: `low_watermark == 0` unbusy, re-entrant `Custom` driver
-    //    lock-release safety, and consistent `PortError::BadArg` on dead port!
+    // 6. `low_watermark == 0` clears busy once pending output drains to zero, and the
+    //    listed operations on a dead port all answer `PortError::BadArg`.
     // -------------------------------------------------------------------------
     let drv_zero = Arc::new(TcpSocketSimDriver::new());
     drv_zero.set_would_block(true);
@@ -1398,7 +1446,8 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     );
     table.close_port(p_zero, ATOM_NORMAL, &host).unwrap();
 
-    // Consistent `PortError::BadArg` across all dead-port operations (`MINOR-3`)
+    // `close_port`, `connect_owner`, `set_active_mode`, `push_inbound_packet`,
+    // `recv_passive`, `port_control`, and `port_call` on the dead port.
     assert_eq!(
         table.close_port(p_zero, ATOM_NORMAL, &host),
         Err(PortError::BadArg)
@@ -1425,11 +1474,22 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
     );
     assert_eq!(table.port_call(p_zero, 1, b""), Err(PortError::BadArg));
 
-    // Re-entrant `Custom` driver calling `table.port_info` inside `control`/`call` (`MINOR-1`)
-    let custom_drv = Arc::new(ReentrantControlDriver {
-        table: Arc::clone(&table),
-        port_cell: std::sync::Mutex::new(None),
-    });
+
+
+    dir.release_pid(owner_pid);
+    dir.release_pid(watcher_pid);
+    dir.release_pid(worker_pid);
+    dir.release_pid(worker2_pid);
+    dir.release_pid(peer_norm_pid);
+    dir.release_pid(peer_boom_pid);
+    dir.release_pid(temp_owner_pid);
+}
+
+/// A `Custom` driver's `control` and `call` may read the port through the table
+/// (`PortTable::port_info`), so the table must not hold the port's slot lock across
+/// those callbacks. A deadlock fails at the bound instead of hanging the test.
+#[test]
+fn custom_driver_control_and_call_can_reenter_port_info() {
     struct CustomForward(Arc<ReentrantControlDriver>);
     impl PortDriver for CustomForward {
         fn driver_name(&self) -> &'static str {
@@ -1448,6 +1508,20 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
             self.0.close();
         }
     }
+
+    let atoms = make_port_atoms();
+    let table = Arc::new(PortTable::new(
+        MAX_PORTS,
+        MAX_PORT_BUFFER_BYTES,
+        atoms.noproc,
+        atoms.closed,
+    ));
+    let host = LocalIoTrapHost::new(1);
+    let owner_pid = RawWord::local_pid(0, 1, 1);
+    let custom_drv = Arc::new(ReentrantControlDriver {
+        table: Arc::clone(&table),
+        port_cell: std::sync::Mutex::new(None),
+    });
     let p_custom = table
         .open_port(
             0,
@@ -1458,22 +1532,22 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         )
         .unwrap();
     *custom_drv.port_cell.lock().unwrap() = Some(p_custom);
-    assert_eq!(
-        table
-            .port_control(p_custom, owner_pid, 42, b"ok", &host)
-            .unwrap(),
-        vec![42, 1]
-    );
-    assert_eq!(table.port_call(p_custom, 7, b"ok").unwrap(), vec![7, 1]);
-    table.close_port(p_custom, ATOM_NORMAL, &host).unwrap();
 
-    dir.release_pid(owner_pid);
-    dir.release_pid(watcher_pid);
-    dir.release_pid(worker_pid);
-    dir.release_pid(worker2_pid);
-    dir.release_pid(peer_norm_pid);
-    dir.release_pid(peer_boom_pid);
-    dir.release_pid(temp_owner_pid);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let table_c = Arc::clone(&table);
+    thread::spawn(move || {
+        let host = LocalIoTrapHost::new(1);
+        let control = table_c.port_control(p_custom, owner_pid, 42, b"ok", &host);
+        let call = table_c.port_call(p_custom, 7, b"ok");
+        let _ = tx.send((control, call));
+    });
+    let (control, call) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("control/call re-entering port_info deadlocked");
+    // Each reply is the command token and the port's link count (the owner's link).
+    assert_eq!(control.unwrap(), vec![42, 1]);
+    assert_eq!(call.unwrap(), vec![7, 1]);
+    table.close_port(p_custom, ATOM_NORMAL, &host).unwrap();
 }
 
 // ---------------------------------------------------------------------------
