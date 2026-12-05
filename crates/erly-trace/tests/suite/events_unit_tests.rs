@@ -3,8 +3,8 @@
 use erly_etf::{BigInt, Sign, Term, TermDescription};
 use erly_symbols::{Atom, Pid};
 use erly_trace::events::{
-    PortRunningWhat, ReceiveMessage, TraceError, TraceEvent, TraceEventKind, Tracee, frames,
-    parse_event,
+    PortRunningWhat, ReceiveMessage, SendTarget, TraceError, TraceEvent, TraceEventKind, Tracee,
+    frames, parse_event,
 };
 use std::str::FromStr;
 
@@ -61,6 +61,7 @@ fn truncated_frame_header_4_bytes() {
         matches!(err, TraceError::TruncatedFrameHeader { remaining: 4 }),
         "got {err:?}"
     );
+    assert!(it.next().is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +85,7 @@ fn truncated_frame_body() {
         ),
         "got {err:?}"
     );
+    assert!(it.next().is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -92,13 +94,18 @@ fn truncated_frame_body() {
 
 #[test]
 fn unknown_frame_op() {
-    let bytes = [42u8, 0, 0, 0, 0];
+    // A valid Drop(7) frame follows the rejected header so the final
+    // None can only come from the framer parking at end-of-input on
+    // the error, not from the input simply having ended there.
+    let mut bytes = vec![42u8, 0, 0, 0, 0];
+    bytes.extend_from_slice(&[1, 0, 0, 0, 7]);
     let mut it = frames(&bytes);
     let err = it.next().unwrap().unwrap_err();
     assert!(
         matches!(err, TraceError::UnknownFrameOp { op: 42 }),
         "got {err:?}"
     );
+    assert!(it.next().is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -284,21 +291,32 @@ fn invalid_tag_payload_gc_not_a_list() {
 #[test]
 fn happy_send() {
     // {trace, Pid, send, hello, Pid}
+    // The target differs from the tracee (1,0,1) so a parser that
+    // copies the tracee slot into the target fails here.
+    let target = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 2, 0, 1);
     let t = tuple(vec![
         atom("trace"),
         pid_term(),
         atom("send"),
         atom("hello"),
-        pid_term(),
+        Term::Pid(target.clone()),
     ]);
     let ev = parse_event(t).unwrap();
-    assert!(
-        matches!(
-            ev,
-            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Send { .. })
-        ),
-        "got {ev:?}"
-    );
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Send {
+                message,
+                to,
+                pam_result,
+            } => {
+                assert_eq!(*message, atom("hello"), "message payload");
+                assert_eq!(*to, SendTarget::Pid(target), "send target");
+                assert_eq!(*pam_result, None, "no PAM on the 5-element form");
+            }
+            other => panic!("expected Send, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 #[test]
@@ -310,7 +328,7 @@ fn send_moves_owned_binary_payload_into_event() {
         pid_term(),
         atom("send"),
         Term::Binary(payload),
-        pid_term(),
+        Term::Pid(Pid::new(Atom::from_str("nonode@nohost").unwrap(), 2, 0, 1)),
     ]);
 
     let ev = parse_event(t).unwrap();
@@ -414,9 +432,11 @@ fn receive_5el_real_node_pam_is_consumed() {
     );
 }
 
-// 4. 5-element, msg = atom("timeout"), PAM Node = atom("clock_service") -> TimeoutBranch.
-// Both conditions: Node == clock_service AND Msg == timeout uniquely identify
-// the after-N timeout path.
+// 4. 5-element, msg = atom("timeout"), PAM = atom("clock_service") -> TimeoutBranch.
+// The parser classifies this wire shape (Msg == timeout AND PAM ==
+// clock_service) as the after-N timeout branch. The PAM element is
+// whatever the capture match spec emitted, so this is a wire-shape
+// rule, not sender proof.
 #[test]
 fn receive_5el_clock_service_and_timeout_is_timeout_branch() {
     let t = tuple(vec![
@@ -482,13 +502,23 @@ fn happy_call_with_args() {
     ]);
     let t = tuple(vec![atom("trace"), pid_term(), atom("call"), mfa]);
     let ev = parse_event(t).unwrap();
-    assert!(matches!(
-        ev,
-        TraceEvent::Trace(ref m) if matches!(
-            m.event,
-            TraceEventKind::Call { ref extra, .. } if extra.is_none()
-        )
-    ));
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Call { mfa, args, extra } => {
+                assert_eq!(mfa.module.as_str(), "lists");
+                assert_eq!(mfa.function.as_str(), "seq");
+                assert_eq!(mfa.arity, 2, "arity equals the captured arg count");
+                assert_eq!(
+                    args.as_deref(),
+                    Some(&[Term::SmallInteger(1), Term::SmallInteger(5)][..]),
+                    "the supplied argument list must be retained"
+                );
+                assert_eq!(*extra, None, "no match-spec extra on the plain form");
+            }
+            other => panic!("expected Call, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -506,10 +536,22 @@ fn happy_return_from() {
         proper_list(vec![Term::SmallInteger(1), Term::SmallInteger(2)]),
     ]);
     let ev = parse_event(t).unwrap();
-    assert!(matches!(
-        ev,
-        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::ReturnFrom { .. })
-    ));
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::ReturnFrom { mfa, return_value } => {
+                assert_eq!(mfa.module.as_str(), "lists");
+                assert_eq!(mfa.function.as_str(), "seq");
+                assert_eq!(mfa.arity, 2);
+                assert_eq!(
+                    *return_value,
+                    proper_list(vec![Term::SmallInteger(1), Term::SmallInteger(2)]),
+                    "the supplied return value must be retained"
+                );
+            }
+            other => panic!("expected ReturnFrom, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -518,19 +560,35 @@ fn happy_return_from() {
 
 #[test]
 fn happy_spawn() {
+    // The child differs from the tracee (1,0,1) so a parser that
+    // copies the tracee slot into the spawned pid fails here.
+    let child = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 2, 0, 1);
     let mfa = tuple(vec![atom("foo"), atom("bar"), proper_list(vec![])]);
     let t = tuple(vec![
         atom("trace"),
         pid_term(),
         atom("spawn"),
-        pid_term(),
+        Term::Pid(child.clone()),
         mfa,
     ]);
     let ev = parse_event(t).unwrap();
-    assert!(matches!(
-        ev,
-        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Spawn { .. })
-    ));
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Spawn {
+                child: spawned,
+                mfa,
+                args,
+            } => {
+                assert_eq!(*spawned, child, "the spawned pid must be retained");
+                assert_eq!(mfa.module.as_str(), "foo");
+                assert_eq!(mfa.function.as_str(), "bar");
+                assert_eq!(mfa.arity, 0);
+                assert_eq!(args.as_deref(), Some(&[][..]), "empty args list retained");
+            }
+            other => panic!("expected Spawn, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,10 +604,15 @@ fn happy_exit() {
         atom("normal"),
     ]);
     let ev = parse_event(t).unwrap();
-    assert!(matches!(
-        ev,
-        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Exit { .. })
-    ));
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Exit { reason } => {
+                assert_eq!(*reason, atom("normal"), "exit reason must be retained");
+            }
+            other => panic!("expected Exit, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -576,7 +639,15 @@ fn happy_gc_minor_start() {
         TraceEvent::Trace(ref m) => match &m.event {
             TraceEventKind::GcMinorStart { info } => {
                 assert_eq!(info.heap_size, Some(100));
+                assert_eq!(info.old_heap_size, Some(0));
                 assert_eq!(info.stack_size, Some(10));
+                assert_eq!(info.recent_size, Some(50));
+                assert_eq!(info.mbuf_size, Some(0));
+                assert!(
+                    info.extra.is_empty(),
+                    "every supplied key is typed, extra must be empty: {:?}",
+                    info.extra
+                );
             }
             other => panic!("expected GcMinorStart, got {other:?}"),
         },
@@ -741,15 +812,25 @@ fn inband_drop_term() {
 
 #[test]
 fn link_with_pid_tracee() {
-    let t = tuple(vec![atom("trace"), pid_term(), atom("link"), pid_term()]);
+    // The linked pid differs from the tracee (1,0,1) so a parser that
+    // copies the tracee slot into the link target fails here.
+    let linked = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 2, 0, 1);
+    let t = tuple(vec![
+        atom("trace"),
+        pid_term(),
+        atom("link"),
+        Term::Pid(linked.clone()),
+    ]);
     let ev = parse_event(t).unwrap();
-    assert!(
-        matches!(
-            ev,
-            TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Link { .. })
-        ),
-        "got {ev:?}"
-    );
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Link { to } => {
+                assert_eq!(*to, linked, "the linked pid must be retained");
+            }
+            other => panic!("expected Link, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -949,6 +1030,22 @@ fn delta_to_now_style_max_mega_seconds_does_not_overflow() {
     assert_eq!(a.delta_to(&b), Some(1));
     assert_eq!(b.delta_to(&a), Some(-1));
     assert_eq!(a.delta_to(&a), Some(0));
+
+    // A pair whose delta exceeds the i64 range exercises the saturating
+    // conversion: max-mega + max-seconds + max-micros against zero is
+    // ~4.295e21 us, far past i64::MAX (~9.22e18 us).
+    let zero = Timestamp::NowStyle {
+        mega_seconds: 0,
+        seconds: 0,
+        micro_seconds: 0,
+    };
+    let max = Timestamp::NowStyle {
+        mega_seconds: u32::MAX,
+        seconds: u32::MAX,
+        micro_seconds: u32::MAX,
+    };
+    assert_eq!(zero.delta_to(&max), Some(i64::MAX));
+    assert_eq!(max.delta_to(&zero), Some(i64::MIN));
 }
 
 #[test]
@@ -1351,18 +1448,25 @@ fn happy_register() {
         atom("my_server"),
     ]);
     let ev = parse_event(t).unwrap();
-    assert!(matches!(
-        ev,
-        TraceEvent::Trace(ref m) if matches!(m.event, TraceEventKind::Register { .. })
-    ));
+    match ev {
+        TraceEvent::Trace(ref m) => match &m.event {
+            TraceEventKind::Register { name } => {
+                assert_eq!(name.as_str(), "my_server", "registered name");
+            }
+            other => panic!("expected Register, got {other:?}"),
+        },
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// ProcIn with None (integer 0)
+// ProcIn scheduling sentinel: integer 0 carries no MFA
 // ---------------------------------------------------------------------------
 
 #[test]
-fn proc_in_port_boundary() {
+fn proc_in_zero_sentinel_is_none_mfa() {
+    // The process scheduling sentinel is the integer value 0 on the
+    // wire; it decodes to ProcIn { mfa: None }.
     let t = tuple(vec![
         atom("trace"),
         pid_term(),
@@ -1760,6 +1864,11 @@ fn gc_known_key_wrong_type_goes_to_extra() {
                     "heap_size",
                     "extra entry should carry the key"
                 );
+                assert_eq!(
+                    info.extra[0].1,
+                    atom("not_an_integer"),
+                    "extra entry should preserve the supplied term value"
+                );
             }
             other => panic!("expected GcMinorStart, got {other:?}"),
         },
@@ -1955,22 +2064,35 @@ fn port_tracee_gc_minor_start() {
 #[test]
 fn port_tracee_open() {
     // {trace, Port, open, Pid, Driver} -- PortOpen tag with port tracee.
+    let connected = Pid::new(Atom::from_str("nonode@nohost").unwrap(), 2, 0, 1);
     let t = tuple(vec![
         atom("trace"),
         port_term(),
         atom("open"),
-        pid_term(),
+        Term::Pid(connected.clone()),
         atom("my_driver"),
     ]);
     let ev = parse_event(t).unwrap();
-    assert!(
-        matches!(
-            ev,
-            TraceEvent::Trace(ref m) if matches!(m.tracee, Tracee::Port(_))
-                && matches!(m.event, TraceEventKind::PortOpen { .. })
-        ),
-        "expected PortOpen with port tracee, got {ev:?}"
-    );
+    match ev {
+        TraceEvent::Trace(ref m) => {
+            assert!(
+                matches!(m.tracee, Tracee::Port(_)),
+                "expected Port tracee, got {:?}",
+                m.tracee
+            );
+            match &m.event {
+                TraceEventKind::PortOpen {
+                    connected_pid,
+                    driver,
+                } => {
+                    assert_eq!(connected_pid, &connected, "supplied connected pid");
+                    assert_eq!(driver.as_str(), "my_driver", "supplied driver");
+                }
+                other => panic!("expected PortOpen, got {other:?}"),
+            }
+        }
+        other => panic!("expected Trace, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2209,13 +2331,12 @@ fn happy_call_with_integer_arity() {
 //
 // OTP emits {trace, Pid, gc_max_heap_size, Info} when a process with
 // max_heap_size set exceeds the limit during GC (erl_gc.c:3767,
-// trace.erl:581-586). Previously fell through to UnknownTraceTag.
+// trace.erl:581-586).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn gc_max_heap_size_unknown_tag_before_fix() {
-    // Demonstrate the pre-fix behaviour by asserting we NO LONGER get
-    // UnknownTraceTag: the variant must now parse successfully.
+fn gc_max_heap_size_parses_as_typed_event() {
+    // The tag projects into GcMaxHeapSize with the shared GcInfo fields.
     let proplist = proper_list(vec![
         tuple(vec![atom("heap_size"), Term::Integer(4096)]),
         tuple(vec![atom("old_heap_size"), Term::SmallInteger(0)]),
@@ -2514,7 +2635,7 @@ fn timestamp_now_style_display_does_not_overflow_at_u32_max() {
 
 #[test]
 fn public_iterators_are_fused() {
-    // Every iterator this crate exposes is terminal once it returns
+    // The four events-module iterators are terminal once they return
     // None: the fail-fast pair latch a `done` flag (or park `pos` at
     // end-of-input) on the first error, and the resync pair latch
     // `done` when the scanner runs out of input. The halt tests above
@@ -2527,6 +2648,17 @@ fn public_iterators_are_fused() {
     assert_fused(erly_trace::events::events(bytes));
     assert_fused(erly_trace::events::iter_frames(bytes));
     assert_fused(erly_trace::events::event_stream(bytes));
+
+    // Behavioural check behind the trait bound: repeated polls after
+    // exhaustion stay None.
+    let mut it = erly_trace::events::frames(bytes);
+    assert!(it.next().is_none() && it.next().is_none());
+    let mut it = erly_trace::events::events(bytes);
+    assert!(it.next().is_none() && it.next().is_none());
+    let mut it = erly_trace::events::iter_frames(bytes);
+    assert!(it.next().is_none() && it.next().is_none());
+    let mut it = erly_trace::events::event_stream(bytes);
+    assert!(it.next().is_none() && it.next().is_none());
 }
 
 // ---------------------------------------------------------------------------
