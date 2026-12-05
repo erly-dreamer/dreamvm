@@ -541,10 +541,11 @@ fn lower_builtin(
         }
         ("maybe_improper_list", 2) => {
             // OTP `t_maybe_improper_list(Content, Termination)` =
-            // `?list(Content, Termination, ?unknown_qual)`: zero-or-more
-            // `Content` elements with a uniform spine terminated by nil or
-            // `Termination` (erl_types.erl). The ctx constructor builds
-            // `[] | ImproperList(Content, nil | Termination)`.
+            // `?list(Content, Termination, ?unknown_qual)`:
+            // zero-or-more `Content` elements terminated by `Termination`
+            // exactly (erl_types.erl). The ctx constructor is the raw
+            // fixpoint `mu X. Termination | Cons(Content, X)`; the empty
+            // list is a member only when `Termination` admits it.
             ctx.maybe_improper_list(lower_arg(0), lower_arg(1))
         }
         ("nonempty_improper_list", 2) => {
@@ -555,8 +556,9 @@ fn lower_builtin(
         }
         ("nonempty_maybe_improper_list", 0) => ctx.cons(ctx.any(), ctx.any()),
         ("nonempty_maybe_improper_list", 2) => {
-            // One-or-more `Content`, spine terminated by nil or
-            // `Termination`: `ImproperList(Content, nil | Termination)`.
+            // OTP `from_form` lowers this to the same `t_cons(Cont, Term)`
+            // as `nonempty_improper_list/2`: one-or-more `Content`
+            // elements terminated by `Termination` exactly.
             ctx.nonempty_maybe_improper_list(lower_arg(0), lower_arg(1))
         }
 
@@ -1013,8 +1015,21 @@ mod tests {
         call(None, name, vec![builtin("integer"), builtin("atom")])
     }
 
+    /// Terminator `atom() | nil`: a `nil`-admitting termination, so the
+    /// empty list joins through the terminator itself, never through an
+    /// injected spine case.
+    fn nil_admitting_call(name: &str) -> TypeExpr {
+        let term = TypeExpr::Union {
+            variants: vec![builtin("atom"), builtin("nil")],
+            anno: Anno::default(),
+        };
+        call(None, name, vec![builtin("integer"), term])
+    }
+
     #[test]
     fn maybe_improper_list_admits_multi_element_improper() {
+        // OTP `?list(Content, Termination, ?unknown_qual)` forwards the
+        // terminator exactly (`erl_types.erl::t_maybe_improper_list/2`).
         let ctx = TypeCtx::new();
         let ty = lower_type_expr(&ctx, &improper_call("maybe_improper_list"), &empty_scope());
         // The list may have multiple cells before the terminator.
@@ -1024,9 +1039,27 @@ mod tests {
         );
         // Single improper still admitted.
         assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
-        // Proper lists still admitted: [] and [1].
+        // The bare terminator itself is a member of the fixpoint.
+        assert!(is_subtype(&ctx, ctx.atom_lit(Atom::known("undefined")), ty));
+        // `atom()` does not admit nil, so no proper list is a member:
+        // neither [] nor [1] terminates in a value of atom().
+        assert!(!is_subtype(&ctx, ctx.empty_list(), ty));
+        assert!(!is_subtype(&ctx, proper_one(&ctx), ty));
+    }
+
+    #[test]
+    fn maybe_improper_list_admits_proper_lists_through_a_nil_admitting_terminator() {
+        let ctx = TypeCtx::new();
+        let ty = lower_type_expr(
+            &ctx,
+            &nil_admitting_call("maybe_improper_list"),
+            &empty_scope(),
+        );
+        // nil is in the terminator, so [] and nil-terminated lists join
+        // through the terminator type.
         assert!(is_subtype(&ctx, ctx.empty_list(), ty));
         assert!(is_subtype(&ctx, proper_one(&ctx), ty));
+        assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
     }
 
     #[test]
@@ -1043,9 +1076,24 @@ mod tests {
             "[1,2|atom] is a nonempty_maybe_improper_list(integer(), atom())"
         );
         assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
-        // Nonempty: [] is excluded, but nonempty proper [1] is admitted.
+        // Nonempty, and the `atom()` terminator excludes nil: [] and the
+        // nil-terminated [1] are outside.
         assert!(!is_subtype(&ctx, ctx.empty_list(), ty));
+        assert!(!is_subtype(&ctx, proper_one(&ctx), ty));
+    }
+
+    #[test]
+    fn nonempty_maybe_improper_list_admits_nil_terminated_spines_through_the_terminator() {
+        let ctx = TypeCtx::new();
+        let ty = lower_type_expr(
+            &ctx,
+            &nil_admitting_call("nonempty_maybe_improper_list"),
+            &empty_scope(),
+        );
+        // [1] is one element terminated by nil, a member of the
+        // terminator type; [] stays excluded by the nonempty qualifier.
         assert!(is_subtype(&ctx, proper_one(&ctx), ty));
+        assert!(!is_subtype(&ctx, ctx.empty_list(), ty));
     }
 
     #[test]

@@ -1357,20 +1357,29 @@ mod tests {
 
         // The result must be the *builtin* lattice shape, not a nominal
         // user_type. `nonempty_maybe_improper_list(integer(), atom())`
-        // lowers (lower.rs) to cons(integer(), proper_list(integer()) |
-        // atom() | []). Assert bidirectional equivalence with that
-        // reconstruction: a broken marker fix would leave a nominal
-        // user_type node here, which is NOT equivalent to this cons shape.
+        // lowers (lower.rs -> ctx) to OTP's `t_cons(integer, atom)`:
+        // `cons(integer(), improper_list_tail(integer(), atom()))`.
+        // Same-handle equality against that reconstruction proves the
+        // marker resolved through the builtin constructor; a broken
+        // marker fix would leave a nominal user_type node here, which is
+        // a different handle AND a different value set.
         let head = ctx.integer();
-        let tail = ctx.union(vec![
-            ctx.proper_list(head),
-            ctx.atom_any(),
-            ctx.empty_list(),
-        ]);
-        let expected = ctx.cons(head, tail);
-        assert!(
-            is_subtype(&ctx, ret, expected) && is_subtype(&ctx, expected, ret),
+        let term = ctx.atom_any();
+        let expected = ctx.improper_list(head, term);
+        assert_eq!(
+            ret, expected,
             "parameterised builtin marker must resolve to the cons builtin, not a nominal user_type"
+        );
+        // The builtin admits multi-element improper spines terminated by
+        // the terminator type ([1, 2 | foo]), but not the empty list.
+        let one = ctx.int_range(crate::IntRange::singleton(1));
+        let two = ctx.int_range(crate::IntRange::singleton(2));
+        let foo = ctx.atom_lit(Atom::known("foo"));
+        let deep = ctx.cons(one, ctx.cons(two, foo));
+        assert!(is_subtype(&ctx, deep, ret), "[1, 2 | foo] is a member");
+        assert!(
+            !is_subtype(&ctx, ctx.empty_list(), ret),
+            "the nonempty builtin excludes the empty list"
         );
         // The marker must not appear in type_bodies.
         assert!(

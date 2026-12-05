@@ -299,10 +299,13 @@ impl<'ctx> Printer<'ctx> {
                 }
             }
             AtomKind::ImproperList(il) => {
-                // `mu X. term | Cons(head, X)` is OTP's
-                // `?nonempty_list(head, term)`, i.e. Erlang's
-                // `nonempty_improper_list(head, term)`.
-                self.out.push_str("nonempty_improper_list(");
+                // The raw fixpoint `mu X. term | Cons(head, X)` is exactly
+                // OTP's two-argument `maybe_improper_list(head, term)`
+                // (`?list(head, term, ?unknown_qual)`): the bare
+                // terminator is a member, so `nonempty_improper_list(...)`
+                // (the one-or-more cons wrapper) would render a narrower
+                // value set than the atom admits.
+                self.out.push_str("maybe_improper_list(");
                 self.write(il.head());
                 self.out.push_str(", ");
                 self.write(il.term());
