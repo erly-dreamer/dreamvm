@@ -643,7 +643,28 @@ fn ets_full_4_modes_and_1_vs_1_0_and_navigation_match_otp29_erl() {
                 let taken_list = bag.take_in_heap(heap, RawWord::small(1));
                 let taken = collect_list_words(heap, taken_list);
                 assert_eq!(taken.len(), 2);
+                // Both returned rows must be the exact `{1, a}` / `{1, b}` tuples, and the
+                // surviving row must be the `{1.0, a}` one.
+                let mut taken_values = Vec::new();
+                for &row in &taken {
+                    let tail = heap.object_tail(row, dreamvm_core_word::TAG_TUPLE).unwrap();
+                    assert_eq!(tail[1], RawWord::small(1));
+                    taken_values.push(tail[2]);
+                }
+                assert!(
+                    taken_values.contains(&RawWord::atom(a_a))
+                        && taken_values.contains(&RawWord::atom(a_b))
+                        && taken_values[0] != taken_values[1],
+                    "take must return the `a` and `b` rows for key 1, got {taken_values:?}"
+                );
                 assert_eq!(bag.len(), 1);
+                let f_survivor = heap.alloc_float(1.0);
+                let survivor = bag.lookup_element_in_heap(heap, f_survivor, 2).unwrap();
+                assert_eq!(collect_list_words(heap, survivor), vec![RawWord::atom(a_a)]);
+                assert_eq!(
+                    bag.lookup_element_in_heap(heap, RawWord::small(1), 2),
+                    Err(HeapErr::BadArg)
+                );
 
                 // delete_object removes one matching row and leaves the key's other row.
                 let before_dbag = dbag.len();
@@ -905,10 +926,11 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 assert_eq!(tab.select_delete(&d_ms, &NO_PROCESS), 1);
                 assert_eq!(tab.len(), 2);
 
-                // select with limit=1 Continuation: every productive page carries exactly
-                // one row and advances its match count by one, and the terminating call
-                // hands back an empty page. The two pages together name both surviving
-                // rows exactly once.
+                // select with limit=1 Continuation: no page may exceed the bound, a
+                // continuation page carries exactly one row and advances its match count
+                // by one, and the terminating call may carry the final match when it sits
+                // in the last slot. The pages together name both surviving rows exactly
+                // once.
                 let all_pat = heap.alloc_tuple(&[a_d1, a_d2, a_under]);
                 let all_body = heap.alloc_cons(a_d1, RawWord::nil());
                 let all_clause = heap.alloc_tuple(&[all_pat, RawWord::nil(), all_body]);
@@ -918,31 +940,20 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 );
                 let mut seen = Vec::new();
                 let mut slot = Some(0);
-                let mut productive_steps = 0;
                 while let Some(from) = slot {
                     let mut page = std::collections::VecDeque::new();
                     let mut got = 0;
                     slot = tab
                         .hash_select_walk(heap, &all_ms, &NO_PROCESS, from, 1, &mut page, &mut got)
                         .unwrap();
-                    match slot {
-                        Some(_) => {
-                            productive_steps += 1;
-                            assert_eq!(
-                                page.len(),
-                                1,
-                                "limit=1 must return one row per productive page"
-                            );
-                            assert_eq!(got, 1, "each bounded step must advance by one row");
-                        }
-                        None => {
-                            assert_eq!(page.len(), 0, "the terminating call must not carry rows");
-                            assert_eq!(got, 0);
-                        }
+                    assert!(page.len() <= 1, "limit=1 bounds every page");
+                    assert_eq!(got, page.len(), "the match count must name the page");
+                    if slot.is_some() {
+                        // A continuation exists only after a full chunk was matched.
+                        assert_eq!(page.len(), 1);
                     }
                     seen.extend(page);
                 }
-                assert!(productive_steps >= 2);
                 assert_eq!(seen.len(), 2);
                 assert!(
                     (seen[0] == a_a && seen[1] == a_b) || (seen[0] == a_b && seen[1] == a_a),

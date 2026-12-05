@@ -28,10 +28,10 @@ use dreamvm_core_word::{
     SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED,
 };
 
-fn erl_executable() -> Option<std::path::PathBuf> {
-    let otp = dreamvm_test_toolchain::OtpInstallation::discover().ok()?;
-    otp.require_canonical_beam().ok()?;
-    otp.executable("erl").ok()
+fn erl_executable() -> Result<std::path::PathBuf, dreamvm_test_toolchain::OtpToolchainError> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()?;
+    otp.require_canonical_beam()?;
+    otp.executable("erl")
 }
 
 #[test]
@@ -162,26 +162,6 @@ fn detached_mixed_map_keeps_semantic_key_order_after_copy() {
             ));
         })
         .unwrap();
-}
-
-fn erl_available() -> bool {
-    let Some(erl) = erl_executable() else {
-        return false;
-    };
-    Command::new(erl)
-        .args([
-            "-noshell",
-            "-eval",
-            "halt().",
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 fn eval_erl_hex(expr: &str) -> Vec<u8> {
@@ -316,7 +296,6 @@ fn alloc_bigint_in_heap(
 #[test]
 fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and_ids() {
     let _guard = ORIGIN_TEST_GATE.read().unwrap();
-    assert!(erl_available(), "OTP 29 erl is required on PATH");
 
     let atoms = AtomTable::with_bootstrap();
     let nodes = NodeIdentityTable::new();
@@ -657,7 +636,6 @@ fn otp29_bidirectional_differential_primitives_bigints_floats_atoms_binaries_and
 #[test]
 fn otp29_deterministic_maps_flatmap_hamt_and_duplicate_key_rejection() {
     let _guard = ORIGIN_TEST_GATE.read().unwrap();
-    assert!(erl_available());
 
     let atoms = AtomTable::with_bootstrap();
     let nodes = NodeIdentityTable::new();
@@ -1496,7 +1474,6 @@ fn next_unique_suffix(atoms: &AtomTable) -> u32 {
 #[test]
 fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_maps() {
     let _guard = ORIGIN_TEST_GATE.read().unwrap();
-    assert!(erl_available());
 
     let atoms = AtomTable::with_bootstrap();
     // Term order reads node names from the VM's node table, as a VM attaches it.
@@ -2228,7 +2205,6 @@ fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high
 #[test]
 fn otp29_export_ext_with_an_arity_above_255_round_trips() {
     let _guard = ORIGIN_TEST_GATE.read().unwrap();
-    assert!(erl_available(), "OTP 29 erl is required on PATH");
 
     let atoms = AtomTable::with_bootstrap();
     let nodes = NodeIdentityTable::new();
