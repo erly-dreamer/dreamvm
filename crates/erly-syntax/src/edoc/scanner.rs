@@ -9,7 +9,7 @@
 //! OTP processes all `%`-prefixed lines uniformly via
 //! `edoc_extract:remove_percent_chars/1` (lines 534-536): each leading `%`
 //! is replaced by a space, then `scan_lines` strips leading whitespace and
-//! looks for a tag marker. erly-edoc mirrors this:
+//! looks for a tag marker. The erly-syntax edoc scanner mirrors this:
 //!
 //! - `%`, `%%`, `%%%`, ... -- all EDoc-eligible; each leading `%` becomes a
 //!   space, then the result is scanned for `@<tag>` markers.
