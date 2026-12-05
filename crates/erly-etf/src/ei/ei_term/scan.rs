@@ -9,8 +9,9 @@
 //! term.
 //!
 //! The `~` vararg format path (`pformat`) is rejected: `erl_call`
-//! passes no varargs, so a leading `~` (and `~` reached as a
-//! collection element) is invalid.
+//! passes no varargs, so a `~` in a term position (leading, or as a
+//! collection element) is invalid. A `~` in literal text, for example
+//! inside `"..."`, is preserved.
 
 use crate::{BigInt, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
@@ -41,7 +42,11 @@ pub struct Parsed {
     /// Bytes the scanner consumed from the front of the input.
     pub consumed: usize,
     /// `input.len() - consumed`: trailing bytes the scanner left
-    /// unconsumed. `erl_call` ignores these.
+    /// unconsumed. `erl_call` ignores these. `trailing` measures the
+    /// cursor, not influence: a float's value is read from a longer
+    /// numeric prefix (its exponent) while the cursor stops at the
+    /// mantissa end, so exponent bytes can be reported as trailing
+    /// even though they shaped the value (see `Scanner::pdigit`).
     pub trailing: usize,
 }
 
@@ -262,8 +267,11 @@ impl Scanner<'_> {
         self.skip_space();
         // End-of-input after skipping whitespace: `eiformat` reaches the
         // NUL terminator and falls to its error arm. We surface this as
-        // the dedicated `Empty` kind when it is the whole input, which
-        // is the common "no argument" case.
+        // the dedicated `Empty` kind. This arm runs both for wholly
+        // empty input (the common "no argument" case) and whenever an
+        // open compound frame asks for its next child and the input has
+        // ended, so unterminated `[` / `{` / `#{` input surfaces here
+        // too.
         if self.pos >= self.bytes.len() {
             return Err(self.err(ParseErrorKind::Empty));
         }
@@ -780,14 +788,14 @@ fn scan_long(scanned: &[u8]) -> i64 {
 /// [`strtod_prefix_len`] measures the prefix `strtod` would consume, and
 /// `f64::from_str` converts it. `from_str` accepts exactly that grammar
 /// for the finite decimal forms `ei` produces (sign, digits, `.`,
-/// `e`/`E`, exponent sign, exponent digits). The two grammars differ at
-/// the edges in both directions: `from_str` additionally accepts the
-/// `inf` / `infinity` / `nan` words that C `strtod` also takes, and
-/// unlike `strtod` it REJECTS hex floats (`"0x1p3".parse::<f64>()` is
-/// `Err`). Neither edge is reachable here -- the prefix scanner yields
-/// only decimal digits and the `.`-gated `pdigit` entry could not
-/// deliver a word or an `0x` prefix -- so the two agree on everything
-/// this function is handed.
+/// `e`/`E`, exponent sign, exponent digits). The word spellings `inf`,
+/// `infinity`, and `nan` are accepted by both grammars, so they are not
+/// a difference between them; the one directional difference is hex
+/// floats, which `strtod` takes and `from_str` rejects
+/// (`"0x1p3".parse::<f64>()` is `Err`). Neither case is reachable here:
+/// the prefix scanner yields only decimal digits, and the `.`-gated
+/// `pdigit` entry could not deliver a word or an `0x` prefix, so the
+/// two agree on everything this function is handed.
 ///
 /// # Overflow
 ///

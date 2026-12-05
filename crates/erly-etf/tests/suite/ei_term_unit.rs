@@ -366,6 +366,20 @@ fn string_no_escape_decode() {
 }
 
 #[test]
+fn tilde_inside_string_is_literal_text() {
+    // A `~` in a term position is the directive path and is rejected,
+    // but inside `"..."` it is an ordinary byte (ei's pstring copies
+    // string bytes verbatim).
+    assert_eq!(
+        term("[\"~\"]"),
+        Term::List {
+            elements: vec![small_list(b"~")],
+            tail: Box::new(Term::Nil),
+        }
+    );
+}
+
+#[test]
 fn string_byte_length_not_codepoints() {
     // Multibyte utf-8 counts as bytes: "héllo" is 6 bytes.
     assert_eq!(term("\"héllo\""), small_list("héllo".as_bytes()));

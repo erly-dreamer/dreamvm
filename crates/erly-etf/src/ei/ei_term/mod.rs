@@ -1,8 +1,12 @@
 //! Parse the `ei_format` text-term dialect that OTP's `erl_call`
 //! command-line tool reads from its `-a 'Module Function Args'`
 //! argument, producing a typed [`Term`] value plus the count of
-//! trailing bytes the scanner did not consume. The result is the exact
-//! term `erl_call` would build and ship to the remote node.
+//! trailing bytes the scanner did not consume. For the accepted
+//! surface the result is the term `erl_call` would build and ship to
+//! the remote node, with one documented normalization: for the
+//! eager-`|` improper-list family, where `ei` emits bytes no single
+//! ETF term reproduces, this scanner returns the semantically-correct
+//! improper-list `Term` instead.
 //!
 //! ## Quick start
 //!
@@ -32,7 +36,8 @@
 //! `file:consult/1` accepts: it rejects `<<binaries>>`, does not
 //! process backslash escapes, truncates over-long bare atoms instead
 //! of failing, and stops after the first term (ignoring trailing
-//! bytes). This crate reproduces that grammar so the [`Term`] you get
+//! bytes). This crate reproduces that grammar, so except for the
+//! eager-`|` normalization documented above, the [`Term`] you get
 //! matches what `erl_call` would have shipped.
 //!
 //! If you are parsing a `.app`, `.rel`, or `.appup` file instead, use
@@ -79,9 +84,12 @@
 //! - **Escape sequences.** `\n`, `\t`, and similar backslash escapes
 //!   are not processed; the backslash stays a literal byte inside
 //!   strings and quoted atoms.
-//! - **Vararg directives.** The `~` format path (`~a`, `~s`, ...) is
-//!   rejected. `erl_call` passes no varargs, so the `~` directives are
-//!   unusable.
+//! - **Vararg directives.** A `~` in a term position (the `~a`, `~s`,
+//!   ... directive path) is rejected; a `~` in literal text, for
+//!   example inside `"..."`, is preserved. `erl_call` passes no
+//!   varargs, so the directives are unusable there, and the
+//!   `erl_call` port in `dreamvm-runner` additionally rejects any `~`
+//!   in the whole argument before scanning.
 //! - **Multi-term parsing.** The dialect parses one term and stops;
 //!   trailing bytes are reported via [`Parsed::trailing`], not
 //!   consumed.
@@ -108,8 +116,10 @@ pub use crate::Term;
 ///
 /// Returns the parsed [`Parsed`] (the term plus consumed and trailing
 /// byte counts) on success, or a typed [`ParseError`] on rejection.
-/// Trailing bytes after the first term are not an error: the scanner
-/// returns after one term and `erl_call` ignores the rest.
+/// Bytes after the scanner's cursor are not an error: the scanner
+/// returns after one term and `erl_call` ignores the rest. The cursor
+/// measure can leave float exponent bytes trailing even though they
+/// shaped the value; see [`Parsed::trailing`].
 pub fn parse_term(bytes: &[u8]) -> Result<Parsed, ParseError> {
     scan::parse(bytes)
 }

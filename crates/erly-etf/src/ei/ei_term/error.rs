@@ -28,7 +28,9 @@ pub struct ParseError {
 /// The structural origin of an `ei_format` parse rejection.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ParseErrorKind {
-    /// Empty or all-whitespace input.
+    /// Empty or all-whitespace input, or end of input (possibly after
+    /// whitespace) while an open compound frame is still awaiting a child,
+    /// e.g. an unterminated `[`, `{`, or `#{`.
     #[error("empty input")]
     Empty,
     /// A byte that the scanner does not accept in this position: a
