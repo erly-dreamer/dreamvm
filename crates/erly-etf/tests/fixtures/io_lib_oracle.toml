@@ -170,9 +170,9 @@ output_hex = "5B317C325D"
 args_etf_hex = "836C000000016C00000001610161026A"
 
 [[entry]]
-description = "w: map (2-pair flatmap; wire order already term-sorted)"
+description = "w: map (2-pair flatmap; ~kw sorts keys to term order)"
 kind = "format"
-format = "~w"
+format = "~kw"
 output_hex = "237B61203D3E20312C62203D3E20327D"
 args_etf_hex = "836C000000017400000002770161610177016261026A"
 
