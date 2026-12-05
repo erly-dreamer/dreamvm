@@ -5,8 +5,9 @@
 //! a Mix umbrella (Gleam generates `mix.exs` for Erlang interop); checking
 //! Gleam first ensures we detect such projects as Gleam rather than Mix.
 //!
-//! The per-tool detectors are exposed from the crate root so callers that
-//! need explicit ordering or multi-loader composition have access to them.
+//! The per-tool detectors are exported from the `project` module (behind
+//! `feature = "project"`) so callers that need explicit ordering or
+//! multi-loader composition have access to them.
 
 use std::path::Path;
 

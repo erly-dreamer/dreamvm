@@ -1,18 +1,16 @@
 //! Fixture-based integration tests for `erly_release::project::detect` and the
 //! per-tool detectors.
 //!
-//! Each test exercises a committed fixture directory and asserts:
-//!   - `project.name` is correct
-//!   - `project.build_tool` is correct
-//!   - `project.apps.len()` is correct
-//!   - `project.source_roots.len()` is correct and at least one expected path is present
-//!
-//! One additional negative test: `detect(empty_dir)` returns `Ok(None)`.
+//! The per-fixture tests run detection on a committed fixture directory and
+//! assert the build tool and app inventory, plus whichever of the project
+//! name, source roots, and BEAM directories that fixture pins. Further
+//! tests cover detector precedence on temporary directories, declared
+//! dependency extraction, and `detect(empty_dir)` returning `Ok(None)`.
 
 use std::path::{Path, PathBuf};
 
 use erly_release::project::{
-    BuildTool, Dep, DepSource, detect, detect_gleam, detect_mix, detect_rebar3,
+    BuildTool, Dep, DepSource, ProjectError, detect, detect_gleam, detect_mix, detect_rebar3,
 };
 
 fn fixture(name: &str) -> std::path::PathBuf {
@@ -143,9 +141,37 @@ fn detect_rebar3_multi_fixture() {
         "expected app 'bar', got {:?}",
         names
     );
-    // 2 apps * 2 roots (src + include) = 4 source roots.
-    assert_eq!(project.source_roots.len(), 4);
-    assert_eq!(project.beam_dirs.len(), 2);
+    // Each app owns its `src` and `include` roots and one BEAM directory.
+    let mut roots: Vec<(Option<&str>, PathBuf)> = project
+        .source_roots
+        .iter()
+        .map(|r| (r.app.as_deref(), r.path.clone()))
+        .collect();
+    roots.sort();
+    let app_dir = |app: &str| root.join("apps").join(app);
+    assert_eq!(
+        roots,
+        [
+            (Some("bar"), app_dir("bar").join("include")),
+            (Some("bar"), app_dir("bar").join("src")),
+            (Some("foo"), app_dir("foo").join("include")),
+            (Some("foo"), app_dir("foo").join("src")),
+        ]
+    );
+    let mut beams: Vec<(&str, PathBuf)> = project
+        .beam_dirs
+        .iter()
+        .map(|b| (b.app.as_str(), b.path.clone()))
+        .collect();
+    beams.sort();
+    let ebin = |app: &str| {
+        root.join("_build")
+            .join("default")
+            .join("lib")
+            .join(app)
+            .join("ebin")
+    };
+    assert_eq!(beams, [("bar", ebin("bar")), ("foo", ebin("foo"))]);
 }
 
 #[test]
@@ -260,6 +286,26 @@ fn detect_prefers_gleam_over_mix() {
     assert_eq!(project.name, "my_gleam");
 }
 
+/// A malformed higher-priority marker is an error, not a fall-through to
+/// the next detector: an unparseable gleam.toml beside a valid mix.exs
+/// fails detection.
+#[test]
+fn detect_reports_gleam_parse_error_before_trying_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gleam.toml"), "name = [not valid\n").unwrap();
+    std::fs::write(
+        dir.path().join("mix.exs"),
+        "[app: :my_mix, version: \"0.1.0\"]\n",
+    )
+    .unwrap();
+
+    let err = detect(dir.path()).unwrap_err();
+    assert!(
+        matches!(err, ProjectError::GleamConfigParse { .. }),
+        "expected GleamConfigParse, got {err:?}"
+    );
+}
+
 /// Mix wins over rebar3 when both mix.exs and rebar.config are present.
 /// A project using Mix does not become a rebar3 project because a rebar.config
 /// also exists (e.g. for Erlang dep compatibility shims).
@@ -304,8 +350,8 @@ fn detect_prefers_gleam_over_rebar3() {
 
 // -- Declared-dependency extraction (against committed fixtures) ---------------
 
-/// The mix_single fixture declares a `deps/0` function exercising every Mix
-/// dep shape: version requirement, requirement-with-options, path, github
+/// The mix_single fixture declares a `deps/0` function with these Mix dep
+/// forms: version requirement, requirement-with-options, path, github
 /// shorthand, git-with-tag, and a bare atom.
 #[test]
 fn mix_single_fixture_extracts_declared_deps() {
@@ -358,7 +404,7 @@ fn mix_single_fixture_extracts_declared_deps() {
     assert!(dep(deps, "ranch").requirement.is_none());
 }
 
-/// The rebar3_single fixture declares every rebar3 dep shape: pinned hex,
+/// The rebar3_single fixture declares these rebar3 dep forms: pinned hex,
 /// bare atom, git-with-tag, hg-with-branch, and path.
 #[test]
 fn rebar3_single_fixture_extracts_declared_deps() {

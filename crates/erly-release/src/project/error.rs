@@ -20,10 +20,14 @@ pub enum ProjectError {
     },
 
     /// `gleam.toml` was not valid TOML. (No keys are required: a missing
-    /// `name` falls back to the directory name; this variant fires only on
-    /// a TOML parse failure.)
-    #[error("failed to parse gleam.toml: {detail}")]
-    GleamConfigParse { detail: String },
+    /// or non-string `name` falls back to the root's basename; this variant
+    /// fires only on a TOML parse failure.)
+    #[error("failed to parse `{path}`: {source}")]
+    GleamConfigParse {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
 
     /// `rebar.config` is not a sequence of Erlang terms that
     /// `file:consult/1` accepts; rebar3 refuses to read such a file too.
@@ -83,8 +87,9 @@ pub enum ProjectError {
     )]
     Rebar3UnsupportedAppDirs { configured: Vec<String> },
 
-    /// `gleam.toml` has no `name` key AND the directory name is non-UTF-8
-    /// (so neither the config nor the filesystem fallback can supply a name).
+    /// `gleam.toml` has no string `name` AND the supplied root path has no
+    /// UTF-8 basename (`.`, `..`, or a non-UTF-8 final component), so neither
+    /// the config nor the fallback can supply a name.
     #[error("could not determine Gleam package name at `{dir}`")]
     GleamAppNameUnknown { dir: PathBuf },
 }

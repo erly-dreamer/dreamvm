@@ -10,10 +10,13 @@
 //!   `build/<env>/erlang/<pkg>/ebin`
 //!   `build/<env>/erlang/<pkg>/_gleam_artefacts`
 //!
-//! We enumerate all `build/*/erlang/<pkg>/` grandchild directories that
-//! exist on disk (any environment, not just `dev`) so that `prod` builds
-//! are also visible. If nothing is built yet we report the canonical `dev`
-//! path so callers have a watch target.
+//! We enumerate the environments under `build/` (any environment, not just
+//! `dev`) so that `prod` builds are also visible. An environment counts
+//! when its name is UTF-8 and not hidden (no leading `.`), it is a
+//! directory, and `build/<env>/erlang/<pkg>/` is a directory. The reported
+//! `ebin` and `_gleam_artefacts` paths sit under those environments and
+//! need not exist yet. If no environment qualifies we report the canonical
+//! `dev` paths so callers have a watch target.
 //!
 //! ## Source dir
 //!
@@ -47,19 +50,21 @@ pub fn detect_gleam(root: &Path) -> Result<Option<Project>, ProjectError> {
 
     // Parse `gleam.toml`. A parse failure is a hard error: the file exists
     // but is malformed.
-    let table: toml::Table =
-        content
-            .parse()
-            .map_err(|e: toml::de::Error| ProjectError::GleamConfigParse {
-                detail: e.to_string(),
-            })?;
+    let table: toml::Table = content
+        .parse()
+        .map_err(|source| ProjectError::GleamConfigParse {
+            path: toml_path.clone(),
+            source,
+        })?;
 
     let pkg_name = match table.get("name").and_then(|v| v.as_str()) {
         Some(name) => name.to_string(),
         None => {
-            // `name` key absent -- fall back to the directory name. If the
-            // directory name is non-UTF-8 we cannot form a valid name and
-            // must fail loud (same posture as Mix / rebar3).
+            // `name` absent or not a string: fall back to the UTF-8 basename
+            // of the supplied `root`. This is a discovery heuristic, not
+            // schema validation; the Gleam toolchain reports a malformed
+            // `name` itself. A root with no UTF-8 basename (such as `.` or a
+            // non-UTF-8 name) fails loud (same posture as Mix / rebar3).
             root.file_name()
                 .and_then(|n| n.to_str())
                 .map(str::to_string)
@@ -180,6 +185,12 @@ fn discover_build_envs(build_dir: &Path, pkg_name: &str) -> Result<Vec<String>, 
 /// - A path inline-table: `foo = { path = "../foo" }`.
 /// - A git inline-table: `foo = { git = "url", ref = "v1.0" }`.
 ///
+/// A section that is not a table, and an entry value that is neither a
+/// string nor a table (a number, array, or boolean), is skipped without a
+/// warning: Gleam itself rejects such a manifest. An inline table with none
+/// of `version`, `path`, or `git` as a string is reported as
+/// [`DepSource::Unknown`].
+///
 /// Dev-dependencies are included: a tool builder enumerating "what this
 /// project declares" wants both. The `Dep` shape does not carry a dev /
 /// runtime flag; both kinds are returned in the same list.
@@ -242,8 +253,9 @@ fn dep_from_value(name: &str, value: &toml::Value) -> Option<Dep> {
                 });
             }
             // An inline table whose keys we do not recognise. Surface it with
-            // the unknown source so the dep is not silently dropped; the
-            // table's first key names the kind.
+            // the unknown source so the dep is not silently dropped. The tag
+            // is one key from the table (empty for `{}`); it records what was
+            // written, not a source kind Gleam knows.
             let tag = t.keys().next().cloned().unwrap_or_default();
             Some(Dep {
                 name: name.to_string(),
@@ -450,13 +462,16 @@ mod tests {
 
     #[test]
     fn detect_gleam_fallback_name_from_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        // gleam.toml without `name`.
-        std::fs::write(dir.path().join("gleam.toml"), "version = \"0.1.0\"\n").unwrap();
+        // A missing `name` and a non-string `name` both fall back to the
+        // directory basename.
+        for manifest in ["version = \"0.1.0\"\n", "name = 1\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("gleam.toml"), manifest).unwrap();
 
-        let project = detect_gleam(dir.path()).unwrap().unwrap();
-        // Falls back to dir name -- just check it is non-empty.
-        assert!(!project.name.is_empty());
+            let project = detect_gleam(dir.path()).unwrap().unwrap();
+            let basename = dir.path().file_name().unwrap().to_str().unwrap();
+            assert_eq!(project.name, basename, "manifest {manifest:?}");
+        }
     }
 
     #[test]
@@ -465,6 +480,11 @@ mod tests {
         std::fs::write(dir.path().join("gleam.toml"), "name = [not valid\n").unwrap();
 
         let err = detect_gleam(dir.path()).unwrap_err();
-        assert!(matches!(err, ProjectError::GleamConfigParse { .. }));
+        let toml_path = dir.path().join("gleam.toml");
+        assert!(
+            matches!(&err, ProjectError::GleamConfigParse { path, .. } if *path == toml_path),
+            "expected GleamConfigParse for {toml_path:?}, got {err:?}"
+        );
+        assert!(std::error::Error::source(&err).is_some());
     }
 }

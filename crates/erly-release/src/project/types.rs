@@ -108,8 +108,10 @@ pub enum DepSource {
     Path(PathBuf),
     /// A source kind whose declaration shape is recognised but not modelled
     /// in detail. The string is the source-kind tag as it appeared in the
-    /// manifest: an unrecognised rebar3 or Gleam source tag, or a Mix source
-    /// option (`git`, `github`, `path`) whose value is not a string literal.
+    /// manifest: an unrecognised rebar3 source tag, or a Mix source option
+    /// (`git`, `github`, `path`) whose value is not a string literal. For a
+    /// Gleam inline table with no string `version`, `path`, or `git`, it is
+    /// one key from that table, empty for an empty table.
     /// A rebar3 `git`, `git_subdir`, `hg` or `path` source tuple without a
     /// string URL or path is `Unknown` with that tag.
     /// A Mix Git dependency that names more than one of `branch:`, `ref:`
