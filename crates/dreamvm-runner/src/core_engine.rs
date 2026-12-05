@@ -153,18 +153,16 @@ fn bind_preloaded_aot_modules(cs: &CodeServer) {
 pub(crate) enum CoreEngineMode {
     /// Bytecode interpreter over `dreamvm-core-exec`.
     Interp,
-    /// Precompiled `.text` AOT + interpreter fallback (`0` Cranelift, `0` `memmap2`).
-    Aot,
-    /// Tiered Cranelift W^X native JIT over `dreamvm-core-jit` + `dreamvm-core-exec`.
-    Jit,
+    /// The build's native backend over the interpreter: the tiered Cranelift
+    /// W^X JIT when the `jit` feature is enabled, otherwise precompiled AOT
+    /// `.text` with interpreter fallback (`aot` without `jit`).
+    Native,
 }
 
 /// Returns the canonical execution tier for this build's enabled features and target architecture.
 pub(crate) const fn default_engine_mode() -> CoreEngineMode {
-    if cfg!(feature = "jit") && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        CoreEngineMode::Jit
-    } else if cfg!(feature = "aot") && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-        CoreEngineMode::Aot
+    if cfg!(feature = "aot") && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        CoreEngineMode::Native
     } else {
         CoreEngineMode::Interp
     }
@@ -317,33 +315,33 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
                     }
                     let start_reds = actor.hot.reds;
 
-                    let out = if !init_failed && !in_grace {
-                        if jit_runner.is_none() || cached_jit_budget != current_budget {
-                            match Self::get_or_init_engine(&cell, preemption_enabled) {
-                                Ok(eng) => {
-                                    let f = eng.custom_beam_factory(current_budget);
-                                    jit_runner = Some(f());
-                                    cached_jit_budget = current_budget;
-                                }
-                                Err(_) => init_failed = true,
+                    let use_jit = !init_failed && !in_grace;
+                    if use_jit && (jit_runner.is_none() || cached_jit_budget != current_budget) {
+                        match Self::get_or_init_engine(&cell, preemption_enabled) {
+                            Ok(eng) => {
+                                let f = eng.custom_beam_factory(current_budget);
+                                jit_runner = Some(f());
+                                cached_jit_budget = current_budget;
                             }
+                            Err(_) => init_failed = true,
                         }
-                        if let Some(runner) = jit_runner.as_mut() {
-                            runner(
-                                actor,
-                                cs,
-                                atoms,
-                                dir,
-                                xregs,
-                                fregs,
-                                timer_wheel,
-                                outbox,
-                                events,
-                                terminate_self,
-                                default_young_cap,
-                                default_old_cap,
-                            )
-                        } else {
+                    }
+                    let out = match jit_runner.as_mut() {
+                        Some(runner) if use_jit && !init_failed => runner(
+                            actor,
+                            cs,
+                            atoms,
+                            dir,
+                            xregs,
+                            fregs,
+                            timer_wheel,
+                            outbox,
+                            events,
+                            terminate_self,
+                            default_young_cap,
+                            default_old_cap,
+                        ),
+                        _ => {
                             let mut osr_yielded = false;
                             let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
                                 return TurnOutcome::fault(FAULT_BAD_PC);
@@ -412,74 +410,6 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
                             actor.hot.y_top = beam.saved_words.len() as u32;
                             res
                         }
-                    } else {
-                        let mut osr_yielded = false;
-                        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
-                            return TurnOutcome::fault(FAULT_BAD_PC);
-                        };
-                        let Some(active_mod) = cs.get_by_id(beam.active_mod_id) else {
-                            return TurnOutcome::fault(FAULT_BAD_PC);
-                        };
-                        let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
-                        let mut active_id = beam.active_mod_id;
-                        let mut env = InterpTurnEnv {
-                            raising_bif: None,
-                            self_pid: actor.hot.pid,
-                            regs: xregs.regs(),
-                            x_window,
-                            fregs,
-                            pc: &mut actor.hot.pc,
-                            reductions_left: &mut actor.hot.reds,
-                            msg_head: &mut actor.hot.msg_head,
-                            save_cursor: &mut actor.hot.save_cursor,
-                            heap: &mut actor.exec.heap,
-                            gc_reductions: &mut actor.exec.gc_reductions,
-                            mailbox: &mut actor.exec.mailbox,
-                            cold_suspended: &mut actor.exec.cold_suspended,
-                            call_frames: &mut beam.call_frames,
-                            catch_frames: &mut beam.catch_frames,
-                            saved_words: &mut beam.saved_words,
-                            young_stack_watermark: &mut beam.young_stack_watermark,
-                            ic_table: &mut beam.ic_table,
-                            module: active_mod,
-                            active_mod_id: &mut active_id,
-                            code_server: Some(cs),
-                            atoms: Some(atoms),
-                            timer_wheel,
-                            outbox,
-                        };
-                        let mut kctx = dreamvm_core_exec::cluster::KernelTurnCtx {
-                            dir,
-                            gates: &mut actor.hot.gates,
-                            trap_exit: &mut actor.hot.trap_exit,
-                            links: &mut actor.exec.links,
-                            monitored_by: &actor.exec.monitors,
-                            events,
-                            terminate_self: None,
-                            default_young_cap,
-                            default_old_cap,
-                            total_reds_base: actor.hot.total_reds,
-                            turn_budget: current_budget,
-                            answering_for_rust_home: false,
-                        };
-                        let res = run_turn_with_kernel_osr_tracked(
-                            &mut env,
-                            Some(&mut kctx),
-                            false,
-                            &mut osr_yielded,
-                        );
-                        let x_window = env.x_window;
-                        *terminate_self = kctx.terminate_self;
-                        beam.active_mod_id = active_id;
-                        if let Some(cur_arc) = cs.get_arc_by_id(active_id)
-                            && !Arc::ptr_eq(&beam.module, cur_arc)
-                        {
-                            beam.module = Arc::clone(cur_arc);
-                        }
-                        xregs.save(x_window, &mut actor.hot.x, &mut actor.exec.x_ext);
-                        actor.hot.young_top = actor.exec.heap.young_top as u32;
-                        actor.hot.y_top = beam.saved_words.len() as u32;
-                        res
                     };
 
                     if current_budget != initial_pool_budget {
@@ -607,19 +537,7 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
     environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
 ) -> Result<VmIsolate, String> {
-    let total = schedulers_total.clamp(1, 1024);
-    let online = schedulers_online.clamp(1, total);
-    let cfg = VmIsolateConfig {
-        schedulers: total,
-        multi_threaded: total > 1,
-        max_turns: usize::MAX,
-        unicode_stdio: dreamvm_host_runtime::core_vm::host_locale_is_utf8(),
-        seed: 0xC0DE_2905_2026,
-        process_limit: limits.process.into(),
-        atom_limit: limits.atom.into(),
-        environment,
-        slice_policy: limits.slice_policy,
-    };
+    let (cfg, online) = core_vm_config(schedulers_total, schedulers_online, limits, environment);
     let vm = if let Some(&snapshot) = ACTIVE_BOOT_SNAPSHOT.get() {
         VmIsolate::from_snapshot_with_config_and_memory_limit(snapshot, cfg, limits.max_memory)
             .map_err(|e| format!("failed to restore compiled boot snapshot: {e}"))?
@@ -668,6 +586,22 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
     environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
 ) -> Result<VmIsolate, String> {
+    let (cfg, online) = core_vm_config(schedulers_total, schedulers_online, limits, environment);
+    let vm =
+        VmIsolate::from_snapshot_with_config_and_memory_limit(snapshot, cfg, limits.max_memory)
+            .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
+    finish_core_vm_setup(vm, mode, online, jit_startup_grace)
+}
+
+/// Projects the runner's scheduler counts and limits onto a VM configuration.
+/// Returns the configuration and the online scheduler count, both clamped to
+/// `1..=1024` total and `1..=total` online.
+fn core_vm_config(
+    schedulers_total: usize,
+    schedulers_online: usize,
+    limits: CoreVmLimits,
+    environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
+) -> (VmIsolateConfig, usize) {
     let total = schedulers_total.clamp(1, 1024);
     let online = schedulers_online.clamp(1, total);
     let cfg = VmIsolateConfig {
@@ -681,10 +615,7 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
         environment,
         slice_policy: limits.slice_policy,
     };
-    let vm =
-        VmIsolate::from_snapshot_with_config_and_memory_limit(snapshot, cfg, limits.max_memory)
-            .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
-    finish_core_vm_setup(vm, mode, online, jit_startup_grace)
+    (cfg, online)
 }
 
 fn finish_core_vm_setup(
@@ -722,7 +653,7 @@ fn finish_core_vm_setup(
         CoreEngineMode::Interp => {
             let _ = (jit_startup_grace, preemption_enabled);
         }
-        CoreEngineMode::Jit => {
+        CoreEngineMode::Native => {
             #[cfg(feature = "jit")]
             {
                 let backend =
@@ -732,22 +663,7 @@ fn finish_core_vm_setup(
             }
             #[cfg(all(feature = "aot", not(feature = "jit")))]
             {
-                let _ = (jit_startup_grace, preemption_enabled);
                 vm.set_jit_backend(Some(Box::new(AotOnlyCoreBackend::new())));
-            }
-        }
-        CoreEngineMode::Aot => {
-            #[cfg(all(feature = "aot", not(feature = "jit")))]
-            {
-                let _ = (jit_startup_grace, preemption_enabled);
-                vm.set_jit_backend(Some(Box::new(AotOnlyCoreBackend::new())));
-            }
-            #[cfg(feature = "jit")]
-            {
-                let backend =
-                    CraneliftCoreJitBackend::new(jit_startup_grace, preemption_enabled)
-                        .map_err(|e| format!("failed to initialize Cranelift JIT backend: {e}"))?;
-                vm.set_jit_backend(Some(Box::new(backend)));
             }
         }
     }
