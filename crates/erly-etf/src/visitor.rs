@@ -5,7 +5,11 @@
 //! an explicit heap work stack and invoke [`EtfVisitor`] callbacks directly
 //! without materializing an intermediate [`Term`](crate::Term) AST. Borrowed
 //! leaf payloads (`visit_binary`, `visit_bit_binary`, `visit_big_int`,
-//! `visit_string_bytes`) borrow directly from the input slice.
+//! `visit_string_bytes`) borrow directly from the input slice; for
+//! compressed input, `visit_with_prefix` inflates the body into an
+//! internal buffer it owns for the duration of the visit, so borrowed
+//! payloads then reference that inflated backing rather than the
+//! caller's slice.
 //!
 //! [`EtfSink`] provides the streaming encode counterpart, emitting canonical ETF
 //! wire bytes into a caller-owned `Vec<u8>` without constructing `Term` nodes

@@ -5,9 +5,10 @@
 // without inspecting the outermost term shape.
 //
 // Positive case: the Dbgi chunk from a real compiled BEAM file.
-// Negative within family: cprof, msacc, and boot-script fixtures also probe
-// true here (intentional -- the erly-etf probe cannot distinguish within the
-// ETF family; the per-crate probes carry that responsibility).
+// Positive within family (non-exclusion control): cprof, msacc, and
+// boot-script fixtures also probe true here (intentional: the erly-etf
+// probe cannot distinguish within the ETF family; the per-crate probes
+// carry that responsibility).
 // Negative outside family: text data, IFF containers, empty/all-zero bytes.
 //
 // The within-family non-exclusion is documented behaviour per ADR 0018:
