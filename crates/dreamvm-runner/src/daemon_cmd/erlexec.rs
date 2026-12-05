@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Print a launcher refusal with OTP's `error: ` prefix and return the
+/// `erlexec` exit code it carries. Each refusal keeps its own source; this is
+/// only the shared terminal projection.
+fn report_launcher_error(error: DaemonError) -> u8 {
+    eprintln!("error: {}", error.message);
+    error.code
+}
+
 /// Apply the documented erlexec environment sources around one command line.
 ///
 /// OTP builds one ordered stream from `ERL_AFLAGS`, the explicit command line,
@@ -16,27 +24,17 @@ pub(crate) fn prepare_erlexec_args(
 ) -> Result<Vec<String>, std::process::ExitCode> {
     let environment = match erlexec_environment_sources() {
         Ok(environment) => environment,
-        Err(DaemonError { code, message, .. }) => {
-            eprintln!("error: {message}");
-            return Err(std::process::ExitCode::from(code));
-        }
+        Err(error) => return Err(std::process::ExitCode::from(report_launcher_error(error))),
     };
     match massage_erlexec_args(command_line, environment) {
         Ok(massaged) => {
             let prepared = normalize_erlexec_mode_flags_inner(massaged, false).0;
-            if let Err(DaemonError { code, message, .. }) =
-                check_compat_flag_support(tool, &prepared)
-            {
-                eprintln!("error: {message}");
-                Err(std::process::ExitCode::from(code))
-            } else {
-                Ok(prepared)
-            }
+            check_compat_flag_support(tool, &prepared)
+                .map_err(report_launcher_error)
+                .map_err(std::process::ExitCode::from)?;
+            Ok(prepared)
         }
-        Err(DaemonError { code, message, .. }) => {
-            eprintln!("error: {message}");
-            Err(std::process::ExitCode::from(code))
-        }
+        Err(error) => Err(std::process::ExitCode::from(report_launcher_error(error))),
     }
 }
 

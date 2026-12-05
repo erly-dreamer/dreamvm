@@ -107,6 +107,27 @@ pub(super) fn run_node_on_core_vm(
     }
 }
 
+/// OTP's `net_kernel:create_name/3` bare-name refusal with DREAM's hint
+/// appended, naming what this host is missing for the refused domain.
+fn bare_name_refusal_message(
+    name: &str,
+    refusal: dreamvm_host_runtime::config::BareNameHostError,
+) -> String {
+    let word = refusal.otp_name_domain_word();
+    let hint = match refusal {
+        dreamvm_host_runtime::config::BareNameHostError::Short => format!(
+            "this host has no hostname; set the host's hostname, or pass an explicit \
+             {name}@host."
+        ),
+        dreamvm_host_runtime::config::BareNameHostError::Long => format!(
+            "a long node name needs a hostname and resolver domain, and this host is \
+             missing one. Set `domain` in resolv.conf, give the host an FQDN, or pass \
+             an explicit {name}@host."
+        ),
+    };
+    format!("Can't set {word} node name!\nPlease check your configuration\n({hint})")
+}
+
 fn run_core_node_inner(
     runtime: &tokio::runtime::Runtime,
     args: DaemonArgs,
@@ -137,12 +158,8 @@ fn run_core_node_inner(
         let host = match host_part_for_bare_name(config.node_name_mode) {
             Ok(host) => host,
             Err(refusal) => {
-                let word = refusal.otp_name_domain_word();
-                return Err(DaemonError::exception(format!(
-                    "Can't set {word} node name!\nPlease check your configuration\n\
-                     (no resolver domain for {name}; a long node name needs one, and \
-                     this host's resolver has none. Set `domain` in resolv.conf, give \
-                     the host an FQDN, or pass an explicit {name}@host.)"
+                return Err(DaemonError::exception(bare_name_refusal_message(
+                    name, refusal,
                 )));
             }
         };
@@ -714,7 +731,9 @@ fn run_core_node_inner(
         }
     }
 
-    // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
+    // 9. Serve-loop setup: the SIGTERM/SIGINT handoff, the JIT startup grace,
+    // and the readiness task, which waits for boot, dials cluster seeds, and
+    // publishes readiness. Steady state begins at the park below.
     // The erl launchers' SIGINT belongs to the break handler.
     let interrupt = vm
         .os_signals()
@@ -787,6 +806,9 @@ fn run_core_node_inner(
     });
 
     let mut exit_code = EXIT_SUCCESS;
+    // Foreground wait: park the scheduler until `erlang:halt` / `init:stop` or
+    // SIGTERM / SIGINT, then run the teardown below. The readiness task may
+    // still be waiting for boot when the park begins; the teardown joins it.
     let _ = run_foreground_wait_with_teardown(
         runtime,
         &mut vm,
@@ -810,18 +832,17 @@ fn run_core_node_inner(
             }
             #[cfg(feature = "distribution")]
             if let Some(embedded) = runtime.block_on(hooks.node.finish_shutdown()) {
+                // The shutdown outcome says a runtime ran and whether it owned
+                // the embedded EPMD; peers are always closed, and whether a
+                // registration with an external EPMD existed is not reported,
+                // so the note claims only both of those.
                 let epmd_shutdown_note = if embedded {
                     " + embedded EPMD stopped"
                 } else {
                     ""
                 };
-                let shutdown_msg = if config.dist.erl_dist_port.is_some() {
-                    "dreamvm daemon: shutdown complete (peers closed)".to_owned()
-                } else {
-                    format!(
-                        "dreamvm daemon: shutdown complete (EPMD unregistered, peers closed{epmd_shutdown_note})"
-                    )
-                };
+                let shutdown_msg =
+                    format!("dreamvm daemon: shutdown complete (peers closed{epmd_shutdown_note})");
                 daemon_note!("{shutdown_msg}");
             } else {
                 daemon_note!("dreamvm daemon: shutdown complete");
@@ -999,7 +1020,7 @@ fn build_core_daemon_code_path(
     }
     bundle.register_archives(&mut path);
     daemon_note!(
-        "dreamvm daemon: code path = {} ebin dir(s) (on-demand loading enabled)",
+        "dreamvm daemon: code path = {} search-path entries (on-demand loading enabled)",
         path.get_path().len()
     );
     Ok((path, otp_root_str, elixir_present))
@@ -2757,6 +2778,38 @@ mod tests {
         assert!(
             listener_dropped.load(Ordering::Acquire),
             "health listener task must be stopped at terminal boundary"
+        );
+    }
+
+    #[test]
+    fn bare_name_refusal_hint_matches_the_refused_domain() {
+        use dreamvm_host_runtime::config::BareNameHostError;
+
+        let short = bare_name_refusal_message("n", BareNameHostError::Short);
+        assert!(
+            short.starts_with("Can't set short node name!\nPlease check your configuration\n"),
+            "the first two lines stay OTP's create_name/3 refusal: {short}"
+        );
+        assert!(
+            short.contains("this host has no hostname"),
+            "a short refusal names the missing hostname, not a resolver domain: {short}"
+        );
+        assert!(!short.contains("resolv.conf"), "{short}");
+
+        let long = bare_name_refusal_message("n", BareNameHostError::Long);
+        assert!(
+            long.starts_with("Can't set long node name!\nPlease check your configuration\n"),
+            "{long}"
+        );
+        assert!(
+            long.contains("a long node name needs a hostname and resolver domain")
+                && long.contains("resolv.conf"),
+            "a long refusal names the missing hostname/domain pair: {long}"
+        );
+        assert!(!long.contains("this host has no hostname;"), "{long}");
+        assert!(
+            short.contains("explicit n@host.") && long.contains("explicit n@host."),
+            "both hints end with the explicit-escape hatch: {short} / {long}"
         );
     }
 }

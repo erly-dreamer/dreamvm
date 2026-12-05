@@ -4,9 +4,10 @@
 //! beats it every few seconds. If the beats stop -- because the VM crashed,
 //! was killed, or wedged badly enough that its `heart` process no longer runs
 //! -- this program kills whatever is left of the VM and executes
-//! `HEART_COMMAND`, which conventionally starts the node again. That is the
-//! whole capability: a watchdog that does not watch is worse than no watchdog,
-//! so nothing here is stubbed. When there is no command to run, it says
+//! `HEART_COMMAND`, which conventionally starts the node again; with no
+//! reboot command set it kills nothing and only reports. That is the whole
+//! capability: a watchdog that does not watch is worse than no watchdog, so
+//! nothing here is stubbed. With no command to run, it says
 //! `Would reboot. Terminating.` and exits, exactly as OTP's `heart` does.
 //!
 //! Protocol (erts/etc/common/heart.c). Every message is a 2-byte big-endian
