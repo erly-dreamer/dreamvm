@@ -1618,8 +1618,7 @@ fn hamt_insert_collision(
     // Scan the stored body by borrow first: an unchanged or missing key must not pay for a clone.
     let body = {
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        tail.get(2..2 + 2 * pair_cnt)
-            .ok_or(HeapErr::BadMap)?
+        tail.get(2..2 + 2 * pair_cnt).ok_or(HeapErr::BadMap)?
     };
     let mut at_pair: Option<usize> = None;
     let mut replace_at: Option<usize> = None;
@@ -1768,8 +1767,7 @@ fn hamt_update_existing_collision(
     // Scan the stored body by borrow first: an absent key must not pay for a clone.
     let body = {
         let tail = heap.object_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
-        tail.get(2..2 + 2 * pair_cnt)
-            .ok_or(HeapErr::BadMap)?
+        tail.get(2..2 + 2 * pair_cnt).ok_or(HeapErr::BadMap)?
     };
     let mut at: Option<usize> = None;
     for i in 0..pair_cnt {
@@ -3152,23 +3150,10 @@ mod tests {
                 if ha && ta.get(1) != tb.get(1) {
                     return false;
                 }
-                let kvs_eq = kva
-                    .iter()
+                kva.iter()
                     .zip(kvb)
-                    .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, None, x, y));
-                let kva_owned = kva.to_vec();
-                let kvb_owned = kvb.to_vec();
-                let sa_owned = sa.to_vec();
-                let sb_owned = sb.to_vec();
-                let _ = kvs_eq;
-                kva_owned
-                    .iter()
-                    .zip(&kvb_owned)
                     .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, None, x, y))
-                    && sa_owned
-                        .iter()
-                        .zip(&sb_owned)
-                        .all(|(&x, &y)| same_trie(heap, x, y))
+                    && sa.iter().zip(sb).all(|(&x, &y)| same_trie(heap, x, y))
             }
             (
                 Some(HamtNodeView::Collision {
@@ -3183,11 +3168,8 @@ mod tests {
                 if pa != pb {
                     return false;
                 }
-                let kva_owned = kva.to_vec();
-                let kvb_owned = kvb.to_vec();
-                kva_owned
-                    .iter()
-                    .zip(&kvb_owned)
+                kva.iter()
+                    .zip(kvb)
                     .all(|(&x, &y)| hamt_keys_eq_in_heap(heap, None, x, y))
             }
             _ => false,
@@ -3498,6 +3480,25 @@ mod tests {
         let mut r = [coll_root];
         owner.collect_minor(&mut r, ov_c.as_ref());
 
+        // The GC'd custom-hash trie must still route every key under the forced hash.
+        owner
+            .with_heap_mut(|heap| {
+                for k in 1..=4i64 {
+                    assert_eq!(
+                        hamt_get_in_heap_with_hash(
+                            heap,
+                            None,
+                            r[0],
+                            RawWord::small(k),
+                            0xCAFE_BABE
+                        )
+                        .unwrap(),
+                        RawWord::small(k * 100)
+                    );
+                }
+            })
+            .unwrap();
+
         owner
             .with_heap_mut(|heap| {
                 let mut h = alloc_empty_hamt_raw(heap);
@@ -3749,7 +3750,20 @@ mod tests {
                     "expected root partition to pause across slices, got {pauses_before_first_leaf}"
                 );
                 assert!(total_slices > 20);
-                let expected = trie_of(heap, 0..256);
+                // Sliced partitioning must land on the same canonical trie shape as
+                // incremental insertion of the same pairs (the earlier discarded
+                // `trie_of` fixture held `-k` values, which could never match).
+                let mut expected = alloc_flatmap_pairs_raw(heap, &[]).unwrap();
+                for k in 0..256i64 {
+                    expected = map_put_raw(
+                        heap,
+                        None,
+                        expected,
+                        RawWord::small(k),
+                        RawWord::small(k * 10),
+                    )
+                    .unwrap();
+                }
                 assert_eq!(
                     hamt_head_size(heap.object_tail(map, TAG_BOXED).unwrap()),
                     Some(256)
@@ -3760,7 +3774,7 @@ mod tests {
                         RawWord::small(k * 10)
                     );
                 }
-                let _ = expected;
+                assert!(same_trie(heap, map, expected));
             })
             .unwrap();
     }

@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-use core::cmp::Ordering;
-use std::time::Duration;
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dreamvm_core_heap::binary::{alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw};
 use dreamvm_core_heap::cold_resources::{
@@ -13,7 +12,7 @@ use dreamvm_core_heap::cold_resources::{
     ResourceArc, ResourceMonitor, SharedColdResourceTable, alloc_untracked_cold_handle_in_heap,
     read_cold_handle, read_cold_handle_in_heap,
 };
-use dreamvm_core_heap::compare::{beam_cmp, beam_eq_exact, beam_eq_exact_in_heap};
+use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
 use dreamvm_core_heap::ets_full::{
     CounterOp, EtsTable, EtsTableOptions, EtsTableType, EtsWriteConcurrency, WalkFrom,
     hash_term_exact,
@@ -24,7 +23,7 @@ use dreamvm_core_heap::match_spec::{CompiledMatchSpec, LocalProcess};
 use dreamvm_core_heap::{AllocCategory, Binary, Ets, HeapErr, HeapMut, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, RawWord, SMALL_MAX, SMALL_MIN,
-    TAG_OVERFLOW,
+    TAG_OVERFLOW, decode_vm_local_ref_id,
 };
 
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
@@ -323,8 +322,8 @@ fn cold_resource_table_handles_downcast_magic_ref_and_cr8_1500_chain_plus_panic_
             custodies.push(cold);
         }
 
-        // Attach a monitor to the panicking head node (1499) and to node 750;
-        // also test a panicking sibling followed by healthy siblings!
+        // Attach a monitor to the panicking head node (1499); the drain must demonitor
+        // exactly it while panicking destructors never abort monitors or siblings.
         let head = next_id.unwrap();
         let head_mon = ResourceMonitor {
             pid_raw: RawWord::pid(101, 1),
@@ -645,6 +644,24 @@ fn ets_full_4_modes_and_1_vs_1_0_and_navigation_match_otp29_erl() {
                 let taken = collect_list_words(heap, taken_list);
                 assert_eq!(taken.len(), 2);
                 assert_eq!(bag.len(), 1);
+
+                // delete_object removes one matching row and leaves the key's other row.
+                let before_dbag = dbag.len();
+                let victim = heap.alloc_tuple2(RawWord::small(1), RawWord::atom(a_b));
+                assert_eq!(dbag.delete_object_in_heap(heap, victim).unwrap(), 1);
+                assert_eq!(dbag.len(), before_dbag - 1);
+                let dbag_after = dbag
+                    .lookup_element_in_heap(heap, RawWord::small(1), 2)
+                    .unwrap();
+                let dbag_after_elems = collect_list_words(heap, dbag_after);
+                assert_eq!(
+                    dbag_after_elems,
+                    vec![RawWord::atom(a_a), RawWord::atom(a_a)]
+                );
+                // A non-matching object deletes nothing.
+                let absent = heap.alloc_tuple2(RawWord::small(1), RawWord::atom(a_x));
+                assert_eq!(dbag.delete_object_in_heap(heap, absent).unwrap(), 0);
+                assert_eq!(dbag.len(), before_dbag - 1);
             })
             .unwrap();
     }
@@ -693,7 +710,10 @@ fn ets_full_boxed_identity_structural_hash_and_tag_overflow_spill_survive_minor_
         drop(writer_ov);
 
         // Build an equivalent key on a completely different RegionOwner (and using SubBin
-        // over a RefcBin instead of HeapBin for `bin_key` AND HAMT/reordered map)!
+        // over a RefcBin instead of HeapBin for `bin_key` AND a reverse-inserted FlatMap),
+        // so the lookup witnesses structural reconstruction, key-order normalization, and
+        // different binary representations rather than any map-representation change:
+        // both sides stay two-entry FlatMaps.
         let mut reader = RegionOwner::with_capacity(256, 256);
         let ((lookup_key, ref_val_expected), _) = reader
             .with_heap_mut(|heap| {
@@ -741,25 +761,18 @@ fn ets_full_boxed_identity_structural_hash_and_tag_overflow_spill_survive_minor_
             .with_turn_read(ref_val_expected, |read, bw| {
                 let e1 = read.tuple_element_1based(bw, 1).unwrap().raw();
                 let e2 = read.tuple_element_1based(bw, 2).unwrap().raw();
-                let expected_ref = {
-                    let mut tmp = RegionOwner::with_capacity(8, 8);
-                    let (r, _) = tmp
-                        .with_heap_mut(|h| h.alloc_local_ref(0x1234_5678))
-                        .unwrap();
-                    tmp.with_turn_read(r, |tr, tb| {
-                        assert_eq!(
-                            beam_cmp(*tr, None, tb.raw(), tb.raw(), true),
-                            Ordering::Equal
-                        );
-                    });
-                    r
-                };
-                let _ = expected_ref;
+                // The returned reference must decode to the minted id; comparing words
+                // to themselves proves nothing about identity across owners.
                 assert!(e1.is_direct_ptr());
+                let space = read.space_slice(e1.0);
+                let base = e1.ptr_index();
+                assert_eq!(
+                    decode_vm_local_ref_id(space[base].0, space[base + 1].0),
+                    Some(0x1234_5678)
+                );
                 assert!(e2.is_direct_ptr());
                 let view = dreamvm_core_heap::binary::read_binary(read, read.brand(e2)).unwrap();
                 assert_eq!(view.as_slice(), &[0x9E; 96]);
-                assert!(beam_eq_exact(*read, None, e1, e1));
             })
             .unwrap();
     }
@@ -892,7 +905,10 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 assert_eq!(tab.select_delete(&d_ms, &NO_PROCESS), 1);
                 assert_eq!(tab.len(), 2);
 
-                // select with limit=1 Continuation
+                // select with limit=1 Continuation: every productive page carries exactly
+                // one row and advances its match count by one, and the terminating call
+                // hands back an empty page. The two pages together name both surviving
+                // rows exactly once.
                 let all_pat = heap.alloc_tuple(&[a_d1, a_d2, a_under]);
                 let all_body = heap.alloc_cons(a_d1, RawWord::nil());
                 let all_clause = heap.alloc_tuple(&[all_pat, RawWord::nil(), all_body]);
@@ -902,16 +918,36 @@ fn ets_full_update_counter_bigint_thresholds_update_element_and_match_spec_otp29
                 );
                 let mut seen = Vec::new();
                 let mut slot = Some(0);
+                let mut productive_steps = 0;
                 while let Some(from) = slot {
                     let mut page = std::collections::VecDeque::new();
                     let mut got = 0;
                     slot = tab
                         .hash_select_walk(heap, &all_ms, &NO_PROCESS, from, 1, &mut page, &mut got)
                         .unwrap();
-                    assert!(page.len() <= 1);
+                    match slot {
+                        Some(_) => {
+                            productive_steps += 1;
+                            assert_eq!(
+                                page.len(),
+                                1,
+                                "limit=1 must return one row per productive page"
+                            );
+                            assert_eq!(got, 1, "each bounded step must advance by one row");
+                        }
+                        None => {
+                            assert_eq!(page.len(), 0, "the terminating call must not carry rows");
+                            assert_eq!(got, 0);
+                        }
+                    }
                     seen.extend(page);
                 }
+                assert!(productive_steps >= 2);
                 assert_eq!(seen.len(), 2);
+                assert!(
+                    (seen[0] == a_a && seen[1] == a_b) || (seen[0] == a_b && seen[1] == a_a),
+                    "the two pages must carry exactly the rows for `a` and `b`"
+                );
 
                 // update_counter: Small probe, small int -> BigInt promotion, BigInt -> Small demotion, Threshold
                 assert_eq!(

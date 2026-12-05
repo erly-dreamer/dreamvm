@@ -1053,7 +1053,8 @@ fn fast_lane_rejects_declared_metadata_counts_before_staging() {
 
     // Both declared counts fit the hard caps, but their minimum metadata extent cannot
     // fit the remaining lane bytes, so verification refuses before staging allocation.
-    let mut frame = build_crafted_fast_lane_frame(RawWord::small(1), &[RawWord::small(7)], &[], &[], ceiling);
+    let mut frame =
+        build_crafted_fast_lane_frame(RawWord::small(1), &[RawWord::small(7)], &[], &[], ceiling);
     frame[COUNTS + 4..COUNTS + 8].copy_from_slice(&(MAX_DELTA_ATOMS as u32).to_le_bytes());
     rewrite_crc(&mut frame);
     assert_eq!(
@@ -1062,7 +1063,8 @@ fn fast_lane_rejects_declared_metadata_counts_before_staging() {
     );
     assert_eq!(target.young_top, 0);
 
-    let mut frame = build_crafted_fast_lane_frame(RawWord::small(1), &[RawWord::small(7)], &[], &[], ceiling);
+    let mut frame =
+        build_crafted_fast_lane_frame(RawWord::small(1), &[RawWord::small(7)], &[], &[], ceiling);
     frame[COUNTS + 8..COUNTS + 12].copy_from_slice(&(MAX_REFC_BINS as u32).to_le_bytes());
     rewrite_crc(&mut frame);
     assert_eq!(

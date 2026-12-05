@@ -136,11 +136,14 @@ fn copies_between_heaps_and_detached_rows_carry_custody() {
 
     let mut receiver = RegionOwner::with_capacity(64, 64);
     let copied = receiver.copy_term_from(&mut sender, tuple);
-    let row = DetachedRow::from_owner(&mut sender, tuple).expect("row");
-    assert_eq!(row.cold_refs.len(), 1);
+    // Drop the sender while only the receiving heap holds custody, so the survival
+    // count below names the receiver alone.
     drop(sender);
-    assert_eq!(table.live_count(), 1, "receiver and row keep it");
+    assert_eq!(table.live_count(), 1, "the receiving heap keeps it");
 
+    // The detached row then takes its own custody before the heap's is dropped.
+    let row = DetachedRow::from_owner(&mut receiver, copied).expect("row");
+    assert_eq!(row.cold_refs.len(), 1);
     let mut roots = [copied];
     receiver.collect_minor(&mut roots, None);
     drop(receiver);

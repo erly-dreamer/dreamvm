@@ -17,7 +17,7 @@ use dreamvm_core_word::{
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
+fn synthetic_4096_key_identical_full_hash_collision_path_copy_and_gc_promotion() {
     let _guard = ORIGIN_LOCK.lock().unwrap();
     let base_proc = Processes::live_bytes();
 
@@ -32,8 +32,9 @@ fn synthetic_4096_key_full_32bit_hash_collision_path_copy_and_gc_promotion() {
             owner.collect_minor(core::slice::from_mut(&mut root), Some(&ov));
         }
 
-        // Insert 4,096 distinct keys under ONE identical 32-bit hash, forcing a 7-level bitmap spine
-        // terminating in a 4,096-entry `HDR_HAMT_NODE` collision node (`is_hamt_collision`).
+        // Insert 4,096 distinct keys under ONE identical 64-bit hash, forcing a 13-level
+        // single-child bitmap spine terminating in a 4,096-entry `HDR_HAMT_NODE` collision
+        // node (`is_hamt_collision`).
         for i in 0..ENTRIES {
             let key = RawWord::small(i as i64);
             let val = RawWord::small((i as i64) + 10_000);
@@ -162,8 +163,9 @@ fn partial_hash_prefix_collisions_across_depths_and_flatmap_promotion_survive_ov
         // Small Young heap (32 words) forces `OverflowScratch` spill during map promotion.
         let mut owner = RegionOwner::with_capacity(32, 256);
 
-        // 1. Multi-depth hash prefix collisions (level 0, level 1, level 4, level 15, and a full
-        //    64-bit collision)
+        // 1. Multi-depth hash prefix collisions sharing 1, 3, and 12 of the 13 five-bit
+        //    routing fields, plus a full 64-bit collision (all 13 fields equal -> inline
+        //    collision node)
         let (mut root, ov1) = owner
             .with_heap_mut(|heap| {
                 let mut h = alloc_empty_hamt_raw(heap);
