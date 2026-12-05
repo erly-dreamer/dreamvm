@@ -70,14 +70,18 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Sans-io: no sockets, no runtime, no threads, no logging. The parser
-//! is a single linear scan over the input bytes.
+//! Sans-io: no sockets, no runtime, no threads, no logging. Parsing is
+//! linear in the input length: a forward scan whose numeric path
+//! re-reads its scanned prefix the way C `strtod` does, so a byte can
+//! be visited more than once.
 //!
 //! The accepted surface matches OTP's `ei_format` scanner: bare and
 //! single-quoted atoms, integers, floats (with C `strtod` exponent
 //! handling), double-quoted strings (charlist shape), tuples, lists,
-//! and `#{...}` maps. The following are rejected or absent, matching
-//! `ei`:
+//! and `#{...}` maps. The input is bytes, not UTF-8 text: atom bytes
+//! decode as latin-1 (matching `ei`'s `ERLANG_LATIN1` path), and the
+//! bytes of a `"..."` string become a charlist of byte-valued
+//! integers. The following are rejected or absent, matching `ei`:
 //!
 //! - **Binaries.** No `<<...>>` literal syntax; a leading `<` is
 //!   rejected with [`ParseErrorKind::UnexpectedByte`].

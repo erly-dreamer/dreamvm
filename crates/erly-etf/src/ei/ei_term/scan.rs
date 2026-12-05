@@ -700,13 +700,15 @@ fn finish_list(mut acc: ListAcc, res: usize) -> Term {
 }
 
 /// Build an atom from raw bytes read as latin-1, matching `ei`'s
-/// `ERLANG_LATIN1` encoding path. The input is already clamped to
-/// `MAXATOMLEN-1` bytes by the caller. `Atom::from_latin1` cannot fail
+/// `ERLANG_LATIN1` encoding path. The caller has bounded the input to
+/// `MAX_ATOM_INPUT_BYTES` (255) bytes: by truncating (bare atoms)
+/// or rejecting (quoted atoms). `Atom::from_latin1` cannot fail
 /// for `<= 255` input bytes.
 fn atom_from_latin1(bytes: &[u8]) -> Term {
-    // from_latin1 rejects > 255 *bytes*; callers clamp first. The
-    // empty-name case (`''` or a zero-length bare run, which `eiformat`
-    // does not actually reach) maps to the empty atom.
+    // from_latin1 rejects > 255 *bytes*; both scan paths bound the span
+    // before calling here. The empty-name case (`''` or a zero-length
+    // bare run, which `eiformat` does not actually reach) maps to the
+    // empty atom.
     Term::Atom(Atom::from_latin1(bytes).expect("atom input clamped to <= 255 latin-1 bytes"))
 }
 
