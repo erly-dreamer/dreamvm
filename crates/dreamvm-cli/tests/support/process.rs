@@ -10,17 +10,29 @@ pub use dreamvm_test::toolchain::{
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Poll `path` every 25 ms for a positive port number until `timeout`.
+/// Poll `path` every 25 ms for a positive port number until `timeout`. On
+/// timeout, print the last observation so an absent file is distinguishable
+/// from an unreadable or not-yet-usable one in the test's own failure output.
 pub fn wait_for_port_file(path: &Path, timeout: Duration) -> Option<u16> {
     let deadline = Instant::now() + timeout;
+    let mut last_observation;
     loop {
-        if let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(port) = text.trim().parse::<u16>()
-            && port > 0
-        {
-            return Some(port);
-        }
+        last_observation = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                if let Ok(port) = text.trim().parse::<u16>()
+                    && port > 0
+                {
+                    return Some(port);
+                }
+                format!("{text:?}")
+            }
+            Err(error) => format!("{error}"),
+        };
         if Instant::now() >= deadline {
+            eprintln!(
+                "wait_for_port_file({}): no usable port within {timeout:?}; last observation: {last_observation}",
+                path.display()
+            );
             return None;
         }
         std::thread::sleep(Duration::from_millis(25));

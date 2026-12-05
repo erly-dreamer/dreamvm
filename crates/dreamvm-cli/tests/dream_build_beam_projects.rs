@@ -28,7 +28,12 @@ fn mise_output(args: &[&str]) -> String {
     let output = std::process::Command::new("mise")
         .args(args)
         .output()
-        .expect("the strict acceptance lane requires mise");
+        .unwrap_or_else(|error| {
+            panic!(
+                "cannot run `mise {}`: {error} (the strict acceptance lane requires mise)",
+                args.join(" ")
+            )
+        });
     assert!(
         output.status.success(),
         "`mise {}` failed:\nstdout:\n{}\nstderr:\n{}",
@@ -66,8 +71,13 @@ fn pinned_rebar3() -> PathBuf {
     let root = PathBuf::from(mise_output(&["where", "elixir"]));
     let versions = std::fs::read_dir(root.join(".mix/elixir"))
         .expect("the pinned Elixir installation must carry rebar3");
-    let candidates = versions
-        .filter_map(Result::ok)
+    // Enumeration failures are collected, not discarded: a candidate count of
+    // zero or one must not hide entries that could not be read.
+    let entries = versions
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read the pinned Elixir installation entries");
+    let candidates = entries
+        .into_iter()
         .map(|entry| entry.path().join("rebar3"))
         .filter(|path| path.is_file())
         .collect::<Vec<_>>();
@@ -153,7 +163,6 @@ fn gleam_locked_shipment_matches_otp() {
     let mut stock = assert_cmd::Command::new(mise_output(&["which", "erl"]));
     let mut dream = assert_cmd::Command::new(dream_bin());
     dream.arg("erl");
-    let mut results = Vec::new();
     for (label, command) in [("OTP", &mut stock), ("DREAM", &mut dream)] {
         command.args(["+S", "2:2", "-noshell"]);
         for application in [
@@ -186,9 +195,7 @@ fn gleam_locked_shipment_matches_otp() {
             output.stdout, b"gleam_shipment_ok\n",
             "{label} probe output"
         );
-        results.push(output.stdout);
     }
-    assert_eq!(results[0], results[1]);
     std::fs::remove_dir_all(workspace).expect("remove Gleam shipment");
 }
 

@@ -194,10 +194,12 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     );
 
     // `peer` re-executes this generated binary with `-user peer` and no clap
-    // subcommand. Its child must receive the same bundle handle too.
+    // subcommand. Its child must receive the same bundle handle too, and the
+    // peer must retire cleanly: `peer:stop/1` answers `ok` on success.
     let peer_eval = "case peer:start(#{connection => standard_io, wait_boot => 15000}) of \
          {ok, Peer, _Node} -> Result = peer:call(Peer, bundle_probe, ping, []), \
-         io:format(\"PEER_BUNDLE=~p~n\", [Result]), peer:stop(Peer), halt(0); \
+         ok = peer:stop(Peer), \
+         io:format(\"PEER_BUNDLE=~p~n\", [Result]), halt(0); \
          Other -> io:format(\"PEER_FAIL=~p~n\", [Other]), halt(1) end.";
     let mut peer_runtime = assert_cmd::Command::new(&binary);
     peer_runtime

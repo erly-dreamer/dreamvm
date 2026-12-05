@@ -1,6 +1,6 @@
 //! End-to-end CLI tests for DREAM's private boot and expression caches:
-//! 1. Private per-user boot cache under `XDG_CACHE_HOME` (hit, miss, corrupt recovery, opt-out, parity; the `0o700` permission check runs on Unix only).
-//! 2. Content-addressed `-eval` / `-e` expression cache (hit, miss, opt-out, `defmodule`/syntax/warning parity).
+//! 1. Private per-user boot cache under `XDG_CACHE_HOME` (cold creation, rerun isolation, corrupt recovery, opt-out, parity; the `0o700` permission check runs on Unix only).
+//! 2. Content-addressed `-eval` / `-e` expression cache (publication on the second sight, corruption recovery, opt-out, `defmodule`/syntax/warning parity).
 //! 3. CLI `--slice-reductions` flag validation and runtime behavior.
 
 #![forbid(unsafe_code)]
@@ -227,8 +227,13 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
     );
     assert!(find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam").is_empty());
 
-    // 2. Enabling eval cache uses fast direct eval on 1st see, compiles `.beam` on 2nd see, and hits `.beam` on 3rd see.
-    for _ in 0..3 {
+    // 2. The first sight publishes no entry, the second sight publishes the
+    // compiled `.beam`, and a third sight leaves it in place. Each transition
+    // is observed separately, so the final artifact cannot be mistaken for an
+    // earlier phase's output. (The observations are publication artifacts; a
+    // third sight that recompiles deterministically is indistinguishable here.)
+    let eval_cache_dir = cache_home.path().join("dreamvm/eval-cache");
+    let cached_run = || {
         let out_cached = Command::new(DREAMVM_BIN)
             .args(["elixir", "-e", r#"IO.puts("cached_eval_ok")"#])
             .env("XDG_CACHE_HOME", cache_home.path())
@@ -241,12 +246,35 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
             String::from_utf8_lossy(&out_cached.stdout).trim(),
             "cached_eval_ok"
         );
-    }
-    let beams = find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam");
-    assert_eq!(beams.len(), 1);
+    };
+
+    // 1st sight: only the seen marker exists, no `.beam`.
+    cached_run();
+    assert!(
+        find_files_with_ext(&eval_cache_dir, "beam").is_empty(),
+        "the first sight must not publish a cache entry"
+    );
+
+    // 2nd sight: publishes the compiled `.beam`.
+    cached_run();
+    let beams = find_files_with_ext(&eval_cache_dir, "beam");
+    assert_eq!(beams.len(), 1, "the second sight publishes the entry");
+    let compiled = fs::read(&beams[0]).expect("read compiled entry");
+
+    // 3rd sight: the published entry survives the next run unchanged.
+    cached_run();
+    let beams = find_files_with_ext(&eval_cache_dir, "beam");
+    assert_eq!(beams.len(), 1, "the third sight must not add entries");
+    assert_eq!(
+        fs::read(&beams[0]).expect("read third-sight entry"),
+        compiled,
+        "the published module must stay in place"
+    );
 
     // A framed entry the VM refuses to load is compiled again and republished
     // in place, and the run still prints the expression's output.
+    let beams = find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam");
+    assert!(!beams.is_empty(), "the compiled entry from above");
     let mut refused = b"FOR1".to_vec();
     refused.resize(64, 0xff);
     fs::write(&beams[0], &refused).expect("replace cached module");
@@ -349,30 +377,66 @@ fn cli_slice_reductions_flag_validation_and_execution() {
 }
 
 #[test]
-fn noshell_stdin_works_across_cold_miss_and_warm_boot_cache_hit() {
+fn noshell_stdin_works_across_cold_and_cached_runs() {
     let cache_home = tempfile::tempdir().expect("temp cache");
     let payload = b"hello from stdin\n";
 
-    // Elixir: Run 1 (cache miss) + Run 2 (warm boot-cache + eval-cache hit)
-    for run in 1..=2 {
-        let out = run_with_stdin(
-            &["elixir", "-e", "IO.write(IO.read(:stdio, :all))"],
-            cache_home.path(),
-            payload,
-        );
-        assert!(
-            out.status.success(),
-            "elixir stdin run {run} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "hello from stdin\n",
-            "elixir stdin mismatch on run {run}"
-        );
-    }
+    // Elixir: Run 1 (cold: the caches start empty; the run publishes the boot
+    // snapshot and keeps the first eval sight unpublished) + Run 2 (a rerun
+    // over that published state, which adds nothing new).
+    let out = run_with_stdin(
+        &["elixir", "-e", "IO.write(IO.read(:stdio, :all))"],
+        cache_home.path(),
+        payload,
+    );
+    assert!(
+        out.status.success(),
+        "elixir stdin cold run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hello from stdin\n",
+        "elixir stdin mismatch on the cold run"
+    );
+    let snaps = find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap");
+    assert_eq!(
+        snaps.len(),
+        1,
+        "the cold run must create the boot snapshot: {snaps:?}"
+    );
+    assert!(
+        find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam").is_empty(),
+        "a first sight must not publish an eval cache entry"
+    );
 
-    // Erl: Run 1 (cache miss) + Run 2 (warm boot-cache hit)
+    let warm = run_with_stdin(
+        &["elixir", "-e", "IO.write(IO.read(:stdio, :all))"],
+        cache_home.path(),
+        payload,
+    );
+    assert!(
+        warm.status.success(),
+        "elixir stdin warm run failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&warm.stdout),
+        "hello from stdin\n",
+        "elixir stdin mismatch on the warm run"
+    );
+    let beams = find_files_with_ext(&cache_home.path().join("dreamvm/eval-cache"), "beam");
+    assert_eq!(
+        beams.len(),
+        1,
+        "the second sight must have published its cached module: {beams:?}"
+    );
+
+    // Erl: Run 1 publishes the boot snapshot for the Erl payload; Run 2
+    // reruns over it. The runs observe stdin plumbing and publication only,
+    // not the hit mechanism.
+    let snapshots_after_elixir =
+        find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap").len();
     for run in 1..=2 {
         let out = run_with_stdin(
             &[
@@ -393,6 +457,12 @@ fn noshell_stdin_works_across_cold_miss_and_warm_boot_cache_hit() {
             String::from_utf8_lossy(&out.stdout),
             "hello from stdin\n",
             "erl stdin mismatch on run {run}"
+        );
+        // Run 1 adds the Erl snapshot beside the Elixir one; Run 2 adds none.
+        let snaps = find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap");
+        assert!(
+            snaps.len() == snapshots_after_elixir + 1,
+            "erl stdin run {run} must leave the Elixir snapshot plus exactly one Erl snapshot in place: {snaps:?}"
         );
     }
 }

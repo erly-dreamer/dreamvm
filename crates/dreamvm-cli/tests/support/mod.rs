@@ -91,15 +91,41 @@ impl AsRef<std::ffi::OsStr> for TempFile {
 }
 
 /// Asserts that an assembled executable started with `XDG_CACHE_HOME=cache`
-/// wrote its embedded OTP's `inet_gethost` port program to one digest-named
-/// directory under `cache/dreamvm/erts-bin`, and nothing to `home/.cache`.
+/// published a readable, executable `inet_gethost` port program in one
+/// directory under `cache/dreamvm/erts-bin` named for the SHA-256 of the
+/// bytes it holds, and nothing to `home/.cache`. Byte identity with the
+/// embedded OTP archive's helper is not checked here.
 pub fn assert_cached_bindir(home: &Path, cache: &Path) {
     let bindirs: Vec<_> = std::fs::read_dir(cache.join("dreamvm/erts-bin"))
         .expect("the embedded inet_gethost bindir is under XDG_CACHE_HOME")
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(bindirs.len(), 1, "one digest-named bindir: {bindirs:?}");
-    assert!(bindirs[0].join("inet_gethost").is_file());
+    let program = bindirs[0].join("inet_gethost");
+    let bytes = std::fs::read(&program).expect("read the cached inet_gethost program");
+    use sha2::Digest as _;
+    let expected_name: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        bindirs[0].file_name().and_then(|name| name.to_str()),
+        Some(expected_name.as_str()),
+        "the cache directory is named for the program bytes it holds"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&program)
+            .expect("stat the cached program")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o755,
+            "the cached port program must stay executable"
+        );
+    }
     assert!(
         !home.join(".cache").exists(),
         "XDG_CACHE_HOME replaces $HOME/.cache"
