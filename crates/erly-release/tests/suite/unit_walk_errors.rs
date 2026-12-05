@@ -267,11 +267,13 @@ fn test_tar_error_carries_typed_source() {
 /// clear, actionable `GzipNotDecompressed` error instead of letting the
 /// gzip bytes fall through to the tar walker and surface as a cryptic
 /// `Tar` parse failure.
+/// The `Gzip` detection in `from_tarball_bytes` examines only the magic
+/// prefix: these bytes carry the gzip header fields (magic + deflate
+/// method + flags/mtime/xfl/os) but are not a complete stream, which is
+/// fine because detection fires before any decompression or tar walking
+/// is attempted.
 #[test]
 fn test_gzip_input_to_from_tarball_bytes_is_clear_error() {
-    // A real gzip stream: magic + deflate method + flags/mtime/xfl/os.
-    // Body need not be a valid tar -- detection fires on the magic alone,
-    // before any decompression or tar walking is attempted.
     let gzipped = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x01\x02\x03\x04";
     let err = from_tarball_bytes(gzipped).unwrap_err();
     assert!(
@@ -471,9 +473,9 @@ fn test_auxiliary_releases_subdirectories_remain_extras() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_duplicate_rel_file_different_role() {
+fn test_duplicate_boot_files_report_boot_role() {
     let rel = minimal_rel_source();
-    // script_bytes: two .boot files
+    // Two .boot entries collide in the boot slot.
     let tar = build_tar(&[
         ("releases/1.0/myapp.rel", &rel),
         ("releases/1.0/first.boot", b"boot1"),
@@ -593,7 +595,8 @@ fn test_duplicate_extra_paths_are_rejected() {
 }
 
 /// Same check for the `beam` role -- the module name that was seen first
-/// (from `beams.insert`) must appear alongside the duplicate.
+/// (from `beams.insert`) must appear alongside the duplicate. Both entries
+/// normalize to the same path, so the pair reports that path twice.
 #[test]
 fn test_duplicate_beam_paths_carries_both() {
     let rel = minimal_rel_source();
@@ -609,9 +612,12 @@ fn test_duplicate_beam_paths_carries_both() {
     } = &err
     {
         assert_eq!(
-            paths.len(),
-            2,
-            "DuplicatePath(beam) must carry exactly two paths; got {paths:?}"
+            paths,
+            &[
+                "lib/myapp-1.0/ebin/foo.beam".to_string(),
+                "lib/myapp-1.0/ebin/foo.beam".to_string()
+            ],
+            "both colliding entries carry the same normalized path; got {paths:?}"
         );
     } else {
         panic!("expected DuplicatePath(beam), got {err}");
@@ -682,26 +688,47 @@ fn test_oversized_header_rejected_during_walk() {
 #[test]
 fn test_minimal_valid_tarball_parses_ok() {
     let rel = minimal_rel_source();
-    let beam = b"FOR1\x00\x00\x00\x08BEAM";
-    let app = b"{application, kernel, [{vsn, \"9.0\"}, {modules, [kernel]}]}.\n";
+    let kernel_beam = b"FOR1\x00\x00\x00\x08BEAM";
+    let stdlib_beam = b"FOR1\x00\x00\x00\x10BEAM";
+    let kernel_app = b"{application, kernel, [{vsn, \"9.0\"}, {modules, [kernel]}]}.\n";
+    let stdlib_app = b"{application, stdlib, [{vsn, \"5.0\"}, {modules, [stdlib]}]}.\n";
 
     let tar = build_tar(&[
-        ("lib/kernel-9.0/ebin/kernel.beam", beam),
-        ("lib/kernel-9.0/ebin/kernel.app", app),
-        ("lib/stdlib-5.0/ebin/stdlib.beam", beam),
-        (
-            "lib/stdlib-5.0/ebin/stdlib.app",
-            b"{application, stdlib, [{vsn, \"5.0\"}, {modules, [stdlib]}]}.\n",
-        ),
+        ("lib/kernel-9.0/ebin/kernel.beam", kernel_beam),
+        ("lib/kernel-9.0/ebin/kernel.app", kernel_app),
+        ("lib/stdlib-5.0/ebin/stdlib.beam", stdlib_beam),
+        ("lib/stdlib-5.0/ebin/stdlib.app", stdlib_app),
         ("releases/1.0/myapp.rel", &rel),
     ]);
 
     let release = from_tarball_bytes(&tar).expect("should parse ok");
     assert_eq!(release.name, "myapp");
     assert_eq!(release.vsn, "1.0");
-    assert!(
-        release
-            .applications
-            .contains_key(&erly_symbols::Atom::from_utf8(b"kernel").unwrap())
+
+    // Both supplied application directories are retained with their
+    // descriptor versions, their own descriptor file bytes, and their own
+    // (distinct) module bytes: swapped slices or a missing stdlib
+    // descriptor must fail here.
+    let kernel_atom = erly_symbols::Atom::from_utf8(b"kernel").unwrap();
+    let stdlib_atom = erly_symbols::Atom::from_utf8(b"stdlib").unwrap();
+    let kernel = release
+        .applications
+        .get(&kernel_atom)
+        .expect("kernel directory retained");
+    let stdlib = release
+        .applications
+        .get(&stdlib_atom)
+        .expect("stdlib directory retained");
+    assert_eq!(kernel.vsn, "9.0");
+    assert_eq!(stdlib.vsn, "5.0");
+    assert_eq!(kernel.app_file_bytes, Some(kernel_app.as_slice()));
+    assert_eq!(stdlib.app_file_bytes, Some(stdlib_app.as_slice()));
+    assert_eq!(
+        kernel.beams.get(&kernel_atom),
+        Some(&kernel_beam.as_slice())
+    );
+    assert_eq!(
+        stdlib.beams.get(&stdlib_atom),
+        Some(&stdlib_beam.as_slice())
     );
 }

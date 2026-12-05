@@ -15,6 +15,11 @@ fn atom_t(s: &str) -> Term {
     Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
+/// Build a charlist term from `s` by mapping each UTF-8 **byte** to a
+/// `SmallInteger`. The result is an Erlang string only for ASCII inputs:
+/// a non-ASCII char would become several byte elements instead of one
+/// codepoint. Every caller passes ASCII; the explicit codepoint controls
+/// below build multi-codepoint lists directly.
 fn string_t(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
@@ -252,11 +257,16 @@ fn test_missing_kernel_is_error() {
     );
 
     let err = from_rel_term(&term).unwrap_err();
-    let err_str = err.to_string();
-    assert!(
-        err_str.contains("kernel"),
-        "error should mention kernel: {err_str}"
-    );
+    match err {
+        ReleaseError::RelMissingCoreApp { app } => {
+            assert_eq!(
+                app.as_str(),
+                "kernel",
+                "typed variant must name the missing core app, got {app}"
+            );
+        }
+        other => panic!("expected RelMissingCoreApp, got {other:?}"),
+    }
 }
 
 #[test]
@@ -272,11 +282,16 @@ fn test_missing_stdlib_is_error() {
     );
 
     let err = from_rel_term(&term).unwrap_err();
-    let err_str = err.to_string();
-    assert!(
-        err_str.contains("stdlib"),
-        "error should mention stdlib: {err_str}"
-    );
+    match err {
+        ReleaseError::RelMissingCoreApp { app } => {
+            assert_eq!(
+                app.as_str(),
+                "stdlib",
+                "typed variant must name the missing core app, got {app}"
+            );
+        }
+        other => panic!("expected RelMissingCoreApp, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -357,12 +372,14 @@ fn test_application_source_order_preserved() {
 // Tests: Binary-encoded strings accepted as release strings
 // ---------------------------------------------------------------------------
 
-/// OTP ETF encodes short ASCII strings as charlists (STRING_EXT -> Term::List),
-/// but the public `from_rel_term` API accepts any `erly_etf::Term`.  A caller
-/// who constructs or transforms terms (e.g. re-encoding via a different encoder)
-/// may supply `Term::Binary` for name / version fields.  Silently returning `None`
-/// would surface as `RelMalformed` rather than a successful parse -- wrong behaviour
-/// for a valid wire shape.
+/// Host API extension: OTP's systools validates `.rel` fields as charlists
+/// (`systools_make.erl` `string_p/1`), so binaries never occur in terms
+/// OTP-produced `.rel` files carry. The public `from_rel_term` API accepts
+/// any `erly_etf::Term`, though, and a caller who constructs or transforms
+/// terms (e.g. re-encoding via a different encoder) may supply
+/// `Term::Binary` for name / version fields; this parser accepts them as a
+/// host-side normalization. The source path rejects binaries exactly as
+/// systools does (see `rel_source_bytes.rs`).
 #[test]
 fn test_binary_encoded_strings_accepted() {
     // Build a .rel term where name, vsn, and erts_vsn are Term::Binary

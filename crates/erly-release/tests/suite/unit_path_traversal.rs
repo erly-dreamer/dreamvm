@@ -12,26 +12,33 @@
 //!
 //! The Rust `tar` crate's builder sanitises paths, refusing to add entries
 //! with `..` components or absolute paths. To test our rejection logic we
-//! bypass the builder and craft raw ustar tar bytes by hand. The format is
-//! straightforward: a 512-byte header block per entry (path in the first
-//! 100 bytes, metadata, checksum) followed by 512-byte-aligned data blocks.
+//! bypass the builder and craft raw GNU-format tar bytes by hand. The
+//! format is straightforward: a 512-byte header block per entry (path in
+//! the first 100 bytes, metadata, checksum) followed by 512-byte-aligned
+//! data blocks.
 
 use erly_release::{ReleaseError, from_tarball_bytes};
 
 // ---------------------------------------------------------------------------
-// Raw ustar tar builder
+// Raw GNU-format tar builder
 // ---------------------------------------------------------------------------
 
-/// Build a minimal ustar tar containing a single entry with the given path.
-/// The data is a single zero byte so the data block is 512 bytes.
+/// Build a minimal GNU-format tar containing a single entry with the given
+/// path. The data is a single zero byte so the data block is 512 bytes.
+///
+/// Panics on paths longer than the 99-byte name field (the remaining byte
+/// stays NUL); every caller is well inside that limit.
 fn build_raw_tar_with_path(path: &str) -> Vec<u8> {
-    // ustar header is 512 bytes.
+    // GNU header is 512 bytes.
     let mut header = [0u8; 512];
 
     // Path: first 100 bytes (name field).
     let path_bytes = path.as_bytes();
-    let copy_len = path_bytes.len().min(99);
-    header[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
+    assert!(
+        path_bytes.len() <= 99,
+        "helper only supports paths that fit the 99-byte name field: {path}"
+    );
+    header[..path_bytes.len()].copy_from_slice(path_bytes);
 
     // Mode (octal, 8 bytes at offset 100).
     header[100..108].copy_from_slice(b"0000644\0");
@@ -54,7 +61,8 @@ fn build_raw_tar_with_path(path: &str) -> Vec<u8> {
     // Type flag: '0' = regular file (at 156).
     header[156] = b'0';
 
-    // Magic: "ustar" at 257.
+    // GNU magic: "ustar " at 257 plus the space version byte at 263, the
+    // combination the tar crate classifies as GNU, not POSIX ustar.
     header[257..263].copy_from_slice(b"ustar ");
     header[263] = b' ';
 
@@ -153,12 +161,15 @@ fn test_absolute_path_lib() {
 #[test]
 fn test_legitimate_path_no_traversal() {
     // A clean lib/ path passes the traversal check. Because the tarball has
-    // no .rel file the walker continues past the entry and ultimately returns
-    // RelFileMissing -- proving the entry was accepted, not rejected.
+    // no .rel file the walker returns RelFileMissing, proving the entry
+    // was not rejected at the traversal boundary. (Retention and
+    // classification of a clean entry are covered by the real-fixture and
+    // minimal-valid-tarball tests.)
     let tar = build_raw_tar_with_path("lib/myapp-1.0/ebin/myapp.beam");
     let err = from_tarball_bytes(&tar).unwrap_err();
     assert!(
         matches!(err, ReleaseError::RelFileMissing),
-        "clean path should fail with RelFileMissing (walker accepted the entry), got {err}"
+        "clean path should fail with RelFileMissing (not rejected at the \
+         traversal boundary), got {err}"
     );
 }

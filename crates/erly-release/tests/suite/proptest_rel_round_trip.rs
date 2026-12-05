@@ -21,6 +21,9 @@ fn atom_t(s: &str) -> Term {
     Term::Atom(Atom::from_utf8(s.as_bytes()).unwrap())
 }
 
+/// Byte-oriented charlist builder: maps each UTF-8 byte of `s` to a
+/// `SmallInteger`, so it produces an Erlang string only for ASCII inputs.
+/// The generated release fields are ASCII.
 fn string_t(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
