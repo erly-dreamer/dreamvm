@@ -1,5 +1,5 @@
 //! Differential pin for runtime module re-loading (meck-style code swap) on
-//! DREAM vs the pinned OTP + Elixir 1.20.2.
+//! DREAM vs the pinned OTP and Elixir.
 //!
 //! ## The bug this guards
 //!
@@ -72,10 +72,9 @@ defmodule Np do
   def v, do: :a
 end
 [{Np, _}] = Code.compile_string("defmodule Np do\n def v, do: :b\nend")
-# Now Np has current(:b) + old(:a). A finish_loading WITHOUT a purge is rejected.
-[{Np, bin_c}] = Code.compile_string("defmodule NpTmp do\n def v, do: :c\nend") |> then(fn _ ->
-  Code.compile_string("defmodule Np do\n def v, do: :c\nend")
-end)
+# Compiling :c loads it too, leaving current(:c) + old(:b). A finish_loading of
+# the same bytes WITHOUT a purge is rejected.
+[{Np, bin_c}] = Code.compile_string("defmodule Np do\n def v, do: :c\nend")
 prep = :erlang.prepare_loading(Np, bin_c)
 B.p("finish.not_purged", :erlang.finish_loading([prep]))
 
@@ -144,8 +143,10 @@ fn code_reload_matches_otp() {
     // does not touch, so a flat constant is the honest description. The DREAM leg
     // runs the same battery on DREAM's interpreter and does pay the debug
     // penalty, so it takes `scaled`, sized from the debug measurement rather than
-    // from a release one. That lands at 130s in a debug build and 31s in a
-    // release one.
+    // from a release one. At the default scale the DREAM leg gets 110s in a
+    // debug build and 11s in a release one, so the two legs sum to 130s and 31s.
+    // A larger `DREAMVM_TIMEOUT_SCALE` grows the DREAM leg and can push the sum
+    // past the cap.
     let reference_timeout = Duration::from_secs(20);
     let dream_timeout = support::scaled(Duration::from_secs(11));
 
@@ -188,29 +189,31 @@ fn code_reload_matches_otp() {
         actual.stderr
     );
 
-    // The exact OTP contract (also asserted directly so a reference drift is
-    // caught, not just a DREAM-vs-reference equality).
-    assert!(
-        reference.stdout.contains("reload.v0 => 0")
-            && reference.stdout.contains("reload.v1 => 1")
-            && reference.stdout.contains("reload.v2 => 2")
-            && reference.stdout.contains("reload.v3 => 3"),
-        "unexpected OTP reload sequence:\n{}",
-        reference.stdout
-    );
-    assert!(
-        reference
-            .stdout
-            .contains("finish.not_purged => {:not_purged, [Np]}"),
-        "unexpected OTP finish_loading shape:\n{}",
-        reference.stdout
-    );
-    assert!(
-        reference.stdout.contains("prepare_loading.is_ref => true")
-            && reference
-                .stdout
-                .contains("load_module.ret => {:module, Lm}"),
-        "unexpected OTP prepared-code contract (erlang.erl:394 / :7513):\n{}",
+    // The exact OTP contract, row by row, so a reference drift is caught and
+    // not just a DREAM-vs-reference equality. The prepared-code rows follow
+    // `erlang.erl`'s `prepared_code()` type and `load_module/2` guard.
+    let expected = [
+        "reload.v0 => 0",
+        "reload.v1 => 1",
+        "reload.v2 => 2",
+        "reload.v3 => 3",
+        "finish.not_purged => {:not_purged, [Np]}",
+        "purger.has_old => true",
+        "purger.tuple => {true, false}",
+        "purger.after => false",
+        "visibility.current => {true, true, false}",
+        "visibility.old_only => {false, true, true}",
+        "visibility.purged => {false, false, false}",
+        "code_purge.bool => false",
+        "prepare_loading.is_ref => true",
+        "load_module.ret => {:module, Lm}",
+        "load_module.v => 1",
+    ]
+    .join("\n");
+    assert_eq!(
+        support::verdicts(&reference.stdout, " => "),
+        expected,
+        "unexpected OTP code-reload contract:\n{}",
         reference.stdout
     );
 

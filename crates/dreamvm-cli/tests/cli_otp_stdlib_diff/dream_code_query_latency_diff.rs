@@ -33,14 +33,13 @@
 //!
 //! ## What this test asserts, and what it deliberately does not
 //!
-//! It bounds the WALL TIME of a fixed number of queries, which is a hang
-//! detector in the shape of the corpus tier's `budget_secs` rather than a
-//! performance assertion: the bound sits orders of magnitude above what either
-//! engine needs and orders of magnitude below what the defect produced. A
-//! regression to poll latency fails it by a factor of hundreds; ordinary
-//! throughput drift cannot. It is not a speed comparison against OTP and must
-//! not be tightened into one -- see `CONTRIBUTING.md` on
-//! wall-clock evidence.
+//! It bounds the average cost of a fixed number of queries, plus the wall time
+//! of the whole probe process as a hang detector. The per-query ceiling sits
+//! two orders of magnitude above what either engine needs and a factor of
+//! twenty below what the defect produced, so a regression to poll latency
+//! fails it while ordinary throughput drift cannot. It is not a speed
+//! comparison against OTP and must not be tightened into one; see
+//! `CONTRIBUTING.md` on wall-clock evidence.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -55,22 +54,20 @@ use std::time::Duration;
 ///
 /// Large enough that poll latency is unmistakable (2,000 round trips at the
 /// old 10 ms is 20 s, and `ensure_loaded` doubles that), small enough that a
-/// healthy engine finishes in well under a second.
+/// healthy engine finishes in well under a second. The probe receives it as
+/// its argument.
 const QUERIES: usize = 2_000;
 
-/// Wall bound for the whole probe process, including VM boot.
-///
-/// Boot dominates it: the probe's own work is milliseconds on a healthy
-/// engine. The defect needed 40+ s for the query loop alone, so this separates
-/// the two cleanly without being sensitive to host load.
-/// Wall bound for the pinned OTP leg. Flat: DREAM's build profile does not
+/// Wall bound for the pinned OTP leg, including VM boot. Flat: DREAM's build profile does not
 /// touch it. Measured about 0.2 s in a debug build on an idle host.
 const ORACLE_WALL: Duration = Duration::from_secs(10);
 
-/// Base wall bound for the DREAM leg, scaled by [`support::scaled`]. Measured
-/// about 2.7 s in a debug build on an idle host; the scaled bound keeps the previous
-/// 90 s debug-build budget, and the two legs together stay under nextest's
-/// 180 s default cap, so a hang reports as a failure naming the leg.
+/// Base wall bound for the DREAM leg, including VM boot, scaled by
+/// [`support::scaled`]. Measured about 2.7 s in a debug build on an idle host.
+/// At the default scale (`DREAMVM_TIMEOUT_SCALE` unset) the bound is 90 s in a
+/// debug build, and the two legs together stay under nextest's 180 s default
+/// cap, so a hang reports as a failure naming the leg. A larger custom scale
+/// can push the DREAM leg past that cap.
 const DREAM_WALL_BASE: Duration = Duration::from_secs(9);
 
 /// Print the elapsed microseconds for each query kind.
@@ -80,31 +77,33 @@ const DREAM_WALL_BASE: Duration = Duration::from_secs(9);
 /// than as two similar small numbers. Both target an ALREADY LOADED module:
 /// the point is the round trip, not the loading.
 const PROBE_SRC: &str = r#"-module(dream_codeq_probe).
--export([main/0]).
+-export([main/1]).
 
-main() ->
+main(N) ->
     {module, lists} = code:ensure_loaded(lists),
-    N = 2000,
     {WhichUs, Whichs} = timer:tc(fun () -> [code:which(lists) || _ <- lists:seq(1, N)] end),
     {EnsureUs, Ensures} = timer:tc(fun () -> [code:ensure_loaded(lists) || _ <- lists:seq(1, N)] end),
     [Path] = lists:usort(Whichs),
     true = is_list(Path) andalso filename:basename(Path) =:= "lists.beam",
     [{module, lists}] = lists:usort(Ensures),
     io:format("which_us -> ~p~n", [WhichUs]),
-    io:format("ensure_us-> ~p~n", [EnsureUs]),
+    io:format("ensure_us -> ~p~n", [EnsureUs]),
     io:format("done~n"),
     halt(0).
 "#;
 
-/// The microsecond total the probe printed for one line prefix.
-fn micros(text: &str, prefix: &str) -> u64 {
-    text.lines()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix(prefix))
-        .and_then(|rest| rest.split("->").nth(1))
-        .map(str::trim)
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or_else(|| panic!("the probe must print a `{prefix}` line:\n{text}"))
+/// The microsecond total the probe printed on its single `<label> -> <N>` line.
+fn micros(text: &str, label: &str) -> u64 {
+    let values: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(label)?.strip_prefix(" -> "))
+        .collect();
+    match values.as_slice() {
+        [value] => value.parse::<u64>().unwrap_or_else(|error| {
+            panic!("`{label}` must carry a microsecond count ({error}):\n{text}")
+        }),
+        _ => panic!("the probe must print exactly one `{label} -> <N>` line:\n{text}"),
+    }
 }
 
 fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
@@ -115,7 +114,8 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
     command
         .args(["-noshell", "-pa"])
         .arg(dir)
-        .args(["-eval", "dream_codeq_probe:main()."])
+        .arg("-eval")
+        .arg(format!("dream_codeq_probe:main({QUERIES})."))
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
@@ -125,8 +125,8 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
 /// The per-query ceiling, in microseconds.
 ///
 /// Two orders of magnitude above what either engine measures (OTP ~5 us,
-/// DREAM ~5 us after the fix) and two orders below the 10,000 us the defect
-/// produced. Nothing between those is a state either engine has ever been in,
+/// DREAM ~5 us after the fix) and a factor of twenty below the 10,000 us the
+/// defect produced. Nothing between those is a state either engine has ever been in,
 /// which is what makes a wall-clock assertion legitimate here.
 const CEILING_US_PER_QUERY: u64 = 500;
 
@@ -157,11 +157,11 @@ fn dream_code_queries_answer_at_event_latency() {
         "the OTP oracle must print its completion record:\n{}",
         oracle.combined()
     );
-    for prefix in ["which_us", "ensure_us"] {
-        let per_query = micros(&oracle.combined(), prefix) / QUERIES as u64;
+    for label in ["which_us", "ensure_us"] {
+        let per_query = micros(&oracle.stdout, label) / QUERIES as u64;
         assert!(
             per_query <= CEILING_US_PER_QUERY,
-            "the oracle itself exceeded the ceiling for {prefix} ({per_query} us/query); the \
+            "the oracle itself exceeded the ceiling for {label} ({per_query} us/query); the \
              probe is measuring the host, not the VM"
         );
     }
@@ -173,8 +173,8 @@ fn dream_code_queries_answer_at_event_latency() {
     );
     assert!(
         !dream.timed_out && dream.status.success(),
-        "DREAM must answer {QUERIES} code queries within its wall bound; a return to poll latency \
-         shows up here first (took {:?}):\n{}",
+        "DREAM must answer {QUERIES} code queries within its wall bound (took {:?}); a return \
+         to poll latency fails either this bound or the per-query ceiling below:\n{}",
         dream.elapsed,
         dream.combined()
     );
@@ -184,11 +184,11 @@ fn dream_code_queries_answer_at_event_latency() {
         "DREAM must print its completion record:\n{}",
         dream.combined()
     );
-    for prefix in ["which_us", "ensure_us"] {
-        let per_query = micros(&dream.combined(), prefix) / QUERIES as u64;
+    for label in ["which_us", "ensure_us"] {
+        let per_query = micros(&dream.stdout, label) / QUERIES as u64;
         assert!(
             per_query <= CEILING_US_PER_QUERY,
-            "`{prefix}` cost {per_query} us/query on DREAM, over the {CEILING_US_PER_QUERY} us \
+            "`{label}` cost {per_query} us/query on DREAM, over the {CEILING_US_PER_QUERY} us \
              ceiling. A code-server round trip is an EVENT: the blocking worker pokes the \
              scheduler's notify when it replies. This many microseconds means something is \
              waiting out a poll interval instead -- check that the boot driver's idle loop still \

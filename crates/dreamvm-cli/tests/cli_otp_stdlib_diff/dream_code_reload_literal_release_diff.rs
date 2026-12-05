@@ -23,6 +23,10 @@ old_heap(Pid) ->
     {garbage_collection_info, Info} = process_info(Pid, garbage_collection_info),
     proplists:get_value(old_heap_size, Info).
 
+%% A positive old-heap size is a proxy for the purge's literal copy, not a
+%% receipt for it: the holder's old heap is empty before the purge and the
+%% holder is blocked in `receive`, so the copy is the expected cause of growth.
+%% The holder's own `heap_copied` check below observes what was copied.
 await_copy(Pid, Deadline) ->
     case old_heap(Pid) > 0 of
         true -> true;

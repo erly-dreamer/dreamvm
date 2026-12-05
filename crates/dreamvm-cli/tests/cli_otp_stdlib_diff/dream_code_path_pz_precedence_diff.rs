@@ -130,9 +130,9 @@ fn pz_dir_does_not_shadow_kernel_global() {
         "`dreamvm erl -pz <global-stub>` diverged from OTP {PINNED_OTP_VERSION}: a `-pz` dir must \
          not shadow the kernel `global` module.\nDREAM:\n{dream}\n--- OTP:\n{otp}"
     );
-    assert!(
-        otp.contains("names=[]") && otp.contains("which_from_pz=false"),
-        "oracle sanity failed (unexpected OTP output):\n{otp}"
+    assert_eq!(
+        otp, "names=[]\nwhich_from_pz=false\n",
+        "oracle sanity failed (unexpected OTP output)"
     );
 }
 

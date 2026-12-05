@@ -23,6 +23,22 @@ const PROBE_SRC: &str = r#"-module(dream_code_delete_probe).
 
 line(Label, Value) -> io:format("~s -> ~0p~n", [Label, Value]).
 
+%% `code:is_loaded/1` returns `{file, Loaded}` for loaded code, where
+%% `Loaded` is the absolute path of the module's `.beam` file. The directory
+%% differs between runs, so a matching path becomes `{file, path}`.
+loaded(M) ->
+    Beam = atom_to_list(M) ++ ".beam",
+    case code:is_loaded(M) of
+        {file, Path} when is_list(Path) ->
+            case filename:pathtype(Path) =:= absolute
+                andalso filename:basename(Path) =:= Beam of
+                true -> {file, path};
+                false -> {unexpected, {file, Path}}
+            end;
+        false -> false;
+        Other -> {unexpected, Other}
+    end.
+
 invalid(Value) ->
     try code:delete(Value) of
         Result -> {returned, Result}
@@ -42,18 +58,18 @@ main() ->
     M = dream_code_delete_target,
     line("first", code:load_file(M)),
     line("call", M:ping()),
-    line("loaded_before", code:is_loaded(M) =/= false),
+    line("loaded_before", loaded(M)),
     line("delete", code:delete(M)),
-    line("loaded_after", code:is_loaded(M)),
+    line("loaded_after", loaded(M)),
     line("repeat", code:delete(M)),
     line("purge", code:purge(M)),
     line("reload", code:load_file(M)),
-    line("loaded_reloaded", code:is_loaded(M) =/= false),
+    line("loaded_reloaded", loaded(M)),
     %% Loading again keeps the previous generation as old code beside a live
     %% current one, so delete must refuse until that old code is purged.
     line("replace", code:load_file(M)),
     line("delete_with_old", code:delete(M)),
-    line("loaded_with_old", code:is_loaded(M) =/= false),
+    line("loaded_with_old", loaded(M)),
     line("absent", code:delete(dream_code_delete_absent)),
     line("binary_invalid", invalid(<<"dream_code_delete_target">>)),
     line("list_invalid", invalid([M])),
@@ -75,6 +91,7 @@ fn command(binary: PathBuf, dream: bool, otp_root: &Path, code_dir: &Path) -> Co
     command
 }
 
+/// The probe's stdout; its stderr appears only in the failure message.
 fn run(mut command: Command) -> String {
     let output = command.output().expect("run code:delete probe");
     assert!(
@@ -83,11 +100,7 @@ fn run(mut command: Command) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    )
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 #[test]
@@ -112,28 +125,28 @@ fn selected_code_delete_matches_pinned_otp() {
         &code_dir,
     ));
     let oracle_verdicts = support::verdicts(&oracle, " -> ");
-    for expected in [
+    let expected = [
         "first -> {module,dream_code_delete_target}",
         "call -> pong",
-        "loaded_before -> true",
+        "loaded_before -> {file,path}",
         "delete -> true",
         "loaded_after -> false",
         "repeat -> false",
         "purge -> false",
         "reload -> {module,dream_code_delete_target}",
-        "loaded_reloaded -> true",
+        "loaded_reloaded -> {file,path}",
         "replace -> {module,dream_code_delete_target}",
         "delete_with_old -> false",
-        "loaded_with_old -> true",
+        "loaded_with_old -> {file,path}",
         "absent -> false",
         "binary_invalid -> {error,function_clause,{code,delete,1,<<\"dream_code_delete_target\">>}}",
         "list_invalid -> {error,function_clause,{code,delete,1,[dream_code_delete_target]}}",
-    ] {
-        assert!(
-            oracle_verdicts.contains(expected),
-            "OTP code:delete/1 oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}",
-        );
-    }
+    ]
+    .join("\n");
+    assert_eq!(
+        oracle_verdicts, expected,
+        "OTP code:delete/1 oracle drifted\nOTP said:\n{oracle}",
+    );
 
     let dream = run(command(support::dream_bin(), true, &otp_root, &code_dir));
     assert_eq!(

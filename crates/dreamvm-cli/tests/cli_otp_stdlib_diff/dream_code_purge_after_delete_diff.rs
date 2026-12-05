@@ -11,7 +11,6 @@
 //! `call_ext`. That distinction matters because the apply continuation resumes
 //! at a different instruction after the purge scan completes.
 
-use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -20,26 +19,26 @@ use crate::support;
 
 use support::{dream_bin, otp_root, tool_bin};
 
-/// Load `arith`, delete it, then purge it. Emits one `RESULT:` line
-/// carrying the `code:purge/1` return value. The bounded process also verifies
-/// that the call returns instead of wedging the VM.
-fn probe_eval(dir: &Path) -> String {
-    format!(
-        "true = code:add_patha(\"{dir}\"), \
-         {{module, arith}} = code:ensure_loaded(arith), \
-         42 = arith:add(20, 22), \
-         true = code:delete(arith), \
-         Purged = code:purge(arith), \
-         io:format(\"RESULT: purge=~p~n\", [Purged]), \
-         halt().",
-        dir = dir.to_string_lossy(),
-    )
-}
+/// Load `arith` from the `-pa` directory, delete it, then purge it. Emits one
+/// `RESULT:` line carrying the `code:purge/1` return value. The bounded process
+/// also verifies that the call returns instead of wedging the VM.
+const PROBE_EVAL: &str = "{module, arith} = code:ensure_loaded(arith), \
+     42 = arith:add(20, 22), \
+     true = code:delete(arith), \
+     Purged = code:purge(arith), \
+     io:format(\"RESULT: purge=~p~n\", [Purged]), \
+     halt().";
 
-fn result_line(stdout: &str) -> Option<&str> {
-    stdout
+/// The single `RESULT:` line in `stdout`.
+fn result_line(stdout: &str) -> &str {
+    let results: Vec<&str> = stdout
         .lines()
-        .find(|l| l.trim_start().starts_with("RESULT:"))
+        .filter(|l| l.trim_start().starts_with("RESULT:"))
+        .collect();
+    match results.as_slice() {
+        [line] => line,
+        _ => panic!("expected exactly one RESULT line in stdout:\n{stdout}"),
+    }
 }
 
 #[test]
@@ -50,12 +49,14 @@ fn code_purge_after_delete_returns_like_otp() {
     let fixture = dreamvm_test_support::fixtures::fixture_path("arith");
     let dir = fixture.parent().expect("arith fixture must have a parent");
 
-    let eval = probe_eval(dir);
-
     // Reference: pinned OTP. `code:purge/1` after a delete on a freshly-loaded
     // module (no lingering process in the old code) returns `false`.
     let mut sys = Command::new(tool_bin(&otp_root, "erl"));
-    sys.arg("-noshell").arg("-eval").arg(&eval);
+    sys.arg("-noshell")
+        .arg("-pa")
+        .arg(dir)
+        .arg("-eval")
+        .arg(PROBE_EVAL);
     let reference = support::run_bounded(sys, Duration::from_secs(20));
     assert!(
         !reference.timed_out,
@@ -64,9 +65,7 @@ fn code_purge_after_delete_returns_like_otp() {
     );
     assert_eq!(reference.code(), 0, "OTP erl stderr:\n{}", reference.stderr);
 
-    let ref_line = result_line(&reference.stdout).unwrap_or_else(|| {
-        panic!("no RESULT line in OTP stdout:\n{}", reference.stdout);
-    });
+    let ref_line = result_line(&reference.stdout);
     assert_eq!(
         ref_line, "RESULT: purge=false",
         "unexpected OTP code:purge contract"
@@ -78,8 +77,10 @@ fn code_purge_after_delete_returns_like_otp() {
     dream
         .arg("erl")
         .arg("-noshell")
+        .arg("-pa")
+        .arg(dir)
         .arg("-eval")
-        .arg(&eval)
+        .arg(PROBE_EVAL)
         .env("DREAMVM_EMBED_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let actual = support::run_bounded(dream, Duration::from_secs(40));
@@ -90,9 +91,7 @@ fn code_purge_after_delete_returns_like_otp() {
     );
     assert_eq!(actual.code(), 0, "dreamvm erl stderr:\n{}", actual.stderr);
 
-    let dream_line = result_line(&actual.stdout).unwrap_or_else(|| {
-        panic!("no RESULT line in DREAM stdout:\n{}", actual.stdout);
-    });
+    let dream_line = result_line(&actual.stdout);
     assert_eq!(
         dream_line, ref_line,
         "DREAM code:purge-after-delete diverged from OTP.\n\
