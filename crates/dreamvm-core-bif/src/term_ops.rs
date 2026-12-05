@@ -187,26 +187,24 @@ fn extract_unaligned_whole_bytes(
     bit_off_rem: u8,
     byte_len: usize,
 ) -> Option<Vec<u8>> {
-    if byte_len == 0 {
-        return Some(Vec::new());
-    }
-    let base_bit = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
+    debug_assert!((1..8).contains(&bit_off_rem));
+    // Output byte `i` joins the low bits of root byte `byte_off + i` with the high bits of
+    // the next root byte, which a window of `byte_len` whole bytes always reaches.
+    let shift = u32::from(bit_off_rem);
     let mut out = Vec::with_capacity(byte_len);
-    for byte_i in 0..byte_len {
-        let bit_start = base_bit + byte_i * 8;
-        let mut acc = 0u8;
-        for b in 0..8 {
-            let abs_bit = bit_start + b;
-            let src_byte = read_root_byte(heap, orig, abs_bit >> 3)?;
-            let bit = (src_byte >> (7 - (abs_bit & 7))) & 1;
-            acc = (acc << 1) | bit;
-        }
-        out.push(acc);
+    for i in 0..byte_len {
+        let at = byte_off.checked_add(i)?;
+        let hi = read_root_byte(heap, orig, at)?;
+        let lo = read_root_byte(heap, orig, at.checked_add(1)?)?;
+        out.push((hi << shift) | (lo >> (8 - shift)));
     }
     Some(out)
 }
 
-/// Zero-copy view over byte-aligned BEAM binary or bitstring bytes.
+/// Bytes of a byte-aligned BEAM binary or bitstring. `Shared` holds an `Arc` to the
+/// off-heap backing of a refc binary; acquiring it shares a frozen backing and first freezes
+/// a writable one, which can copy its bytes. `Inline` and `Owned` hold copies of heap-binary
+/// bytes or of a window realigned from a bit offset.
 pub enum AlignedBytes {
     Inline {
         buf: [u8; ON_HEAP_BIN_LIMIT],

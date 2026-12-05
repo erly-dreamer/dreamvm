@@ -459,6 +459,10 @@ fn term_ops_full_surface_and_builders() {
                 env.copy_aligned_bitstring_bytes(raw_words[14]).unwrap(),
                 vec![0x86, 0x56]
             );
+            assert_eq!(
+                env.as_aligned_bytes(raw_words[14]).unwrap().as_slice(),
+                [0x86, 0x56]
+            );
 
             let chars = env
                 .try_fold_list(raw_words[15], Vec::new(), |mut v, elem| {
