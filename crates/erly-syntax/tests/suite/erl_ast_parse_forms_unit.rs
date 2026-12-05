@@ -751,7 +751,13 @@ fn attribute_non_atom_name() {
         term_atom("foo"),
     ]);
     match parse_form(bad) {
-        Err(ParseError::ExpectedAtom { .. }) => {}
+        Err(ParseError::ExpectedAtom { got }) => {
+            assert_eq!(
+                got.to_string(),
+                "integer",
+                "diagnostic names the non-atom term"
+            );
+        }
         other => panic!("expected ExpectedAtom for attribute name, got {other:?}"),
     }
 }
@@ -761,7 +767,13 @@ fn import_non_tuple_value_reports_expected_tuple() {
     // {attribute, 1, import, foo} -- value should be a 2-tuple, not an atom.
     let bad = attribute(small_int(1), "import", term_atom("foo"));
     match parse_form(bad) {
-        Err(ParseError::ExpectedTuple { .. }) => {}
+        Err(ParseError::ExpectedTuple { got }) => {
+            assert_eq!(
+                got.to_string(),
+                "atom(foo)",
+                "diagnostic names the atom value"
+            );
+        }
         other => panic!("expected ExpectedTuple for import value, got {other:?}"),
     }
 }

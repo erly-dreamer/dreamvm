@@ -411,13 +411,26 @@ fn type_union_three_variants() {
     let c = atom_type(2, "c");
     let term = type_call(2, "union", vec![a, b, c]);
     let got = parse_type_expr(&term).unwrap();
-    match got {
-        TypeExpr::Union { variants, anno } => {
-            assert_eq!(variants.len(), 3);
-            assert_eq!(anno, Anno::new(2));
+    assert_eq!(
+        got,
+        TypeExpr::Union {
+            variants: vec![
+                TypeExpr::Atom {
+                    value: Atom::known("a"),
+                    anno: Anno::new(2),
+                },
+                TypeExpr::Atom {
+                    value: Atom::known("b"),
+                    anno: Anno::new(2),
+                },
+                TypeExpr::Atom {
+                    value: Atom::known("c"),
+                    anno: Anno::new(2),
+                },
+            ],
+            anno: Anno::new(2),
         }
-        other => panic!("expected Union, got {other:?}"),
-    }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -529,9 +542,30 @@ fn type_map_assoc_entry() {
     let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Map { entries, anno } => {
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].kind, MapEntryKind::Assoc);
             assert_eq!(anno, Anno::new(1));
+            assert_eq!(entries.len(), 1, "one entry survives");
+            assert_eq!(entries[0].kind, MapEntryKind::Assoc);
+            assert_eq!(
+                entries[0].key,
+                TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("atom"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                },
+                "the key keeps its type"
+            );
+            assert_eq!(
+                entries[0].value,
+                TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("integer"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                },
+                "the value keeps its type"
+            );
+            assert_eq!(entries[0].anno, Anno::new(1));
         }
         other => panic!("expected Map, got {other:?}"),
     }
@@ -552,9 +586,30 @@ fn type_map_exact_entry() {
     let got = parse_type_expr(&term).unwrap();
     match got {
         TypeExpr::Map { entries, anno } => {
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].kind, MapEntryKind::Exact);
             assert_eq!(anno, Anno::new(1));
+            assert_eq!(entries.len(), 1, "one entry survives");
+            assert_eq!(entries[0].kind, MapEntryKind::Exact);
+            assert_eq!(
+                entries[0].key,
+                TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("atom"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                },
+                "the key keeps its type"
+            );
+            assert_eq!(
+                entries[0].value,
+                TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("integer"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                },
+                "the value keeps its type"
+            );
+            assert_eq!(entries[0].anno, Anno::new(1));
         }
         other => panic!("expected Map, got {other:?}"),
     }
@@ -690,8 +745,17 @@ fn type_list_proper() {
         } => {
             assert_eq!(list_kind, ListKind::Proper);
             assert_eq!(anno, Anno::new(1));
-            // element should be a Call to integer
-            assert!(matches!(*element, TypeExpr::Call { .. }));
+            // element keeps the constructed type: integer()
+            assert_eq!(
+                *element,
+                TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("integer"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                },
+                "the element keeps its type"
+            );
         }
         other => panic!("expected List(Proper), got {other:?}"),
     }
@@ -927,7 +991,24 @@ fn type_list_maybe_improper() {
             anno,
         } => {
             assert_eq!(name.as_str(), "maybe_improper_list");
-            assert_eq!(args.len(), 2);
+            assert_eq!(
+                args,
+                vec![
+                    TypeExpr::Call {
+                        module: None,
+                        name: Atom::known("integer"),
+                        args: vec![],
+                        anno: Anno::new(1),
+                    },
+                    TypeExpr::Call {
+                        module: None,
+                        name: Atom::known("atom"),
+                        args: vec![],
+                        anno: Anno::new(1),
+                    },
+                ],
+                "element and tail args survive in order"
+            );
             assert_eq!(anno, Anno::new(1));
         }
         other => panic!("expected TypeExpr::Call for maybe_improper_list, got {other:?}"),
@@ -1229,7 +1310,61 @@ fn function_type_bounded_two_constraints() {
     let term = bounded_fun(1, inner_fun, vec![c1, c2]);
     let ft = parse_function_type(&term).unwrap();
     assert_eq!(ft.args.len(), 2);
+    assert_eq!(
+        ft.args,
+        vec![
+            TypeExpr::Var {
+                name: Atom::known("A"),
+                anno: Anno::new(1),
+            },
+            TypeExpr::Var {
+                name: Atom::known("B"),
+                anno: Anno::new(1),
+            },
+        ],
+        "arguments survive in order"
+    );
     assert_eq!(ft.constraints.len(), 2);
+    assert_eq!(
+        ft.constraints[0].args[0],
+        TypeExpr::Var {
+            name: Atom::known("A"),
+            anno: Anno::new(1),
+        },
+        "first constraint binds A"
+    );
+    assert_eq!(
+        ft.constraints[0].args[1],
+        TypeExpr::Call {
+            module: None,
+            name: Atom::known("atom"),
+            args: vec![],
+            anno: Anno::new(1),
+        },
+        "first constraint bounds A to atom()"
+    );
+    assert_eq!(
+        ft.constraints[1].args[0],
+        TypeExpr::Var {
+            name: Atom::known("B"),
+            anno: Anno::new(1),
+        },
+        "second constraint binds B"
+    );
+    assert_eq!(
+        ft.constraints[1].args[1],
+        TypeExpr::Call {
+            module: None,
+            name: Atom::known("integer"),
+            args: vec![],
+            anno: Anno::new(1),
+        },
+        "second constraint bounds B to integer()"
+    );
+    assert!(
+        matches!(&ft.result, TypeExpr::Var { name, .. } if name.as_str() == "A"),
+        "the result keeps the constructed type"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,14 +1480,43 @@ fn error_ann_type_wrong_pair_length() {
 
 #[test]
 fn error_remote_type_wrong_components() {
-    // {remote_type, ANNO, [{atom,_,m}, {atom,_,n}]} -- missing args list
+    // {remote_type, ANNO, [{atom,_,m}, {atom,_,n}]}: the components list
+    // has only the two tagged atom nodes and is missing the args list, so
+    // the width check fires before component validation.
+    let module_node = tuple(vec![term_atom("atom"), small_int(1), term_atom("m")]);
+    let name_node = tuple(vec![term_atom("atom"), small_int(1), term_atom("n")]);
     let term = tuple(vec![
         term_atom("remote_type"),
         small_int(1),
-        list(vec![term_atom("m"), term_atom("n")]),
+        list(vec![module_node, name_node]),
+    ]);
+    match parse_type_expr(&term) {
+        Err(ParseError::WrongArity {
+            expected: 3,
+            got: 2,
+            form: "remote_type_components",
+            ..
+        }) => {}
+        other => panic!("expected WrongArity for remote_type components, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_remote_type_bare_component_atoms() {
+    // {remote_type, ANNO, [m, n, []]}: bare atoms in the module/name
+    // slots. The wire form wraps them as {atom, ANNO, _} expression nodes
+    // (see the remote_type helper doc), so a bare atom is a component-shape
+    // error, not a valid module name.
+    let term = tuple(vec![
+        term_atom("remote_type"),
+        small_int(1),
+        list(vec![term_atom("m"), term_atom("n"), list(vec![])]),
     ]);
     let err = parse_type_expr(&term).unwrap_err();
-    assert!(matches!(err, ParseError::WrongArity { .. }));
+    assert!(
+        matches!(err, ParseError::ExpectedTuple { .. }),
+        "a bare component atom must be rejected, got {err:?}"
+    );
 }
 
 #[test]
