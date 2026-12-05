@@ -443,7 +443,8 @@ fn escape_sequences_not_processed_in_string_body() {
 
 #[test]
 fn syntax_error_in_unrelated_code_does_not_drop_attributes() {
-    // The `def bad_syntax( intentional parse error.
+    // `def bad_syntax(` is an intentional parse error between the two
+    // attributes.
     let src = "@doc \"valid\"\ndef bad_syntax(\n@spec foo() :: :ok";
     let attrs = extract_docs(src);
     // We expect both the @doc and the @spec to be surfaced even though the
