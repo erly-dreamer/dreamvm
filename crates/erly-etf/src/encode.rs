@@ -3,7 +3,7 @@
 //! Two entry points: [`encode_with_prefix`] prepends the leading 131
 //! version byte; [`encode_term`] appends a term with no prefix to a
 //! caller-owned buffer (used by chained encoders and the distribution
-//! layer). Both default to OTP's `minor_version` 2. The `_with_opts`
+//! layer). Both default to OTP's `minor_version` 2. The `_opts`
 //! variants ([`encode_with_prefix_opts`], [`encode_term_opts`]) take an
 //! [`EncodeOpts`] carrying a [`MinorVersion`], mirroring
 //! `erlang:term_to_binary/2`'s `{minor_version, 0 | 1 | 2}`.
@@ -101,10 +101,12 @@ pub(crate) const TAG_V4_PORT_EXT: u8 = 120;
 /// OTP's default and the canonical modern shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MinorVersion {
-    /// Legacy: latin-1 `ATOM_EXT` atoms and ASCII `FLOAT_EXT` floats.
+    /// Legacy: latin-1 `ATOM_EXT` atoms (UTF-8 atom tags for names with
+    /// codepoints above U+00FF) and ASCII `FLOAT_EXT` floats.
     V0,
-    /// Legacy: latin-1 `ATOM_EXT` atoms, IEEE-754 `NEW_FLOAT_EXT`
-    /// floats (the R11B-4-era float upgrade, atoms still latin-1).
+    /// Legacy: latin-1 `ATOM_EXT` atoms (same UTF-8 fallback), IEEE-754
+    /// `NEW_FLOAT_EXT` floats (the R11B-4-era float upgrade, atoms still
+    /// latin-1).
     V1,
     /// Modern default: UTF-8 atoms (`ATOM_UTF8_EXT` /
     /// `SMALL_ATOM_UTF8_EXT`) and `NEW_FLOAT_EXT` floats.
@@ -357,11 +359,13 @@ impl Encoder<'_> {
         self.push_bytes(bytes);
     }
 
-    /// Emit an integer term following OTP's canonical tag selection:
-    /// - `0..=255`     -> `SMALL_INTEGER_EXT` (97)
-    /// - fits in i32   -> `INTEGER_EXT` (98), even for values in 256..=MAX_I32
-    ///   and MIN_I32..=-1
-    /// - big int       -> `SMALL_BIG_EXT` (110) / `LARGE_BIG_EXT` (111)
+    /// Emit a term, keeping each integer variant's own wire
+    /// representation:
+    /// - `Term::SmallInteger` -> `SMALL_INTEGER_EXT` (97)
+    /// - `Term::Integer`      -> `INTEGER_EXT` (98)
+    /// - `Term::BigInt`       -> `SMALL_BIG_EXT` (110) / `LARGE_BIG_EXT` (111)
+    ///
+    /// Atoms and floats follow the selected [`MinorVersion`].
     #[inline]
     fn write_term(&mut self, root: &Term) {
         if self.write_leaf(root) {
@@ -667,10 +671,14 @@ impl Encoder<'_> {
 
     fn begin_list<'a>(&mut self, elements: &'a [Term], tail: &'a Term) -> Option<EncodeFrame<'a>> {
         // STRING_EXT heuristic: proper list (tail == Nil) of SmallIntegers
-        // with length fitting in u16.
+        // with length fitting in u16. The cheap format prerequisites run
+        // before the O(n) element scan, which is skipped entirely when
+        // either already fails.
         let is_proper_nil = matches!(tail, Term::Nil);
-        let all_small_ints = elements.iter().all(|e| matches!(e, Term::SmallInteger(_)));
         let len_fits_u16 = elements.len() <= u16::MAX as usize;
+        let all_small_ints = is_proper_nil
+            && len_fits_u16
+            && elements.iter().all(|e| matches!(e, Term::SmallInteger(_)));
 
         if elements.is_empty() && is_proper_nil {
             self.push_u8(TAG_NIL_EXT);
@@ -731,7 +739,8 @@ impl Encoder<'_> {
         self.push_u8(TAG_EXPORT_EXT);
         self.write_atom(&e.module);
         self.write_atom(&e.function);
-        // Arity is a SMALL_INTEGER_EXT on the wire (per OTP spec and the decoder).
+        // Arity is a SMALL_INTEGER_EXT on the wire (per OTP spec; the
+        // decoder also accepts INTEGER_EXT for the field).
         self.push_u8(TAG_SMALL_INTEGER_EXT);
         self.push_u8(e.arity);
     }
