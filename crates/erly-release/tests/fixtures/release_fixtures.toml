@@ -1,4 +1,4 @@
-# release_fixtures.toml -- structural digest index for erly-release real-fixture tests.
+# release_fixtures.toml: structural index for erly-release real-fixture tests.
 #
 # Each [[fixture]] entry describes one committed tarball and its expected structural
 # summary. Tests assert the walker produces values matching these expectations.

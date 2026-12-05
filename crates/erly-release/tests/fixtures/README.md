@@ -23,7 +23,7 @@ construct new cases using the `tar` crate.
   and Mix-style extras (`releases/COOKIE`). Tests decompression, all optional
   fields, and extras classification.
 
-- `release_fixtures.toml` -- Structural digest index. Maps each fixture to
+- `release_fixtures.toml`: structural index. Maps each fixture to
   its expected structural summary (app names+versions, BEAM count per app,
   `.rel` shape, presence flags). Used by `realfixture.rs` to assert the walker
   produces the expected structure.

@@ -70,15 +70,40 @@ fn parses_rel_with_application_start_types() {
         .iter()
         .map(|a| (a.name.as_str().to_string(), a))
         .collect();
-    assert!(matches!(
+    // 2-tuple forms default to Permanent.
+    assert_eq!(
+        by_name["kernel"].start_type,
+        erly_release::ApplicationStartType::Permanent
+    );
+    assert_eq!(
+        by_name["stdlib"].start_type,
+        erly_release::ApplicationStartType::Permanent
+    );
+    assert_eq!(
         by_name["sasl"].start_type,
         erly_release::ApplicationStartType::Transient
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         by_name["other_app"].start_type,
         erly_release::ApplicationStartType::Load
-    ));
-    assert_eq!(by_name["my_app"].included_apps.as_ref().unwrap().len(), 1);
+    );
+    // Inclusion lists must keep their intended identities, not just length.
+    let my_app_incs: Vec<&str> = by_name["my_app"]
+        .included_apps
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(my_app_incs, ["helper"]);
+    let other_incs: Vec<&str> = by_name["other_app"]
+        .included_apps
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str())
+        .collect();
+    assert_eq!(other_incs, ["util"]);
 }
 
 // ---------------------------------------------------------------------------

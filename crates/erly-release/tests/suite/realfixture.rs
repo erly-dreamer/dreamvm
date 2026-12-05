@@ -1,7 +1,7 @@
 //! Real-fixture walk tests.
 //!
 //! Decodes committed fixture tarballs, walks them with `from_tarball_bytes`,
-//! and asserts the structural digest matches the expected values in
+//! and asserts the walker produces the structural summary recorded in
 //! `tests/fixtures/release_fixtures.toml`.
 //!
 //! The archives were built with the Rust `tar` and `flate2` crates.
@@ -71,14 +71,18 @@ fn test_all_fixtures_walk_ok() {
         let raw_bytes = std::fs::read(&tarball_path)
             .unwrap_or_else(|e| panic!("cannot read {:?}: {e}", tarball_path));
 
-        let decompressed = if entry.gzip {
-            decompress_if_gzip(&raw_bytes)
-                .unwrap_or_else(|e| panic!("gzip decompress {:?}: {e}", entry.description))
-        } else {
-            // Already uncompressed; decompress_if_gzip passes it through.
-            decompress_if_gzip(&raw_bytes)
-                .unwrap_or_else(|e| panic!("pass-through {:?}: {e}", entry.description))
-        };
+        // The index's `gzip` flag must match the archive's actual framing;
+        // `decompress_if_gzip` autodetects from the magic bytes alone and
+        // would silently pass a mislabelled tarball through either branch.
+        assert_eq!(
+            raw_bytes.starts_with(b"\x1f\x8b"),
+            entry.gzip,
+            "{}: gzip flag does not match archive magic",
+            entry.description
+        );
+
+        let decompressed = decompress_if_gzip(&raw_bytes)
+            .unwrap_or_else(|e| panic!("decompress {:?}: {e}", entry.description));
 
         let release = from_tarball_bytes(&decompressed)
             .unwrap_or_else(|e| panic!("from_tarball_bytes {:?}: {e}", entry.description));
@@ -114,7 +118,24 @@ fn test_all_fixtures_walk_ok() {
             entry.description
         );
 
-        // BEAM counts per application.
+        // BEAM counts per application. The index supplies exactly one row
+        // per expected application; check coverage alongside each count.
+        let mut count_apps: Vec<&str> =
+            entry.beam_counts.iter().map(|bc| bc.app.as_str()).collect();
+        count_apps.sort();
+        count_apps.dedup();
+        assert_eq!(
+            count_apps.len(),
+            entry.beam_counts.len(),
+            "{}: duplicate BEAM count rows",
+            entry.description
+        );
+        let expected_by_app: Vec<&str> = expected_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            count_apps, expected_by_app,
+            "{}: BEAM count rows must cover each expected application",
+            entry.description
+        );
         for bc in &entry.beam_counts {
             let app_atom = erly_symbols::Atom::from_utf8(bc.app.as_bytes()).unwrap();
             let dir = release
@@ -290,13 +311,14 @@ fn test_comprehensive_fixture_detailed() {
         "myapp should have .appup bytes"
     );
 
-    // Mix-style extras should be in release extras (releases/COOKIE, releases/start_erl.data).
-    let has_cookie = rel.extras.keys().any(|k| k.contains("COOKIE"));
-    assert!(
-        has_cookie,
-        "comprehensive should have COOKIE in extras: {:?}",
-        rel.extras.keys().collect::<Vec<_>>()
-    );
+    // Mix-style extras land at the release level under their archive paths.
+    for extra in ["releases/COOKIE", "releases/start_erl.data"] {
+        assert!(
+            rel.extras.contains_key(extra),
+            "comprehensive should have {extra:?} in extras: {:?}",
+            rel.extras.keys().collect::<Vec<_>>()
+        );
+    }
 
     // sasl has an .appup file.
     let sasl_atom = erly_symbols::Atom::from_utf8(b"sasl").unwrap();
@@ -306,12 +328,15 @@ fn test_comprehensive_fixture_detailed() {
         "sasl should have .appup bytes"
     );
 
-    // kernel has a priv/ extra.
+    // kernel has a priv/ extra under its archive path.
     let kernel_atom = erly_symbols::Atom::from_utf8(b"kernel").unwrap();
     let kernel_dir = rel.applications.get(&kernel_atom).expect("kernel dir");
     assert!(
-        !kernel_dir.extras.is_empty(),
-        "kernel priv/origin.txt should be in extras"
+        kernel_dir
+            .extras
+            .contains_key("lib/kernel-9.0/priv/origin.txt"),
+        "kernel priv/origin.txt should be in extras: {:?}",
+        kernel_dir.extras.keys().collect::<Vec<_>>()
     );
 }
 
@@ -342,6 +367,7 @@ fn test_gzip_auto_detection() {
     );
     assert!(
         dec_gz.len() > raw_gz.len(),
-        "decompressed should be larger than compressed"
+        "comprehensive_release.tar.gz fixture: decompressed bytes should be \
+         larger than the compressed bytes"
     );
 }

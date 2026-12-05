@@ -94,9 +94,11 @@ fn read_write_read_is_a_fixed_point_against_otp_bytes() {
 
 #[test]
 fn writer_preamble_matches_otp_shape() {
-    // We do not pin byte-for-byte ~tp formatting, but the file framing OTP
-    // requires (the leading `%% coding: utf-8` comment and the trailing `.`)
-    // is structural and we do reproduce it.
+    // We do not pin byte-for-byte ~tp formatting, but we reproduce the
+    // framing OTP's writer emits: the leading `%% coding: utf-8` comment
+    // and the period-terminated term. That is a writer convention, not a
+    // universal input requirement: the reader also accepts registries
+    // without the coding comment (see `parses_empty_registry`).
     let bytes = print_releases(&expected_entries());
     assert!(
         bytes.starts_with("%% coding: utf-8\n"),
@@ -252,8 +254,20 @@ fn ensure_releases_creates_empty_then_is_idempotent() {
     assert_eq!(std::fs::read(&path).unwrap(), b"[]. ");
     assert!(read_releases(&path).expect("read empty").is_empty());
 
+    // Seed the committed nonempty registry so idempotence is proven against
+    // bytes `ensure_releases` did not write: a call that rewrote "[]. " and
+    // reported false would fail this comparison.
+    let committed = fixture("RELEASES");
+    std::fs::write(&path, &committed).expect("seed nonempty registry");
+
     let created_again = ensure_releases(&path).expect("ensure idempotent");
     assert!(!created_again, "second ensure must not overwrite");
+    // The pre-existing content must be preserved byte-for-byte.
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        committed,
+        "second ensure must leave the existing registry untouched"
+    );
 }
 
 #[cfg(unix)]
