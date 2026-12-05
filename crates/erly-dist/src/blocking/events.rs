@@ -52,19 +52,22 @@ pub enum DistConnectionEvent {
 /// Retrieved via [`crate::blocking::DistConnection::stats`].
 #[derive(Debug, Clone)]
 pub struct DistConnectionStats {
-    /// Total bytes sent to the peer.
+    /// Total encoded distribution-message bytes admitted to the write buffer,
+    /// excluding tick frames. Counted when a message is queued, before the
+    /// transport flush that delivers it.
     pub bytes_sent: u64,
-    /// Total bytes received from the peer.
+    /// Total bytes read from the peer.
     pub bytes_received: u64,
-    /// Total distribution messages sent.
+    /// Total distribution messages admitted to the write buffer (counted on
+    /// queueing, like `bytes_sent`).
     pub messages_sent: u64,
     /// Total distribution messages received (non-tick, non-closed, non-badframe).
     pub messages_received: u64,
-    /// Total tick frames sent.
+    /// Total tick frames flushed out of the write buffer.
     pub ticks_sent: u64,
     /// Total tick frames received.
     pub ticks_received: u64,
-    /// Instant of the last inbound event.
+    /// Instant of the last read that decoded at least one inbound event.
     pub last_event_at: Option<Instant>,
     /// Instant the connection was established (handshake completed).
     pub connected_at: Instant,

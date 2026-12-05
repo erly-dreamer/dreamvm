@@ -1348,12 +1348,12 @@ pub fn send_blocking<T: BlockingTransport>(
 
     // Flush loop.
     //
-    // The socket is non-blocking, so "the write did not complete" is a
-    // non-empty `write_buf` rather than an error. That collapses what used to
-    // be five match arms -- two of which existed only to tell a simulated
-    // 1 ns `SO_SNDTIMEO` expiry apart from a real failure -- into one linear
-    // path, and removes the `Ok(()) | Err(_) if cond` hazard the old shape
-    // needed a comment to guard against.
+    // The socket is non-blocking, so an incomplete write is pending output
+    // rather than an error. Each pass flushes what the socket accepts from
+    // `write_buf`; once it drains, the transport flush completes any output
+    // still held inside the transport (TLS records). The loop owns
+    // `deadline`, polling for capacity between passes until both finish or
+    // the deadline expires.
     let mut flush_retry_pending = false;
     loop {
         if state.connection.is_none() {
@@ -1995,17 +1995,20 @@ mod tests {
 
     /// A scripted `BlockingTransport` for driver unit tests.
     ///
-    /// Reads return queued byte slices one at a time; writes are silently
-    /// accepted. Timeout-setting calls are no-ops. `socket_fd` returns a
-    /// pre-signaled pipe fd so the driver's readiness wait always returns the
-    /// socket as ready without blocking.
+    /// Reads return queued byte slices one at a time. Writes and flushes are
+    /// accepted in full by default; the `write_*`, `max_write_len`,
+    /// `fail_after_bytes`, and `flush_*` fields script hard failures,
+    /// `WouldBlock`, and partial progress instead. `set_nonblocking` and
+    /// `shutdown_write` are no-ops. `socket_fd` returns a pre-signaled socket
+    /// fd so the driver's readiness wait always returns the socket as ready
+    /// without blocking.
     struct ScriptedTransport {
         /// Bytes to return from successive `read` calls. Each `read`
         /// returns at most one entry from the front of the queue.
         read_queue: RefCell<VecDeque<io::Result<Vec<u8>>>>,
         /// Accumulated written bytes (for assertions on tick emission).
         written: RefCell<Vec<u8>>,
-        /// Whether `write_all` calls should fail.
+        /// Whether every `write` call fails hard with `BrokenPipe`.
         write_fail: bool,
         /// Whether `write` calls (try_flush) should report `WouldBlock`.
         write_would_block_all: bool,
@@ -2014,6 +2017,8 @@ mod tests {
         /// Once this many bytes have been accepted in total, every further
         /// write fails hard with `BrokenPipe`.
         fail_after_bytes: Option<usize>,
+        /// Cleared after each `max_write_len`-limited write; the next write
+        /// then reports one `WouldBlock` and sets it again.
         write_ready: bool,
         /// Whether `flush` fails hard (models a TLS record-layer error the
         /// transport `write` swallowed, which `send_blocking` surfaces on
@@ -2032,7 +2037,7 @@ mod tests {
         /// Number of `flush` calls observed, so tests can distinguish a
         /// completing retry from a send that returned before flushing.
         flush_calls: usize,
-        /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
+        /// Pre-signaled socket so the readiness wait immediately sees it as ready.
         fake_fd: FakeSocketFd,
     }
 
@@ -2876,7 +2881,7 @@ mod tests {
         /// so `try_flush_write_buf` returns with the buffer still non-empty and
         /// `send_blocking`'s flush loop is forced into its poll branch.
         write_stall: Cell<bool>,
-        /// Pre-signaled pipe so the readiness wait immediately sees the socket as ready.
+        /// Pre-signaled socket so the readiness wait immediately sees it as ready.
         fake_fd: FakeSocketFd,
     }
 

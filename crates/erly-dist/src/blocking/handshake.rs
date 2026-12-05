@@ -1430,10 +1430,11 @@ mod tests {
     use crate::blocking::error::DistBlockingError;
     use crate::{CloseReason, DFlags, DistError};
 
-    /// a close caused by `DistError::MandatoryFlagsMissing` must route
+    /// A close caused by `DistError::MandatoryFlagsMissing` must project
     /// to the typed `MissingMandatoryFlags` variant carrying the `missing`
-    /// bitmask, not the generic `ClosedDuringHandshake` fallthrough (which
-    /// discards the bitmask). Mirrors OTP `dist_util.erl` `check_dflags`
+    /// bitmask directly, not the generic `ClosedDuringHandshake` fallthrough
+    /// (which keeps the bitmask only nested inside its close reason). Mirrors
+    /// OTP `dist_util.erl` `check_dflags`
     /// `?shutdown2(Node, {check_dflags_failed, Missing})`.
     ///
     /// Fail-when-reverted: before the routing arm, `MandatoryFlagsMissing` hits
@@ -1452,7 +1453,7 @@ mod tests {
         }
     }
 
-    /// a close caused by `DistError::UnknownStatus` must route to the
+    /// A close caused by `DistError::UnknownStatus` must route to the
     /// typed `UnknownPeerStatus` variant carrying the raw status bytes, not the
     /// generic `ClosedDuringHandshake` fallthrough. Mirrors OTP
     /// `dist_util.erl:1081-1083`

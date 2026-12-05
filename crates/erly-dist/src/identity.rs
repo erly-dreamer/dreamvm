@@ -71,31 +71,37 @@ impl HandshakeIdentity {
     /// handshake.
     ///
     /// A node that initiates with `DFLAG_NAME_ME` sends only its host and lets
-    /// the acceptor pick its full node name and creation; once the `'named:'`
-    /// status arrives, the initiator adopts that identity (mirrors
-    /// `dist_util.erl` `recv_status`, which sets `this_node` / `this_creation`
-    /// from the `snamed:` reply). Crate-internal: only the handshake state
-    /// machine calls this, after validating the assigned name's host.
+    /// the acceptor pick its full node name and creation. The `'named:'`
+    /// status only proposes that identity: the initiator adopts it once the
+    /// caller accepts the proposal through
+    /// [`Handshake::resolve_dynamic_name`](crate::Handshake::resolve_dynamic_name)
+    /// (OTP's `dist_util.erl` `recv_status` sets `this_node` /
+    /// `this_creation` from the `snamed:` reply). Crate-internal: only the
+    /// handshake state machine calls this, after validating the assigned
+    /// name's host and receiving that acceptance.
     pub(crate) fn assign_dynamic(&mut self, node_name: NodeName, creation: u32) {
         self.node_name = node_name;
         self.creation = creation;
     }
 }
 
-/// The identity of a remote peer after a successful handshake.
+/// The remote peer's node name and creation, as used during and after
+/// handshake negotiation.
 ///
-/// Distinct from [`HandshakeIdentity`] because the peer's identity is
-/// read from the wire rather than asserted locally: `name` is parsed
-/// via [`NodeName::parse`] (validated as a syntactically correct node
-/// name); `creation` is read verbatim from the wire (creation=0 is
-/// accepted; OTP emits it for local-encoding fast paths).
+/// Distinct from [`HandshakeIdentity`], which describes the local node. For
+/// an ordinary peer both values are read from the wire: `name`
+/// is parsed via [`NodeName::parse`] (validated as a syntactically correct
+/// node name); `creation` is read verbatim (creation=0 is accepted; OTP emits
+/// it for local-encoding fast paths). For a dynamic-name (`DFLAG_NAME_ME`)
+/// peer, the acceptor's caller assigns both values through
+/// [`Handshake::assign_dynamic_peer`](crate::Handshake::assign_dynamic_peer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PeerInfo {
     /// The full node name of the remote peer.
     pub name: NodeName,
-    /// The creation counter of the remote peer, as read from the wire.
-    /// Creation=0 is accepted (OTP emits it for local-encoding fast
-    /// paths), so this field carries the value verbatim without a
-    /// non-zero guard.
+    /// The creation counter of the remote peer, as read from the wire or
+    /// assigned for a dynamic-name peer. Creation=0 is accepted (OTP emits
+    /// it for local-encoding fast paths), so this field carries the value
+    /// verbatim without a non-zero guard.
     pub creation: u32,
 }

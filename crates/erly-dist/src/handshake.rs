@@ -1199,7 +1199,8 @@ impl Handshake {
         // node name (`dist_util.erl:443`, `handshake_we_started`). We mirror
         // both: clear PUBLISHED so the wire flags and the negotiated flags
         // agree, and send `host` rather than `name@host`. The assigned identity
-        // is adopted when the `'named:'` status arrives (see `handle_status`).
+        // is adopted once the caller accepts the `'named:'` proposal (see
+        // `resolve_dynamic_name`).
         let (name_str, send_creation) = if local.dflags.contains(DFlag::NameMe) {
             local.dflags = local.dflags.clear(DFlag::Published);
             // OTP sends Creation = 0 for a dynamic node; the acceptor assigns
@@ -1674,9 +1675,8 @@ impl Handshake {
                 expected: &[TAG_SEND_NAME],
             });
             // Emit the diagnostic event first (carries peer version info), then
-            // the terminal Closed so adapters relying on Closed for tear-down
-            // receive their signal. All other rejection paths use fail_closed
-            // which always emits Closed; this path was the lone exception.
+            // the terminal Closed that every decoder-driven rejection emits, so
+            // adapters relying on Closed for tear-down receive their signal.
             // DistError is not Clone, so we construct two identical copies
             // (tag: u8 and expected: &'static [u8] are both Copy).
             return vec![

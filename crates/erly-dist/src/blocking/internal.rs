@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use crate::blocking::error::DistBlockingError;
 use crate::blocking::events::TimeoutStage;
 
-/// Compute `Instant::now() + timeout` with saturation on overflow.
+/// Compute `Instant::now() + timeout`, falling back to a ten-year horizon
+/// when the sum is not representable.
 ///
 /// The naive `Instant::now() + Duration::from_secs(u64::MAX / 2)` panics
 /// because `Instant + Duration` overflows when the requested deadline
@@ -132,10 +133,16 @@ fn accept_before_deadline_loop<T>(
 
 /// Park in `poll(2)` until `fd` is readable or `deadline` passes.
 ///
-/// Returns `Ok(true)` when `fd` became readable and `Ok(false)` when the
-/// deadline passed first. `EINTR` and an expired slice both re-arm against the
-/// remaining time rather than returning; every other `poll` failure is
-/// returned, so a persistently failing wait surfaces instead of spinning.
+/// Returns `Ok(false)` when the deadline is found to have passed before a
+/// `poll` call, and `Ok(true)` on any positive `poll` result: `fd` readable,
+/// or a terminal condition (`POLLHUP`, `POLLERR`, `POLLNVAL`) that `poll`
+/// reports regardless of the requested event. `Ok(true)` is therefore a cue
+/// to attempt the read, whose own result classifies the descriptor, not a
+/// promise that data is waiting. Because a slice lasts at least 1 ms, that
+/// wakeup can land just after the deadline. `EINTR` and
+/// an expired slice both re-arm against the remaining time rather than
+/// returning; every other `poll` failure is returned, so a persistently
+/// failing wait surfaces instead of spinning.
 ///
 /// `poll(2)`, the same readiness primitive the steady-state data path now
 /// uses: `select` cannot represent a descriptor at or above `FD_SETSIZE`
@@ -152,8 +159,9 @@ pub fn wait_readable_until(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<
 /// Park in `poll(2)` until `fd` is writable or `deadline` passes.
 ///
 /// The write-side counterpart of [`wait_readable_until`], with the same
-/// return contract. Used by the driver's close path to bound a final flush of
-/// queued bytes on a non-blocking socket.
+/// return contract: `Ok(true)` is a cue to attempt the write. Used by the
+/// driver's close path to bound a final flush of queued bytes on a
+/// non-blocking socket.
 pub fn wait_writable_until(fd: BorrowedFd<'_>, deadline: Instant) -> io::Result<bool> {
     wait_until(fd, nix::poll::PollFlags::POLLOUT, deadline)
 }
@@ -225,12 +233,18 @@ pub(crate) fn acceptor_pre_read_err(e: io::Error) -> DistBlockingError {
 ///
 /// # Contract
 ///
-/// Call this **only** on errors from a `TcpStream` in blocking mode with a
-/// configured `set_read_timeout` / `set_write_timeout`. That shape is the
-/// *handshake* phase -- `connect`, `run_handshake`, the acceptor loops, and
-/// the sibling TLS crate's handshake -- where a per-syscall `SO_RCVTIMEO` /
-/// `SO_SNDTIMEO` is installed and `WouldBlock` can only mean that deadline
-/// expiring.
+/// Call this **only** on errors from a deadline-bounded *handshake-phase*
+/// operation, where a timeout-shaped error can only mean that deadline
+/// expiring:
+///
+/// - a `TcpStream` in blocking mode with a configured `set_read_timeout` /
+///   `set_write_timeout` (`run_handshake`, the acceptor loops, and the
+///   `crate::blocking::tls` handshake), where a per-syscall `SO_RCVTIMEO` /
+///   `SO_SNDTIMEO` is installed;
+/// - the result of `TcpStream::connect_timeout` in `connect`, whose
+///   `TimedOut` is the connect budget expiring;
+/// - the result of [`accept_before_deadline`], whose `TimedOut` is its
+///   deadline passing.
 ///
 /// It is **not** valid on the steady-state driver path. There the socket is
 /// in non-blocking mode for the connection's whole life (see
@@ -241,9 +255,8 @@ pub(crate) fn acceptor_pre_read_err(e: io::Error) -> DistBlockingError {
 /// deadline fires. `driver.rs` therefore matches `WouldBlock` explicitly and
 /// lets `TimedOut` fall through to the fatal arm.
 ///
-/// `pub` so sibling adapter modules (`crate::blocking::tls`, ...)
-/// can reuse the same classification rather than copying it per-crate.
-/// Sibling crates inherit this contract.
+/// `pub` so sibling adapter modules (`crate::blocking::tls`) reuse the
+/// same classification rather than copying it; they inherit this contract.
 pub fn is_timeout_error(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -281,8 +294,8 @@ pub(crate) fn encode_status_frame(status: &[u8]) -> Result<Vec<u8>, DistBlocking
 /// Encode a dist `send_challenge` frame (tag `'N'`).
 ///
 /// Returns `HandshakeFrameTooLarge` if the encoded body would not fit in the
-/// wire's `u16` length prefix. The `name_len` sub-field is itself a `u16`,
-/// so any name longer than `u16::MAX` is also rejected up-front.
+/// wire's `u16` length prefix. The body includes the name, so that one bound
+/// also keeps the name within its `u16` `name_len` sub-field.
 /// `NodeName::parse` (erly-symbols) caps names at 255 codepoints (well
 /// within `u16`); the check is defensive against the symbol-cap drifting.
 pub(crate) fn build_send_challenge_frame(
@@ -293,7 +306,7 @@ pub(crate) fn build_send_challenge_frame(
 ) -> Result<Vec<u8>, DistBlockingError> {
     let name_bytes = name.as_bytes();
     let body_len = 1 + 8 + 4 + 4 + 2 + name_bytes.len();
-    if name_bytes.len() > u16::MAX as usize || body_len > HANDSHAKE_FRAME_BODY_MAX {
+    if body_len > HANDSHAKE_FRAME_BODY_MAX {
         return Err(DistBlockingError::HandshakeFrameTooLarge {
             len: body_len,
             max: HANDSHAKE_FRAME_BODY_MAX,
@@ -346,36 +359,17 @@ pub(crate) fn validate_cookie(
     Ok(())
 }
 
-/// Compute `MD5(Latin-1(cookie) ++ challenge_decimal_string)`.
-///
-/// OTP formula: `erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`.
-/// `atom_to_list/1` yields codepoints; `erlang:md5/1` treats each integer as a
-/// single byte (Latin-1, not UTF-8). For pure-ASCII cookies the encodings are
-/// identical; codepoints 0x80..=0xFF differ: UTF-8 encodes them as two bytes,
-/// OTP feeds one byte per codepoint. Using `cookie.as_bytes()` (UTF-8) produces
-/// a wrong digest for such cookies.
+/// Compute the cookie digest through the shared
+/// [`gen_digest`](crate::handshake::gen_digest) authority.
 ///
 /// # Precondition
 ///
-/// `cookie` must contain only codepoints <= U+00FF. Call
-/// [`validate_cookie`] once at handshake entry; codepoints above the cap
-/// are wrapped via `as u8` here, which would produce a wrong digest
-/// silently. The validation is moved out so this function is infallible
-/// in the hot handshake path.
-///
-/// Reference: `dist_util.erl:gen_digest/2` lines 546-547.
+/// `cookie` must contain only codepoints <= U+00FF: call
+/// [`validate_cookie`] once at handshake entry, which reports the typed
+/// `CookieNotLatin1` error, so the digest here cannot fail.
 pub(crate) fn compute_digest(cookie: &str, challenge: u32) -> [u8; 16] {
-    use md5::{Digest, Md5};
-    debug_assert!(
-        cookie.chars().all(|ch| (ch as u32) <= 0xFF),
-        "compute_digest called with non-Latin-1 cookie; validate_cookie missed"
-    );
-    let mut h = Md5::new();
-    for ch in cookie.chars() {
-        h.update([ch as u8]);
-    }
-    h.update(challenge.to_string().as_bytes());
-    h.finalize().into()
+    crate::handshake::gen_digest(cookie, challenge)
+        .expect("validate_cookie admitted only Latin-1 cookies at handshake entry")
 }
 
 #[cfg(test)]
@@ -487,10 +481,9 @@ mod frame_wire_tests {
 mod frame_roundtrip_tests {
     //! Round-trip tests for the encode-side of each handshake frame.
     //!
-    //! The framing pairs are exercised end-to-end through `tests/unit.rs`
-    //! against the sans-io `Handshake` state machine on the decode
-    //! side. These tests assert that re-parsing the bytes our encoders
-    //! produce yields the original field values across the boundary cases:
+    //! These tests assert that re-parsing the bytes our encoders produce
+    //! with the hand-rolled decoders below yields the original field values
+    //! across the boundary cases:
     //!
     //!   - name length: 0, 1, 255, 256, then 1024 (well under the u16 cap)
     //!   - flags / challenge / creation: zeros, all-ones, mid-pattern
@@ -648,19 +641,20 @@ mod accept_before_deadline_tests {
 
     use super::*;
 
-    /// With no peer connecting, the wait parks until the deadline and then
-    /// reports `TimedOut`. The elapsed time proves it parked rather than
-    /// returning `WouldBlock` on the first non-blocking accept.
+    /// With no peer connecting, the call returns `TimedOut` no earlier than
+    /// its deadline, not on the first non-blocking accept's `WouldBlock`.
+    /// The assertion bounds elapsed time; it does not observe how the thread
+    /// waited.
     #[test]
-    fn times_out_after_parking_for_the_full_slice() {
+    fn times_out_no_earlier_than_the_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let started = Instant::now();
         let err = accept_before_deadline(&listener, started + Duration::from_millis(80))
             .expect_err("no peer connected");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
         assert!(
-            started.elapsed() >= Duration::from_millis(70),
-            "returned after {:?}; the wait did not park",
+            started.elapsed() >= Duration::from_millis(80),
+            "returned TimedOut after {:?}, before the 80 ms deadline",
             started.elapsed()
         );
     }

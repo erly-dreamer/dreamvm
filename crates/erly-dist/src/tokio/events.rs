@@ -50,19 +50,25 @@ pub enum DistConnectionEvent {
 /// Retrieved via [`crate::tokio::DistConnection::stats`].
 #[derive(Debug, Clone)]
 pub struct DistConnectionStats {
-    /// Total bytes sent to the peer.
+    /// Total outbound bytes, ticks included, that the underlying transport
+    /// accepted. Counted as writes complete.
     pub bytes_sent: u64,
-    /// Total bytes received from the peer.
+    /// Total bytes read from the peer.
     pub bytes_received: u64,
-    /// Total distribution messages sent.
+    /// Total distribution messages admitted for sending. Counted when a
+    /// message is queued or handed to its stream, before the transport
+    /// accepts its bytes.
     pub messages_sent: u64,
     /// Total distribution messages received.
     pub messages_received: u64,
-    /// Total tick frames sent.
+    /// Total tick frames admitted for sending, counted like `messages_sent`.
     pub ticks_sent: u64,
     /// Total tick frames received.
     pub ticks_received: u64,
-    /// Instant of the last inbound event.
+    /// Instant of the last inbound activity. Over TCP and TLS this is the
+    /// last read from the peer, whether or not it completed a frame. Over
+    /// QUIC it is the last decoded frame; control-stream acknowledgements
+    /// advance only the liveness deadline.
     pub last_event_at: Option<Instant>,
     /// Instant the connection was established.
     pub connected_at: Instant,
