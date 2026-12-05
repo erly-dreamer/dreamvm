@@ -11,7 +11,7 @@ use erly_inspect::cluster::{
     process::ProcessInfoKeys,
     system::{NodeFilter, StatisticsKey, SystemFlag, SystemFlagPrevious, SystemInfoKey},
 };
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName};
 
 /// Establish a warmed `(DistConnection, Rpc)` against `fixture` using
 /// `Session::probe` as the readiness sentinel.
@@ -137,7 +137,14 @@ fn load_companion_on_peer(
     }
 }
 
-/// Walk every v0.1 cluster verb against a real OTP node.
+/// Walk the core cluster verbs against a real OTP node.
+///
+/// Covers the registered / whereis / process / application / ets / system
+/// verbs on a [`Session`]. The remaining wrappers (`application_master`,
+/// `application_master_child`, `system_flag`, `nodes_filtered`,
+/// `nodes_connected`, `code_all_loaded`, `code_module_status_all`,
+/// `code_which`) are exercised by `remaining_session_wrappers_against_real_otp`,
+/// and `ets_first_keys` by `ets_first_keys_against_real_otp_with_companion`.
 ///
 /// Asserts structural shape of each result (non-empty lists, expected atoms
 /// in known-present results, expected counts). Does not assert specific
@@ -371,10 +378,23 @@ fn remaining_session_wrappers_against_real_otp() {
         .expect("kernel application should have a master");
     let root = session
         .application_master_child(master, timeout)
-        .expect("application_master_child kernel");
-    assert!(
-        root.is_some(),
-        "kernel application master should report a root supervisor"
+        .expect("application_master_child kernel")
+        .expect("kernel application master should report a root supervisor");
+    // `application_master:get_child/1` returns the application's topmost
+    // supervisor (lib/kernel/src/application_master.erl), which for the
+    // kernel application is the registered `kernel_sup`: the two queries
+    // must agree on its identity.
+    let kernel_sup_target = session
+        .whereis(Atom::known("kernel_sup"), timeout)
+        .expect("whereis kernel_sup")
+        .expect("kernel_sup should be registered");
+    let erly_inspect::cluster::process::WhereisTarget::Pid(kernel_sup_pid) = kernel_sup_target
+    else {
+        panic!("kernel_sup should resolve to a process pid");
+    };
+    assert_eq!(
+        root, kernel_sup_pid,
+        "kernel application master child should be the registered kernel_sup"
     );
 
     let info = session
@@ -395,18 +415,41 @@ fn remaining_session_wrappers_against_real_otp() {
     let previous = session
         .system_flag(SystemFlag::SchedulerWallTime(true), timeout)
         .expect("system_flag scheduler_wall_time");
+    // OTP models scheduler_wall_time as a node-global switch held up by
+    // per-process counters (`erlang.erl::system_flag(scheduler_wall_time,
+    // boolean())` at OTP 29.1.2): enabling from a remote one-shot rpc
+    // worker keeps the measurements on only while that worker lives, so a
+    // cross-call `statistics(scheduler_wall_time)` activity sample is
+    // unreliable by construction and the assertion stays scoped to the
+    // returned values.
     let previous_bool = match previous {
         SystemFlagPrevious::Boolean(value) => value,
         other => panic!("scheduler_wall_time previous value should be Boolean, got {other:?}"),
     };
-    let _ = session
+    let restored = session
         .system_flag(SystemFlag::SchedulerWallTime(previous_bool), timeout)
         .expect("restore scheduler_wall_time");
+    assert!(
+        matches!(restored, SystemFlagPrevious::Boolean(_)),
+        "scheduler_wall_time restore should report the node-global state as a \
+         Boolean, got {restored:?}"
+    );
 
-    let _visible = session
+    // The client connects as a hidden node (no `DFLAG_PUBLISHED`), so the
+    // peer's visible set must exclude it while its connected set includes it.
+    let visible = session
         .nodes_filtered(NodeFilter::Visible, timeout)
         .expect("nodes_filtered visible");
-    let _connected = session.nodes_connected(timeout).expect("nodes_connected");
+    let connected = session.nodes_connected(timeout).expect("nodes_connected");
+    let local = NodeName::parse("erly_wrap@127.0.0.1").expect("local node name");
+    assert!(
+        !visible.iter().any(|n| n == &local),
+        "a hidden client must not appear in the peer's visible set, got: {visible:?}"
+    );
+    assert!(
+        connected.iter().any(|n| n == &local),
+        "the peer must report the established dist connection, got: {connected:?}"
+    );
 
     let loaded = session.code_all_loaded(timeout).expect("code_all_loaded");
     assert!(
@@ -417,11 +460,15 @@ fn remaining_session_wrappers_against_real_otp() {
     let statuses = session
         .code_module_status_all(timeout)
         .expect("code_module_status_all");
+    // OTP reports preloaded modules as `loaded` regardless of disk state
+    // (`code:module_status/1`, `{file, preloaded} -> loaded`). Ignoring the
+    // status would accept any value, including `modified`.
     assert!(
         statuses
             .iter()
-            .any(|(module, _status)| module.as_str() == "erlang"),
-        "code:module_status/0 should include erlang module"
+            .any(|(module, status)| module.as_str() == "erlang"
+                && matches!(status, erly_inspect::cluster::code::ModuleStatus::Loaded)),
+        "code:module_status/0 should report preloaded erlang as Loaded, got: {statuses:?}"
     );
 
     // `erlang` is a preloaded module, so `code:which(erlang)` returns the
@@ -471,7 +518,8 @@ fn codec_delegated_session_verbs_against_real_otp() {
         state.started
     );
 
-    // net_kernel:nodename/0 -- should return the peer's atom node name.
+    // net_kernel:nodename/0 should return the peer's atom node name,
+    // matching the fixture's identity.
     let node_name = session.peer_node_name(timeout).expect("peer_node_name");
     let node_atom = match node_name {
         erly_inspect::net_kernel::NodenameOutcome::Named(a) => a,
@@ -480,12 +528,16 @@ fn codec_delegated_session_verbs_against_real_otp() {
         }
     };
     let node_str = node_atom.as_str();
-    assert!(
-        node_str.contains('@'),
-        "node name should contain '@', got: {node_str}"
+    assert_eq!(
+        node_str,
+        fixture.peer_node_name().as_str(),
+        "peer_node_name should match the fixture peer identity, got: {node_str}"
     );
 
-    // net_kernel:get_net_ticktime/0 -- the default OTP ticktime is 60 seconds.
+    // net_kernel:get_net_ticktime/0: 60 seconds on a fresh node unless a
+    // `set_net_ticktime` transition is in flight. The assertion accepts
+    // either the settled value or an in-flight transition without pinning
+    // the exact default.
     let ticktime = session.net_ticktime(timeout).expect("net_ticktime");
     assert!(
         matches!(
@@ -685,8 +737,12 @@ fn whereis_resolves_a_registered_port() {
 
     // Open a `gen_tcp:listen` socket on an ephemeral port, register the
     // resulting port under a known name, and block forever so the holder
-    // (and its registered port) outlive the harness probe.
-    let eval = "spawn(fun() -> {ok, ListenPort} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]), \
+    // (and its registered port) outlive the harness probe. `inet_backend,
+    // inet` is pinned: the alternative `socket` backend returns a term
+    // (`gen_tcp_socket.erl`'s `{'$inet', gen_tcp_socket, _}` wrapper) that
+    // `register/2` rejects as badarg, so only the inet backend produces a
+    // registered listener port.
+    let eval = "spawn(fun() -> {ok, ListenPort} = gen_tcp:listen(0, [{inet_backend, inet}, {ip, {127,0,0,1}}]), \
                 erlang:register(erly_whereis_port, ListenPort), \
                 register(erly_whereis_port_holder, self()), \
                 receive _ -> ok end end), \
@@ -714,22 +770,10 @@ fn whereis_resolves_a_registered_port() {
     }
 }
 
-// NOTE: a realotp `supervision_tree_dynamic_modules_against_real_otp`
-// test was scoped but deferred. The straightforward routes both hit
-// engineering complications:
-//
-//   1. `simple_one_for_one` supervisors return `dynamic` natively but
-//      require a callback module on the peer. Shipping one would mean
-//      following the `erly-companion-beams` pattern (a per-OTP-major
-//      beam matrix) for a single test, which is the wrong scope cost.
-//   2. Adding a child spec with `modules => dynamic` to an existing
-//      supervisor (e.g. `kernel_sup`) requires the child's start MFA to
-//      return `{ok, Pid}` synchronously. `timer:sleep(infinity)` blocks
-//      the supervisor itself, and the no-callback OTP modules
-//      (`proc_lib:start_link/3` etc.) still require a module with an
-//      `init` callback.
-//
-// The unit test `supervision_tree_simple_one_for_one_dynamic_modules`
-// pins the parser semantics against the exact ETF shape OTP emits;
-// adding a realotp variant is a separate piece of work (beam shipment
-// or a sturdy callback fixture) that exceeds the scope of this fix.
+// Coverage boundary: `supervision_tree` for a `simple_one_for_one`
+// supervisor (which reports `dynamic` child modules) is pinned against the
+// exact ETF shape OTP emits by the unit test
+// `supervision_tree_simple_one_for_one_dynamic_modules`. A realotp variant
+// would need a peer-side callback fixture (shipping a per-OTP-major beam
+// or driving a sturdy callback module from `-eval`) and is a separate
+// piece of work.

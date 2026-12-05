@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::time::Duration;
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
@@ -7,37 +8,59 @@ use erly_inspect::cluster::blocking::{
     NodeFilter, ProcessInfoKeys, SessionError, StartedKind, StatisticsKey, StatisticsValue,
     SupervisorRef, SystemFlag, SystemFlagPrevious, SystemInfoKey, SystemInfoValue,
 };
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName};
 
 /// Establish a warmed [`ClusterClient`] against `fixture` using `probe` as the
 /// readiness sentinel.
 ///
-/// Absorbs the fresh-connection `NodeDown` race: under load, BEAM's
-/// `net_kernel` accepts handshakes a beat before the dist control plane is
-/// fully stable; the first RPC can see `Status::Unknown`.
+/// Absorbs the fresh-connection race: under load, BEAM's `net_kernel`
+/// accepts handshakes a beat before the dist control plane is fully
+/// stable, so the first [`ClusterClient::probe`] can fail with a
+/// transient `NodeDown` / timeout error instead of the peer's name.
 /// `connect_live_with_retry` retries the whole `connect + probe` sequence
-/// until probe returns `Ready`.
+/// until the sentinel reports `Ready`.
 fn connect_to_fixture(fixture: &OtpFixture, local_short: &str) -> ClusterClient {
-    fixture
-        .connect_live_with_retry(
-            local_short,
-            Duration::from_secs(15),
-            |local, peer, cookie, opts| ClusterClient::connect(local, peer, cookie, opts).ok(),
-            |live| match live.probe() {
-                Ok(_) => SentinelStep::Ready,
-                Err(ClusterClientError::NodeDown { .. })
-                | Err(ClusterClientError::RpcTimeout { .. })
-                | Err(ClusterClientError::Cluster {
-                    source: SessionError::NodeDown { .. } | SessionError::Timeout,
-                    ..
-                }) => SentinelStep::Transient,
-                Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
-            },
+    // The retry helper treats a `None` connect as "try again", so the last
+    // connection failure is captured here for the exhaustion diagnostic.
+    let last_connect_error: RefCell<Option<String>> = RefCell::new(None);
+    let client = fixture.connect_live_with_retry(
+        local_short,
+        Duration::from_secs(15),
+        |local, peer, cookie, opts| match ClusterClient::connect(local, peer, cookie, opts) {
+            Ok(live) => Some(live),
+            Err(e) => {
+                *last_connect_error.borrow_mut() = Some(e.to_string());
+                None
+            }
+        },
+        |live| match live.probe() {
+            Ok(_) => SentinelStep::Ready,
+            Err(ClusterClientError::NodeDown { .. })
+            | Err(ClusterClientError::RpcTimeout { .. })
+            | Err(ClusterClientError::Cluster {
+                source: SessionError::NodeDown { .. } | SessionError::Timeout,
+                ..
+            }) => SentinelStep::Transient,
+            Err(e) => SentinelStep::Fatal(format!("probe sentinel: {e:?}")),
+        },
+    );
+    client.unwrap_or_else(|| {
+        panic!(
+            "warmed ClusterClient within 15s (last connect error: {:?})",
+            last_connect_error.borrow()
         )
-        .expect("warmed ClusterClient within 15s")
+    })
 }
 
-/// Walk every v0.1 cluster verb against a real OTP node.
+/// Walk the core cluster verbs against a real OTP node through the blocking
+/// client.
+///
+/// The companion-dependent `ets_first_keys` paths are covered separately:
+/// the companion-free negative path by
+/// `ets_first_keys_returns_companion_required_without_anchor` in this file,
+/// and the companion-loaded positive path by
+/// `cluster::ets_first_keys_against_real_otp_with_companion` in the sibling
+/// `cluster` realotp module.
 ///
 /// Asserts structural shape of each result. Does not assert specific runtime
 /// values that vary between OTP versions or machines.
@@ -100,7 +123,16 @@ fn cluster_live_verbs_against_real_otp() {
     let info = live
         .process_info(init_pid.clone(), ProcessInfoKeys::default_set())
         .expect("process_info");
-    assert!(info.is_some(), "init should be alive");
+    let info = info.expect("init should be alive");
+    // The default key set requests `registered_name`, and `init` must be
+    // reported under its own name: a pid substituted from another
+    // registered process would fail this check.
+    assert_eq!(
+        info.registered_name.as_ref(),
+        Some(&Atom::known("init")),
+        "process_info must report the queried process's registered_name, got: {:?}",
+        info.registered_name
+    );
 
     eprintln!("--- is_alive ---");
     let alive = live.is_alive(init_pid.clone()).expect("is_alive");
@@ -208,6 +240,10 @@ fn cluster_live_verbs_against_real_otp() {
         sys_info.otp_release.is_some(),
         "system_info otp_release should be set"
     );
+    assert!(
+        sys_info.version.as_ref().is_some_and(|v| !v.is_empty()),
+        "system_info version should be populated, got: {sys_info:?}"
+    );
 
     eprintln!("--- memory ---");
     let mem = live.memory().expect("memory");
@@ -231,16 +267,26 @@ fn cluster_live_verbs_against_real_otp() {
     assert!(sched >= 1, "schedulers_online should be >= 1, got: {sched}");
 
     eprintln!("--- system_flag ---");
+    // 9 is distinct from the fresh-node default of 8, so the restore
+    // assertion below can only pass if the first call actually took effect.
     let previous_backtrace = live
-        .system_flag(SystemFlag::BacktraceDepth(8))
+        .system_flag(SystemFlag::BacktraceDepth(9))
         .expect("system_flag backtrace_depth");
     match previous_backtrace {
         SystemFlagPrevious::UnsignedInteger(previous) => {
             let previous = u32::try_from(previous)
                 .expect("current OTP backtrace_depth previous value fits u32");
-            let _ = live
+            let restored = live
                 .system_flag(SystemFlag::BacktraceDepth(previous))
                 .expect("restore system_flag backtrace_depth");
+            // The restore call must report the value the first call put in
+            // effect, closing the write/read loop.
+            assert_eq!(
+                restored,
+                SystemFlagPrevious::UnsignedInteger(9),
+                "restoring backtrace_depth should report the prior call's setting, \
+                 got: {restored:?}"
+            );
         }
         other => panic!("backtrace_depth previous value should be integer, got: {other:?}"),
     }
@@ -250,6 +296,13 @@ fn cluster_live_verbs_against_real_otp() {
 
     eprintln!("--- nodes_connected ---");
     let connected = live.nodes_connected().expect("nodes_connected");
+    // Membership beyond snapshot consistency: the dist client connects as
+    // a hidden node, so the peer's connected set must still include it.
+    let local = NodeName::parse("clivclient@127.0.0.1").expect("local node name");
+    assert!(
+        connected.contains(&local),
+        "the peer must report the established dist connection, got: {connected:?}"
+    );
 
     eprintln!("--- nodes_filtered ---");
     let filtered = live
@@ -262,11 +315,8 @@ fn cluster_live_verbs_against_real_otp() {
 
     eprintln!("--- net_kernel_state ---");
     let state = live.net_kernel_state().expect("net_kernel_state");
-    assert_ne!(
-        state.started,
-        StartedKind::No,
-        "dist should be started for our fixture node"
-    );
+    // The fixture boots with `-sname`, so dist must report the static
+    // start (which also excludes `No`).
     assert_eq!(
         state.started,
         StartedKind::Static,
@@ -305,6 +355,14 @@ fn cluster_live_verbs_against_real_otp() {
     if let NetTicktime::Seconds(n) = ticktime {
         assert!(n > 0, "net tick time should be positive; got {n}");
         eprintln!("net tick time: {n}s");
+    } else if let NetTicktime::ChangingTo(n) = ticktime {
+        // An in-flight transition carries the target value, which must be
+        // a usable tick time too.
+        assert!(
+            n > 0,
+            "in-flight tick-time target should be positive; got {n}"
+        );
+        eprintln!("net tick time: changing to {n}s");
     }
 
     eprintln!("--- globally_registered_names ---");
@@ -328,9 +386,9 @@ fn cluster_live_verbs_against_real_otp() {
 /// CompanionRequired { .. }), .. }`.
 ///
 /// The companion-loaded path (happy path) is covered by
-/// `erly-cluster::tests::realotp::ets_first_keys_against_real_otp_with_companion`,
-/// which owns the `code:load_binary/3` machinery for loading the companion
-/// BEAM into a raw session.
+/// `cluster::ets_first_keys_against_real_otp_with_companion` in the sibling
+/// `cluster` realotp module, which owns the `code:load_binary/3` machinery
+/// for loading the companion BEAM into a raw session.
 #[test]
 fn ets_first_keys_returns_companion_required_without_anchor() {
     let spec = OtpNodeSpec::new("clivcompanion");
