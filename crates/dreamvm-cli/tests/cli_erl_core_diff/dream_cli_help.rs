@@ -139,7 +139,7 @@ fn copied_embedded_binary_doctor_needs_no_checkout_or_external_beam_tools() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("PASS  build provenance: stock DREAM executable"),
+        stdout.contains("PASS  build provenance: no `dreamvm build` provenance stamp"),
         "{stdout}"
     );
     assert!(

@@ -1,17 +1,20 @@
 //! `dreamvm doctor`: runtime and local configuration checks.
 //!
 //! Runs a battery of environment checks and prints `PASS` / `FAIL` with a
-//! one-line reason for each. Exits non-zero if any check fails.
+//! one-line reason for each. Exits non-zero if any check fails. `--compat`
+//! prints the compatibility report instead and runs no checks.
 //!
 //! Checks:
 //! 1. The selected runtime profile and its validated embedded archives.
-//! 2. Stock or assembled-executable build provenance.
-//! 3. EPMD available: external reachable at the configured / default
-//!    `127.0.0.1:4369`, or DREAM embeds its own on boot (CB-5, `--epmd-mode`).
-//! 4. An existing cookie file is valid, or DREAM can create one on first
+//! 2. `DREAMVM_OTP_ROOT` / `DREAMVM_ELIXIR_ROOT` runtime overrides, when set:
+//!    each must have the expected `ebin` directory layout.
+//! 3. Stock or assembled-executable build provenance.
+//! 4. EPMD available: external reachable at the configured / default
+//!    `127.0.0.1:4369`, or DREAM embeds its own on boot (`--epmd-mode`).
+//! 5. The default cookie files are valid, or DREAM can create one on first
 //!    distributed boot.
-//! 5. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
-//! 6. The checkout development toolchain, only when `--mise-toml` requests it.
+//! 6. `/etc/services` readable (required for `getservbyname(3)` in `inet` BIFs).
+//! 7. The checkout development toolchain, only when `--mise-toml` requests it.
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
@@ -40,9 +43,11 @@ pub struct DoctorArgs {
     #[arg(long = "mise-toml", value_name = "FILE")]
     pub mise_toml: Option<PathBuf>,
     /// Print the build-embedded OTP/Elixir/Gleam compatibility report,
-    /// BIF/module matrix counts, active runtime capabilities, and
-    /// architectural boundaries (`dreamvm:compat_report/0`).
-    #[arg(long = "compat")]
+    /// BIF/module matrix counts, the runtime capabilities compiled into this
+    /// executable, and architectural boundaries (`dreamvm:compat_report/0`).
+    /// Prints only the report: the health checks and their options do not
+    /// apply.
+    #[arg(long = "compat", conflicts_with_all = ["epmd_address", "mise_toml"])]
     pub compat: bool,
     /// Emit machine-readable JSON instead of human-readable text.
     #[arg(long = "json")]
@@ -297,7 +302,7 @@ fn format_compat_report_human(
     );
     let _ = writeln!(
         s,
-        "  bucket2_unspecified_orderings:   {}",
+        "  unspecified_orderings:           {}",
         report.boundaries.bucket2_unspecified_orderings.join(", ")
     );
     let _ = writeln!(
@@ -358,6 +363,11 @@ fn format_compat_report_json(report: &dreamvm_host_runtime::compat_report::Compa
     s
 }
 
+/// Write a rendered report to stdout.
+///
+/// A closed stdout (`dreamvm doctor | head -1`) surfaces as `EPIPE`, because
+/// Rust installs `SIG_IGN` for `SIGPIPE`. A reader that stopped listening is
+/// not a doctor failure, so `BrokenPipe` counts as written.
 fn write_report_bytes(bytes: &[u8]) -> Result<(), std::io::Error> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -368,8 +378,12 @@ fn write_report_bytes(bytes: &[u8]) -> Result<(), std::io::Error> {
     }
 }
 
-/// Run all doctor checks (or `--compat` compatibility reporting).
-/// Returns exit code (0 = all pass, 1 = some fail).
+/// Run all doctor checks, or print the `--compat` compatibility report.
+///
+/// Exit status: for the checks, success when every check passes and failure
+/// when any fails; for `--compat`, success once the report is written. Either
+/// mode fails when stdout rejects the report with an error other than a
+/// closed pipe.
 ///
 /// # Panics
 ///
@@ -400,7 +414,7 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
     ];
 
     let any_fail = checks.iter().any(|c| !c.pass);
-    if args.json {
+    let rendered = if args.json {
         let payload = JsonDoctorHealthReport {
             ok: !any_fail,
             checks: &checks,
@@ -408,42 +422,13 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
         let mut rendered =
             serde_json::to_string_pretty(&payload).expect("serialize doctor health JSON");
         rendered.push('\n');
-        if let Err(error) = write_report_bytes(rendered.as_bytes()) {
-            eprintln!("error: cannot write doctor report to stdout: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
-        return if any_fail {
-            std::process::ExitCode::FAILURE
-        } else {
-            std::process::ExitCode::SUCCESS
-        };
-    }
-
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-
-    // A closed stdout (`dreamvm doctor | head -1`) surfaces as `EPIPE` from
-    // `writeln!`, because Rust installs `SIG_IGN` for `SIGPIPE`. Record the
-    // first write failure and keep tallying so the exit code still reflects
-    // every check, rather than taking the process down mid-report.
-    let mut write_error: Option<std::io::Error> = None;
-    for c in &checks {
-        let status = if c.pass { "PASS" } else { "FAIL" };
-        if write_error.is_none()
-            && let Err(error) = writeln!(out, "{status:4}  {}: {}", c.name, c.reason)
-        {
-            write_error = Some(error);
-        }
-    }
-
-    match write_error {
-        // A reader that stopped listening is not a doctor failure.
-        Some(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Some(error) => {
-            eprintln!("error: cannot write doctor report to stdout: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
-        None => {}
+        rendered
+    } else {
+        format_checks_human(&checks)
+    };
+    if let Err(error) = write_report_bytes(rendered.as_bytes()) {
+        eprintln!("error: cannot write doctor report to stdout: {error}");
+        return std::process::ExitCode::FAILURE;
     }
 
     if any_fail {
@@ -451,6 +436,16 @@ pub fn run(args: DoctorArgs, bundle: &dreamvm_core_code::RuntimeBundle) -> std::
     } else {
         std::process::ExitCode::SUCCESS
     }
+}
+
+fn format_checks_human(checks: &[Check]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for c in checks {
+        let status = if c.pass { "PASS" } else { "FAIL" };
+        let _ = writeln!(s, "{status:4}  {}: {}", c.name, c.reason);
+    }
+    s
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +549,7 @@ fn check_runtime_override_paths(
     Check::pass(
         "runtime overrides",
         format!(
-            "validated explicit on-disk override(s): {}",
+            "explicit on-disk override(s) with the expected ebin layout: {}",
             selected.join(", ")
         ),
     )
@@ -565,10 +560,7 @@ fn check_build_provenance(
     build_info: Option<&dreamvm_resources::BuildInfo>,
 ) -> Check {
     let Some(build_info) = build_info else {
-        return Check::pass(
-            "build provenance",
-            "stock DREAM executable (not generated by `dreamvm build`)",
-        );
+        return Check::pass("build provenance", "no `dreamvm build` provenance stamp");
     };
 
     if build_info.runtime_profile != bundle.profile().as_str() {
@@ -630,18 +622,23 @@ fn check_build_provenance(
         );
     }
 
+    // The target, manifest, lockfile and native-crate fields have nothing in
+    // the bundle to compare against; they are reported as the stamp records
+    // them.
     Check::pass(
         "build provenance",
         format!(
-            "assembled executable for {}; manifest {}, lockfile {}, {}; {} application(s), {} native crate(s)",
-            build_info.rust_target,
-            abbreviated_hash(&build_info.manifest_sha256),
-            abbreviated_hash(&build_info.lockfile_sha256),
+            "assembled executable; profile, {} and {} application(s) match \
+             the stamp; stamp also records target {}, manifest {}, lockfile {}, \
+             {} native crate(s)",
             runtime_archive_summary(
                 otp_archive_sha256.as_deref(),
                 elixir_archive_sha256.as_deref()
             ),
             bundled_apps.len(),
+            build_info.rust_target,
+            abbreviated_hash(&build_info.manifest_sha256),
+            abbreviated_hash(&build_info.lockfile_sha256),
             build_info.natives.len()
         ),
     )
@@ -664,18 +661,18 @@ fn abbreviated_hash(hash: &str) -> &str {
     hash.get(..12).unwrap_or(hash)
 }
 
-/// Check 1: EPMD available (embedded or external).
+/// EPMD available (embedded or external).
 ///
 /// Attempts a TCP connect to the EPMD address with a 2-second timeout.
 /// A successful TCP connect means an external EPMD is up and accepting
 /// connections; we do not send the NAMES_REQ so no auth or protocol version
 /// matters.
 ///
-/// CB-5: a DREAM daemon self-hosts EPMD by default (`--epmd-mode auto`):
+/// A DREAM daemon self-hosts EPMD by default (`--epmd-mode auto`):
 /// when no external EPMD answers at the address, the first node binds its own
 /// in-process EPMD daemon -- mirroring OTP `erl`'s first-node-starts-epmd
-/// behaviour. So an unreachable external EPMD is no longer a FAIL: DREAM will
-/// embed one. The check reports which path applies (external reachable, or
+/// behaviour. So an unreachable external EPMD is not a FAIL: DREAM will embed
+/// one. The check reports which path applies (external reachable, or
 /// embedded-on-boot) and only FAILs on a malformed address.
 ///
 /// OTP reference: `lib/kernel/src/erl_epmd.erl` -- connects to `{EpmdHost, EpmdPort}`
@@ -705,17 +702,21 @@ fn check_epmd(addr_str: &str) -> Check {
     }
 }
 
-/// Check an existing DREAM-resolvable cookie, or confirm one can be created.
+/// Check the default cookie files, or confirm one can be created.
 ///
 /// DREAM falls back to OTP's two-tier cookie search when no cookie is supplied
 /// via `--cookie` / `DREAMVM_COOKIE` / `dreamvm.toml`: first `$HOME/.erlang.cookie`,
 /// then the XDG path (`$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back to
-/// `$HOME/.config/erlang/.erlang.cookie`). The daemon resolves through
-/// `erly_epmd::cookie::read_default()`; the doctor probe must accept exactly the same
-/// configurations so it does not FAIL a setup the daemon would happily boot
-/// with. An unreadable or world/group-readable cookie file is flagged as FAIL.
-/// Absence is not a runtime failure: the daemon creates an owner-only cookie
-/// on first distributed boot.
+/// `$HOME/.config/erlang/.erlang.cookie`). This probe searches the same files
+/// in the same order as `erly_epmd::cookie::read_default()`, so an XDG-only
+/// cookie the daemon finds passes here too.
+///
+/// It checks those files only. An explicitly configured cookie bypasses them
+/// and is not inspected, and the verdict applies OTP's strict rules rather
+/// than the configured `cookie_mode`: a world/group-readable file is a FAIL
+/// although the default mode only warns about the mode bits and boots, and
+/// absence is a PASS because the default mode creates an owner-only cookie on first
+/// distributed boot (`fail-if-missing` refuses to start instead).
 ///
 /// Permission check mirrors OTP `auth.erl::check_cookie_permissions/1`
 /// (`lib/kernel/src/auth.erl`): the file must satisfy `mode & 0o077 == 0`
@@ -735,9 +736,13 @@ fn check_cookie_file() -> Check {
 /// Build the ordered cookie search-path list, mirroring
 /// `erly_epmd::cookie::read_default()`'s OTP two-tier resolution.
 ///
-/// 1. `$HOME/.erlang.cookie` (when `$HOME` is set).
+/// 1. `$HOME/.erlang.cookie` (when `$HOME` is set and not empty).
 /// 2. The XDG path: `$XDG_CONFIG_HOME/erlang/.erlang.cookie` when
-///    `$XDG_CONFIG_HOME` is set, else `$HOME/.config/erlang/.erlang.cookie`.
+///    `$XDG_CONFIG_HOME` is set and not empty, else
+///    `$HOME/.config/erlang/.erlang.cookie`.
+///
+/// An empty root is unusable, as in `read_default()`: joining it would name a
+/// path relative to the working directory.
 ///
 /// Pulling the env reads into this pure helper lets the doctor check be tested
 /// with explicit paths -- `#![forbid(unsafe_code)]` blocks `set_var`, so we
@@ -746,6 +751,7 @@ fn cookie_search_paths(
     home: Option<&std::path::Path>,
     xdg: Option<&std::path::Path>,
 ) -> Vec<PathBuf> {
+    let home = home.filter(|h| !h.as_os_str().is_empty());
     let mut paths = Vec::with_capacity(2);
     if let Some(h) = home {
         paths.push(h.join(".erlang.cookie"));
@@ -771,7 +777,7 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
     if candidates.is_empty() {
         return Check::fail(
             "cookie file",
-            "could not determine a cookie path ($HOME and $XDG_CONFIG_HOME both unset)",
+            "no usable cookie path ($HOME and $XDG_CONFIG_HOME are unset or empty)",
         );
     }
 
@@ -916,7 +922,7 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
     }
 }
 
-/// Check 4: `/etc/services` readable.
+/// `/etc/services` readable.
 ///
 /// DREAM's `inet` BIFs use `getservbyname(3)` (via the `/etc/services` file)
 /// to resolve service names like `"http"` to port numbers. If the file is
@@ -1035,7 +1041,7 @@ mod tests {
 
         let check = check_runtime_override_paths(Some(&otp), Some(&elixir));
         assert!(check.pass, "{}", check.reason);
-        assert!(check.reason.contains("validated explicit on-disk"));
+        assert!(check.reason.contains("expected ebin layout"));
 
         let invalid = check_runtime_override_paths(Some(&temp.path().join("missing")), None);
         assert!(!invalid.pass);
@@ -1069,6 +1075,7 @@ mod tests {
         assert!(check.reason.contains("x86_64-unknown-linux-gnu"));
         assert!(check.reason.contains("no runtime archives"));
         assert!(check.reason.contains("1 native crate(s)"));
+        assert!(check.reason.contains("0 application(s)"));
 
         let mut wrong_digest = info.clone();
         wrong_digest.otp_archive_sha256 = Some("not-present".into());
@@ -1115,6 +1122,26 @@ mod tests {
         let check = check_build_provenance(&bundle, Some(&changed));
         assert!(!check.pass);
         assert!(check.reason.contains("Elixir archive digest"));
+    }
+
+    #[test]
+    fn compat_report_rejects_health_check_options() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            doctor: DoctorArgs,
+        }
+
+        assert!(Cli::try_parse_from(["doctor", "--compat", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["doctor", "--compat", "--mise-toml", "mise.toml"]).is_err());
+        assert!(
+            Cli::try_parse_from(["doctor", "--compat", "--epmd-address", "127.0.0.1:1"]).is_err()
+        );
+        // The EPMD default alone does not conflict.
+        let cli = Cli::try_parse_from(["doctor", "--epmd-address", "127.0.0.1:1"]).unwrap();
+        assert!(!cli.doctor.compat);
     }
 
     #[test]
@@ -1275,6 +1302,20 @@ mod tests {
                 PathBuf::from("/home/u/.erlang.cookie"),
                 PathBuf::from("/cfg/erlang/.erlang.cookie"),
             ]
+        );
+    }
+
+    #[test]
+    fn empty_cookie_roots_leave_no_usable_cookie_path() {
+        let empty = PathBuf::new();
+        let paths = cookie_search_paths(Some(&empty), Some(&empty));
+        assert!(paths.is_empty(), "{paths:?}");
+        let check = check_cookie_at(&paths);
+        assert!(!check.pass);
+        assert!(
+            check.reason.contains("no usable cookie path"),
+            "{}",
+            check.reason
         );
     }
 

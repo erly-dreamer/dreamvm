@@ -652,10 +652,12 @@ whether applications are bundled; archive bytes are not re-hashed. Add
 `--mise-toml mise.toml` when checking a source-development checkout.
 
 `doctor --compat` prints the embedded compatibility report: pinned OTP, ERTS,
-Elixir, Gleam, `rebar3`, and Rust versions; active runtime capabilities (`jit`,
-`aot`, `distribution`, `rustler`, `c_openssl`, `pcre2`, `runtime_profile`);
-module and linked native BIF counts; and explicit architectural boundaries.
-Combine with `--json` for the schema matching `dreamvm:compat_report/0`.
+Elixir, Gleam, `rebar3`, and Rust versions; the runtime capabilities compiled
+into the executable (`jit`, `aot`, `distribution`, `rustler`, `c_openssl`,
+`pcre2`, `runtime_profile`); module and linked native BIF counts; and
+explicit architectural boundaries. Combine with `--json` for the schema
+matching `dreamvm:compat_report/0`. It runs no health checks, so it rejects
+`--epmd-address` and `--mise-toml`.
 
 ### Debug, export incidents, bisect commits, and serve MCP (`dreamvm debug`, `dreamvm mcp`)
 
