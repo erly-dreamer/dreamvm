@@ -10,9 +10,18 @@
 //! testing exists to surface (wrong UTF-8 slicing, atom-index misread,
 //! arity extraction off-by-one).
 //!
-//! `module_md5` assertion: the oracle encodes the `beam_lib:md5/1` digest
-//! as a hex string under the `module_md5` key. We assert our
-//! `ParsedBeam::module_md5()` produces the same 16 bytes.
+//! Each entry's `digest_hex` is the hex text of an ETF-encoded map. The
+//! decoded sections compared are the atom, export, import and local
+//! tables, the `Attr`, `CInf`, `Dbgi`, `LitT` and (when present) `Docs`
+//! payloads, the chunk-id set, and the module MD5. Other decoded chunks
+//! (`Line`, `Recs`, `DbgB`) appear only in the chunk-id set; `Recs` and
+//! `DbgB` also feed the MD5, `Line` does not. Their decoded values are
+//! covered by the real-fixture tests.
+//!
+//! `module_md5` assertion: inside that ETF map, the `module_md5` key holds
+//! the `beam_lib:md5/1` digest rendered as hex: a list of 16 two-character
+//! charlists. We flatten it back into the 32-character hex string and
+//! assert our `ParsedBeam::module_md5()` produces the same 16 bytes.
 
 use erly_beam::{DebugInfo, ParsedBeam};
 use erly_etf::Term;
@@ -557,23 +566,29 @@ fn beam_oracle_matches_our_decoder() {
 
         // -----------------------------------------------------------------
         // documentation: oracle decodes the Docs chunk's ETF blob and emits
-        // the resulting term verbatim. Only entries carrying a Docs chunk
-        // hit this branch (the probe omits the key for entries without one).
+        // the resulting term verbatim. The probe omits the key for entries
+        // without a Docs chunk, so the fixture's own chunk inventory decides
+        // whether the comparison must run.
         // -----------------------------------------------------------------
-        if let Some(docs_term) = get("documentation") {
-            let our_docs = parsed
-                .documentation()
-                .unwrap_or_else(|| {
-                    panic!("[{desc}] Docs chunk absent but oracle has documentation")
-                })
-                .unwrap_or_else(|e| panic!("[{desc}] Docs ETF decode failed: {e:?}"));
-            // Docs payloads embed maps whose Vec<(K, V)> ordering depends on
-            // beam_lib's binary_to_term order vs ours; compare structurally
-            // with map values treated as multisets.
-            assert!(
-                terms_match_unordered_maps(&our_docs, &docs_term),
-                "[{desc}] documentation mismatch:\n ours: {our_docs:?}\n oracle: {docs_term:?}"
-            );
+        match (get("documentation"), parsed.documentation()) {
+            (None, None) => {}
+            (Some(_), None) => {
+                panic!("[{desc}] Docs chunk absent but oracle has documentation")
+            }
+            (None, Some(_)) => {
+                panic!("[{desc}] fixture has a Docs chunk but oracle has no documentation")
+            }
+            (Some(docs_term), Some(our_docs)) => {
+                let our_docs =
+                    our_docs.unwrap_or_else(|e| panic!("[{desc}] Docs ETF decode failed: {e:?}"));
+                // Docs payloads embed maps whose Vec<(K, V)> ordering depends on
+                // beam_lib's binary_to_term order vs ours; compare structurally
+                // with map values treated as multisets.
+                assert!(
+                    terms_match_unordered_maps(&our_docs, &docs_term),
+                    "[{desc}] documentation mismatch:\n ours: {our_docs:?}\n oracle: {docs_term:?}"
+                );
+            }
         }
     }
 }

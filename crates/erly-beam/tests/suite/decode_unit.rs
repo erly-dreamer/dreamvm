@@ -10,6 +10,7 @@ use erly_beam::{
     AtomEncoding, AtomError, BeamError, Chunk, DebugInfo, EncodeError, LineEntry, LineFile,
     ParsedBeam, encode_chunks,
 };
+use erly_etf::DecodeError;
 
 // ---------------------------------------------------------------------------
 // BEAM builder helper
@@ -907,17 +908,15 @@ fn parse_compile_info_decodes_etf() {
 
 #[test]
 fn parse_documentation_decodes_etf() {
-    // Docs chunk holds an ETF-encoded EEP 48 docs_v1 record. Build a
-    // minimal but structurally faithful term and assert it round-trips.
+    // Docs chunk holds an ETF-encoded EEP 48 docs_v1 record. The decoder
+    // checks only the ETF encoding, not the EEP 48 schema; build a small
+    // docs_v1 envelope (annotation `{Line, Column}`) and assert it
+    // round-trips.
     use erly_etf::Term;
     use erly_symbols::Atom;
 
     let docs_v1 = Term::Atom(Atom::from_utf8(b"docs_v1").unwrap());
-    let anno = Term::Tuple(vec![
-        Term::Integer(0),
-        Term::Integer(0),
-        Term::Atom(Atom::from_utf8(b"undefined").unwrap()),
-    ]);
+    let anno = Term::Tuple(vec![Term::Integer(1), Term::Integer(1)]);
     let beam_lang = Term::Atom(Atom::from_utf8(b"erlang").unwrap());
     let format = Term::Binary(b"text/markdown".to_vec());
     let module_doc = Term::Atom(Atom::from_utf8(b"none").unwrap());
@@ -973,7 +972,13 @@ fn parse_attributes_etf_decode_failure() {
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.attributes().expect("Attr chunk should be present");
     assert!(
-        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"Attr"),
+        matches!(
+            result,
+            Err(BeamError::EtfDecode {
+                chunk,
+                source: DecodeError::UnknownTag(0xFF)
+            }) if &chunk == b"Attr"
+        ),
         "expected EtfDecode with chunk=Attr for malformed ETF, got {result:?}"
     );
 }
@@ -995,7 +1000,13 @@ fn parse_compile_info_etf_decode_failure() {
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.compile_info().expect("CInf chunk should be present");
     assert!(
-        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"CInf"),
+        matches!(
+            result,
+            Err(BeamError::EtfDecode {
+                chunk,
+                source: DecodeError::UnknownTag(0xFF)
+            }) if &chunk == b"CInf"
+        ),
         "expected EtfDecode with chunk=CInf for malformed ETF, got {result:?}"
     );
 }
@@ -1019,7 +1030,13 @@ fn parse_documentation_etf_decode_failure() {
         .documentation()
         .expect("Docs chunk should be present");
     assert!(
-        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"Docs"),
+        matches!(
+            result,
+            Err(BeamError::EtfDecode {
+                chunk,
+                source: DecodeError::UnknownTag(0xFF)
+            }) if &chunk == b"Docs"
+        ),
         "expected EtfDecode with chunk=Docs for malformed ETF, got {result:?}"
     );
 }
@@ -1053,7 +1070,9 @@ fn beam_with_dbgi(dbgi_payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn parse_dbgi_empty() {
-    // Empty Dbgi payload: compiled with +strip / no_debug_info.
+    // A Dbgi chunk with an empty payload. The OTP compiler never writes
+    // one (it emits a debug_info_v1 envelope even without debug_info),
+    // but the decoder admits it as DebugInfo::Empty.
     let beam = beam_with_dbgi(&[]);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
@@ -1065,7 +1084,7 @@ fn parse_dbgi_empty() {
 
 #[test]
 fn parse_dbgi_encrypted() {
-    // Encrypted form: <0, 7, "des3_cbc", fake_ciphertext>.
+    // Encrypted form: <0, 8, "des3_cbc", fake_ciphertext>.
     let mode_name = b"des3_cbc"; // 8 bytes
     let ciphertext = b"\xDE\xAD\xBE\xEF";
     let mut payload = Vec::new();
@@ -1098,9 +1117,13 @@ fn parse_dbgi_encrypted_truncated_mode() {
     let beam = beam_with_dbgi(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for truncated mode, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Dbgi");
     assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
-        "expected UnexpectedTermShape for truncated mode, got {result:?}"
+        detail.contains("mode-name length 99 exceeds"),
+        "got: {detail}"
     );
 }
 
@@ -1183,10 +1206,11 @@ fn parse_dbgi_elixir_backend() {
 
     match result {
         Ok(DebugInfo::Elixir {
-            version: _,
+            version,
             metadata: m,
             specs: s,
         }) => {
+            assert_eq!(version.as_str(), "elixir_v1");
             assert_eq!(m, metadata, "metadata should round-trip");
             assert_eq!(s, specs, "specs should round-trip");
         }
@@ -1227,9 +1251,13 @@ fn parse_dbgi_not_a_tuple() {
     let beam = beam_with_dbgi(&blob);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
-        "expected UnexpectedTermShape for non-tuple, got {result:?}"
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for non-tuple, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Dbgi");
+    assert_eq!(
+        detail,
+        "expected 3-tuple {debug_info_v1, Backend, Data}, got atom `not_a_tuple`"
     );
 }
 
@@ -1246,9 +1274,13 @@ fn parse_dbgi_wrong_tuple_arity() {
     let beam = beam_with_dbgi(&blob);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
-        "expected UnexpectedTermShape for 2-tuple, got {result:?}"
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for 2-tuple, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Dbgi");
+    assert_eq!(
+        detail,
+        "expected 3-tuple {debug_info_v1, Backend, Data}, got tuple/2"
     );
 }
 
@@ -1266,9 +1298,13 @@ fn parse_dbgi_wrong_head_atom() {
     let beam = beam_with_dbgi(&blob);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
-        "expected UnexpectedTermShape for wrong head atom, got {result:?}"
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for wrong head atom, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Dbgi");
+    assert_eq!(
+        detail,
+        "expected atom debug_info_v1 at position 0, got atom `not_debug_info_v1`"
     );
 }
 
@@ -1286,9 +1322,13 @@ fn parse_dbgi_non_atom_backend() {
     let beam = beam_with_dbgi(&blob);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
-        "expected UnexpectedTermShape for non-atom backend, got {result:?}"
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for non-atom backend, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Dbgi");
+    assert_eq!(
+        detail,
+        "expected atom backend at position 1, got integer 42"
     );
 }
 
@@ -1306,9 +1346,15 @@ fn parse_dbgi_erlang_wrong_data_shape() {
     let beam = beam_with_dbgi(&blob);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Dbgi"),
-        "expected UnexpectedTermShape for wrong erl_abstract_code data shape, got {result:?}"
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!(
+            "expected UnexpectedTermShape for wrong erl_abstract_code data shape, got {result:?}"
+        );
+    };
+    assert_eq!(&chunk, b"Dbgi");
+    assert_eq!(
+        detail,
+        "expected erl_abstract_code 2-tuple {AbstractCode, CompileOpts}, got atom `not_a_tuple`"
     );
 }
 
@@ -1332,7 +1378,13 @@ fn parse_dbgi_etf_decode_failure() {
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.dbgi().expect("Dbgi chunk should be present");
     assert!(
-        matches!(result, Err(BeamError::EtfDecode { chunk, .. }) if &chunk == b"Dbgi"),
+        matches!(
+            result,
+            Err(BeamError::EtfDecode {
+                chunk,
+                source: DecodeError::UnknownTag(0xFF)
+            }) if &chunk == b"Dbgi"
+        ),
         "expected EtfDecode for bad ETF payload, got {result:?}"
     );
 }
@@ -1351,9 +1403,10 @@ fn parse_dbgi_etf_decode_failure() {
 
 /// Encode a BEAM tagged value covering all three positive-N forms used
 /// in line streams: 1-byte for `N < 16`, 2-byte for `N < 0x800`, and the
-/// N-byte form (Num in [2, 8]) for larger values. The huge form
-/// (Num > 8) isn't reachable with `u32` line numbers (4 bytes max) so we
-/// don't emit it.
+/// N-byte form (Num in [2, 8]) for larger values. A `u32` needs at most
+/// 4 magnitude bytes plus one leading zero byte when its top bit is set
+/// (keeping the value positive), so at most 5 bytes: the huge form
+/// (Num > 8) is never needed.
 fn encode_tag_byte(tag: u8, value: u32) -> Vec<u8> {
     if value < 16 {
         vec![(value as u8) << 4 | tag]
@@ -1468,7 +1521,7 @@ fn parse_line_minimal() {
     // file index starts at 0, so this emits a bare tag_i(1) with no
     // preceding tag_a -- the exact shape an ordinary single-file module
     // produces. No extra fnames (the source is not in `files`).
-    let payload = build_line_chunk(0, 0, 5, &[(0, 1)], &[]);
+    let payload = build_line_chunk(0, 3, 5, &[(0, 1)], &[]);
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let table = parsed
@@ -1477,6 +1530,8 @@ fn parse_line_minimal() {
         .expect("Line chunk should decode");
 
     assert_eq!(table.version, 0);
+    assert_eq!(table.flags, 3);
+    assert_eq!(table.num_instr, 5);
     assert_eq!(table.entries.len(), 1);
     assert_eq!(table.files.len(), 0);
     assert_eq!(table.entries[0].file, LineFile::Source);
@@ -1497,7 +1552,7 @@ fn parse_line_file_index_change() {
         .expect("Line chunk should decode");
 
     assert_eq!(table.entries.len(), 2);
-    assert_eq!(table.files.len(), 1);
+    assert_eq!(table.files, ["b.hrl"]);
     assert_eq!(table.entries[0].file, LineFile::Source);
     assert_eq!(table.entries[0].line, 1);
     assert_eq!(table.entries[1].file, LineFile::Named(0));
@@ -1595,9 +1650,41 @@ fn parse_line_truncated_stream() {
     let beam = beam_with_line(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.lines().expect("Line chunk should be present");
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for truncated stream, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Line");
+    // Header is 20 bytes; the two one-byte tokens end at offset 22.
     assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
-        "expected UnexpectedTermShape for truncated stream, got {result:?}"
+        detail.contains("truncated tagged value at offset 22 while reading entry 1"),
+        "got: {detail}"
+    );
+}
+
+#[test]
+fn parse_line_huge_form_value_rejected() {
+    // A huge-form tagged value (first byte 0xF8 | tag) never appears in a
+    // line table. It is rejected with its own diagnostic, distinct from
+    // truncation.
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+    payload.extend_from_slice(&0u32.to_be_bytes()); // num_fnames = 0
+    payload.push(0xF8 | 1); // huge-form tag_i
+    payload.extend_from_slice(&[0u8; 16]); // bytes that would follow
+
+    let beam = beam_with_line(&payload);
+    let parsed = ParsedBeam::parse(&beam).expect("should parse");
+    let result = parsed.lines().expect("Line chunk should be present");
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for a huge-form value, got {result:?}");
+    };
+    assert_eq!(&chunk, b"Line");
+    assert!(
+        detail.contains("unsupported huge-form tagged value at offset 20 while reading entry 0"),
+        "got: {detail}"
     );
 }
 
@@ -1772,10 +1859,20 @@ fn parse_line_tag_a_zero_is_source() {
         .expect("Line chunk should be present")
         .expect("Line chunk should decode");
 
-    assert_eq!(table.entries.len(), 2);
-    assert_eq!(table.entries[0].file, LineFile::Named(0));
-    assert_eq!(table.entries[1].file, LineFile::Source);
-    assert_eq!(table.entries[1].line, 2);
+    assert_eq!(table.files, ["inc.hrl"]);
+    assert_eq!(
+        table.entries,
+        [
+            LineEntry {
+                file: LineFile::Named(0),
+                line: 1
+            },
+            LineEntry {
+                file: LineFile::Source,
+                line: 2
+            },
+        ]
+    );
 }
 
 #[test]
@@ -1809,35 +1906,46 @@ fn parse_line_leading_tag_i_is_source() {
 fn parse_line_value_exceeds_u32() {
     // Hand-construct a 5-byte tag_i token whose value is 2^32 (positive,
     // but past u32::MAX). The decoder must reject rather than silently
-    // truncate via `as u32`.
-    //
-    // num_fnames=1 so tag_a(1) passes the bounds check and the test
-    // reaches the tag_i overflow path.
-    let mut payload: Vec<u8> = Vec::new();
-    payload.extend_from_slice(&0u32.to_be_bytes()); // ver
-    payload.extend_from_slice(&0u32.to_be_bytes()); // bits
-    payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
-    payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
-    payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
-    // tag_a(1): wire fname index 1 is within range (1..=1).
-    payload.extend(encode_tag_byte(2 /* tag_a */, 1));
-    // Hand-built 5-byte tag_i token: first byte = ((5-2) << 5) | tag_i | 0x18
-    // = (3 << 5) | 1 | 0x18 = 0x60 | 0x19 = 0x79. Payload 2^32: five
-    // bytes [0x01, 0, 0, 0, 0] (top bit clear, so it stays positive).
-    payload.push(0x79);
-    payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
-    // fname entry: "x.erl" (satisfies num_fnames=1; reached after stream).
-    let name = b"x.erl";
-    payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    payload.extend_from_slice(name);
+    // truncate via `as u32`, both for a line in the module's own source
+    // and for one after a tag_a file marker.
+    for named_file in [false, true] {
+        let mut payload: Vec<u8> = Vec::new();
+        payload.extend_from_slice(&0u32.to_be_bytes()); // ver
+        payload.extend_from_slice(&0u32.to_be_bytes()); // bits
+        payload.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+        payload.extend_from_slice(&1u32.to_be_bytes()); // num_lines = 1
+        payload.extend_from_slice(&1u32.to_be_bytes()); // num_fnames = 1
+        if named_file {
+            // tag_a(1): wire fname index 1 is within range (1..=1).
+            payload.extend(encode_tag_byte(2 /* tag_a */, 1));
+        }
+        let token_offset = payload.len() - 20;
+        // Hand-built 5-byte tag_i token: first byte = ((5-2) << 5) | tag_i | 0x18
+        // = (3 << 5) | 1 | 0x18 = 0x60 | 0x19 = 0x79. Payload 2^32: five
+        // bytes [0x01, 0, 0, 0, 0] (top bit clear, so it stays positive).
+        payload.push(0x79);
+        payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
+        // fname entry: "x.erl" (satisfies num_fnames=1; reached after stream).
+        let name = b"x.erl";
+        payload.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        payload.extend_from_slice(name);
 
-    let beam = beam_with_line(&payload);
-    let parsed = ParsedBeam::parse(&beam).expect("should parse");
-    let result = parsed.lines().expect("Line chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"Line"),
-        "expected UnexpectedTermShape for tag_i value > u32::MAX, got {result:?}"
-    );
+        let beam = beam_with_line(&payload);
+        let parsed = ParsedBeam::parse(&beam).expect("should parse");
+        let result = parsed.lines().expect("Line chunk should be present");
+        let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+            panic!("expected UnexpectedTermShape for tag_i value > u32::MAX, got {result:?}");
+        };
+        assert_eq!(&chunk, b"Line");
+        assert_eq!(
+            detail,
+            format!(
+                "Line stream: tag_i value 4294967296 at offset {} exceeds u32::MAX",
+                20 + token_offset
+            ),
+            "named_file = {named_file}"
+        );
+    }
 }
 
 #[test]
@@ -1962,9 +2070,10 @@ fn parse_line_tag_a_fname_index_out_of_range() {
 //
 // Wire format for the full chunk:
 //   <<MarkerOrSize:32, Body/binary>>
-//   - MarkerOrSize == 0: OTP 28+; Body is the literal table directly.
-//   - MarkerOrSize != 0: OTP 27 and earlier; Body is zlib-compressed;
-//     MarkerOrSize is the original byte size (sanity-check after decompression).
+//   - MarkerOrSize == 0: Body is the literal table directly (OTP 28+ default).
+//   - MarkerOrSize != 0: Body is zlib-compressed (OTP 27 and earlier, and
+//     the current compiler's `compressed_literals` option); MarkerOrSize is
+//     the original byte size (sanity-check after decompression).
 //
 // Literal table body:
 //   <<NumLits:32, [<<EntrySize:32, EtfBlob:EntrySize/binary>>]>>
@@ -1993,7 +2102,7 @@ fn build_litt_uncompressed(table: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Wrap a literal table in the OTP-27-style compressed LitT chunk envelope:
+/// Wrap a literal table in the compressed LitT chunk envelope:
 /// `<<OriginalSize:32, ZlibCompressedBody>>`.
 #[cfg(feature = "deflate")]
 fn build_litt_compressed(table: &[u8]) -> Vec<u8> {
@@ -2071,9 +2180,9 @@ fn parse_litt_uncompressed_one_atom() {
 
 #[test]
 fn parse_litt_uncompressed_mixed() {
-    // Multiple literals exercising every ETF variant a real OTP module
-    // is likely to embed in its literal table: small int, int, atom,
-    // binary, tuple, proper list, improper list, float, map.
+    // Multiple literals of the kinds a real OTP module commonly embeds in
+    // its literal table: small int, int, atom, binary, tuple, proper
+    // list, float, map.
     use erly_etf::{EtfFloat, Term};
     use erly_symbols::Atom;
 
@@ -2115,9 +2224,9 @@ fn parse_litt_uncompressed_mixed() {
 
 #[test]
 fn parse_litt_marker_exceeds_cap() {
-    // Hostile marker_or_size of 0x40_00_00_01 (64 MiB + 1) -- above the
-    // MAX_LITERAL_TABLE_SIZE cap. Must reject before any decompression
-    // is attempted.
+    // Hostile marker_or_size of 0x4000_0001 (1 GiB + 1), above the
+    // 64 MiB literal-table cap. The size check rejects it with a typed
+    // error; the body that follows is not valid zlib.
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&0x4000_0001u32.to_be_bytes());
     payload.extend_from_slice(&[0u8; 16]); // some bytes; never read
@@ -2125,9 +2234,13 @@ fn parse_litt_marker_exceeds_cap() {
     let beam = beam_with_litt(&payload);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     let result = parsed.literals().expect("LitT chunk should be present");
-    assert!(
-        matches!(result, Err(BeamError::UnexpectedTermShape { chunk, .. }) if &chunk == b"LitT"),
-        "expected UnexpectedTermShape for over-cap marker, got {result:?}"
+    let Err(BeamError::UnexpectedTermShape { chunk, detail }) = result else {
+        panic!("expected UnexpectedTermShape for over-cap marker, got {result:?}");
+    };
+    assert_eq!(&chunk, b"LitT");
+    assert_eq!(
+        detail,
+        "LitT marker_or_size 1073741825 exceeds 67108864-byte cap"
     );
 }
 
@@ -2137,13 +2250,11 @@ fn parse_litt_marker_exceeds_cap() {
 #[cfg(feature = "deflate")]
 #[test]
 fn parse_litt_compressed_round_trip() {
-    // Same mixed literals, but wrapped in the OTP-27-style compressed
-    // envelope. Decoded result should match the uncompressed round-trip.
+    // Four literals (atom, int, binary, tuple) wrapped in the compressed
+    // envelope; each must decode back to its original.
     //
     // Note: this test compresses with `flate2` and decompresses with `flate2`,
-    // so it does not verify interop with OTP's `zlib:compress/1`. That gap
-    // is covered by a deferred real pre-OTP-28 fixture -- see the scope
-    // doc's Deferred section (item 5).
+    // so it does not verify interop with OTP's `zlib:compress/1`.
     use erly_etf::Term;
     use erly_symbols::Atom;
 

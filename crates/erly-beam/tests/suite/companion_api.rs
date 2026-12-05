@@ -9,30 +9,25 @@
 use erly_beam::ParsedBeam;
 use erly_beam::companion::{COMPANION_PROTOCOL_VSN, all, for_otp_major};
 
+/// The `[[erlang]]` majors from the workspace `otp-matrix.toml`.
 fn matrix_erlang_majors() -> Vec<u32> {
+    #[derive(serde::Deserialize)]
+    struct Matrix {
+        erlang: Vec<ErlangRow>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ErlangRow {
+        major: u32,
+    }
+
     let matrix = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(std::path::Path::parent)
         .expect("crate lives under <workspace>/crates")
         .join("otp-matrix.toml");
     let text = std::fs::read_to_string(&matrix).expect("read otp-matrix.toml");
-    let mut majors = Vec::new();
-    let mut in_erlang_row = false;
-    for line in text.lines().map(str::trim) {
-        match line {
-            "[[erlang]]" => in_erlang_row = true,
-            "[[elixir]]" | "[canonical]" => in_erlang_row = false,
-            _ if in_erlang_row && line.starts_with("major = ") => {
-                let major = line
-                    .trim_start_matches("major = ")
-                    .parse::<u32>()
-                    .expect("matrix major is integer");
-                majors.push(major);
-            }
-            _ => {}
-        }
-    }
-    majors
+    let matrix: Matrix = toml::from_str(&text).expect("otp-matrix.toml parses");
+    matrix.erlang.into_iter().map(|row| row.major).collect()
 }
 
 #[test]
@@ -101,10 +96,8 @@ fn vsn_matches_protocol() {
 #[test]
 fn for_otp_major_hits() {
     for major in matrix_erlang_majors() {
-        assert!(
-            for_otp_major(major).is_some(),
-            "expected Some for OTP {major}"
-        );
+        let entry = for_otp_major(major).unwrap_or_else(|| panic!("expected Some for OTP {major}"));
+        assert_eq!(entry.otp_major, major, "lookup returned the wrong entry");
     }
     assert!(for_otp_major(99).is_none(), "expected None for OTP 99");
 }
@@ -114,8 +107,10 @@ fn for_otp_major_hits() {
 #[test]
 fn for_otp_major_below_range_returns_none() {
     // 0 and the version just below the lowest bundled major should both
-    // return None.  If the supported range is ever extended downward this
-    // test will fail loudly, which is the right signal.
+    // return None. The second check follows the bundled range, so it keeps
+    // passing if that range is extended downward. The fixed 0 check only
+    // rejects a lookup for zero; `entries_match_otp_matrix_erlang_rows`
+    // pins the actual majors.
     assert!(for_otp_major(0).is_none(), "expected None for OTP 0");
     let lowest = all().iter().map(|b| b.otp_major).min().unwrap();
     if lowest > 0 {
@@ -142,13 +137,12 @@ fn for_otp_major_above_range_returns_none() {
 
 // --- BEAM-file structural validation ---
 
-/// Each bundled `.beam` must parse cleanly through `erly-beam`
-/// and expose an `Attr` chunk whose `vsn` attribute matches the API's
-/// `companion_vsn` field.  This is the integration bridge between the
-/// bundled blobs and the format-crate stack: a blob that `all()` accepts
-/// but that `erly-beam` rejects (e.g. due to a corrupt IFF
-/// header or malformed ETF payload) would go undetected without this
-/// test.
+/// Each bundled `.beam` must parse cleanly through `erly-beam` and
+/// expose an `Attr` chunk whose `vsn` attribute matches the API's
+/// `companion_vsn` field. `all()` already parses each blob and checks its
+/// `vsn` on first access; this test re-derives that value independently
+/// and also checks that the declared module atom matches the `module`
+/// field.
 #[test]
 fn bundled_beams_parse_cleanly() {
     for entry in all() {
