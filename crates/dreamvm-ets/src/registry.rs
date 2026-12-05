@@ -2397,6 +2397,11 @@ impl CoreEtsRegistry {
 
     /// Creates and publishes a new 4-mode ETS table, returning `(table, handle_word)`.
     ///
+    /// `owner_pid` is stored verbatim as the table's owning process; this
+    /// boundary does not verify that it names a live process (the host reports
+    /// owner exit through [`CoreEtsRegistry::handle_owner_exit`]). Heir
+    /// liveness is checked when `is_process_alive` is supplied.
+    ///
     /// # Errors
     /// Returns `HeapErr::BadArg` on invalid options (`keypos == 0`, `ordered_set` with
     /// `ExplicitLocks`) or duplicate `named_table` name, and `HeapErr::SystemLimit` when
@@ -2876,6 +2881,10 @@ impl CoreEtsRegistry {
     }
 
     /// Updates protection and/or heir options (`ets:setopts/2`), owner-only.
+    ///
+    /// A protection change does not recompute the creation-time concurrency
+    /// settings; `read_concurrency` / `write_concurrency` stay frozen as
+    /// selected by [`effective_write_concurrency`] at creation.
     ///
     /// # Errors
     /// Returns `HeapErr::BadArg` if table is missing, `caller != owner`, or options are invalid.
@@ -5401,8 +5410,6 @@ pub struct CoreEtsBifEnv<'ctx, 'call, 'vm> {
     pub on_self_message: Option<&'vm mut dyn FnMut(DetachedRow)>,
     /// Configured VM scheduler count for `ets:internal_request_all/0` (`0` defaults to `1`).
     pub scheduler_count: usize,
-    /// Stashed offending term when returning an error.
-    pub bad_culprit: RawWord,
 }
 
 /// Zero-`dyn` static ETS BIF entrypoint returning single-register [`BifRet<'call>`] (`8 B` in `rax`).
@@ -5414,7 +5421,7 @@ pub type CoreEtsBifFn = for<'ctx, 'call, 'vm> fn(
 /// Static entry in [`CORE_ETS_BIF_TABLE`].
 #[derive(Clone, Copy)]
 pub struct CoreEtsBifEntry {
-    /// BEAM module (`"ets"`).
+    /// BEAM module (`"ets"`, or `"erts_internal"` for its ETS helpers).
     pub module: &'static str,
     /// BEAM function name.
     pub name: &'static str,
@@ -6978,8 +6985,9 @@ fn resolve_core_ets_for_env_slow(key: u64) -> Arc<CoreEtsRegistry> {
     arc
 }
 
-/// Resolves `tab_word` via the 4-slot thread-local `Weak<CoreEtsTable>` cache (`0` global
-/// `CoreEtsRegistry` `RwLock`, `0` `SipHash`, `0` `OriginAlloc<Ets>` retention).
+/// Resolves `tab_word` through the 4-slot thread-local `Weak<CoreEtsTable>` cache.
+/// Eligible cache hits need no global `CoreEtsRegistry` `RwLock`, no `SipHash`, and no
+/// `OriginAlloc<Ets>` retention; a miss resolves through [`resolve_fast_table_miss`].
 #[inline(always)]
 fn resolve_fast_table(
     env: &CoreBifEnv<'_, '_, '_>,
@@ -7239,11 +7247,8 @@ fn dispatch_via_core_bif_env<'call, const NEEDS_HOOKS: bool>(
         on_transfer: None,
         on_self_message: None,
         scheduler_count: 1,
-        bad_culprit: env.bad_culprit,
     };
-    let ret = f(&mut ets_env, args);
-    env.bad_culprit = ets_env.bad_culprit;
-    ret
+    f(&mut ets_env, args)
 }
 
 #[cold]
@@ -7287,11 +7292,8 @@ fn dispatch_via_core_bif_env_with_hooks<'call>(
             .as_ref()
             .map(|_| &mut self_msg_cb as _),
         scheduler_count: hooks.scheduler_count.max(1),
-        bad_culprit: env.bad_culprit,
     };
-    let ret = f(&mut ets_env, args);
-    env.bad_culprit = ets_env.bad_culprit;
-    ret
+    f(&mut ets_env, args)
 }
 
 /// `[{Id, Size, Refc}]` for binary descriptors, in order (`erts_bld_bin_list`).
@@ -7316,7 +7318,9 @@ pub const fn core_bif_link_anchor() -> usize {
 
 macro_rules! declare_core_ets_bifs {
     ($(($module:tt, $bif_name:tt, $arity:tt, $direct_fn:ident, $compat_fn:ident, $shim_fn:ident)),* $(,)?) => {
-        /// Complete direct `ets:*` BIF table for `dreamvm-core-exec` and `dreamvm-cli`.
+        /// Complete direct `ets:*` / `erts_internal:*` BIF table. The `#[bif]`
+        /// compatibility wrappers below dispatch onto these entries through
+        /// [`CoreEtsBifEnv`]; [`CoreEtsBifRegistry`] resolves and calls them directly.
         pub static CORE_ETS_BIF_TABLE: &[CoreEtsBifEntry] = &[
             $(
                 CoreEtsBifEntry {

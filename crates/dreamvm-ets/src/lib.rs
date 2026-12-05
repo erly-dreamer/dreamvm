@@ -18,7 +18,11 @@
 //! let registry = CoreEtsRegistry::new();
 //! let owner = RawWord::pid(1, 0);
 //! let mut region = RegionOwner::with_capacity(1024, 256);
-//! let _ = region
+//!
+//! // Without the `named_table` option the name atom stays unregistered: this
+//! // table is anonymous and is addressed by the returned `handle` tid
+//! // reference, while the name remains visible as `ets:info(T, name)`.
+//! let ((table, _handle), overflow) = region
 //!     .with_heap_mut(|h| {
 //!         registry
 //!             .create_table(
@@ -36,7 +40,26 @@
 //!             .expect("create table")
 //!     })
 //!     .expect("heap mut");
+//! assert!(overflow.is_none());
 //! assert_eq!(registry.table_count(), 1);
+//!
+//! let (inserted, overflow) = region
+//!     .with_heap_mut(|h| {
+//!         let row = h.alloc_tuple2(RawWord::small(1), RawWord::small(42));
+//!         table.insert_in_heap(h, owner, row)
+//!     })
+//!     .expect("heap mut");
+//! assert!(overflow.is_none());
+//! inserted.expect("insert");
+//!
+//! let (found, overflow) = region
+//!     .with_heap_mut(|h| table.lookup_in_heap(h, owner, RawWord::small(1)))
+//!     .expect("heap mut");
+//! assert!(overflow.is_none());
+//! assert!(
+//!     !found.expect("lookup").is_nil(),
+//!     "the inserted row is found by key"
+//! );
 //! ```
 //!
 //! # Background: ETS for a Rust reader
@@ -54,9 +77,10 @@
 //!
 //! - [`CoreEtsRegistry`] and [`CoreEtsTable`]: VM-wide table directory, access
 //!   checks, heir handoff, `give_away/3`, and `safe_fixtable/2`.
-//! - [`CORE_ETS_BIF_TABLE`] and [`CORE_ETS_COMPAT_BIF_TABLE`]: complete OTP
-//!   `ets:*` BIF surface (`ets:new/2`, `insert/2`, `lookup/2`, `select/2`,
-//!   `match_spec_compile/1`, `info/1,2`, and internal `stdlib` helpers).
+//! - [`CORE_ETS_BIF_TABLE`] and [`CORE_ETS_COMPAT_BIF_TABLE`]: DREAM's direct
+//!   entrypoints and `#[bif]` compatibility wrappers for the `ets:*` surface
+//!   (`ets:new/2`, `insert/2`, `lookup/2`, `select/2`, `match_spec_compile/1`,
+//!   `info/1,2`), plus selected `ets:internal_*` and `erts_internal:*` helpers.
 //! - [`bind_core_ets_registry`] and [`with_active_core_ets_registry`]: bind a
 //!   VM's registry for BIF execution.
 //! - [`TableType`], [`AccessMode`], [`WriteConcurrency`], and [`TableId`]:

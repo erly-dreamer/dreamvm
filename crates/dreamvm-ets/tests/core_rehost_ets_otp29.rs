@@ -357,7 +357,6 @@ impl TestVm {
                     on_transfer: Some(&mut transfer_cb),
                     on_self_message: Some(&mut self_msg_cb),
                     scheduler_count: sched_cnt,
-                    bad_culprit: RawWord::nil(),
                 };
                 func(&mut env, &val_args).into_result().map(BifVal::raw)
             })
@@ -2078,7 +2077,6 @@ fn guardrails_overflow_deep_terms_and_per_table_memory_isolation() {
                 on_transfer: None,
                 on_self_message: None,
                 scheduler_count: 1,
-                bad_culprit: RawWord::nil(),
             };
             insert_fn(
                 &mut env,
