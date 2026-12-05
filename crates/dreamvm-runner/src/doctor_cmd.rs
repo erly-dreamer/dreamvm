@@ -713,14 +713,15 @@ fn check_epmd(addr_str: &str) -> Check {
 ///
 /// It checks those files only. An explicitly configured cookie bypasses them
 /// and is not inspected, and the verdict applies OTP's strict rules rather
-/// than the configured `cookie_mode`: a world/group-readable file is a FAIL
-/// although the default mode only warns about the mode bits and boots, and
-/// absence is a PASS because the default mode creates an owner-only cookie on first
-/// distributed boot (`fail-if-missing` refuses to start instead).
+/// than the configured `cookie_mode`: a file with any group or other permission
+/// bit set is a FAIL although the default mode only warns about the mode bits
+/// and boots, and absence is a PASS because the default mode creates an
+/// owner-only cookie on first distributed boot (`fail-if-missing` refuses to
+/// start instead).
 ///
-/// Permission check mirrors OTP `auth.erl::check_cookie_permissions/1`
-/// (`lib/kernel/src/auth.erl`): the file must satisfy `mode & 0o077 == 0`
-/// on Unix. OTP refuses to start `net_kernel` when group or other bits are
+/// Permission check mirrors OTP `auth:check_attributes/4`
+/// (`lib/kernel/src/auth.erl`): the file must be regular and, on Unix, satisfy
+/// `mode & 0o077 == 0`. OTP refuses to start `net_kernel` when group or other bits are
 /// set. DREAM surfaces the same condition as a `FAIL` here so operators
 /// catch it with `dreamvm doctor` before runtime.
 ///
@@ -786,12 +787,14 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
         match erly_epmd::cookie::read_from_path(path) {
             Ok(cookie) => {
                 let len = cookie.as_atom().as_str().len();
+                let access = if cfg!(unix) {
+                    "owner-only permissions"
+                } else {
+                    "no Unix permission check on this platform"
+                };
                 return Check::pass(
                     "cookie file",
-                    format!(
-                        "{} present, owner-only permissions ({len} chars)",
-                        path.display()
-                    ),
+                    format!("{} present, {access} ({len} chars)", path.display()),
                 );
             }
             // Absent here: fall through to the next candidate, matching
@@ -816,8 +819,8 @@ fn check_cookie_at(candidates: &[PathBuf]) -> Check {
                 return Check::fail(
                     "cookie file",
                     format!(
-                        "{} has world/group-readable bits set (mode {mode:#o}); \
-                         OTP requires owner-only -- fix with: chmod 0600 {}",
+                        "{} has group or other permission bits set (mode {mode:#o}); \
+                         OTP requires owner-only access; fix with: chmod 0600 {}",
                         path.display(),
                         path.display()
                     ),
@@ -845,7 +848,7 @@ fn check_development_toolchain(mise_toml: Option<&std::path::Path>) -> Check {
     let Some(mise_toml) = mise_toml else {
         return Check::pass(
             "development toolchain",
-            "not requested; the selected runtime does not require external BEAM tools",
+            "not requested; pass --mise-toml to check an external BEAM toolchain",
         );
     };
     check_otp_toolchain(mise_toml)
@@ -857,8 +860,8 @@ fn check_development_toolchain(mise_toml: Option<&std::path::Path>) -> Check {
 /// OTP version). Verifies that `erl` is on PATH and its reported major version
 /// matches the pinned one.
 ///
-/// Parses the TOML minimally (just looks for `erlang = "..."` lines) to avoid
-/// adding a full TOML parser dep to the CLI.
+/// Only the OTP major release is compared: `erlang:system_info(otp_release)`
+/// reports the major alone, so a patch-level mismatch is not detected.
 fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
     // Parse the pinned version from mise.toml.
     let pinned_version = match read_mise_erlang_version(mise_toml) {
@@ -909,7 +912,10 @@ fn check_otp_toolchain(mise_toml: &std::path::Path) -> Check {
     if active_release == pinned_major {
         Check::pass(
             "development toolchain",
-            format!("pinned OTP {pinned_version}, active `erl` reports OTP {active_release}"),
+            format!(
+                "pinned OTP {pinned_version}, active `erl` reports OTP {active_release} \
+                 (major release compared)"
+            ),
         )
     } else {
         Check::fail(
@@ -966,7 +972,7 @@ fn home_dir() -> Option<PathBuf> {
 
 /// Read the `erlang = "..."` version from `mise.toml`.
 ///
-/// Minimal parse: scan lines for `erlang = "..."` without a full TOML dep.
+/// Line scan of the `[tools]` table for an `erlang = "..."` entry.
 fn read_mise_erlang_version(path: &std::path::Path) -> Result<String, String> {
     let content = std::fs::read_to_string(path).map_err(|e| format!("{e}"))?;
 
@@ -1150,7 +1156,7 @@ mod tests {
         assert!(check.pass);
         assert_eq!(
             check.reason,
-            "not requested; the selected runtime does not require external BEAM tools"
+            "not requested; pass --mise-toml to check an external BEAM toolchain"
         );
     }
 
@@ -1225,10 +1231,9 @@ mod tests {
     }
 
     /// A cookie file with mode 0644 (group-readable) is rejected with
-    /// `CookieError::BadPermissions` -- which `check_cookie_file` maps to a FAIL
-    /// with a "world/group-readable bits" message.
+    /// `CookieError::BadPermissions`, which `check_cookie_at` maps to a FAIL.
     ///
-    /// OTP reference: `auth.erl::check_cookie_permissions/1` refuses start when
+    /// OTP reference: `auth:check_attributes/4` refuses the cookie when
     /// `mode & 0o077 != 0`.
     #[cfg(unix)]
     #[test]
@@ -1248,22 +1253,25 @@ mod tests {
         );
     }
 
-    /// The FAIL message for `BadPermissions` mentions "world/group-readable bits"
-    /// and the chmod remedy -- operators must be told how to fix it.
+    /// The FAIL message for `BadPermissions` names the rejected mode and the
+    /// chmod remedy, so operators are told how to fix it. Mode 0610 sets only a
+    /// group execute bit: OTP rejects any group or other bit, not just reads.
     #[cfg(unix)]
     #[test]
     fn doctor_cookie_check_bad_perm_fail_message_is_actionable() {
-        let check = Check::fail(
-            "cookie file",
-            format!(
-                "/home/user/.erlang.cookie has world/group-readable bits set (mode {:#o}); \
-                 OTP requires owner-only -- fix with: chmod 0600 ~/.erlang.cookie",
-                0o644u32
-            ),
-        );
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".erlang.cookie");
+        std::fs::write(&path, b"COOKIE").expect("write cookie");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o610))
+            .expect("chmod 0610");
+
+        let check = check_cookie_at(std::slice::from_ref(&path));
         assert!(!check.pass, "bad-perm must be a FAIL");
         assert!(
-            check.reason.contains("world/group-readable"),
+            check.reason.contains("group or other permission bits")
+                && check.reason.contains("610)"),
             "FAIL reason must describe the problem: {:?}",
             check.reason
         );
@@ -1274,15 +1282,24 @@ mod tests {
         );
     }
 
-    /// On non-Unix platforms, `read_from_path` skips the permission check
-    /// (mode bits have no meaning on Windows). The `BadPermissions` arm in
-    /// `check_cookie_file` is therefore never reached there; this test
-    /// documents the platform guard.
+    /// On non-Unix platforms `read_from_path` has no permission check, so a
+    /// readable cookie passes without an owner-only claim.
     #[cfg(not(unix))]
     #[test]
     fn doctor_cookie_check_non_unix_skips_perm_check() {
-        // No-op: the doctor check's BadPermissions arm is unix-gated in
-        // erly_epmd::cookie::read_from_path. This test documents the expectation.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".erlang.cookie");
+        std::fs::write(&path, b"COOKIE").expect("write cookie");
+
+        let check = check_cookie_at(std::slice::from_ref(&path));
+        assert!(check.pass, "{}", check.reason);
+        assert!(
+            check
+                .reason
+                .contains("no Unix permission check on this platform (6 chars)"),
+            "{}",
+            check.reason
+        );
     }
 
     // -- cookie search-path resolution (XDG fallback parity with the daemon) ---

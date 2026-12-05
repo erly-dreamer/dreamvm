@@ -183,7 +183,8 @@ fn doctor_checks_external_beam_tools_only_for_an_explicit_development_manifest()
     assert!(output.status.success(), "doctor output:\n{stdout}");
     assert!(
         stdout.contains(
-            "PASS  development toolchain: pinned OTP 29.0.5, active `erl` reports OTP 29"
+            "PASS  development toolchain: pinned OTP 29.0.5, active `erl` reports OTP 29 \
+             (major release compared)"
         ),
         "{stdout}"
     );
