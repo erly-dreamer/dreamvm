@@ -1,4 +1,4 @@
-//! Unit tests for erly-core-erlang.
+//! Unit tests for the `core_erlang` module of `erly-syntax`.
 //!
 //! Per-error-variant tests verify that each `CoreErlangError` variant is
 //! reachable via `from_term`. Happy-path in-memory `from_term` tests verify
@@ -633,13 +633,22 @@ fn from_term_c_record_pair_in_def() {
     let Cerl::RecordPair(rp_node) = pair else {
         panic!("expected Cerl::RecordPair as the es element, got {pair:?}");
     };
-    assert!(
-        matches!(rp_node.key.as_ref(), Cerl::Literal(_)),
-        "expected key to be Cerl::Literal"
+    // The retained key and value must be the exact literals that went in.
+    let Cerl::Literal(key_lit) = rp_node.key.as_ref() else {
+        panic!("expected key to be Cerl::Literal");
+    };
+    let Cerl::Literal(val_lit) = rp_node.val.as_ref() else {
+        panic!("expected val to be Cerl::Literal");
+    };
+    assert_eq!(
+        key_lit.val,
+        Term::Atom(Atom::known("field_key")),
+        "record pair key must round-trip"
     );
-    assert!(
-        matches!(rp_node.val.as_ref(), Cerl::Literal(_)),
-        "expected val to be Cerl::Literal"
+    assert_eq!(
+        val_lit.val,
+        Term::Atom(Atom::known("field_val")),
+        "record pair value must round-trip"
     );
 }
 
@@ -733,6 +742,15 @@ fn from_term_module_with_attrs() {
     assert_eq!(module.name.as_str(), "mymod");
     assert_eq!(module.attrs.len(), 1);
     assert_eq!(module.attrs[0].0.as_str(), "vsn");
+    // The decoded attribute value must be the literal that went in.
+    let Cerl::Literal(val) = &module.attrs[0].1 else {
+        panic!("attribute value must be a c_literal");
+    };
+    assert_eq!(
+        val.val,
+        Term::Atom(Atom::known("1_0_0")),
+        "attribute value must round-trip"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -971,16 +989,16 @@ fn render_format_record_id_fallback() {
         )],
     };
     let output = render(&module).unwrap();
-    // The fallback renders the id via format_cerl, so some output is produced.
+    // The fallback path renders the id via format_cerl, so the record
+    // keeps the full literal id tuple: `~#` + `{some_tag,99}` + the empty
+    // field list.
     assert!(
         !output.is_empty(),
         "record with non-standard id must render non-empty"
     );
-    // The fallback path produces the id via format_cerl; it will contain
-    // some_tag (as a literal atom inside the tuple literal).
     assert!(
-        output.contains("some_tag"),
-        "fallback record id rendering must contain the id atom; got: {output}"
+        output.contains("~#{'some_tag',99}{}"),
+        "fallback record id rendering must keep the id literal tuple; got: {output}"
     );
 }
 

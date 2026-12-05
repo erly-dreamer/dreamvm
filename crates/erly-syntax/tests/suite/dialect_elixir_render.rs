@@ -329,7 +329,8 @@ fn elixir_port_same_as_erlang() {
 fn elixir_reference_uses_reference_prefix() {
     // Elixir's Inspect.Reference strips `#Ref` from Erlang's ref_to_list/1
     // and substitutes `#Reference`.
-    // Source: inspect.ex:657-662 (`"#Reference" <> IO.iodata_to_binary(rest)`).
+    // Source: Elixir `lib/elixir/lib/inspect.ex`, `Inspect.Reference`
+    // (`"#Reference" <> IO.iodata_to_binary(rest)`).
     let r = Ref::new(Atom::known("mynode"), 1, &[1, 2, 3]).unwrap();
     assert_eq!(
         elx().reference(&r, None).to_string(),

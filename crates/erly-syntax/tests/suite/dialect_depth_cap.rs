@@ -129,7 +129,8 @@ fn ordinary_terms_render_exactly_as_before() {
             "records:create(user_mod, point, [{x, 1}, {y, 2}], #{is_exported => true})",
         ),
         (
-            // Every compound shape nested inside every other.
+            // One literal nesting every compound shape (tuple, list, map)
+            // plus an improper tail.
             Term::Tuple(vec![
                 Term::Atom(Atom::known("ok")),
                 Term::List {

@@ -1,4 +1,4 @@
-// Round-trip-through-OTP tests for erly-core-erlang's pretty-printer.
+// Round-trip-through-OTP tests for erly-syntax's core_erlang pretty-printer.
 //
 // `render` claims to emit Core Erlang. The only authority on whether it
 // does is OTP's own front end, so both tests here push rendered text

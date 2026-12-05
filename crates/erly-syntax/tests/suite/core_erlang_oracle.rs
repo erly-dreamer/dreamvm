@@ -15,7 +15,7 @@
 //! checkout rather than a missing generation step.
 
 use erly_etf::Term;
-use erly_syntax::core_erlang::{Cerl, Module, VarName, from_term};
+use erly_syntax::core_erlang::{CLiteral, Cerl, Module, VarName, from_term};
 
 /// Path to oracle outputs, relative to workspace root.
 const ORACLE_OUTPUTS: &str = "crates/xtask/oracles/core-erlang/outputs";
@@ -35,6 +35,9 @@ static FIXTURE_NAMES: &[&str] = &[
     "sup_supervisor_child",
     "sup_simple_one_for_one",
     "sup_partial",
+    "sup_partial_map_cerl",
+    "sup_partial_tuple_cerl",
+    "sup_seq_body",
     "sup_mixed_literal_dynamic",
     "sup_map_form",
     "sup_significant",
@@ -149,6 +152,13 @@ fn find_in_defs<F: Fn(&Cerl) -> bool>(module: &Module, pred: F) -> Option<&Cerl>
         }
     }
     None
+}
+
+/// True when `node` is a primop call whose name is the literal atom `expected`.
+fn is_primop_named(node: &Cerl, expected: &str) -> bool {
+    matches!(node, Cerl::Primop(p)
+        if matches!(&*p.name, Cerl::Literal(l)
+            if matches!(&l.val, Term::Atom(a) if a.as_str() == expected)))
 }
 
 /// Recursively walk a Cerl tree; return the first node matching the predicate.
@@ -425,17 +435,55 @@ fn oracle_receive_block() {
     // OTP's compiler (with no_copt) lowers `receive ... after` blocks into a
     // letrec + recv_peek_message / recv_wait_timeout primop pattern before the
     // Core Erlang stage; c_receive does not appear in the ETF. The sentinel
-    // pins the actual output shape: at least one Cerl::Primop in any def body
-    // (recv_peek_message and recv_wait_timeout are both present).
+    // pins the actual loop shape: the letrec's `recv$^0/0` fun binds the
+    // peek primop, and the timeout binding sits in the false branch of the
+    // case on the peek result.
+    let Some(letrec_node) = find_in_defs(&module, |n| matches!(n, Cerl::Letrec(_))) else {
+        panic!("receive_block: expected at least one Cerl::Letrec in def bodies");
+    };
+    let Cerl::Letrec(c_letrec) = letrec_node else {
+        unreachable!()
+    };
+    let Some(recv_fun) = c_letrec.defs.iter().find_map(|(k, v)| {
+        (matches!(k, Cerl::Var(cv)
+            if matches!(&cv.name, VarName::FunctionName(f)
+                if f.name.as_str() == "recv$^0" && f.arity == 0)))
+        .then_some(v)
+    }) else {
+        panic!("receive_block: expected the letrec to bind 'recv$^0'/0");
+    };
+    let Cerl::Fun(c_fun) = recv_fun else {
+        unreachable!()
+    };
+    // Peek binding: `let <Msg, Cells> = primop recv_peek_message() in ...`.
+    let Some(peek_let) = find_cerl(
+        &c_fun.body,
+        &|n| matches!(n, Cerl::Let(l) if is_primop_named(&l.arg, "recv_peek_message")),
+    ) else {
+        panic!("receive_block: recv$^0/0 body must bind primop recv_peek_message");
+    };
+    let Cerl::Let(peek) = peek_let else {
+        unreachable!()
+    };
+    // Timeout binding: `let <TimedOut> = primop recv_wait_timeout(Timeout)`
+    // inside the 'false' clause of the case on the peek result.
+    let Some(false_clause) = find_cerl(&peek.body, &|n| {
+        matches!(n, Cerl::Clause(c)
+            if matches!(c.pats.first(), Some(Cerl::Literal(l))
+                if matches!(&l.val, Term::Atom(a) if a.as_str() == "false")))
+    }) else {
+        panic!("receive_block: expected a 'false' clause on the peek result");
+    };
+    let Cerl::Clause(c_clause) = false_clause else {
+        unreachable!()
+    };
     assert!(
-        any_in_defs(&module, |n| matches!(n, Cerl::Primop(_))),
-        "receive_block: expected at least one Cerl::Primop in def bodies \
-         (receive blocks lower to recv_peek_message/recv_wait_timeout primops)"
-    );
-    // Also confirm the letrec structure is present (the goto-style letrec).
-    assert!(
-        any_in_defs(&module, |n| matches!(n, Cerl::Letrec(_))),
-        "receive_block: expected at least one Cerl::Letrec in def bodies"
+        find_cerl(&c_clause.body, &|n| {
+            matches!(n, Cerl::Let(l) if is_primop_named(&l.arg, "recv_wait_timeout"))
+        })
+        .is_some(),
+        "receive_block: recv_wait_timeout binding must sit in the peek let's \
+         false branch"
     );
 }
 
@@ -455,7 +503,8 @@ fn oracle_records() {
     // Sentinel: at least one Cerl::Tuple in any def body.
     // Note: `no_copt` lowers Erlang records to tagged tuples before the Core Erlang stage;
     // c_record / c_record_pair nodes do NOT appear in this oracle fixture as a result.
-    // c_record / c_record_pair decoder coverage lives in tests/unit.rs
+    // c_record / c_record_pair decoder coverage lives in
+    // tests/suite/core_erlang_unit.rs
     // (from_term_c_record_in_def, from_term_c_record_pair_in_def).
     assert!(
         any_in_defs(&module, |n| matches!(n, Cerl::Tuple(_))),
@@ -517,7 +566,7 @@ fn oracle_sup_significant() {
 // MapPair, Seq, Values, and Var.
 // ---------------------------------------------------------------------------
 
-/// c_apply: assert the op is a c_var and args list is non-empty.
+/// c_apply: assert the op is a c_var (fname) and the args list is empty.
 ///
 /// receive_block compiles `apply 'recv$^0'/0 ()` -- a c_apply with an fname
 /// op and zero args. That's a zero-arg apply, which tests the op field.
@@ -600,6 +649,54 @@ fn oracle_bitstr_field_sentinel() {
         }
         other => panic!("{name}: c_bitstr.unit must be c_literal; got {other:?}"),
     }
+    // val is the packed source variable `N` -- a c_var named N.
+    assert!(
+        matches!(&*seg.val, Cerl::Var(v)
+            if matches!(&v.name, VarName::Atom(a) if a.as_str() == "N")),
+        "{name}: c_bitstr.val must be the var N; got {:?}",
+        seg.val
+    );
+    // size must be a c_literal carrying 8 (from `<<N:8>>`).
+    match &*seg.size {
+        Cerl::Literal(lit) => {
+            let is_eight =
+                matches!(&lit.val, Term::SmallInteger(8)) || matches!(&lit.val, Term::Integer(8));
+            assert!(
+                is_eight,
+                "{name}: c_bitstr.size must be 8; got {:?}",
+                lit.val
+            );
+        }
+        other => panic!("{name}: c_bitstr.size must be c_literal; got {other:?}"),
+    }
+    // flags must be the c_literal ['unsigned'|['big']] list.
+    match &*seg.flags {
+        Cerl::Literal(lit) => match &lit.val {
+            Term::List { elements, tail } => {
+                assert_eq!(
+                    elements.len(),
+                    2,
+                    "{name}: c_bitstr.flags must list two atoms; got {elements:?}"
+                );
+                assert!(
+                    matches!(&elements[0], Term::Atom(a) if a.as_str() == "unsigned"),
+                    "{name}: c_bitstr.flags[0] must be 'unsigned'; got {:?}",
+                    elements[0]
+                );
+                assert!(
+                    matches!(&elements[1], Term::Atom(a) if a.as_str() == "big"),
+                    "{name}: c_bitstr.flags[1] must be 'big'; got {:?}",
+                    elements[1]
+                );
+                assert!(
+                    **tail == Term::Nil,
+                    "{name}: c_bitstr.flags must be nil-terminated; got {tail:?}"
+                );
+            }
+            other => panic!("{name}: c_bitstr.flags val must be a list; got {other:?}"),
+        },
+        other => panic!("{name}: c_bitstr.flags must be c_literal; got {other:?}"),
+    }
 }
 
 /// c_call: assert module and name are c_literal atoms with non-empty args.
@@ -633,15 +730,12 @@ fn oracle_call_field_sentinel() {
         },
         other => panic!("{name}: c_call.module must be c_literal; got {other:?}"),
     }
-    // name must be a c_literal atom ('+').
+    // name must be a c_literal carrying '+' (from `X + Y`).
     match &*c_call.name {
-        Cerl::Literal(lit) => {
-            assert!(
-                matches!(&lit.val, Term::Atom(_)),
-                "{name}: c_call.name val must be an Atom; got {:?}",
-                lit.val
-            );
-        }
+        Cerl::Literal(lit) => match &lit.val {
+            Term::Atom(a) => assert_eq!(a.as_str(), "+", "{name}: c_call.name must be '+'"),
+            other => panic!("{name}: c_call.name val must be Atom; got {other:?}"),
+        },
         other => panic!("{name}: c_call.name must be c_literal; got {other:?}"),
     }
     // args: add/2 takes 2 arguments.
@@ -704,22 +798,51 @@ fn oracle_let_field_sentinel() {
     let Cerl::Let(c_let) = let_node else {
         unreachable!()
     };
+    // sup_significant opens with
+    // `let <SupFlags> = <literal flags map> in let <ChildSpecs> = ... in ...`:
+    // one var named SupFlags, a c_literal carrying the four named flags as
+    // the arg, and the child-list let binding ChildSpecs as the body.
+    assert_eq!(c_let.vars.len(), 1, "{name}: SupFlags let binds one var");
     assert!(
-        !c_let.vars.is_empty(),
-        "{name}: c_let.vars must be non-empty"
+        matches!(&c_let.vars[0], Cerl::Var(v)
+            if matches!(&v.name, VarName::Atom(a) if a.as_str() == "SupFlags")),
+        "{name}: c_let.vars[0] must be the var SupFlags; got {:?}",
+        c_let.vars[0]
     );
-    // Each var in a let binding is a c_var.
-    for v in &c_let.vars {
-        assert!(
-            matches!(v, Cerl::Var(_)),
-            "{name}: c_let.vars element must be Cerl::Var; got {v:?}"
-        );
+    match &*c_let.arg {
+        Cerl::Literal(CLiteral {
+            val: Term::Map(pairs),
+            ..
+        }) => {
+            assert_eq!(
+                pairs.len(),
+                4,
+                "{name}: flags map must carry four key/value pairs"
+            );
+            let mut keys: Vec<&str> = pairs
+                .iter()
+                .filter_map(|(k, _)| match k {
+                    Term::Atom(a) => Some(a.as_str()),
+                    _ => None,
+                })
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["auto_shutdown", "intensity", "period", "strategy"],
+                "{name}: flags map keys must be the four supervisor flags"
+            );
+        }
+        other => panic!("{name}: c_let.arg must be the literal flags map; got {other:?}"),
     }
-    // arg and body are boxed; confirm they decoded to some Cerl node
-    // (not a default/zero value). We check by name-matching the variants
-    // rather than by value to stay fixture-independent.
-    let _ = &*c_let.arg; // accessible
-    let _ = &*c_let.body; // accessible
+    assert!(
+        matches!(&*c_let.body, Cerl::Let(l)
+            if matches!(l.vars.first(), Some(Cerl::Var(v))
+                if matches!(&v.name, VarName::Atom(a) if a.as_str() == "ChildSpecs"))),
+        "{name}: c_let.body must continue with the child-list let binding \
+         ChildSpecs; got {:?}",
+        c_let.body
+    );
 }
 
 /// c_literal: assert the val field round-trips the expected compile-time value.
@@ -772,23 +895,29 @@ fn oracle_map_pair_field_sentinel() {
     let Cerl::MapPair(c_pair) = pair_node else {
         unreachable!()
     };
-    // op must be a c_literal atom 'assoc' or 'exact'.
+    // op must be a c_literal atom 'assoc' -- `#{K => V}` uses assoc.
     match &*c_pair.op {
         Cerl::Literal(lit) => match &lit.val {
             Term::Atom(a) => {
-                let s = a.as_str();
-                assert!(
-                    s == "assoc" || s == "exact",
-                    "{name}: c_map_pair.op must be 'assoc' or 'exact'; got '{s}'"
-                );
+                assert_eq!(a.as_str(), "assoc", "{name}: c_map_pair.op must be 'assoc'")
             }
             other => panic!("{name}: c_map_pair.op val must be Atom; got {other:?}"),
         },
         other => panic!("{name}: c_map_pair.op must be c_literal; got {other:?}"),
     }
-    // key and val are present (decoded, not missing).
-    let _ = &*c_pair.key;
-    let _ = &*c_pair.val;
+    // key and val are the source variables `K` and `V`, in that order.
+    assert!(
+        matches!(&*c_pair.key, Cerl::Var(v)
+            if matches!(&v.name, VarName::Atom(a) if a.as_str() == "K")),
+        "{name}: c_map_pair.key must be the var K; got {:?}",
+        c_pair.key
+    );
+    assert!(
+        matches!(&*c_pair.val, Cerl::Var(v)
+            if matches!(&v.name, VarName::Atom(a) if a.as_str() == "V")),
+        "{name}: c_map_pair.val must be the var V; got {:?}",
+        c_pair.val
+    );
 }
 
 /// c_seq: assert arg and body fields are both present (non-degenerate).
@@ -803,22 +932,40 @@ fn oracle_seq_field_sentinel() {
         return;
     };
 
-    let seq_node = find_in_defs(&module, |n| matches!(n, Cerl::Seq(_)));
+    // Select the remove_message do-block specifically: the first Seq whose
+    // arg is that primop.
+    let seq_node = find_in_defs(
+        &module,
+        |n| matches!(n, Cerl::Seq(s) if is_primop_named(&s.arg, "remove_message")),
+    );
     let seq_node = match seq_node {
         Some(n) => n,
-        None => panic!("{name}: expected at least one Cerl::Seq (the 'do' form)"),
+        None => panic!("{name}: expected a c_seq over the remove_message primop"),
     };
     let Cerl::Seq(c_seq) = seq_node else {
         unreachable!()
     };
-    // arg of `do primop 'remove_message'() Body` is a c_primop.
+    // body is the 2-tuple `{'ok', Payload}` handed to the caller: the
+    // literal 'ok' tag and the source variable `Payload`.
+    let Cerl::Tuple(body_tuple) = &*c_seq.body else {
+        panic!(
+            "{name}: c_seq.body must be the {{'ok', Payload}} 2-tuple; got {:?}",
+            c_seq.body
+        )
+    };
+    assert_eq!(body_tuple.es.len(), 2, "{name}: do-block body is a 2-tuple");
     assert!(
-        matches!(&*c_seq.arg, Cerl::Primop(_)),
-        "{name}: c_seq.arg in remove_message do-block must be a Cerl::Primop; got {:?}",
-        c_seq.arg
+        matches!(&body_tuple.es[0], Cerl::Literal(l)
+            if matches!(&l.val, Term::Atom(a) if a.as_str() == "ok")),
+        "{name}: do-block body tag must be the literal 'ok'; got {:?}",
+        body_tuple.es[0]
     );
-    // body must also be a non-degenerate node.
-    let _ = &*c_seq.body;
+    assert!(
+        matches!(&body_tuple.es[1], Cerl::Var(v)
+            if matches!(&v.name, VarName::Atom(a) if a.as_str() == "Payload")),
+        "{name}: do-block body must return the var Payload; got {:?}",
+        body_tuple.es[1]
+    );
 }
 
 /// c_values: assert es list has the expected element count.

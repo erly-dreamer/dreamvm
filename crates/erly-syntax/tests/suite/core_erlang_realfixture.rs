@@ -1,4 +1,4 @@
-//! Real-fixture tests for erly-core-erlang.
+//! Real-fixture tests for the core_erlang module of erly-syntax.
 //!
 //! Reads the committed ETF fixtures from
 //! `crates/xtask/oracles/core-erlang/outputs/` and asserts structural
@@ -110,7 +110,7 @@ static FIXTURES: &[FixtureMeta] = &[
 fn workspace_root() -> std::path::PathBuf {
     // Walk up from CARGO_MANIFEST_DIR to find the workspace root.
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    // CARGO_MANIFEST_DIR is crates/erly-core-erlang; workspace is two levels up.
+    // CARGO_MANIFEST_DIR is crates/erly-syntax; workspace is two levels up.
     manifest
         .parent()
         .and_then(|p| p.parent())

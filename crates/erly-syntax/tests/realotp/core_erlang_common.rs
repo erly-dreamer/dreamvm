@@ -1,6 +1,6 @@
-//! Shared OTP-toolchain helpers for `erly-core-erlang` integration tests.
+//! Shared OTP-toolchain helpers for `erly-syntax` integration tests.
 //!
-//! Used by `round_trip_realotp.rs` so escript invocations route through
+//! Used by `core_erlang_round_trip_realotp.rs` so escript invocations route through
 //! the same `ERLY_OTP_VERSION`-aware command builder the rest of the
 //! workspace uses. Without it, the round-trip suite would silently run
 //! against ambient escript instead of the pinned OTP row in a multi-OTP

@@ -492,7 +492,7 @@ fn erlang_term_bigint_large_decimal() {
     // A value wider than 16 bytes uses arbitrary-precision decimal.
     // This 17-byte little-endian value represents 2^128:
     // bytes [0]*16 ++ [1] encodes 256^16 = 2^128 = 340282366920938463463374607431768211456.
-    // Verified: `math:pow(2, 128)` in Erlang shell.
+    // Verified against `1 bsl 128` in the Erlang shell (OTP 29.1.2).
     let mut digits = vec![0u8; 16];
     digits.push(1);
     let b = Term::BigInt(BigInt {
@@ -636,20 +636,21 @@ fn erlang_function_long_elixir_module_renders_without_error() {
     //
     // The BEAM atom for this module is `Elixir.` + 30 parts joined by `.`,
     // each 10 chars: 7 + (30*10) + 29 = 336 chars > 255.
-    let parts: Vec<&str> = (0..30).map(|_| "LongPart00").collect();
-    let module = ModuleRef::elixir(&parts);
+    // The parts are distinct so a truncated join cannot still satisfy the
+    // assertions below.
+    let parts: Vec<String> = (0..30).map(|i| format!("LongPart{i:02}")).collect();
+    let part_refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let module = ModuleRef::elixir(&part_refs);
     let func = FunctionRef::new(module, Atom::known("action"), 1);
-    // The formatter must succeed -- to_string() must not panic and must not
-    // produce an empty string. The exact form depends on the fix strategy
-    // (best-effort join), but the key invariant is it does not blow up.
+    // The full joined MFA must survive: canonical Erlang quoting around the
+    // dotted module atom, the `:` separator, the function name, and the
+    // arity. Dropping any interior part breaks the equality, so a truncated
+    // join cannot pass.
     let rendered = erl().function(&func).to_string();
-    assert!(
-        !rendered.is_empty(),
-        "expected a non-empty best-effort rendering, got empty string"
-    );
-    assert!(
-        rendered.contains("LongPart00"),
-        "expected module parts in output, got: {rendered}"
+    assert_eq!(
+        rendered,
+        format!("'Elixir.{}':action/1", parts.join(".")),
+        "expected the full joined MFA"
     );
 }
 

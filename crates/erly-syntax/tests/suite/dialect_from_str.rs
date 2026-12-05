@@ -52,6 +52,13 @@ fn unknown_dialect_returns_error() {
         msg.contains("haskell"),
         "error message should mention the input: {msg}"
     );
+    // The diagnostic names the supported choices.
+    for choice in ["erlang", "elixir", "gleam"] {
+        assert!(
+            msg.contains(choice),
+            "error message should list '{choice}' as supported: {msg}"
+        );
+    }
 }
 
 #[test]

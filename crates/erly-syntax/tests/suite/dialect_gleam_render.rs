@@ -133,7 +133,7 @@ fn mfa(m: &str, f: &str, a: u32) -> Mfa {
 
 #[test]
 fn gleam_mfa_bare_erlang_module() {
-    // Erlang module: Erlang-form fallback `lists.reverse/1`.
+    // Erlang module: Erlang-form fallback with colon syntax, `lists:reverse/1`.
     assert_eq!(
         gleam().mfa(&mfa("lists", "reverse", 1)).to_string(),
         "lists:reverse/1"

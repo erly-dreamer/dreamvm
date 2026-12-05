@@ -1,11 +1,11 @@
-//! Real-fixture tests for erly-childspec.
+//! Real-fixture tests for erly-syntax's childspec extractor.
 //!
 //! Loads committed Core Erlang ETF fixtures from
 //! `crates/xtask/oracles/core-erlang/outputs/`, decodes each into a
 //! typed `Module` via `erly_syntax::core_erlang::from_term`, and asserts
 //! per-fixture child-spec extraction properties.
 //!
-//! Per ADR 0010 this crate inherits the erly-core-erlang oracle: the
+//! This crate inherits the erly-syntax core_erlang oracle: the
 //! `Module` values are already validated against the OTP compiler's cerl
 //! output, so no childspec-specific differential oracle is needed. The
 //! fixtures added to the oracle inputs are:
@@ -392,6 +392,7 @@ fn sup_partial_map_cerl_finds_one_partial_child() {
     );
     // The spec itself resolves; completeness stays Complete (the child list
     // is fully reachable; only one of its fields is Unknown).
+    assert_eq!(specs.completeness, Completeness::Complete);
     let child = &specs.children[0];
     assert_eq!(
         child.id,
