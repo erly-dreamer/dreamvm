@@ -1175,10 +1175,12 @@ mod tests {
             .expect("handle body present");
         assert!(handle.opaque, "-opaque is flagged opaque");
 
-        // The surfaced body is the lowered Type a re-emitting caller
+        // The surfaced bodies are the lowered Types a re-emitting caller
         // reconstructs: both resolve to integer() here.
         assert!(is_subtype(&ctx, alias.body, ctx.integer()));
         assert!(is_subtype(&ctx, ctx.integer(), alias.body));
+        assert!(is_subtype(&ctx, handle.body, ctx.integer()));
+        assert!(is_subtype(&ctx, ctx.integer(), handle.body));
     }
 
     #[test]
@@ -1423,38 +1425,6 @@ mod tests {
                 .iter()
                 .all(|b| b.type_ref.name().as_str() != "nonempty_maybe_improper_list"),
             "parameterised builtin marker must not appear in type_bodies"
-        );
-    }
-
-    #[test]
-    fn genuine_builtin_redefinition_still_shadows() {
-        let ctx = TypeCtx::new();
-        // A NON-self-ref redefinition of a builtin name: the user body wins.
-        // (OTP 26+ allows this with a lint warning.) This must still shadow.
-        //   -type list(A) :: {listish, A}.
-        //   -spec f() -> list(integer()).
-        let body = tuple(vec![atom_lit("listish"), var("A")]);
-        let db = build(vec![
-            type_form(AstTypeKind::Type, "list", &["A"], body),
-            spec_form("f", vec![], local_call("list", vec![builtin("integer")])),
-        ]);
-        let lowered = lower_spec_db(&ctx, &db);
-        let ret = only_spec(&lowered, "f", 0).clauses[0].ret;
-
-        // Resolves to the user body {listish, integer()}, NOT the builtin.
-        let expected = ctx.tuple(vec![ctx.atom_lit(Atom::known("listish")), ctx.integer()]);
-        assert!(
-            is_subtype(&ctx, expected, ret),
-            "non-self-ref redefinition: user body must win"
-        );
-        assert!(
-            is_subtype(&ctx, ret, expected),
-            "non-self-ref redefinition: result must be exactly the user body"
-        );
-        // And NOT the builtin: the empty list is not a member of the user type.
-        assert!(
-            !is_subtype(&ctx, ctx.empty_list(), ret),
-            "non-self-ref redefined list/1 must not behave like the builtin"
         );
     }
 

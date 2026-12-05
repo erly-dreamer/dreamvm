@@ -394,12 +394,15 @@ mod tests {
     }
 
     fn replacement(ctx: &TypeCtx, case: u8) -> Type {
-        match case % 5 {
+        match case % 6 {
             0 => ctx.integer(),
             1 => ctx.atom_any(),
             2 => ctx.binary(),
             3 => ctx.tuple(vec![ctx.integer(), ctx.atom_any()]),
-            _ => ctx.union(vec![ctx.integer(), ctx.atom_any()]),
+            4 => ctx.union(vec![ctx.integer(), ctx.atom_any()]),
+            // Function top: a `FunctionAnyArity` child replaced by literal
+            // top must reconstruct exactly like any other family.
+            _ => ctx.function_any(),
         }
     }
 

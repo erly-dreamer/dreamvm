@@ -69,12 +69,14 @@ fn gen_server_specs_lower_from_real_dbgi() {
     let ctx = TypeCtx::new();
     let lowered = lower_spec_db(&ctx, &db);
 
-    // The real module carries dozens of specs; lowering must produce one
-    // LoweredSpec per declared -spec without dropping any.
+    // The real module carries dozens of specs; lowering must produce a
+    // LoweredSpec for exactly the declared -spec keys, without dropping
+    // or inventing any.
+    let lowered_keys: std::collections::BTreeSet<_> = lowered.specs.keys().collect();
+    let declared_keys: std::collections::BTreeSet<_> = db.specs.keys().collect();
     assert_eq!(
-        lowered.specs.len(),
-        db.specs.len(),
-        "every -spec should lower to a LoweredSpec"
+        lowered_keys, declared_keys,
+        "every declared -spec should lower to a LoweredSpec, none invented"
     );
 
     let spec = |name: &str, arity: u8| -> &LoweredSpec {

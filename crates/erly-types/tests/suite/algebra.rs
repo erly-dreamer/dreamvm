@@ -235,6 +235,13 @@ fn intersection_distributes_over_union() {
     let lhs = ops::inf(&ctx, a, ops::sup(&ctx, b, c));
     let rhs = ops::sup(&ctx, ops::inf(&ctx, a, b), ops::inf(&ctx, a, c));
     assert_eq!(lhs, rhs);
+
+    // With a shared literal, both sides keep a surviving branch instead
+    // of reducing to bottom on both ends.
+    let lhs = ops::inf(&ctx, a, ops::sup(&ctx, a, b));
+    let rhs = ops::sup(&ctx, ops::inf(&ctx, a, a), ops::inf(&ctx, a, b));
+    assert_eq!(lhs, rhs);
+    assert_ne!(lhs, ctx.none(), "the shared literal survives distribution");
 }
 
 // --- Atom kind ------------------------------------------------------------
@@ -350,7 +357,7 @@ fn binary_is_subtype_of_bitstring() {
 #[test]
 fn bitstring_intersection_lcm_overflow_stays_non_empty() {
     // Two coprime u32 units (both prime) whose product exceeds u32::MAX:
-    //   65537 * 65539 = 4_295_098_243 > 2^32 = 4_294_967_296.
+    //   65537 * 65539 = 4_295_229_443 > 2^32 = 4_294_967_296.
     // Each progression contains 0 (base=0, both units divide 0), so the
     // intersection contains 0 -- non-empty. A previous implementation
     // returned `None` (treated as empty) once the LCM no longer fit in
@@ -494,12 +501,14 @@ fn concrete_function_with_any_domain_is_subtype_of_function_any_arity() {
 fn function_any_arity_subtype_by_range_inclusion() {
     let ctx = TypeCtx::new();
     let int = ctx.integer();
-    let any = ctx.any();
-    // fun((...) -> int) <: fun((...) -> any()): range widens.
+    // fun((...) -> int) <: fun((...) -> number()): range widens. Both
+    // ranges are non-top, so neither side collapses to `function_any()`
+    // and the assertion compares two genuine any-arity constraints.
     let int_arity = ctx.function_any_arity(int);
-    let any_arity = ctx.function_any_arity(any);
-    assert!(ops::is_subtype(&ctx, int_arity, any_arity));
-    // ...but the reverse only holds when ranges are equal (collapses to FunctionAny).
+    let num_arity = ctx.function_any_arity(ctx.number());
+    assert!(ops::is_subtype(&ctx, int_arity, num_arity));
+    // Strict: the reverse does not hold because number() is wider.
+    assert!(!ops::is_subtype(&ctx, num_arity, int_arity));
 }
 
 #[test]
@@ -561,7 +570,39 @@ fn concrete_function_and_empty_any_arity_range_is_empty() {
     let any_arity_int = ctx.function_any_arity(ctx.integer());
     let any_arity_atom = ctx.function_any_arity(ctx.atom_any());
     let range_empty = ops::inf(&ctx, any_arity_int, any_arity_atom);
+    // Precondition: the disjoint any-arity ranges collapse to canonical
+    // bottom at the apply level, so the assertion below observes that
+    // bottom (the structured mixed-path case is covered by
+    // `concrete_function_and_structured_empty_any_arity_range_is_empty`).
+    assert_eq!(
+        range_empty,
+        ctx.none(),
+        "precondition: disjoint any-arity ranges collapse to bottom"
+    );
     let intersected = ops::inf(&ctx, one_arg_any_to_any, range_empty);
+    assert!(ops::is_empty(&ctx, intersected));
+}
+
+#[test]
+fn concrete_function_and_structured_empty_any_arity_range_is_empty() {
+    let ctx = TypeCtx::new();
+    // A semantically empty but non-canonical range: {x} with an empty
+    // component. Intersecting a concrete arrow with the any-arity
+    // function over that range must decide empty through the structured
+    // function-kind path, not through canonical bottom.
+    let tuple_with_no_value = ctx.tuple(vec![ctx.none()]);
+    assert_ne!(
+        tuple_with_no_value,
+        ctx.none(),
+        "precondition: the range handle is not canonical bottom"
+    );
+    assert!(
+        ops::is_empty(&ctx, tuple_with_no_value),
+        "precondition: the range is semantically empty"
+    );
+    let one_arg_any_to_any = ctx.function(vec![ctx.any()], ctx.any());
+    let structured_empty = ctx.function_any_arity(tuple_with_no_value);
+    let intersected = ops::inf(&ctx, one_arg_any_to_any, structured_empty);
     assert!(ops::is_empty(&ctx, intersected));
 }
 
@@ -594,8 +635,6 @@ fn union_with_complement_is_any() {
 
 #[test]
 fn fork_preserves_arena_identity_for_template_types() {
-    use erly_types::ops;
-
     // Build a "template" ctx with some interned types.
     let template = TypeCtx::new();
     let int = template.integer();
@@ -727,6 +766,14 @@ fn function_any_arity_with_top_range_behaves_like_function_any() {
     let function_any = ctx.function_any();
     let simple_fn = ctx.function(vec![int], int);
 
+    // Precondition: the non-canonical top range keeps its distinct
+    // FunctionAnyArity representation (only a literal-top range
+    // collapses), so the subtype checks below exercise that branch.
+    assert_ne!(
+        faa_r, function_any,
+        "function_any_arity(¬empty) must keep its distinct representation"
+    );
+
     // `function_any_arity(top)` is the top of the function lattice.
     assert!(ops::is_subtype(&ctx, faa_r, function_any));
     assert!(ops::is_subtype(&ctx, function_any, faa_r));
@@ -756,11 +803,14 @@ fn function_any_arity_with_proper_range_still_constrains() {
     // Guardrail: a clean positive (non-top) range must NOT be reclassified
     // as `function_any`. `function_any_arity(integer)` is strictly narrower
     // than `function_any` -- the former is a subtype, but not the reverse.
-    // (A concrete arrow `(int -> int)` is not a subtype of either
-    // `function_any_arity(integer)` or `function_any_arity(any)`, since it
-    // permits arbitrary behaviour on non-int inputs; that asymmetry is
-    // covered by `function_any_arity_is_not_subtype_of_concrete_function`
-    // and `function_any_arity_subtype_by_range_inclusion`.)
+    // (A concrete arrow `(int -> int)` is not a subtype of
+    // `function_any_arity(integer)`, since it permits arbitrary behaviour
+    // on non-int inputs; `function_any_arity(any)` is a different case: it
+    // collapses to `function_any()`, of which every concrete arrow IS a
+    // subtype. Both asymmetries are covered by
+    // `function_any_arity_is_not_subtype_of_concrete_function`,
+    // `function_any_arity_subtype_by_range_inclusion`, and
+    // `function_any_arity_with_top_range_behaves_like_function_any`.)
     let ctx = TypeCtx::new();
     let int = ctx.integer();
 

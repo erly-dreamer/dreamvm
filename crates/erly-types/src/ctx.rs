@@ -770,12 +770,12 @@ impl TypeCtx {
         balanced_reduce(&mut widened, none, |a, b| crate::ops::sup(self, a, b))
     }
 
-    /// Slice-accepting multi-type union helper (allocation-free for up to 8
-    /// elements when within convergence limits).
+    /// Slice-accepting multi-type union helper. Stages up to 8 inputs
+    /// without allocating a temporary `Vec<Type>`; the lattice work
+    /// underneath still allocates as [`union`](Self::union) does.
     ///
     /// Preserves the exact semantics of [`union`](Self::union), including
-    /// [`WideningParams`] pre-reduction, without requiring callers to allocate
-    /// a temporary `Vec<Type>`.
+    /// [`WideningParams`] pre-reduction.
     pub fn union2(&self, types: &[Type]) -> Type {
         match types {
             [] => self.none(),
@@ -852,7 +852,10 @@ impl TypeCtx {
         crate::ops::negate(self, ty)
     }
 
-    /// Derive a [`TypeKind`] structural view of `t`.
+    /// Derive a [`TypeKind`] structural view of `t`. Structural readback
+    /// performs ctx work: the general path interns the Shannon-expansion
+    /// atoms (positive and negative branch copies) through the arena and
+    /// unique table.
     pub fn kind(&self, t: Type) -> TypeKind {
         crate::bdd::view::to_kind(self, t)
     }
@@ -863,8 +866,10 @@ impl TypeCtx {
     /// different from `t` because reconstruction goes through `union` /
     /// `intersection` / `negation` (which intern through the
     /// unique-table); the resulting BDD may not match the original even
-    /// though the represented set is the same. Use for building types
-    /// from a structural description, not as a true identity round-trip.
+    /// though the represented set is the same, and configured union
+    /// widening may grow the set further when a reconstruction collapses.
+    /// Use for building types from a structural description, not as a
+    /// true identity round-trip.
     pub fn from_kind(&self, kind: TypeKind) -> Type {
         match kind {
             TypeKind::Any => self.any(),

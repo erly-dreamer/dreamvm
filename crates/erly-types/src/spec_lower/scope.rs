@@ -15,8 +15,10 @@ use erly_symbols::Atom;
 /// same `Param`; the caller materialising the signature substitutes
 /// those params with the constraint bounds.
 ///
-/// Empty when lowering a `-spec` whose only variables come from `when`
-/// constraints and whose fun mentions no bound variable.
+/// Starts empty: a `-type` binds its LHS parameters and a `-spec` binds
+/// its `when` constraint variables into the scope before the body / fun
+/// is lowered, so a scope in use is non-empty whenever those forms bind
+/// variables.
 #[derive(Debug, Default, Clone)]
 pub struct TypeParamScope {
     bindings: Vec<(Atom, ParamId)>,

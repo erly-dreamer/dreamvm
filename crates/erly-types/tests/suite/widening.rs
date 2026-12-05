@@ -441,22 +441,30 @@ fn expand_limit_bounds_the_leaf_emptiness_query() {
 /// incorrectly (e.g. leaking a non-reset count into the next op).
 #[test]
 fn subtype_queries_do_not_leak_node_count() {
-    // Generous enough that the genuine queries below stay precise, but
-    // non-zero so the counter machinery is live (a 0 cap would no-op the
-    // whole guard and defeat the test).
+    // A direct per-query reset witness: each subtype query below does
+    // real BDD construction work (a few uncached apply visits) but
+    // comfortably under the cap on its own. The batch's cumulative work
+    // is far over the cap, so if the counter leaked across queries the
+    // cap would trip mid-batch and later queries would return the
+    // conservative `false` instead of the precise `true` answers
+    // asserted below. (A 0 cap would no-op the whole guard and defeat
+    // the test, so the cap is non-zero.)
     let params = WideningParams {
-        expand_limit: 50_000,
+        expand_limit: 30,
         ..uncapped()
     };
     let ctx = TypeCtx::with_widening(params);
-    let any = ctx.any();
 
-    // A batch of subtype queries, each constructing `a & ~b`.
+    // A batch of subtype queries, each constructing `a & ~b` with a
+    // true (precise) answer.
     for n in 0..50 {
-        let a = ctx.tuple(vec![any; n % 5 + 1]);
-        let b = ctx.atom_lit(format!("q_{n}").parse().unwrap());
-        // A tuple is never a subtype of an atom literal.
-        assert!(!ops::is_subtype(&ctx, a, b));
+        let a = ctx.tuple(vec![ctx.integer(), ctx.integer()]);
+        let b = ctx.tuple(vec![ctx.number(), ctx.number()]);
+        assert!(
+            ops::is_subtype(&ctx, a, b),
+            "query {n}: (int, int) <: (number, number) must stay precise; \
+             a conservative false here means the counter leaked across queries"
+        );
     }
 
     // After all that work, a precise lattice fact must still compute

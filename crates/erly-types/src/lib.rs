@@ -81,8 +81,9 @@
 //! ## Runtime stance and limitations
 //!
 //! Pure data. No I/O, no async, no logging. [`Type`] handles are `Send +
-//! Sync`; [`TypeCtx`] uses interior mutability (`RefCell` / `Cell`) so it
-//! is `Send` but not `Sync`. Pass it by shared reference.
+//! Sync` plain indices; [`TypeCtx`] uses interior mutability (`RefCell` /
+//! `Cell`) over `Rc`-shared snapshot storage, so it is neither `Send`
+//! nor `Sync`: keep it on one thread and pass it by shared reference.
 //!
 //! A [`Type`] index is only meaningful against the [`TypeCtx`] that
 //! minted it. Mixing indices from two contexts is a construction bug;
