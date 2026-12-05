@@ -89,7 +89,7 @@ The health listener is optional:
   `sd_notify READY=1`. On a distributed node, DREAM also waits for its
   listener, `sync_nodes` barrier, and deferred distributed applications.
 
-Configure it with `--healthz-addr HOST:PORT`, `DREAMVM_HEALTH_BIND`, or
+Configure it with `--healthz-addr IP:PORT`, `DREAMVM_HEALTH_BIND`, or
 `[observability] health_bind` in [`dreamvm.toml`](../configuration.md). A bind
 failure is logged but does not stop the VM, so deployment checks should also
 verify that the endpoint becomes reachable.

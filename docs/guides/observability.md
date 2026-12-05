@@ -267,7 +267,7 @@ dreamvm inspect crashdump erl_crash.dump.cbor \
 ## Health probes, resource counts, and memory stats
 
 Configure `[observability] health_bind` in `dreamvm.toml` (or pass
-`dreamvm daemon --healthz-addr HOST:PORT`) to serve `GET /healthz` and
+`dreamvm daemon --healthz-addr IP:PORT`) to serve `GET /healthz` and
 `GET /readyz` for orchestrators such as Kubernetes.
 
 To watch for leaked Rust resources, `dreamvm_native:resource_info/0` reports live

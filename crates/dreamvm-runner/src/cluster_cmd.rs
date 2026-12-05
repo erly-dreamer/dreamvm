@@ -85,7 +85,7 @@ pub struct RpcArgs {
     pub module: String,
     /// The function to call (an atom, e.g. `node`).
     pub function: String,
-    /// A call argument, repeatable (`--arg foo --arg 42 --arg "a string"`).
+    /// A call argument, repeatable (`--arg foo --arg 42 --arg '"a string"'`).
     /// Each is parsed as a SIMPLE term: a base-10 integer if it parses as one,
     /// a string if wrapped in double quotes (characters are taken literally;
     /// no escape notation), otherwise an atom. Complex terms (tuples / lists /

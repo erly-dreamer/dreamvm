@@ -421,7 +421,7 @@ Common options:
 | `--boot-var VAR VALUE` | Bind a variable used by a boot script. |
 | `--start APP` | Start an OTP application. Repeatable. |
 | `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided (`auto` embeds if free or connects externally, `embedded` always embeds, `external` requires an external EPMD). |
-| `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
+| `--healthz-addr IP:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
 | `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools inherit `[vm] slice_reductions` or `DREAMVM_SLICE_REDUCTIONS`). |
 | `--shutdown-time MS` | Parsed for OTP `-shutdown_time` compatibility; daemon `SIGTERM` drains OTP applications via `init:stop/0` and relies on the service manager (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) for the hard wall-clock kill boundary. |
 | `--check` | Parse and validate `dreamvm.toml`, `vm.args`, `sys.config`, environment overrides, and node/cookie settings without booting the BEAM runtime, loading `.app` files for `start_apps`, or binding sockets. |
@@ -771,7 +771,10 @@ peers over Erlang distribution without requiring a local DREAM daemon.
 | `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
 
 Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
-repeatable `--arg TERM` options (integers, quoted strings, and atoms).
+repeatable `--arg TERM` options (integers, quoted strings, and atoms). A string
+arg carries its double quotes literally through the shell, as in
+`--arg '"a string"'`; the inner characters are taken as-is (no escape
+notation).
 `MODULE` and `FUNCTION` names must fit OTP's 255-character atom limit.
 
 Reserve a dedicated `--global-name` for `cluster global-converge`. On

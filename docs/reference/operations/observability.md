@@ -184,7 +184,7 @@ Operational caveats:
 
 ## External probes
 
-`dreamvm daemon --healthz-addr HOST:PORT` exposes `/healthz` and `/readyz` for
+`dreamvm daemon --healthz-addr IP:PORT` exposes `/healthz` and `/readyz` for
 process and orchestration probes. `dreamvm cluster ping` and
 `dreamvm cluster nodes` query distribution reachability from another process.
 
