@@ -807,6 +807,12 @@ impl TypeCtx {
     /// without allocating a temporary `Vec<Type>`; the lattice work
     /// underneath still allocates as [`union`](Self::union) does.
     ///
+    /// The stack staging applies only while the configured convergence
+    /// caps admit the input count: the staged path skips the union
+    /// pre-reduction, so a slice whose length exceeds an enabled
+    /// `set_size_limit` or `tuple_arity_widen` cap falls back to the
+    /// allocating [`union`](Self::union) path, where that collapse runs.
+    ///
     /// Preserves the exact semantics of [`union`](Self::union), including
     /// [`WideningParams`] pre-reduction.
     pub fn union2(&self, types: &[Type]) -> Type {
@@ -899,10 +905,13 @@ impl TypeCtx {
     /// different from `t` because reconstruction goes through `union` /
     /// `intersection` / `negation` (which intern through the
     /// unique-table); the resulting BDD may not match the original even
-    /// though the represented set is the same, and configured union
-    /// widening may grow the set further when a reconstruction collapses.
-    /// Use for building types from a structural description, not as a
-    /// true identity round-trip.
+    /// though the represented set is the same. Reconstruction is also
+    /// bounded by the configured convergence caps, and a reconstruction
+    /// whose union work passes the `expand_limit` budget gives up and
+    /// widens to `any()`, growing the represented set: with
+    /// `expand_limit = 1`, `from_kind(kind(boolean()))` reconstructs
+    /// `any()`, not the two-literal boolean. Use for building types from
+    /// a structural description, not as a true identity round-trip.
     pub fn from_kind(&self, kind: TypeKind) -> Type {
         match kind {
             TypeKind::Any => self.any(),

@@ -80,9 +80,14 @@
 //! rest slot by unioning their key types and value types independently,
 //! so the leftmost-association precedence OTP gives when several broad
 //! entries compete for that slot is lost: two broad associations that
-//! differ only in order lower to the same lattice type. Ordered
-//! associations (`:=` versus `=>`) are preserved; only the relative
-//! order among broad `=>` entries is not.
+//! differ only in order lower to the same lattice type. Precedence can
+//! also be lost across association categories when a required key
+//! overlaps a broad one: the singleton/broad classification ignores the
+//! source order, so `#{atom() => integer(), foo := atom()}` and its
+//! reverse lower to the same lattice type, while OTP 29.1.2 gives the
+//! leftmost association precedence and lowers them to
+//! `#{atom()=>integer()}` and `#{'foo':=atom(), atom()=>integer()}`
+//! respectively.
 //!
 //! ## Related crates
 //!

@@ -112,6 +112,9 @@ pub fn lower_type_expr(ctx: &TypeCtx, expr: &TypeExpr, scope: &TypeParamScope) -
 /// This entry mints a `ctx.user_type(TypeRef::new(module, name, arity),
 /// args)` for the unresolved call, so two distinct user-type names stay
 /// distinct (incomparable) and the same name stays reflexively equal.
+/// The one exception is a call naming more arguments than a `TypeRef`'s
+/// `u8` arity can hold (256 or more): it has no representable reference
+/// and widens to `any()` like any other unresolvable shape.
 ///
 /// No type bodies are registered, so the minted `user_type` reference
 /// stays opaque (its body is never unfolded); a caller that wants alias
