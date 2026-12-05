@@ -13,10 +13,9 @@
 //! ```no_run
 //! use erly_dist::blocking::tls::{
 //!     AddressFamily, DFlags, HandshakeIdentity, HandshakeRole, TickConfig,
-//!     TlsClientMode, TlsConfig, TlsConnectOptions, connect,
+//!     TlsConnectOptions, connect, tls_config_server_auth_from_pem_files,
 //! };
 //! use erly_symbols::NodeName;
-//! use std::sync::Arc;
 //! use std::time::Duration;
 //!
 //! let local = HandshakeIdentity::new(
@@ -27,18 +26,12 @@
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
 //!
-//! let mut roots = rustls::RootCertStore::empty();
-//! // add your trusted CA certificate(s) to `roots` here
-//!
-//! let tls = TlsConfig {
-//!     mode: TlsClientMode::ServerAuth {
-//!         root_store: Arc::new(roots),
-//!         additional_verifier: None,
-//!     },
-//!     server_name_override: None,
-//!     allowed_versions: vec![&rustls::version::TLS12],
-//!     require_ocsp_staple: false,
-//! };
+//! // Trust the peer's CA. The `tls_config_*` helpers are the smallest
+//! // complete setup (here: server auth against a PEM CA bundle); build
+//! // `TlsConfig` by hand for custom protocol versions, client certs, or
+//! // an SNI override.
+//! let tls = tls_config_server_auth_from_pem_files(std::path::Path::new("ca.pem"))
+//!     .expect("read and parse the CA PEM file");
 //!
 //! let options = TlsConnectOptions {
 //!     epmd: Default::default(),
@@ -75,7 +68,8 @@
 //!
 //! - [`connect`] - establish an outbound connection (EPMD lookup, TCP connect,
 //!   TLS handshake, full dist handshake) and return a [`TlsDistConnection`].
-//! - [`TlsListener::bind`] - start a listening TLS node registered with EPMD;
+//! - [`TlsListener::bind`] - start a listening TLS acceptor; it binds the
+//!   TCP socket only, so EPMD registration stays with the caller.
 //!   [`TlsListener`] accepts inbound connections into [`TlsDistConnection`]
 //!   values.
 //! - [`TlsDistConnection`] - an established connection. Drive it with
@@ -100,8 +94,11 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Blocking and std-only, built on rustls (pure-Rust `ring` crypto provider,
-//! no C compile step). [`TlsDistConnection`] owns the rustls stream over a
+//! Blocking and std-only, built on rustls with the `ring` crypto provider.
+//! `ring` compiles its bundled C and assembly crypto sources at build time
+//! (via the `cc` crate), so building this module needs a C toolchain, but no
+//! system crypto libraries are linked. [`TlsDistConnection`] owns the rustls
+//! stream over a
 //! `TcpStream`; each [`TlsDistConnection::poll`] call blocks the calling
 //! thread until events arrive or the timeout elapses. The type is
 //! `Send + Sync`, but its methods take `&mut self`, so share it via

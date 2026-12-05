@@ -271,10 +271,14 @@ pub enum TlsDistBlockingError {
         source: io::Error,
     },
     /// The SNI hostname derived from the peer node name is not a valid TLS
-    /// server name (e.g. when the host portion is a raw IP address without a
-    /// `server_name_override`).
+    /// server name. rustls's `ServerName` accepts DNS names and IP
+    /// addresses (a raw-IP host is carried as an IP identity; rustls just
+    /// omits the wire SNI extension for it), so this fires when the host
+    /// portion is neither; for example a name containing characters
+    /// outside the DNS grammar. Set `server_name_override` to bypass the
+    /// derived name.
     InvalidSni {
-        /// The hostname that failed SNI validation.
+        /// The hostname that failed to parse.
         hostname: String,
     },
     /// Applying a mandatory socket option to a distribution socket failed.

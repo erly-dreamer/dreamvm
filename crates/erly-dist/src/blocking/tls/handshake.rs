@@ -40,10 +40,12 @@ use crate::blocking::tls::error::{TimeoutStage, TlsDistBlockingError, VerifyErro
 /// Performs in order:
 /// 1. EPMD port lookup.
 /// 2. TCP connect.
-/// 3. TLS handshake (via rustls; TLS first per OTP's `inet_tls_dist` layering).
-/// 4. Optional additional cert verification hook.
-/// 5. Dist initiator handshake over the TLS stream.
-/// 6. Returns a fully-established [`TlsDistConnection`].
+/// 3. TLS handshake (via rustls; TLS first per OTP's `inet_tls_dist`
+///    layering). The optional additional cert verification hook
+///    (`TlsConfig::additional_verifier`) runs inside this step: rustls
+///    invokes it during certificate validation, before the dist handshake.
+/// 4. Dist initiator handshake over the TLS stream.
+/// 5. Returns a fully-established [`TlsDistConnection`].
 pub fn connect(
     local: &crate::HandshakeIdentity,
     peer: &NodeName,
@@ -127,9 +129,13 @@ fn connect_over_tcp(
     cookie: &str,
     options: &TlsConnectOptions,
 ) -> Result<TlsDistConnection, TlsDistBlockingError> {
-    // Enforce a single whole-handshake deadline across both TLS negotiation
-    // and the distribution handshake so a slow-drip peer cannot keep resetting
-    // a per-read socket timeout.
+    // Single whole-handshake deadline across both TLS negotiation and the
+    // distribution handshake, so a slow-drip peer cannot extend the total by
+    // resetting a per-read socket timeout. The deadline is enforced between
+    // I/O steps: each check refreshes the socket timeout to the remaining
+    // budget, but one rustls `complete_io` call may itself perform several
+    // socket reads under the timeout installed on entry, so a single driver
+    // call can overshoot the remaining budget before the next check fires.
     let deadline = deadline_after(options.connect_timeout);
     apply_remaining_deadline(&tcp, deadline, TimeoutStage::Connect)?;
 
@@ -161,13 +167,7 @@ fn connect_over_tcp(
     // complete_io until is_handshaking() is false.
     complete_tls_handshake_client(&mut tls_stream, deadline)?;
 
-    // Step 4: additional cert verifier hook.
-    // The CatchUnwindServerVerifier shim (wired during build_client_config)
-    // already ran during the TLS handshake. No additional call needed here;
-    // rustls invoked the shim's verify_server_cert and any error would have
-    // surfaced as TlsHandshake above. The hook is in the shim.
-
-    // Step 5: dist initiator handshake over the TLS stream.
+    // Step 4: dist initiator handshake over the TLS stream.
     let stream = TlsStream::Client(tls_stream);
     run_initiator_dist_handshake(stream, local, peer, cookie, options, deadline)
 }
@@ -200,6 +200,14 @@ fn try_extract_verify_error(e: &std::io::Error) -> Option<TlsDistBlockingError> 
 /// rustls defers the handshake until the first I/O operation; we loop on
 /// `complete_io` until `is_handshaking()` is false rather than piggybacking
 /// on a real read/write.
+///
+/// Deadline granularity: the deadline is re-checked before every
+/// `complete_io` call, and each check refreshes the socket timeout to the
+/// remaining budget, so the timeout is per operation rather than a
+/// whole-handshake bound. One `complete_io` may itself perform several
+/// socket reads (rustls loops internally while the peer keeps supplying
+/// bytes), so a slow-drip peer can overshoot the budget within a single
+/// call before the next deadline check fires.
 fn complete_tls_handshake_client(
     stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     deadline: Instant,
@@ -227,6 +235,14 @@ fn complete_tls_handshake_client(
 }
 
 /// Drive the TLS handshake to completion on the server side.
+///
+/// Deadline granularity: the deadline is re-checked before every
+/// `complete_io` call, and each check refreshes the socket timeout to the
+/// remaining budget, so the timeout is per operation rather than a
+/// whole-handshake bound. One `complete_io` may itself perform several
+/// socket reads (rustls loops internally while the peer keeps supplying
+/// bytes), so a slow-drip peer can overshoot the budget within a single
+/// call before the next deadline check fires.
 fn complete_tls_handshake_server(
     stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
     deadline: Instant,
@@ -479,8 +495,6 @@ impl TlsListener {
         cookie: String,
         options: TlsAcceptOptions,
     ) -> Result<Self, TlsDistBlockingError> {
-        use crate::blocking::tls::config::TlsServerConfig;
-
         validate_tick(&options.tick)?;
         if let Some(ch) = cookie.chars().find(|ch| u32::from(*ch) > 0xFF) {
             return Err(TlsDistBlockingError::CookieNotLatin1 {
@@ -489,15 +503,10 @@ impl TlsListener {
         }
 
         // Build the rustls ServerConfig eagerly so configuration errors
-        // surface at bind time rather than lazily on first accept.
-        let tls_for_build = TlsServerConfig {
-            mode: options.tls.mode.clone(),
-            server_cert_chain: options.tls.server_cert_chain.clone(),
-            server_private_key: options.tls.server_private_key.clone_key(),
-            allowed_versions: options.tls.allowed_versions.clone(),
-            ocsp_response: options.tls.ocsp_response.clone(),
-        };
-        let server_config = Arc::new(build_server_config(tls_for_build)?);
+        // surface at bind time rather than lazily on first accept. The
+        // builder borrows `options.tls`; the listener keeps the accepted
+        // options untouched instead of a pre-build copy.
+        let server_config = Arc::new(build_server_config(&options.tls)?);
 
         let listener = TcpListener::bind(addr)
             .map_err(|source| TlsDistBlockingError::Bind { addr, source })?;
@@ -517,8 +526,8 @@ impl TlsListener {
             .expect("TcpListener::local_addr after successful bind")
     }
 
-    /// Accept one incoming TLS distribution connection, blocking for at most
-    /// `timeout`.
+    /// Accept one incoming TLS distribution connection, waiting at most
+    /// `timeout` for the inbound TCP connection to arrive.
     ///
     /// Returns `Err(Timeout { AcceptHandshakeRead })` if no TCP connection
     /// arrives within `timeout`. Once a TCP connection arrives the TLS + dist
@@ -567,10 +576,11 @@ impl TlsListener {
     /// Accept one incoming TLS distribution connection.
     ///
     /// Blocks until a peer connects, then performs:
-    /// 1. TLS handshake (server side).
-    /// 2. Optional `client_cert_verifier` hook.
-    /// 3. Dist acceptor handshake.
-    /// 4. Returns a fully-established [`TlsDistConnection`].
+    /// 1. TLS handshake (server side). The optional
+    ///    `client_cert_verifier` hook runs inside this step: rustls invokes
+    ///    it during certificate validation, before the dist handshake.
+    /// 2. Dist acceptor handshake.
+    /// 3. Returns a fully-established [`TlsDistConnection`].
     ///
     /// On a verifier panic or error, returns a typed error and the listener
     /// continues serving subsequent connections.
@@ -1085,26 +1095,22 @@ fn resolve_peer(
         })?
         .collect();
 
-    let filtered: Vec<SocketAddr> = match options.address_family {
-        AddressFamily::V4 => addrs.into_iter().filter(|a| a.is_ipv4()).collect(),
-        AddressFamily::V6 => addrs.into_iter().filter(|a| a.is_ipv6()).collect(),
-        AddressFamily::Auto => {
-            let v4: Vec<_> = addrs.iter().filter(|a| a.is_ipv4()).copied().collect();
-            if !v4.is_empty() {
-                v4
-            } else {
-                addrs.into_iter().filter(|a| a.is_ipv6()).collect()
-            }
-        }
+    // First preferred address in resolution order, with an IPv6 fallback
+    // for `Auto`. The resolver's Vec is scanned in place; no filtered copy.
+    let chosen = match options.address_family {
+        AddressFamily::V4 => addrs.iter().find(|a| a.is_ipv4()).copied(),
+        AddressFamily::V6 => addrs.iter().find(|a| a.is_ipv6()).copied(),
+        AddressFamily::Auto => addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.iter().find(|a| a.is_ipv6()))
+            .copied(),
     };
 
-    filtered
-        .into_iter()
-        .next()
-        .ok_or_else(|| TlsDistBlockingError::NoAddress {
-            host: host.to_owned(),
-            family: options.address_family,
-        })
+    chosen.ok_or_else(|| TlsDistBlockingError::NoAddress {
+        host: host.to_owned(),
+        family: options.address_family,
+    })
 }
 
 fn apply_remaining_deadline(

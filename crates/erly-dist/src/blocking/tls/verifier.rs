@@ -8,8 +8,8 @@
 //!   a rustls `WebPkiClientVerifier` first, then calls the caller's
 //!   [`ConsumerClientVerifier`] hook under `catch_unwind`.
 //!
-//! Both convert caught panics to `rustls::Error::General` carrying a rendered
-//! payload, which the adapter then translates to
+//! Both convert caught panics into a rendered [`VerifyError`] wrapped as
+//! `rustls::Error::Other`, which the adapter then translates to
 //! [`TlsDistBlockingError::TlsCertVerification`].
 //!
 //! Also exports [`NoOpServerVerifier`] and [`NoOpClientVerifier`] for use
@@ -57,27 +57,24 @@ fn verify_err_to_rustls(err: VerifyError) -> Error {
     Error::Other(OtherError(std::sync::Arc::new(err)))
 }
 
-/// Call the closure under `catch_unwind`. The closure receives the hook and
-/// pre-serialised cert bytes, so no non-UnwindSafe captures remain.
+/// Call the server hook under `catch_unwind`.
 ///
-/// On a caught panic, returns `Err(rustls::Error::General("verifier panicked: ..."))`.
+/// The hook receives the certificate slices the verifier was handed; the
+/// borrow is asserted unwind-safe because the closure only reads data
+/// owned by the caller's frame (no aliasing mutation, no drop on unwind).
+///
+/// A returned [`VerifyError`] and a caught panic both surface as
+/// `Err(rustls::Error::Other)` wrapping the typed error (see
+/// [`verify_err_to_rustls`]); the panic's payload is rendered into the
+/// error's message.
 fn call_server_hook_catching_panic(
     hook: &Arc<dyn ConsumerServerVerifier>,
-    cert_bytes: Vec<u8>,
-    intermediates_bytes: Vec<Vec<u8>>,
-    node: NodeName,
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    node: &NodeName,
 ) -> Result<(), Error> {
-    // `AssertUnwindSafe` is safe here because:
-    // - the hook is an Arc (shared reference, no double-free on unwind)
-    // - cert/intermediates are owned Vecs (no aliasing)
-    // - we only proceed if the closure completes normally or panics cleanly
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let cert = CertificateDer::from(cert_bytes);
-        let ints: Vec<CertificateDer<'_>> = intermediates_bytes
-            .iter()
-            .map(|b| CertificateDer::from(b.as_slice()))
-            .collect();
-        hook.verify(&cert, &ints, &node)
+        hook.verify(end_entity, intermediates, node)
     }));
     match result {
         Ok(Ok(())) => Ok(()),
@@ -93,18 +90,15 @@ fn call_server_hook_catching_panic(
     }
 }
 
+/// Call the client hook under `catch_unwind`, with the same contract as
+/// [`call_server_hook_catching_panic`].
 fn call_client_hook_catching_panic(
     hook: &Arc<dyn ConsumerClientVerifier>,
-    cert_bytes: Vec<u8>,
-    intermediates_bytes: Vec<Vec<u8>>,
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
 ) -> Result<(), Error> {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let cert = CertificateDer::from(cert_bytes);
-        let ints: Vec<CertificateDer<'_>> = intermediates_bytes
-            .iter()
-            .map(|b| CertificateDer::from(b.as_slice()))
-            .collect();
-        hook.verify(&cert, &ints, None)
+        hook.verify(end_entity, intermediates, None)
     }));
     match result {
         Ok(Ok(())) => Ok(()),
@@ -205,16 +199,7 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 
         // Step 3: caller hook under catch_unwind (when provided).
         if let Some(extra) = &self.extra {
-            let cert_bytes = end_entity.to_vec();
-            let intermediates_bytes: Vec<Vec<u8>> =
-                intermediates.iter().map(|c| c.to_vec()).collect();
-
-            call_server_hook_catching_panic(
-                extra,
-                cert_bytes,
-                intermediates_bytes,
-                self.peer_node.clone(),
-            )?;
+            call_server_hook_catching_panic(extra, end_entity, intermediates, &self.peer_node)?;
         }
 
         Ok(ServerCertVerified::assertion())
@@ -282,10 +267,7 @@ impl ClientCertVerifier for CatchUnwindClientVerifier {
             .verify_client_cert(end_entity, intermediates, now)?;
 
         // Step 2: caller hook under catch_unwind.
-        let cert_bytes = end_entity.to_vec();
-        let intermediates_bytes: Vec<Vec<u8>> = intermediates.iter().map(|c| c.to_vec()).collect();
-
-        call_client_hook_catching_panic(&self.extra, cert_bytes, intermediates_bytes)?;
+        call_client_hook_catching_panic(&self.extra, end_entity, intermediates)?;
 
         Ok(ClientCertVerified::assertion())
     }

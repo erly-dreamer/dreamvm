@@ -291,7 +291,16 @@ impl std::fmt::Debug for TlsServerConfig {
 pub struct TlsConnectOptions {
     /// EPMD connection options (port, timeouts, address family).
     pub epmd: EpmdConnectOptions,
-    /// TCP connect timeout. Default: 10 s.
+    /// TCP connect timeout, and the whole-handshake deadline for the
+    /// client side of a connection (TCP connect, TLS negotiation, and the
+    /// dist handshake share one deadline). Default: 10 s.
+    ///
+    /// The deadline is re-checked between TLS driver calls and each check
+    /// refreshes the socket read/write timeout to the remaining budget, so
+    /// the socket timeout is per operation. One `complete_io` call may
+    /// itself perform several socket reads under the timeout installed on
+    /// entry, so a slow-drip peer can overshoot the deadline by one such
+    /// operation before the next check fires.
     pub connect_timeout: Duration,
     /// Address family preference for resolving the peer host. Default: Auto.
     pub address_family: AddressFamily,
@@ -309,7 +318,15 @@ pub struct TlsConnectOptions {
 
 /// Options for [`crate::blocking::tls::TlsListener::accept`].
 pub struct TlsAcceptOptions {
-    /// Per-accept TLS + dist handshake timeout. Default: 30 s.
+    /// Whole-handshake deadline for one accepted connection, covering TLS
+    /// negotiation plus the dist handshake. Default: 30 s.
+    ///
+    /// The deadline is re-checked between TLS driver calls and each check
+    /// refreshes the socket read/write timeout to the remaining budget, so
+    /// the socket timeout is per operation. One `complete_io` call may
+    /// itself perform several socket reads under the timeout installed on
+    /// entry, so a slow-drip peer can overshoot the deadline by one such
+    /// operation before the next check fires.
     pub accept_timeout: Duration,
     /// Tick configuration for the post-handshake connection.
     pub tick: TickConfig,
@@ -796,7 +813,7 @@ pub(crate) fn build_client_config(
 
 /// Build a [`rustls::ServerConfig`] from a [`TlsServerConfig`].
 pub(crate) fn build_server_config(
-    tls: TlsServerConfig,
+    tls: &TlsServerConfig,
 ) -> Result<rustls::ServerConfig, TlsDistBlockingError> {
     use rustls::ServerConfig;
 
@@ -819,14 +836,17 @@ pub(crate) fn build_server_config(
             })
     };
 
-    let config = match tls.mode {
+    let config = match &tls.mode {
         TlsServerMode::Insecure => {
             let client_verifier = Arc::new(crate::blocking::tls::verifier::NoOpClientVerifier);
             // Insecure mode: OCSP stapling is not meaningful (test-only); ignore
             // ocsp_response and always use with_single_cert.
             make_server_builder()?
                 .with_client_cert_verifier(client_verifier)
-                .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                .with_single_cert(
+                    tls.server_cert_chain.clone(),
+                    tls.server_private_key.clone_key(),
+                )
                 .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                     source: ConfigError::TlsConfig { source: e },
                 })?
@@ -835,15 +855,22 @@ pub(crate) fn build_server_config(
             let builder = make_server_builder()?.with_no_client_auth();
             // Attach the OCSP staple when provided, using rustls 0.23's
             // with_single_cert_with_ocsp (sets CertifiedKey::ocsp = Some(ocsp)).
-            if let Some(ocsp) = tls.ocsp_response {
+            if let Some(ocsp) = tls.ocsp_response.clone() {
                 builder
-                    .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
+                    .with_single_cert_with_ocsp(
+                        tls.server_cert_chain.clone(),
+                        tls.server_private_key.clone_key(),
+                        ocsp,
+                    )
                     .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                         source: ConfigError::TlsConfig { source: e },
                     })?
             } else {
                 builder
-                    .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                    .with_single_cert(
+                        tls.server_cert_chain.clone(),
+                        tls.server_private_key.clone_key(),
+                    )
                     .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                         source: ConfigError::TlsConfig { source: e },
                     })?
@@ -859,7 +886,7 @@ pub(crate) fn build_server_config(
             // WebPki verifier so the caller hook truly fires "after chain
             // validation passes," matching OTP's verify_client/3 model.
             let chain_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                client_cert_store,
+                Arc::clone(client_cert_store),
                 Arc::clone(&provider),
             )
             .build()
@@ -872,20 +899,27 @@ pub(crate) fn build_server_config(
             let client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
                 Arc::new(crate::blocking::tls::verifier::CatchUnwindClientVerifier {
                     chain: chain_verifier,
-                    extra: client_cert_verifier,
+                    extra: Arc::clone(client_cert_verifier),
                 });
 
             let builder = make_server_builder()?.with_client_cert_verifier(client_verifier);
 
-            if let Some(ocsp) = tls.ocsp_response {
+            if let Some(ocsp) = tls.ocsp_response.clone() {
                 builder
-                    .with_single_cert_with_ocsp(tls.server_cert_chain, tls.server_private_key, ocsp)
+                    .with_single_cert_with_ocsp(
+                        tls.server_cert_chain.clone(),
+                        tls.server_private_key.clone_key(),
+                        ocsp,
+                    )
                     .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                         source: ConfigError::TlsConfig { source: e },
                     })?
             } else {
                 builder
-                    .with_single_cert(tls.server_cert_chain, tls.server_private_key)
+                    .with_single_cert(
+                        tls.server_cert_chain.clone(),
+                        tls.server_private_key.clone_key(),
+                    )
                     .map_err(|e| TlsDistBlockingError::TlsConfiguration {
                         source: ConfigError::TlsConfig { source: e },
                     })?
