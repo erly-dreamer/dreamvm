@@ -11,8 +11,8 @@
 use erly_etf::Term;
 use erly_symbols::Atom;
 use erly_syntax::erl_ast::{
-    Anno, BinOpKind, BinTypeSpec, Expr, MapEntryKind, ParseError, Qualifier, RecordFieldInitName,
-    RecordName, UnaryOpKind,
+    Anno, BinOpKind, BinTypeSpec, Expr, MapEntry, MapEntryKind, ParseError, Qualifier,
+    RecordFieldInitName, RecordName, UnaryOpKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -155,7 +155,13 @@ fn expr_big_integer() {
         Term::BigInt(big.clone()),
     ]);
     let expr = parse_expr(term).unwrap();
-    assert!(matches!(expr, Expr::BigInteger { .. }));
+    assert_eq!(
+        expr,
+        Expr::BigInteger {
+            value: big,
+            anno: Anno::new(1),
+        }
+    );
 }
 
 #[test]
@@ -284,7 +290,20 @@ fn expr_maybe_match() {
         atom_expr(1, "ok"),
     ]);
     let expr = parse_expr(term).unwrap();
-    assert!(matches!(expr, Expr::MaybeMatch { .. }));
+    assert_eq!(
+        expr,
+        Expr::MaybeMatch {
+            pattern: Box::new(Expr::Var {
+                name: "X".parse().unwrap(),
+                anno: Anno::new(1),
+            }),
+            expr: Box::new(Expr::Atom {
+                value: "ok".parse().unwrap(),
+                anno: Anno::new(1),
+            }),
+            anno: Anno::new(1),
+        }
+    );
 }
 
 #[test]
@@ -318,7 +337,22 @@ fn expr_tuple_two_elements() {
     let elems = list(vec![atom_expr(1, "a"), integer_expr(1, 1)]);
     let term = tuple(vec![term_atom("tuple"), small_int(1), elems]);
     let expr = parse_expr(term).unwrap();
-    assert!(matches!(expr, Expr::Tuple { ref elements, .. } if elements.len() == 2));
+    assert_eq!(
+        expr,
+        Expr::Tuple {
+            elements: vec![
+                Expr::Atom {
+                    value: "a".parse().unwrap(),
+                    anno: Anno::new(1),
+                },
+                Expr::Integer {
+                    value: 1,
+                    anno: Anno::new(1),
+                },
+            ],
+            anno: Anno::new(1),
+        }
+    );
 }
 
 #[test]
@@ -331,7 +365,17 @@ fn expr_cons() {
         nil_expr(1),
     ]);
     let expr = parse_expr(term).unwrap();
-    assert!(matches!(expr, Expr::Cons { .. }));
+    assert_eq!(
+        expr,
+        Expr::Cons {
+            head: Box::new(Expr::Atom {
+                value: "h".parse().unwrap(),
+                anno: Anno::new(1),
+            }),
+            tail: Box::new(Expr::Nil { anno: Anno::new(1) }),
+            anno: Anno::new(1),
+        }
+    );
 }
 
 #[test]
@@ -348,8 +392,21 @@ fn expr_map_construction() {
     match expr {
         Expr::Map { entries, anno } => {
             assert_eq!(anno, Anno::new(1));
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].kind, MapEntryKind::Assoc);
+            assert_eq!(
+                entries,
+                vec![MapEntry {
+                    kind: MapEntryKind::Assoc,
+                    key: Expr::Atom {
+                        value: "k".parse().unwrap(),
+                        anno: Anno::new(1),
+                    },
+                    value: Expr::Atom {
+                        value: "v".parse().unwrap(),
+                        anno: Anno::new(1),
+                    },
+                    anno: Anno::new(1),
+                }]
+            );
         }
         other => panic!("expected Map, got {other:?}"),
     }
@@ -371,7 +428,28 @@ fn expr_map_update() {
         list(vec![entry]),
     ]);
     let expr = parse_expr(term).unwrap();
-    assert!(matches!(expr, Expr::MapUpdate { .. }));
+    assert_eq!(
+        expr,
+        Expr::MapUpdate {
+            base: Box::new(Expr::Var {
+                name: "M".parse().unwrap(),
+                anno: Anno::new(1),
+            }),
+            entries: vec![MapEntry {
+                kind: MapEntryKind::Exact,
+                key: Expr::Atom {
+                    value: "k".parse().unwrap(),
+                    anno: Anno::new(1),
+                },
+                value: Expr::Atom {
+                    value: "v".parse().unwrap(),
+                    anno: Anno::new(1),
+                },
+                anno: Anno::new(1),
+            }],
+            anno: Anno::new(1),
+        }
+    );
 }
 
 #[test]
@@ -430,13 +508,36 @@ fn expr_bin_element_with_size_and_typespecs() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::Bin { elements, .. } => {
-            assert!(elements[0].size.is_some());
+            assert_eq!(
+                elements[0].value.as_ref(),
+                &Expr::Var {
+                    name: "X".parse().unwrap(),
+                    anno: Anno::new(1),
+                }
+            );
+            assert_eq!(
+                elements[0].size.as_deref(),
+                Some(&Expr::Integer {
+                    value: 8,
+                    anno: Anno::new(1),
+                })
+            );
             let specs = &elements[0].type_specs;
-            assert_eq!(specs.len(), 4);
-            assert!(matches!(&specs[0], BinTypeSpec::Type { .. }));
-            assert!(matches!(&specs[1], BinTypeSpec::Endianness { .. }));
-            assert!(matches!(&specs[2], BinTypeSpec::Sign { .. }));
-            assert!(matches!(&specs[3], BinTypeSpec::Unit { size: 1 }));
+            assert_eq!(
+                specs,
+                &[
+                    BinTypeSpec::Type {
+                        name: Atom::known("integer"),
+                    },
+                    BinTypeSpec::Endianness {
+                        name: Atom::known("big"),
+                    },
+                    BinTypeSpec::Sign {
+                        name: Atom::known("signed"),
+                    },
+                    BinTypeSpec::Unit { size: 1 },
+                ]
+            );
         }
         other => panic!("expected Bin, got {other:?}"),
     }
@@ -604,9 +705,27 @@ fn expr_record_update() {
     ]);
     let expr = parse_expr(term).unwrap();
     match expr {
-        Expr::Record { base, name, .. } => {
-            assert!(base.is_some());
+        Expr::Record {
+            base, name, fields, ..
+        } => {
+            assert_eq!(
+                base.as_deref(),
+                Some(&Expr::Var {
+                    name: "P".parse().unwrap(),
+                    anno: Anno::new(1),
+                }),
+                "the update base is the retained expression"
+            );
             assert_eq!(name, RecordName::local(Atom::known("point")));
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].name, RecordFieldInitName::Named(Atom::known("x")));
+            assert_eq!(
+                fields[0].value,
+                Expr::Integer {
+                    value: 5,
+                    anno: Anno::new(1),
+                }
+            );
         }
         other => panic!("expected Record with base, got {other:?}"),
     }
@@ -709,13 +828,21 @@ fn expr_binop_add() {
         integer_expr(1, 2),
     ]);
     let expr = parse_expr(term).unwrap();
-    assert!(matches!(
+    assert_eq!(
         expr,
         Expr::BinOp {
             op: BinOpKind::Add,
-            ..
+            left: Box::new(Expr::Integer {
+                value: 1,
+                anno: Anno::new(1),
+            }),
+            right: Box::new(Expr::Integer {
+                value: 2,
+                anno: Anno::new(1),
+            }),
+            anno: Anno::new(1),
         }
-    ));
+    );
 }
 
 #[test]
@@ -885,8 +1012,24 @@ fn expr_remote_call() {
     let term = tuple(vec![term_atom("call"), small_int(1), remote, nil()]);
     let expr = parse_expr(term).unwrap();
     match expr {
-        Expr::Call { callee, .. } => {
-            assert!(matches!(*callee, Expr::Remote { .. }));
+        Expr::Call { callee, args, anno } => {
+            assert_eq!(
+                *callee,
+                Expr::Remote {
+                    module: Box::new(Expr::Atom {
+                        value: "lists".parse().unwrap(),
+                        anno: Anno::new(1),
+                    }),
+                    function: Box::new(Expr::Atom {
+                        value: "map".parse().unwrap(),
+                        anno: Anno::new(1),
+                    }),
+                    anno: Anno::new(1),
+                },
+                "callee keeps the remote module/function pair"
+            );
+            assert!(args.is_empty());
+            assert_eq!(anno, Anno::new(1));
         }
         other => panic!("expected Call with Remote callee, got {other:?}"),
     }
@@ -979,9 +1122,9 @@ fn expr_remote_fun_ref() {
 #[test]
 fn expr_variable_module_fun_ref() {
     // {'fun', 1, {function, {var,1,'Mod'}, {atom,1,handle_call}, {integer,1,3}}}
-    // Real OTP code: `fun Mod:handle_call/3` where Mod is a variable.
-    // Previously failed with UnknownExpressionTag; now parses as LocalFun
-    // with module=Some(Var(Mod)).
+    // OTP's fun grammar (erl_parse.yrl:528,533) admits an atom or a
+    // variable in the module slot: `fun Mod:handle_call/3` with a variable
+    // Mod parses as LocalFun carrying module=Some(Var(Mod)).
     let body = tuple(vec![
         term_atom("function"),
         var_expr(1, "Mod"),
@@ -1002,14 +1145,17 @@ fn expr_variable_module_fun_ref() {
                 matches!(*m, Expr::Var { ref name, .. } if name.as_str() == "Mod"),
                 "expected Var(Mod), got {m:?}"
             );
+            assert_eq!(m.anno(), &Anno::new(1), "module node keeps its anno");
             assert!(
                 matches!(*name, Expr::Atom { ref value, .. } if value.as_str() == "handle_call"),
                 "expected Atom(handle_call), got {name:?}"
             );
+            assert_eq!(name.anno(), &Anno::new(1), "name node keeps its anno");
             assert!(
                 matches!(*arity, Expr::Integer { value: 3, .. }),
                 "expected Integer(3), got {arity:?}"
             );
+            assert_eq!(arity.anno(), &Anno::new(1), "arity node keeps its anno");
         }
         other => panic!("expected LocalFun (variable-module), got {other:?}"),
     }
@@ -1152,7 +1298,23 @@ fn expr_receive_with_after() {
         } => {
             assert!(clauses.is_empty());
             let after = after_clause.expect("expected after clause");
-            assert_eq!(after.body.len(), 1);
+            assert_eq!(
+                *after.timeout,
+                Expr::Integer {
+                    value: 5000,
+                    anno: Anno::new(1),
+                },
+                "the after timeout is the retained expression"
+            );
+            assert_eq!(
+                after.body,
+                vec![Expr::Atom {
+                    value: "timeout".parse().unwrap(),
+                    anno: Anno::new(1),
+                }],
+                "the after body is the retained expression"
+            );
+            assert_eq!(after.anno, Anno::new(1));
         }
         other => panic!("expected Receive with after, got {other:?}"),
     }
@@ -1161,12 +1323,20 @@ fn expr_receive_with_after() {
 #[test]
 fn expr_try_catch_only() {
     // {'try', 1, [{atom, 1, ok}], [], [{clause, ...}], []}
-    let catch_cl = clause(
-        1,
-        vec![var_expr(1, "_")],
-        vec![],
-        vec![atom_expr(1, "caught")],
-    );
+    //
+    // The catch clause uses the class/reason/stack pattern envelope OTP's
+    // grammar builds for every source `catch` clause
+    // (`erl_parse.yrl` try_clause -> {tuple, A, [{atom,A,Class}, Reason, Stack]}).
+    let catch_pattern = tuple(vec![
+        term_atom("tuple"),
+        small_int(1),
+        list(vec![
+            atom_expr(1, "throw"),
+            var_expr(1, "_"),
+            var_expr(1, "_"),
+        ]),
+    ]);
+    let catch_cl = clause(1, vec![catch_pattern], vec![], vec![atom_expr(1, "caught")]);
     let term = tuple(vec![
         term_atom("try"),
         small_int(1),
@@ -1187,6 +1357,16 @@ fn expr_try_catch_only() {
             assert_eq!(body.len(), 1);
             assert!(of_clauses.is_empty());
             assert_eq!(catch_clauses.len(), 1);
+            let caught = &catch_clauses[0];
+            assert_eq!(
+                caught.patterns.len(),
+                1,
+                "the envelope tuple is the clause pattern"
+            );
+            assert!(matches!(
+                &caught.patterns[0],
+                Expr::Tuple { elements, .. } if elements.len() == 3
+            ));
             assert!(after_body.is_empty());
         }
         other => panic!("expected Try, got {other:?}"),
@@ -1280,8 +1460,31 @@ fn expr_maybe_with_else() {
         Expr::Maybe {
             body, else_clauses, ..
         } => {
-            assert_eq!(body.len(), 1);
+            assert_eq!(
+                body,
+                vec![Expr::Atom {
+                    value: "ok".parse().unwrap(),
+                    anno: Anno::new(1),
+                }],
+                "the body is the retained expression"
+            );
             assert_eq!(else_clauses.len(), 1);
+            assert_eq!(
+                else_clauses[0].patterns,
+                vec![Expr::Var {
+                    name: "E".parse().unwrap(),
+                    anno: Anno::new(1),
+                }],
+                "the else clause keeps its pattern"
+            );
+            assert_eq!(
+                else_clauses[0].body,
+                vec![Expr::Atom {
+                    value: "err".parse().unwrap(),
+                    anno: Anno::new(1),
+                }],
+                "the else clause keeps its body"
+            );
         }
         other => panic!("expected Maybe with else, got {other:?}"),
     }
@@ -1396,7 +1599,20 @@ fn expr_lc_multi_element_otp29() {
     let expr = parse_expr(term).unwrap();
     match expr {
         Expr::Lc { elements, .. } => {
-            assert_eq!(elements.len(), 2);
+            assert_eq!(
+                elements,
+                vec![
+                    Expr::Var {
+                        name: "X".parse().unwrap(),
+                        anno: Anno::new(1),
+                    },
+                    Expr::Var {
+                        name: "Y".parse().unwrap(),
+                        anno: Anno::new(1),
+                    },
+                ],
+                "the multi-value template keeps both projections in order"
+            );
         }
         other => panic!("expected Lc (multi-valued), got {other:?}"),
     }
@@ -1468,11 +1684,24 @@ fn expr_mc_empty_multi_value_list_is_rejected() {
 
 #[test]
 fn expr_bc() {
-    // {bc, 1, {var, 1, 'X'}, [{b_generate, 1, {var, 1, 'X'}, {var, 1, 'Bin'}}]}
+    // OTP's grammar restricts a b_generate pattern to the `binary`
+    // nonterminal (`lc_expr -> binary '<=' expr` in erl_parse.yrl), so the
+    // wire shape is {b_generate, 1, {bin, 1, [...]}, {var, 1, 'Bin'}}.
+    let pattern = tuple(vec![
+        term_atom("bin"),
+        small_int(1),
+        list(vec![tuple(vec![
+            term_atom("bin_element"),
+            small_int(1),
+            var_expr(1, "X"),
+            term_atom("default"),
+            term_atom("default"),
+        ])]),
+    ]);
     let qual = tuple(vec![
         term_atom("b_generate"),
         small_int(1),
-        var_expr(1, "X"),
+        pattern,
         var_expr(1, "Bin"),
     ]);
     let term = tuple(vec![
@@ -1490,10 +1719,23 @@ fn expr_bc() {
         } => {
             assert!(matches!(*element, Expr::Var { .. }));
             assert_eq!(qualifiers.len(), 1);
-            assert!(matches!(
-                &qualifiers[0],
-                Qualifier::BinGenerate { strict: false, .. }
-            ));
+            let Qualifier::BinGenerate {
+                strict: false,
+                pattern,
+                expr,
+                ..
+            } = &qualifiers[0]
+            else {
+                panic!("expected BinGenerate, got {:?}", qualifiers[0]);
+            };
+            assert!(
+                matches!(pattern.as_ref(), Expr::Bin { .. }),
+                "the generator pattern is the bin segment node, got {pattern:?}"
+            );
+            assert!(
+                matches!(expr.as_ref(), Expr::Var { name, .. } if name.as_str() == "Bin"),
+                "the generator subject is Var(Bin), got {expr:?}"
+            );
         }
         other => panic!("expected Bc, got {other:?}"),
     }
@@ -1501,10 +1743,23 @@ fn expr_bc() {
 
 #[test]
 fn expr_bc_strict_generator() {
+    // Same producer shape as expr_bc: the strict `<:=` variant keeps the
+    // `{bin, ...}` pattern node and flips only the strict flag.
+    let pattern = tuple(vec![
+        term_atom("bin"),
+        small_int(1),
+        list(vec![tuple(vec![
+            term_atom("bin_element"),
+            small_int(1),
+            var_expr(1, "X"),
+            term_atom("default"),
+            term_atom("default"),
+        ])]),
+    ]);
     let qual = tuple(vec![
         term_atom("b_generate_strict"),
         small_int(1),
-        var_expr(1, "X"),
+        pattern,
         var_expr(1, "Bin"),
     ]);
     let term = tuple(vec![
@@ -1556,8 +1811,10 @@ fn expr_mc_single_entry() {
 }
 
 #[test]
-fn expr_mc_map_generator() {
+fn expr_lc_map_generator() {
     // {lc, 1, {var, 1, 'V'}, [{m_generate, 1, {map_field_exact, 1, {var, 1, 'K'}, {var, 1, 'V'}}, {var, 1, 'M'}}]}
+    // A map generator inside a LIST comprehension: the container stays `lc`;
+    // only the qualifier tag is `m_generate`.
     let map_field = tuple(vec![
         term_atom("map_field_exact"),
         small_int(1),
