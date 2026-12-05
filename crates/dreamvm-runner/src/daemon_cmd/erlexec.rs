@@ -1071,6 +1071,12 @@ pub(super) fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
         t if is_supported_glued_enum_vm_flag(t) => Supported,
         t if is_supported_filename_encoding_flag(t) => Supported,
+        // A glued operand of a recognized topology family (`+SDio16`,
+        // `+SDiogarbage`) reaches the checked validator, which refuses a
+        // malformed value with the emulator-flag exit class. Classifying it
+        // as unsupported here would exit 2 before that validator runs;
+        // pinned OTP forwards the operand and exits 1 through `erts_usage`.
+        t if is_topology_glued_operand(t) => Supported,
 
         // OTP/erlexec `+` flags recognised by the launcher but not implemented
         // by DREAM's VM flag parser. Leave unknown `+ZZ...` pass-through so
@@ -1190,6 +1196,14 @@ pub(super) fn glued_numeric_vm_flag_value(tok: &str) -> Option<(&'static str, &s
         }
     }
     None
+}
+
+/// Whether the token glues an operand onto one of the topology families the
+/// checked validator owns (`+S`, `+SDio`, `+SP`, `+SDcpu`, `+SDPcpu`), valid
+/// or not.
+pub(super) fn is_topology_glued_operand(tok: &str) -> bool {
+    glued_numeric_vm_flag_value(tok)
+        .is_some_and(|(prefix, _)| matches!(prefix, "+S" | "+SDio" | "+SP" | "+SDcpu" | "+SDPcpu"))
 }
 
 pub(super) fn is_supported_glued_enum_vm_flag(tok: &str) -> bool {

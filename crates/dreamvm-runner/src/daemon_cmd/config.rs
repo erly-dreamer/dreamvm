@@ -276,7 +276,11 @@ pub(super) fn set_beam_environment_assignment(args: &mut DaemonArgs, name: &str,
     args.beam_env_set.push(format!("{name}={value}"));
 }
 
-/// Add release variables whose defaults depend on resolved VM settings.
+/// Add release variables whose defaults combine three sources: the host
+/// environment (`RELEASE_DISTRIBUTION` is honored when set), the resolved VM
+/// configuration (node name, name mode, cookie), and the release layout
+/// (`RELEASE_NAME`). Existing `beam_env` assignments win over these defaults;
+/// inherited host values for a name also suppress its default.
 pub(super) fn apply_resolved_release_environment(
     args: &mut DaemonArgs,
     layout: &crate::release_layout::ReleaseLayout,
@@ -378,14 +382,14 @@ pub(super) fn resolve_config(
     )?;
     let erlexec_tool_defaults = is_erlexec && args.manifest.is_none() && args.config.is_none();
 
-    // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
+    // Validate an explicit `--epmd-address` up front so a typo'd `ip:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
-    // resolve time (dreamvm.toml's own `[dist] epmd` is validated by `parse`).
+    // resolve time (dreamvm.toml's own `[node] epmd` is validated by `parse`).
     if let Some(addr) = &args.epmd_address
         && addr.parse::<SocketAddr>().is_err()
     {
         return Err(DaemonError::usage(format!(
-            "--epmd-address must be a host:port address, got {addr:?}"
+            "--epmd-address must be an ip:port address, got {addr:?}"
         )));
     }
 
@@ -412,7 +416,8 @@ pub(super) fn resolve_config(
         if fmt.is_none() {
             eprintln!(
                 "warning: unknown --crashdump-format value {s:?}; \
-                 expected text|cbor|both; using default (both)"
+                 expected text|cbor|both; falling back to lower-precedence \
+                 configuration (default: both)"
             );
         }
         fmt
@@ -710,6 +715,26 @@ pub(super) fn effective_sys_config_logger_level(
     }
 }
 
+/// A `+NAME`-family flag's value: the flag's own value argument when the name
+/// matches exactly (as `+SDio 16`), its inline suffix otherwise (as
+/// `+SDio16`), and `None` for a flag this family does not apply to. The outer
+/// `Option` answers "does this family apply"; the inner one carries the value.
+fn attached_flag_value<'a>(
+    flag: &'a erly_release::config::VmFlag,
+    name: &str,
+) -> Option<Option<&'a str>> {
+    if flag.name == name {
+        return Some(flag.args.first().map(String::as_str));
+    }
+    flag.name.strip_prefix(name).map(|suffix| {
+        if suffix.is_empty() {
+            flag.args.first().map(String::as_str)
+        } else {
+            Some(suffix)
+        }
+    })
+}
+
 /// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
 /// any inline `--` erl-flags, returning a parsed [`VmFlags`].
 ///
@@ -737,134 +762,83 @@ pub(super) fn collect_vm_args_flags(
     // malformed value; do the same before the general unknown-flag warning path
     // can silently fall back to defaults.
     for flag in &collected {
+        // A glued suffix belongs to another `+S`-family flag when the name
+        // carries that family's prefix; any other non-empty suffix is a
+        // malformed `+S` value (as `+Sgarbage`), which pinned OTP aborts
+        // through `erts_usage` rather than ignoring.
+        let other_s_family = ["+SDio", "+SDcpu", "+SDPcpu", "+SP", "+sbt", "+stbt"]
+            .iter()
+            .any(|family| flag.name.starts_with(family));
         let value = if flag.name == "+S" {
             flag.args.first().map(String::as_str)
+        } else if other_s_family {
+            None
         } else {
-            flag.name.strip_prefix("+S").filter(|value| {
-                !value.is_empty()
-                    && value
-                        .as_bytes()
-                        .first()
-                        .is_some_and(|b| b.is_ascii_digit() || matches!(b, b':' | b'-' | b'+'))
-            })
+            flag.name
+                .strip_prefix("+S")
+                .filter(|value| !value.is_empty())
         };
         if flag.name == "+S" && value.is_none() {
-            return Err(DaemonError::usage("+S requires a scheduler count"));
+            return Err(DaemonError::emulator_flag("+S requires a scheduler count"));
         }
         if let Some(value) = value
             && parse_scheduler_arg(value).is_none()
         {
-            return Err(DaemonError::usage(format!(
+            return Err(DaemonError::emulator_flag(format!(
                 "invalid +S scheduler specification {value:?}; expected N, N:M, N:, or :M"
             )));
         }
 
-        let (is_sdio, sdio_value) = if flag.name == "+SDio" {
-            (true, flag.args.first().map(String::as_str))
-        } else if let Some(suffix) = flag.name.strip_prefix("+SDio") {
-            (
-                true,
-                if suffix.is_empty() {
-                    flag.args.first().map(String::as_str)
-                } else {
-                    Some(suffix)
-                },
-            )
-        } else {
-            (false, None)
-        };
-        if is_sdio {
-            let Some(val) = sdio_value else {
-                return Err(DaemonError::usage(
+        if let Some(val) = attached_flag_value(flag, "+SDio") {
+            let Some(val) = val else {
+                return Err(DaemonError::emulator_flag(
                     "+SDio requires a dirty I/O scheduler count",
                 ));
             };
             match val.parse::<usize>() {
                 Ok(n) if (1..=1024).contains(&n) => {}
                 _ => {
-                    return Err(DaemonError::usage(format!(
+                    return Err(DaemonError::emulator_flag(format!(
                         "invalid +SDio dirty I/O scheduler count {val:?}; expected an integer from 1 to 1024"
                     )));
                 }
             }
         }
 
-        let (is_sp, sp_value) = if flag.name == "+SP" {
-            (true, flag.args.first().map(String::as_str))
-        } else if let Some(suffix) = flag.name.strip_prefix("+SP") {
-            (
-                true,
-                if suffix.is_empty() {
-                    flag.args.first().map(String::as_str)
-                } else {
-                    Some(suffix)
-                },
-            )
-        } else {
-            (false, None)
-        };
-        if is_sp {
-            let Some(val) = sp_value else {
-                return Err(DaemonError::usage(
+        if let Some(val) = attached_flag_value(flag, "+SP") {
+            let Some(val) = val else {
+                return Err(DaemonError::emulator_flag(
                     "+SP requires a scheduler percentage specification",
                 ));
             };
             if parse_scheduler_percentage_arg(val).is_none() {
-                return Err(DaemonError::usage(format!(
+                return Err(DaemonError::emulator_flag(format!(
                     "invalid +SP scheduler percentage specification {val:?}; expected P, P1:P2, P:, or :P"
                 )));
             }
         }
 
-        let (is_sdcpu, sdcpu_value) = if flag.name == "+SDcpu" {
-            (true, flag.args.first().map(String::as_str))
-        } else if let Some(suffix) = flag.name.strip_prefix("+SDcpu") {
-            (
-                true,
-                if suffix.is_empty() {
-                    flag.args.first().map(String::as_str)
-                } else {
-                    Some(suffix)
-                },
-            )
-        } else {
-            (false, None)
-        };
-        if is_sdcpu {
-            let Some(val) = sdcpu_value else {
-                return Err(DaemonError::usage(
+        if let Some(val) = attached_flag_value(flag, "+SDcpu") {
+            let Some(val) = val else {
+                return Err(DaemonError::emulator_flag(
                     "+SDcpu requires a dirty CPU scheduler count",
                 ));
             };
             if parse_scheduler_arg(val).is_none() {
-                return Err(DaemonError::usage(format!(
+                return Err(DaemonError::emulator_flag(format!(
                     "invalid +SDcpu dirty CPU scheduler specification {val:?}; expected D, D1:D2, D:, or :D"
                 )));
             }
         }
 
-        let (is_sdpcpu, sdpcpu_value) = if flag.name == "+SDPcpu" {
-            (true, flag.args.first().map(String::as_str))
-        } else if let Some(suffix) = flag.name.strip_prefix("+SDPcpu") {
-            (
-                true,
-                if suffix.is_empty() {
-                    flag.args.first().map(String::as_str)
-                } else {
-                    Some(suffix)
-                },
-            )
-        } else {
-            (false, None)
-        };
-        if is_sdpcpu {
-            let Some(val) = sdpcpu_value else {
-                return Err(DaemonError::usage(
+        if let Some(val) = attached_flag_value(flag, "+SDPcpu") {
+            let Some(val) = val else {
+                return Err(DaemonError::emulator_flag(
                     "+SDPcpu requires a dirty CPU scheduler percentage specification",
                 ));
             };
             if parse_scheduler_percentage_arg(val).is_none() {
-                return Err(DaemonError::usage(format!(
+                return Err(DaemonError::emulator_flag(format!(
                     "invalid +SDPcpu dirty CPU scheduler percentage specification {val:?}; expected P, P1:P2, P:, or :P"
                 )));
             }
@@ -1448,6 +1422,68 @@ pub(super) fn validate_beam_environment_assignments(
     Ok(())
 }
 
+#[cfg(test)]
+mod vm_args_flag_tests {
+    use super::*;
+
+    /// Malformed topology flags are emulator-flag failures (OTP's `erl`
+    /// reports them through `erts_usage` and exits 1), not CLI usage errors.
+    /// The glued forms cover the attached operands: OTP forwards the operand
+    /// and aborts the same way.
+    #[test]
+    fn malformed_topology_flags_fail_with_the_emulator_flag_exit_class() {
+        let parse = |flags: &[&str]| {
+            collect_vm_args_flags(
+                &DaemonArgs::default_for_launcher(flags.iter().map(|f| (*f).to_owned()).collect()),
+                None,
+            )
+        };
+
+        for malformed in [
+            &["+SDio", "garbage"][..],
+            &["+SDio"][..],
+            &["+S", "garbage"][..],
+            &["+SP", "bogus"][..],
+            &["+SDPcpu", "bogus"][..],
+            &["+SDiogarbage"][..],
+            &["+Sgarbage"][..],
+            &["+SPgarbage"][..],
+            &["+SDcpugarbage"][..],
+            &["+SDPcpugarbage"][..],
+        ] {
+            let err = parse(malformed).expect_err("a malformed topology flag must refuse startup");
+            assert_eq!(
+                err.exit_code(),
+                crate::EXIT_EXCEPTION,
+                "{malformed:?}: {err}"
+            );
+        }
+
+        assert!(parse(&["+SDio", "16"]).is_ok());
+        assert!(parse(&["+SDio16"]).is_ok());
+    }
+
+    /// The launcher's compat gate must forward a malformed attached operand
+    /// of a recognized topology family to the checked validator instead of
+    /// refusing it as an unsupported flag: that refusal is a CLI usage error
+    /// (exit 2) and would pre-empt the emulator-flag exit (1) OTP uses.
+    #[test]
+    fn launcher_gate_forwards_malformed_attached_topology_operands() {
+        for flag in [
+            "+SDiogarbage",
+            "+Sgarbage",
+            "+SPgarbage",
+            "+SDcpugarbage",
+            "+SDPcpugarbage",
+        ] {
+            let tokens = [flag.to_owned()];
+            super::erlexec::check_compat_flag_support("erl", &tokens).unwrap_or_else(|err| {
+                panic!("the launcher gate must forward {flag} to the validator: {err}")
+            });
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod shim_cache_tests {
     use super::*;
@@ -1463,12 +1499,14 @@ mod shim_cache_tests {
         let cache_dir = temp.path().join(".cache/dreamvm");
         let policy = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
 
-        // Concurrent initial staging across 8 threads must not collide.
+        // Concurrent initial staging across 8 threads must not collide, and
+        // every worker must observe the same shared publication.
         let barrier = std::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
+        let worker_bin_dirs = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
             for _ in 0..8 {
                 let (barrier, cache_dir, exe, policy) = (&barrier, &cache_dir, &exe, &policy);
-                scope.spawn(move || {
+                handles.push(scope.spawn(move || {
                     let env = dreamvm_resources::env_store::EnvStore::from_pairs(
                         std::iter::empty::<(&str, &str)>(),
                     );
@@ -1484,12 +1522,25 @@ mod shim_cache_tests {
                             Some(exe.clone())
                         );
                     }
-                });
+                    bin_dir
+                }));
             }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("worker"))
+                .collect::<Vec<_>>()
         });
+        assert!(
+            worker_bin_dirs.windows(2).all(|pair| pair[0] == pair[1]),
+            "every worker must resolve the one shared publication: {worker_bin_dirs:?}"
+        );
 
         let cache_meta = std::fs::symlink_metadata(&cache_dir).expect("cache meta");
         assert_eq!(cache_meta.mode() & 0o077, 0);
+        // The published tree shares the cache's privacy: the shims
+        // directory is owner-only too.
+        let shims_meta = std::fs::symlink_metadata(cache_dir.join("shims")).expect("shims meta");
+        assert_eq!(shims_meta.mode() & 0o077, 0);
 
         // Removing a non-`erl` shim (`elixir`) must invalidate cache hit and repair it.
         let env =
