@@ -1,8 +1,8 @@
 //! Differential corpus for OTP's `make_hash2` and legacy `make_hash`.
 //!
-//! Full words were captured from the `mise.toml`-pinned OTP 29 runtime with
-//! `erlang:phash2(T, 1 bsl 32)` and `erlang:phash(T, 1 bsl 32)`. The latter
-//! returns `make_hash(T) + 1`.
+//! Full words were captured from the `mise.toml`-pinned OTP 29.1.2 runtime
+//! with `erlang:phash2(T, 1 bsl 32)` and `erlang:phash(T, 1 bsl 32)`. The
+//! latter returns `make_hash(T) + 1`.
 
 use std::str::FromStr;
 
@@ -333,6 +333,14 @@ fn identities_match_otp() {
             4_091_832_903,
             975_350_448,
         ),
+        (
+            // A V4 port with a 40-bit id: `binary_to_term` retains the id
+            // (`list_to_port` cannot construct it), so the ETF bytes are
+            // the witness. Hash words captured from pinned OTP 29.1.2.
+            "8378771361756469745F72656D6F7465406E6F686F7374000001000000000700000000",
+            1_090_537_430,
+            956_969_963,
+        ),
     ];
     for (etf, hash2, legacy) in cases {
         let term = decode_hex(etf);
@@ -353,9 +361,6 @@ fn identities_match_otp() {
         portable_hash::make_hash2(&ref_tail).unwrap().hash,
         portable_hash::make_hash2(&ref_other_tail).unwrap().hash
     );
-    let high_port = Term::Port(Port::new(node, (1u64 << 40) | 7, 0));
-    assert!(portable_hash::make_hash2(&high_port).is_ok());
-    assert!(portable_hash::make_hash(&high_port).is_ok());
 }
 
 #[test]
@@ -451,7 +456,7 @@ fn one_hundred_thousand_nested_tuples_are_iterative() {
 }
 
 #[test]
-fn every_etf_variant_reaches_an_explicit_hash_result() {
+fn every_etf_variant_reaches_an_explicit_hash2_result() {
     let node = Atom::known("nonode@nohost");
     let variants = vec![
         Term::SmallInteger(1),
