@@ -1,16 +1,35 @@
-//! Rust `1.100.0` native `std::alloc::Allocator` implementation (`OriginAlloc<C>`)
-//! providing zero-sized, lock-free per-subsystem byte accounting (`Processes`, `Ets`,
-//! `Code`, `Binary`) directly on standard `Vec<T, OriginAlloc<C>>` and `Box<[T], OriginAlloc<C>>`.
+//! Byte accounting for the VM's own allocations: `OriginAlloc<C>` is a zero-sized
+//! `std::alloc::Allocator` that delegates every request to `std::alloc::Global` and
+//! counts the bytes against one origin category, used as
+//! `Vec<T, OriginAlloc<C>>` or `Box<[T], OriginAlloc<C>>`.
 //!
-//! Per ADR 0052, this ~110-line module is the sole audited
-//! `unsafe impl Allocator` seam in the crate, delegating 1:1 to `std::alloc::Global`.
+//! Each change is recorded in two independent places:
+//!
+//! - the category's process-wide [`OriginStats`] (`Processes`, `Ets`, `Code`,
+//!   `Binary`), the aggregate behind `erlang:memory/0,1`, which lives for the whole
+//!   program;
+//! - the isolate quota active on the current thread when the operation runs, if
+//!   any. The allocator stores no owner: a resize or release is charged to
+//!   whichever isolate's scope is active at that moment. Resizing or releasing
+//!   bytes an isolate was charged for therefore requires that isolate's scope to
+//!   be active; a release anywhere else leaves the bytes charged to it.
+//!
+//! This module is the crate's only `unsafe impl Allocator`.
 
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::{AllocError, Allocator, Global, Layout};
 
-/// Lock-free atomic allocation counters for a subsystem category.
+/// Lock-free counters for one allocation category.
+///
+/// Byte counters are in bytes. `record_alloc` and `record_dealloc` adjust the live
+/// byte count and each count one event when `bytes > 0`; `record_grow` and
+/// `record_shrink` adjust the byte counts but count no event. Allocation and
+/// growth also raise the peak to the new live count when it exceeds it.
+/// Callers pair every release or shrink with the bytes an earlier record added:
+/// the live counter is a plain atomic subtraction and wraps on an unpaired
+/// release. Each getter is an independent relaxed snapshot.
 pub struct OriginStats {
     live_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
@@ -144,8 +163,9 @@ define_alloc_category!(pub struct Binary => "binary", quota = crate::quota::Quot
 
 /// Zero-sized `std::alloc::Allocator` tagging allocations to category `C`.
 ///
-/// Wraps returned slices to exact `layout.size()` so `Vec<T, OriginAlloc<C>>` records
-/// deterministic byte capacities and deallocates the exact matching byte count on drop.
+/// Requests the caller's layout (size and alignment) from `Global` and returns a
+/// slice of exactly `layout.size()` bytes, so `Vec<T, OriginAlloc<C>>` sees the
+/// capacity it asked for and releases the same byte count it recorded.
 #[derive(Debug, PartialEq, Eq)]
 pub struct OriginAlloc<C: AllocCategory>(PhantomData<C>);
 
@@ -317,27 +337,45 @@ mod tests {
     }
 
     #[test]
+    fn a_release_outside_the_charged_scope_leaves_the_isolate_charged() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota::default());
+        let bytes = with_isolate_quota(Some(&quota), || {
+            Vec::<u8, _>::with_capacity_in(16, OriginAlloc::<Binary>::new())
+        });
+        assert_eq!(quota.total_live_bytes(), 16);
+        drop(bytes);
+        assert_eq!(quota.total_live_bytes(), 16);
+    }
+
+    #[test]
     fn origin_alloc_tracks_exact_bytes_across_alloc_grow_shrink_and_drop() {
         assert_eq!(core::mem::size_of::<OriginAlloc<IsolatedTestCat>>(), 0);
         assert_eq!(IsolatedTestCat::live_bytes(), 0);
 
         {
+            // A zero-capacity vector never reaches the allocator.
+            let empty: Vec<u64, OriginAlloc<IsolatedTestCat>> =
+                Vec::with_capacity_in(0, OriginAlloc::new());
+            assert_eq!(empty.capacity(), 0);
+            assert_eq!(IsolatedTestCat::alloc_count(), 0);
+
             let mut v: Vec<u64, OriginAlloc<IsolatedTestCat>> =
                 Vec::with_capacity_in(16, OriginAlloc::new());
             assert_eq!(IsolatedTestCat::live_bytes(), 16 * 8);
+            assert_eq!(IsolatedTestCat::alloc_count(), 1);
             v.extend(0..32u64);
-            assert!(IsolatedTestCat::live_bytes() >= 32 * 8);
-            assert!(IsolatedTestCat::peak_bytes() >= 32 * 8);
+            assert_eq!(IsolatedTestCat::live_bytes(), v.capacity() * 8);
+            assert_eq!(IsolatedTestCat::peak_bytes(), v.capacity() * 8);
             v.truncate(4);
             v.shrink_to_fit();
             assert_eq!(IsolatedTestCat::live_bytes(), 4 * 8);
+            // Growth and shrinkage move bytes without counting events.
+            assert_eq!(IsolatedTestCat::alloc_count(), 1);
+            assert_eq!(IsolatedTestCat::dealloc_count(), 0);
         }
 
         assert_eq!(IsolatedTestCat::live_bytes(), 0);
-        assert!(IsolatedTestCat::alloc_count() >= 1);
-        assert_eq!(
-            IsolatedTestCat::alloc_count(),
-            IsolatedTestCat::dealloc_count()
-        );
+        assert_eq!(IsolatedTestCat::alloc_count(), 1);
+        assert_eq!(IsolatedTestCat::dealloc_count(), 1);
     }
 }
