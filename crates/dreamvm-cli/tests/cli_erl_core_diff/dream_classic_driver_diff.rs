@@ -21,7 +21,7 @@ main(_) ->
         {ok,S4} = prim_inet:open(Protocol,inet,Type,[{active,false},{mode,binary}]),
         io:format("OPTS_~p=~0p~n", [Protocol,
             prim_inet:getopts(S4,[active,mode])]),
-        prim_inet:close(S4)
+        ok = prim_inet:close(S4)
     end,[{tcp,stream},{udp,dgram}]),
     io:format("BAD_OPTS=~0p~n",[prim_inet:open(tcp,inet,stream,[{active,invalid}])]).
 "#;
@@ -67,7 +67,10 @@ main(_) ->
             prim_inet:close(A);
         Error -> io:format("LISTEN=~0p~n",[Error])
     end,
-    receive {client,Client} -> Client ! close after 3000 -> error(no_client) end,
+    receive {client,Client} -> ok after 3000 -> error(no_client) end,
+    ClientRef = monitor(process,Client), Client ! close,
+    receive {'DOWN',ClientRef,process,Client,normal} -> ok
+    after 3000 -> error(no_client_exit) end,
     prim_inet:close(L).
 "#;
 
@@ -271,9 +274,18 @@ fn verdict(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // Verdict rows are `LABEL=value` with an upper-case label; anything else
+    // on stdout stays out of the comparison.
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter(|line| line.contains('='))
+        .filter(|line| {
+            line.split_once('=').is_some_and(|(label, _)| {
+                label.starts_with(|c: char| c.is_ascii_uppercase())
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -295,14 +307,14 @@ fn linked_prim_inet_open_preserves_descriptor_options_and_close() {
 }
 
 #[test]
-fn linked_prim_inet_connect_and_receive_use_original_descriptor() {
+fn linked_prim_inet_connect_and_receive_round_trip() {
     let stock = verdict(&run_probe(CONNECT_PROBE, false));
     assert_eq!(stock, "CONNECT=ok\nRECV={ok,<<\"linked\">>}");
     assert_eq!(verdict(&run_probe(CONNECT_PROBE, true)), stock);
 }
 
 #[test]
-fn linked_prim_inet_datagram_commands_use_original_descriptor() {
+fn linked_prim_inet_datagram_sendto_and_recvfrom_round_trip() {
     let stock = verdict(&run_probe(DATAGRAM_PROBE, false));
     assert_eq!(stock, "SENDTO=ok\nRECVFROM=exact");
     assert_eq!(verdict(&run_probe(DATAGRAM_PROBE, true)), stock);
@@ -497,11 +509,12 @@ main(_) ->
     {ok,Ref} = prim_inet:async_recv(W,0,3000),
     ok = prim_inet:close(W),
     Closed = receive {inet_async,W,Ref,Result} -> Result after 3000 -> error(no_closed_reply) end,
-    NoDuplicate = receive {inet_async,W,Ref,_} -> false after 0 -> true end,
     ok = gen_tcp:send(C,<<"after-close">>),
     {ok,<<"after-close">>} = gen_tcp:recv(A,0,3000),
     ok = gen_tcp:send(A,<<"no-linger-shutdown">>),
     {ok,<<"no-linger-shutdown">>} = gen_tcp:recv(C,0,3000),
+    %% Sampled once W has closed and two later round trips have completed.
+    NoDuplicate = receive {inet_async,W,Ref,_} -> false after 0 -> true end,
     io:format("FD_PENDING_CLOSE=~0p~n",[{Closed,NoDuplicate,prim_inet:getfd(C) =:= {ok,Fd}}]),
     clean(L,C,A),
     {L2,C2,A2,Fd2} = pair(), Parent = self(),
@@ -1140,8 +1153,10 @@ fn classic_tcp_receive_statistics_follow_frames_across_mode_changes() {
     assert_eq!(verdict(&run_descriptor_fixture("frame_stats", true)), stock);
 }
 
+/// A `peer` node reached over its TCP control connection answers a call and
+/// stops; which inet backend carries that connection is not observed here.
 #[test]
-fn peer_tcp_connection_round_trips_through_the_original_driver() {
+fn peer_tcp_connection_round_trips_a_call_and_stop() {
     let stock = verdict(&run_probe(PEER_TCP_PROBE, false));
     assert_eq!(stock, "PEER={3,ok}");
     assert_eq!(verdict(&run_probe(PEER_TCP_PROBE, true)), stock);

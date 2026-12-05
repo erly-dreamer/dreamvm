@@ -110,8 +110,6 @@ are not yet portable to DREAM's other targets. In particular, Elixir
 
 ### Socket introspection edges
 
-- `socket:info/1` on a closed modern socket retains a lightweight scalar
-  metadata snapshot until VM shutdown rather than releasing it on reference GC.
 - Classic `inet:info/1` omits ERTS C-port-internal `memory`, `input`, and
   `output` fields; use `inet:getstat/1,2` for traffic counters.
 

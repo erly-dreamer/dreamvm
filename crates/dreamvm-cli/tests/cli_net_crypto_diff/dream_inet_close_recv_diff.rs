@@ -186,6 +186,9 @@ udp_close_wakes_two_recvs() ->
     B = receive {rb, X2} -> X2 after 5000 -> parked_forever end,
     io:format("udp_close_wakes_two_recvs -> ~p~n", [{A, B}]).
 
+%% `waiting` shows only that the process is blocked, not on which operation.
+%% The `{{error,closed},{error,ealready}}` verdict is what confirms the first
+%% receive held the descriptor when the second one arrived.
 wait_first_receiver(P, 0) -> erlang:error({not_parked,P});
 wait_first_receiver(P, N) ->
     case process_info(P, status) of
@@ -230,12 +233,10 @@ sctp_owner_close_wakes_recv() ->
 /// Keep only the compared verdict lines, matched by leading tag so no compiler
 /// or logging line can be mistaken for one.
 fn verdicts(text: &str, tags: &[&str]) -> String {
+    let prefixes: Vec<String> = tags.iter().map(|tag| format!("{tag} ->")).collect();
     text.lines()
         .map(str::trim)
-        .filter(|line| {
-            tags.iter()
-                .any(|tag| line.starts_with(&format!("{tag} ->")))
-        })
+        .filter(|line| prefixes.iter().any(|prefix| line.starts_with(prefix)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -250,13 +251,18 @@ fn has_verdict(text: &str, tag: &str) -> bool {
 }
 
 /// The single verdict line for one tag, for a shape asserted rather than
-/// compared.
+/// compared. Panics unless the probe printed exactly one.
 fn verdict(text: &str, tag: &str) -> String {
     let prefix = format!("{tag} -> ");
-    text.lines()
+    let mut values = text
+        .lines()
         .map(str::trim)
-        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
-        .unwrap_or_else(|| panic!("probe printed no `{tag}` verdict:\n{text}"))
+        .filter_map(|line| line.strip_prefix(&prefix));
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_owned(),
+        (None, _) => panic!("probe printed no `{tag}` verdict:\n{text}"),
+        (Some(_), Some(_)) => panic!("probe printed more than one `{tag}` verdict:\n{text}"),
+    }
 }
 
 fn escript_command(script: &Path, dream: bool, otp_root: &Path) -> Command {
@@ -294,16 +300,19 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // Compare the shapes this oracle can run. SCTP requires both a capable
     // pinned OTP build and kernel support; missing verdicts leave that coverage
     // unqualified. The five UDP shapes remain compared either way.
+    let oracle_text = oracle.combined();
     let mut compared: Vec<&str> = UDP_TAGS.to_vec();
-    if SCTP_TAGS
+    let missing_sctp: Vec<&str> = SCTP_TAGS
         .iter()
-        .all(|tag| has_verdict(&oracle.combined(), tag))
-    {
+        .copied()
+        .filter(|tag| !has_verdict(&oracle_text, tag))
+        .collect();
+    if missing_sctp.is_empty() {
         compared.extend_from_slice(&SCTP_TAGS);
     } else {
         eprintln!(
-            "NOTE: the pinned OTP printed no `gen_sctp` verdicts, so the four \
-             SCTP shapes were dropped from this comparison and the five UDP shapes \
+            "NOTE: the pinned OTP printed no verdict for {missing_sctp:?}, so all \
+             SCTP shapes were dropped from this comparison and the UDP shapes \
              still ran. Full coverage requires both kernel SCTP support and a \
              pinned OTP built with SCTP headers and libraries."
         );
@@ -312,12 +321,12 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // State the oracle's claim explicitly. Without this, a future OTP that
     // stopped answering `closed` would leave the comparison below passing while
     // silently testing something else.
-    let oracle_verdicts = verdicts(&oracle.combined(), &compared);
+    let oracle_verdicts = verdicts(&oracle_text, &compared);
     for tag in &compared {
-        let expected = format!("{tag} -> {{error,closed}}");
-        assert!(
-            oracle_verdicts.contains(&expected),
-            "OTP oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}"
+        assert_eq!(
+            verdict(&oracle_text, tag),
+            "{error,closed}",
+            "OTP oracle drifted for {tag}\nOTP said:\n{oracle_verdicts}"
         );
     }
 
@@ -341,10 +350,9 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
     // Both answers belong to the same original descriptor operation boundary.
     let expected = "{{error,closed},{error,ealready}}";
     assert_eq!(
-        verdict(&oracle.combined(), TWO_RECVS_TAG),
+        verdict(&oracle_text, TWO_RECVS_TAG),
         expected,
-        "{}",
-        oracle.combined()
+        "{oracle_text}"
     );
     assert_eq!(
         verdict(&dream.combined(), TWO_RECVS_TAG),
@@ -364,13 +372,13 @@ main(_) ->
     {ok,P} = inet:port(L),
     {ok,C} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
     {ok,S} = gen_tcp:accept(L, 3000),
-    exercise(tcp, S, fun(O) -> gen_tcp:controlling_process(S, O) end, fun(T) -> gen_tcp:recv(S, 0, T) end,
+    exercise(tcp, fun(O) -> gen_tcp:controlling_process(S, O) end, fun(T) -> gen_tcp:recv(S, 0, T) end,
              fun(B) -> gen_tcp:send(C, B) end),
     gen_tcp:close(S), gen_tcp:close(C), gen_tcp:close(L),
     U = udp(),
     {ok,UP} = inet:port(U),
     {ok,UC} = gen_udp:open(0, [binary,{active,false}]),
-    exercise(udp, U, fun(O) -> gen_udp:controlling_process(U, O) end, fun(T) ->
+    exercise(udp, fun(O) -> gen_udp:controlling_process(U, O) end, fun(T) ->
         case gen_udp:recv(U, 0, T) of
             {ok,{_,_,B}} -> {ok,B};
             E -> E
@@ -388,7 +396,7 @@ waiting(P, N) ->
         {status,waiting} -> ok;
         _ -> timer:sleep(1), waiting(P, N-1)
     end.
-exercise(Tag, _S, Transfer, Recv, Send) ->
+exercise(Tag, Transfer, Recv, Send) ->
     Parent = self(),
     First = spawn(fun() -> Parent ! {first,Recv(infinity)} end),
     waiting(First, 1000),

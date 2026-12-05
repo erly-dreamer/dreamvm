@@ -24,8 +24,8 @@
 //!   a generated root cert verifies with its own public key.
 //!
 //! - `pkix_subject_id/1` + `pkix_issuer_id/2` -- serial + name extraction
-//!   from a cert DER; self-signed certs must have equal issuer + subject
-//!   serial numbers.
+//!   from a cert DER; a self-signed cert must report equal issuer and subject
+//!   serial numbers, and both normalized names must match OTP's.
 //!
 //! - `pkix_hash_type/1` -- OID -> digest_type atom mapping for the four
 //!   standard hash OIDs (sha256, sha384, sha512, sha/sha1).
@@ -205,7 +205,8 @@ pubkey_sweep(FixDir) ->
   io:format("csr_subject_back=~p~n", [element(3, TBSBack) =:= Subject]),
   io:format("csr_sig_back=~p~n",     [element(4, CsrBack) =:= Sig]),
 
-  %% Signature must verify against the public key
+  %% The signature must verify over the originally encoded TBS bytes; the
+  %% decoded subject and signature are compared separately above.
   SigOk = public_key:verify(TBSDer, sha256, Sig, RSAPub),
   io:format("csr_sig_verified=~p~n", [SigOk]),
 
@@ -216,6 +217,7 @@ pubkey_sweep(FixDir) ->
   Chain = public_key:pkix_test_data(#{
     server_chain => #{root => [], intermediates => [[]], peer => []},
     client_chain => #{root => [], intermediates => [[]], peer => []}}),
+  %% Only the server chain is inspected and path-validated below.
   ServerConf = maps:get(server_config, Chain),
   CertDer = proplists:get_value(cert, ServerConf),
   CACerts = proplists:get_value(cacerts, ServerConf),
@@ -247,12 +249,15 @@ pubkey_sweep(FixDir) ->
   %% ======================================================
   %% pkix_subject_id/1 + pkix_issuer_id/2
   %% ======================================================
-  {SubjSerial, _SubjName} = public_key:pkix_subject_id(RootCert),
+  {SubjSerial, SubjName} = public_key:pkix_subject_id(RootCert),
   io:format("pkix_subject_id_serial_int=~p~n",  [is_integer(SubjSerial)]),
-  {ok, {IssSerial, _IssName}} = public_key:pkix_issuer_id(RootCert, self),
+  {ok, {IssSerial, IssName}} = public_key:pkix_issuer_id(RootCert, self),
   io:format("pkix_issuer_id_tag=ok~n"),
   %% self-signed: issuer serial == subject serial
   io:format("pkix_ids_equal=~p~n",              [IssSerial =:= SubjSerial]),
+  %% The root's name is fixed, so the tag comparison checks both values.
+  io:format("pkix_subject_id_name=~0p~n",       [SubjName]),
+  io:format("pkix_issuer_id_name=~0p~n",        [IssName]),
 
   %% ======================================================
   %% pkix_hash_type/1  (takes hash OID, not a cert DER)
@@ -320,7 +325,7 @@ fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<
 /// - `ssh_file:decode/encode` for auth_keys: ed25519, ecdsa-nistp256, rsa-2048
 /// - `ssh_file:decode/encode` for known_hosts: ed25519 key
 /// - `CertificationRequest` DER encode/decode/sign/verify (PKCS#10 CSR)
-/// - `pkix_test_data/1` structural: binary, count, path_validation
+/// - `pkix_test_data/1` structural: binary, count, server-chain path_validation
 /// - `pkix_test_root_cert/2` + `pkix_verify/2` self-signed root
 /// - `pkix_subject_id/1` + `pkix_issuer_id/2` on a self-signed cert
 /// - `pkix_hash_type/1` for sha256, sha384, sha512, sha1 OIDs

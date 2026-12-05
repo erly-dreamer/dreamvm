@@ -116,11 +116,9 @@ main(_) ->
     {ok, U1} = gen_udp:open(0, [binary, {active, false}]),
     {ok, U1Port} = inet:port(U1),
     Pr("u_open_getstatus", prim_inet:getstatus(U1)),
-    {ok, U2} = gen_udp:open(0, [binary, {active, false}]),
     ok = gen_udp:connect(U1, {127,0,0,1}, U1Port),
     Pr("u_conn_getstatus", prim_inet:getstatus(U1)),
     gen_udp:close(U1),
-    gen_udp:close(U2),
     halt(0).
 "#;
 
@@ -136,8 +134,8 @@ fn prim_inet_open_ctl_cmd_matches_otp() {
     let otp_run = run_otp(&otp_root, &script);
     assert!(
         !otp_run.timed_out,
-        "OTP escript timed out; stderr:\n{}",
-        otp_run.stderr
+        "OTP escript timed out; stderr:\n{}\nstdout:\n{}",
+        otp_run.stderr, otp_run.stdout
     );
     assert_eq!(
         otp_run.code(),

@@ -1,20 +1,16 @@
 //! Differential coverage of `socket:info/1` on a CLOSED modern socket handle vs
-//! The pinned OTP.
+//! the pinned OTP.
 //!
 //! OTP keeps a socket's NIF resource -- and its final metadata -- reachable until
 //! the `{'$socket', Ref}` term is garbage-collected, so `socket:info/1` on a
 //! just-closed handle returns the closed-state map (`owner => undefined`,
 //! read/write states ending in `[closing, closed]`, the frozen counters) rather
-//! than raising. DREAM previously removed the handle from its registry on close,
-//! so `socket:info/1` raised `badarg`.
+//! than raising.
 //!
-//! The fix retains a lightweight closed-socket snapshot, held out of the live
-//! registry (so every other operation still sees the handle as closed and the
-//! `socket:info/0` live-descriptor counts are unaffected) and reclaimed when the
-//! owning process exits. A pure-BEAM program observes the same `info/1` map; the
-//! only divergence is the internal retention duration (retain-until-owner-exit
-//! vs OTP's term-GC reclaim), recorded as an additive difference in
-//! `dreamvm-bif-io` and `docs/reference/known-limitations.md`.
+//! This fixture opens, closes and queries TCP and UDP sockets (once more after
+//! a redundant second close) and compares the printed `info/1` maps. How long
+//! DREAM retains closed metadata, and how other operations treat a closed
+//! handle, are covered by the `dreamvm-bif-io` socket tests.
 //!
 //! BEAM-compat (ADR 0008): the closed map is compared through `canon/1` (recursive
 //! key sort) because DREAM and OTP print map keys in different orders; the
