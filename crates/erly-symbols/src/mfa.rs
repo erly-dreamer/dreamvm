@@ -8,15 +8,15 @@ use crate::{Atom, AtomError, parse_atom_name, write_atom_name};
 /// A `{Module, Function, Arity}` identity triple.
 ///
 /// Arity is `u32` for parser permissiveness; OTP's enforced bound is 255
-/// (fits `u8`), but text-log producers can emit any non-negative integer
-/// and the canonical type does not truncate. Wire decoders that know
-/// OTP's bound (e.g. `erly-process-info`) can enforce the `u8` ceiling
-/// at their own layer.
+/// (fits `u8`), but text-log producers can emit values past that bound up
+/// to `u32::MAX` and the canonical type does not truncate. Callers whose
+/// inputs must respect OTP's bound enforce it at their own layer.
 ///
 /// `Display` formats as `module:function/arity` with Erlang-convention
 /// atom quoting. Dialect-aware rendering (Elixir `Foo.Bar.baz/0`, Gleam
-/// `mod/sub.init/0`) belongs to `erly-dialect` and is out of scope here;
-/// the foundation type has one display, the Erlang one.
+/// `mod/sub.init/0`) belongs to display layers above this foundation
+/// crate and is out of scope here; the foundation type has one display,
+/// the Erlang one.
 ///
 /// With the `serde` feature, `Mfa` derives `Serialize` / `Deserialize`
 /// directly: the structural shape is the only invariant, so any
@@ -93,9 +93,12 @@ impl core::error::Error for MfaParseError {
 
 /// Parse an [`Mfa`] from the erly display form `module:function/arity`.
 ///
-/// Both `module` and `function` are Erlang-source atoms: bare (`lists`) or
-/// single-quoted (`'hello world'`), using the same escape rules as
-/// [`crate::push_atom_name`] / [`write_atom_name`].
+/// Both `module` and `function` are Erlang-source atoms parsed by
+/// [`crate::parse_atom_name`]: bare (`lists`) or single-quoted
+/// (`'hello world'`). The reader accepts every form
+/// [`crate::write_atom_name`] emits plus the additional escape
+/// sequences that reader documents, so it is a superset of the
+/// canonical display output.
 impl FromStr for Mfa {
     type Err = MfaParseError;
 
@@ -127,6 +130,10 @@ impl FromStr for Mfa {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        string::{String, ToString},
+        vec::Vec,
+    };
 
     fn mfa(m: &str, f: &str, a: u32) -> Mfa {
         Mfa {
@@ -260,10 +267,22 @@ mod tests {
 
     #[test]
     fn mfa_parse_rejects_bad_input() {
-        assert!("not_an_mfa".parse::<Mfa>().is_err());
-        assert!("mod:func".parse::<Mfa>().is_err());
-        assert!("mod:func/".parse::<Mfa>().is_err());
-        assert!(":func/1".parse::<Mfa>().is_err());
+        assert!(matches!(
+            "not_an_mfa".parse::<Mfa>(),
+            Err(MfaParseError::Format)
+        ));
+        assert!(matches!(
+            "mod:func".parse::<Mfa>(),
+            Err(MfaParseError::Format)
+        ));
+        assert!(matches!(
+            "mod:func/".parse::<Mfa>(),
+            Err(MfaParseError::Format)
+        ));
+        assert!(matches!(
+            ":func/1".parse::<Mfa>(),
+            Err(MfaParseError::Format)
+        ));
     }
 
     #[test]

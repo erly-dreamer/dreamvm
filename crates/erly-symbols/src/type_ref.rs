@@ -73,6 +73,7 @@ impl fmt::Display for TypeRef {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use std::{format, string::ToString, vec};
 
     fn erlang(name: &str) -> ModuleRef {
         ModuleRef::Erlang(name.parse().unwrap())

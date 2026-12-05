@@ -27,9 +27,11 @@ pub const REF_MAX_IDS: usize = 5;
 ///
 /// ## Invariants
 ///
-/// - `creation` is `u32`; any value is accepted. OTP emits
-///   `creation = 0` for local-encoding fast paths; rejecting
-///   it would recast a valid wire-format value as corruption.
+/// - `creation` is `u32`; any value is accepted, and the value is part
+///   of the reference's identity. It is carried verbatim across
+///   encodings; its value does not identify an encoding path or
+///   origin, so rejecting any value would recast a valid wire-format
+///   value as corruption.
 /// - `len` is in `1..=REF_MAX_IDS`. [`Ref::new`] rejects 0 or > 5 with
 ///   [`ConstructionError::InvalidRefLen`].
 /// - `ids[len..]` (the storage slots beyond the encoded word count) are
@@ -61,9 +63,10 @@ pub struct Ref {
 }
 
 /// Deserialize shape for [`Ref`]. Private to the `serde` feature so
-/// callers see a flat view with the significant `ids` slice; deserialize
-/// routes through [`Ref::new`] to enforce the `1..=REF_MAX_IDS` length
-/// invariant.
+/// callers see a flat view carrying the encoded `ids` slice (identity
+/// itself normalizes trailing zero words; see [`Ref`]'s invariants);
+/// deserialize routes through [`Ref::new`] to enforce the
+/// `1..=REF_MAX_IDS` length invariant.
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize)]
 struct RefRepr {
@@ -139,9 +142,9 @@ impl Ref {
         &self.node
     }
 
-    /// The 32-bit creation value. Zero indicates a local-encoding
-    /// fast path; any non-zero value identifies a distributed node
-    /// incarnation.
+    /// The 32-bit creation value, part of the reference's identity. The
+    /// field is carried verbatim across encodings; its value does not
+    /// identify an encoding path or origin.
     pub fn creation(&self) -> u32 {
         self.creation
     }
@@ -266,7 +269,8 @@ pub enum RefParseError {
     InvalidNode(AtomError),
     /// An id word is not a valid `u32`.
     InvalidId(core::num::ParseIntError),
-    /// The ids slice does not satisfy `1..=REF_MAX_IDS`.
+    /// More than [`REF_MAX_IDS`] id words were supplied. Absent or empty
+    /// id text is [`RefParseError::Format`] instead.
     InvalidLen(ConstructionError),
 }
 

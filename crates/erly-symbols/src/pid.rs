@@ -19,11 +19,11 @@ use crate::Atom;
 ///
 /// ## Invariants
 ///
-/// - `creation` is `u32`; any value is accepted. OTP emits
-///   `creation = 0` for local-encoding fast paths and for
-///   non-distributed nodes; rejecting it would recast a valid
-///   wire-format value as corruption. Callers that care about
-///   the distinction can inspect `pid.creation() == 0`.
+/// - `creation` is `u32`; any value is accepted, and the value is part
+///   of the pid's identity. It is carried verbatim across encodings;
+///   its value does not identify an encoding path or origin, so
+///   rejecting any value would recast a valid wire-format value as
+///   corruption.
 ///
 /// Ordering matches OTP term order: serial, id, node atom, then
 /// node creation.
@@ -79,10 +79,10 @@ impl Pid {
     ///   calling this function.
     /// - `node` is supplied by the caller (typically the `=node:Name` atom or
     ///   `nonode@nohost` for non-distributed nodes).
-    /// - `creation = 1` (not 0): the dump records post-restart pids; using 1
-    ///   keeps crashdump-origin pids distinguishable from live local-encoding
-    ///   pids (which carry `creation = 0` on OTP's
-    ///   `DFLAG_LOCAL_EXT`/`DFLAG_ETS_COMPRESSED` fast path).
+    /// - `creation = 1` (not 0): the text form carries no creation
+    ///   field, so this parser stamps the fixed value 1. The value is
+    ///   an identity field carried verbatim across encodings; it does
+    ///   not mark the term's origin.
     ///
     /// Returns `None` if `text` does not match the expected shape
     /// (`<digits.digits.digits>`, no whitespace, no extra content).
@@ -116,9 +116,9 @@ impl Pid {
         self.serial
     }
 
-    /// The 32-bit creation value. Zero indicates a local-encoding
-    /// fast path or non-distributed origin; any non-zero value
-    /// identifies a distributed node incarnation.
+    /// The 32-bit creation value, part of the pid's identity. The field
+    /// is carried verbatim across encodings; its value does not identify
+    /// an encoding path or origin.
     pub fn creation(&self) -> u32 {
         self.creation
     }
@@ -216,6 +216,8 @@ impl FromStr for Pid {
 
 #[cfg(test)]
 mod tests {
+    use std::string::ToString;
+
     use super::*;
 
     #[test]
@@ -246,9 +248,15 @@ mod tests {
 
     #[test]
     fn pid_parse_rejects_bad_input() {
-        assert!("not_a_pid".parse::<Pid>().is_err());
-        assert!("<>".parse::<Pid>().is_err());
-        assert!("<foo@host.1>".parse::<Pid>().is_err());
+        assert!(matches!(
+            "not_a_pid".parse::<Pid>(),
+            Err(PidParseError::Format)
+        ));
+        assert!(matches!("<>".parse::<Pid>(), Err(PidParseError::Format)));
+        assert!(matches!(
+            "<foo@host.1>".parse::<Pid>(),
+            Err(PidParseError::Format)
+        ));
     }
 
     #[test]

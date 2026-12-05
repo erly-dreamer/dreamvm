@@ -14,9 +14,11 @@ use crate::Atom;
 ///
 /// ## Invariants
 ///
-/// - `creation` is `u32`; any value is accepted. OTP emits
-///   `creation = 0` for local-encoding fast paths; rejecting
-///   it would recast a valid wire-format value as corruption.
+/// - `creation` is `u32`; any value is accepted, and the value is part
+///   of the port's identity. It is carried verbatim across encodings;
+///   its value does not identify an encoding path or origin, so
+///   rejecting any value would recast a valid wire-format value as
+///   corruption.
 ///
 /// Ordering matches OTP term order: node atom, node creation,
 /// then port id.
@@ -63,9 +65,9 @@ impl Port {
         self.id
     }
 
-    /// The 32-bit creation value. Zero indicates a local-encoding
-    /// fast path; any non-zero value identifies a distributed node
-    /// incarnation.
+    /// The 32-bit creation value, part of the port's identity. The field
+    /// is carried verbatim across encodings; its value does not identify
+    /// an encoding path or origin.
     pub fn creation(&self) -> u32 {
         self.creation
     }
@@ -152,6 +154,8 @@ impl FromStr for Port {
 
 #[cfg(test)]
 mod tests {
+    use std::string::ToString;
+
     use super::*;
 
     #[test]

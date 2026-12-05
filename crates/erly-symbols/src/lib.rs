@@ -25,11 +25,13 @@
 //!
 //! - **Atoms** are named constants. `ok`, `error`, `true`, `undefined`
 //!   are atoms. There is a fixed vocabulary per OTP version but the
-//!   set is open; atoms are garbage-collected on the BEAM. Here an
-//!   [`Atom`] is 24 bytes on 64-bit targets: names up to 22 UTF-8 bytes
-//!   live inline without heap allocation, static literals borrow directly
-//!   via [`Atom::from_static`], and longer dynamic names share an
-//!   `Arc<str>`. Content-equal atoms always compare and hash equal.
+//!   set is open; created atoms are never garbage-collected on the
+//!   BEAM (the atom table grows monotonically until the node stops).
+//!   Here an [`Atom`] is 24 bytes on 64-bit targets: names up to 22
+//!   UTF-8 bytes live inline without heap allocation, static literals
+//!   borrow directly via [`Atom::from_static`], and longer dynamic
+//!   names share an `Arc<str>`. Content-equal atoms always compare
+//!   and hash equal.
 //! - **Pids** identify processes. A [`crate::Pid`] carries a node name,
 //!   a numeric id, a serial, and a creation counter.
 //! - **Ports** identify external resources (file handles, sockets). A
@@ -60,8 +62,9 @@
 //!
 //! Construction is fallible where invariants apply ([`Atom::from_utf8`],
 //! [`NodeName::parse`], [`crate::Ref::new`]) and infallible where any
-//! value is valid ([`crate::Pid::new`], [`crate::Port::new`],
-//! [`Atom::known`]).
+//! value is valid ([`crate::Pid::new`], [`crate::Port::new`]).
+//! [`Atom::known`] / [`Atom::from_static`] take caller-validated names
+//! and panic past the 255-character cap instead of returning an error.
 //!
 //! ## Related crates
 //!
@@ -74,13 +77,18 @@
 //!
 //! ## Runtime stance
 //!
-//! Pure data. No I/O, no async, no logging. Every type is
-//! `Send + Sync + 'static`. Cloning is `O(1)` (atoms and node names
-//! share via `Arc`; pids, ports, and refs are fixed-size values).
+//! Pure data. No I/O, no async, no logging. The fixed-size identity
+//! types (atoms, node names, pids, ports, refs) are `Send + Sync +
+//! 'static` and clone in `O(1)` (atoms and node names share via
+//! `Arc`); [`crate::ModuleRef`] clones its parts vector per segment.
+//! The borrowed hash projections in [`term_hash`] (e.g.
+//! [`TermView`]) carry a borrow lifetime instead of owning their data.
 //!
 //! The `serde` feature (off by default) adds `Serialize` and
-//! `Deserialize` on public types. Types with construction invariants
-//! deserialize through their validating constructors.
+//! `Deserialize` to [`Atom`], [`NodeName`], [`crate::Pid`],
+//! [`crate::Port`], [`crate::Ref`], [`crate::Mfa`], and
+//! [`MonitorTarget`]. Types with construction invariants deserialize
+//! through their validating constructors.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

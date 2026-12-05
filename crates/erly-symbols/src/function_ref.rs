@@ -56,7 +56,7 @@ impl FunctionRef {
 }
 
 impl fmt::Display for FunctionRef {
-    /// Display as `module:name/arity` (canonical OTP MFA form).
+    /// Display as `module:name/arity` in the Erlang `M:F/A` text form.
     ///
     /// Module and function atoms use Erlang source-form quoting when needed.
     /// Elixir / Gleam variants use their BEAM-canonical atom forms
@@ -77,6 +77,12 @@ impl fmt::Display for FunctionRef {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::{
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
     fn erlang(name: &str) -> ModuleRef {
         ModuleRef::Erlang(name.parse().unwrap())

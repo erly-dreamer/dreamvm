@@ -5,18 +5,17 @@ use crate::{Atom, Pid};
 /// The canonical target of a monitor operation: either a direct process
 /// identifier or a registered name.
 ///
-/// Used by both wire-protocol callers (`erly-erldist`: `MONITOR_P`,
+/// Used by both wire-protocol callers (`erly-dist`: `MONITOR_P`,
 /// `DEMONITOR_P`, `MONITOR_P_EXIT` control messages) and static-dump
 /// callers (`erly-crashdump`: `Link list` field monitor entries).
 ///
-/// `erly-cluster`'s `MonitorInfo` extends this shape with a node identity
-/// (`Name { name, node }`) for the live-introspection case where a registered
-/// name can be resolved to a specific node. That extension is a legitimate
-/// divergence from this base type; it lives in `erly-cluster`, not here.
-///
-/// `erly-process-info` similarly extends this shape with `Port` and
-/// node-resolution variants for process-info inspection. That extension is
-/// likewise a legitimate divergence; it lives in `erly-process-info`, not here.
+/// Callers that need more context extend this shape at their own layer
+/// rather than widen this foundation type: `erly-inspect`'s process-info
+/// decoding carries `Port` and node-resolved name variants, and
+/// `dreamvm-cluster`'s `CoreMonitorTarget` registered-name variant
+/// stores only the name atom, with its caller resolving and passing the
+/// peer node separately. Those extensions are legitimate divergences;
+/// they live above this type, not here.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MonitorTarget {
@@ -27,8 +26,8 @@ pub enum MonitorTarget {
     /// no node, so it cannot express `erlang:monitor(process, {Name, Node})`
     /// against a peer -- a remote registered name. Remote-named monitoring
     /// carries the node separately (an explicit `(name, node)` pair, e.g. the
-    /// nodes' off-`NodeSubstrate` `monitor_named` dist path, or `erly-cluster`'s
-    /// node-resolved `Name { name, node }` extension), because it is a
+    /// node's off-`NodeSubstrate` `monitor_named` dist path, or the caller
+    /// layer's node-resolved target extension), because it is a
     /// distribution-layer operation, not a substrate-seam one. On the
     /// `NodeSubstrate` seam, `MonitorTarget::Name` is therefore always a local
     /// named monitor.

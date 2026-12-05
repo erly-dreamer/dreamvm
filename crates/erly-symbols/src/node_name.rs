@@ -28,9 +28,9 @@ use crate::Atom;
 ///   the wire.
 /// - Total length (codepoints, not bytes) is capped at 255: a node name
 ///   must fit in an [`Atom`](crate::Atom), and OTP caps atoms at 255
-///   characters. Without this cap, downstream code that constructs an atom
-///   from the node name (e.g. dist-protocol crates that synthesise local
-///   pids stamped with the node atom) would panic on `Atom::from_utf8`.
+///   characters. Dist-protocol crates synthesise local pids stamped with
+///   the node atom, and a longer name has no atom representation
+///   (`Atom::from_utf8` rejects it with `AtomError::TooLong`).
 /// - Everything else is permitted, including IPv6 literals (`name@[::1]`)
 ///   and IDN-style hostnames (`node@xn--example.com`). The brackets and
 ///   colons in IPv6 literals are accepted as raw bytes; we do not claim to
@@ -106,9 +106,9 @@ impl fmt::Display for NodeNameError {
             Self::BadAtCount => f.write_str("node name must contain exactly one `@`"),
             Self::EmptyName => f.write_str("node name's `name` part is empty"),
             Self::EmptyHost => f.write_str("node name's `host` part is empty"),
-            Self::Whitespace => {
-                f.write_str("node name contains ASCII whitespace, which is not permitted")
-            }
+            Self::Whitespace => f.write_str(
+                "node name contains whitespace (`' '`, `'\\t'`, `'\\r'`, `'\\n'`), which is not permitted",
+            ),
             Self::TooLong => f.write_str("node name exceeds OTP's 255-codepoint atom cap"),
         }
     }
@@ -226,6 +226,7 @@ impl Borrow<str> for NodeName {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::vec;
 
     use super::*;
 

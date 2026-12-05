@@ -32,7 +32,7 @@ use crate::{Atom, AtomError, write_atom_name, write_joined_atom_name};
 /// Sealed parts list for `ModuleRef::Elixir` and `ModuleRef::Gleam` variants.
 ///
 /// The field is private to this module so direct variant construction
-/// (e.g. `ModuleRef::Elixir(ElixirParts(...))`) is not possible from outside;
+/// (e.g. `ModuleRef::Elixir(ModuleParts(...))`) is not possible from outside;
 /// callers must use `ModuleRef::elixir(...)` or `ModuleRef::gleam(...)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModuleParts(Vec<Arc<str>>);
@@ -117,7 +117,10 @@ impl ModuleRef {
 
     /// Classify a BEAM atom as the appropriate `ModuleRef` variant.
     ///
-    /// The three-way classification:
+    /// Classification is a naming-convention heuristic over the atom's
+    /// spelling alone; no language metadata is consulted, so a caller
+    /// that already knows the language constructs the variant directly
+    /// instead. The three-way classification:
     /// - Atoms with an `"Elixir."` prefix or the bare `"Elixir"` atom ->
     ///   `ModuleRef::Elixir` (parts always start with `"Elixir"`).
     /// - Atoms containing `@` -> `ModuleRef::Gleam`.
@@ -216,7 +219,7 @@ fn is_elixir_module_atom(s: &str) -> bool {
 /// If the first element is already `"Elixir"`, the slice is used as-is.
 /// Otherwise `"Elixir"` is prepended. An empty slice becomes `["Elixir"]`.
 fn normalise_elixir_parts(parts: &[&str]) -> Vec<Arc<str>> {
-    if parts.first().copied() == Some("Elixir") {
+    if is_elixir_prefixed(parts) {
         parts.iter().map(|&s| Arc::from(s)).collect()
     } else {
         let mut result = Vec::with_capacity(parts.len() + 1);
@@ -224,6 +227,11 @@ fn normalise_elixir_parts(parts: &[&str]) -> Vec<Arc<str>> {
         result.extend(parts.iter().map(|&s| Arc::from(s)));
         result
     }
+}
+
+/// Whether the first part already carries the `"Elixir"` prefix.
+fn is_elixir_prefixed(parts: &[&str]) -> bool {
+    parts.first().copied() == Some("Elixir")
 }
 
 // ---------------------------------------------------------------------------
@@ -239,22 +247,22 @@ fn normalise_elixir_parts(parts: &[&str]) -> Vec<Arc<str>> {
 /// The `"Elixir"` token in the resulting atom is the literal compiler-emitted
 /// prefix, not a separate part. The canonical join character is `.`.
 ///
+/// Joins the borrowed parts directly into one exactly-sized string, with no
+/// intermediate parts vector.
+///
 /// Returns `Err(AtomError::TooLong)` if the joined string exceeds OTP's
 /// 255-character cap.
 pub fn elixir_module_to_erlang_atom(parts: &[&str]) -> Result<Atom, AtomError> {
-    const PREFIX: &str = "Elixir";
-    let needs_prefix = parts.first().copied() != Some(PREFIX);
-
-    let mut capacity = parts.iter().map(|part| part.len() + 1).sum::<usize>();
-    if needs_prefix {
-        capacity += PREFIX.len() + 1;
-    }
-    let mut joined = String::with_capacity(capacity);
-    if needs_prefix {
-        joined.push_str(PREFIX);
+    let mut joined = String::with_capacity(
+        "Elixir".len() + parts.iter().map(|part| part.len() + 1).sum::<usize>(),
+    );
+    if !is_elixir_prefixed(parts) {
+        joined.push_str("Elixir");
     }
     for (index, part) in parts.iter().enumerate() {
-        if index != 0 || needs_prefix {
+        // A separator precedes every part except when the output is
+        // still empty (the first part of already-prefixed input).
+        if index != 0 || !joined.is_empty() {
             joined.push('.');
         }
         joined.push_str(part);
