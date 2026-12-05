@@ -546,22 +546,26 @@ impl EpmdRegistration {
         self.listen_port
     }
 
-    /// Non-blocking peek to detect whether the daemon closed the registration
+    /// Peek to detect whether the daemon closed the registration
     /// socket.
     ///
     /// Returns `Ok(true)` if the socket is still alive, `Ok(false)` if the
     /// daemon closed it (node is no longer registered). Does **not**
     /// reconnect; reconnect policy is the caller's choice.
     ///
-    /// Uses a 1-byte `peek` with a near-zero read timeout to avoid blocking.
-    /// Restores the original read timeout on exit.
+    /// Uses a 1-byte `peek` under a near-zero (1 ns) read timeout: a
+    /// synchronous call whose wait the standard library rounds up to its
+    /// platform's minimum timeout, so the bound is short but
+    /// platform-dependent, never indefinite. Restores the original read
+    /// timeout on exit.
     pub fn poll_alive(&mut self) -> Result<bool, EpmdBlockingError> {
         let stream = self
             .socket
             .as_mut()
             .expect("poll_alive called after into_inner");
 
-        // Save current timeout, set a near-zero value to make peek non-blocking.
+        // Save current timeout, then set a near-zero value so an idle peer
+        // returns from the peek promptly.
         let original_timeout = stream
             .read_timeout()
             .map_err(|source| EpmdBlockingError::Read { source })?;
@@ -630,19 +634,18 @@ impl Eq for EpmdRegistration {}
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Hard cap on concurrent abandoned resolver threads.
+/// Hard cap on in-flight resolver worker threads.
 ///
 /// `to_socket_addrs` has no cancellation mechanism. When a call times out the
 /// spawned worker keeps running until the OS resolver returns. Under a slow or
-/// outage'd DNS server, many timed-out callers can pile up workers. This cap
-/// bounds the accumulation: once `RESOLVER_THREAD_CAP` threads are in-flight,
-/// new resolve calls fail fast with `Timeout { Resolve }` rather than spawning
-/// another thread that would never be reaped on time.
+/// outage'd DNS server, many timed-out callers can pile up such abandoned
+/// workers. This counter tracks every in-flight worker (still waited on or
+/// abandoned past its caller's deadline); once `RESOLVER_THREAD_CAP` workers
+/// are in flight, new resolve calls fail fast with `Timeout { Resolve }`
+/// rather than spawning another thread that would never be reaped on time.
 ///
 /// 64 is chosen as a generous upper bound that still prevents OS-level thread
-/// exhaustion (typical OS limit is hundreds to thousands of threads). Slots are
-/// returned when the OS resolver eventually replies, so the cap is a leak bound
-/// rather than a steady-state concurrency limit.
+/// exhaustion (typical OS limit is hundreds to thousands of threads).
 static RESOLVER_THREADS: AtomicUsize = AtomicUsize::new(0);
 const RESOLVER_THREAD_CAP: usize = 64;
 
@@ -685,8 +688,9 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
     // Guard against unbounded thread accumulation: if the OS resolver is slow
     // and callers keep timing out, abandoned threads pile up. We reject new
     // spawns once RESOLVER_THREAD_CAP threads are in-flight. The compare-
-    // exchange loop is wait-free -- no spin needed because we only need a
-    // monotonic "is there room?" check.
+    // exchange loop is a lock-free retry: a failed update re-reads the
+    // current counter value and re-checks the cap until it either acquires
+    // a slot or observes the cap is full.
     let mut cur = RESOLVER_THREADS.load(Ordering::Acquire);
     let acquired = loop {
         if cur >= RESOLVER_THREAD_CAP {
@@ -1136,11 +1140,15 @@ mod resolve_tests {
     }
 
     #[test]
-    fn dns_timeout_is_bounded_by_connect_timeout() {
-        // A 1ns budget cannot complete real resolution, so the bounded
-        // worker path surfaces Timeout { Resolve } rather than blocking on
-        // the OS resolver. (Loopback names in /etc/hosts can resolve
-        // synchronously fast; use a name that requires the resolver.)
+    fn one_ns_dns_budget_yields_timeout_or_resolver_error() {
+        // With a 1 ns budget the bounded worker path accepts exactly two
+        // outcomes: `Timeout { Resolve }` when the worker outlives the
+        // budget, or `Resolve(err)` when the OS resolver answers with an
+        // error sooner (e.g. NXDOMAIN for `.invalid`). Either way the call
+        // never blocks past the deadline; an `Ok` would mean a real lookup
+        // completed in 1 ns, which cannot happen. (Loopback names in
+        // /etc/hosts can succeed too fast to test the bound; use a name
+        // that requires the resolver.)
         let opts = ConnectOptions {
             connect_timeout: Duration::from_nanos(1),
             ..ConnectOptions::default()
@@ -1149,10 +1157,6 @@ mod resolve_tests {
             Err(EpmdBlockingError::Timeout {
                 stage: TimeoutStage::Resolve,
             }) => {}
-            // `.invalid` may resolve to NXDOMAIN faster than 1ns budget on
-            // some resolvers, surfacing Resolve(err); both prove DNS did not
-            // block past the deadline. Any Ok is a failure (1ns cannot have
-            // completed a real lookup).
             Err(EpmdBlockingError::Resolve { .. }) => {}
             other => panic!("expected Timeout {{ Resolve }} or Resolve error, got {other:?}"),
         }

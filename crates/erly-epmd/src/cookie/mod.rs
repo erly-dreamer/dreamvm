@@ -89,8 +89,12 @@
 //!
 //! Sync file I/O at the public surface. No async runtime, no
 //! threads, no logging. [`Cookie`] is `Send + Sync + 'static`. Every
-//! operation is a one-shot file read, file write, or path search;
-//! suitable for any runtime.
+//! operation performs its file I/O synchronously on the calling
+//! thread, so an async caller that cannot afford a blocked worker
+//! should dispatch these calls onto a blocking pool (for example
+//! `tokio::task::spawn_blocking`). Each operation is a one-shot file
+//! read, file write, or path search, so the blocked window is short
+//! in the common case.
 //!
 //! Path search covers Linux: `$HOME/.erlang.cookie` and the XDG
 //! config path (`$XDG_CONFIG_HOME/erlang/` or `$HOME/.config/erlang/`).

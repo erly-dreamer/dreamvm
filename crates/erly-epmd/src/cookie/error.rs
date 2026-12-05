@@ -34,9 +34,13 @@ pub enum CookieError {
     },
     /// File is empty or contains only trailing whitespace.
     EmptyCookie,
-    /// Body byte that is not a printable ASCII character
-    /// (`0x20..=0x7E`) and is not one of OTP's allowed trailing-
-    /// whitespace bytes (`\n`, `\r`, space).
+    /// A byte that cannot appear at its position: outside the printable
+    /// body range (`0x20..=0x7E`) before any trailing whitespace has
+    /// started, or anything other than OTP's allowed trailing-
+    /// whitespace bytes (`\n`, `\r`, space) after it. A printable
+    /// character that arrives after trailing whitespace began is
+    /// rejected here too, so the offending byte is not necessarily
+    /// non-printable.
     BadCharacter {
         /// The offending byte.
         byte: u8,
@@ -49,8 +53,8 @@ pub enum CookieError {
         /// Underlying atom-construction error.
         source: erly_symbols::AtomError,
     },
-    /// Neither `$HOME` nor `$XDG_CONFIG_HOME` is set, so no cookie
-    /// path can be derived.
+    /// Neither `$HOME` nor `$XDG_CONFIG_HOME` is set to a usable
+    /// (non-empty) value, so no cookie path can be derived.
     ///
     /// Distinct from [`NotFound`](CookieError::NotFound), which means
     /// a path was derived but the file is missing there. OTP's
@@ -93,14 +97,15 @@ impl fmt::Display for CookieError {
             Self::EmptyCookie => f.write_str("cookie file is empty or only whitespace"),
             Self::BadCharacter { byte, position } => write!(
                 f,
-                "cookie file contains non-printable byte {byte:#04x} at position {position}"
+                "cookie file contains invalid byte {byte:#04x} at position {position}"
             ),
             Self::AtomConstruction { source } => {
                 write!(f, "cookie body rejected by Atom constructor: {source}")
             }
-            Self::NoHomeAndNoXdg => {
-                f.write_str("cannot locate cookie file: neither $HOME nor $XDG_CONFIG_HOME is set")
-            }
+            Self::NoHomeAndNoXdg => f.write_str(
+                "cannot locate cookie file: neither $HOME nor $XDG_CONFIG_HOME \
+                 is set to a usable value",
+            ),
         }
     }
 }

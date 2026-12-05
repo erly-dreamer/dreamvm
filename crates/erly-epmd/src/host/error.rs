@@ -1,12 +1,17 @@
 //! Errors for the EPMD daemon state machine.
 //!
-//! The daemon trusts authenticated-peer framing (per the erly trust
-//! model: protocol crates surface decode errors as typed values, never
-//! panics). A malformed request frame produces a [`RequestError`]; the
-//! tokio driver answers it the way OTP answers a request it cannot
-//! serve: no reply, and the connection is closed
-//! (`epmd_srv.c::do_request` `return`s on malformed input without
-//! replying, and the caller closes the socket).
+//! Per the erly trust model, protocol crates surface decode errors as
+//! typed values, never panics: a malformed request frame produces a
+//! [`RequestError`], and the tokio driver answers it the way OTP
+//! answers a request it cannot serve: no reply, and the connection is
+//! closed (`epmd_srv.c::do_request` `return`s on malformed input
+//! without replying, and the caller closes the socket).
+//!
+//! The daemon itself performs no authentication and no framing: input
+//! parsing starts from the already-framed body the driver hands it.
+//! Connection admission policy (frame-size caps such as
+//! [`crate::host::MAX_REQUEST_BODY`], idle timeouts) belongs to the
+//! driver that owns the socket.
 
 use std::fmt;
 

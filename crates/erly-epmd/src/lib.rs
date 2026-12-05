@@ -1,8 +1,8 @@
 //! Sans-io codec for the Erlang Port Mapper Daemon (EPMD) protocol.
 //!
 //! Encode the four EPMD request frames into byte buffers and decode
-//! EPMD replies into typed values. Owns no sockets, no timers, no
-//! runtime; your code does the I/O and feeds bytes in.
+//! EPMD replies into typed values. The codec owns no sockets, no
+//! timers, no runtime; your code does the I/O and feeds bytes in.
 //!
 //! ## Quick start
 //!
@@ -20,6 +20,10 @@
 //! //   if resp.accepted() {
 //! //       println!("creation: {}", resp.creation);
 //! //   }
+//! //
+//! // Keep that registration socket open: the daemon unregisters the
+//! // node as soon as it closes. The `blocking` and `tokio` adapters
+//! // hold this lease for you behind their registration handles.
 //! ```
 //!
 //! ## Background
@@ -32,7 +36,7 @@
 //! on the host; `KILL_REQ` asks the daemon to terminate (it refuses
 //! when any nodes are still registered).
 //!
-//! **Sans-io** means this crate does not own a socket or a runtime.
+//! **Sans-io** means the codec does not own a socket or a runtime.
 //! You call an encoder to produce bytes, write them yourself, read
 //! the reply, then call the matching decoder. The benefit is runtime
 //! neutrality: the same codec works under blocking I/O, tokio, or any
@@ -73,11 +77,12 @@
 //!
 //! ## Runtime stance
 //!
-//! Sans-io: no sockets, no runtime, no threads, no logging. The
-//! decoders return [`EpmdError`] for malformed or unexpected reply
-//! bytes. [`encode_register`] and [`encode_port_please`] validate
-//! names and `extra` at encode time so a bad input never reaches the
-//! wire.
+//! The codec is sans-io: no sockets, no runtime, no threads, no
+//! logging. (The feature-gated `blocking`, `tokio`, and `host` drivers
+//! are the exceptions: they own sockets and timeouts.) The decoders
+//! return [`EpmdError`] for malformed or unexpected reply bytes.
+//! [`encode_register`] and [`encode_port_please`] validate names and
+//! `extra` at encode time so a bad input never reaches the wire.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
