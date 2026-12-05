@@ -157,8 +157,8 @@ reload across `dylib_gen` generations under the same development-only rules:
 
 | Condition across `dylib_gen` `N -> N + 1` | `ResourceReloadAction` | Caller observation |
 | --- | --- | --- |
-| `old_hash == new_hash` | `Preserved { label, layout_hash, new_gen }` | Existing `Resource<T>` and Rustler `ResourceArc<T>` handles borrow `&T` directly without copying or restarting. |
-| `old_hash != new_hash` | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }` (or `DecodeError::Resource(ResourceError::StaleDevResource { .. })` from `OwnedTerm::decode`); reentrant `#[bif(typed)]` arguments raise `error:badarg`, and BEAM/NIF callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
+| No prior generation recorded for the label, or the reload reused the current generation | `Preserved { label, layout_hash, new_gen }` | Handles from the recorded generation borrow `&T` directly without copying or restarting, subject to the usual per-access type and reborrow checks. |
+| A prior generation differs from the loaded generation (a real `cdylib` reload quarantines even an unchanged layout, because new `TypeId`s across `dlopen` images must not be cross-cast) | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }` (or `DecodeError::Resource(ResourceError::StaleDevResource { .. })` from `OwnedTerm::decode`); reentrant `#[bif(typed)]` arguments raise `error:badarg`, and BEAM/NIF callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
 
 ### Service transition matrix
 

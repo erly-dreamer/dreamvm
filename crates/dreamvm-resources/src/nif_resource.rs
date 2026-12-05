@@ -166,22 +166,27 @@ pub enum ServiceReloadAction {
     },
 }
 
-/// Action recorded when a `#[resource]` or `#[rustler::resource_impl]` type is reloaded.
+/// Report outcome recorded for a `#[resource]` or `#[rustler::resource_impl]`
+/// type when a dev `cdylib` generation loads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceReloadAction {
-    /// `layout_hash` matched: the reload is classified compatible. Existing
-    /// `ResourceArc<T>` / `CoreResource<T>` handles keep working, subject to
-    /// their usual per-access type and reborrow checks.
+    /// The loaded generation found no prior generation to quarantine for this
+    /// label: the resource's first registration, or a reload that reused the
+    /// current generation. Whether an existing `ResourceArc<T>` /
+    /// `CoreResource<T>` handle may be used is decided by the usual
+    /// per-access type and reborrow checks.
     Preserved {
         /// Resource label.
         label: String,
-        /// Preserved `layout_hash`.
+        /// Recorded `layout_hash`.
         layout_hash: u64,
         /// New `dylib_gen`.
         new_gen: u32,
     },
-    /// `layout_hash` changed: existing handles from `old_gen` are quarantined and will raise
-    /// `{stale_dev_resource, TypeName, OldGen, NewGen}` on access instead of casting UB.
+    /// The loaded generation differs from the generation that produced
+    /// existing handles: those `old_gen` handles are quarantined and will
+    /// raise `{stale_dev_resource, TypeName, OldGen, NewGen}` on access
+    /// instead of casting UB.
     QuarantinedStale {
         /// Resource label.
         label: String,
