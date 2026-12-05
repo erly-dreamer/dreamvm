@@ -25,7 +25,8 @@ use erly_symbols::NodeNameError;
 pub enum TermDescription {
     /// An atom, with its string value.
     Atom(String),
-    /// A small unsigned integer (SmallInteger / Integer variants).
+    /// A non-big integer (`SmallInteger` / `Integer` variants); the
+    /// `Integer` carrier is signed, so the value may be negative.
     Integer,
     /// A floating-point value.
     Float,
@@ -127,11 +128,13 @@ pub(crate) fn describe_term(t: &erly_etf::Term) -> TermDescription {
 // ClusterError
 // ---------------------------------------------------------------------------
 
-/// Errors returned when building a cluster RPC request.
+/// Errors returned when building a cluster RPC request locally.
 ///
-/// This covers only the encode side: invalid arguments or an `Rpc::call`
-/// encode failure. Wire-level and application-level errors live in
-/// [`SessionError`].
+/// This covers request construction and local preflight: invalid
+/// arguments, an `Rpc::call` encode failure, value-range checks
+/// (`SystemFlagValueOverflow`, `NestedNodeFilter`), and the companion
+/// availability check (`CompanionRequired`). Wire-level and
+/// application-level errors live in [`SessionError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterError {
     /// A caller-supplied argument failed validation.
@@ -213,9 +216,11 @@ impl std::error::Error for ClusterError {
 
 /// Errors returned when decoding an OTP reply term.
 ///
-/// Every variant carries a `context: &'static str` naming the
-/// parser + field that failed, so the caller can produce useful
-/// diagnostics without including full term dumps.
+/// Every locally-parsed variant carries a `context: &'static str` naming
+/// the call or parse site that failed, so the caller can produce useful
+/// diagnostics without including full term dumps. The `NetKernel` and
+/// `Global` variants instead delegate to their codec's own typed error,
+/// which keeps those source diagnostics intact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyParseError {
     /// The remote call returned `{badrpc, Reason}`.
@@ -421,11 +426,16 @@ pub enum SessionError<E> {
         /// The underlying parse error.
         reason: ReplyParseError,
     },
-    /// The remote call returned `{badrpc, Reason}`.
+    /// The reply term matched the `{badrpc, Reason}` envelope shape.
     ///
-    /// Carries the `Reason` term verbatim. Surfaces when the remote node's
-    /// `rex` process could not execute the call (node not reachable,
-    /// function not found, exception in the callee, etc.).
+    /// Carries the `Reason` term verbatim. Classification is by reply
+    /// shape alone: the drive loop checks for the envelope before handing
+    /// the reply to the parser, so any call whose successful result is
+    /// itself `{badrpc, _}` (for example
+    /// `rpc:call(node(), erlang, hd, [[{badrpc, badarg}]])` on pinned OTP
+    /// 29.1.2) surfaces here exactly like a genuine RPC failure. Which
+    /// service produced the envelope depends on the request backend
+    /// (`rex` for `rpc:call`).
     BadRpc(erly_etf::Term),
     /// The RPC state machine returned `Status::Unknown` for a pending id
     /// that should still be in flight; the underlying connection was lost.

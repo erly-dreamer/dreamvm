@@ -41,9 +41,9 @@ pub use crate::code::ModuleStatus;
 
 /// Build a request for `code:all_loaded/0`.
 ///
-/// Reply is a list of `{Module, Filename}` pairs where `Filename` is either a
-/// charlist path or the atom `preloaded`.
-/// Reference: `lib/stdlib/src/code.erl::all_loaded/0`.
+/// Reply is a list of `{Module, Filename}` pairs where `Filename` is a
+/// charlist path, or one of the origin atoms `preloaded` / `cover_compiled`.
+/// Reference: `lib/kernel/src/code.erl::all_loaded/0`.
 pub fn all_loaded(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<ModuleEntry>>), ClusterError> {
@@ -57,8 +57,11 @@ pub fn all_loaded(
 /// Build a request for `code:module_status/0`.
 ///
 /// Reply is a list of `{Module, Status}` pairs where `Status` is one of
-/// `loaded`, `modified`, or `removed`.
-/// Reference: `lib/stdlib/src/code.erl::module_status/0`.
+/// `loaded`, `modified`, `removed`, or `not_loaded`: the code server
+/// samples its `all_loaded/0` snapshot first, so a module unloaded
+/// between that snapshot and its status check is answered `not_loaded`
+/// (`lib/kernel/src/code.erl:2055`, `:2093`).
+/// Reference: `lib/kernel/src/code.erl::module_status/0`.
 #[allow(clippy::type_complexity)]
 pub fn module_status_all(
     rpc: &mut Rpc,
@@ -81,8 +84,14 @@ pub fn module_status_all(
 /// Build a request for `code:which(Module)`.
 ///
 /// Returns the module's source location: `Some(ModuleSource)` when the module
-/// is on the peer's code path (an absolute file path, `Preloaded`, or
-/// `CoverCompiled`), or `None` when the code server replies `non_existing`.
+/// is loaded (its recorded origin: an absolute file path, `Preloaded`, or
+/// `CoverCompiled`), or -- for a module that is not loaded -- the first
+/// code-path hit for it. `None` when the code server replies `non_existing`
+/// (neither loaded nor found on the code path).
+///
+/// Note that a `Some` reply reflects the loaded origin without proving
+/// current code-path membership: `code:which/1` consults the code path only
+/// when the module is not loaded.
 ///
 /// Delegates its wire shape to the crate-local `crate::code` codec's
 /// `encode_which_call` / `parse_which_reply` (the same codec module as
