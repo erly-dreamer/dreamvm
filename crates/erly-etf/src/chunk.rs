@@ -73,7 +73,8 @@ impl EncodedEtfChunk {
         self.as_ref().is_empty()
     }
 
-    /// Lend mutable bytes only from an independently owned copied header.
+    /// Lend mutable bytes only from fully owned storage (the
+    /// `From<Box<[u8]>>` path); retained sources stay immutable.
     pub fn owned_bytes_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.source {
             EncodedEtfChunkSource::Copied(bytes) => Some(bytes),

@@ -140,14 +140,15 @@ pub enum ParseErrorKind {
     #[error("adjacent string literals without intervening white space")]
     AdjacentStringLiterals,
 
-    /// A raw character in a string, atom, or char literal that is not a
-    /// valid Unicode scalar value.
+    /// A raw character in a string, atom, or char literal that OTP's
+    /// `erl_scan` rejects.
     ///
     /// Mirrors OTP's `?UNICODE(C)` macro (`erl_scan.erl:464-468`): rejects
     /// surrogates (`0xD800..=0xDFFF`), non-characters (`0xFFFE`, `0xFFFF`),
     /// and values above `0x10FFFF`. Rust's `char` already excludes
     /// surrogates and >0x10FFFF, so in practice only `0xFFFE` and `0xFFFF`
-    /// reach this variant.
-    #[error("illegal character: codepoint U+{codepoint:04X} is not a valid Unicode scalar value")]
+    /// reach this variant, and those are representable scalar values the
+    /// lexer refuses, not invalid ones.
+    #[error("illegal character: codepoint U+{codepoint:04X} is not valid in Erlang source text")]
     IllegalCharacter { codepoint: u32 },
 }
