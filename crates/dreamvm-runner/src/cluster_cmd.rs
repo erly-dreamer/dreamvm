@@ -21,7 +21,8 @@
 //!   dials `<peer>` and queries it via OTP `rpc:call` for connected nodes, hidden
 //!   nodes, and uptime.
 //!   Uses `erly_dist::tokio::rpc::AsyncClient` to drive the dist connection directly
-//!   without a running DREAM scheduler, matching the `erly-code-tokio` pattern.
+//!   without a running DREAM scheduler, matching the
+//!   `erly_inspect::code::tokio` client pattern.
 //!
 //! Attaching to a live daemon to read its full pool (a control-plane RPC) is a
 //! deferred follow-on; it needs an IPC surface the daemon does not expose yet.
@@ -35,7 +36,7 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use erly_dist::AsyncAdapter;
 use erly_dist::rpc::{LocalCaller, Rpc, RpcEnvelope};
-use erly_dist::tokio::rpc::{AsyncClient, DriveError};
+use erly_dist::tokio::rpc::{AsyncClient, ClosedReason, DriveError};
 use erly_dist::tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_symbols::{Atom, NodeName};
@@ -86,8 +87,9 @@ pub struct RpcArgs {
     pub function: String,
     /// A call argument, repeatable (`--arg foo --arg 42 --arg "a string"`).
     /// Each is parsed as a SIMPLE term: a base-10 integer if it parses as one,
-    /// a string if wrapped in double quotes, otherwise an atom. Complex terms
-    /// (tuples / lists / maps) are a deliberate follow-up.
+    /// a string if wrapped in double quotes (characters are taken literally;
+    /// no escape notation), otherwise an atom. Complex terms (tuples / lists /
+    /// maps) are a deliberate follow-up.
     #[arg(long = "arg", value_name = "TERM")]
     pub args: Vec<String>,
     /// This prober's own (transient, hidden) node name.
@@ -112,8 +114,8 @@ pub struct DialArgs {
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
     /// The EPMD address to resolve the peer's distribution port through
-    /// (`host:port`). Defaults to `127.0.0.1:4369`. Set this when the peer uses
-    /// a private or embedded EPMD on another port.
+    /// (`ip:port`; no hostname resolution). Defaults to `127.0.0.1:4369`. Set
+    /// this when the peer uses a private or embedded EPMD on another port.
     #[arg(long = "epmd-address", value_name = "ADDR")]
     pub epmd_address: Option<String>,
 }
@@ -154,7 +156,8 @@ pub struct GlobalConvergeArgs {
     #[command(flatten)]
     pub dial: DialArgs,
     /// Per-RPC timeout in milliseconds. `global:register_name/2` runs a
-    /// cluster-wide `global:trans` lock may need more time than a simple RPC.
+    /// cluster-wide `global:trans` lock, so it may need more time than a
+    /// simple RPC; the timeout still applies per RPC call.
     #[arg(long = "timeout-ms", value_name = "MS", default_value_t = 30_000)]
     pub timeout_ms: u64,
 }
@@ -224,7 +227,7 @@ pub fn run(args: ClusterArgs) -> std::process::ExitCode {
 fn parse_epmd_address(epmd_address: Option<&str>) -> Result<SocketAddr, u8> {
     match epmd_address {
         Some(addr) => addr.parse().map_err(|e| {
-            eprintln!("error: --epmd-address must be a host:port address, got {addr:?}: {e}");
+            eprintln!("error: --epmd-address must be an ip:port address, got {addr:?}: {e}");
             EXIT_USAGE
         }),
         None => Ok(SocketAddr::from(([127, 0, 0, 1], 4369))),
@@ -268,7 +271,10 @@ async fn dial(args: &ProbeArgs) -> Result<CoreDreamNode, u8> {
     let node = match CoreDreamNode::start(local_name, &args.dial.cookie, atoms, nodes, dir) {
         Ok(n) => n.with_epmd(epmd_addr).with_visibility(false),
         Err(e) => {
-            eprintln!("error: invalid prober node name {:?}: {e}", args.name);
+            eprintln!(
+                "error: could not start the prober node {:?}: {e}",
+                args.name
+            );
             return Err(EXIT_USAGE);
         }
     };
@@ -328,7 +334,7 @@ async fn probe_nodes(args: ProbeArgs) -> u8 {
 /// Error type for the status probe. Implements `From<DriveError<_>>` so it
 /// works as the `E` parameter of `AsyncClient<_, StatusRpcError>`.
 ///
-/// Pattern mirrors `erly-code-tokio::CodeTokioClientError`.
+/// Pattern mirrors `erly_inspect::code::tokio::CodeTokioClientError`.
 #[derive(Debug, thiserror::Error)]
 enum StatusRpcError {
     #[error("invalid RPC {role} {value:?}: {source}")]
@@ -338,10 +344,16 @@ enum StatusRpcError {
         #[source]
         source: erly_symbols::AtomError,
     },
-    #[error("rpc round-trip timed out for {call}")]
-    Timeout { call: &'static str },
-    #[error("dist channel went down before {call} completed")]
-    NodeDown { call: &'static str },
+    #[error("rpc round-trip timed out for {call} after {timeout:?}")]
+    Timeout {
+        call: &'static str,
+        timeout: std::time::Duration,
+    },
+    #[error("dist channel went down before {call} completed: {reason:?}")]
+    NodeDown {
+        call: &'static str,
+        reason: ClosedReason,
+    },
     #[error("async driver task ended unexpectedly during {call}")]
     DriverGone { call: &'static str },
     #[error("remote RPC failed for {call}: {reason:?}")]
@@ -356,12 +368,18 @@ enum StatusRpcError {
 impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for StatusRpcError {
     fn from(e: DriveError<E>) -> Self {
         match e {
-            DriveError::Timeout { label, .. } => Self::Timeout { call: label },
-            DriveError::NodeDown { label, .. } => Self::NodeDown { call: label },
+            DriveError::Timeout { label, timeout } => Self::Timeout {
+                call: label,
+                timeout,
+            },
+            DriveError::NodeDown { label, reason } => Self::NodeDown {
+                call: label,
+                reason,
+            },
             DriveError::Adapter(e) => Self::Adapter(Box::new(e)),
             DriveError::DriverGone { label } => Self::DriverGone { call: label },
             // Unreachable: the status probe only issues run_rpc, never erpc.
-            // Same mapping erly-code-tokio (the mirrored pattern) uses.
+            // Same mapping erly-inspect's code client (the mirrored pattern) uses.
             DriveError::SpawnNotNegotiated { label } => Self::DriverGone { call: label },
         }
     }
@@ -459,14 +477,15 @@ fn arg_list(elements: Vec<Term>) -> Term {
 }
 
 /// Parse one `--arg` token into a SIMPLE term: a base-10 integer if it parses
-/// as one, a string (Erlang charlist) when wrapped in double quotes, otherwise
-/// an atom. Complex term shapes (tuples / lists / maps) are a follow-up; this
-/// covers the atoms / ints / strings increment 1 needs.
+/// as one, a string (Erlang charlist) when wrapped in double quotes (the inner
+/// characters are taken literally; escape notation is not interpreted),
+/// otherwise an atom. Complex term shapes (tuples / lists / maps) are a
+/// follow-up; this covers the atoms / ints / strings increment 1 needs.
 fn parse_simple_term(token: &str) -> Result<Term, String> {
     // A double-quoted token is an Erlang string (a list of character codes).
     if token.len() >= 2 && token.starts_with('"') && token.ends_with('"') {
         let inner = &token[1..token.len() - 1];
-        let elements = inner.chars().map(|c| int_term(c as i64)).collect();
+        let elements = inner.chars().map(|c| int_term(c as i32)).collect();
         return Ok(Term::List {
             elements,
             tail: Box::new(Term::Nil),
@@ -477,11 +496,9 @@ fn parse_simple_term(token: &str) -> Result<Term, String> {
     // strings, and i32 spans the values the harness needs -- reject anything
     // wider with a clear message rather than silently truncating.
     if let Ok(n) = token.parse::<i64>() {
-        if i32::try_from(n).is_err() {
-            return Err(format!(
-                "integer arg {token} out of i32 range (big integers are a follow-up)"
-            ));
-        }
+        let n = i32::try_from(n).map_err(|_| {
+            format!("integer arg {token} out of i32 range (big integers are a follow-up)")
+        })?;
         return Ok(int_term(n));
     }
     // Everything else is an atom.
@@ -492,12 +509,11 @@ fn parse_simple_term(token: &str) -> Result<Term, String> {
 
 /// Encode a small non-negative integer as `SmallInteger` (OTP's
 /// `SMALL_INTEGER_EXT` for 0..=255), else as `Integer` (`INTEGER_EXT`, i32).
-/// Callers guarantee the value fits i32.
-fn int_term(n: i64) -> Term {
+fn int_term(n: i32) -> Term {
     if (0..=255).contains(&n) {
         Term::SmallInteger(n as u8)
     } else {
-        Term::Integer(n as i32)
+        Term::Integer(n)
     }
 }
 
@@ -881,7 +897,8 @@ where
 /// connected nodes, hidden nodes, and VM uptime.
 ///
 /// Uses `erly_dist::tokio::rpc::AsyncClient` to drive the dist connection directly
-/// (no local DREAM scheduler required). Pattern mirrors `erly-code-tokio`.
+/// (no local DREAM scheduler required). Pattern mirrors
+/// `erly_inspect::code::tokio`.
 ///
 /// # OTP citations
 ///
@@ -1276,7 +1293,9 @@ where
             .map_err(|e| {
                 GlobalConvergeError::Unavailable(format!("global:sync on {node} failed: {e}"))
             })?;
-        // sync returns `ok` (or `{error, _}` on a timeout).
+        // `global:sync/0` returns `ok`; its only documented error return is the
+        // global-groups definition error (`lib/kernel/src/global.erl`). An RPC
+        // deadline surfaces above as a transport error, not through this reply.
         if !matches!(&sync, Term::Atom(a) if a.as_str() == "ok") {
             return Err(GlobalConvergeError::Unavailable(format!(
                 "global:sync on {node} returned {sync:?}, expected `ok`"
@@ -1682,6 +1701,30 @@ mod tests {
         assert_eq!(ok, Term::Tuple(vec![atom("ok"), Term::Nil]));
 
         client.shutdown().await;
+    }
+
+    #[test]
+    fn status_rpc_error_keeps_timeout_and_node_down_details() {
+        let timeout: StatusRpcError = DriveError::<FakeAdapterError>::Timeout {
+            label: "global:sync/0",
+            timeout: Duration::from_millis(40),
+        }
+        .into();
+        let text = timeout.to_string();
+        assert!(text.contains("global:sync/0"), "{text}");
+        assert!(text.contains("40ms"), "timeout detail missing: {text}");
+
+        let down: StatusRpcError = DriveError::<FakeAdapterError>::NodeDown {
+            label: "global:sync/0",
+            reason: ClosedReason::NetTickTimeout,
+        }
+        .into();
+        let text = down.to_string();
+        assert!(text.contains("global:sync/0"), "{text}");
+        assert!(
+            text.contains("NetTickTimeout"),
+            "reason detail missing: {text}"
+        );
     }
 
     #[test]
