@@ -28,12 +28,15 @@ const _: () = assert!(core::mem::size_of::<Atom>() == 24);
 
 /// Erlang atom (`24` bytes on 64-bit targets).
 ///
-/// Atoms up to 22 UTF-8 bytes are stored inline with zero heap allocation or
-/// atomic reference counting; static string literals constructed via
-/// [`Atom::from_static`] borrow directly from `.rodata`; longer dynamic atoms
-/// (`23..=255` Unicode scalar values) share an immutable `Arc<str>`. Equality,
+/// Atoms whose UTF-8 encoding fits in 22 bytes are stored inline with zero
+/// heap allocation or atomic reference counting; static string literals
+/// constructed via [`Atom::from_static`] borrow directly from `.rodata`;
+/// longer dynamic atoms share an immutable `Arc<str>`. Equality,
 /// ordering, and hashing are purely content-based across all three backing
-/// representations.
+/// representations. Storage and validity are separate constraints: which
+/// representation backs the atom follows the UTF-8 byte length, while the
+/// OTP cap of 255 characters (Unicode scalar values) applies to all of
+/// them.
 ///
 /// Atoms are constructed via [`Atom::from_static`], [`Atom::from_utf8`],
 /// [`Atom::from_latin1`], [`Atom::known`], [`TryFrom<&str>`],
@@ -154,7 +157,7 @@ impl TryFrom<String> for Atom {
     type Error = AtomError;
 
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        if s.len() > 255 && s.chars().nth(255).is_some() {
+        if exceeds_char_cap(&s) {
             return Err(AtomError::TooLong);
         }
         if s.len() <= INLINE_CAP {
@@ -197,6 +200,15 @@ const fn count_utf8_chars(bytes: &[u8]) -> usize {
         i += 1;
     }
     chars
+}
+
+/// Whether `s` exceeds OTP's atom cap of 255 characters (Unicode scalar
+/// values). The cheap byte-length check short-circuits the scalar walk
+/// for the common case; a multi-byte string can stay under the cap even
+/// when its byte length passes 255.
+#[inline]
+fn exceeds_char_cap(s: &str) -> bool {
+    s.len() > 255 && s.chars().nth(255).is_some()
 }
 
 impl Atom {
@@ -243,7 +255,7 @@ impl Atom {
     /// 255 Unicode codepoints (OTP's cap is on characters, not bytes).
     pub fn from_utf8(bytes: &[u8]) -> Result<Self, AtomError> {
         let s = core::str::from_utf8(bytes).map_err(|_| AtomError::InvalidUtf8)?;
-        if s.len() > 255 && s.chars().nth(255).is_some() {
+        if exceeds_char_cap(s) {
             return Err(AtomError::TooLong);
         }
         Ok(Self::from_validated_str(s))
@@ -345,7 +357,7 @@ impl FromStr for Atom {
     /// A `str` is always valid UTF-8, so `InvalidUtf8` is never returned
     /// from this constructor.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.len() > 255 && s.chars().nth(255).is_some() {
+        if exceeds_char_cap(s) {
             return Err(AtomError::TooLong);
         }
         Ok(Self::from_validated_str(s))
@@ -355,13 +367,14 @@ impl FromStr for Atom {
 impl fmt::Display for Atom {
     /// Display the atom as its bare string content.
     ///
-    /// Note: when serialising back to Erlang source, atoms whose names
-    /// contain characters outside `[a-z][a-zA-Z0-9_@]*` require
-    /// single-quote wrapping (e.g. `'+'`, `'hello world'`). That
-    /// quoting is an emission concern belonging to a pretty-printer or
-    /// erly-etf, not to this foundation type. `Display` here gives the
-    /// raw codepoints so callers can decide their own serialisation
-    /// policy.
+    /// Note: deciding whether a name can be emitted as a bare atom in
+    /// Erlang source, and quoting or escaping it when it cannot, is an
+    /// emission concern belonging to a pretty-printer or
+    /// erly-etf, not to this foundation type. The quoting predicate is
+    /// [`crate::is_bare_atom_name`]; the source-form writers are
+    /// [`crate::write_atom_name`] / [`crate::push_atom_name`].
+    /// `Display` here gives the raw codepoints so callers can decide
+    /// their own serialisation policy.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -370,6 +383,8 @@ impl fmt::Display for Atom {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use std::string::ToString;
 
     use super::*;
 
@@ -410,6 +425,13 @@ mod tests {
         let shared_23 = Atom::try_from("abcdefghijklmnopqrstuvw".to_string()).unwrap();
         let static_23 = Atom::from_static("abcdefghijklmnopqrstuvw");
         assert_eq!(shared_23, static_23);
+        // Content hashing must agree across the shared/static boundary too.
+        let hash = |atom: &Atom| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            core::hash::Hash::hash(atom, &mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&shared_23), hash(&static_23));
         assert!(inline_22 < shared_23);
 
         // 255 two-byte UTF-8 chars = 510 bytes, valid under OTP's 255-char cap.

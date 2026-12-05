@@ -7,8 +7,9 @@ use proptest::prelude::*;
 // and as_bytes() returns the original UTF-8 bytes.
 proptest! {
     #[test]
-    fn utf8_roundtrip(s in ".{0,255}") {
-        // The regex ".{0,255}" generates strings up to 255 Unicode chars.
+    fn utf8_roundtrip(s in "(?s).{0,255}") {
+        // The `(?s)` flag makes `.` match every char, line feeds
+        // included, so the generator covers the full 255-char domain.
         let original = s.as_bytes().to_vec();
         let atom = Atom::from_utf8(&original)
             .expect("valid UTF-8 within cap must succeed");
@@ -102,7 +103,7 @@ fn length_cap_multibyte_from_utf8_and_str() {
 // from_str round-trip for arbitrary valid strings up to 255 chars.
 proptest! {
     #[test]
-    fn from_str_roundtrip(s in ".{0,255}") {
+    fn from_str_roundtrip(s in "(?s).{0,255}") {
         let atom: Atom = s.parse().expect("valid string within cap must parse");
         prop_assert_eq!(atom.as_str(), s.as_str());
     }
@@ -128,7 +129,8 @@ fn clone_is_content_equal() {
 fn equality_is_content_based() {
     let a = Atom::from_utf8(b"foo").unwrap();
     let b = Atom::from_utf8(b"foo").unwrap();
-    // Different Arc allocations, same content.
+    // Independently constructed values; "foo" is short enough to store
+    // inline, and equality ignores the backing representation.
     assert_eq!(a, b);
     assert_eq!(a.as_str(), b.as_str());
 }
