@@ -11,7 +11,7 @@ pub enum CrashDumpError {
         offset: usize,
     },
 
-    /// The first non-empty line is not the canonical
+    /// The first line of the input is not the canonical
     /// `=erl_crash_dump:N.N` header tag.
     MissingHeader,
 
@@ -33,9 +33,11 @@ pub enum CrashDumpError {
         field: &'static str,
     },
 
-    /// A typed projection's value has the wrong shape (e.g. the
-    /// memory total is not parseable as u64, the atom count is not a
-    /// number).
+    /// A typed projection's value has a shape that means "this is not
+    /// a crash dump" (e.g. the header `Atoms:` count is not a number or
+    /// exceeds the safety cap, the dump version tag is not numeric).
+    /// Per-line malformed values inside a section body are soft
+    /// degradations instead; see [`crate::ParseWarning`].
     SectionShape {
         /// Section tag that contained the unexpected value.
         tag: &'static str,
@@ -48,8 +50,8 @@ pub enum CrashDumpError {
     /// The dump was truncated (no `=end` marker) and the truncation
     /// prevented a required header field from being extracted.
     TruncatedAtRequiredField {
-        /// Name of the required field that was not reached.
-        tag: &'static str,
+        /// Name of the required header field that was not reached.
+        field: &'static str,
     },
 }
 
@@ -80,10 +82,10 @@ impl fmt::Display for CrashDumpError {
                     "crash dump section `{tag}` has unexpected shape at line {line}: {detail}"
                 )
             }
-            Self::TruncatedAtRequiredField { tag } => {
+            Self::TruncatedAtRequiredField { field } => {
                 write!(
                     f,
-                    "crash dump is truncated before required field `{tag}` was emitted"
+                    "crash dump is truncated before required field `{field}` was emitted"
                 )
             }
         }

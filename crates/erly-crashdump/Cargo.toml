@@ -24,8 +24,9 @@ serde = ["dep:serde", "erly-symbols/serde"]
 
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0-dev" }
-# base64 is used by the term decoder/encoder for heap binaries (`Yh<size>:<b64>`)
-# and the distributed-external term encoding (`E<size>:<b64>`).
+# base64 is used by the term decoder for heap binaries (`Yh<size>:<b64>`)
+# and the external / distributed-external term encodings (`E<size>:<b64>`),
+# and by `encode_binary_body` for `=binary` section bodies.
 base64 = { workspace = true, optional = true }
 ciborium = { workspace = true, optional = true }
 # Optional, gated by the `serde` / `cbor` features per ADR 0014.

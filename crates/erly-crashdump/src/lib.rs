@@ -11,7 +11,7 @@
 //!
 //! ```
 //! let bytes = b"=erl_crash_dump:0.5\n\
-//!     Mon Jan  1 00:00:00 2025\n\
+//!     Wed Jan  1 00:00:00 2025\n\
 //!     Slogan: test\n\
 //!     System version: Erlang/OTP 28\n\
 //!     Atoms: 1\n\
@@ -170,7 +170,7 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// # Errors
 ///
 /// - [`CrashDumpError::InvalidUtf8`]: bytes are not valid UTF-8.
-/// - [`CrashDumpError::MissingHeader`]: first non-empty line is not `=erl_crash_dump:N.N`.
+/// - [`CrashDumpError::MissingHeader`]: first line is not `=erl_crash_dump:N.N`.
 /// - [`CrashDumpError::UnsupportedVersion`]: dump version is newer than 0.5.
 /// - [`CrashDumpError::MissingHeaderField`]: a required header field is absent.
 /// - [`CrashDumpError::TruncatedAtRequiredField`]: dump is truncated before a required field.

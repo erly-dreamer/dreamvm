@@ -266,7 +266,7 @@ mod tests {
 
     fn port_dump_with_links() -> Vec<u8> {
         b"=erl_crash_dump:0.5\n\
-          Mon Jan  1 00:00:00 2025\n\
+          Wed Jan  1 00:00:00 2025\n\
           Slogan: test\n\
           System version: Erlang/OTP 28\n\
           Atoms: 2\n\
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn port_no_links_empty() {
         let dump = b"=erl_crash_dump:0.5\n\
-                     Mon Jan  1 00:00:00 2025\n\
+                     Wed Jan  1 00:00:00 2025\n\
                      Slogan: test\n\
                      System version: Erlang/OTP 28\n\
                      Atoms: 2\n\
@@ -331,7 +331,7 @@ mod tests {
         // omitted `Output:` line is silent absence. The valid `Slot:`
         // value still parses.
         let dump = b"=erl_crash_dump:0.5\n\
-                     Mon Jan  1 00:00:00 2025\n\
+                     Wed Jan  1 00:00:00 2025\n\
                      Slogan: test\n\
                      System version: Erlang/OTP 28\n\
                      Atoms: 2\n\

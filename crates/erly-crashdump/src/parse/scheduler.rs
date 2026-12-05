@@ -13,10 +13,10 @@ use crate::types::{
 
 /// Parse all `=scheduler:N` sections in source order.
 ///
-/// Sections that lack a numeric id, or whose body is malformed, are
-/// skipped. A run-queue length line that is missing, or whose value
-/// does not parse, leaves the field absent; a malformed value records
-/// a [`ParseWarning`].
+/// Sections that lack a numeric id are skipped. A malformed body never
+/// drops the scheduler: a run-queue length line that is missing, or
+/// whose value does not parse, leaves that field absent; a malformed
+/// value records a [`ParseWarning`].
 pub fn parse_schedulers(
     sections: &[SectionRef<'_>],
     source: &[u8],

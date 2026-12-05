@@ -16,17 +16,19 @@
 //! sections the encoder reads and fills the parse-only fields with empty
 //! defaults, yielding a [`CrashDump`] the encoder consumes unchanged.
 //!
-//! Only the sections [`crate::encode`] emits are settable. The
-//! lazy term-decoded sections (`proc_heaps`, `binaries`, allocators,
-//! timers, ...) stay empty because the encoder does not read them and a
-//! producer-built dump has no source bytes to lazily decode from.
+//! Only the sections [`crate::encode`] emits are settable. Everything
+//! else stays empty because the encoder does not read it: the lazy
+//! term-decoded sections (`proc_heaps`, `binaries`, ...) have no
+//! source bytes to decode from, and the eagerly parsed sections the
+//! builder has no setters for (`allocators`, `timers`, `stacks`,
+//! `funs`, dirty schedulers) simply default to empty.
 //!
 //! ```
 //! use erly_crashdump::{CrashDump, CrashDumpHeader};
 //!
 //! let header = CrashDumpHeader {
 //!     dump_version: "0.5".to_string(),
-//!     created: "Tue Jun 10 12:34:56 2026".to_string(),
+//!     created: "Wed Jun 10 12:34:56 2026".to_string(),
 //!     slogan: "init terminating".to_string(),
 //!     system_version: "Erlang/OTP 29".to_string(),
 //!     atom_count: Some(0),

@@ -36,7 +36,7 @@ pub fn parse_header(
         .map(|l| l.trim_end().to_string())
         .filter(|l| !l.is_empty())
         .ok_or(if truncated {
-            CrashDumpError::TruncatedAtRequiredField { tag: "created" }
+            CrashDumpError::TruncatedAtRequiredField { field: "created" }
         } else {
             CrashDumpError::MissingHeaderField { field: "created" }
         })?;
@@ -74,7 +74,7 @@ pub fn parse_header(
     // absent line is missing.
     if slogan_parts.is_empty() {
         return Err(if truncated {
-            CrashDumpError::TruncatedAtRequiredField { tag: "slogan" }
+            CrashDumpError::TruncatedAtRequiredField { field: "slogan" }
         } else {
             CrashDumpError::MissingHeaderField { field: "slogan" }
         });
@@ -83,7 +83,7 @@ pub fn parse_header(
 
     let system_version = system_version.ok_or(if truncated {
         CrashDumpError::TruncatedAtRequiredField {
-            tag: "system_version",
+            field: "system_version",
         }
     } else {
         CrashDumpError::MissingHeaderField {
@@ -105,7 +105,7 @@ pub fn parse_header(
 
     let triggering_thread = triggering_thread.ok_or(if truncated {
         CrashDumpError::TruncatedAtRequiredField {
-            tag: "triggering_thread",
+            field: "triggering_thread",
         }
     } else {
         CrashDumpError::MissingHeaderField {
@@ -167,7 +167,7 @@ mod tests {
             body_offset: 0,
             body_len: 0,
         };
-        let body = "Mon Dec  1 20:00:00 2026\n\
+        let body = "Tue Dec  1 20:00:00 2026\n\
                     Slogan: first line\n\
                     Slogan: continuation with prefix\n\
                     System version: Erlang/OTP 29\n\

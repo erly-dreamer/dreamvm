@@ -210,7 +210,7 @@ mod tests {
         // quoted registered atom (`=timer:'my timer'`, the shape OTP's
         // crashdump writer emits for a name that needs quoting).
         let dump = b"=erl_crash_dump:0.5\n\
-                     Mon Jan  1 00:00:00 2025\n\
+                     Wed Jan  1 00:00:00 2025\n\
                      Slogan: test\n\
                      System version: Erlang/OTP 28\n\
                      Atoms: 1\n\

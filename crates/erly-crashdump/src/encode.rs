@@ -7,11 +7,14 @@
 //!
 //! ## Quick start
 //!
-//! Read a dump and export its summary as OTP text:
+//! Read a dump and re-export its summary sections as OTP text. The
+//! encoder emits the summary projection only, so the re-encoded dump
+//! carries the same header, memory, process, port, ETS, scheduler,
+//! distribution, loaded-module, and atom fields:
 //!
 //! ```
 //! let bytes = b"=erl_crash_dump:0.5\n\
-//!     Mon Jan  1 00:00:00 2025\n\
+//!     Wed Jan  1 00:00:00 2025\n\
 //!     Slogan: test\n\
 //!     System version: Erlang/OTP 28\n\
 //!     Atoms: 1\n\
@@ -101,14 +104,16 @@ pub use crate::CrashDump;
 /// `=end` so the round-trip preserves the truncation bit
 /// ([`CrashDump::is_truncated`]).
 ///
-/// Sections are emitted in OTP's canonical order: header, memory,
-/// per-process (`=proc:<Pid>`), per-port (`=port:<Id>`),
-/// per-ETS-table (`=ets:<Pid>`, or a tag-only `=ets` for a synthetic
-/// model whose owner is absent), per-scheduler (`=scheduler:<N>`),
-/// distribution (`=node` / `=visible_node` / `=hidden_node` /
-/// `=not_connected` / `=no_distribution`), loaded modules
-/// (`=loaded_modules` + `=mod:<Name>`), and atoms (`=atoms`), then
-/// `=end`.
+/// Sections are emitted in this encoder's stable summary order:
+/// header, memory, per-process (`=proc:<Pid>`), per-port
+/// (`=port:<Id>`), per-ETS-table (`=ets:<Pid>`, or a tag-only `=ets`
+/// for a synthetic model whose owner is absent), per-scheduler
+/// (`=scheduler:<N>`), distribution (`=node` / `=visible_node` /
+/// `=hidden_node` / `=not_connected` / `=no_distribution`), loaded
+/// modules (`=loaded_modules` + `=mod:<Name>`), and atoms (`=atoms`),
+/// then `=end`. OTP's own emitter orders some of these differently
+/// (e.g. scheduler sections before the process table); the reader
+/// accepts either order because sections are indexed by tag.
 pub fn encode(dump: &CrashDump<'_>) -> String {
     let mut out = String::with_capacity(4096);
     // Appending to a `String` cannot fail.
@@ -180,7 +185,9 @@ fn encode_sections(
     flush(&mut buf)?;
 
     // The `=atoms` section (erl_crash_dump.c:690): one atom per line in
-    // atom-table-index order, matching the reader's `AtomTable`.
+    // the order the producer supplied (`dump.atoms.atoms`; the builder
+    // documents its vector as emission order). The reader indexes rows
+    // by position into its `AtomTable`, so the order round-trips.
     // `atom.c::dump_atoms` renders each entry through `%T`, whose
     // `erl_printf_term.c::print_atom_name` selects the bare form or writes
     // surrounding single quotes and the crashdump escape grammar. It is
@@ -500,8 +507,11 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>, channels: &HashMap<&str, 
 /// `owner: None` would otherwise come back from the reader as a
 /// fabricated pid.
 ///
-/// The reader stores ETS memory as `Words * 8`; we emit `Words:` by
-/// dividing back so the round-trip recovers `memory_bytes`.
+/// The reader stores ETS memory as `Words: <n>` multiplied by the
+/// 8-byte BEAM word (with saturation); we emit
+/// `memory_bytes.div_ceil(8)`, so the round-trip recovers
+/// `memory_bytes` exactly only for word-aligned values. Unaligned
+/// values come back rounded up to the next word.
 fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
     out.push_str("=ets");
     if let Some(owner) = &table.owner {
