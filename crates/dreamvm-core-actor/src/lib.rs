@@ -5566,6 +5566,33 @@ mod tests {
     }
 
     #[test]
+    fn debug_disable_without_cold_state_builds_none() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let code = Arc::new(CodeModule::new(1, &[], [], &[], 0));
+        let mut actor = Actor::new_beam(pid, code, 16, 0);
+        let mut wheel = LocalTimerWheel::new(0);
+        assert!(actor.exec.cold_suspended.is_none());
+        for disable in [
+            DebugControlOp::DisarmShadow,
+            DebugControlOp::ArmBreak { on: false },
+            DebugControlOp::ArmStateLineage { on: false },
+            DebugControlOp::ArmCausal { token: None },
+        ] {
+            fold_signal_into_actor(
+                &mut actor,
+                SignalEnvelope::DebugControl(disable),
+                &dir,
+                &mut wheel,
+            );
+            assert!(
+                actor.exec.cold_suspended.is_none(),
+                "{disable:?} built cold state"
+            );
+        }
+    }
+
+    #[test]
     fn repeated_suspend_signal_holds_only_one_reservation() {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);
         let (_, suspender, _) = dir.reserve_pid_on(0);

@@ -281,7 +281,8 @@ impl SlabCustody {
         })
     }
 
-    /// Adds a carrier for `cold` unless the list already holds one for its handle.
+    /// Adds a carrier for `cold` unless the list already holds one for its handle
+    /// (a linear scan of the carriers).
     pub fn push_unique(&mut self, cold: &ColdRef) {
         let list = &mut self.custody_mut().cold;
         if !list.iter().any(|c| c.same_custody(cold)) {
@@ -348,7 +349,9 @@ impl FromIterator<ColdRef> for SlabCustody {
     }
 }
 
-/// Heap-independent term packet accounted under `OriginAlloc<Processes>`.
+/// Heap-independent term packet. Its words, binary list, and cold carriers are
+/// allocated under `OriginAlloc<Processes>`; the optional [`SlabCustody`] box
+/// itself uses the ambient allocator.
 ///
 /// Raw construction requires valid detached object layouts and in-bounds binary
 /// indices. Retained literal pointers must resolve in the custody snapshot,
@@ -394,7 +397,8 @@ impl core::fmt::Debug for ProcessSlab {
 /// - `Immediate`: `0` heap bytes (`Small`, `Atom`, `Pid`, `Port`, `Nil`, `{}`).
 /// - `InlineWords`: `<= 4` words (`<= 32 B`, e.g. `{Pid, Reply}`, `{:ok, Val}`, `[H | T]`,
 ///   `Float`, `LocalRef`) carried inline in the MPSC envelope with **`0` allocator calls**.
-/// - `Slab`: arbitrary compound DAG stamped with `SPACE_DETACHED` (`0b11`) in `OriginAlloc<Processes>`.
+/// - `Slab`: an arbitrary compound term stamped with `SPACE_DETACHED` (`0b11`); see
+///   [`ProcessSlab`] for its allocation origins.
 ///
 /// Raw immediate values must have no heap references. Inline packets must contain
 /// a valid detached term within the first `len` words. See [`ProcessSlab`] for slab
@@ -1019,10 +1023,12 @@ impl<T: Copy, const N: usize> SmallWorklist<T, N> {
     }
 }
 
-/// Iteratively copies `word` into `out` with zero `staged` `Vec`s, zero `heads`
-/// `Vec`s, and zero native call-stack recursion. Expands non-literal sharing
-/// (`copy_struct_litopt`) and shares literals when `out.share_literals` is set.
-/// Stops at the first malformed word or before the copy passes `out.max_words`.
+/// Iteratively copies `word` into `out` without native call-stack recursion.
+/// Expands non-literal sharing (`copy_struct_litopt`): every edge to a shared
+/// subterm is copied and followed again, so the work tracks the expanded tree,
+/// not the source DAG. The worklist spills to a `Vec` past 16 pending edges.
+/// Shares literals when `out.share_literals` is set. Stops at the first
+/// malformed word or before the copy passes `out.max_words`.
 fn copy_owner_to_slab(src: &mut RegionOwner, root_word: RawWord, out: &mut SlabBuilder) -> RawWord {
     let mut work: SmallWorklist<(usize, RawWord), 16> =
         SmallWorklist::new((0usize, RawWord::nil()));
@@ -1300,9 +1306,11 @@ impl LiteralRescue<'_> {
 }
 
 /// Materializes `slab` onto `dst.young` via a single linear `copy_from_slice`
-/// followed by in-place structured pointer rebasing (`0` `HashMap`s, `0`
-/// `staged` `Vec`s, `0` `spine` `Vec`s, and `0` heap allocations for slabs
-/// `<= 256` words).
+/// followed by in-place structured pointer rebasing. For slabs of at most 256
+/// words the visited set is inline, and the worklist stays inline until it
+/// holds more than 32 pending words. Growing `dst.young`, registering the
+/// slab's ref-counted binaries in `dst`'s binary table, and rescuing literals
+/// out of a released area (`cx.rescue`, which uses maps) allocate separately.
 fn materialize_slab_into(
     dst: &mut RegionOwner,
     slab: &ProcessSlab,
@@ -1410,6 +1418,11 @@ fn materialize_slab_into(
 // ============================================================================
 
 /// Asynchronous per-actor debug gate mutation (`dreamvm_debug` / DAP).
+///
+/// Enabling builds the actor's cold debug state; disabling clears its gate and
+/// any state already there without building it. Arming the shadow stack again
+/// starts a fresh ring (its history resets), while arming state lineage again
+/// keeps the existing ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugControlOp {
     ArmShadow {
@@ -1608,9 +1621,13 @@ pub enum SignalEnvelope {
     },
     /// `process_info/1,2` from another process (`erts_proc_sig_send_process_info_request`):
     /// the target answers between its turns, in order after the requester's earlier
-    /// signals. `items` is the second argument (unused for arity 1). Another `arity`
-    /// names a query the target answers from its own state the same way:
-    /// `trace_info/2`, or an `erl_debugger` inspection of a suspended process.
+    /// signals. `items` is the second argument (unused for arity 1).
+    ///
+    /// `arity` selects the query family: `1` and `2` are `process_info`; every other
+    /// value is an internal selector the scheduler defines and dispatches (such as
+    /// `trace_info/2` or an `erl_debugger` inspection of a suspended process), each
+    /// with its own `items` payload and reply shape. The reply is one
+    /// [`Self::ProcessInfoReply`] whatever the family.
     ProcessInfoRequest {
         requester: RawWord,
         items: DetachedTerm,
@@ -2077,8 +2094,13 @@ impl PidSlot {
         self.wait_since_ns.store(now_ns, Ordering::Relaxed);
     }
 
-    /// Reads a point-in-time 4-bucket wait profile for this process, adding any
-    /// in-flight duration in the currently active bucket up to `now_ns`.
+    /// Samples this process's 4-bucket wait profile, adding any in-flight duration
+    /// in the currently active bucket up to `now_ns`.
+    ///
+    /// The totals, the active bucket, and its start time are separate atomics the
+    /// owner publishes one at a time, so a reader on another thread can combine
+    /// values from either side of a transition. Only the owning scheduler gets an
+    /// exact snapshot; other readers get sampled statistics.
     #[must_use]
     pub fn wait_profile_snapshot(&self, now_ns: u64) -> crate::ActorWaitProfile {
         let mut prof = crate::ActorWaitProfile {
@@ -2182,6 +2204,11 @@ impl PidSlot {
         })
     }
 
+    /// Resets the slot for a new occupant and publishes it live last.
+    ///
+    /// The caller must hold the slot's exclusive reservation: the inbox is cleared
+    /// under its mutex but the other resets are separate stores that nothing else
+    /// may race.
     fn activate(
         &self,
         generation: u16,
@@ -2456,6 +2483,9 @@ impl PidSlot {
         true
     }
 
+    /// Moves every queued signal into `out` in arrival order. Lock-free when the
+    /// inbox is empty; otherwise it appends under the inbox mutex and drops the
+    /// inbox's backing, so the next enqueue allocates afresh.
     #[inline]
     pub fn drain_into(&self, out: &mut Vec<SignalEnvelope, OriginAlloc<Processes>>) {
         if !self.has_signals.load(Ordering::Acquire) {
@@ -2476,7 +2506,8 @@ impl PidSlot {
     /// Drains queued signals in-turn iff `!is_killed`, no isolate quota is active, and every
     /// queued signal is an ordinary [`SignalEnvelope::Message`] (preserving strict FIFO causal
     /// ordering with exits/monitors and returning `(from, payload)` pairs for `seq_trace` /
-    /// `causal` preservation).
+    /// `causal` preservation). The eligibility scan runs under the inbox mutex; the whole
+    /// batch is then taken and converted to pairs outside it, with no size budget.
     pub fn try_drain_messages_only(&self) -> Option<Vec<(RawWord, DetachedTerm)>> {
         if !self.has_signals.load(Ordering::Acquire)
             || self.is_killed()
@@ -2511,6 +2542,11 @@ impl PidSlot {
 
 /// Store-buffering-safe (`SeqCst`) scheduler wakeup parker: `notify()` is a single atomic
 /// swap (`0` locks, `0` syscalls) whenever the target scheduler is unparked.
+///
+/// One doorbell serves one waiting consumer (its scheduler thread): it keeps one parked
+/// flag and one pending notification, so notifications coalesce and `notify` wakes at
+/// most one waiter. [`Self::park_timeout`] returns on a notification, a timeout, or a
+/// spurious wakeup without saying which; the consumer rechecks its work in a loop.
 pub struct SchedulerDoorbell {
     notified: AtomicBool,
     parked: AtomicBool,
@@ -2542,6 +2578,8 @@ impl SchedulerDoorbell {
         }
     }
 
+    /// Parks until notified or `timeout` elapses, consuming a pending notification
+    /// at once. Only the doorbell's single consumer may call this.
     pub fn park_timeout(&self, timeout: Duration) {
         if self.notified.swap(false, Ordering::SeqCst) {
             return;
@@ -3050,8 +3088,12 @@ impl SchedulerShardDir {
         core::mem::swap(&mut *guard, out);
     }
 
-    /// This shard's process-table entries in bytes, as `(allocated, used)`:
-    /// every slot, and the slots a live process holds.
+    /// An estimate of this shard's process-table entries in bytes, as
+    /// `(allocated, used)`: a fixed per-entry size times every slot, and times
+    /// every slot not on the free list. Used therefore includes slots held by a
+    /// reservation in progress or a guest reservation, not only live processes.
+    /// The two counts are read under separate locks, and spare vector capacity
+    /// is not counted.
     fn process_table_bytes(&self) -> (usize, usize) {
         // An entry is the table's `Arc` pointer and its shared allocation:
         // the two reference counts and the slot.
@@ -3332,6 +3374,13 @@ pub type ReentrantReservationGuard = Box<dyn core::any::Any + Send>;
 /// Pluggable VM-wide runtime subsystem hooks (ports, socket monitors, distribution,
 /// OS-scheduler thread TLS bindings, and actor-exit resource cleanup) installed on
 /// [`PidSlotDirectory`] without introducing Tokio or upper-layer dependencies into `dreamvm-core-*`.
+///
+/// On process exit the scheduler calls the exit hooks in this order: ports are closed
+/// ([`Self::on_exit_close_ports`]) and tables settled ([`Self::on_exit_release_tables`]),
+/// owner resources are notified ([`Self::on_exit_owner_resources`]) before the heap is
+/// dropped, the process's links and monitors are signalled, the closed ports'
+/// notices are delivered ([`Self::deliver_port_notices`]), and then
+/// [`Self::on_actor_exit`] runs. Each method's own documentation states its constraint.
 #[allow(unused_variables, clippy::too_many_arguments)]
 pub trait CoreSubsystemHooks: Send + Sync {
     /// Invoked on each OS scheduler worker thread when subsystem hooks are installed or refreshed.
@@ -3366,7 +3415,7 @@ pub trait CoreSubsystemHooks: Send + Sync {
 
     /// Invoked during an owner process's exit sweep **strictly before** `drop(actor)`
     /// retires its heap `ColdCustodyTable`, so `#[resource(on_owner_down = ...)]`
-    /// hooks run deterministically before GC-driven `force_close` (`E2.1`).
+    /// hooks run deterministically before the resources' drop-driven `force_close`.
     fn on_exit_owner_resources(&self, dead_pid: RawWord, reason: &DetachedTerm) {}
 
     /// A process has exited with `reason`. `seq_token` is the `seq_trace` token it
@@ -3961,10 +4010,11 @@ pub trait CoreSubsystemHooks: Send + Sync {
         Err(atoms.intern("not_supported"))
     }
 
-    /// Hands the boot node no kernel `net_kernel` bound to `caller_pid`, the bare
-    /// `net_kernel` of a boot without `net_sup`, which then binds and registers it
-    /// as [`Self::dist_start`]'s `{listen, Node}` does. Returns the node's name
-    /// atom, or `None` when no boot node is waiting.
+    /// Hands the node name prepared at boot to `caller_pid`, the bare `net_kernel`
+    /// of a boot that runs no kernel `net_sup`. The caller then binds the listener
+    /// and registers the node, as it does after [`Self::dist_start`] answers
+    /// `{listen, Node}`. Returns the node's name atom, or `None` when no boot node
+    /// is waiting or a start is already in progress.
     fn dist_take_boot_node(&self, caller_pid: RawWord, atoms: &AtomTable) -> Option<u32> {
         self.dist_delegate()
             .and_then(|delegate| delegate.dist_take_boot_node(caller_pid, atoms))
@@ -4835,8 +4885,11 @@ impl PidSlotDirectory {
         }
     }
 
-    /// Re-arms the BIF timers paused for `pid` with their remaining time and
-    /// fresh references.
+    /// Re-arms the BIF timers paused for `pid` with their remaining time under
+    /// fresh table keys. A `start_timer` payload still carries the reference the
+    /// caller was given, but [`Self::read_bif_timer`] and [`Self::cancel_bif_timer`]
+    /// look timers up by table key, so they no longer find a resumed timer by its
+    /// original reference, as in OTP (`erts_resume_paused_bif_timers`).
     pub fn resume_bif_timers(&self, pid: RawWord) {
         self.with_live_bif_timers(pid, |timers| {
             let now = self.clock_now();
@@ -4888,7 +4941,9 @@ impl PidSlotDirectory {
     }
 
     /// Drops armed BIF timers (`erlang:send_after` / `start_timer`): those
-    /// addressed by pid to `pid_filter`, or every one.
+    /// addressed by pid to `pid_filter`, or every one. Timers parked by
+    /// [`Self::pause_bif_timers`] are not armed and are left in place; process
+    /// exit discards them separately.
     pub fn clear_bif_timers(&self, pid_filter: Option<RawWord>) -> usize {
         let dropped = if let Some(pid) = pid_filter {
             self.with_live_bif_timers(pid, |timers| {
@@ -5239,10 +5294,13 @@ impl PidSlotDirectory {
         }
     }
 
-    /// The process table's bytes as `(allocated, used)`. Like OTP's
+    /// An estimate of the process table's bytes as `(allocated, used)`,
+    /// summed from each shard's independently read counts. Like OTP's
     /// fixed-size process pool, a slot freed by an exited process stays
     /// allocated for reuse, so it counts toward `erlang:memory(processes)`
-    /// but not `processes_used`.
+    /// but not `processes_used`. A slot reserved for a guest (a process moved
+    /// in from another scheduler) counts as used on this shard while the
+    /// moved process's home entry also stays used.
     #[must_use]
     pub fn process_table_bytes(&self) -> (usize, usize) {
         self.shards
@@ -5911,8 +5969,14 @@ impl PidSlotDirectory {
         self.send_alias_reply_ext(from, alias_ref, payload, false)
     }
 
-    /// Whether the process owning `alias_ref` is alive, the lookup a send to an alias
-    /// makes before copying the message (`erts_proc_sig_send_altact_msg`).
+    /// Whether the process `alias_ref` was created by is alive, the lookup a send to
+    /// an alias makes before copying the message (`erts_proc_sig_send_altact_msg`).
+    ///
+    /// This answers whether a live routing candidate exists: the slot's current
+    /// occupant whose generation tag matches the alias's. The tag is narrower than
+    /// the generation, so a later occupant can match, and the candidate may no
+    /// longer hold the alias. The receiving process checks exact alias membership
+    /// on delivery and drops a message for an alias it does not hold.
     #[must_use]
     pub fn alias_owner_alive(&self, alias_ref: u64) -> bool {
         unpack_alias_ref_id(alias_ref)
@@ -5923,7 +5987,9 @@ impl PidSlotDirectory {
             })
     }
 
-    /// Resolves the live owner `RawWord` PID of `alias_ref`, if still alive.
+    /// The PID of the live routing candidate for `alias_ref`, as
+    /// [`Self::alias_owner_alive`] finds it. It need not be the alias's creator
+    /// or still hold the alias; exact membership is checked at delivery.
     #[must_use]
     pub fn alias_owner_pid(&self, alias_ref: u64) -> Option<RawWord> {
         let (sched, slot_idx, _) = unpack_alias_ref_id(alias_ref)?;
@@ -6368,8 +6434,12 @@ pub fn enqueue_down_ref_tuple(
     enqueue_down_object_tuple(observer, mon_ref_id, dead_pid, reason_word, wheel)
 }
 
-/// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
-/// any match (`demonitor(Ref, [flush])`). Returns `true` if a `'DOWN'` message was flushed.
+/// Removes the first unread mailbox entry that is a five-tuple whose second element is
+/// the local reference `mon_ref_id` (`demonitor(Ref, [flush])`). Any first element
+/// matches, so a custom-tag monitor's message is flushed too, as
+/// `erts_internal:flush_monitor_messages/3` matches. Only messages already in the
+/// mailbox are searched; signals not yet folded are the caller's concern. Returns
+/// `true` if a message was removed.
 pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bool {
     if !actor.exec.mailbox.has_unread(actor.hot.msg_head) {
         return false;
@@ -7447,12 +7517,15 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke: false }
         }
         // The trace event was sent as the signal arrived.
+        // The recipient's BEAM scheduler emits the trace event from the
+        // recipient's trace state before folding; nothing is left to do here.
         SignalEnvelope::ProcTrace { .. } => SignalFoldResult::KeepRunning { woke: false },
         SignalEnvelope::Suspend(step) => fold_suspend_signal(actor, step, dir, wheel),
         SignalEnvelope::ProcessInfoRequest { requester, .. } => {
-            // A scheduler running BEAM code answers before folding. A home without
-            // BEAM process state replies `[]`: the requester reads its published
-            // telemetry instead.
+            // The generic fallback. The BEAM scheduler answers the request forms it
+            // knows before folding, including some addressed to native homes (see
+            // `ProcessInfoRequest`); whatever reaches here gets `[]`, and the
+            // requester reads the target's published telemetry instead.
             let _ = dir.send_signal(
                 requester,
                 SignalEnvelope::ProcessInfoReply {
@@ -7512,10 +7585,17 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::DebugControl(op) => {
-            let cold = actor
-                .exec
-                .cold_suspended
-                .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            let cold_slot = &mut actor.exec.cold_suspended;
+            let gates = &mut actor.hot.gates;
+            // Clearing `bit` also lifts JIT exclusion unless another
+            // interpreter-only gate or `save_calls` still needs it.
+            let save_calls = cold_slot.as_ref().map_or(0, |cold| cold.save_calls);
+            let clear_gate = |gates: &mut u32, bit: u32| {
+                *gates &= !bit;
+                if (*gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0 && save_calls == 0 {
+                    *gates &= !crate::gate_bits::JIT_EXCLUDE;
+                }
+            };
             match op {
                 DebugControlOp::ArmShadow {
                     head_cap,
@@ -7523,8 +7603,8 @@ pub fn fold_signal_into_actor(
                     backtrace_depth,
                     include_in_beam_stacktrace,
                 } => {
-                    actor.hot.gates |=
-                        crate::gate_bits::SHADOW_STACK | crate::gate_bits::JIT_EXCLUDE;
+                    *gates |= crate::gate_bits::SHADOW_STACK | crate::gate_bits::JIT_EXCLUDE;
+                    let cold = cold_slot.get_or_insert_with(crate::ColdSuspendedState::new_empty);
                     cold.shadow_ring =
                         Some(Box::new(crate::ShadowRing::with_capacities_and_beam_trace(
                             head_cap,
@@ -7534,58 +7614,49 @@ pub fn fold_signal_into_actor(
                     cold.shadow_backtrace_depth = backtrace_depth;
                 }
                 DebugControlOp::DisarmShadow => {
-                    actor.hot.gates &= !crate::gate_bits::SHADOW_STACK;
-                    if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0
-                        && cold.save_calls == 0
-                    {
-                        actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
+                    clear_gate(gates, crate::gate_bits::SHADOW_STACK);
+                    if let Some(cold) = cold_slot {
+                        cold.shadow_ring = None;
+                        cold.shadow_backtrace_depth = None;
                     }
-                    cold.shadow_ring = None;
-                    cold.shadow_backtrace_depth = None;
                 }
-                DebugControlOp::ArmBreak { on } => {
-                    if on {
-                        actor.hot.gates |=
-                            crate::gate_bits::DEBUG_BREAK | crate::gate_bits::JIT_EXCLUDE;
-                    } else {
-                        actor.hot.gates &= !crate::gate_bits::DEBUG_BREAK;
-                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0
-                            && cold.save_calls == 0
-                        {
-                            actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
-                        }
+                DebugControlOp::ArmBreak { on: true } => {
+                    *gates |= crate::gate_bits::DEBUG_BREAK | crate::gate_bits::JIT_EXCLUDE;
+                    cold_slot.get_or_insert_with(crate::ColdSuspendedState::new_empty);
+                }
+                DebugControlOp::ArmBreak { on: false } => {
+                    clear_gate(gates, crate::gate_bits::DEBUG_BREAK);
+                    if let Some(cold) = cold_slot {
                         cold.cow_step_skip = None;
                     }
                 }
-                DebugControlOp::ArmStateLineage { on } => {
-                    if on {
-                        actor.hot.gates |=
-                            crate::gate_bits::STATE_LINEAGE | crate::gate_bits::JIT_EXCLUDE;
-                        if cold.state_lineage.is_none() {
-                            cold.state_lineage = Some(Box::new(crate::StateLineageRing::new()));
-                        }
-                    } else {
-                        actor.hot.gates &= !crate::gate_bits::STATE_LINEAGE;
-                        if (actor.hot.gates & crate::gate_bits::INTERP_REQUIRED_MASK) == 0
-                            && cold.save_calls == 0
-                        {
-                            actor.hot.gates &= !crate::gate_bits::JIT_EXCLUDE;
-                        }
+                DebugControlOp::ArmStateLineage { on: true } => {
+                    *gates |= crate::gate_bits::STATE_LINEAGE | crate::gate_bits::JIT_EXCLUDE;
+                    let cold = cold_slot.get_or_insert_with(crate::ColdSuspendedState::new_empty);
+                    if cold.state_lineage.is_none() {
+                        cold.state_lineage = Some(Box::new(crate::StateLineageRing::new()));
+                    }
+                }
+                DebugControlOp::ArmStateLineage { on: false } => {
+                    clear_gate(gates, crate::gate_bits::STATE_LINEAGE);
+                    if let Some(cold) = cold_slot {
                         cold.state_lineage = None;
                     }
                 }
-                DebugControlOp::ArmCausal { token } => match token {
-                    Some(tok) => {
-                        actor.hot.gates |= crate::gate_bits::SEQ_CAUSAL;
-                        cold.causal_token = Some(Box::new(tok));
-                    }
-                    None => {
+                DebugControlOp::ArmCausal { token: Some(tok) } => {
+                    *gates |= crate::gate_bits::SEQ_CAUSAL;
+                    let cold = cold_slot.get_or_insert_with(crate::ColdSuspendedState::new_empty);
+                    cold.causal_token = Some(Box::new(tok));
+                }
+                DebugControlOp::ArmCausal { token: None } => {
+                    let seq_token = cold_slot.as_mut().and_then(|cold| {
                         cold.causal_token = None;
-                        if cold.seq_token.is_none() {
-                            actor.hot.gates &= !crate::gate_bits::SEQ_CAUSAL;
-                        }
+                        cold.seq_token.as_ref()
+                    });
+                    if seq_token.is_none() {
+                        *gates &= !crate::gate_bits::SEQ_CAUSAL;
                     }
-                },
+                }
             }
             SignalFoldResult::KeepRunning { woke: false }
         }
@@ -7606,7 +7677,9 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::PollHome => {
-            // The resume of a sender parked on a busy port arrives as `PollHome`.
+            // The resume of a sender parked on a busy port arrives as `PollHome`:
+            // clearing the busy-port park here is this fold's job. The native-only
+            // worker handles `PollHome` itself before folding.
             if let Some(cold) = actor.exec.cold_suspended.as_mut() {
                 cold.parked_on_busy_port = false;
             }
@@ -7671,7 +7744,12 @@ pub fn fold_signal_into_actor(
 }
 
 /// Runs the collection another process requested on `actor`, between its turns,
-/// answers `requester` with `reply`, and returns the words it reclaimed.
+/// and returns the words it reclaimed (young plus old heap tops before minus after).
+///
+/// Separately, it charges `actor` an estimated GC cost in reductions from the live
+/// words the collection left: all of young and old after a major collection, or the
+/// surviving young plus the words newly promoted to old after a minor one. It then
+/// attempts to enqueue `reply` to `requester`; a dead requester's reply is dropped.
 pub fn collect_for_request(
     actor: &mut Actor,
     major: bool,
@@ -7885,9 +7963,14 @@ pub fn release_suspend_on_exit(actor: &mut Actor, dir: &PidSlotDirectory) {
     }
 }
 
-/// Gives `actor` the `seq_trace` token `token` with its clock and last count, as a
-/// spawn hands a token to its child. A token from before the last `reset_trace`
-/// is void.
+/// Gives `actor` the `seq_trace` token `token`, as a spawn hands a token to its child.
+///
+/// `clock` and `lastcnt` set the actor's own trace counters (the process's
+/// `serial` and `lastcnt` in OTP's terms); the token keeps its carried `serial` and
+/// `lastcnt` unchanged. The token's `reset_epoch` counts `reset_trace` calls on the
+/// directory that stamped it: a token older than this directory's current epoch
+/// is void and leaves `actor` untouched; otherwise the actor records the current
+/// epoch with the token.
 pub fn install_seq_token(
     actor: &mut Actor,
     dir: &PidSlotDirectory,
@@ -8605,7 +8688,7 @@ mod message_copy_tests {
     }
 
     #[test]
-    fn long_list_slab_copies_and_materializes_without_hashmap() {
+    fn long_list_copies_to_a_slab_and_materializes_in_order() {
         let mut sender = RegionOwner::with_capacity(8192, 0);
         let mut list = RawWord::nil();
         for i in (0..2000i64).rev() {
@@ -8615,6 +8698,7 @@ mod message_copy_tests {
             list = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
         }
         let det = DetachedTerm::from_owner_sharing_literals(&mut sender, list);
+        assert!(matches!(det, DetachedTerm::Slab(_)));
         assert_eq!(det.heap_words(), 4000);
         let mut receiver = RegionOwner::with_capacity(16, 0);
         let mut cur = det.materialize_message(&mut receiver);
@@ -8636,7 +8720,7 @@ mod message_copy_tests {
         sender.young[tup_idx + 2] = RawWord::small(22);
         let boxed_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, tup_idx);
 
-        // 5-word closure (`hdr`, `target`, `boxed_tup`, `77`, `88`) spills to `ProcessSlab`.
+        // 5-word closure (`hdr`, `target`, `boxed_tup`, `77`, `88`): too large to inline.
         let closure_flags = dreamvm_core_word::CLOSURE_FLAG_HAS_MOD_ID;
         let closure_packed = (1u64 << 32) | 7u64;
         let c_idx = sender.alloc_young(5);
@@ -8657,6 +8741,8 @@ mod message_copy_tests {
         let det_slab = DetachedTerm::from_owner(&mut sender, slab_closure);
         let det_slab_shared = DetachedTerm::from_owner_sharing_literals(&mut sender, slab_closure);
         let det_inline = DetachedTerm::from_owner(&mut sender, inline_closure);
+        assert!(matches!(det_slab, DetachedTerm::Slab(_)));
+        assert!(matches!(det_slab_shared, DetachedTerm::Slab(_)));
         assert!(matches!(
             det_inline,
             DetachedTerm::InlineWords { len: 3, .. }
@@ -8717,7 +8803,7 @@ mod message_copy_tests {
     }
 
     #[test]
-    fn pid_slot_parent_and_message_queue_data_reset_across_reuse() {
+    fn pid_slot_activation_resets_parent_and_off_heap_queue_flag() {
         let slot = PidSlot::new_empty();
         assert_eq!(slot.parent_pid(), None);
         assert!(!slot.is_off_heap_message_queue());
