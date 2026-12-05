@@ -9,8 +9,11 @@
 //! it with `closed`; a length whose total overflows the driver's `int` fails
 //! at once with `emsgsize` (`packet_get_length`'s wrap-around protection).
 //!
-//! The DREAM leg also reports its peak resident memory: a declared length
-//! must commit no memory until its bytes arrive.
+//! The DREAM leg also reports the VM's peak resident memory as a
+//! process-wide threshold: committing a declared length in full would push
+//! that peak far past the fixture's fixed ceiling (the VM and the probe's
+//! binaries stay well under 1 GB). The threshold attributes no individual
+//! allocation to any phase.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -26,6 +29,10 @@ const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 
 main(_) ->
+    %% Phase-local waits (10 s recv + 5 s sender wait per transfer phase,
+    %% ~7 s across the two header phases, and 1 s per connect/accept) sum
+    %% to under 45 s, inside the harness's 60 s whole-script bound, so
+    %% every phase's diagnostic can fire before the enclosing kill.
     framed(),
     raw_length(),
     huge_header(),
@@ -34,23 +41,32 @@ main(_) ->
     halt(0).
 
 pair(ServerOpts) ->
-    {ok, L} = gen_tcp:listen(0, [{reuseaddr,true}|ServerOpts]),
+    %% Bind the listener to loopback explicitly so the fixture's reachability
+    %% never depends on the host's default-interface selection.
+    {ok, L} = gen_tcp:listen(0, [{reuseaddr,true},{ip,{127,0,0,1}}|ServerOpts]),
     {ok, Port} = inet:port(L),
-    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [binary,{active,false},{packet,raw}], 3000),
-    {ok, S} = gen_tcp:accept(L, 3000),
+    {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [binary,{active,false},{packet,raw}], 1000),
+    {ok, S} = gen_tcp:accept(L, 1000),
     gen_tcp:close(L),
     {S, C}.
 
 %% Sends `Bin` from a helper process in 64 KiB pieces, pausing between them.
+%% Returns the sender's pid so the caller's completion wait names its child.
 start_sending(C, Bin) ->
     Parent = self(),
     Sender = spawn(fun() ->
         receive go -> ok end,
         pieces(C, Bin),
-        Parent ! sent
+        Parent ! {sent, self()}
     end),
     ok = gen_tcp:controlling_process(C, Sender),
-    Sender ! go.
+    Sender ! go,
+    Sender.
+
+%% Waits for the sender to finish. A timeout fails with the phase name
+%% instead of returning as though the transfer had completed.
+wait_sent(Sender, Phase) ->
+    receive {sent, Sender} -> ok after 5000 -> erlang:error({sender_timeout, Phase}) end.
 
 pieces(_C, <<>>) -> ok;
 pieces(C, <<Piece:65536/binary, Rest/binary>>) ->
@@ -63,24 +79,24 @@ pieces(C, Last) ->
 framed() ->
     {S, C} = pair([binary,{active,false},{packet,4}]),
     Body = binary:copy(<<"0123456789abcdef">>, 1 bsl 20),
-    start_sending(C, <<(byte_size(Body)):32, Body/binary>>),
-    Result = case gen_tcp:recv(S, 0, 30000) of
+    Sender = start_sending(C, <<(byte_size(Body)):32, Body/binary>>),
+    Result = case gen_tcp:recv(S, 0, 10000) of
                  {ok, B} -> {byte_size(B), B =:= Body};
                  Other -> Other
              end,
-    receive sent -> ok after 30000 -> ok end,
+    wait_sent(Sender, framed),
     io:format("framed=~w~n", [Result]),
     gen_tcp:close(S), gen_tcp:close(C).
 
 raw_length() ->
     {S, C} = pair([binary,{active,false},{packet,raw}]),
     Body = binary:copy(<<"fedcba9876543210">>, 1 bsl 19),
-    start_sending(C, Body),
-    Result = case gen_tcp:recv(S, byte_size(Body), 30000) of
+    Sender = start_sending(C, Body),
+    Result = case gen_tcp:recv(S, byte_size(Body), 10000) of
                  {ok, B} -> {byte_size(B), B =:= Body};
                  Other -> Other
              end,
-    receive sent -> ok after 30000 -> ok end,
+    wait_sent(Sender, raw),
     io:format("raw=~w~n", [Result]),
     gen_tcp:close(S), gen_tcp:close(C).
 
@@ -102,19 +118,15 @@ overflow_header() ->
     io:format("overflow=~w~n", [R]),
     gen_tcp:close(S), gen_tcp:close(C).
 
-%% Peak resident memory of this VM, from /proc/self/status.
+%% Peak resident memory of this VM, from /proc/self/status. The kernel
+%% always writes exactly one `VmHWM:` line, so the pattern match reports
+%% anything else by failing the probe outright.
 hwm() ->
-    case file:read_file("/proc/self/status") of
-        {ok, Status} ->
-            case [L || L <- binary:split(Status, <<"\n">>, [global]),
-                       binary:match(L, <<"VmHWM:">>) =/= nomatch] of
-                [Line] ->
-                    [_, Kb | _] = binary:split(Line, [<<" ">>, <<"\t">>], [global, trim_all]),
-                    binary_to_list(Kb);
-                _ -> "unknown"
-            end;
-        _ -> "unknown"
-    end.
+    {ok, Status} = file:read_file("/proc/self/status"),
+    [Line] = [L || L <- binary:split(Status, <<"\n">>, [global]),
+                   binary:match(L, <<"VmHWM:">>) =/= nomatch],
+    [<<"VmHWM:">>, Kb | _] = binary:split(Line, [<<" ">>, <<"\t">>], [global, trim_all]),
+    binary_to_list(Kb).
 "#;
 
 fn run(cmd: &mut Command) -> String {
@@ -138,9 +150,16 @@ fn write_probe() -> TempFile {
 }
 
 /// The probe's output without its peak-memory line, and that line's value.
+/// The measurement must be unique and well-formed: multiple or non-numeric
+/// `hwm_kb=` markers fail loudly instead of silently keeping the first.
 fn split_hwm(output: &str) -> (Vec<&str>, Option<u64>) {
     let (hwm, lines): (Vec<&str>, Vec<&str>) =
         output.lines().partition(|line| line.starts_with("hwm_kb="));
+    assert_eq!(
+        hwm.len(),
+        1,
+        "the probe must report exactly one peak-memory marker: {hwm:?}"
+    );
     let kb = hwm
         .first()
         .and_then(|line| line.strip_prefix("hwm_kb="))
