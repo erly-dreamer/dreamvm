@@ -50,13 +50,22 @@ pub use erly_symbols::Atom;
 /// Decoded `erlang:decode_packet/3` options.
 ///
 /// Reference: `erts/emulator/beam/erl_bif_port.c` (`decode_packet_3`).
-/// `packet_size` caps body length (`max_plen`), `line_length` truncates
-/// over-long lines (`trunc_len`) and acts as fallback `max_plen` for HTTP
-/// modes when `packet_size` is unset, and `delimiter` overrides `\n` for
-/// [`PacketType::Line`].
+/// `packet_size` caps the mode-specific extent each mode declares
+/// (`max_plen`): the declared body length for the sized / `sunrm` / `cdr` /
+/// `tpkt` / `asn1` modes, content plus padding for `fcgi`, the TLS record
+/// body for `ssl_tls`, and the whole line for `line` and HTTP modes
+/// ([`PacketType::Raw`] reads no options; a standalone `\n` / `\r\n` HTTP
+/// blank line completes without a cap check).
+/// `line_length` truncates over-long lines (`trunc_len`) and acts as
+/// fallback `max_plen` for HTTP modes when `packet_size` is unset, and
+/// `delimiter` overrides `\n` for [`PacketType::Line`]. `None` mirrors
+/// OTP's `0` (no limit); a present bound applies literally to that
+/// mode-specific extent, so `Some(0)` rejects any non-empty extent, a
+/// setting OTP cannot express (its adapters normalize zero to `None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// `max_plen`: packet body length cap (`None` = unlimited / OTP `0`).
+    /// `max_plen`: packet body length cap (`None` = unlimited / OTP `0`;
+    /// a literal `Some(0)` applies a zero bound).
     pub packet_size: Option<usize>,
     /// `trunc_len`: line truncation length (`None` = unlimited / OTP `0`).
     pub line_length: Option<usize>,
@@ -87,7 +96,10 @@ pub enum PacketType {
     Sized4,
     /// `sunrm`: Sun RPC 4-byte big-endian record marker (top bit masked; header retained).
     SunRm,
-    /// `asn1`: ASN.1 BER TLV framing (short/long tag & length; full TLV retained).
+    /// `asn1`: ASN.1 BER framing (short/long tag & length). The wire bytes
+    /// are retained verbatim; the parser measures the extent only and does
+    /// not validate BER content, so an indefinite-length (`0x80`) header
+    /// frames a header-only packet.
     Asn1,
     /// `cdr`: CORBA GIOP 12-byte header with endianness flag (full message retained).
     Cdr,
@@ -504,8 +516,13 @@ impl DecodeResult {
     }
 }
 
-/// Detached packet-result tree mirroring OTP's `decode_packet/3` return term.
+/// Detached packet-result tree mirroring OTP's `decode_packet/3` return
+/// term.
 ///
+/// [`PacketValue::InputRange`] leaves are source-relative: they index the
+/// buffer passed to [`decode_packet`] and need that slice to materialize
+/// their bytes (see [`ByteSlice::as_bytes`] and
+/// [`DecodeResult::into_packet_value`]); every other leaf owns its bytes.
 /// HTTP charlists use a flat [`PacketValue::ByteList`] representation so long
 /// headers do not build deeply nested cons chains prior to heap admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1036,6 +1053,24 @@ fn parse_request_line(source: &[u8], body: &[u8], binary_form: bool) -> Option<D
     }
     skip_sp(body, &mut p);
 
+    // Resolve the version before materializing a custom method name, so a
+    // rejected request line discards only the parse, not a built value.
+    let version = if p >= body.len() {
+        (0, 9)
+    } else {
+        if body.len() - p < 8 || &body[p..p + 5] != b"HTTP/" {
+            return None;
+        }
+        p += 5;
+        let major = scan_digits(body, &mut p)?;
+        if p >= body.len() || body[p] != b'.' {
+            return None;
+        }
+        p += 1;
+        let minor = scan_digits(body, &mut p)?;
+        (major, minor)
+    };
+
     let method = if let Some(&known) = KNOWN_HTTP_METHODS
         .iter()
         .find(|&&m| m.as_bytes() == method_bytes)
@@ -1045,29 +1080,11 @@ fn parse_request_line(source: &[u8], body: &[u8], binary_form: bool) -> Option<D
         HttpMethod::Custom(HttpString::from_subslice(source, method_bytes, binary_form))
     };
 
-    if p >= body.len() {
-        let uri = parse_request_target(source, uri_bytes, binary_form);
-        return Some(DecodedPacket::HttpRequest {
-            method,
-            uri,
-            version: (0, 9),
-        });
-    }
-    if body.len() - p < 8 || &body[p..p + 5] != b"HTTP/" {
-        return None;
-    }
-    p += 5;
-    let major = scan_digits(body, &mut p)?;
-    if p >= body.len() || body[p] != b'.' {
-        return None;
-    }
-    p += 1;
-    let minor = scan_digits(body, &mut p)?;
     let uri = parse_request_target(source, uri_bytes, binary_form);
     Some(DecodedPacket::HttpRequest {
         method,
         uri,
-        version: (major, minor),
+        version,
     })
 }
 
@@ -1909,9 +1926,71 @@ mod tests {
 
     #[test]
     fn packet_types_by_name_and_number() {
-        assert_eq!(PacketType::from_atom("tpkt"), Some(PacketType::Tpkt));
+        const BY_NAME: &[(&str, PacketType)] = &[
+            ("raw", PacketType::Raw),
+            ("line", PacketType::Line),
+            ("asn1", PacketType::Asn1),
+            ("sunrm", PacketType::SunRm),
+            ("cdr", PacketType::Cdr),
+            ("fcgi", PacketType::Fcgi),
+            ("tpkt", PacketType::Tpkt),
+            ("ssl_tls", PacketType::SslTls),
+            ("http", PacketType::Http),
+            ("http_bin", PacketType::HttpBin),
+            ("httph", PacketType::Httph),
+            ("httph_bin", PacketType::HttphBin),
+        ];
+        for (name, expected) in BY_NAME {
+            assert_eq!(PacketType::from_atom(name), Some(*expected), "{name}");
+        }
         assert_eq!(PacketType::from_atom("asn2"), None);
-        assert_eq!(PacketType::from_int(4), Some(PacketType::Sized4));
-        assert_eq!(PacketType::from_int(3), None);
+        assert_eq!(PacketType::from_atom(""), None);
+
+        const BY_NUMBER: &[(i64, PacketType)] = &[
+            (0, PacketType::Raw),
+            (1, PacketType::Sized1),
+            (2, PacketType::Sized2),
+            (4, PacketType::Sized4),
+        ];
+        for (number, expected) in BY_NUMBER {
+            assert_eq!(PacketType::from_int(*number), Some(*expected), "{number}");
+        }
+        for number in [-1i64, 3, 5, 8] {
+            assert_eq!(PacketType::from_int(number), None, "{number}");
+        }
+    }
+
+    #[test]
+    fn zero_copy_leaves_stay_input_ranges() {
+        // Range provenance is part of the public contract: ranges index the
+        // caller's buffer instead of owning bytes. The content-comparison
+        // helpers resolve ranges, so pin the representation directly here.
+        let record = b"\x01\x01\x00\x01\x00\x03\x02\x00abcpp";
+        let DecodeResult::Ok {
+            packet,
+            rest_offset,
+        } = decode_packet(PacketType::Fcgi, record, &opts())
+        else {
+            panic!("fcgi record must decode");
+        };
+        let DecodedPacket::Binary(ByteSlice::InputRange { start: 0, len: 11 }) = packet else {
+            panic!("fcgi record must stay a zero-copy input range: {packet:?}");
+        };
+        assert_eq!(rest_offset, 13);
+
+        let line = b"GET /healthz HTTP/1.1\r\nmore";
+        let DecodeResult::Ok { packet, .. } = decode_packet(PacketType::HttpBin, line, &opts())
+        else {
+            panic!("http request must decode");
+        };
+        let DecodedPacket::HttpRequest {
+            method,
+            uri: HttpUri::AbsPath(HttpString::InputRange { start: 4, len: 8 }),
+            ..
+        } = packet
+        else {
+            panic!("http request must keep zero-copy strings: {packet:?}");
+        };
+        assert_eq!(method, HttpMethod::Known(Atom::from_static("GET")));
     }
 }
