@@ -18,7 +18,7 @@
 #
 # OTP release: 28
 # Probe:       crates/xtask/oracles/crashdump/probe.erl (retired; see the
-#              historical note above -- restore it from repository history)
+#              historical note above; restore it from repository history)
 # Fixtures:    crates/erly-crashdump/tests/fixtures/
 #
 # Schema:
@@ -60,19 +60,27 @@
 #   literals_present     -- whether =literals is present
 #   binary_count         -- number of =binary:HexAddr sections
 #
-# Field-level slice keys (optional; checked against the first record of
-# each entity when present, skipped otherwise):
-#   first_scheduler_*    -- first =scheduler:N section
+# Field-level slice keys (optional; each is checked against the first
+# record of its entity, and only when that record exists):
+#   first_scheduler_*    first =scheduler:N section
 #                           (run_queue_high_length, sleep_info_flags,
 #                           has_current_process)
-#   first_process_*      -- first =proc section
+#   first_process_*      first =proc section
 #                           (state, heap_total_words, links_count,
 #                           monitors_count)
-#   first_port_*         -- first =port section
+#   first_port_*         first =port section
 #                           (driver, has_slot, state_connected)
-#   first_ets_*          -- first =ets section
+#   first_ets_*          first =ets section
 #                           (table_type, protection,
 #                           has_chain_length_stats)
+#
+# Skip sentinels: a numeric slice with a negative value, a string
+# slice with an empty value, and an omitted boolean slice all skip
+# their check. A first record with a genuinely empty field (the blank
+# first_scheduler_sleep_info_flags of minimal.dump, for example) is
+# recorded as the empty sentinel and therefore left unasserted. These
+# slice keys are hand-authored additions; the retired generator's
+# output carries only the aggregate keys.
 
 [[entry]]
 fixture = "minimal.dump"

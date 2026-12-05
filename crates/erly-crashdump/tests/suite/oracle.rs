@@ -476,7 +476,10 @@ fn check_entry(entry: &OracleEntry) {
         );
     }
 
-    // Field-level slice: first scheduler.
+    // Field-level slice: first scheduler. Each slice key carries a
+    // skip sentinel (negative number, empty string, or absent bool)
+    // so a field the fixture leaves empty stays unasserted; see the
+    // schema comment in crashdump_oracle.toml.
     if let Some(first_sched) = cd.schedulers.first() {
         if entry.first_scheduler_run_queue_high_length >= 0 {
             assert_eq!(

@@ -4,8 +4,8 @@
 //! deserialize as expected: term values, heap entries, process states,
 //! memory statistics, parse warnings, and the warning-tag wire names.
 //! The identity types themselves (`Atom`, `Pid`, `Port`, `Ref`) get
-//! their serde derives from `erly-symbols` (per ADR 0014), whose
-//! validation invariants are owned and tested in that crate.
+//! their serde implementations from `erly-symbols` (per ADR 0014),
+//! whose validation invariants are owned and tested in that crate.
 
 use erly_crashdump::{
     HeapEntry, MapData, MemoryInfo, ParseWarning, ProcessState, TermValue, WarningTag, from_bytes,
