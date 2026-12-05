@@ -54,6 +54,11 @@ fn bench_resource(c: &mut Criterion) {
     });
 
     let res = Resource::new(Bench);
+    assert_eq!(
+        res.with_value(|_| 1u64),
+        Ok(1),
+        "the timed callback must run against an open resource"
+    );
     c.bench_function("with_value", |b| {
         b.iter(|| {
             let _ = res.with_value(|_| black_box(1u64));
@@ -62,6 +67,10 @@ fn bench_resource(c: &mut Criterion) {
 
     let mut table = ColdResourceTable::new();
     let id = res.alloc_in_cold_table(&mut table);
+    assert!(
+        Resource::<Bench>::from_cold_table(&table, id).is_ok(),
+        "the timed lookup must resolve the planted table entry"
+    );
     c.bench_function("downcast", |b| {
         b.iter(|| {
             let r = Resource::<Bench>::from_cold_table(&table, black_box(id));
@@ -98,6 +107,25 @@ fn bench_resource(c: &mut Criterion) {
     c.bench_function("owner_fire", |b| {
         b.iter_batched(
             || {
+                // Control: on an identical cohort the owner-down sweep
+                // dispatches every tracked resource, so the measured body
+                // times a complete sweep rather than a partial or empty one.
+                let control_reg = Arc::new(ResourceOwnerRegistry::new());
+                let control_owner = owner(&control_reg, pid(1));
+                let control: Vec<_> = (0..256)
+                    .map(|_| {
+                        let r = Resource::new(Bench);
+                        r.track_owner(&control_owner).unwrap();
+                        r
+                    })
+                    .collect();
+                assert_eq!(
+                    control_reg.fire_owner_down(pid(1)),
+                    control.len(),
+                    "owner-down must dispatch every tracked resource"
+                );
+                drop(control);
+
                 let reg = Arc::new(ResourceOwnerRegistry::new());
                 let owner = owner(&reg, pid(1));
                 let batch: Vec<_> = (0..256)
