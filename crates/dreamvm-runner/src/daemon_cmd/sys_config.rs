@@ -2,46 +2,16 @@
 
 use super::*;
 
-/// Seed `.app` env then application configuration into the scheduler's
-/// `ac_tab` at boot order (the B2 ingestion consumer). Malformed input is a
-/// loud startup error with its file path or descriptor spelling.
-///
-/// ## Ordered stacking (OTP `-config` / `-configfd` parity)
-///
-/// OTP's `erl` accepts multiple files and inherited descriptors. The
-/// application controller flattens both flag types from `init:get_arguments/0`
-/// and merges them in source order. DREAM mirrors this: later sources override
-/// earlier ones per application key.
-///
-/// Source order (within rung 2), lowest to highest precedence (ETS last-wins):
-/// 0. Release-discovered `sys.config` (lowest -- only when no `--sys-config`
-///    given and a layout was found).
-/// 1. `--sys-config` paths, in the order they appear on the command line.
-/// 2. `-config PATH...` and `-configfd FD...` entries from `--vm-args` and
-///    trailing `erl_flags`, preserving their interleaved source order.
-///
-/// Collect application-environment tuples from all configured sources.
-///
-/// Returns `Vec<EnvTuple>` in lowest-to-highest precedence order:
-///
-/// 1. `.app` env defaults (rung 1, from `--boot-app` files).
-/// 2. Release-discovered `sys.config` (source 0, lowest sys.config precedence).
-/// 3. Explicit `--sys-config` files (source 1).
-/// 4. Ordered `-config` and `-configfd` entries from the effective `vm.args`.
-/// 5. Application environment entries from the effective `vm.args`.
-/// 6. Application environment entries from inline `erl_flags` (highest).
-///
-/// No ETS writes. The tuples are handed to `run_start_apps`, which emits one
-/// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
-/// tuple, placed AFTER the `kernelProcess(application_controller, ...)` boot
-/// instruction so the real OTP AC's `init/2` creates `ac_tab` first.
-///
-/// OTP references:
-/// - `application_controller.erl:544` -- `ets:new(ac_tab, ...)` in `init/2`.
-/// - `application_controller.erl:927` -- `set_env_l/2` writes env after AC starts.
+/// One configured `sys.config` source: a `-config` file path or an inherited
+/// `-configfd` descriptor. `daemon_sys_config_sources` lists the sources in
+/// the precedence order documented there.
 #[derive(Debug)]
 pub(super) enum SysConfigSource {
+    /// A `-config PATH` file (a `--sys-config` path, a release-discovered
+    /// default, or a `-config` entry from vm.args / inline flags).
     File(PathBuf),
+    /// An inherited `-configfd FD` descriptor; `spelling` keeps the CLI form
+    /// (`3` or `3.config`) for diagnostics.
     ConfigFd { spelling: String, descriptor: i32 },
 }
 
@@ -108,6 +78,20 @@ pub(super) fn append_vm_config_sources(
     Ok(())
 }
 
+/// Lists every configured `sys.config` source in precedence order (within
+/// rung 2), lowest first:
+///
+/// 0. Release-discovered `sys.config` (lowest; only when no `--sys-config`
+///    given and a layout was found).
+/// 1. `--sys-config` paths, in the order they appear on the command line.
+/// 2. `-config PATH...` and `-configfd FD...` entries from the effective
+///    `vm.args` and trailing `erl_flags`, preserving their interleaved source
+///    order.
+///
+/// This is OTP `-config` / `-configfd` parity: `erl` accepts multiple files
+/// and inherited descriptors, the application controller flattens both flag
+/// types from `init:get_arguments/0`, and later sources override earlier ones
+/// per application key.
 pub(super) fn daemon_sys_config_sources(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
@@ -431,6 +415,15 @@ pub(super) fn configfd_boot_context(
     Ok((dir, embedded))
 }
 
+/// Reads and parses one `SysConfigSource::File`: its bytes, its own include
+/// directory, and a usage-class parse error carrying the path.
+fn load_file_sys_config(path: &Path) -> Result<LoadedSysConfig, DaemonError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| DaemonError::usage(format!("cannot read {}: {error}", path.display())))?;
+    let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    parse_loaded_sys_config(&bytes, path.display().to_string(), include_dir, None, None)
+}
+
 pub(super) fn load_daemon_sys_configs(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
@@ -452,23 +445,15 @@ pub(super) fn load_daemon_sys_configs(
 
     for source in sources {
         match source {
-            SysConfigSource::File(path) => {
-                let bytes = std::fs::read(&path).map_err(|error| {
-                    DaemonError::usage(format!("cannot read {}: {error}", path.display()))
-                })?;
-                let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                loaded.push(parse_loaded_sys_config(
-                    &bytes,
-                    path.display().to_string(),
-                    include_dir,
-                    None,
-                    None,
-                )?);
-            }
+            SysConfigSource::File(path) => loaded.push(load_file_sys_config(&path)?),
             SysConfigSource::ConfigFd {
                 spelling,
                 descriptor,
             } => {
+                // Only the descriptor read is shared across occurrences of the
+                // same descriptor; each occurrence parses (and resolves its
+                // includes) again, so a later occurrence sees the include
+                // files as they exist when it is reached.
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     descriptor_cache.entry(descriptor)
                 {
@@ -508,21 +493,29 @@ pub(super) fn load_unprepared_file_sys_configs(
                 "internal error: -configfd was not prepared before configuration use",
             ));
         };
-        let bytes = std::fs::read(&path).map_err(|error| {
-            DaemonError::usage(format!("cannot read {}: {error}", path.display()))
-        })?;
-        let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        loaded.push(parse_loaded_sys_config(
-            &bytes,
-            path.display().to_string(),
-            include_dir,
-            None,
-            None,
-        )?);
+        loaded.push(load_file_sys_config(&path)?);
     }
     Ok(loaded)
 }
 
+/// Collect application-environment tuples from all configured sources.
+///
+/// Returns `Vec<EnvTuple>` in lowest-to-highest precedence order:
+///
+/// 1. `.app` env defaults (rung 1, from `--boot-app` files).
+/// 2. Release-discovered `sys.config` (lowest sys.config precedence).
+/// 3. Explicit `--sys-config` files.
+/// 4. Ordered `-config` and `-configfd` entries from the effective `vm.args`
+///    and inline `erl_flags`.
+/// 5. Application environment entries from the effective `vm.args`.
+/// 6. Application environment entries from inline `erl_flags` (highest).
+///
+/// No ETS writes. The sys.config contents themselves reach the VM as
+/// `-config` / `-configfd` boot flags, so the application controller applies
+/// them in boot order; the launcher consumes these tuples directly (logger
+/// fallback, kernel settings such as `dist_listen` and net ticktime, code-path
+/// decisions, boot-cache keying). Malformed input is a loud startup error with
+/// its file path or descriptor spelling.
 pub(super) fn collect_daemon_env_tuples(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
@@ -692,5 +685,104 @@ mod tests {
             Err(nix::errno::Errno::EBADF),
             "reprovided descriptor must be closed when ReprovidedConfigFd drops"
         );
+    }
+
+    /// Dup `payload` onto a fresh high descriptor that reads to EOF. The
+    /// returned guard must outlive the loader call: `read_config_descriptor`
+    /// closes the raw number itself, so the guard is leaked afterwards rather
+    /// than closed a second time.
+    fn reserve_payload_descriptor(payload: &[u8]) -> (i32, rustix::fd::OwnedFd) {
+        let (read_end, write_end) = rustix::pipe::pipe().expect("pipe");
+        let probed = rustix::io::fcntl_dupfd_cloexec(&read_end, 200).expect("fcntl_dupfd_cloexec");
+        let descriptor = probed.as_raw_fd();
+        rustix::io::write(&write_end, payload).expect("write descriptor payload");
+        drop(write_end);
+        drop(read_end);
+        (descriptor, probed)
+    }
+
+    /// A repeated `-configfd FD` occurrence resolves its includes again: with
+    /// `-configfd 3 -config gate -configfd 3.config`, the gate file read sits
+    /// between the two descriptor parses, so include files can change in
+    /// between and the second occurrence must see the new content (OTP reads
+    /// each `-configfd` occurrence at its position in the flag order).
+    #[test]
+    fn repeated_configfd_occurrence_resolves_includes_again() {
+        let _guard = FD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::TempDir::new().expect("tmpdir");
+
+        // The direct `.boot` file makes `configfd_boot_context` use this
+        // directory for descriptor includes without consulting an OTP root.
+        let boot = tmp.path().join("probe.boot");
+        std::fs::write(&boot, b"").expect("write boot marker");
+        let include = tmp.path().join("inc.config");
+        std::fs::write(&include, b"[{kernel, [{logger_level, warning}]}].\n")
+            .expect("write include");
+
+        let gate = tmp.path().join("gate.config");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &gate,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .expect("mkfifo gate");
+
+        let (descriptor, descriptor_guard) =
+            reserve_payload_descriptor(b"[{kernel, [{logger_level, info}]}, \"inc.config\"].\n");
+
+        // Opening the FIFO for writing blocks until the loader opens it for
+        // reading, which happens only after the first descriptor occurrence
+        // was parsed. Swap the include, then close for EOF.
+        let swap_path = include.clone();
+        let gate_path = gate.clone();
+        let writer = std::thread::spawn(move || {
+            let fifo = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&gate_path)
+                .expect("open gate fifo for writing");
+            std::fs::write(&swap_path, b"[{kernel, [{logger_level, error}]}].\n")
+                .expect("rewrite include");
+            std::fs::write(&gate_path, b"[{kernel, [{logger_level, critical}]}].\n")
+                .expect("write gate content");
+            drop(fifo);
+        });
+
+        let mut args = DaemonArgs::default();
+        args.boot = Some(boot);
+        args.erl_flags = vec![
+            "-configfd".to_owned(),
+            descriptor.to_string(),
+            "-config".to_owned(),
+            tmp.path().join("gate").to_string_lossy().into_owned(),
+            "-configfd".to_owned(),
+            format!("{descriptor}.config"),
+        ];
+        let bundle = dreamvm_core_code::RuntimeBundle::minimal(
+            dreamvm_core_code::ApplicationBundle::empty(),
+        );
+        let prepared = {
+            let prepared = load_daemon_sys_configs(&args, None, &bundle);
+            // The loader closed the raw descriptor number; forget the guard
+            // before unwrapping so a failure path cannot close a reused one.
+            std::mem::forget(descriptor_guard);
+            prepared.expect("loads")
+        };
+        writer.join().expect("writer thread finishes");
+
+        assert_eq!(prepared.configs.len(), 3, "one LoadedSysConfig per source");
+        let kernel: erly_symbols::Atom = "kernel".parse().unwrap();
+        let key: erly_symbols::Atom = "logger_level".parse().unwrap();
+        let merged = prepared.configs[2].config.merged_env();
+        match merged.get(&kernel).and_then(|env| env.get(&key)) {
+            Some(erly_etf::Term::Atom(value)) => assert_eq!(
+                value.as_str(),
+                "error",
+                "the second -configfd occurrence must resolve inc.config again, \
+                 not reuse the first parse"
+            ),
+            other => panic!("expected the re-resolved include value, got {other:?}"),
+        }
     }
 }

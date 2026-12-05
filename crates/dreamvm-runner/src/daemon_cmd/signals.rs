@@ -59,7 +59,7 @@ pub(super) fn trap_daemon_operator_signals(
     use dreamvm_resources::os_signal::{Disposition, OsSignal};
 
     let traps = [
-        owner.trap(OsSignal::Usr1, move |_, disposition| {
+        (OsSignal::Usr1, "SIGUSR1", owner.trap(OsSignal::Usr1, move |_, disposition| {
             if disposition == Disposition::Default {
                 tracing::info!("SIGUSR1 received -- writing crashdump (no VM stop)");
                 write_crashdump_now(
@@ -69,25 +69,37 @@ pub(super) fn trap_daemon_operator_signals(
                     crashdump_format,
                 );
             }
-        }),
-        owner.trap(OsSignal::Usr2, |_, disposition| {
-            if disposition == Disposition::Default {
-                tracing::info!(
-                    "SIGUSR2 received (heart protocol signal); ignoring in daemon (external supervision runs via `dreamvm heart`)"
-                );
-            }
-        }),
-        owner.trap(OsSignal::Hup, |_, disposition| {
-            if disposition == Disposition::Default {
-                reopen_log_on_sighup();
-            }
-        }),
+        })),
+        (
+            OsSignal::Usr2,
+            "SIGUSR2",
+            owner.trap(OsSignal::Usr2, |_, disposition| {
+                if disposition == Disposition::Default {
+                    tracing::info!(
+                        "SIGUSR2 received (heart protocol signal); ignoring in daemon (external supervision runs via `dreamvm heart`)"
+                    );
+                }
+            }),
+        ),
+        (
+            OsSignal::Hup,
+            "SIGHUP",
+            owner.trap(OsSignal::Hup, |_, disposition| {
+                if disposition == Disposition::Default {
+                    reopen_log_on_sighup();
+                }
+            }),
+        ),
     ];
     traps
         .into_iter()
-        .filter_map(|trap| {
-            trap.map_err(|error| tracing::warn!("daemon signal trap not available: {error}"))
-                .ok()
+        .filter_map(|(_, signal, trap)| {
+            // The `Install` error variant displays only the operating-system
+            // error, so the signal is named here.
+            trap.map_err(|error| {
+                tracing::warn!("daemon signal trap not available for {signal}: {error}")
+            })
+            .ok()
         })
         .collect()
 }
@@ -99,13 +111,18 @@ fn reopen_log_on_sighup() {
             "SIGHUP received -- stderr fd reopened on new log file (rename-and-create logrotate)"
         ),
         Ok(false) => {
-            let _ = {
+            let flushed = {
                 use std::io::Write as _;
-                std::io::stderr().flush()
+                std::io::stderr().flush().is_ok()
             };
             tracing::info!(
-                "SIGHUP received -- stderr flushed; fd reopen skipped \
-                 (fd 2 is not a named file, or not on Linux)"
+                "SIGHUP received -- stderr {}; fd reopen skipped \
+                 (fd 2 is not a named file, or not on Linux)",
+                if flushed {
+                    "flushed"
+                } else {
+                    "flush incomplete"
+                }
             );
         }
         Err(e) => {
@@ -123,11 +140,10 @@ pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     let log_path = {
         let link = std::fs::read_link("/proc/self/fd/2")?;
+        // Sockets, pipes, and anon inodes resolve to non-absolute
+        // `kind:[id]` strings, so the absolute check below already excludes
+        // every unnamed stderr target; what survives names a file path.
         if !link.is_absolute() {
-            return Ok(false);
-        }
-        let s = link.to_string_lossy();
-        if s.starts_with("socket:") || s.starts_with("pipe:") || s.starts_with("anon_inode:") {
             return Ok(false);
         }
         link
@@ -308,14 +324,15 @@ pub(crate) fn register_live_crashdump_vm(
     });
 }
 
-/// The daemon panic hook's P6 / P5 gate.
+/// The daemon panic hook's crash reason: `None` for a panic inside a caught
+/// dispatch (the BEAM error path owns those), otherwise the payload line, with
+/// a captured backtrace when the crash path asks for one.
 pub(super) fn daemon_crash_reason(payload: &str) -> Option<String> {
     if dreamvm_resources::in_caught_dispatch() {
         return None;
     }
-    let reason = match dreamvm_host_runtime::logging::capture_crash_backtrace(
-        !dreamvm_resources::in_caught_dispatch(),
-    ) {
+    // The guard above established the uncaught path, so capture always runs.
+    let reason = match dreamvm_host_runtime::logging::capture_crash_backtrace(true) {
         Some(backtrace) => format!("Rust panic: {payload}\n{backtrace}"),
         None => format!("Rust panic: {payload}"),
     };
@@ -707,13 +724,17 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
 }
 
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dreamvm.toml
-/// [crashdump] path` / the default `erl_crash.dump`. A zero dump budget
+/// [observability.crashdump] path` / the default `erl_crash.dump`. A zero dump budget
 /// (`ERL_CRASH_DUMP_SECONDS=0`, `timeout = 0`, or `ERL_CRASH_DUMP_BYTES=0`) writes nothing,
 /// as in OTP. A positive `ERL_CRASH_DUMP_SECONDS` / `timeout` bounds formatting wall-clock
 /// time, and a positive `ERL_CRASH_DUMP_BYTES` cuts the OTP text dump at that size as
 /// [`write_halt_crashdump`] does. The CBOR dump has its own budget: a dump over
 /// [`CRASHDUMP_CBOR_MAX_BYTES`] is replaced by a summary carrying a `max_bytes` truncation
 /// marker.
+///
+/// The `format` selects what is written and where: the first written format
+/// keeps the resolved path verbatim, and when both formats are written the
+/// CBOR file adds a `.cbor` suffix (`resolve_crashdump_output_paths`).
 pub(crate) fn write_crashdump_now(
     slogan: &str,
     crashdump_path: Option<&std::path::Path>,
