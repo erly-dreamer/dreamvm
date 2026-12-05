@@ -43,14 +43,15 @@
 //! ## Why this shape
 //!
 //! The `error_info` half is driven as an ENUMERATION rather than a hand-picked
-//! sample: the probe replays every `binary:*` call `binary_module_SUITE`'s own
-//! `error_info/1` list covers and prints, per call, the rendered exception,
+//! sample: the probe replays the `binary:*` calls from `binary_module_SUITE`'s
+//! own `error_info/1` list and prints, per call, the rendered exception,
 //! normalized to one line and pruned to the faulting `binary` frame, so a
 //! missing or wrongly-named marker surfaces as a changed `*** argument N`
-//! line. Fixing one map and declaring the row closed is
-//! exactly the failure mode this shape prevents -- 27 of the 70 calls diverged,
-//! and it took the whole list to see that they fell into exactly nine
-//! functions.
+//! line. The probe's list omits the suite's `{bm, make_ref()}` pattern cases
+//! and its two-bad-argument `encode_hex/2` row, uses its own invalid
+//! `decode_hex/1` inputs, and adds a `replace/4` bad-scope row. Sweeping the
+//! whole list keeps a fix to one function from hiding divergence in its
+//! siblings.
 //!
 //! Rendering goes through `erl_error:format_exception/4` rather than comparing
 //! the map directly, because the map is the input to the behaviour users see;
@@ -69,7 +70,8 @@ use std::process::Command;
 const PROBE_SRC: &str = r#"-module(dream_binary_module_probe).
 -export([main/0]).
 
-%% Every `binary:*` call binary_module_SUITE:error_info/1 covers.
+%% The `binary:*` calls from binary_module_SUITE:error_info/1, with the
+%% differences listed in the module documentation.
 error_info_cases() ->
     [{at, [[no,binary], bad_pos]},
      {at, [<<77:7>>, -1]},

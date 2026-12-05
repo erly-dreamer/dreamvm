@@ -1,12 +1,11 @@
-//! Differential coverage for delete-and-reload ordering within one scheduler
-//! slot.
+//! Differential coverage for back-to-back delete-and-reload in one process.
 //!
 //! One escript process stages generation 1 of `delete_reload_target`, loads it,
 //! overwrites the code-path file with generation 2, deletes the current code,
-//! and calls the module again without an intervening yield. This checks that
-//! load/delete reconciliation preserves operation order: the last operation in
-//! the slot wins, and the next call loads generation 2. The pinned OTP release
-//! runs the same probe as the reference.
+//! and calls the module again. This checks that load/delete reconciliation
+//! preserves that operation order: the next call loads generation 2. The probe
+//! does not observe scheduling between the steps. The pinned OTP release runs
+//! the same probe as the reference.
 //!
 //! A self-replacing module also compares synchronous and asynchronous code
 //! checks while its original return frame still belongs to the old generation.
@@ -37,10 +36,17 @@ main(_) ->
     ok.
 "#;
 
+/// The probe's single `RESULT:` line; panics if it printed more than one.
 fn result_line(stdout: &str) -> Option<&str> {
-    stdout
+    let mut results = stdout
         .lines()
-        .find(|l| l.trim_start().starts_with("RESULT:"))
+        .filter(|l| l.trim_start().starts_with("RESULT:"));
+    let first = results.next();
+    assert!(
+        results.next().is_none(),
+        "more than one RESULT line:\n{stdout}"
+    );
+    first
 }
 
 #[test]

@@ -106,7 +106,7 @@ const GONE_SRC: &str = r#"-module(dream_call_fun_gone).
 make() -> fun() -> gone end.
 "#;
 
-fn compile(erlc: &Path, out_dir: &Path) -> PathBuf {
+fn compile(erlc: &Path, out_dir: &Path) {
     let source = out_dir.join("dream_call_fun_badarg_probe.erl");
     std::fs::write(&source, PROBE_SRC).expect("write call-fun badarg probe");
     let gone = out_dir.join("dream_call_fun_gone.erl");
@@ -119,7 +119,6 @@ fn compile(erlc: &Path, out_dir: &Path) -> PathBuf {
         .status()
         .expect("run pinned erlc");
     assert!(status.success(), "the pinned erlc must compile the probe");
-    out_dir.join("dream_call_fun_badarg_probe.beam")
 }
 
 fn command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Command {
@@ -158,7 +157,7 @@ fn call_fun_badarg_frames_match_pinned_otp() {
         return;
     };
     let dir = tempdir("call-fun-badarg");
-    let _beam = compile(&otp_root.join("bin").join("erlc"), &dir);
+    compile(&otp_root.join("bin").join("erlc"), &dir);
 
     let oracle = run(command(
         otp_root.join("bin").join("erl"),
@@ -167,7 +166,7 @@ fn call_fun_badarg_frames_match_pinned_otp() {
         &dir,
     ));
     let oracle_verdicts = support::verdicts(&oracle, " -> ");
-    for expected in [
+    let expected_rows = [
         "call_fun_tail_badfun -> {badfun,not_a_fun,[{dream_call_fun_badarg_probe,generic_tail,2},{dream_call_fun_badarg_probe,capture,1}]}",
         "call_fun_nontail_badfun -> {badfun,not_a_fun,[{dream_call_fun_badarg_probe,generic_non_tail,2},{dream_call_fun_badarg_probe,generic_non_tail,2}]}",
         "call_fun_tail_badarity -> {badarity,1,[a,b],[{dream_call_fun_badarg_probe,generic2_tail,3},{dream_call_fun_badarg_probe,capture,1}]}",
@@ -179,12 +178,12 @@ fn call_fun_badarg_frames_match_pinned_otp() {
         "call_fun2_tail_value -> {ok,{typed,a,value}}",
         "call_fun2_nontail_value -> {ok,{kept,{typed,a,value}}}",
         "call_fun_nontail_gone_undef -> {undef,[{dream_call_fun_badarg_probe,gone_undef,0},{dream_call_fun_badarg_probe,gone_undef,0}]}",
-    ] {
-        assert!(
-            oracle_verdicts.contains(expected),
-            "OTP CallFun oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}",
-        );
-    }
+    ]
+    .join("\n");
+    assert_eq!(
+        oracle_verdicts, expected_rows,
+        "OTP CallFun oracle drifted\nOTP said:\n{oracle}",
+    );
 
     {
         let dream = run(command(support::dream_bin(), true, &otp_root, &dir));

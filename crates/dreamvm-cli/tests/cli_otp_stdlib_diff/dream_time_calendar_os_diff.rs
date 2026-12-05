@@ -4,23 +4,25 @@
 //! ## Surfaces covered
 //!
 //! ### `calendar` (fully deterministic -- asserts exact equality)
-//! - `date_to_gregorian_days` / `gregorian_days_to_date` round-trips,
-//!   including year 0, year 1, leap years (2000, 1900, 2024), and the max
-//!   days-to-date inversion.
-//! - `datetime_to_gregorian_seconds` / `gregorian_seconds_to_datetime`
-//!   round-trips.
+//! - `date_to_gregorian_days` on fixed dates in years 0, 1, 1900, 2000
+//!   (Feb 29) and 2023, and `gregorian_days_to_date` on fixed day counts,
+//!   each compared as an independent forward or inverse vector.
+//! - `datetime_to_gregorian_seconds` / `gregorian_seconds_to_datetime` on
+//!   fixed forward and inverse inputs.
 //! - `day_of_the_week/{1,3}`: all 7 days pinned to known dates.
-//! - `is_leap_year/1`: year 0, 4, 100, 400, 800, 1900, 2000, 2023, 2024.
-//! - `last_day_of_the_month/2`: all 12 months in 2023 and Feb 2024 (leap).
+//! - `is_leap_year/1`: year 0, 4, 100, 400, 1900, 2000, 2023, 2024.
+//! - `last_day_of_the_month/2`: January, February, April and December 2023,
+//!   and February 2024 (leap).
 //! - `valid_date/{1,3}`: valid and invalid dates.
 //! - `now_to_datetime/{1}`, `now_to_universal_time/1`, `now_to_local_time/1`:
 //!   shape and deterministic value for a fixed Now triple.
 //! - `system_time_to_universal_time/2`: deterministic value pinned to 1700000000.
-//! - `system_time_to_rfc3339/{1,2}`: format cases covering offset=0,
-//!   offset="+00:00", offset="Z", offset="+05:30", all four time units,
-//!   epoch, and negative (pre-epoch) time.
-//! - `rfc3339_to_system_time/{1,2}`: parse back with Z, +00:00, explicit
-//!   offsets, fractional seconds (ms / us), all time units.
+//! - `system_time_to_rfc3339/2`: offset=0, offset="+00:00", offset="Z" and
+//!   offset="+05:30"; second, millisecond, microsecond and nanosecond units;
+//!   the epoch and a fixed post-epoch time.
+//! - `rfc3339_to_system_time/{1,2}`: Z, +00:00 and -05:00 offsets,
+//!   fractional seconds, and the default, second, millisecond and
+//!   microsecond units.
 //! - `iso_week_number/1`: standard week, week-52 and week-53 boundaries.
 //! - `local_time_to_universal_time_dst/1`: shape (TZ-dependent, no exact).
 //! - `universal_time_to_local_time/1`: shape check only.
@@ -379,6 +381,8 @@ erlang_time_shapes() ->
     %% erlang:system_time/0,1
     ST0 = erlang:system_time(),
     p("erl_sysT_is_int",          norm_int(ST0)),
+    %% Assumes a host clock set after 2023-11-14 (1700000000 s), as on any
+    %% real host; both runtimes read the same clock.
     ST1 = erlang:system_time(second),
     p("erl_sysT_sec_gt_1700e9",   norm_bool(ST1 > 1700000000)),
     p("erl_sysT_big_hz",          norm_int(erlang:system_time(BigHz))),
@@ -485,6 +489,7 @@ os_time_shapes() ->
     BigHz = 1000000000000000000000000000000,
     %% os:system_time/0,1
     p("os_sysT_is_int",     norm_int(os:system_time())),
+    %% Same post-2023 host clock assumption as `erl_sysT_sec_gt_1700e9`.
     p("os_sysT_sec_gt",     norm_bool(os:system_time(second) > 1700000000)),
     p("os_sysT_big_hz",     norm_int(os:system_time(BigHz))),
     p("os_sysT_bad_unit",   try os:system_time(1.0) catch error:badarg -> badarg end),
@@ -509,7 +514,8 @@ os_deterministic() ->
     p("os_getenv_miss",       os:getenv("DREAMVM_DIFF_SWEEP_UNSET_b3c9")),
     p("os_getenv_default",    os:getenv("DREAMVM_DIFF_SWEEP_UNSET_b3c9", "default-val")),
 
-    %% os:putenv round-trip (unique key per test run to avoid cross-test bleed)
+    %% os:putenv round-trip. The key is fixed; each runtime runs as its own
+    %% OS process, so the mutation stays inside that child's environment.
     Key = "DREAMVM_DIFF_SWEEP_RT_a7e1",
     os:putenv(Key, "rt-val"),
     p("os_putenv_roundtrip",  os:getenv(Key)),
@@ -536,8 +542,7 @@ os_deterministic() ->
     p("os_cmd_echo",          os:cmd("echo hello")),
 
     %% os:find_executable/1
-    p("os_find_sh",           norm_bool(is_list(os:find_executable("sh")) andalso
-                                        os:find_executable("sh") =/= false)),
+    p("os_find_sh",           norm_bool(is_list(os:find_executable("sh")))),
     p("os_find_missing",      os:find_executable("DREAMVM_NOEXEC_b8a4")),
 
     %% os:env/0 -- list of 2-tuples
@@ -657,10 +662,19 @@ fn time_calendar_os_diff_matches_otp() {
 
     let dir = precompile_driver(&otp_root, "time_cal_diff_main", DRIVER);
     let args = run_driver_args(&dir, "time_cal_diff_main");
+    // The driver's `os:getenv` miss and putenv round-trip assume these keys
+    // start out unset in each child.
+    let driver_env_keys = [
+        "DREAMVM_DIFF_SWEEP_UNSET_b3c9",
+        "DREAMVM_DIFF_SWEEP_RT_a7e1",
+    ];
 
     // --- Run on the pinned OTP ---
     let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "erl"));
     otp_cmd.args(&args);
+    for key in driver_env_keys {
+        otp_cmd.env_remove(key);
+    }
     let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(60)).expect("OTP escript run");
     if !otp_stderr.is_empty() {
         // Warnings from the deprecated `catch` form in OTP 29 go to stderr;
@@ -671,6 +685,9 @@ fn time_calendar_os_diff_matches_otp() {
     // --- Run on DREAM ---
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd.arg("erl").args(&args);
+    for key in driver_env_keys {
+        dream_cmd.env_remove(key);
+    }
     let (dream_stdout, dream_stderr) =
         run(dream_cmd, Duration::from_secs(60)).expect("DREAM erl run");
     if !dream_stderr.is_empty() {
@@ -702,6 +719,7 @@ fn time_calendar_os_diff_matches_otp() {
     }
 
     if !failures.is_empty() {
+        failures.sort();
         panic!(
             "time/calendar/os differential sweep found {} divergence(s):\n{}",
             failures.len(),

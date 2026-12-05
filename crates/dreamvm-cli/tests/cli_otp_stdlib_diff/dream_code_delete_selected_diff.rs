@@ -49,6 +49,11 @@ main() ->
     line("purge", code:purge(M)),
     line("reload", code:load_file(M)),
     line("loaded_reloaded", code:is_loaded(M) =/= false),
+    %% Loading again keeps the previous generation as old code beside a live
+    %% current one, so delete must refuse until that old code is purged.
+    line("replace", code:load_file(M)),
+    line("delete_with_old", code:delete(M)),
+    line("loaded_with_old", code:is_loaded(M) =/= false),
     line("absent", code:delete(dream_code_delete_absent)),
     line("binary_invalid", invalid(<<"dream_code_delete_target">>)),
     line("list_invalid", invalid([M])),
@@ -117,6 +122,9 @@ fn selected_code_delete_matches_pinned_otp() {
         "purge -> false",
         "reload -> {module,dream_code_delete_target}",
         "loaded_reloaded -> true",
+        "replace -> {module,dream_code_delete_target}",
+        "delete_with_old -> false",
+        "loaded_with_old -> true",
         "absent -> false",
         "binary_invalid -> {error,function_clause,{code,delete,1,<<\"dream_code_delete_target\">>}}",
         "list_invalid -> {error,function_clause,{code,delete,1,[dream_code_delete_target]}}",

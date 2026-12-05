@@ -36,9 +36,9 @@ fn code_delete_reload_dispatches_new_version_like_otp() {
 
     // Both runs use the same directories, so the reported load path is directly
     // comparable as well as the return value.
-    let scratch = tempfile::tempdir().expect("create reload scratch directory");
-    let dir_a = scratch.path().join("a");
-    let dir_b = scratch.path().join("b");
+    let scratch = support::tempdir("code-delete-reload");
+    let dir_a = scratch.join("a");
+    let dir_b = scratch.join("b");
     stage_generation(&dir_a, "delete_reload_target");
     stage_generation(&dir_b, "delete_reload_target_v2");
 
@@ -75,7 +75,7 @@ B.p("loaded.from_b", loaded_b)
         a = dir_a.to_string_lossy(),
         b = dir_b.to_string_lossy(),
     );
-    let script_path = scratch.path().join("probe.exs");
+    let script_path = scratch.join("probe.exs");
     std::fs::write(&script_path, &script).expect("write probe.exs");
 
     // Reference: pinned OTP + Elixir.
