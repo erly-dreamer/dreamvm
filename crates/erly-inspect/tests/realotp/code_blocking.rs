@@ -254,6 +254,19 @@ fn code_live_advanced_inspection_against_real_otp() {
         live.atomic_load(&[]).expect("atomic_load empty"),
         AtomicLoadOutcome::Loaded
     );
+    // A preloaded module is refused at finish-loading: after preparation
+    // succeeds, OTP's finish-loading pass checks stickiness
+    // (`lib/kernel/src/code_server.erl:1222`), and the preloaded area is
+    // sticky. Observed against pinned OTP 29.1.2: `code:atomic_load([erlang])`
+    // returns {error, [{erlang, sticky_directory}]}.
+    assert_eq!(
+        live.atomic_load(&[AtomicLoadItem::Module(Atom::known("erlang"))])
+            .expect("atomic_load preloaded module"),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("erlang"),
+            AtomicLoadErrorReason::StickyDirectory
+        )])
+    );
     assert_eq!(
         live.atomic_load(&[AtomicLoadItem::Module(Atom::known("erly_code_absent_xyz"))])
             .expect("atomic_load missing"),
@@ -269,6 +282,70 @@ fn code_live_advanced_inspection_against_real_otp() {
             ..
         })
     ));
+    live.close();
+}
+
+/// Atomic-load outcomes for a disposable compiled BEAM in an isolated
+/// fixture. Mixed with a missing module, preparation fails with `nofile`
+/// and the good candidate stays unloaded; alone, the same candidate is
+/// accepted, loaded, and reported under the filename the request carried.
+/// Observed against pinned OTP 29.1.2.
+#[test]
+fn code_live_atomic_load_outcomes_against_real_otp() {
+    let spec = OtpNodeSpec::new("codeatomicload");
+    let fixture = match OtpFixture::start(&spec) {
+        Some(f) => f,
+        None => return,
+    };
+    let mut live = connect_to_fixture(&fixture);
+
+    let module_name = "erly_code_atomic_probe";
+    let source = format!("-module({module_name}).\n-export([hello/0]).\nhello() -> world.\n");
+    let beam = crate::compile_beam_bytes(&fixture, module_name, &source);
+    let module = Atom::known(module_name);
+    let absent = Atom::known("erly_code_atomic_absent_xyz");
+
+    // Mixed candidate: the missing module fails preparation with `nofile`
+    // and nothing is loaded, including the good candidate.
+    assert_eq!(
+        live.atomic_load(&[
+            AtomicLoadItem::Binary {
+                module: module.clone(),
+                filename: format!("{module_name}.beam"),
+                binary: beam.clone(),
+            },
+            AtomicLoadItem::Module(absent.clone()),
+        ])
+        .expect("atomic_load mixed candidate"),
+        AtomicLoadOutcome::Failed(vec![(absent, AtomicLoadErrorReason::NoFile)])
+    );
+    assert_eq!(
+        live.is_loaded(&module).expect("is_loaded after failed mix"),
+        None,
+        "a failed atomic load must leave the candidate unloaded"
+    );
+    assert_eq!(
+        live.which(&module).expect("which after failed mix"),
+        None,
+        "the failed candidate must not appear on the code server"
+    );
+
+    // Solo candidate: accepted, loaded, and reported verbatim.
+    assert_eq!(
+        live.atomic_load(&[AtomicLoadItem::Binary {
+            module: module.clone(),
+            filename: format!("{module_name}.beam"),
+            binary: beam,
+        }])
+        .expect("atomic_load accepted candidate"),
+        AtomicLoadOutcome::Loaded
+    );
+    assert_eq!(
+        live.is_loaded(&module).expect("is_loaded after accept"),
+        Some(ModuleSource::File(format!("{module_name}.beam"))),
+        "the accepted candidate must be reported under the request's filename"
+    );
+
     live.close();
 }
 

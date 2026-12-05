@@ -21,6 +21,34 @@ pub(crate) fn unique_client_name(prefix: &str) -> String {
     format!("{prefix}_{seq}")
 }
 
+/// Compile `source` to BEAM bytes with the fixture's pinned `erlc`, for
+/// load requests that carry the object code inline. The source's
+/// `-module` attribute must name `module`, which also names the compiled
+/// output file. Panics with the compiler stderr when `erlc` fails.
+#[cfg(any(feature = "blocking", feature = "tokio"))]
+pub(crate) fn compile_beam_bytes(
+    fixture: &dreamvm_test_support::otp_harness::OtpFixture,
+    module: &str,
+    source: &str,
+) -> Vec<u8> {
+    let tmpdir = tempfile::tempdir().expect("compile tempdir for disposable beam");
+    let src_path = tmpdir.path().join(format!("{module}.erl"));
+    std::fs::write(&src_path, source).expect("write disposable source");
+    let mut cmd = dreamvm_test_support::otp_harness::otp_command_for(fixture.otp_version(), "erlc");
+    cmd.arg("+deterministic")
+        .arg("-o")
+        .arg(tmpdir.path())
+        .arg(&src_path);
+    let out = cmd.output().expect("spawn pinned erlc");
+    assert!(
+        out.status.success(),
+        "pinned erlc failed for {module}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let beam_path = tmpdir.path().join(format!("{module}.beam"));
+    std::fs::read(&beam_path).expect("read disposable compiled beam")
+}
+
 #[cfg(all(feature = "anchor", feature = "blocking"))]
 mod anchor;
 #[cfg(all(feature = "anchor", feature = "tokio"))]

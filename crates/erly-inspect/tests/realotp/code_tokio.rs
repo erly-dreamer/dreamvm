@@ -173,6 +173,22 @@ async fn code_tokio_methods_round_trip_against_real_otp() {
         client.atomic_load(&[]).await.expect("atomic_load empty"),
         AtomicLoadOutcome::Loaded
     );
+    // A preloaded module is refused at finish-loading: after preparation
+    // succeeds, OTP's finish-loading pass checks stickiness
+    // (`lib/kernel/src/code_server.erl:1222`), and the preloaded area is
+    // sticky. Observed against pinned OTP 29.1.2:
+    // `code:atomic_load([erlang])` returns {error, [{erlang,
+    // sticky_directory}]}.
+    assert_eq!(
+        client
+            .atomic_load(&[AtomicLoadItem::Module(Atom::known("erlang"))])
+            .await
+            .expect("atomic_load preloaded module"),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("erlang"),
+            AtomicLoadErrorReason::StickyDirectory
+        )])
+    );
     assert_eq!(
         client
             .atomic_load(&[AtomicLoadItem::Module(Atom::known(
@@ -185,6 +201,60 @@ async fn code_tokio_methods_round_trip_against_real_otp() {
             AtomicLoadErrorReason::NoFile
         )])
     );
+
+    // Disposable compiled BEAM: mixed with a missing module the request
+    // fails with `nofile` and the candidate stays unloaded; alone it is
+    // accepted, loaded, and reported under the request's filename.
+    // Observed against pinned OTP 29.1.2.
+    let module_name = "erly_code_tokio_atomic_probe";
+    let probe_source = format!("-module({module_name}).\n-export([hello/0]).\nhello() -> world.\n");
+    let beam = crate::compile_beam_bytes(&fixture, module_name, &probe_source);
+    let probe = Atom::known(module_name);
+    assert_eq!(
+        client
+            .atomic_load(&[
+                AtomicLoadItem::Binary {
+                    module: probe.clone(),
+                    filename: format!("{module_name}.beam"),
+                    binary: beam.clone(),
+                },
+                AtomicLoadItem::Module(Atom::known("erly_code_tokio_atomic_absent")),
+            ])
+            .await
+            .expect("atomic_load mixed candidate"),
+        AtomicLoadOutcome::Failed(vec![(
+            Atom::known("erly_code_tokio_atomic_absent"),
+            AtomicLoadErrorReason::NoFile
+        )])
+    );
+    assert_eq!(
+        client
+            .is_loaded(&probe)
+            .await
+            .expect("is_loaded after failed mix"),
+        None,
+        "a failed atomic load must leave the candidate unloaded"
+    );
+    assert_eq!(
+        client
+            .atomic_load(&[AtomicLoadItem::Binary {
+                module: probe.clone(),
+                filename: format!("{module_name}.beam"),
+                binary: beam,
+            }])
+            .await
+            .expect("atomic_load accepted candidate"),
+        AtomicLoadOutcome::Loaded
+    );
+    assert_eq!(
+        client
+            .is_loaded(&probe)
+            .await
+            .expect("is_loaded after accept"),
+        Some(ModuleSource::File(format!("{module_name}.beam"))),
+        "the accepted candidate must be reported under the request's filename"
+    );
+
     assert!(
         client
             .modified_modules()
