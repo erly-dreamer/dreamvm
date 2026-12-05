@@ -597,10 +597,12 @@ impl TypeCtx {
     }
 
     /// The raw constructor for `mu X. term | Cons(head, X)`, exposed
-    /// publicly for oracle round-tripping and tooling that reconstructs
-    /// the exact atom it observed. A value is either a terminator drawn
-    /// from `term` or another cons cell of `head` whose tail recurses;
-    /// this is the inner fixpoint behind the improper-list family.
+    /// for oracle round-tripping and tooling that reconstructs the exact
+    /// atom it observed. A value is either a terminator drawn from `term`
+    /// or another cons cell of `head` whose tail recurses; this is the
+    /// inner fixpoint behind the improper-list family. Unlike the
+    /// public list constructors it admits the bare terminator itself
+    /// (e.g. `done`), so it is a spine internal, not a list type.
     ///
     /// # When to use
     ///
@@ -608,10 +610,11 @@ impl TypeCtx {
     /// [`Self::maybe_improper_list`], or
     /// [`Self::nonempty_maybe_improper_list`]; reach for
     /// `improper_list_tail` only when you need the raw atom (oracle
-    /// round-trip, atom-equality test). The wrappers add the outer cons
-    /// (or empty list) that gives the result proper list shape; a bare
-    /// `term` value reached through `improper_list_tail` is the spine
-    /// terminator, and need not be a list itself.
+    /// round-trip, atom-equality test) or as the tail of an outer cons.
+    /// The wrappers add the outer cons (or empty list) that gives the
+    /// result proper list shape; a bare `term` value reached through
+    /// `improper_list_tail` is the spine terminator, and need not be a
+    /// list itself.
     pub fn improper_list_tail(&self, head: Type, term: Type) -> Type {
         self.positive_atom(AtomKind::ImproperList(ImproperListAtom::new(head, term)))
     }
@@ -627,14 +630,24 @@ impl TypeCtx {
     }
 
     /// `maybe_improper_list(head, term)`: zero-or-more `head` elements
-    /// whose spine is terminated by a value from `term`. This is the raw
-    /// fixpoint `mu X. term | Cons(head, X)`: the bare terminator is a
-    /// member and the empty list is a member exactly when `term` admits
-    /// it, matching OTP's `?list(head, term, ?unknown_qual)`
-    /// (`erl_types.erl::t_maybe_improper_list/2`). nil never joins the
-    /// spine on its own; it enters only through `term`.
+    /// whose spine is terminated by a value from `term`. Matches OTP's
+    /// `t_maybe_improper_list(Content, Termination)` (`erl_types.erl`):
+    /// an empty content or an empty termination leaves nothing, and the
+    /// empty list is a member exactly when `term` admits it
+    /// (`t_inf_aux(?nil, list(_, T, _)) = t_inf(?nil, T)`). The bare
+    /// terminator itself is never a member — `maybe_improper_list(atom(),
+    /// done)` does not admit `done` — and nil never joins the spine on
+    /// its own; it enters only through `term`.
     pub fn maybe_improper_list(&self, head: Type, term: Type) -> Type {
-        self.improper_list_tail(head, term)
+        if head == self.none() || term == self.none() {
+            return self.none();
+        }
+        let spine = self.improper_list(head, term);
+        if crate::ops::is_empty(self, self.intersection_pair(term, self.empty_list())) {
+            spine
+        } else {
+            self.union_pair(spine, self.empty_list())
+        }
     }
 
     /// `nonempty_maybe_improper_list(head, term)`: one-or-more `head`
@@ -1085,14 +1098,19 @@ mod tests {
         );
 
         let term = ctx.atom_any();
-        // OTP parity (`erl_types.erl`): the two-argument
-        // `maybe_improper_list` is the raw fixpoint `mu X. term |
-        // Cons(head, X)` and the nonempty variant is the one-or-more cons
-        // wrapper, identical to `nonempty_improper_list`. The terminator
-        // is `term` exactly; nil joins only through `term`.
+        // OTP parity (`erl_types.erl`): with a nil-excluding terminator
+        // the maybe form is the one-or-more cons spine (identical to the
+        // nonempty variant and to `nonempty_improper_list`), and the
+        // nonempty variant stays that spine; nil joins only through
+        // `term`, so the bare fixpoint spine atom is never the public
+        // maybe result.
         assert_eq!(
-            ctx.maybe_improper_list(element, term),
-            ctx.improper_list_tail(element, term)
+            ctx.maybe_improper_list(element, ctx.atom_lit(Atom::known("done"))),
+            ctx.improper_list(element, ctx.atom_lit(Atom::known("done")))
+        );
+        assert_ne!(
+            ctx.maybe_improper_list(element, ctx.atom_lit(Atom::known("done"))),
+            ctx.improper_list_tail(element, ctx.atom_lit(Atom::known("done")))
         );
         assert_eq!(
             ctx.nonempty_maybe_improper_list(element, term),
@@ -1120,8 +1138,11 @@ mod tests {
     /// Differential facts against pinned OTP 29.1.2 (`erl_types.erl`):
     /// `t_inf(maybe_improper_list(atom, done), [ready])` and
     /// `t_inf(.., nil)` are both `none`, and `t_cons(atom, done)` (what
-    /// the nonempty two-argument forms lower to) agrees. The terminator
-    /// is `term` exactly; nil is a member only when `term` admits it.
+    /// the nonempty two-argument forms lower to) agrees. The bare
+    /// terminator is never a member (`t_inf(maybe_improper_list(atom,
+    /// done), done)` is `none`), an empty content makes the whole list
+    /// empty (`t_maybe_improper_list(none, nil)` is `none`), and the
+    /// empty list is a member exactly when the termination admits it.
     #[test]
     fn parameterised_maybe_improper_lists_forward_their_terminator() {
         let ctx = TypeCtx::new();
@@ -1139,6 +1160,21 @@ mod tests {
             &ctx,
             ctx.intersection_pair(maybe, ctx.proper_list(ready))
         ));
+        // The bare terminator itself is outside (OTP 29.1.2:
+        // `t_inf(maybe_improper_list(atom(), done), done)` is `none`).
+        assert!(crate::ops::is_empty(
+            &ctx,
+            ctx.intersection_pair(maybe, done)
+        ));
+
+        // An empty content leaves nothing, not even the admitted nil
+        // (OTP 29.1.2: `t_maybe_improper_list(none, nil)` is `none`).
+        assert_eq!(
+            ctx.maybe_improper_list(ctx.none(), ctx.empty_list()),
+            ctx.none()
+        );
+        // An empty termination likewise.
+        assert_eq!(ctx.maybe_improper_list(atom, ctx.none()), ctx.none());
 
         let nonempty = ctx.nonempty_maybe_improper_list(atom, done);
         assert!(crate::ops::is_subtype(&ctx, one_done, nonempty));
@@ -1149,13 +1185,18 @@ mod tests {
         ));
 
         // With a nil-admitting terminator, the empty list joins the
-        // maybe form through `term` itself.
+        // maybe form through `term` itself; with `[]` as the terminator
+        // the whole list is the proper list of the content (OTP 29.1.2
+        // prints `maybe_improper_list(atom(), [])` as `[atom()]`).
         let maybe_nil_term = ctx.maybe_improper_list(atom, ctx.empty_list());
         assert!(crate::ops::is_subtype(
             &ctx,
             ctx.empty_list(),
             maybe_nil_term
         ));
+        let proper_atoms = ctx.proper_list(atom);
+        assert!(crate::ops::is_subtype(&ctx, maybe_nil_term, proper_atoms));
+        assert!(crate::ops::is_subtype(&ctx, proper_atoms, maybe_nil_term));
     }
 
     fn reduce_in_place_with_trace(values: &[u32]) -> (Type, Vec<(Type, Type)>, usize, usize) {

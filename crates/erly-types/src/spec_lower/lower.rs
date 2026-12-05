@@ -1076,8 +1076,14 @@ mod tests {
         );
         // Single improper still admitted.
         assert!(is_subtype(&ctx, cons_1_atom(&ctx), ty));
-        // The bare terminator itself is a member of the fixpoint.
-        assert!(is_subtype(&ctx, ctx.atom_lit(Atom::known("undefined")), ty));
+        // The bare terminator itself is NOT a member (OTP 29.1.2:
+        // `t_inf(maybe_improper_list(integer(), atom()), atom())` is
+        // `none`; the terminator only ends spines).
+        assert!(!is_subtype(
+            &ctx,
+            ctx.atom_lit(Atom::known("undefined")),
+            ty
+        ));
         // `atom()` does not admit nil, so no proper list is a member:
         // neither [] nor [1] terminates in a value of atom().
         assert!(!is_subtype(&ctx, ctx.empty_list(), ty));
