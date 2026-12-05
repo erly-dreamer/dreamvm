@@ -410,6 +410,13 @@ fn bdd_or_inner(
         return hit;
     }
     crate::widening::bump_node_count(ctx);
+    if crate::widening::over_node_budget(ctx) {
+        // Past the budget, stop expanding: return a placeholder without
+        // touching the children or the arena. The enclosing op discards
+        // the whole over-budget result, so the placeholder never escapes
+        // and nothing past this point is cached.
+        return ctx.any();
+    }
     let na = ctx.node(a);
     let nb = ctx.node(b);
     let result = match (na, nb) {
@@ -471,6 +478,13 @@ fn bdd_and_inner(
         return hit;
     }
     crate::widening::bump_node_count(ctx);
+    if crate::widening::over_node_budget(ctx) {
+        // Past the budget, stop expanding: return a placeholder without
+        // touching the children or the arena. The enclosing op discards
+        // the whole over-budget result, so the placeholder never escapes
+        // and nothing past this point is cached.
+        return ctx.any();
+    }
     let na = ctx.node(a);
     let nb = ctx.node(b);
     let result = match (na, nb) {

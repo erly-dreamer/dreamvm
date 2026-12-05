@@ -1191,4 +1191,60 @@ mod tests {
         }
         (types[0], trace)
     }
+
+    /// The recursive apply walk must stop expanding once its work passes
+    /// the configured `expand_limit`: a union whose full walk interns
+    /// hundreds of branches interns only about `expand_limit` nodes under
+    /// the cap, and the wrapper returns the conservative `any()` fallback.
+    #[test]
+    fn expand_limit_stops_the_union_walk_past_the_cap() {
+        use crate::ops;
+        use crate::widening::WideningParams as W;
+
+        let uncapped_ctx = TypeCtx::with_widening(W {
+            expand_limit: 0,
+            ..W::default()
+        });
+        let capped_ctx = TypeCtx::with_widening(W {
+            expand_limit: 50,
+            ..W::default()
+        });
+
+        // Two 300-literal positive chains: the binary union walk visits
+        // one pair per level, so the full walk performs ~300 uncached
+        // visits. Build with the raw apply op so construction stays out
+        // of the probe's budget; the next `sup` enters a fresh top-level
+        // scope that resets the counter.
+        let build = |ctx: &TypeCtx| {
+            let chain = |prefix: &str| {
+                let mut t = ctx.none();
+                for i in 0..300 {
+                    let lit = ctx.atom_lit(format!("{prefix}{i:03}").parse::<Atom>().unwrap());
+                    t = crate::bdd::apply::bdd_or(ctx, t, lit);
+                }
+                t
+            };
+            (chain("a"), chain("b"))
+        };
+        let (ua, ub) = build(&uncapped_ctx);
+        let (ca, cb) = build(&capped_ctx);
+
+        let uncapped_before = uncapped_ctx.nodes.borrow().len();
+        let uncapped = ops::sup(&uncapped_ctx, ua, ub);
+        let uncapped_delta = uncapped_ctx.nodes.borrow().len() - uncapped_before;
+        assert_ne!(uncapped, uncapped_ctx.any(), "uncapped walk completes");
+        assert!(
+            uncapped_delta > 100,
+            "the workload must exceed the cap without the stop: {uncapped_delta}"
+        );
+
+        let capped_before = capped_ctx.nodes.borrow().len();
+        let capped = ops::sup(&capped_ctx, ca, cb);
+        let capped_delta = capped_ctx.nodes.borrow().len() - capped_before;
+        assert_eq!(capped, capped_ctx.any(), "over-budget sup falls back");
+        assert!(
+            capped_delta <= 100,
+            "the walk must stop near the cap instead of completing: {capped_delta}"
+        );
+    }
 }
