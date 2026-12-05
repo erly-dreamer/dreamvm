@@ -21,8 +21,8 @@ use rustler::core_rustler::runtime::{
 };
 use rustler::types::{Truthy, atom};
 use rustler::{
-    Atom, Binary, Decoder, Encoder, Env, ErlOption, Error, LocalPid, MapIterator, NifResult,
-    OwnedBinary, Reference, Resource, ResourceArc, Term, TermType,
+    Atom, Binary, Decoder, Encoder, Env, ErlOption, Error, LocalPid, MapIterator, NewBinary,
+    NifResult, OwnedBinary, Reference, Resource, ResourceArc, Term, TermType,
 };
 
 /// Run `body` inside one normal NIF call and return its value.
@@ -262,6 +262,71 @@ fn bool_and_string_codecs_accept_only_their_rustler_shapes() {
         assert!(is_badarg(bytes_term(env, &[0xff]).decode::<String>()));
         assert!(is_badarg(bytes_term(env, &[0xff]).decode::<&str>()));
         assert!(is_badarg(atom_term(env, "text").decode::<String>()));
+    });
+}
+
+#[test]
+fn binary_views_read_heap_refc_and_builder_bytes_exactly() {
+    with_env(|env| {
+        let bytes: Vec<u8> = (0_u8..200).collect();
+        for len in [0, 9, 64, 65, 200] {
+            let mut builder = NewBinary::new(env, len);
+            builder.copy_from_slice(&bytes[..len]);
+            let term = Term::from(builder);
+            assert_eq!(ok(Binary::from_term(term)).as_slice(), &bytes[..len]);
+            assert_eq!(term, bytes_term(env, &bytes[..len]));
+        }
+
+        // A heap binary and a byte slice of it.
+        let heap = ok(Binary::from_term(bytes_term(env, &bytes[..40])));
+        assert_eq!(heap.as_slice(), &bytes[..40]);
+        let sub = ok(heap.make_subbinary(3, 20));
+        assert_eq!(sub.as_slice(), &bytes[3..23]);
+        let reread = ok(Binary::from_term(sub.to_term(env)));
+        assert_eq!(reread.as_slice(), &bytes[3..23]);
+    });
+}
+
+#[test]
+fn latin1_atom_constructors_agree_and_keep_rustlers_limits() {
+    with_env(|env| {
+        let name = "caf\u{e9}";
+        assert_eq!(ok(Atom::try_from_bytes(env, b"caf\xe9")), None);
+
+        let from_bytes = ok(Atom::from_bytes(env, b"caf\xe9"));
+        assert_eq!(ok(Atom::from_str(env, name)), from_bytes);
+        assert_eq!(
+            ok(Atom::try_from_bytes(env, b"caf\xe9")),
+            Some(from_bytes.clone())
+        );
+        let term = from_bytes.encode(env);
+        assert_eq!(ok(term.atom_to_string()), name);
+        assert_eq!(ok(Atom::from_term(term)), from_bytes);
+        assert!(from_bytes == term);
+
+        let longest = "\u{e9}".repeat(255);
+        assert_eq!(
+            ok(ok(Atom::from_str(env, &longest))
+                .encode(env)
+                .atom_to_string()),
+            longest
+        );
+        assert!(is_badarg(Atom::from_str(env, &format!("{longest}a"))));
+        assert!(is_badarg(Atom::from_bytes(env, &[0xe9; 256])));
+        assert!(is_badarg(Atom::try_from_bytes(env, &[0xe9; 256])));
+        assert!(is_badarg(Atom::from_str(env, "\u{15d}")));
+        assert!(is_badarg(Atom::from_str(env, &"\u{e9}".repeat(1 << 20))));
+        assert_eq!(
+            ok(Atom::try_from_bytes(env, b"ok")),
+            Some(ok(Atom::from_str(env, "ok")))
+        );
+        assert_eq!(
+            ok(Atom::try_from_bytes(
+                env,
+                b"an_absent_ascii_atom_longer_than_inline"
+            )),
+            None
+        );
     });
 }
 

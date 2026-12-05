@@ -162,7 +162,6 @@ pub(crate) trait ErasedBridge {
     fn pid_raw(&self) -> Option<RawWord>;
     fn make_ref_raw(&self) -> RawWord;
     fn intern_atom(&self, name: &str) -> Result<u32, Error>;
-    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<u32, Error>;
     fn existing_atom(&self, name: &str) -> Option<u32>;
     fn make_badarg_raw(&self) -> RawWord;
     fn tuple2_raw(&self, a: RawWord, b: RawWord) -> RawWord;
@@ -199,6 +198,7 @@ pub(crate) trait ErasedBridge {
     fn bitstring_bit_at(&self, raw: RawWord, rel_bit: usize) -> Option<u8>;
     fn bitstring_read_u64(&self, raw: RawWord, rel_bit: usize, count: usize) -> Option<u64>;
     fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord);
+    fn release_owned_binary_raw(&self, owned: OwnedNifBinary) -> RawWord;
     fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord;
     fn alloc_resource_bytes_raw(&self, bytes: &[u8], resource: ColdRef) -> RawWord;
     fn encode_i64_slow(&self, v: i64) -> RawWord;
@@ -265,14 +265,6 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
     fn intern_atom(&self, name: &str) -> Result<u32, Error> {
         self.bridge
             .intern_atom(name)
-            .map(NifAtom::as_u32)
-            .map_err(map_bridge_err)
-    }
-
-    #[inline]
-    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<u32, Error> {
-        self.bridge
-            .intern_atom_latin1(bytes)
             .map(NifAtom::as_u32)
             .map_err(map_bridge_err)
     }
@@ -537,6 +529,10 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
         (b.as_slice(), b.to_term(self.bridge).raw())
     }
 
+    fn release_owned_binary_raw(&self, owned: OwnedNifBinary) -> RawWord {
+        owned.release(self.bridge).raw()
+    }
+
     fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord {
         let mut nb = BridgeNewBinary::new(self.bridge, bytes.len())
             .expect("NewBinary size within MAX_NIF_BINARY_BYTES");
@@ -798,12 +794,24 @@ impl DirectBytePinArena {
         }
     }
 
-    fn pin_small(&self, bytes: &[u8]) -> &[u8] {
-        let len = bytes.len();
-        let mut arr = [0u8; ON_HEAP_BIN_LIMIT];
-        if let Some(dst) = arr.get_mut(..len) {
-            dst.copy_from_slice(bytes);
+    /// Pin `len` bytes written by `fill`, which must initialize its whole
+    /// destination. Small payloads land in a page slot; larger ones in one
+    /// tracked allocation.
+    fn pin_with(&self, len: usize, fill: impl FnOnce(&mut [u8])) -> &[u8] {
+        if len <= ON_HEAP_BIN_LIMIT {
+            let mut arr = [0u8; ON_HEAP_BIN_LIMIT];
+            fill(&mut arr[..len]);
+            return self.pin_small(arr, len);
         }
+        let mut tracked: Vec<u8, OriginAlloc<BinaryOrigin>> =
+            Vec::with_capacity_in(len, OriginAlloc::new());
+        tracked.resize(len, 0);
+        fill(&mut tracked);
+        self.pin_large(DirectPinnedBytes::Owned(tracked.into_boxed_slice()))
+    }
+
+    /// Pin the first `len` bytes of `arr`; `len <= ON_HEAP_BIN_LIMIT`.
+    fn pin_small(&self, arr: [u8; ON_HEAP_BIN_LIMIT], len: usize) -> &[u8] {
         let idx = self.small_count.get();
         self.small_count.set(idx + 1);
         let page_idx = idx / DIRECT_SMALL_PIN_SLOTS;
@@ -815,8 +823,7 @@ impl DirectBytePinArena {
         for _ in 0..page_idx {
             page = page.next.get_or_init(DirectSmallPinPage::new).as_ref();
         }
-        let slot = page.slots.get(slot_idx).unwrap_or(&page.slots[0]);
-        &slot.get_or_init(|| arr)[..len]
+        &page.slots[slot_idx].get_or_init(|| arr)[..len]
     }
 
     fn pin_large(&self, item: DirectPinnedBytes) -> &[u8] {
@@ -828,18 +835,7 @@ impl DirectBytePinArena {
         for _ in 0..page_idx {
             page = page.next.get_or_init(DirectRefcPinPage::new).as_ref();
         }
-        let slot = page.slots.get(slot_idx).unwrap_or(&page.slots[0]);
-        slot.get_or_init(|| item).as_slice()
-    }
-
-    fn pin_vec(&self, bytes: Vec<u8>) -> &[u8] {
-        if bytes.len() <= ON_HEAP_BIN_LIMIT {
-            return self.pin_small(&bytes);
-        }
-        let mut tracked: Vec<u8, OriginAlloc<BinaryOrigin>> =
-            Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
-        tracked.extend_from_slice(&bytes);
-        self.pin_large(DirectPinnedBytes::Owned(tracked.into_boxed_slice()))
+        page.slots[slot_idx].get_or_init(|| item).as_slice()
     }
 }
 
@@ -864,14 +860,13 @@ fn direct_pin_refc_arc<'a>(
     }
 }
 
-fn direct_unpack_heap_bin(words: &[RawWord], byte_off: usize, byte_len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(byte_len);
-    for idx in 0..byte_len {
+/// Copy `out.len()` bytes starting at `byte_off` out of a heap binary's packed
+/// data words. Callers pass `words` covering at least `byte_off + out.len()` bytes.
+fn unpack_heap_bin_bytes(words: &[RawWord], byte_off: usize, out: &mut [u8]) {
+    for (idx, byte) in out.iter_mut().enumerate() {
         let abs = byte_off + idx;
-        let w = words.get(abs >> 3)?.0;
-        out.push(((w >> ((abs & 7) * 8)) & 0xFF) as u8);
+        *byte = (words[abs >> 3].0 >> ((abs & 7) * 8)) as u8;
     }
-    Some(out)
 }
 
 struct DirectNifCallState<'ctx, 'call, 'vm> {
@@ -950,23 +945,6 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
             .call_ctx
             .atoms
             .try_intern(name)
-            .map_err(|_| Error::RaiseAtom("system_limit"))
-    }
-
-    #[inline]
-    fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<u32, Error> {
-        if bytes.len() > 255 {
-            return Err(Error::BadArg);
-        }
-        let mut s = String::with_capacity(bytes.len());
-        for &b in bytes {
-            s.push(b as char);
-        }
-        self.state
-            .borrow()
-            .call_ctx
-            .atoms
-            .try_intern(&s)
             .map_err(|_| Error::RaiseAtom("system_limit"))
     }
 
@@ -1155,20 +1133,10 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
                     let len = RawWord::header_payload(hdr);
                     let data_words = len.div_ceil(8);
                     let words = tail.get(1..1 + data_words).ok_or(Error::BadArg)?;
-                    if len <= ON_HEAP_BIN_LIMIT {
-                        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                        for i in 0..len {
-                            let w = words.get(i >> 3).map_or(0, |rw| rw.0);
-                            if let Some(slot) = buf.get_mut(i) {
-                                *slot = ((w >> ((i & 7) * 8)) & 0xFF) as u8;
-                            }
-                        }
-                        FastBin::Pinned(self.pins.pin_small(&buf[..len]))
-                    } else {
-                        let unpacked =
-                            direct_unpack_heap_bin(words, 0, len).ok_or(Error::BadArg)?;
-                        FastBin::Pinned(self.pins.pin_vec(unpacked))
-                    }
+                    FastBin::Pinned(
+                        self.pins
+                            .pin_with(len, |out| unpack_heap_bin_bytes(words, 0, out)),
+                    )
                 }
                 HDR_REFC_BIN => {
                     let len = RawWord::header_payload(hdr);
@@ -1214,9 +1182,9 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
                                 let data_words = total.div_ceil(8);
                                 let words =
                                     orig_tail.get(1..1 + data_words).ok_or(Error::BadArg)?;
-                                let unpacked = direct_unpack_heap_bin(words, byte_off, byte_len)
-                                    .ok_or(Error::BadArg)?;
-                                FastBin::Pinned(self.pins.pin_vec(unpacked))
+                                FastBin::Pinned(self.pins.pin_with(byte_len, |out| {
+                                    unpack_heap_bin_bytes(words, byte_off, out);
+                                }))
                             }
                             _ => return Err(Error::BadArg),
                         }
@@ -1229,13 +1197,14 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         };
         match fast {
             FastBin::Pinned(slice) => Ok((slice, raw)),
-            FastBin::NeedBitShift => {
-                let (bytes, out_raw): (Vec<u8>, RawWord) = self.with_bridge(|benv| {
-                    let b = NifBinary::from_term(benv.brand_raw(raw)).map_err(map_bridge_err)?;
-                    Ok::<_, Error>((b.as_slice().to_vec(), b.to_term(benv).raw()))
-                })?;
-                Ok((self.pins.pin_vec(bytes), out_raw))
-            }
+            FastBin::NeedBitShift => self.with_bridge(|benv| {
+                let b = NifBinary::from_term(benv.brand_raw(raw)).map_err(map_bridge_err)?;
+                let bytes = b.as_slice();
+                let pinned = self
+                    .pins
+                    .pin_with(bytes.len(), |out| out.copy_from_slice(bytes));
+                Ok((pinned, b.to_term(benv).raw()))
+            }),
         }
     }
 
@@ -1283,9 +1252,12 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
     }
 
     fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord) {
-        let bin_raw = self.with_bridge(|benv| owned.release(benv).raw());
-        self.pin_binary(bin_raw)
+        self.pin_binary(self.release_owned_binary_raw(owned))
             .expect("released OwnedNifBinary is a valid binary")
+    }
+
+    fn release_owned_binary_raw(&self, owned: OwnedNifBinary) -> RawWord {
+        self.with_bridge(|benv| owned.release(benv).raw())
     }
 
     fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord {
@@ -2480,7 +2452,10 @@ pub use self::CoreTruthy as Truthy;
 // `ListIterator<'a>` & `MapIterator<'a>`
 // ============================================================================
 
-/// Zero-staging iterator over a BEAM list's cons spine.
+/// Iterator over a BEAM list's elements, read from its cons cells in place.
+///
+/// As in Rustler, [`Iterator::next`] panics on an improper tail;
+/// [`ListIterator::next_checked`] returns [`Error::BadArg`] instead.
 pub struct CoreListIterator<'a> {
     env: Env<'a>,
     cursor: RawWord,
@@ -2613,7 +2588,8 @@ impl<'a> Binary<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BadArg`] for invalid iodata or raises `system_limit` on overflow.
+    /// Returns [`Error::BadArg`] for invalid iodata and `Error::RaiseAtom("system_limit")`
+    /// when the flattened size would exceed 256 MiB; returned from a NIF, the latter raises.
     #[inline]
     pub fn from_iolist(term: Term<'a>) -> NifResult<Self> {
         let (bytes, raw) = term.env.0.bridge.pin_iolist(term.raw)?;
@@ -2655,7 +2631,7 @@ impl<'a> Binary<'a> {
         self.bytes
     }
 
-    /// Create a zero-copy 4-word `HDR_SUB_BIN` slice over `offset..offset + length`.
+    /// Create a binary that views `offset..offset + length` of this binary.
     ///
     /// # Errors
     ///
@@ -2815,12 +2791,18 @@ pub use self::OwnedBinary as CoreOwnedBinary;
 
 impl OwnedBinary {
     /// Allocate a zero-initialized `OwnedBinary` of `size` bytes.
+    ///
+    /// Returns `None` when `size` exceeds the `256 MiB` binary ceiling or the
+    /// buffer cannot be allocated.
     #[inline]
     pub fn new(size: usize) -> Option<Self> {
         OwnedNifBinary::new(size).map(Self)
     }
 
     /// Copy `src` into a fresh `OwnedBinary`.
+    ///
+    /// Returns `None` when `src` exceeds the `256 MiB` binary ceiling or the
+    /// buffer cannot be allocated.
     #[inline]
     pub fn from_unowned(src: &Binary<'_>) -> Option<Self> {
         OwnedNifBinary::from_slice(src.as_slice()).map(Self)
@@ -2983,7 +2965,12 @@ impl fmt::Debug for OwnedBinary {
     }
 }
 
-/// Call-scoped mutable binary builder (`<= 64 B` stack inline, `> 64 B` zero-copy `OwnedNifBinary`).
+/// Call-scoped mutable binary builder.
+///
+/// The bytes are written into one tracked owned buffer. Converting the builder
+/// into a [`Binary`] or [`Term`] publishes them as a heap binary when they fit
+/// in 64 bytes and otherwise moves the buffer into a reference-counted binary
+/// without copying.
 pub struct NewBinary<'a> {
     env: Env<'a>,
     owned: OwnedNifBinary,
@@ -2995,11 +2982,12 @@ impl<'a> NewBinary<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if `size` exceeds `MAX_NIF_BINARY_BYTES` (`256 MiB`).
+    /// Panics if `size` exceeds the `256 MiB` binary ceiling or the buffer
+    /// cannot be allocated.
     #[inline]
     pub fn new(env: Env<'a>, size: usize) -> Self {
-        let owned =
-            OwnedNifBinary::new(size).expect("NewBinary::new exceeded MAX_NIF_BINARY_BYTES");
+        let owned = OwnedNifBinary::new(size)
+            .expect("NewBinary::new exceeded the binary ceiling or could not allocate");
         Self { env, owned }
     }
 
@@ -3044,9 +3032,13 @@ impl<'a> From<NewBinary<'a>> for Binary<'a> {
 }
 
 impl<'a> From<NewBinary<'a>> for Term<'a> {
+    /// Publish the builder as a term without pinning a byte view.
     #[inline]
     fn from(nb: NewBinary<'a>) -> Self {
-        Binary::from(nb).term
+        Term {
+            env: nb.env,
+            raw: nb.env.0.bridge.release_owned_binary_raw(nb.owned),
+        }
     }
 }
 
@@ -3087,8 +3079,7 @@ impl Atom {
     /// Returns [`Error::BadArg`] when `term` is not an atom.
     #[inline]
     pub fn from_term(term: Term<'_>) -> NifResult<Self> {
-        let s = term.atom_to_string()?;
-        erly_symbols::Atom::from_utf8(s.as_bytes())
+        dreamvm_core_word::erly_bridge::resolve_erly_atom(term.env.0.atoms, term.raw)
             .map(Self)
             .map_err(|_| Error::BadArg)
     }
@@ -3105,11 +3096,9 @@ impl Atom {
     ///
     /// Returns [`Error::BadArg`] if `bytes.len() > 255`.
     pub fn from_bytes(env: Env<'_>, bytes: &[u8]) -> NifResult<Self> {
-        let id = env.0.bridge.intern_atom_latin1(bytes)?;
-        let name = env.0.atoms.resolve(id).ok_or(Error::BadArg)?;
-        erly_symbols::Atom::from_utf8(name.as_bytes())
-            .map(Self)
-            .map_err(|_| Error::BadArg)
+        let atom = erly_symbols::Atom::from_latin1(bytes).map_err(|_| Error::BadArg)?;
+        env.0.bridge.intern_atom(atom.as_str())?;
+        Ok(Self(atom))
     }
 
     /// Probe an existing Latin-1 atom (`<= 255` bytes) without interning it.
@@ -3121,26 +3110,24 @@ impl Atom {
         if bytes.len() > 255 {
             return Err(Error::BadArg);
         }
-        let id = if let Ok(s) = core::str::from_utf8(bytes)
-            && bytes.is_ascii()
+        // ASCII names are probed borrowed; the atom is built only on a hit.
+        if bytes.is_ascii()
+            && let Ok(name) = core::str::from_utf8(bytes)
         {
-            let Some(id) = env.0.bridge.existing_atom(s) else {
-                return Ok(None);
-            };
-            id
-        } else {
-            let mut s = String::with_capacity(bytes.len());
-            for &b in bytes {
-                s.push(b as char);
-            }
-            let Some(id) = env.0.bridge.existing_atom(&s) else {
-                return Ok(None);
-            };
-            id
-        };
-        let resolved = env.0.atoms.resolve(id).ok_or(Error::BadArg)?;
-        let atom = erly_symbols::Atom::from_utf8(resolved.as_bytes()).map_err(|_| Error::BadArg)?;
-        Ok(Some(Self(atom)))
+            return env
+                .0
+                .bridge
+                .existing_atom(name)
+                .map(|_| erly_symbols::Atom::from_utf8(bytes).map(Self))
+                .transpose()
+                .map_err(|_| Error::BadArg);
+        }
+        let atom = erly_symbols::Atom::from_latin1(bytes).map_err(|_| Error::BadArg)?;
+        Ok(env
+            .0
+            .bridge
+            .existing_atom(atom.as_str())
+            .map(|_| Self(atom)))
     }
 
     /// Intern a Latin-1 string (`<= 255` codepoints, each `<= U+00FF`) in `env`.
@@ -3149,17 +3136,15 @@ impl Atom {
     ///
     /// Returns [`Error::BadArg`] if `name` exceeds 255 codepoints or contains non-Latin-1 chars.
     pub fn from_str(env: Env<'_>, name: &str) -> NifResult<Self> {
-        if name.is_ascii() {
-            return Self::from_bytes(env, name.as_bytes());
+        // 255 Latin-1 codepoints take at most 510 UTF-8 bytes.
+        if name.len() > 510 || name.chars().any(|ch| u32::from(ch) > u32::from(u8::MAX)) {
+            return Err(Error::BadArg);
         }
-        let mut latin1 = Vec::with_capacity(name.len().min(255));
-        for ch in name.chars() {
-            if latin1.len() == 255 || u32::from(ch) > u32::from(u8::MAX) {
-                return Err(Error::BadArg);
-            }
-            latin1.push(ch as u8);
-        }
-        Self::from_bytes(env, &latin1)
+        // Interning enforces the 255-codepoint limit.
+        env.0.bridge.intern_atom(name)?;
+        erly_symbols::Atom::try_from(name)
+            .map(Self)
+            .map_err(|_| Error::BadArg)
     }
 }
 
