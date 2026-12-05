@@ -398,7 +398,9 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
         let (tag, event_reply, resumed, _, _) = view::resume_host_blocking(
             vm.node(),
             "host_contract".into(),
-            Wrapped { value: continuation },
+            Wrapped {
+                value: continuation,
+            },
             Wrapped { value: controlled },
             Some(assigns.clone()),
             true,

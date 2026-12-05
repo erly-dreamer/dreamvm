@@ -1192,17 +1192,8 @@ mod tests {
                 .map(|slot| slot.field.to_string())
                 .collect::<Vec<_>>(),
             [
-                "route",
-                "class",
-                "title",
-                "busy",
-                "detail",
-                "bounds",
-                "tip",
-                "position",
-                "x",
-                "radius",
-                "rows",
+                "route", "class", "title", "busy", "detail", "bounds", "tip", "position", "x",
+                "radius", "rows",
             ]
         );
     }
@@ -1443,10 +1434,7 @@ mod tests {
         ))
         .expect_err("duplicate tag must fail")
         .to_string();
-        assert!(
-            duplicate_tag.contains("unique"),
-            "got {duplicate_tag:?}"
-        );
+        assert!(duplicate_tag.contains("unique"), "got {duplicate_tag:?}");
         let tuple_variant = derive_event(syn::parse_quote!(
             enum Event {
                 Tuple(i64),

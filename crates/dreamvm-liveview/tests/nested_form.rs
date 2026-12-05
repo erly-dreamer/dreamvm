@@ -138,7 +138,10 @@ fn decode_state(term: OwnedTerm) -> State {
         term.decode().expect("actual typed Ready result");
     assert_eq!(tag, atom("ready"));
     assert_eq!(reply, atom("nil"), "fixture callbacks never reply");
-    assert!(pushes.is_empty(), "fixture callbacks never push: {pushes:?}");
+    assert!(
+        pushes.is_empty(),
+        "fixture callbacks never push: {pushes:?}"
+    );
     assert_eq!(navigation, atom("nil"), "fixture callbacks never navigate");
     state
 }
@@ -248,10 +251,13 @@ fn nested_records_accept_known_aliases_but_refuse_ambiguity_shape_and_missing_re
         None,
     )
     .unwrap();
-    assert_eq!(nil.draft.unwrap(), Draft {
-        label: "nil optional".into(),
-        note: None
-    });
+    assert_eq!(
+        nil.draft.unwrap(),
+        Draft {
+            label: "nil optional".into(),
+            note: None
+        }
+    );
     let deep = event(
         vm.node(),
         "deep",
