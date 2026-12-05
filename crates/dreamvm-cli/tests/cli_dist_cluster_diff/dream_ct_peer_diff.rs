@@ -1,5 +1,6 @@
 //! Differentials on the `?CT_PEER()` peer node, against the pinned OTP:
-//! that the child survives its origin, and that it is a real node rather than
+//! that the child stays up and answering while its origin runs (eight
+//! samples over two seconds), and that it is a real node rather than
 //! an empty VM.
 //!
 //! Both tests start their peer through the engine under test and read it back
@@ -62,13 +63,16 @@ use crate::support;
 /// regression in that mapping cannot pass by finding some other installed
 /// `dreamvm`.
 fn dream_path_env() -> std::ffi::OsString {
-    let mut path =
-        std::ffi::OsString::from(support::dream_bin().parent().expect("bin has a parent"));
-    if let Some(existing) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(existing);
-    }
-    path
+    let mut parts = vec![
+        support::dream_bin()
+            .parent()
+            .expect("bin has a parent")
+            .to_path_buf(),
+    ];
+    parts.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(&parts).expect("join peer PATH")
 }
 
 fn stdout_of(cmd: &mut Command) -> String {
@@ -121,7 +125,7 @@ const EXPECTED: &[&str] = &[
 ];
 
 #[test]
-fn peer_start_link_child_survives_its_origin_like_otp() {
+fn peer_start_link_child_stays_up_while_its_origin_runs_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
@@ -153,8 +157,8 @@ fn peer_start_link_child_survives_its_origin_like_otp() {
     let otp = peer_lines(&otp_out);
     assert_eq!(
         otp, EXPECTED,
-        "OTP sanity: a `peer:start_link/1` child must stay up and reachable for \
-         its origin's lifetime.\n--- OTP ---\n{otp:#?}\n(full: {otp_out:?})"
+        "OTP sanity: a `peer:start_link/1` child must stay up and reachable \
+         while its origin runs.\n--- OTP ---\n{otp:#?}\n(full: {otp_out:?})"
     );
 
     let dream_out = stdout_of(

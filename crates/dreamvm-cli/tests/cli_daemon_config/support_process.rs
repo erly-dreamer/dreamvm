@@ -18,11 +18,20 @@ fn sh(script: &str) -> Command {
 
 #[test]
 fn a_child_writing_more_than_a_pipe_buffer_finishes_with_every_byte() {
-    let run = run_bounded(sh("head -c 1048576 /dev/zero"), Duration::from_secs(10));
+    // One child, both pipes over their buffers at once: stdout then stderr.
+    // A runner that drains only one stream would wedge the other.
+    let run = run_bounded(
+        sh("head -c 1048576 /dev/zero; head -c 1048576 /dev/zero 1>&2"),
+        Duration::from_secs(10),
+    );
 
     assert!(!run.timed_out, "a chatty child is not a slow child");
     assert_eq!(run.code(), 0);
     assert_eq!(run.stdout.len(), 1 << 20);
+    assert_eq!(run.stderr.len(), 1 << 20);
+    // Every byte drained, not just the right number of them.
+    assert!(run.stdout.bytes().all(|b| b == 0));
+    assert!(run.stderr.bytes().all(|b| b == 0));
 }
 
 #[test]

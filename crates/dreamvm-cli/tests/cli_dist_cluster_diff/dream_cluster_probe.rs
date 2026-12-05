@@ -7,15 +7,16 @@ use predicates::prelude::*;
 use support::cli::dreamvm_cli;
 
 // ---------------------------------------------------------------------------
-// `cluster` subcommand (v0.5 Z1)
+// `cluster` subcommand
 // ---------------------------------------------------------------------------
 
 #[test]
 fn cluster_ping_unreachable_peer_reports_pang() {
     // No peer is listening, so the dial fails: `cluster ping` prints `pang`
-    // (the net_adm:ping value) and uses the unreachable exit class, never a
-    // panic. Self-contained: it does not require EPMD to be running because the
-    // EPMD lookup itself failing is a connect failure -> pang.
+    // (the net_adm:ping value) on stdout and nothing else, and uses the
+    // unreachable exit class, never a panic. Self-contained: it does not
+    // require EPMD to be running because the EPMD lookup itself failing is a
+    // connect failure -> pang.
     dreamvm_cli()
         .args([
             "cluster",
@@ -26,7 +27,7 @@ fn cluster_ping_unreachable_peer_reports_pang() {
         ])
         .assert()
         .code(1)
-        .stdout(predicate::str::contains("pang"));
+        .stdout(predicate::str::diff("pang\n"));
 }
 
 #[test]
