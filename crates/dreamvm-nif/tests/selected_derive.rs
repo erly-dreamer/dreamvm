@@ -17,6 +17,8 @@ fn selected_derives_choose_the_dependency_owned_backend() {
     cases.pass("tests/ui-selected/selected_named_variant.rs");
     cases.pass("tests/ui-selected/term_inferred_wire_name_legal.rs");
     cases.compile_fail("tests/ui-selected/term_untagged_removed.rs");
+    cases.compile_fail("tests/ui-selected/term_tag_on_positional_field_removed.rs");
+    cases.compile_fail("tests/ui-selected/term_tuple_on_unit_variant_removed.rs");
     cases.compile_fail("tests/ui-selected/term_wire_name_too_long.rs");
     cases.compile_fail("tests/ui-selected/term_inferred_wire_name_too_long.rs");
     cases.compile_fail("tests/ui-selected/inspect_container_attr_removed.rs");

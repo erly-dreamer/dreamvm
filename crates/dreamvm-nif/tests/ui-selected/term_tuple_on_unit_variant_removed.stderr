@@ -1,0 +1,6 @@
+error: `#[term(tuple)]` is only needed on a named enum variant; a unit variant encodes as a bare atom and an unnamed variant is already a tagged tuple
+ --> tests/ui-selected/term_tuple_on_unit_variant_removed.rs:5:5
+  |
+5 | /     #[term(tuple)]
+6 | |     Reset,
+  | |_________^

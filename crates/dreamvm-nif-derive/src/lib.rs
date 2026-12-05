@@ -22,9 +22,10 @@
 //!
 //! #[derive(Encode, Decode)]
 //! enum Reply {
-//!     ok,
-//!     error { reason: String },
+//!     Ok,
+//!     Error { reason: String },
 //! }
+//! // `Ok` encodes as the atom `ok`; `Error { reason }` as `{error, #{reason => ...}}`.
 //! ```
 
 mod beam_codec;
@@ -145,8 +146,9 @@ fn check_atom_length(name: &str, spanned: &impl quote::ToTokens) -> syn::Result<
 
 fn parse_wire_name(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<String> {
     let lit = meta.value()?.parse::<syn::LitStr>()?;
-    check_atom_length(&lit.value(), &lit)?;
-    Ok(lit.value())
+    let name = lit.value();
+    check_atom_length(&name, &lit)?;
+    Ok(name)
 }
 
 fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
@@ -183,9 +185,9 @@ fn parse_term_attrs(attrs: &[syn::Attribute]) -> syn::Result<TermAttrs> {
                 out.tag = Some(parse_wire_name(&meta)?);
             } else {
                 return Err(meta.error(
-                    "unknown `#[term(...)]` option; expected one of: `tuple`, \
-                     `tag = \"...\"`, `rename = \"...\"`, `default`, \
-                     `byte_list`",
+                    "unknown `#[term(...)]` option; recognized options are `tuple`, \
+                     `tag = \"...\"`, `rename = \"...\"`, `default`, and `byte_list`, \
+                     each valid only where the derive supports it",
                 ));
             }
             Ok(())
@@ -288,7 +290,7 @@ fn validate_term_attribute_locations(input: &DeriveInput) -> syn::Result<()> {
                 if attrs.tuple && !matches!(variant.fields, Fields::Named(_)) {
                     return Err(syn::Error::new_spanned(
                         variant,
-                        "`#[term(tuple)]` is only needed on a named enum variant; unnamed variants are already tagged tuples",
+                        "`#[term(tuple)]` is only needed on a named enum variant; a unit variant encodes as a bare atom and an unnamed variant is already a tagged tuple",
                     ));
                 }
                 validate_field_attribute_locations(
@@ -318,14 +320,29 @@ fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> sy
                 "`#[term(byte_list)]` only applies to a field containing `Vec<u8>`",
             ));
         }
-        if tuple_shaped {
-            if attrs.rename.is_some() || attrs.tag.is_some() || attrs.tuple || attrs.default {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "`rename` and `default` apply only to map fields; tuple fields are positional",
-                ));
-            }
-        } else if attrs.tuple || attrs.tag.is_some() {
+        let offending = if tuple_shaped {
+            [
+                attrs.rename.is_some().then_some("rename = \"...\""),
+                attrs.tag.is_some().then_some("tag = \"...\""),
+                attrs.tuple.then_some("tuple"),
+                attrs.default.then_some("default"),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+        } else {
+            None
+        };
+        if let Some(offending) = offending {
+            return Err(syn::Error::new_spanned(
+                field,
+                format!(
+                    "`#[term({offending})]` does not apply to a positional tuple field; \
+                     tuple fields are positional"
+                ),
+            ));
+        }
+        if !tuple_shaped && (attrs.tuple || attrs.tag.is_some()) {
             return Err(syn::Error::new_spanned(
                 field,
                 "a map field supports `#[term(rename = \"...\")]` or `#[term(default)]`",
@@ -987,8 +1004,9 @@ pub fn native_resource(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Derive `NifResource` with deterministic compile-time
-/// `LAYOUT_HASH` (`#[resource(name = "...")]` optional).
+/// Derive `NifResource` with deterministic compile-time `LAYOUT_HASH`
+/// (`#[resource(name = "...")]` optional, `#[resource(on_owner_down = path)]`
+/// optional).
 #[proc_macro_derive(Resource, attributes(resource))]
 pub fn derive_resource(item: TokenStream) -> TokenStream {
     let input = parse_macro_input!(item as DeriveInput);
@@ -1024,7 +1042,7 @@ fn expand_derive_resource(
         let syn::Meta::List(list) = &attr.meta else {
             return Err(syn::Error::new_spanned(
                 attr,
-                "expected `#[resource(name = \"...\")]`",
+                "expected `#[resource(name = \"...\")]` or `#[resource(on_owner_down = path)]`",
             ));
         };
         attr_tokens = Some(list.tokens.clone());
@@ -1153,8 +1171,9 @@ fn expand_resource(
                     return Err(meta.error("duplicate `name` option"));
                 }
                 let lit = meta.value()?.parse::<syn::LitStr>()?;
-                check_atom_length(&lit.value(), &lit)?;
-                name = Some(lit.value());
+                let parsed_name = lit.value();
+                check_atom_length(&parsed_name, &lit)?;
+                name = Some(parsed_name);
                 Ok(())
             } else if meta.path.is_ident("on_owner_down") {
                 if on_owner_down.is_some() {
@@ -3071,6 +3090,17 @@ mod tests {
             error.to_string().contains("duplicate `#[resource(...)]`"),
             "got: {error}"
         );
+    }
+
+    #[test]
+    fn bare_resource_helper_names_the_owner_down_option() {
+        let input: DeriveInput = syn::parse_quote! {
+            #[resource]
+            struct Probe;
+        };
+        let error = expand_derive_resource(input, ExpansionTarget::Component)
+            .expect_err("a bare helper attribute must be rejected");
+        assert!(error.to_string().contains("on_owner_down"), "got: {error}");
     }
 
     #[test]

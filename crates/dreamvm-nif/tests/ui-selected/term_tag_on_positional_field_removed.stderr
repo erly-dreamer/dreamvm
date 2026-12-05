@@ -1,0 +1,5 @@
+error: `#[term(tag = "...")]` does not apply to a positional tuple field; tuple fields are positional
+ --> tests/ui-selected/term_tag_on_positional_field_removed.rs:4:19
+  |
+4 | struct Point(u64, #[term(tag = "x")] u64);
+  |                   ^^^^^^^^^^^^^^^^^^^^^^
