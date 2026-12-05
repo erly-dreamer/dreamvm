@@ -1838,18 +1838,20 @@ fn unknown_tag_rejected() {
         }
         other => panic!("expected UnknownTag, got {other:?}"),
     }
+    assert!(conn.is_failed(), "an unknown tag must fail the connection");
 }
 
 /// A frame whose first byte is 131 (VERSION_MAGIC) but whose second byte is
-/// NOT 'D' (TAG_DIST_HEADER) is not a valid OTP distribution frame.  OTP's
-/// canonical shapes are:
-///   - `'D'` (68, `DOP_DIST_HEADER`) at byte 0: atom-cache header.
+/// neither `'D'` (TAG_DIST_HEADER) nor a fragment tag (`'E'`/`'F'`) is not a
+/// valid OTP distribution frame.  OTP's canonical shapes are:
 ///   - `'p'` (112, PASS_THROUGH) at byte 0: legacy pass-through.
 ///   - `131 'D' ...` (131 followed by 68): native OTP atom-cache path.
+///   - `131 'E'/'F' ...`: version-prefixed fragment frames (accepted by the
+///     parser and reassembled when `DFLAG_FRAGMENTS` is negotiated).
 ///
-/// Bare ETF (131 followed by anything other than 'D') has no authority in
-/// the OTP dist protocol spec; accepting it defensively is the
-/// coerce-on-malformed antipattern.
+/// Bare ETF (131 followed by any other tag) has no authority in the OTP dist
+/// protocol spec; accepting it defensively is the coerce-on-malformed
+/// antipattern.
 ///
 /// Reference: `erts/emulator/beam/dist.c`, `erts/doc/guides/erl_dist_protocol.md`.
 #[test]
@@ -1877,8 +1879,11 @@ fn bare_etf_frame_rejected_as_unknown_tag() {
     assert!(conn.is_failed(), "connection must fail after a bad frame");
 }
 
+/// Corrupt ETF at the *control-term* stage: a `'D'`+0 frame puts the control
+/// term immediately after the zero-count header, so the garbage bytes here
+/// occupy the control slot and the decode fails before any payload stage.
 #[test]
-fn bad_etf_payload() {
+fn bad_etf_control_term() {
     // Build a 'D'+0 frame with corrupt ETF (random bytes after the header).
     let mut body = Vec::new();
     body.push(b'D');
@@ -1886,6 +1891,35 @@ fn bad_etf_payload() {
     body.push(131u8); // version magic
     // Garbage bytes that are not valid ETF.
     body.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let frame = dist_frame(&body);
+
+    let mut conn = make_connection_via_handshake();
+    let events = conn.feed_bytes(&frame);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: erly_dist::DistError::EtfDecode { .. },
+        } => {}
+        other => panic!("expected BadFrame(EtfDecode), got {other:?}"),
+    }
+    assert!(conn.is_failed());
+}
+
+/// Corrupt ETF at the *payload* stage: a valid SEND control tuple followed by
+/// a version-prefixed garbage payload must fail the payload decode, proving
+/// the two decode stages fail independently.
+#[test]
+fn bad_etf_payload_stage() {
+    let ctrl = Term::Tuple(vec![
+        Term::SmallInteger(2),
+        Term::Atom(Atom::known("")),
+        Term::Pid(make_pid("a@localhost", 1, 0, 1)),
+    ]);
+    let mut body = Vec::new();
+    body.push(b'p');
+    body.extend_from_slice(&encode_with_prefix(&ctrl));
+    body.push(131u8); // payload version magic
+    body.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // not valid ETF
     let frame = dist_frame(&body);
 
     let mut conn = make_connection_via_handshake();
@@ -2027,11 +2061,15 @@ fn alias_send_decode() {
             from: got_from,
             alias: got_alias,
             message: got_message,
-            ..
+            trace_token: got_trace,
         } => {
             assert_eq!(got_from, &from);
             assert_eq!(got_alias, &alias);
             assert_eq!(got_message, &message);
+            assert!(
+                got_trace.is_none(),
+                "plain op 33 carries no trace token, got {got_trace:?}"
+            );
         }
         other => panic!("expected AliasSend, got {other:?}"),
     }
@@ -2061,11 +2099,15 @@ fn alias_send_encode_round_trip() {
             from: got_from,
             alias: got_alias,
             message: got_message,
-            ..
+            trace_token: got_trace,
         } => {
             assert_eq!(got_from, &from);
             assert_eq!(got_alias, &alias);
             assert_eq!(got_message, &message);
+            assert!(
+                got_trace.is_none(),
+                "the untraced input must round-trip with no trace token, got {got_trace:?}"
+            );
         }
         other => panic!("expected AliasSend, got {other:?}"),
     }
@@ -2085,10 +2127,18 @@ fn alias_send_rejects_non_ref_target() {
     let mut conn = make_connection_via_handshake();
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1);
+    match &events[0] {
+        DistEvent::BadFrame {
+            source:
+                erly_dist::DistError::IdentityKindMismatch {
+                    expected: erly_dist::IdentityKind::Reference,
+                },
+        } => {}
+        other => panic!("expected BadFrame(IdentityKindMismatch {{ Reference }}), got {other:?}"),
+    }
     assert!(
-        matches!(events[0], DistEvent::BadFrame { .. }),
-        "expected BadFrame, got {:?}",
-        events[0]
+        conn.is_failed(),
+        "a non-Ref alias target must fail the connection"
     );
 }
 
@@ -2737,7 +2787,7 @@ fn atom_cache_error_unknown_cache_slot() {
 }
 
 /// A 'D' header with N=2 and both entries marking slot 0 as new fires
-/// AtomCacheError::DuplicateNewEntry { index: 0 }.
+/// AtomCacheError::DuplicateNewEntry { cix: 0 }.
 #[test]
 fn atom_cache_error_duplicate_new_entry() {
     use erly_dist::{AtomCacheError, DistError};
@@ -2786,7 +2836,7 @@ fn atom_cache_error_duplicate_new_entry() {
 }
 
 /// A 'D' header with N=1, a new-entry marked is_new=1, and atom bytes that
-/// are not valid UTF-8 fires AtomCacheError::InvalidAtomText { index: 0 }.
+/// are not valid UTF-8 fires AtomCacheError::InvalidAtomText { cix: 0 }.
 #[test]
 fn atom_cache_error_invalid_atom_text() {
     use erly_dist::{AtomCacheError, DistError};
@@ -2824,10 +2874,9 @@ fn atom_cache_error_invalid_atom_text() {
 }
 
 /// A 'D' header that declares N=2 entries but cuts the wire off after the
-/// flag-byte field fires AtomCacheError::Truncated.  Truncation is the
-/// most common decoder failure, so this test pins the variant identity
-/// (any path that consumes bytes uses the Cursor helper that maps short
-/// reads to Truncated).
+/// flag-byte field fires AtomCacheError::Truncated.  Every path that
+/// consumes header bytes uses the Cursor helper that maps short reads to
+/// Truncated, so this test pins the variant identity.
 #[test]
 fn atom_cache_error_truncated() {
     use erly_dist::{AtomCacheError, DistError};
@@ -2875,75 +2924,13 @@ fn atom_cache_error_truncated() {
 
 use erly_dist::{DistError, SpawnOptList, SpawnOption, SpawnReplyFlags, SpawnResult};
 
-/// Build a Connection that has DFlag::Spawn in its negotiated flags.
+/// Build a Connection for the spawn-family tests.
 ///
-/// Both sides advertise DFlags::default().set(DFlag::Spawn).
+/// `DFlag::Spawn` is part of `DFlags::default()`, so the negotiated flag set
+/// is the default one; the named alias keeps the spawn tests' intent explicit
+/// at their call sites.
 fn make_spawn_connection() -> Connection {
-    use erly_dist::{DFlag, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
-    use erly_symbols::NodeName;
-
-    let spawn_flags = DFlags::default().set(DFlag::Spawn);
-
-    let init_id = HandshakeIdentity::new(
-        NodeName::parse("a@localhost").expect("valid"),
-        1,
-        HandshakeRole::Initiator,
-        spawn_flags,
-    );
-    let acc_id = HandshakeIdentity::new(
-        NodeName::parse("b@localhost").expect("valid"),
-        2,
-        HandshakeRole::Acceptor,
-        spawn_flags,
-    );
-    let peer_name = NodeName::parse("b@localhost").expect("valid");
-    let cookie = "testcookie";
-
-    let (mut initiator, init_bytes) =
-        Handshake::with_initiate_challenge(init_id, peer_name, cookie, 2, 11111111);
-    let mut acceptor = Handshake::with_accept_challenge(acc_id, cookie, 22222222);
-
-    let acc_events = acceptor.feed_bytes(&init_bytes);
-    let acc_write: Vec<u8> = acc_events
-        .iter()
-        .filter_map(|e| {
-            if let HandshakeEvent::WriteBytes(b) = e {
-                Some(b.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect();
-
-    let init_events = initiator.feed_bytes(&acc_write);
-    let init_write: Vec<u8> = init_events
-        .iter()
-        .filter_map(|e| {
-            if let HandshakeEvent::WriteBytes(b) = e {
-                Some(b.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect();
-
-    let acc_events2 = acceptor.feed_bytes(&init_write);
-    let acc_write2: Vec<u8> = acc_events2
-        .iter()
-        .filter_map(|e| {
-            if let HandshakeEvent::WriteBytes(b) = e {
-                Some(b.clone())
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect();
-
-    let _ = initiator.feed_bytes(&acc_write2);
-    initiator.into_connection().expect("handshake complete")
+    make_connection_via_handshake()
 }
 
 /// Decode op 29: SPAWN_REQUEST without trace token.
@@ -3425,10 +3412,6 @@ fn make_connection_without_flag(flag: erly_dist::DFlag) -> Connection {
 
 /// SendSender encode is rejected when DFLAG_SEND_SENDER is not negotiated.
 ///
-/// Without the guard, a consumer encoding SendSender on an un-negotiated
-/// connection would emit op 22/23 to a peer that treats those opcodes as
-/// unrecognized, causing a protocol violation and disconnect.
-///
 /// Fail-when-reverted: if required_dflag() returns None for SendSender,
 /// send() does not return Err here and the guard is absent.
 #[test]
@@ -3455,9 +3438,6 @@ fn send_sender_encode_rejected_without_dflag_send_sender() {
 }
 
 /// AliasSend encode is rejected when DFLAG_ALIAS is not negotiated.
-///
-/// Sending op 33/34 without DFLAG_ALIAS negotiated causes the peer to
-/// see an unrecognized opcode, triggering a disconnect.
 ///
 /// Fail-when-reverted: if required_dflag() returns None for AliasSend,
 /// send() does not return Err here.
@@ -3811,7 +3791,12 @@ fn spawn_opts_decode_all_variants() {
                         && matches!(&elems[0], Term::Atom(a) if a.as_bytes() == b"group_leader")
                         && matches!(&elems[1], Term::Pid(p) if p == &pid_leader)));
             assert!(matches!(options[4], SpawnOption::MaxHeapSize(100)));
-            assert!(matches!(options[5], SpawnOption::Other(_)));
+            assert!(
+                matches!(&options[5], SpawnOption::Other(t)
+                    if t == &Term::Atom(Atom::known("unknown_opt"))),
+                "the unknown option must pass through with its term intact, got {:?}",
+                options[5]
+            );
         }
         other => panic!("expected SpawnRequest; got {other:?}"),
     }
@@ -3850,8 +3835,8 @@ fn spawn_request_frame_with_opts(opts: Term) -> Vec<u8> {
 }
 
 /// Decode a SPAWN_REQUEST with the given Opts term, returning the decoded
-/// option list. Asserts the frame produced exactly one message event --
-/// i.e. that the connection survived.
+/// option list. Asserts the frame decoded to exactly one message event with
+/// no BadFrame, i.e. that this Opts shape did not fail the decode.
 fn decode_spawn_opts_field(opts: Term) -> SpawnOptList {
     let frame = spawn_request_frame_with_opts(opts);
     let mut conn = make_spawn_connection();
@@ -3859,7 +3844,7 @@ fn decode_spawn_opts_field(opts: Term) -> SpawnOptList {
     assert_eq!(
         events.len(),
         1,
-        "expected exactly one event (connection must survive); got {events:?}"
+        "expected exactly one event; got {events:?}"
     );
     match msg_of(&events[0]) {
         DistMessage::SpawnRequest { options, .. } => options.clone(),
@@ -4005,6 +3990,10 @@ fn spawn_request_malformed_mfa_still_bad_frame() {
         "a malformed MFA is a structural fault and must still fail loud; got {:?}",
         events[0]
     );
+    assert!(
+        conn.is_failed(),
+        "a structural fault must fail the connection"
+    );
 }
 
 /// An improper Opts list round-trips: encode reproduces the tail the
@@ -4039,9 +4028,10 @@ fn spawn_opts_improper_tail_round_trips() {
     }
 }
 
-/// A zero-element improper list *is* its tail -- ETF has no zero-element
-/// `LIST_EXT` shape to hold one -- so the encoder emits the bare term and
-/// the decoder recovers the same value.
+/// A zero-element improper list *is* its tail. The encoder emits the bare
+/// tail term (not a zero-length `LIST_EXT`); on decode even a zero-length
+/// `LIST_EXT` normalises to its tail term (the erly-etf visitor passes it
+/// straight through), so the decoder recovers the same value either way.
 #[test]
 fn spawn_opts_bare_improper_tail_round_trips() {
     let opts = SpawnOptList::improper(Vec::new(), Term::SmallInteger(9));
@@ -4238,7 +4228,7 @@ fn spawn_request_non_atom_module_yields_identity_kind_mismatch() {
 // ---------------------------------------------------------------------------
 
 /// Two outbound calls land their replies in *reverse* order on the wire.
-/// The decoder must surface each reply as a distinct `DistMessage::Send`
+/// The decoder must surface each reply as a distinct `DistMessage::SendSender`
 /// carrying the alias `Reference` that pairs it with its originator;
 /// the `Rpc` state machine's correlation table relies on this -- a regression in the
 /// decoder that swapped, collapsed, or cross-talked the two refs would
@@ -4290,7 +4280,7 @@ fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
 
     let from_peer = make_pid("b@localhost", 7, 0, 2);
     let ctrl_b = send_ctrl(from_peer.clone(), self_pid_for_caller.clone());
-    let ctrl_a = send_ctrl(from_peer, self_pid_for_caller.clone());
+    let ctrl_a = send_ctrl(from_peer.clone(), self_pid_for_caller.clone());
 
     // Encode the two reply frames separately, concatenate them, feed in one
     // shot. This exercises the decoder's ability to consume two whole frames
@@ -4313,9 +4303,24 @@ fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
     // First event must be the B reply (B was first on the wire), second
     // the A reply. Correlation key is the `Reference` in the alias tail.
     let extract_mref = |evt: &DistEvent| -> Ref {
-        let DistMessage::SendSender { message, .. } = msg_of(evt) else {
+        let DistMessage::SendSender {
+            from,
+            to,
+            message,
+            trace_token,
+        } = msg_of(evt)
+        else {
             panic!("expected SendSender, got {evt:?}");
         };
+        // The envelope identity must survive alongside the payload: each
+        // reply is addressed to the caller's pid from the peer's sender pid,
+        // with no trace token.
+        assert_eq!(from, &from_peer, "reply must carry the peer's sender pid");
+        assert_eq!(
+            to, &self_pid_for_caller,
+            "reply must be addressed to the caller pid"
+        );
+        assert!(trace_token.is_none(), "reply carries no trace token");
         let Term::Tuple(elems) = message else {
             panic!("expected 2-tuple message body");
         };
@@ -4377,10 +4382,11 @@ fn two_in_flight_calls_replies_arrive_reversed_no_cross_talk() {
 // Wire-fidelity: SEND / REG_SEND unused field must encode as am_Empty
 // ---------------------------------------------------------------------------
 
-/// OTP encodes the Unused/Cookie sentinel field in SEND (op 2 / 12) as
-/// `am_Empty` -- the empty atom `''` (SMALL_ATOM_UTF8_EXT tag 119, length 0).
-/// This test pins the encoder output: the second element of the control tuple
-/// must be the empty atom, not NIL_EXT (tag 106, the empty list).
+/// OTP encodes the Unused sentinel field in SEND (op 2 here; the traced op 12
+/// shares the same sentinel position) as `am_Empty`, the empty atom `''`
+/// (SMALL_ATOM_UTF8_EXT tag 119, length 0). This test pins the encoder
+/// output for plain op 2: the second element of the control tuple must be
+/// the empty atom, not NIL_EXT (tag 106, the empty list).
 ///
 /// Reference: dist.c:1692 `sender_id = am_Empty` for the DOP_SEND path.
 ///
@@ -4543,6 +4549,10 @@ fn reg_send_cookie_field_is_empty_atom_not_nil() {
     // NEW_PID_EXT layout: tag(1) + node_atom(var) + id(4) + serial(4) + creation(4)
     // node_atom: SMALL_ATOM_UTF8_EXT(119) + len(1) + bytes
     assert_eq!(body[6], 88, "FromPid must be NEW_PID_EXT (88)");
+    assert_eq!(
+        body[7], 119,
+        "FromPid node atom must be SMALL_ATOM_UTF8_EXT (119)"
+    );
     let pid_atom_len = body[8] as usize; // body[7] is tag 119, body[8] is len
     let pid_end = 6 + 1 + 1 + 1 + pid_atom_len + 4 + 4 + 4;
     let cookie_tag_pos = pid_end;
@@ -4577,13 +4587,10 @@ fn reg_send_cookie_field_is_empty_atom_not_nil() {
 
 /// Build a Connection with AltactSig negotiated for encode/round-trip tests.
 ///
-/// The default DFlags do not include AltactSig (intentionally -- the flag flip
-/// is a follow-up). We use Connection::establish with a custom flag set so the
-/// encode guard passes without touching the default.
+/// `DFlags::default()` already includes AltactSig, so this uses the default
+/// flag set; the named helper keeps the altact tests' intent explicit.
 fn make_altact_connection() -> Connection {
-    use erly_dist::DFlag;
-    let flags = DFlags::default().set(DFlag::AltactSig);
-    Connection::establish(flags, 1, 2)
+    Connection::establish(DFlags::default(), 1, 2)
 }
 
 /// Test (a): message to a Pid target, no token.
@@ -4824,10 +4831,20 @@ fn altact_sig_send_both_alias_and_name_flags_is_bad_frame() {
     let mut conn = Connection::establish(DFlags::default(), 1, 2);
     let events = conn.feed_bytes(&frame);
     assert_eq!(events.len(), 1, "expected one event; got {events:?}");
+    match &events[0] {
+        DistEvent::BadFrame {
+            source: DistError::BadFraming { reason },
+        } => {
+            assert!(
+                reason.contains("both ALIAS and NAME"),
+                "expected the ALIAS+NAME mutual-exclusion cause; got {reason}"
+            );
+        }
+        other => panic!("expected BadFrame(BadFraming), got {other:?}"),
+    }
     assert!(
-        matches!(events[0], DistEvent::BadFrame { .. }),
-        "expected BadFrame for both ALIAS+NAME set, got {:?}",
-        events[0]
+        conn.is_failed(),
+        "the invalid ALIAS+NAME shape must fail the connection"
     );
 }
 
@@ -4841,8 +4858,9 @@ mod traffic_observer {
 
     use erly_dist::TrafficObserver;
 
-    /// A recording observer: captures the bytes + a debug rendering of each
-    /// observed inbound event and each outbound message.
+    /// A recording observer: captures the wire bytes plus a debug rendering
+    /// of each observed inbound event, and the wire bytes plus the typed
+    /// message for each outbound send.
     #[derive(Default)]
     struct Recorder {
         inbound: Mutex<Vec<(Vec<u8>, String)>>,
@@ -4953,14 +4971,16 @@ mod traffic_observer {
     #[test]
     fn observes_inbound_bad_frame() {
         // A control tuple with an unknown op decodes to a BadFrame event; the
-        // observer must see it (with the frame bytes) before the connection
-        // fails. Op 5 ("was here, can be reused") is a BadOp.
+        // observer must see it (with the frame bytes) even though the same
+        // frame also fails the connection. Op 5 ("was here, can be reused")
+        // is a BadOp.
         let bad = make_frame(&Term::Tuple(vec![Term::SmallInteger(5)]), None);
         let rec = Arc::new(Recorder::default());
         let mut conn = no_cache_connection();
         conn.set_traffic_observer(rec.clone());
         let events = conn.feed_bytes(&bad);
         assert!(matches!(events[0], DistEvent::BadFrame { .. }));
+        assert!(conn.is_failed(), "the BadOp frame must fail the connection");
         let inbound = rec.inbound.lock().unwrap();
         assert_eq!(inbound.len(), 1, "the bad frame must be observed");
         assert_eq!(inbound[0].0, bad, "observed bytes equal the full frame");
@@ -6089,7 +6109,8 @@ fn fatal_error_retires_all_fragment_storage() {
 /// `UnsupportedDistributionHeader` fires when a `'D'`-tagged header advertises
 /// atom-cache entries (`N > 0`) but `DFLAG_DIST_HDR_ATOM_CACHE` was not
 /// negotiated, so no per-connection cache exists to interpret them
-/// (connection.rs:853-858).
+/// (`parse_dist_header_body` in `connection.rs` rejects before any header
+/// content is decoded).
 #[test]
 fn unsupported_distribution_header_when_cache_not_negotiated() {
     use erly_dist::{DFlag, DFlags, DistError, HandshakeIdentity, HandshakeRole};
@@ -6187,8 +6208,10 @@ fn unsupported_distribution_header_when_cache_not_negotiated() {
 
 /// `FrameLengthExceedsCap` fires when an inbound frame's 4-byte length prefix
 /// declares more than `MAX_FRAME_LEN` (64 MiB) bytes -- a guard against
-/// runaway allocation on malformed input (connection.rs:412-428). The body
-/// bytes are never read; we feed only the length prefix.
+/// runaway allocation on malformed input, enforced in `Connection::feed_bytes`
+/// once the prefix is buffered: the decoder rejects the declaration without
+/// waiting for the complete body. This fixture supplies only the length
+/// prefix, so the body bytes are never read.
 #[test]
 fn frame_length_exceeds_cap_rejects_oversize_declaration() {
     use erly_dist::DistError;
@@ -6222,7 +6245,9 @@ fn frame_length_exceeds_cap_rejects_oversize_declaration() {
 
 /// `FrameTooLarge` is a correctness bound on the encoder: a body whose length
 /// exceeds `u32::MAX` cannot be expressed in the 4-byte length prefix
-/// (connection.rs:619, 647, 692, 707). It is unreachable from well-formed
+/// (`Connection::send` raises it on both the atom-cache and pass-through
+/// paths, and the fragment builder raises it on fragment counts and body
+/// extents). It is unreachable from well-formed
 /// Erlang terms in practice; this test only pins the variant identity and
 /// `Display` text so a renaming or field-shape change is caught.
 ///
