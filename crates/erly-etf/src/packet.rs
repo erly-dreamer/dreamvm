@@ -58,7 +58,8 @@ pub use erly_symbols::Atom;
 /// blank line completes without a cap check).
 /// `line_length` truncates over-long lines (`trunc_len`) and acts as
 /// fallback `max_plen` for HTTP modes when `packet_size` is unset, and
-/// `delimiter` overrides `\n` for [`PacketType::Line`]. `None` mirrors
+/// `delimiter` overrides `\n` for [`PacketType::Line`] (OTP's
+/// `{line_delimiter, _}` option). `None` mirrors
 /// OTP's `0` (no limit); a present bound applies literally to that
 /// mode-specific extent, so `Some(0)` rejects any non-empty extent, a
 /// setting OTP cannot express (its adapters normalize zero to `None`).
@@ -69,7 +70,8 @@ pub struct Options {
     pub packet_size: Option<usize>,
     /// `trunc_len`: line truncation length (`None` = unlimited / OTP `0`).
     pub line_length: Option<usize>,
-    /// Line terminator byte for [`PacketType::Line`]. Defaults to `b'\n'`.
+    /// Line terminator byte for [`PacketType::Line`] (OTP's
+    /// `{line_delimiter, _}`). Defaults to `b'\n'`.
     pub delimiter: u8,
 }
 
