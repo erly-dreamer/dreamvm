@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::events::Frame;
-use crate::events::StreamItem;
 
 use crate::fprof::error::FprofError;
 use crate::fprof::event::FprofEvent;
@@ -87,13 +86,22 @@ pub fn open(path: impl AsRef<Path>) -> Result<FprofProfile, FprofError> {
 pub fn parse(bytes: &[u8]) -> Result<Vec<FprofEvent>, FprofError> {
     let mut events = Vec::new();
     let mut frame_index = 0usize;
-    for item in crate::events::iter_frames(bytes) {
-        match item {
-            StreamItem::Event(Frame::Drop { dropped }) => {
+    for frame in crate::events::frames(bytes) {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(source) => {
+                return Err(FprofError::Framing {
+                    frame_index,
+                    source: Box::new(source),
+                });
+            }
+        };
+        match frame {
+            Frame::Drop { dropped } => {
                 frame_index += 1;
                 events.push(FprofEvent::Drop { dropped });
             }
-            StreamItem::Event(Frame::Term { payload }) => {
+            Frame::Term { payload } => {
                 let idx = frame_index;
                 frame_index += 1;
                 let term =
@@ -102,19 +110,6 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<FprofEvent>, FprofError> {
                         source,
                     })?;
                 events.push(parse_event(term, idx)?);
-            }
-            StreamItem::Error(trace_err) => {
-                return Err(FprofError::Framing {
-                    frame_index,
-                    source: Box::new(trace_err),
-                });
-            }
-            StreamItem::Corruption { cause, .. } => {
-                // parse() is fail-fast; any framing loss is an error.
-                return Err(FprofError::Framing {
-                    frame_index,
-                    source: Box::new(cause),
-                });
             }
         }
     }

@@ -28,10 +28,11 @@
 //! ## Background
 //!
 //! An fprof trace file is a sequence of frames. Each frame is a 5-byte
-//! header (an op byte plus a 4-byte big-endian size) followed by an
-//! ETF-encoded body. The body is a `trace_ts` tuple
-//! (`{trace_ts, Pid, Tag, ..., Timestamp}`) carrying one traced event.
-//! The fprof dialect's distinctive shape is the call record
+//! header (an op byte plus a 4-byte big-endian size). An Op==0 frame
+//! carries an ETF-encoded body: a `trace_ts` tuple
+//! (`{trace_ts, Pid, Tag, ..., Timestamp}`) holding one traced event.
+//! An Op==1 frame has no body; its size word is a dropped-message
+//! count. The fprof dialect's distinctive shape is the call record
 //! `{trace_ts, Pid, call, MFA, {cp, Caller}, TS}`, which carries a
 //! `{cp, _}` annotation a plain trace file does not produce.
 //!
@@ -192,16 +193,18 @@ pub fn probe(bytes: &[u8]) -> bool {
 /// Returns an [`EventStream`] that yields
 /// [`StreamItem<FprofEvent, FprofError>`]:
 /// - [`StreamItem::Event`]: a decoded fprof event.
-/// - [`StreamItem::Error`]: a well-framed body that failed ETF decode or
-///   whose fprof-dialect projection failed with a structural error
-///   ([`FprofError::FrameShape`] / [`FprofError::FieldShape`]). The
-///   iterator continues from the next frame.
+/// - [`StreamItem::Error`]: either a well-framed body that failed ETF
+///   decode or fprof-dialect projection with a structural error
+///   ([`FprofError::FrameShape`] / [`FprofError::FieldShape`]; the
+///   iterator continues from the next frame), or a framing error with
+///   no resync candidate ([`FprofError::Framing`], terminal: the
+///   underlying scanner is exhausted and later polls return `None`).
 /// - [`StreamItem::Corruption`]: framing was lost; the scanner found the
 ///   next candidate frame header. Treat the gap as a timing
 ///   discontinuity.
 ///
-/// Unrecognised `trace_ts` tags surface as [`FprofEvent::Unknown`] so
-/// only structural failures on known tag shapes reach the `Error` arm.
+/// Unrecognised `trace_ts` tags surface as [`FprofEvent::Unknown`]
+/// rather than an error.
 ///
 /// Use [`parse`] for the eager `Vec<FprofEvent>` convenience path.
 pub fn iter_events(bytes: &[u8]) -> EventStream<'_> {

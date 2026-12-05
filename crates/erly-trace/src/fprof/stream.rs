@@ -2,18 +2,8 @@
 //!
 //! [`iter_events`] drives [`crate::events::iter_frames`] for
 //! byte-level resync and layers fprof-dialect ETF decode on top. Each
-//! item is a [`StreamItem<FprofEvent, FprofError>`]:
-//!
-//! - [`StreamItem::Event`]: a decoded fprof event.
-//! - [`StreamItem::Error`]: a well-framed body that failed ETF decode or
-//!   whose fprof-dialect projection failed with a structural error
-//!   ([`FprofError::FrameShape`] / [`FprofError::FieldShape`]). The
-//!   iterator continues from the next frame. Unrecognised tags (unknown
-//!   `trace_ts` event kinds) surface as [`FprofEvent::Unknown`] instead,
-//!   so only structural failures on known tag shapes reach this arm.
-//! - [`StreamItem::Corruption`]: framing was lost; the scanner found the
-//!   next candidate frame header. Treat the gap as a timing
-//!   discontinuity.
+//! item is a [`StreamItem<FprofEvent, FprofError>`]; the per-variant
+//! outcomes are documented on [`iter_events`].
 //!
 //! Use [`crate::fprof::parse`] for the eager `Vec<FprofEvent>` convenience path.
 

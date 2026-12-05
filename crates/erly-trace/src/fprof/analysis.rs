@@ -9,8 +9,12 @@
 //!
 //! ## Attribution semantics
 //!
-//! - **CNT** is the number of times a function was called. Incremented
-//!   once per `Call` event that changes the active function.
+//! - **CNT** is a call-bookkeeping count, not a per-event count.
+//!   `call_push` and `call_shove` each increment the CNT of the
+//!   function they introduce (mirroring `trace_call_push` /
+//!   `trace_call_shove`, fprof.erl:2687-2724), so a single `Call`
+//!   event that reconstructs a caller and pushes a callee can
+//!   increment two functions at once.
 //! - **OWN** is the wall-clock time a function spent executing,
 //!   excluding time spent in its callees. Credited when a function is
 //!   displaced from the stack top by a call, return, scheduling-out,
@@ -75,7 +79,10 @@ use crate::fprof::event::{FprofEvent, FprofMfaArgs};
 /// `fprof:analyse/1` displays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MfaTiming {
-    /// Number of times the function was called in the trace.
+    /// fprof's bookkeeping call count. Charged once per stack entry
+    /// the analysis pushes or shoves for the function, so callers
+    /// reconstructed from return CPs count too and the total can
+    /// exceed the number of literal call records.
     pub cnt: u64,
     /// Accumulated time including callee time (microseconds).
     pub acc: i64,
@@ -451,7 +458,7 @@ impl AnalysisState {
         let Some(first_level) = stack.first() else {
             return;
         };
-        let Some((entry, ts0)) = first_level.front_entry() else {
+        let Some((entry, ts0)) = first_level.first() else {
             return;
         };
 
@@ -460,7 +467,7 @@ impl AnalysisState {
         if entry.is_suspend() {
             if let Some(second_level) = stack.get(1)
                 && second_level
-                    .front_entry()
+                    .first()
                     .map(|(e, _)| e.is_suspend())
                     .unwrap_or(false)
             {
@@ -578,21 +585,11 @@ impl AnalysisState {
             [first_level, second_level, ..]
                 if cp
                     .as_ref()
-                    .map(|c| {
-                        first_level
-                            .front_entry()
-                            .map(|(e, _)| e == c)
-                            .unwrap_or(false)
-                    })
+                    .map(|c| first_level.first().map(|(e, _)| e == c).unwrap_or(false))
                     .unwrap_or(false)
                     && cp
                         .as_ref()
-                        .map(|c| {
-                            second_level
-                                .front_entry()
-                                .map(|(e, _)| e == c)
-                                .unwrap_or(false)
-                        })
+                        .map(|c| second_level.first().map(|(e, _)| e == c).unwrap_or(false))
                         .unwrap_or(false) =>
             {
                 let mut s = stack_snapshot;
@@ -604,12 +601,7 @@ impl AnalysisState {
             [first_level, ..]
                 if cp
                     .as_ref()
-                    .map(|c| {
-                        first_level
-                            .front_entry()
-                            .map(|(e, _)| e == c)
-                            .unwrap_or(false)
-                    })
+                    .map(|c| first_level.first().map(|(e, _)| e == c).unwrap_or(false))
                     .unwrap_or(false) =>
             {
                 let mut s = stack_snapshot;
@@ -621,12 +613,7 @@ impl AnalysisState {
             [_, second_level, ..]
                 if cp
                     .as_ref()
-                    .map(|c| {
-                        second_level
-                            .front_entry()
-                            .map(|(e, _)| e == c)
-                            .unwrap_or(false)
-                    })
+                    .map(|c| second_level.first().map(|(e, _)| e == c).unwrap_or(false))
                     .unwrap_or(false) =>
             {
                 let mut s = stack_snapshot;
@@ -643,9 +630,9 @@ impl AnalysisState {
             // fprof.erl:2654-2664.
             [first_level, second_level, third_level, ..]
                 if {
-                    let func0_opt = first_level.front_entry().map(|(e, _)| e);
-                    let level1_front_opt = second_level.front_entry().map(|(e, _)| e);
-                    let level2_front_opt = third_level.front_entry().map(|(e, _)| e);
+                    let func0_opt = first_level.first().map(|(e, _)| e);
+                    let level1_front_opt = second_level.first().map(|(e, _)| e);
+                    let level2_front_opt = third_level.first().map(|(e, _)| e);
                     func0_opt.is_some()
                         && func0_opt == level1_front_opt
                         && cp.as_ref() == level2_front_opt
@@ -654,9 +641,9 @@ impl AnalysisState {
                 // trace_return_to_int(Pid, Func0, TS, Stack):
                 // charges OWN for the stack top, then unwinds to Func0.
                 let func0_entry = first_level
-                    .front_entry()
+                    .first()
                     .map(|(e, _)| e.clone())
-                    .expect("front_entry checked in guard");
+                    .expect("front entry checked in guard");
                 let s = stack_snapshot;
                 self.clock_own(ts, &s);
                 let mut unwound = self.unwind_to(ts, s, Some(&func0_entry));
@@ -726,17 +713,8 @@ impl AnalysisState {
                         // | Stack]` marker; that branch fires at
                         // fprof.erl:2796-2797 only for a non-undefined
                         // target that was not located).  Func is then
-                        // pushed on the empty stack.
-                        //
-                        // The pre-fix path called `call_push` directly,
-                        // skipping both the rear-to-front ACC sweep and the
-                        // stack discard.  Every frame on the original stack
-                        // lost its ACC credit at this event; they were also
-                        // left in place, so their ACC was later misattributed
-                        // when the next ReturnTo / Exit unwound them at a
-                        // later timestamp.  The drift per frame equals the
-                        // delta between the catch-all event and the next
-                        // event that would have unwound the frame.
+                        // pushed on the empty stack, after the OWN charge
+                        // and the rear-to-front ACC sweep below.
                         self.clock_own(ts, &s);
                         let mut old_stack = self.unwind_to(ts, s, None);
                         self.call_push(new_entry, ts, &mut old_stack);
@@ -777,19 +755,18 @@ impl AnalysisState {
             stack.push(vec![(entry.clone(), ts.clone())]);
         } else {
             // Prepend new entry to the current level, then collapse.
-            let level0 = stack[0].clone();
-            let mut extended: Level = vec![(entry.clone(), ts.clone())];
-            extended.extend(level0);
-            let collapsed = Self::call_collapse(extended);
-            // OTP: `[[_ | NewLevel0] | ...]` then `[[{Func,TS} | NewLevel0] | ...]`.
-            // collapsed[0] == (entry, ts) (the new front, which we just prepended).
-            // NewLevel0 = collapsed[1..].
-            let new_level0: Level = collapsed.into_iter().skip(1).collect();
-            stack[0] = {
-                let mut l = vec![(entry.clone(), ts.clone())];
-                l.extend(new_level0);
-                l
-            };
+            // The level is moved out of the stack rather than cloned;
+            // collapse only ever truncates behind the front, so the
+            // front entry stays the one just prepended. Restore the new
+            // timestamp in case a confirmed cycle moved an older
+            // occurrence of the same function there (OTP re-prepends
+            // `{Func, TS}` after `trace_call_collapse`).
+            let mut extended: Level = Vec::with_capacity(stack[0].len() + 1);
+            extended.push((entry.clone(), ts.clone()));
+            extended.append(&mut stack[0]);
+            let mut collapsed = Self::call_collapse(extended);
+            collapsed[0].1 = ts.clone();
+            stack[0] = collapsed;
         }
         // CNT += 1.
         self.clocks.entry(entry).or_default().cnt += 1;
@@ -807,7 +784,7 @@ impl AnalysisState {
         Self::call_collapse_1(level)
     }
 
-    fn call_collapse_1(level: Level) -> Level {
+    fn call_collapse_1(mut level: Level) -> Level {
         // Look for another occurrence of the front function further in the level.
         if level.is_empty() {
             return level;
@@ -817,8 +794,9 @@ impl AnalysisState {
             if &level[n].0 == front {
                 // Found a potential cycle at distance `n`.
                 if Self::call_collapse_2(&level, n, n) {
-                    // Cycle confirmed: return level[n..].
-                    return level[n..].to_vec();
+                    // Cycle confirmed: drop the redundant prefix in place.
+                    level.drain(..n);
+                    return level;
                 } else {
                     // Not a cycle at this position; try further.
                     // (mirrors trace_call_collapse_1's tail recursion)
@@ -831,14 +809,15 @@ impl AnalysisState {
 
     /// Continue scanning from position `start`, looking for a cycle starting
     /// at the front entry.
-    fn call_collapse_1_from(level: Level, start: usize) -> Level {
+    fn call_collapse_1_from(mut level: Level, start: usize) -> Level {
         if start >= level.len() {
             return level;
         }
         let front = &level[0].0;
         for n in start..level.len() {
             if &level[n].0 == front && Self::call_collapse_2(&level, n, n) {
-                return level[n..].to_vec();
+                level.drain(..n);
+                return level;
             }
         }
         level
@@ -1062,8 +1041,7 @@ impl AnalysisState {
             // with the scheduled-out function `[[{Func,TS}]]` (when known) BELOW
             // the suspend marker, so the running function is tracked and the
             // subsequent `In` can return to it. When `Func` is undefined the
-            // seed is `[]`. Previously this `mfa` was discarded, so a process
-            // first seen as `Out` lost its running function entirely.
+            // seed is `[]`.
             slot.stack = match mfa {
                 Some(m) => vec![vec![(StackEntry::Mfa(m.clone()), ts.clone())]],
                 None => Vec::new(),
@@ -1371,72 +1349,37 @@ impl AnalysisState {
                 acc: clocks.acc,
                 own: clocks.own,
             };
+            // Clocks are keyed by StackEntry, so every key occurs exactly
+            // once here: each arm is a direct transfer into the report,
+            // not a merge.
             match entry {
                 StackEntry::Mfa(mfa) => {
-                    // Merge into existing (in case an MFA appeared on multiple
-                    // pids and was accumulated separately -- they're already merged
-                    // by StackEntry key, so this should just be an insert).
-                    let e = out.mfa.entry(mfa).or_insert(MfaTiming {
-                        cnt: 0,
-                        acc: 0,
-                        own: 0,
-                    });
-                    e.cnt += timing.cnt;
-                    e.acc = e.acc.saturating_add(timing.acc);
-                    e.own = e.own.saturating_add(timing.own);
+                    out.mfa.insert(mfa, timing);
                 }
                 StackEntry::Suspend => {
-                    let e = out.pseudo.entry("suspend").or_insert(MfaTiming {
-                        cnt: 0,
-                        acc: 0,
-                        own: 0,
-                    });
-                    e.cnt += timing.cnt;
-                    e.acc = e.acc.saturating_add(timing.acc);
-                    // suspend OWN = 0 (fprof.erl:3036-3037): already 0.
-                    e.own += 0;
+                    // suspend OWN = 0 (fprof.erl:3036-3037): a suspended
+                    // process accrues no own time.
+                    out.pseudo.insert("suspend", MfaTiming { own: 0, ..timing });
                 }
                 StackEntry::GarbageCollect => {
-                    let e = out.pseudo.entry("garbage_collect").or_insert(MfaTiming {
-                        cnt: 0,
-                        acc: 0,
-                        own: 0,
-                    });
-                    e.cnt += timing.cnt;
-                    e.acc = e.acc.saturating_add(timing.acc);
                     // gc OWN = ACC (fprof.erl:302-304).
-                    e.own = e.acc;
+                    out.pseudo.insert(
+                        "garbage_collect",
+                        MfaTiming {
+                            own: timing.acc,
+                            ..timing
+                        },
+                    );
                 }
                 StackEntry::Undefined => {
                     // OTP's report carries the unknown running function as
                     // an `undefined` entry; publish its clocks the same way
                     // so reported time stays complete.
-                    let e = out.pseudo.entry("undefined").or_insert(MfaTiming {
-                        cnt: 0,
-                        acc: 0,
-                        own: 0,
-                    });
-                    e.cnt += timing.cnt;
-                    e.acc = e.acc.saturating_add(timing.acc);
-                    e.own = e.own.saturating_add(timing.own);
+                    out.pseudo.insert("undefined", timing);
                 }
             }
         }
         out
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helper trait to access the front entry of a Level
-// ---------------------------------------------------------------------------
-
-trait LevelExt {
-    fn front_entry(&self) -> Option<&(StackEntry, Timestamp)>;
-}
-
-impl LevelExt for Level {
-    fn front_entry(&self) -> Option<&(StackEntry, Timestamp)> {
-        self.first()
     }
 }
 

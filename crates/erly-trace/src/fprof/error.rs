@@ -55,7 +55,10 @@ pub enum FprofError {
     /// `Result<T, FprofError>`.
     #[error("framing decode at frame {frame_index}: {source}")]
     Framing {
-        /// Zero-based index of the frame that failed.
+        /// Zero-based index of the frame that failed, counted over
+        /// frames the stream observed. Frames lost inside a recovered
+        /// corruption gap are not counted, so after a gap this is the
+        /// observed-frame ordinal rather than the position in the file.
         frame_index: usize,
         #[source]
         /// Underlying framing error.
@@ -65,7 +68,8 @@ pub enum FprofError {
     /// ETF decode of a frame body failed.
     #[error("ETF decode at frame {frame_index}: {source}")]
     Etf {
-        /// Zero-based index of the frame that failed.
+        /// Zero-based index of the frame that failed, counted over
+        /// frames the stream observed (see `Framing`).
         frame_index: usize,
         #[source]
         /// Underlying ETF decode error.
@@ -75,7 +79,8 @@ pub enum FprofError {
     /// A frame's top-level term had an invalid or unrecognised shape.
     #[error("frame {frame_index} term has invalid shape: {detail}")]
     FrameShape {
-        /// Zero-based index of the frame that failed.
+        /// Zero-based index of the frame that failed, counted over
+        /// frames the stream observed (see `Framing`).
         frame_index: usize,
         /// Human-readable description of the unexpected shape.
         detail: String,
@@ -84,7 +89,8 @@ pub enum FprofError {
     /// A field within a recognised event tuple had an unexpected shape.
     #[error("frame {frame_index} field `{field}` has invalid shape: {detail}")]
     FieldShape {
-        /// Zero-based index of the frame that failed.
+        /// Zero-based index of the frame that failed, counted over
+        /// frames the stream observed (see `Framing`).
         frame_index: usize,
         /// Name of the field whose shape was wrong (e.g. `"call.cp"`).
         field: &'static str,
