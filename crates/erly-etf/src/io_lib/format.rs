@@ -265,11 +265,13 @@ impl RenderedChardata {
     fn push_repeated_char(&mut self, value: char, count: i32) {
         let count = count.max(0) as usize;
         if count > 0 && self.charge(count) {
-            let text = std::iter::repeat_n(value, count).collect::<String>();
-            if let Some(ChardataPiece::Text(last)) = self.pieces.last_mut() {
-                last.push_str(&text);
-            } else {
-                self.pieces.push(ChardataPiece::Text(text));
+            match self.pieces.last_mut() {
+                Some(ChardataPiece::Text(last)) => {
+                    last.extend(std::iter::repeat_n(value, count));
+                }
+                _ => self.pieces.push(ChardataPiece::Text(
+                    std::iter::repeat_n(value, count).collect(),
+                )),
             }
         }
     }
@@ -399,8 +401,9 @@ fn scalar_term(value: char) -> Term {
 /// Conservative allocation footprint for cloning one exact chardata term.
 ///
 /// Every term node is one unit, and owned byte payloads add one unit per
-/// byte. This is deliberately about the clone performed by `into_term`, not
-/// whether the value will later prove to be valid device chardata.
+/// byte. This is deliberately about the clone performed when
+/// [`RenderedChardata::push_repeated_term`] inserts the value, not whether
+/// the value will later prove to be valid device chardata.
 fn term_clone_units(term: &Term) -> usize {
     let over_limit = MAX_RENDERED_OUTPUT_UNITS + 1;
     let mut units = 0usize;
@@ -987,8 +990,8 @@ fn render_control(
             };
             push_fixed_float_field(out, value, precision, render, spec)?;
         }
-        'b' => integer_radix(out, spec, args, arg_idx, 'b', None, true)?,
-        'B' => integer_radix(out, spec, args, arg_idx, 'B', None, false)?,
+        'b' => integer_radix(out, spec, args, arg_idx, 'b', false, true)?,
+        'B' => integer_radix(out, spec, args, arg_idx, 'B', false, false)?,
         'x' => {
             let arg = take_arg(args, arg_idx, 'x')?;
             let prefix_arg = take_arg(args, arg_idx, 'x')?;
@@ -1001,8 +1004,8 @@ fn render_control(
             let prefix = prefix_arg_to_string(prefix_arg, 'X')?;
             integer_with_prefix(out, spec, arg, 'X', &prefix, false)?;
         }
-        '+' => integer_radix(out, spec, args, arg_idx, '+', Some(true), true)?,
-        '#' => integer_radix(out, spec, args, arg_idx, '#', Some(true), false)?,
+        '+' => integer_radix(out, spec, args, arg_idx, '+', true, true)?,
+        '#' => integer_radix(out, spec, args, arg_idx, '#', true, false)?,
         other => {
             return Err(IoLibError::UnknownControl {
                 control: other,
@@ -1060,13 +1063,13 @@ fn integer_radix(
     args: &[Term],
     arg_idx: &mut usize,
     control: char,
-    self_prefix: Option<bool>,
+    self_prefix: bool,
     lowercase: bool,
 ) -> Result<(), IoLibError> {
     let arg = take_arg(args, arg_idx, control)?;
     let base = base_from_precision(spec.precision, control)?;
     let mut digits = render_integer_radix(arg, base, lowercase, control)?;
-    if self_prefix.is_some() {
+    if self_prefix {
         insert_base_prefix(&mut digits, base);
     }
     push_term_field_no_precision(out, &digits, spec)?;
@@ -1417,7 +1420,7 @@ fn push_string_field(
             if f > p {
                 let outer_pad = checked_field_difference(f, p, spec.control)?;
                 if n > p {
-                    push_adjusted_text(out, &truncate(s, p), outer_pad, &spec.pad, spec.adjust);
+                    push_adjusted_text(out, truncate(s, p), outer_pad, &spec.pad, spec.adjust);
                 } else if n < p {
                     if spec.adjust == Adjust::Right {
                         push_padding(out, &spec.pad, outer_pad);
@@ -1459,7 +1462,7 @@ fn push_string_field_pad(
     control: char,
 ) -> Result<(), IoLibError> {
     if n > f {
-        out.push_str(&truncate(s, f));
+        out.push_str(truncate(s, f));
     } else if n < f {
         push_adjusted_text(
             out,
@@ -1474,11 +1477,12 @@ fn push_string_field_pad(
     Ok(())
 }
 
-fn truncate(s: &str, n: i32) -> String {
+/// The first `n` characters of `s` (the whole string when it is shorter).
+fn truncate(s: &str, n: i32) -> &str {
     let count = n.max(0) as usize;
     match s.char_indices().nth(count) {
-        Some((end, _)) => s[..end].to_owned(),
-        None => s.to_owned(),
+        Some((end, _)) => &s[..end],
+        None => s,
     }
 }
 
