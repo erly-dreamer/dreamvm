@@ -582,21 +582,30 @@ fn check_build_provenance(
         );
     }
 
+    // Metadata provenance, not a byte-level verification: both sides carry
+    // the digest recorded when the executable was assembled
+    // (`EmbeddedArchive::sha256`), so agreement proves the stamp describes the
+    // archive this executable was built to carry. The embedded bytes are not
+    // re-hashed here.
     let otp_archive_sha256 = bundle.otp_archive().map(|archive| archive.sha256());
     if build_info.otp_archive_sha256.as_deref() != otp_archive_sha256.as_deref() {
         return Check::fail(
             "build provenance",
-            "stamped OTP archive digest does not match the executable payload",
+            "stamped OTP archive digest does not match the embedded archive's recorded digest",
         );
     }
     let elixir_archive_sha256 = bundle.elixir_archive().map(|archive| archive.sha256());
     if build_info.elixir_archive_sha256.as_deref() != elixir_archive_sha256.as_deref() {
         return Check::fail(
             "build provenance",
-            "stamped Elixir archive digest does not match the executable payload",
+            "stamped Elixir archive digest does not match the embedded archive's recorded digest",
         );
     }
 
+    // Identity check: name and version, the fields the bundled application
+    // archives expose. The stamp's per-application `sha256` fields are report
+    // metadata only; the bundle surface has no per-app digest to compare
+    // them against.
     let bundled_apps = bundle.applications().applications();
     let app_identity_matches = build_info.applications.len() == bundled_apps.len()
         && build_info
@@ -617,7 +626,7 @@ fn check_build_provenance(
     if has_bundle_hash == bundled_apps.is_empty() {
         return Check::fail(
             "build provenance",
-            "application bundle hash presence does not match the executable payload",
+            "application bundle hash presence does not match the bundled applications",
         );
     }
 

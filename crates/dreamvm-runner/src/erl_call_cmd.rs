@@ -14,7 +14,8 @@
 //! * **stdout** is the reply term rendered by `ei_print_term`, with no trailing
 //!   newline. That renderer is not `io:format("~p")`: floats always carry six
 //!   fractional digits, binaries print as `#Bin<...>`, pids as `<node.num.ser>`.
-//!   `erly-ei-print` is the port; nothing here reformats its output.
+//!   `erly_etf`'s `ei_print` module is the port; nothing here reformats its
+//!   output.
 //! * **stderr** carries the usage text, the `erl_call: ...` diagnostics, and the
 //!   `-v` / `-d` flag dump, byte for byte -- including OTP's own `manchine` and
 //!   `combinated` typos, which are part of the text a test compares.
@@ -30,9 +31,10 @@
 //! running and silently does the wrong thing. Two of `erl_call`'s switches are
 //! refused with a diagnostic and exit `1` rather than swallowed.
 //!
-//! * `-R` asks EPMD for a *dynamic* node name instead of naming the client
-//!   node. DREAM's dist stack implements dynamic names on the acceptor side
-//!   only; an initiator cannot currently request one, so the flag cannot be
+//! * `-R` asks for a *dynamic* node name (the distribution handshake's
+//!   name-me negotiation) instead of naming the client node. DREAM's dist
+//!   stack implements dynamic names on the acceptor side only; an initiator
+//!   cannot currently request one, so the flag cannot be
 //!   honoured. `-h` and `-r` both name the client node explicitly and work.
 //! * `-__uh_test__` is OTP's private hook for forcing the localhost fallback in
 //!   its own test suite. It is not documented surface and has no meaning here.
@@ -1162,8 +1164,9 @@ fn wait_for_erlang(listener: &TcpListener, magic: u32) -> Result<(), i32> {
     Err(ERL_S_TIMEOUT)
 }
 
-/// Stop a node that never reported back, as OTP's `SIGINT`-then-`SIGKILL`
-/// sequence does (`erl_call.c:1788`).
+/// Stop a node that never reported back: `SIGKILL` at once via
+/// `Child::kill`, then `wait` to reap it. OTP's `erl_call` sends `SIGINT`
+/// first and escalates to `SIGKILL` (`erl_call.c:1786-1795`).
 fn kill_child(mut child: std::process::Child) -> std::io::Result<()> {
     child.kill()?;
     child.wait().map(|_| ())
@@ -1179,8 +1182,10 @@ fn local_ipv4() -> Option<std::net::Ipv4Addr> {
             IpAddr::V4(v4) => Some(v4),
             IpAddr::V6(_) => None,
         });
-    // A host that only resolves to IPv6 (or not at all) still has a loopback
-    // the started node can reach, and OTP's own localhost fallback lands here.
+    // A lookup that resolves but carries no IPv4 answer (IPv6-only host)
+    // still leaves a loopback the started node can reach, and OTP's own
+    // localhost fallback lands here. A failed lookup returns `None` and the
+    // caller reports startup failure.
     Some(found.unwrap_or(std::net::Ipv4Addr::LOCALHOST))
 }
 

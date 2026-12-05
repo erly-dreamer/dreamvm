@@ -3,7 +3,9 @@
 //! Delegates to `dreamvm-embedded-bundles`, which packs and caches the
 //! immutable Elixir archive in a Layer 6 leaf crate. When `embedded-elixir` is
 //! off, [`embedded_elixir`] returns `None` and callers fall back to an on-disk
-//! Elixir root.
+//! Elixir root (`DREAMVM_ELIXIR_ROOT`, `[toolchain] elixir_root`, or PATH
+//! discovery); when none of those exists, the launcher fails loudly with
+//! discovery advice.
 
 /// The exact Elixir archive carried by this executable.
 ///
@@ -21,10 +23,13 @@ pub(crate) fn embedded_elixir_zip() -> Option<&'static [u8]> {
 }
 
 /// The embedded Elixir set for this build, or `None` when built without the
-/// `embedded-elixir` feature.
+/// `embedded-elixir` feature. The containing module only compiles under
+/// `beam-std`, so the accessor additionally requires it.
 ///
-/// Cheap and idempotent: the returned handle is `Arc`-backed and cached inside
-/// `dreamvm-embedded-bundles`.
+/// The first call initializes the process-wide cache inside
+/// `dreamvm-embedded-bundles` (parsing the archive's central directory and
+/// recording the build-side digest); later calls clone the cached
+/// `Arc`-backed handle in `O(1)`.
 pub(crate) fn embedded_elixir() -> Option<dreamvm_core_code::EmbeddedArchive> {
     #[cfg(feature = "embedded-elixir")]
     {

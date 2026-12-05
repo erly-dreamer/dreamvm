@@ -21,10 +21,13 @@ pub(crate) fn embedded_otp_zip() -> Option<&'static [u8]> {
 }
 
 /// The embedded OTP set for this build, or `None` when built without the
-/// `embedded-otp` feature.
+/// `embedded-otp` feature. The containing module only compiles under
+/// `beam-std`, so the accessor additionally requires it.
 ///
-/// Cheap and idempotent: the returned handle is `Arc`-backed and cached inside
-/// `dreamvm-embedded-bundles`.
+/// The first call initializes the process-wide cache inside
+/// `dreamvm-embedded-bundles` (parsing the archive's central directory and
+/// recording the build-side digest); later calls clone the cached
+/// `Arc`-backed handle in `O(1)`.
 pub(crate) fn embedded_otp() -> Option<dreamvm_core_code::EmbeddedArchive> {
     #[cfg(feature = "embedded-otp")]
     {
