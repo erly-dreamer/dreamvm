@@ -376,15 +376,10 @@ fn happy_path_bag_table() {
     ]);
     // Two objects share key 1: a bag keeps both distinct objects per
     // key, so all four written rows come back verbatim in file order.
-    let rows: Vec<Term> = [
-        (1, "first"),
-        (1, "second"),
-        (2, "val"),
-        (3, "val"),
-    ]
-    .into_iter()
-    .map(|(k, v)| Term::Tuple(vec![Term::SmallInteger(k), atom(v)]))
-    .collect();
+    let rows: Vec<Term> = [(1, "first"), (1, "second"), (2, "val"), (3, "val")]
+        .into_iter()
+        .map(|(k, v)| Term::Tuple(vec![Term::SmallInteger(k), atom(v)]))
+        .collect();
     let bytes = multi_item_file(&header, &rows);
     let snap = parse(&bytes).expect("parses");
     assert_eq!(snap.header().kind, EtsKind::Bag);

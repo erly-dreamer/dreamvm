@@ -126,8 +126,11 @@ fn oracle_matches_every_fixture() {
     // holds a snapshot, exactly once (the oracle TOML itself excluded),
     // so a fixture added without an oracle row -- or a duplicated row --
     // fails here rather than being silently uncovered.
-    let mut row_fixtures: Vec<&str> =
-        oracle.entry.iter().map(|entry| entry.fixture.as_str()).collect();
+    let mut row_fixtures: Vec<&str> = oracle
+        .entry
+        .iter()
+        .map(|entry| entry.fixture.as_str())
+        .collect();
     row_fixtures.sort_unstable();
     assert!(
         row_fixtures.windows(2).all(|w| w[0] != w[1]),

@@ -138,7 +138,11 @@ fn entry_size_overflow_surfaces_then_iteration_continues() {
     // Exactly: the overflow error, the one-byte-advance walk (7
     // bad-magic items across the broken frame), then the recovered
     // trailing entry.
-    assert_eq!(results.len(), 9, "expected [overflow, 7x bad magic, nil], got: {results:?}");
+    assert_eq!(
+        results.len(),
+        9,
+        "expected [overflow, 7x bad magic, nil], got: {results:?}"
+    );
     assert!(
         matches!(
             &results[0],
@@ -155,7 +159,9 @@ fn entry_size_overflow_surfaces_then_iteration_continues() {
         "the one-byte-advance walk must yield only bad-magic items, got: {:?}",
         &results[1..8]
     );
-    let recovered = results[8].as_ref().expect("trailing entry must be recovered");
+    let recovered = results[8]
+        .as_ref()
+        .expect("trailing entry must be recovered");
     assert_eq!(
         recovered.offset, trailing_offset,
         "the trailing valid entry must be recovered at its own offset"
@@ -226,12 +232,18 @@ fn large_entry_wrong_md5_skips_and_resumes_25_bytes_in() {
     // The trailing valid entry must be recovered, proving the cursor
     // resumed at offset 25 rather than skipping past a fabricated
     // size-byte payload.
-    let recovered = results[1].as_ref().expect("second item must be the recovered entry");
+    let recovered = results[1]
+        .as_ref()
+        .expect("second item must be the recovered entry");
     assert_eq!(
         recovered.offset, resume_offset,
         "recovered entry must sit at the OTP resume offset (25 bytes in)"
     );
-    assert_eq!(recovered.term, Term::Nil, "recovered entry is the nil frame");
+    assert_eq!(
+        recovered.term,
+        Term::Nil,
+        "recovered entry is the nil frame"
+    );
     assert_eq!(recovered.payload_size, 2);
 }
 
@@ -660,12 +672,18 @@ fn entry_etf_decode_failure_surfaces_etf_variant() {
     );
 
     let trailing_offset = bad_payload_offset + bad_payload.len() as u64;
-    let recovered = results[1].as_ref().expect("trailing valid nil entry must be recovered");
+    let recovered = results[1]
+        .as_ref()
+        .expect("trailing valid nil entry must be recovered");
     assert_eq!(
         recovered.offset, trailing_offset,
         "recovered entry must sit at the trailing frame's offset"
     );
-    assert_eq!(recovered.term, Term::Nil, "recovered entry is the nil frame");
+    assert_eq!(
+        recovered.term,
+        Term::Nil,
+        "recovered entry is the nil frame"
+    );
     assert_eq!(recovered.payload_size, nil_etf.len() as u32);
 }
 
