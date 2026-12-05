@@ -2,8 +2,9 @@
 //
 // Fixture provenance:
 //   tests/fixtures/test_simple.beam
-//     Source: test_simple.erl compiled against OTP 27 (fixture originally sourced from a sibling Rust/BEAM analyser)
-//     Compiled by OTP 9.0.4 (Erlang/OTP 27) from test_simple.erl
+//     Source: test_simple.erl (fixture originally sourced from a sibling
+//     Rust/BEAM analyser). The committed bytes' compile_info records
+//     compiler version 9.0.4.
 //     Atom table extracted 2026-05-07 via:
 //       erl -noshell -eval '{ok,{_,[{atoms,A}]}}=beam_lib:chunks("test_simple.beam",[atoms]),
 //                           [io:format("~p ~s~n",[I,atom_to_list(N)])||{I,N}<-A],init:stop().'
@@ -17,10 +18,10 @@
 //
 // The test reads the AtU8 chunk from the committed bytes, interns every
 // atom via Atom::from_utf8, and verifies the expected names and count.
-// This keeps erly-symbols at layer 1 (no BEAM parser dep) while still
+// This keeps erly-symbols at layer 0 (no BEAM parser dep) while still
 // testing against real on-disk bytes.
 
-use erly_symbols::Atom;
+use erly_symbols::{Atom, AtomError};
 
 // ---- expected atom tables (1-based, index 0 is the sentinel empty entry)
 
@@ -64,11 +65,11 @@ const CROSS_LANG_ATOMS: &[&str] = &[
 ///   Each entry: <len:8> <bytes:len>
 ///
 /// When count < 0 (modern OTP 28+, |count| atoms):
-///   Each entry uses BEAM's variable-length arg encoding for the length.
-///   See decode_arg_val/1 in lib/stdlib/src/beam_lib.erl:
-///     byte < 0x80   -> that byte is the length
-///     byte < 0xF8   -> (byte - 0x80) << 8 | next_byte
-///     byte == 0xFF  -> 4-byte big-endian length follows
+///   Each entry length uses BEAM's variable-length encoding
+///   (`decode_arg_val/1` in lib/stdlib/src/beam_lib.erl). This reader
+///   implements that encoding's single- and two-byte forms only and
+///   rejects longer tag forms; see `decode_arg_val` below for the
+///   bit-level layout it accepts.
 fn read_atu8_atoms(beam_bytes: &[u8]) -> Vec<String> {
     // Sanity-check the IFF header.
     assert!(beam_bytes.len() >= 12);
@@ -134,7 +135,8 @@ fn parse_atu8_payload(data: &[u8]) -> Vec<String> {
 /// The encoding (from decode_arg_val/1 in lib/stdlib/src/beam_lib.erl):
 ///   1-byte form: b & 0x08 == 0  -> len = (b >> 4) & 0x0F
 ///   2-byte form: b & 0x10 == 0  -> len = ((b >> 5) << 8) | next_byte
-///   (values > 255 are rejected; they violate the BEAM atom-name ABI limit)
+/// Name-length values past the byte forms are not capped here; the
+/// 255-scalar atom limit is [`Atom::from_utf8`]'s contract.
 fn decode_arg_val(data: &[u8], pos: usize) -> (usize, usize) {
     let b = data[pos];
     if b & 0x08 == 0 {
@@ -145,14 +147,40 @@ fn decode_arg_val(data: &[u8], pos: usize) -> (usize, usize) {
         // 2-byte form: 3 bits from b plus a full next byte.
         let next = data[pos + 1] as usize;
         let len = (((b >> 5) as usize) << 8) | next;
-        assert!(
-            len <= 255,
-            "atom name length {len} exceeds 255-byte BEAM ABI limit"
-        );
         (len, pos + 2)
     } else {
         panic!("unsupported variable-length tag byte {b:#04x} at offset {pos}");
     }
+}
+
+/// Build a minimal BEAM IFF form whose AtU8 chunk holds one atom in the
+/// modern negative-count long form, with the name length encoded in the
+/// two-byte variable-length form.
+fn one_atom_long_form_beam(name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    // Two-byte length form: tag bits 0b01000 in b, with bits 5..8
+    // carrying the length's high byte.
+    let tag = (((name_bytes.len() >> 8) as u8) << 5) | 0x08;
+    let mut payload = Vec::with_capacity(4 + 2 + name_bytes.len());
+    payload.extend_from_slice(&(-1_i32).to_be_bytes());
+    payload.push(tag);
+    payload.push((name_bytes.len() & 0xFF) as u8);
+    payload.extend_from_slice(name_bytes);
+
+    let mut form = Vec::with_capacity(4 + 8 + payload.len() + 3);
+    form.extend_from_slice(b"BEAM");
+    form.extend_from_slice(b"AtU8");
+    form.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    form.extend_from_slice(&payload);
+    while form.len() % 4 != 0 {
+        form.push(0);
+    }
+
+    let mut bytes = Vec::with_capacity(8 + form.len());
+    bytes.extend_from_slice(b"FOR1");
+    bytes.extend_from_slice(&(form.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&form);
+    bytes
 }
 
 // ---- tests ----
@@ -196,4 +224,34 @@ fn cross_lang_all_atoms_intern() {
             .unwrap_or_else(|e| panic!("atom {:?} failed to intern: {e}", parsed));
         assert_eq!(atom.as_bytes(), parsed.as_bytes());
     }
+}
+
+#[test]
+fn long_form_two_byte_length_decodes_a_256_byte_name() {
+    // OTP 29.1.2 emits AtU8 names of 128 two-byte scalars (256 UTF-8
+    // bytes) through the two-byte variable-length length form. The
+    // reader must decode it, and 128 scalars is under Atom's 255-scalar
+    // cap, so interning succeeds.
+    let name = "é".repeat(128);
+    assert_eq!(name.len(), 256);
+    assert_eq!(name.chars().count(), 128);
+
+    let names = read_atu8_atoms(&one_atom_long_form_beam(&name));
+    assert_eq!(names, vec![name.clone()]);
+    let atom = Atom::from_utf8(names[0].as_bytes()).expect("128 scalars is a legal atom");
+    assert_eq!(atom.as_str(), name);
+}
+
+#[test]
+fn long_form_name_over_the_atom_cap_is_rejected_by_from_utf8() {
+    // The reader carries the name verbatim; the 255-scalar atom cap is
+    // Atom::from_utf8's contract, not the chunk reader's.
+    let name = "x".repeat(300);
+
+    let names = read_atu8_atoms(&one_atom_long_form_beam(&name));
+    assert_eq!(names, vec![name.clone()]);
+    assert!(matches!(
+        Atom::from_utf8(name.as_bytes()),
+        Err(AtomError::TooLong)
+    ));
 }

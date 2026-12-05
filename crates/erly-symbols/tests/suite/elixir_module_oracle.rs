@@ -5,8 +5,10 @@
 // for a specific dotted module name input. We assert that our
 // `elixir_module_to_erlang_atom` reproduces that behaviour.
 //
-// A divergence means our encoding disagrees with what the Elixir compiler would
-// emit -- that is a bug in our impl worth investigating.
+// A divergence means our conversion disagrees with Elixir's own
+// `Module.concat/1` and is a bug in our impl worth investigating.
+// (The oracle records the library conversion, not compiler emission;
+// see the provenance header in the oracle file.)
 //
 // The oracle covers the load-bearing cases named in the scope doc:
 //   - Bare-alias input (Foo.Bar) vs already-prefixed (Elixir.Foo.Bar)

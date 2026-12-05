@@ -10,9 +10,10 @@ use proptest::prelude::*;
 // Helpers
 // ---------------------------------------------------------------------------
 
-// Arbitrary u32 for creation values. Zero is valid per ADR
-// 0012 (OTP emits creation=0 for local-encoding fast paths and
-// non-distributed nodes).
+// Arbitrary u32 for creation values. Zero is valid: OTP emits
+// creation=0 for local-encoding fast paths and non-distributed
+// nodes, so rejecting it would recast a valid wire-format value as
+// corruption.
 fn arb_creation() -> impl Strategy<Value = u32> {
     any::<u32>()
 }
@@ -20,7 +21,7 @@ fn arb_creation() -> impl Strategy<Value = u32> {
 // Arbitrary node name string (no @ or whitespace) for proptest.
 fn arb_name_part() -> impl Strategy<Value = String> {
     // At least one char, no @, no whitespace, printable ASCII.
-    "[a-zA-Z0-9_][a-zA-Z0-9_-]{0,30}".prop_map(|s| s)
+    "[a-zA-Z0-9_][a-zA-Z0-9_-]{0,30}"
 }
 
 // ---------------------------------------------------------------------------
@@ -37,10 +38,9 @@ fn pid_new_roundtrip() {
     assert_eq!(pid.creation(), 3);
 }
 
-/// `creation = 0` is accepted per ADR 0012. OTP emits it for
-/// local-encoding fast paths and for non-distributed nodes;
-/// rejecting it would recast a valid wire-format value as
-/// corruption.
+/// `creation = 0` is accepted. OTP emits it for local-encoding fast
+/// paths and for non-distributed nodes; rejecting it would recast a
+/// valid wire-format value as corruption.
 #[test]
 fn pid_creation_zero_accepted() {
     let pid = Pid::new(Atom::known("foo@bar"), 1, 0, 0);
@@ -205,7 +205,7 @@ fn port_new_roundtrip() {
     assert_eq!(port.creation(), 5);
 }
 
-/// `creation = 0` is accepted per ADR 0012.
+/// `creation = 0` is accepted (same wire-format fact as pids).
 #[test]
 fn port_creation_zero_accepted() {
     let port = Port::new(Atom::known("foo@bar"), 1, 0);
@@ -226,20 +226,26 @@ proptest! {
     }
 }
 
-/// OTP compares a port's node atom and creation before its id.
+/// OTP compares a port's node atom, then creation, then id.
 #[test]
 fn port_order_matches_otp_node_then_id_order() {
     let a = Port::new(Atom::known("a@host"), u64::MAX, 1);
     let b = Port::new(Atom::known("a@host"), 0, 2);
+    let b_same_creation_higher_id = Port::new(Atom::known("a@host"), 7, 2);
     let c = Port::new(Atom::known("b@host"), 0, 0);
     assert!(a < b, "node creation precedes id");
+    assert!(
+        b < b_same_creation_higher_id,
+        "id is the final ordering key at equal node and creation"
+    );
     assert!(b < c, "node atom precedes creation and id");
     let mut set = std::collections::BTreeSet::new();
     set.insert(c.clone());
     set.insert(a.clone());
     set.insert(b.clone());
+    set.insert(b_same_creation_higher_id.clone());
     let ordered: Vec<_> = set.into_iter().collect();
-    assert_eq!(ordered, vec![a, b, c]);
+    assert_eq!(ordered, vec![a, b, b_same_creation_higher_id, c]);
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +268,7 @@ fn ref_new_roundtrip_max_ids() {
     assert_eq!(r.ids(), &ids[..]);
 }
 
-/// `creation = 0` is accepted per ADR 0012.
+/// `creation = 0` is accepted (same wire-format fact as pids).
 #[test]
 fn ref_creation_zero_accepted() {
     let r = Ref::new(Atom::known("foo@bar"), 0, &[1]).expect("creation=0 is valid");
@@ -316,7 +322,9 @@ proptest! {
 }
 
 // Padding with trailing zeros preserves value identity and ordering while the
-// encoded word count remains observable through ids().
+// encoded word count remains observable through ids(). Inputs already at
+// REF_MAX_IDS have no trailing slot to pad, so only the equal-construction
+// assertion applies to them.
 proptest! {
     #[test]
     fn ref_trailing_zero_padding_preserves_identity(
@@ -435,10 +443,22 @@ fn nodename_whitespace_in_host_rejected() {
 }
 
 #[test]
+fn nodename_whitespace_error_names_the_rejected_bytes() {
+    // The diagnostic must name all four rejected ASCII whitespace bytes,
+    // so a tab (not just a space) is visible in the rendered error.
+    let err = NodeName::parse("foo\t@bar").unwrap_err();
+    assert_eq!(err, NodeNameError::Whitespace);
+    assert_eq!(
+        err.to_string(),
+        "node name contains whitespace (`' '`, `'\\t'`, `'\\r'`, `'\\n'`), which is not permitted"
+    );
+}
+
+#[test]
 fn nodename_over_255_codepoints_rejected() {
     // Regression: NodeName must enforce the OTP atom cap so downstream code
-    // synthesising atoms from the node name (erly-rpc's local pid, erly-
-    // erldist's HandshakeIdentity, etc.) cannot panic.
+    // synthesising atoms from the node name (erly-dist's rpc local pid,
+    // erly-dist's HandshakeIdentity, etc.) cannot fail construction.
     let long_host = "x".repeat(256);
     let input = format!("foo@{long_host}");
     assert_eq!(NodeName::parse(&input), Err(NodeNameError::TooLong));
@@ -531,9 +551,10 @@ proptest! {
 
 proptest! {
     #[test]
-    fn nodename_empty_input_rejected(s in "[a-zA-Z0-9_.-]{0,20}") {
-        // Any string with no @ and no whitespace should be rejected as BadAtCount.
-        // The regex above excludes @ and whitespace so we always hit BadAtCount.
+    fn nodename_missing_separator_rejected(s in "[a-zA-Z0-9_.-]{0,20}") {
+        // Any string with no @ (empty or not) and no whitespace should be
+        // rejected as BadAtCount. The regex above excludes @ and whitespace
+        // so we always hit BadAtCount.
         let result = NodeName::parse(&s);
         prop_assert_eq!(result, Err(NodeNameError::BadAtCount));
     }
@@ -603,7 +624,7 @@ fn ref_all_zero_padded_keeps_length() {
 }
 
 // ---------------------------------------------------------------------------
-// Ref Display + FromStr round-trip (F-0012)
+// Ref Display + FromStr round-trip
 // ---------------------------------------------------------------------------
 
 proptest! {
@@ -668,7 +689,7 @@ fn ref_fromstr_rejects_non_numeric_id_word() {
 }
 
 // ---------------------------------------------------------------------------
-// FunctionRef constructor-accessor round-trip (F-0015)
+// FunctionRef constructor-accessor round-trip
 // ---------------------------------------------------------------------------
 
 proptest! {
@@ -688,7 +709,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// TypeRef constructor-accessor round-trip (F-0015)
+// TypeRef constructor-accessor round-trip
 // ---------------------------------------------------------------------------
 
 proptest! {
@@ -708,7 +729,7 @@ proptest! {
 }
 
 // ---------------------------------------------------------------------------
-// MonitorTarget constructor round-trip (F-0015)
+// MonitorTarget constructor round-trip
 // ---------------------------------------------------------------------------
 
 proptest! {

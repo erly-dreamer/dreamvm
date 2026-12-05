@@ -108,11 +108,23 @@ fn fields_to_entry(fields: std::collections::HashMap<String, String>) -> OracleE
 
 const ORACLE_TOML: &str = include_str!("../fixtures/gleam_module_oracle.toml");
 
+/// The pinned number of committed oracle rows. Each row came out of a
+/// real `gleam build`, so a changed count means the case set changed:
+/// re-derive the row and update this constant consciously rather than
+/// letting a deleted scenario silently stop being tested.
+const EXPECTED_ORACLE_ROWS: usize = 12;
+
 fn oracle() -> Vec<OracleEntry> {
     let entries = parse_oracle(ORACLE_TOML);
     assert!(
         !entries.is_empty(),
         "oracle file parsed to zero entries -- parser or file is broken"
+    );
+    assert_eq!(
+        entries.len(),
+        EXPECTED_ORACLE_ROWS,
+        "gleam oracle case set changed: {} rows, expected {EXPECTED_ORACLE_ROWS}",
+        entries.len()
     );
     entries
 }
