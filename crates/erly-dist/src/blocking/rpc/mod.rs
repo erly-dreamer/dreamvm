@@ -2,10 +2,10 @@
 //! blocking [`crate::Adapter`].
 //!
 //! This module is the shared base for the higher-level blocking client
-//! types in this and sibling crates.
+//! types.
 //! It owns the request/reply round-trip loop once and exposes it as
 //! [`drive`], the [`BlockingClient<A, E>`](BlockingClient) handle, and the
-//! [`BlockingError`] trait that each wrapper's error type implements.
+//! [`BlockingError`] trait that each embedding host's error type implements.
 //!
 //! ## Quick start
 //!
@@ -80,8 +80,9 @@
 //! ## Main entry points
 //!
 //! - [`BlockingClient`] - the client handle. Generic over the adapter
-//!   `A` (default `crate::blocking::DistConnection`) and the
-//!   caller's error type `E: BlockingError`. Construct via
+//!   `A` and the caller's error type `E: BlockingError` (no type
+//!   defaults; the [`BlockingClient::connect`] constructor is
+//!   specialised for the [`DistConnection`] adapter). Construct via
 //!   [`BlockingClient::connect`] for a standalone TCP connection, or
 //!   [`BlockingClient::with_adapter`] to reuse a pre-existing transport.
 //! - [`BlockingError`] - the trait each embedding host's error type
@@ -125,7 +126,7 @@ pub use blocking_error::BlockingError;
 pub use client::{BlockingClient, BlockingRpcClient, DEFAULT_RPC_TIMEOUT, RunRpcError};
 pub use drive::{DriveError, drive};
 
-// Re-export the types a wrapper crate is handed by this tier, so it does
+// Re-export the types an embedding host is handed by this tier, so it does
 // not also have to depend on erly-etf / erly-symbols directly. Mirrors the
 // block `crate::tokio::rpc` carries for the async driver tier.
 pub use crate::blocking::{ConnectOptions, DistBlockingError, DistConnection};

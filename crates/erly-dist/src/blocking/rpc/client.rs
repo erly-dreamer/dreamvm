@@ -71,12 +71,12 @@ impl<E> RunRpcError<E> {
 /// [`BlockingClient`] uses until [`BlockingClient::set_rpc_timeout`] overrides it.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The blocking RPC client shared by the `-blocking` wrapper crates.
+/// The blocking RPC client embedding hosts compose.
 ///
 /// Holds the dist-control-plane adapter, the [`Rpc`] correlation state
 /// machine, the validated peer identity, and the per-call timeout, and
 /// drives one request/reply round-trip per [`BlockingClient::run_rpc`]
-/// call. A wrapper crate composes this as
+/// call. A host composes this as
 /// `XClient<A>(BlockingClient<A, XClientError>)`, delegating the lifecycle
 /// methods and calling `run_rpc` from each typed query method.
 ///
@@ -101,9 +101,12 @@ pub type BlockingRpcClient<A, E> = BlockingClient<A, E>;
 impl<E: BlockingError> BlockingClient<DistConnection, E> {
     /// Connect to a remote BEAM node and prepare for RPC.
     ///
-    /// Performs the full EPMD lookup + dist handshake via
-    /// [`crate::blocking::connect`], then synthesises the local caller
-    /// identity for the [`Rpc`] state machine.
+    /// Validates the local caller identity first (`LocalCaller::try_from`,
+    /// rejecting a zero creation via `E::from_zero_creation` before any
+    /// network round-trip), then performs the full EPMD lookup + dist
+    /// handshake via [`crate::blocking::connect`] and synthesises the
+    /// [`Rpc`] state machine from the validated identity and the
+    /// post-handshake negotiated flags.
     pub fn connect(
         local: &HandshakeIdentity,
         peer: &NodeName,

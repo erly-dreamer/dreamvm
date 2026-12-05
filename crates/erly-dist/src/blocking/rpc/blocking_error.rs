@@ -1,4 +1,4 @@
-//! The error contract every `-blocking` wrapper's error type implements.
+//! The error contract every embedding host's error type implements.
 
 use std::error::Error as StdError;
 
@@ -7,14 +7,13 @@ use crate::rpc::ZeroCreation;
 
 /// The blocking-drive-loop failure modes a
 /// [`BlockingClient`](crate::blocking::rpc::BlockingClient) can produce, expressed as
-/// constructors so each wrapper crate keeps its own typed error enum.
+/// constructors so each embedding host keeps its own typed error enum.
 ///
-/// Every `-blocking` wrapper error carries the standard `Connect` /
-/// `Adapter` / `RpcTimeout` / `NodeDown` / `ZeroCreation` variants
-/// (alongside its domain-specific decode errors); implementing this trait
-/// lets the shared `BlockingClient` build those variants without knowing
-/// the concrete type. The implementation is mechanical, one constructor
-/// per variant:
+/// The trait requires only the five constructors below; it imposes no
+/// variant names. The one-variant-per-constructor shape in the example
+/// (alongside the host's domain-specific decode errors) is the common host
+/// choice, not a contract of this trait; a host may fold several
+/// constructors into fewer variants if that fits its error model:
 ///
 /// ```ignore
 /// impl BlockingError for MyClientError {
@@ -26,25 +25,23 @@ use crate::rpc::ZeroCreation;
 /// }
 /// ```
 ///
-/// # Re-exports the implementor owes
+/// # Re-exports hosts typically choose
 ///
-/// Implementing this trait puts two [`crate::rpc`] types into the wrapper's
-/// own public surface, so the wrapper has to make them nameable from its
-/// root:
+/// [`ZeroCreation`] arrives through `from_zero_creation` and ends up in
+/// the error enum's own variant; [`Rpc`](crate::rpc::Rpc) arrives through
+/// the `with_adapter` constructor every host offers. A host that re-exports
+/// both from its own root:
 ///
 /// ```ignore
 /// pub use erly_dist::rpc::{Rpc, ZeroCreation};
 /// ```
 ///
-/// [`ZeroCreation`] arrives through `from_zero_creation` and ends up in
-/// the error enum's own variant; [`Rpc`](crate::rpc::Rpc) arrives through
-/// the `with_adapter` constructor every wrapper offers. Without the
-/// re-exports a consumer who matches the variant, or calls
-/// `with_adapter`, has to take `erly-dist` as a direct dependency purely
-/// to spell a type this crate handed them -- which
-/// `cargo xtask check-reexports` fails on. The obligation is structural
-/// rather than per-crate, which is why it is written here and not left
-/// to each wrapper to rediscover.
+/// lets consumers match the variant and call `with_adapter` without
+/// spelling those types through `erly_dist` paths. That re-export is a
+/// host-side choice; the trait itself requires nothing beyond the
+/// constructors. Every host embedding this client faces the same naming
+/// question, which is why the pattern is written here rather than left to
+/// each host to rediscover.
 pub trait BlockingError: Sized {
     /// Connect / dist-handshake failure during [`BlockingClient::connect`].
     ///
