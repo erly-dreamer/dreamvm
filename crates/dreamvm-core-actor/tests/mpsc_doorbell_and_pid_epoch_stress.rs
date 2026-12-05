@@ -402,7 +402,14 @@ fn reuse_cycles_isolate_previous_pid_and_port_generations() {
         })
         .collect();
     let expected: Vec<_> = (1..17_000u32)
-        .map(|cycle| (watcher, u64::from(cycle) + 1, stale_ports[cycle as usize - 1], 104))
+        .map(|cycle| {
+            (
+                watcher,
+                u64::from(cycle) + 1,
+                stale_ports[cycle as usize - 1],
+                104,
+            )
+        })
         .collect();
     assert_eq!(downs, expected);
 }
@@ -1473,8 +1480,6 @@ fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp
         Err(PortError::BadArg)
     );
     assert_eq!(table.port_call(p_zero, 1, b""), Err(PortError::BadArg));
-
-
 
     dir.release_pid(owner_pid);
     dir.release_pid(watcher_pid);

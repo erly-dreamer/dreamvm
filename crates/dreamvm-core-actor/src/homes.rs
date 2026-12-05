@@ -67,6 +67,10 @@ where
         .flatten()
 }
 
+/// Passes the word through unchanged. A word that points into a heap must already
+/// name live storage in the destination `owner`; the encoder copies nothing.
+/// [`BeamEncode::encode_detached`] therefore needs an immediate word, since it
+/// encodes into a fresh temporary owner.
 impl BeamEncode for RawWord {
     #[inline(always)]
     fn encode_to_owner(&self, _owner: &mut RegionOwner) -> RawWord {
@@ -74,6 +78,8 @@ impl BeamEncode for RawWord {
     }
 }
 
+/// Returns the raw word, dropping the turn brand; a pointer in it is only valid in
+/// the heap it was read from.
 impl<'a, 'turn> BeamDecode<'a, 'turn> for RawWord {
     #[inline(always)]
     fn decode_from_turn(_read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
@@ -152,6 +158,8 @@ impl<'a, 'turn> BeamDecode<'a, 'turn> for bool {
     }
 }
 
+/// BEAM floats are finite, so callers must pass a finite value; this encoder
+/// writes the bits it is given without checking.
 impl BeamEncode for f64 {
     #[inline]
     fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
@@ -338,8 +346,12 @@ impl<'a, 'turn, T: BeamDecode<'a, 'turn>, E: BeamDecode<'a, 'turn>> BeamDecode<'
     }
 }
 
-/// Lock-free `O(1)` keys-tuple field-offset inline cache for decoding Rust structs from
-/// BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing (`09` §2.2).
+/// Lock-free keys-tuple field-offset inline cache for decoding Rust structs from
+/// BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing.
+///
+/// A hit is a constant-time check of the cached keys tuple, slot, and key; a miss
+/// scans the map's keys tuple linearly and caches the slot it finds. Other map
+/// shapes are declined.
 pub struct FlatMapFieldCache {
     packed: AtomicU64,
 }
@@ -761,12 +773,13 @@ impl RequestCancelCell {
     }
 }
 
-/// Drop-safe `$gen_call` future (`03` & `09`): dropping `PendingRequest` before completion
-/// atomically marks `RequestCancelCell` `CANCELLED`. If the driver has not yet admitted the
-/// queued `StartCall`, it is dropped without installing an alias or monitor; if already
-/// admitted, a `RetiredRequest` is queued (and an external driver woken) so the owning
-/// `Actor` immediately deactivates its alias, demonitors `target_pid`, and flushes any racing
-/// `'DOWN'` / reply BEFORE reusing its `MailboxQueue`!
+/// Drop-safe `$gen_call` future: dropping `PendingRequest` before completion atomically
+/// marks `RequestCancelCell` `CANCELLED`. If the driver has not yet admitted the queued
+/// `StartCall`, it is dropped without installing an alias or monitor. If already
+/// admitted, drop queues a `RetiredRequest` (and wakes an external driver); the owning
+/// `Actor`'s driver later drains that queue, deactivating the alias, demonitoring
+/// `target_pid`, and flushing a matching `'DOWN'` already in the mailbox. A late reply
+/// sent as an ordinary message to the pid can still arrive afterwards.
 pub struct PendingRequest {
     cell: Arc<RequestCancelCell>,
 }

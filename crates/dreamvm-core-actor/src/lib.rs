@@ -1753,6 +1753,11 @@ pub struct InheritedTracer {
 /// include `set_on_spawn` or `set_on_first_spawn`, or, for a linked spawn,
 /// `set_on_link` or `set_on_first_link`. A "first" flag is spent: the parent and
 /// the child both lose that pair of flags.
+///
+/// The parent's flags are spent here, when the tracers are collected; installing
+/// them on the child is the separate [`apply_inherited_trace`]. A caller whose
+/// spawn then fails has still spent them, so call this only once the child will
+/// be created.
 pub fn take_spawn_trace(cold: &mut ColdSuspendedState, linked: bool) -> Vec<InheritedTracer> {
     use actor_trace_flags::{
         TF_SET_ON_FIRST_LINK, TF_SET_ON_FIRST_SPAWN, TF_SET_ON_LINK, TF_SET_ON_SPAWN,
@@ -1800,6 +1805,9 @@ pub fn take_spawn_trace(cold: &mut ColdSuspendedState, linked: bool) -> Vec<Inhe
 /// (`sig_enqueue_trace`, erl_proc_sig_queue.c): every session whose flags
 /// include `set_on_link` or `set_on_first_link` passes on all its flags. A
 /// `set_on_first_link` is spent: neither process keeps that pair of flags.
+///
+/// As with [`take_spawn_trace`], this process's flags are spent at collection;
+/// the caller publishes the returned tracers to the target afterwards.
 pub fn take_link_trace(cold: &mut ColdSuspendedState) -> Vec<InheritedTracer> {
     use actor_trace_flags::{TF_SET_ON_FIRST_LINK, TF_SET_ON_LINK};
     let inherit = |flags: &mut u32| -> Option<u32> {
@@ -2037,7 +2045,9 @@ pub struct ProfileCursor {
     pub mark: u64,
 }
 
-/// Resident `seq_trace` token on an `Actor` (`label` is rooted across minor & major GC).
+/// Resident `seq_trace` token on an `Actor`. `label` and `sender` are heap terms
+/// (a sender may be a boxed external pid), so both are rooted across minor and
+/// major GC.
 #[derive(Clone, Copy, Debug)]
 pub struct ActorSeqToken {
     pub flags: u8,
