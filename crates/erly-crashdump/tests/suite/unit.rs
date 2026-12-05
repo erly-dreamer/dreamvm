@@ -302,7 +302,7 @@ fn atom_count_over_cap_returns_section_shape() {
 // than rejecting the whole dump. The fixtures below are complete,
 // end-marked fragments with mangled rows; physical cutoffs (missing `=end`,
 // missing required metadata) are covered in the TruncatedAtRequiredField
-// section above. Crash dumps in the wild carry both damage shapes (OOM and
+// section. Crash dumps in the wild carry both damage shapes (OOM and
 // disk-full cut the tail mid-write; corrupted lines mangle values in the
 // middle), and matching `crashdump_viewer`'s "show what is readable" beats
 // fail-hard for both.
@@ -826,9 +826,19 @@ fn single_process_parses() {
         .expect("last_scheduled_in_for parses");
     assert_eq!(scheduled.module.as_str(), "erlang");
     assert_eq!(scheduled.function.as_str(), "apply");
+    assert!(
+        matches!(scheduled.args, MfaArgsKind::Arity(2)),
+        "supplied arity pins: {:?}",
+        scheduled.args
+    );
     let current = proc.current_call.as_ref().expect("current_call parses");
     assert_eq!(current.module.as_str(), "init");
     assert_eq!(current.function.as_str(), "loop");
+    assert!(
+        matches!(current.args, MfaArgsKind::Arity(1)),
+        "supplied arity pins: {:?}",
+        current.args
+    );
     assert_eq!(proc.heap_fragment_count, Some(2));
     assert_eq!(proc.heap_fragment_data, Some(128));
     assert_eq!(proc.bin_vheap, Some(5));
@@ -843,6 +853,11 @@ fn single_process_parses() {
         SavedCall::Mfa(mfa) => {
             assert_eq!(mfa.module.as_str(), "lists");
             assert_eq!(mfa.function.as_str(), "map");
+            assert!(
+                matches!(mfa.args, MfaArgsKind::Arity(2)),
+                "supplied arity pins: {:?}",
+                mfa.args
+            );
         }
         other => panic!("expected MFA saved call, got {other:?}"),
     }
@@ -917,7 +932,7 @@ fn ets_table_parses() {
                  =no_distribution\n\
                  =ets:<0.10.0>\n\
                  Slot: 1234\n\
-                 Table: my_table\n\
+                 Table: 28001\n\
                  Name: my_table\n\
                  Objects: 42\n\
                  Words: 1000\n\
@@ -930,11 +945,12 @@ fn ets_table_parses() {
     let cd = from_bytes(dump).expect("ETS dump should parse");
     assert_eq!(cd.ets_tables.tables.len(), 1);
     let tbl = &cd.ets_tables.tables[0];
-    // Identity fields supplied by the fixture.
+    // Identity fields supplied by the fixture. `Table:` and `Name:`
+    // carry distinct values so swapped projections cannot pass.
     let owner = tbl.owner.as_ref().expect("owner pid parses");
     assert_eq!(owner.id(), 10);
     assert_eq!(owner.serial(), 0);
-    assert_eq!(tbl.table_id, Some("my_table"));
+    assert_eq!(tbl.table_id, Some("28001"));
     assert_eq!(
         tbl.registered_name.as_ref().map(|a| a.as_str()),
         Some("my_table")
@@ -976,6 +992,11 @@ fn loaded_modules_parse() {
     assert_eq!(cd.loaded_modules.modules[0].module.as_str(), "kernel");
     assert_eq!(cd.loaded_modules.modules[0].current_code_size, 50000);
     assert_eq!(cd.loaded_modules.modules[0].old_code_size, None);
+    // The second module's supplied name and size pin too, so a dropped
+    // or swapped row cannot pass.
+    assert_eq!(cd.loaded_modules.modules[1].module.as_str(), "stdlib");
+    assert_eq!(cd.loaded_modules.modules[1].current_code_size, 49999);
+    assert_eq!(cd.loaded_modules.modules[1].old_code_size, None);
 }
 
 // ===========================================================================
@@ -1031,8 +1052,8 @@ fn port_typed_fields_parse() {
                  Links: \n\
                  Task Flags: 0x42\n\
                  Slot: 3\n\
-                 Monitors: <0.20.0> <0.21.0>\n\
-                 Suspended: <0.30.0>\n\
+                 Monitors: <0.20.3> <0.21.7>\n\
+                 Suspended: <0.30.9>\n\
                  Registered as: my_port\n\
                  Input: 1024\n\
                  Output: 2048\n\
@@ -1049,11 +1070,25 @@ fn port_typed_fields_parse() {
     let port = &cd.ports.ports[0];
     assert_eq!(port.task_flags, Some("0x42"), "task_flags");
     assert_eq!(port.slot, Some(3), "slot");
+    // Monitor and suspended pids carry ordered (id, serial) identities;
+    // the fixture serials are nonzero so a serial drop cannot pass.
     assert_eq!(port.monitors.len(), 2, "monitors count");
-    assert_eq!(port.monitors[0].id(), 20, "monitors[0] pid id");
-    assert_eq!(port.monitors[1].id(), 21, "monitors[1] pid id");
+    assert_eq!(
+        (port.monitors[0].id(), port.monitors[0].serial()),
+        (20, 3),
+        "monitors[0] pid identity"
+    );
+    assert_eq!(
+        (port.monitors[1].id(), port.monitors[1].serial()),
+        (21, 7),
+        "monitors[1] pid identity"
+    );
     assert_eq!(port.suspended.len(), 1, "suspended count");
-    assert_eq!(port.suspended[0].id(), 30, "suspended[0] pid id");
+    assert_eq!(
+        (port.suspended[0].id(), port.suspended[0].serial()),
+        (30, 9),
+        "suspended[0] pid identity"
+    );
     assert_eq!(
         port.registered_name.as_ref().map(|a| a.as_str()),
         Some("my_port"),
@@ -1122,7 +1157,7 @@ fn sections_by_tag_unknown_tag_returns_empty() {
 #[test]
 fn sections_by_tag_matches_iter_entries_for_a_repeated_tag() {
     // The O(1) tag index must return the same entries, in the same
-    // source order, as the O(n) iterator -- including for a tag that
+    // source order as the O(n) iterator, including for a tag that
     // appears more than once.
     let dump = b"=erl_crash_dump:0.5\n\
                  Wed Jan  1 00:00:00 2025\n\
@@ -1263,8 +1298,8 @@ fn build_proc_dump(state: &str) -> Vec<u8> {
 //
 // OTP crash dumps are routinely truncated mid-value by OOM / disk-full.
 // The parsers must return None cleanly rather than panicking. The hex
-// payload paths (Yc/Ys pointer fields) carry fixed-width hex fields and
-// are exercised by the constructed-input tests in `src/parse/term.rs`;
+// payload paths (Yc/Ys colon-delimited hex fields) are exercised by the
+// constructed-input tests in `src/parse/term.rs`;
 // this section covers the base64 length guards.
 // ===========================================================================
 

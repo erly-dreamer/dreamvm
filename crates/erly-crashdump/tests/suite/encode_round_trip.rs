@@ -83,11 +83,11 @@ Reductions: 12
 Stack+heap: 233
 =port:#Port<0.5>
 State: CONNECTED|BINARY_IO
-Connected: <0.42.0>
-Links: <0.42.0> <0.43.0>
+Connected: <0.42.7>
+Links: <0.42.7> <0.43.9>
 Task Flags: 0x12
-Monitors: <0.77.0>
-Suspended: <0.88.0>
+Monitors: <0.77.3>
+Suspended: <0.88.5>
 Registered as: port_owner
 Slot: 7
 Input: 4096
@@ -461,26 +461,30 @@ fn ports_round_trip() {
     assert!(a.state.flags.contains(&erly_crashdump::PortFlag::Connected));
     assert!(a.state.flags.contains(&erly_crashdump::PortFlag::BinaryIo));
     assert_eq!(a.state.raw, b.state.raw);
+    let pid_ids = |p: Option<&erly_symbols::Pid>| p.map(|p| (p.id(), p.serial()));
     assert_eq!(
-        a.connected_pid.as_ref().map(|p| p.id()),
-        b.connected_pid.as_ref().map(|p| p.id())
+        pid_ids(a.connected_pid.as_ref()),
+        pid_ids(b.connected_pid.as_ref())
     );
+    assert_eq!(pid_ids(a.connected_pid.as_ref()), Some((42, 7)));
     assert_eq!(a.links.len(), b.links.len());
     assert_eq!(a.links.len(), 2);
-    // The complete ordered link identities survive.
-    let link_ids = |links: &[erly_symbols::Pid]| links.iter().map(|p| p.id()).collect::<Vec<_>>();
+    // The complete ordered link identities survive, serial included.
+    let link_ids = |links: &[erly_symbols::Pid]| -> Vec<(u32, u32)> {
+        links.iter().map(|p| (p.id(), p.serial())).collect()
+    };
     assert_eq!(link_ids(&a.links), link_ids(&b.links));
-    assert_eq!(link_ids(&a.links), vec![42, 43]);
+    assert_eq!(link_ids(&a.links), vec![(42, 7), (43, 9)]);
     assert_eq!(a.task_flags, b.task_flags);
     assert_eq!(a.task_flags, Some("0x12"));
     assert_eq!(a.monitors.len(), b.monitors.len());
     assert_eq!(a.monitors.len(), 1);
-    assert_eq!(a.monitors[0].id(), 77);
-    assert_eq!(b.monitors[0].id(), 77);
+    assert_eq!((a.monitors[0].id(), a.monitors[0].serial()), (77, 3));
+    assert_eq!((b.monitors[0].id(), b.monitors[0].serial()), (77, 3));
     assert_eq!(a.suspended.len(), b.suspended.len());
     assert_eq!(a.suspended.len(), 1);
-    assert_eq!(a.suspended[0].id(), 88);
-    assert_eq!(b.suspended[0].id(), 88);
+    assert_eq!((a.suspended[0].id(), a.suspended[0].serial()), (88, 5));
+    assert_eq!((b.suspended[0].id(), b.suspended[0].serial()), (88, 5));
     assert_eq!(
         a.registered_name.as_ref().map(|n| n.as_str()),
         Some("port_owner")
