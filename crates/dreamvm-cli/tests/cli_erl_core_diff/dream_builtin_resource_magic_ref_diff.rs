@@ -1,8 +1,9 @@
 //! Verification of built-in NIF resource references against pinned OTP.
 //!
-//! Built-in OTP NIF resource emulations (`zlib`, `crypto`, `prim_buffer`) must produce
-//! reference-class values (`is_reference/1 == true`), format as `#Ref<...>`, and remain
-//! usable after same-VM ETF round-trip.
+//! The class check (`is_reference/1 == true`) is shared across the built-in
+//! NIF resource emulations `zlib`, `crypto`, and `prim_buffer`. The textual
+//! `#Ref<...>` formatting, the same-VM ETF round-trip, and reuse through the
+//! decoded reference are exercised on the zlib reference only, one row each.
 
 #[allow(unused_imports)]
 use crate::support;
