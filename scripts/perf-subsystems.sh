@@ -140,12 +140,12 @@ else
 fi
 
 # Stage ONLY the subsystem fixtures into an isolated ebin. The flat fixtures
-# dir also holds kernel-colliding stubs (for example global.beam, a
-# fiber-resolver fixture); putting the whole dir on the code path shadows the
-# kernel's own module during boot. On OTP `-pz` (append) keeps the kernel ebin
-# ahead of appended dirs, but DREAM's `erl` consults `-pz` dirs before its
-# embedded kernel, so the stub wins and global_name_server fails to start.
-# Staging the subsys_*.beam alone keeps every VM's kernel intact.
+# dir also holds modules whose names collide with kernel modules; putting the
+# whole dir on the code path shadows the kernel's own module during boot. On
+# OTP `-pz` (append) keeps the kernel ebin ahead of appended dirs, but DREAM's
+# `erl` consults `-pz` dirs before its embedded kernel, so a colliding stub
+# wins and kernel applications fail to start. Staging the subsys_*.beam alone
+# keeps every VM's kernel intact.
 SUBSYS_EBIN="$tmp/ebin"
 mkdir -p "$SUBSYS_EBIN"
 cp "$FIXTURES"/subsys_*.beam "$SUBSYS_EBIN"/
