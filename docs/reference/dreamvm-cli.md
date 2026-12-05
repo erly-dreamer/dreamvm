@@ -470,8 +470,9 @@ $ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
 On cold cache misses, Erlang and Elixir startup prepares core boot modules in
 parallel, and standard non-distributed runs persist a private (`0700`)
 prevalidated boot snapshot under `$XDG_CACHE_HOME/dreamvm/boot-cache/u<uid>/`
-(or `$HOME/.cache/dreamvm/boot-cache/u<uid>/`, capped at 8 `.snap` files;
-override directory with `DREAMVM_BOOT_CACHE_DIR`). A run uses the snapshot only
+(or `$HOME/.cache/dreamvm/boot-cache/u<uid>/`, pruned toward 8 `.snap` files
+with best-effort eviction; override directory with `DREAMVM_BOOT_CACHE_DIR`).
+A run uses the snapshot only
 when its first `-boot` is the stock `start_clean` or `no_dot_erlang` script, as
 OTP's `init` picks the first `-boot`. A bare name does not count when a file
 named `<name>.boot` exists in the working directory, because OTP reads that file
@@ -479,8 +480,9 @@ first. A snapshot file larger than 256 MiB or that is not a regular file is
 ignored. Repeat single-expression
 `dreamvm elixir -e` commands whose AST compiles cleanly without compile-time
 side effects or warnings reuse a private content-addressed `.beam` cache under
-`eval-cache/u<uid>/` (capped at 128 entries). Set `DREAMVM_NO_BOOT_CACHE=1` or
-`DREAMVM_NO_EVAL_CACHE=1` to bypass either cache.
+`eval-cache/u<uid>/` (pruned toward 128 entries with best-effort eviction).
+Set `DREAMVM_NO_BOOT_CACHE=1` or `DREAMVM_NO_EVAL_CACHE=1` to bypass either
+cache.
 
 The language-tool commands execute the modules bundled into the active DREAM
 runtime rather than shelling out to an external Erlang or Elixir installation.
