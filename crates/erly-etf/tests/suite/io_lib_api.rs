@@ -155,6 +155,26 @@ fn arbitrary_pad_terms_match_otp_chardata() {
         "empty-list pad elements disappear under lists:flatten"
     );
 
+    // A pad list of 1,024 empty lists flattens element by element: no
+    // character comes out of the pad, so only the field body survives.
+    let empty_list_pad = list(vec![Term::Nil; 1_024]);
+    assert_eq!(
+        format_chardata("~2..*w", &[empty_list_pad, i(1)]).unwrap(),
+        list(vec![si(b'1')]),
+    );
+
+    // A right-nested pad like `[x | [y | []]]` carries its continuation
+    // in tail position; the flattener adopts the tail list after the
+    // elements and renders `[x, y]` per pad.
+    let right_nested = Term::List {
+        elements: vec![si(b'x')],
+        tail: Box::new(list(vec![si(b'y')])),
+    };
+    assert_eq!(
+        format_chardata("~3..*w", &[right_nested, i(1)]).unwrap(),
+        list(vec![si(b'x'), si(b'y'), si(b'x'), si(b'y'), si(b'1')]),
+    );
+
     let deep_pad = nest_chardata(si(b'x'), 50_000);
     assert_eq!(
         format_chardata("~3..*w", &[deep_pad, i(42)]).unwrap(),

@@ -341,38 +341,50 @@ impl RenderedChardata {
 /// lists disappear into the surrounding flat list, and improper list tails
 /// are typed errors rather than silently becoming ordinary elements.
 ///
+/// One open list holds one owned element iterator and its tail, so a long
+/// list streams into `out` element by element instead of being queued whole.
 fn flatten_rendered_list(value: Term, out: &mut Vec<Term>) -> Result<(), IoLibError> {
-    enum Work {
-        Element(Term),
-        Tail(Term),
+    struct Frame {
+        elements: std::vec::IntoIter<Term>,
+        tail: Term,
     }
 
-    let mut pending = vec![Work::Element(value)];
-    while let Some(work) = pending.pop() {
-        match work {
-            Work::Element(mut value) => match &mut value {
-                Term::Nil => {}
-                Term::List { elements, tail } => {
-                    let elements = std::mem::take(elements);
-                    let tail = std::mem::replace(tail, Box::new(Term::Nil));
-                    pending.push(Work::Tail(*tail));
-                    pending.extend(elements.into_iter().rev().map(Work::Element));
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut current = Some(value);
+    loop {
+        let mut element = match current.take() {
+            Some(term) => term,
+            None => {
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(());
+                };
+                match frame.elements.next() {
+                    Some(element) => element,
+                    None => {
+                        // Elements of this list are consumed in order;
+                        // only now is the tail validated.
+                        let Frame { tail, .. } = frames.pop().expect("checked non-empty above");
+                        match tail {
+                            Term::Nil => continue,
+                            tail @ Term::List { .. } => {
+                                current = Some(tail);
+                                continue;
+                            }
+                            tail => return Err(IoLibError::InvalidOutputChardata { value: tail }),
+                        }
+                    }
                 }
-                _ => out.push(value),
-            },
-            Work::Tail(mut value) => match &mut value {
-                Term::Nil => {}
-                Term::List { elements, tail } => {
-                    let elements = std::mem::take(elements);
-                    let tail = std::mem::replace(tail, Box::new(Term::Nil));
-                    pending.push(Work::Tail(*tail));
-                    pending.extend(elements.into_iter().rev().map(Work::Element));
-                }
-                _ => return Err(IoLibError::InvalidOutputChardata { value }),
-            },
+            }
+        };
+        match &mut element {
+            Term::Nil => {}
+            Term::List { elements, tail } => frames.push(Frame {
+                elements: std::mem::take(elements).into_iter(),
+                tail: *std::mem::replace(tail, Box::new(Term::Nil)),
+            }),
+            _ => out.push(element),
         }
     }
-    Ok(())
 }
 
 fn scalar_term(value: char) -> Term {
