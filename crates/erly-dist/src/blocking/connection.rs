@@ -22,8 +22,9 @@ use crate::blocking::waker::PipeWaker;
 /// `DistConnection` is `Send + Sync`: all fields are `Send + Sync` and the
 /// adapter holds no interior mutability. The driver methods (`poll`, `send`,
 /// `close`) take `&mut self`, so concurrent calls from multiple threads
-/// still require the caller to wrap with a `Mutex`; the `Sync` bound just
-/// permits an `Arc<Mutex<DistConnection>>` to be shared across threads.
+/// still require the caller to wrap with a `Mutex`; it is the `Send` bound
+/// that lets such a mutex-wrapped connection be shared across threads,
+/// because a `Mutex<T>` is `Sync` whenever `T: Send`.
 /// The adapter does not spawn internal threads; the caller drives the
 /// connection via [`DistConnection::poll`].
 ///

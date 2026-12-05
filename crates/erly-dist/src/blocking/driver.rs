@@ -568,8 +568,10 @@ impl BlockingDistState {
     /// `DriverError::Write` arises both from a failed *tick* send
     /// (`send_net_tick_failed`) and from a failed flush of queued *user* data
     /// (a dying connection, `connection_closed`), and the two are
-    /// indistinguishable by error shape. The typed `err` still rides on the
-    /// follow-up `Err(..)` for callers that want the precise cause.
+    /// indistinguishable by error shape. The detecting call discards `err`:
+    /// the coarse `reason` in the `Closed` event carries the cause, and
+    /// later `poll` calls report the generic `DriverError::Closed` (or
+    /// `PeerNotResponding` once the dead-peer deadline has expired).
     pub(crate) fn signal_closed_or_err(
         &mut self,
         reason: NodeDownReason,
@@ -674,17 +676,20 @@ impl BlockingDistState {
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Hex-dump an outbound dist frame to stderr when `ERLY_DIST_HEXDUMP` is set.
+/// Hex-dump an outbound encoded dist message to stderr when
+/// `ERLY_DIST_HEXDUMP` is set.
 ///
-/// The env-var gate keeps the hot path zero-overhead in production (a single
-/// `std::env::var` check returns immediately when the var is unset). When the
-/// var IS set, every outbound `DistMessage`'s encoded bytes are printed as a
-/// single hex line tagged `[dist_send]`. Reach for this when investigating
+/// The gate keeps the disabled path down to a single `std::env::var` lookup
+/// per encoded message, cheap but not free. When the var IS set, every
+/// outbound `DistMessage`'s encoded bytes are printed as a single hex line
+/// tagged `[dist_send]`. Reach for this when investigating
 /// wire-level protocol bugs against real OTP peers; the bytes can be diffed
 /// against what OTP itself would emit for the equivalent logical send.
 ///
 /// Limitation: tick frames are not captured (they go through the dedicated
-/// `send_tick` path); only `DistMessage`-bearing frames appear.
+/// `send_tick` path); only `DistMessage`-bearing frames appear. A fragmented
+/// outbound message appears as its concatenated fragment frames, one dump
+/// per message.
 fn maybe_hexdump_send(bytes: &[u8]) {
     if std::env::var("ERLY_DIST_HEXDUMP").is_ok() {
         let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
@@ -998,9 +1003,6 @@ pub fn poll<T: BlockingTransport>(
         // so the caller can drain its command queue. This is the interrupt path
         // that replaces the old 100 ms short-slice workaround in the pool tier.
         if wakeup_ready && !socket_ready {
-            if Instant::now() >= deadline {
-                return Ok(Vec::new());
-            }
             return Ok(Vec::new());
         }
 
@@ -1101,7 +1103,8 @@ pub fn poll<T: BlockingTransport>(
                 DistEvent::BadFrame { source } => {
                     // OTP folds a post-handshake decode failure into
                     // connection_closed (the connection process dies); the
-                    // typed DistError survives on the follow-up Err.
+                    // detecting poll returns the Closed batch and later
+                    // polls report the generic closed error.
                     return state.signal_closed_or_err(
                         NodeDownReason::ConnectionClosed,
                         DriverError::DecodeAfterHandshake { source },

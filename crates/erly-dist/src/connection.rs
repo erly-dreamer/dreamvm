@@ -189,9 +189,9 @@ pub enum NodeDownReason {
     /// The connection was closed: the peer sent EOF, the transport failed
     /// (reset / broken pipe), or a post-handshake frame failed to decode and
     /// the socket had to be torn down. OTP folds all of these into one reason;
-    /// the precise typed cause (an `io::Error` or a [`DistError`]), when there
-    /// is one, is on the `Err(..)` the adapter returns on the poll/operation
-    /// that detected the closure. OTP `nodedown_reason`: `connection_closed`.
+    /// this variant carries that coarse cause only, never the underlying
+    /// typed error (adapter-specific delivery: see [`DistEvent::Closed`]).
+    /// OTP `nodedown_reason`: `connection_closed`.
     ConnectionClosed,
     /// No inbound traffic -- not even a keepalive tick -- arrived within
     /// `net_ticktime`; the peer is presumed dead.
@@ -308,11 +308,13 @@ pub enum DistEvent {
     ///
     /// `reason` carries the OTP-`nodedown_reason`-faithful coarse cause at
     /// event-emission time, so a caller no longer needs a second `poll` to
-    /// learn *why* the channel went down. The precise typed cause (an
-    /// `io::Error` or a [`DistError`]), where there is one, is still available
-    /// on the `Err(..)` the adapter returns on the next poll/operation; the
-    /// reason here mirrors the coarse vocabulary OTP itself reports via
-    /// `net_kernel:monitor_nodes`.
+    /// learn *why* the channel went down. The reason here mirrors the coarse
+    /// vocabulary OTP itself reports via `net_kernel:monitor_nodes`. The
+    /// event itself never carries the typed transport error (`io::Error` /
+    /// [`DistError`]); how that error is delivered depends on the adapter:
+    /// the blocking driver emits this event and then reports a generic
+    /// closed error on later polls, while the Tokio TCP and TLS adapters
+    /// return the read error from the poll that detected the closure.
     Closed {
         /// Why the channel went down. See [`NodeDownReason`].
         reason: NodeDownReason,
@@ -431,8 +433,8 @@ impl std::fmt::Debug for Connection {
 impl Connection {
     /// Construct a `Connection` from the negotiated handshake state.
     ///
-    /// Called exclusively by [`crate::Handshake::into_connection`]; not part
-    /// of the public API.
+    /// Called by [`crate::Handshake::into_connection`] and by
+    /// [`Connection::establish`]; not part of the public API by itself.
     pub(crate) fn from_handshake(
         negotiated_flags: DFlags,
         local_creation: u32,
@@ -605,9 +607,12 @@ impl Connection {
     /// Parses one or more 4-byte-prefixed distribution frames per call
     /// per `erl_dist_protocol.md`. Emits a [`DistEvent::Message`] per
     /// parsed control message, [`DistEvent::Tick`] for keepalive frames,
-    /// [`DistEvent::FragmentFrame`] for `DIST_FRAG_HEADER`/`DIST_FRAG_CONT` frames
-    /// (non-fatal: the frame is skipped; the connection stays alive), and
-    /// [`DistEvent::BadFrame`] for decode errors (fatal). Unknown or
+    /// [`DistEvent::FragmentFrame`] for `DIST_FRAG_HEADER`/`DIST_FRAG_CONT`
+    /// frames when `DFLAG_FRAGMENTS` was *not* negotiated (non-fatal: the
+    /// frame is skipped; the connection stays alive; when the flag *is*
+    /// negotiated the reassembler consumes these frames internally and the
+    /// reconstructed message surfaces as a [`DistEvent::Message`] instead),
+    /// and [`DistEvent::BadFrame`] for decode errors (fatal). Unknown or
     /// obsolete opcodes (including the pre-OTP-26 `DOP_UNLINK`) surface as
     /// a fatal `BadFrame { source: DistError::BadOp }`, matching OTP's
     /// `goto invalid_message` -> `erts_kill_dist_connection`.
@@ -665,7 +670,10 @@ impl Connection {
 
             // Guard against runaway allocation: reject frames that exceed the cap
             // before touching the rest of the buffer.  `usize::try_from` is
-            // infallible on 64-bit; on 32-bit a u32 > usize::MAX is also caught.
+            // infallible for `u32` on every 32- and 64-bit target (a `u32`
+            // always fits a 32-bit `usize`); the `Err` arm covers only
+            // hypothetical narrower targets, and the cap match is the real
+            // policy check.
             let len = match usize::try_from(len_u32) {
                 Ok(n) if n <= MAX_FRAME_LEN => n,
                 Ok(n) => {
@@ -977,8 +985,9 @@ impl Connection {
             return Err(DistError::FeatureNotNegotiated { flag: required });
         }
 
-        // Clone the message for the observer only when one is registered, so
-        // the no-observer path stays allocation-free.
+        // Clone the message for the observer only when one is registered; the
+        // clone exists solely to feed `on_outbound` alongside the encoded
+        // frame below.
         let observed_msg = self.observer.as_ref().map(|_| msg.clone());
 
         let (control_tuple, payload) = encode_dist_message(msg);
@@ -1377,16 +1386,18 @@ fn frag_ids_from_body(after_tag: &[u8]) -> Result<(u64, u64), DistError> {
 ///
 /// This function also accepts:
 /// - `'D'` at position 0 directly (legacy "D0" shape used in tests and
-///   some non-OTP implementations) for the zero-atom case.
+///   some non-OTP implementations): a zero atom count is handled inline;
+///   a non-zero count routes through the normal atom-cache header parser,
+///   so that path's `DFLAG_DIST_HDR_ATOM_CACHE` requirement still applies.
 ///
-/// OTP's authoritative wire shapes are `'D'` (68, dist header) at byte 0 and
-/// `'p'` (112, pass-through) at byte 0; the native OTP path is `131 'D' ...`.
-/// Any other first byte (including 131 not followed by `'D'`) is a protocol
-/// error and surfaces as [`DistError::UnknownTag`].
+/// Fragment frames (`'E'` / `'F'`) are accepted in both the bare-tag and
+/// the version-prefixed shape and are returned as [`ParsedFrame::Fragment`]
+/// carrying the validated `seq_id` / `frag_id` pair and the body extent that
+/// follows them, which differs between the two shapes.
 ///
-/// Fragment frames are returned as [`ParsedFrame::Fragment`] carrying the
-/// validated `seq_id` / `frag_id` pair and the body extent that follows
-/// them, which differs between the bare-tag and version-prefixed shapes.
+/// Any other first byte, including 131 followed by neither `'D'` nor a
+/// fragment tag, is a protocol error and surfaces as
+/// [`DistError::UnknownTag`].
 ///
 /// Reference: `erts/emulator/beam/dist.c`, `erts/doc/guides/erl_dist_protocol.md`.
 fn parse_dist_frame<'a, 'c>(
@@ -1422,9 +1433,10 @@ fn parse_dist_frame<'a, 'c>(
             (rest, tab, false)
         }
         TAG_DIST_HEADER => {
-            // Legacy `'D'` at position 0 (no preceding 131).  Only valid for
-            // N = 0 in our implementation; non-zero atoms without a cache
-            // are a protocol error.
+            // Legacy `'D'` at position 0 (no preceding 131).  A zero atom
+            // count is handled inline; a non-zero count routes through the
+            // normal atom-cache header parser, so it needs a cache exactly
+            // like the version-prefixed shape does.
             if body.len() < 2 {
                 return Err(DistError::BadFraming {
                     reason: "distribution header truncated (need at least 2 bytes)",
@@ -2226,13 +2238,12 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             message,
             trace_token,
         } => {
-            let op = if trace_token.is_some() { 12u8 } else { 2u8 };
             let am_empty =
                 Term::Atom(erly_symbols::Atom::from_utf8(b"").expect("empty atom is valid"));
-            let mut fields = vec![Term::SmallInteger(op), am_empty, Term::Pid(to)];
-            if let Some(token) = trace_token {
-                fields.push(token);
-            }
+            let fields = match trace_token {
+                Some(token) => vec![Term::SmallInteger(12), am_empty, Term::Pid(to), token],
+                None => vec![Term::SmallInteger(2), am_empty, Term::Pid(to)],
+            };
             (Term::Tuple(fields), Some(message))
         }
 
@@ -2274,18 +2285,23 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             message,
             trace_token,
         } => {
-            let op = if trace_token.is_some() { 16u8 } else { 6u8 };
             let am_empty =
                 Term::Atom(erly_symbols::Atom::from_utf8(b"").expect("empty atom is valid"));
-            let mut fields = vec![
-                Term::SmallInteger(op),
-                Term::Pid(from),
-                am_empty,
-                Term::Atom(to_name),
-            ];
-            if let Some(token) = trace_token {
-                fields.push(token);
-            }
+            let fields = match trace_token {
+                Some(token) => vec![
+                    Term::SmallInteger(16),
+                    Term::Pid(from),
+                    am_empty,
+                    Term::Atom(to_name),
+                    token,
+                ],
+                None => vec![
+                    Term::SmallInteger(6),
+                    Term::Pid(from),
+                    am_empty,
+                    Term::Atom(to_name),
+                ],
+            };
             (Term::Tuple(fields), Some(message))
         }
 
@@ -2434,15 +2450,19 @@ fn encode_dist_message(msg: DistMessage) -> (Term, Option<Term>) {
             message,
             trace_token,
         } => {
-            let op = if trace_token.is_some() { 34u8 } else { 33u8 };
-            let mut fields = vec![
-                Term::SmallInteger(op),
-                Term::Pid(from),
-                Term::Reference(alias),
-            ];
-            if let Some(token) = trace_token {
-                fields.push(token);
-            }
+            let fields = match trace_token {
+                Some(token) => vec![
+                    Term::SmallInteger(34),
+                    Term::Pid(from),
+                    Term::Reference(alias),
+                    token,
+                ],
+                None => vec![
+                    Term::SmallInteger(33),
+                    Term::Pid(from),
+                    Term::Reference(alias),
+                ],
+            };
             (Term::Tuple(fields), Some(message))
         }
 
