@@ -482,7 +482,7 @@ instruction_count = 7
 [[fixtures]]
 fixture = "compare"
 module = "compare"
-attributes = "l(t(a(vsn),l(i(F495B2855F7C55A01959EACF9CFFD9DB))))"
+attributes = "l(t(a(vsn),l(i(EB5B45FD37D86F287ADDF4E84177E9CF))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(37))))"
 literals = [
   "m()",
@@ -568,386 +568,419 @@ arity = 2
 [[fixtures.locals]]
 name = "-capture/1-fun-0-"
 arity = 1
-entry = 70
+entry = 76
 
 [[fixtures.locals]]
 name = "-capture_tuple/1-fun-0-"
 arity = 1
-entry = 68
+entry = 74
 
 [[fixtures.locals]]
 name = "hybrid"
 arity = 1
-entry = 22
+entry = 24
+
+[[fixtures.locals]]
+name = "id"
+arity = 1
+entry = 2
 
 [[fixtures.exports]]
 name = "apply_compare"
-arity = 3
-entry = 18
-
-[[fixtures.exports]]
-name = "apply_compare_nontail"
 arity = 3
 entry = 20
 
 [[fixtures.exports]]
+name = "apply_compare_nontail"
+arity = 3
+entry = 22
+
+[[fixtures.exports]]
 name = "capture"
 arity = 1
-entry = 50
+entry = 56
 
 [[fixtures.exports]]
 name = "capture_distinct_identity"
 arity = 0
-entry = 62
+entry = 68
 
 [[fixtures.exports]]
 name = "capture_numeric_equal"
 arity = 0
-entry = 56
+entry = 62
 
 [[fixtures.exports]]
 name = "capture_numeric_exact"
 arity = 0
-entry = 58
+entry = 64
 
 [[fixtures.exports]]
 name = "capture_same_identity"
 arity = 0
-entry = 54
+entry = 60
 
 [[fixtures.exports]]
 name = "capture_tuple"
 arity = 1
-entry = 52
+entry = 58
 
 [[fixtures.exports]]
 name = "capture_unequal"
 arity = 0
-entry = 60
+entry = 66
 
 [[fixtures.exports]]
 name = "cmp_equal"
 arity = 2
-entry = 42
+entry = 48
 
 [[fixtures.exports]]
 name = "cmp_less"
 arity = 2
-entry = 44
+entry = 50
 
 [[fixtures.exports]]
 name = "eq"
 arity = 2
-entry = 2
+entry = 4
 
 [[fixtures.exports]]
 name = "exact_eq"
 arity = 2
-entry = 14
+entry = 16
 
 [[fixtures.exports]]
 name = "exact_neq"
 arity = 2
-entry = 16
+entry = 18
 
 [[fixtures.exports]]
 name = "ge"
 arity = 2
-entry = 12
+entry = 14
 
 [[fixtures.exports]]
 name = "gt"
 arity = 2
-entry = 8
+entry = 10
 
 [[fixtures.exports]]
 name = "hybrid_key_order"
 arity = 0
-entry = 46
+entry = 52
 
 [[fixtures.exports]]
 name = "le"
 arity = 2
-entry = 10
+entry = 12
 
 [[fixtures.exports]]
 name = "lt"
 arity = 2
-entry = 6
+entry = 8
 
 [[fixtures.exports]]
 name = "max_first"
 arity = 2
-entry = 40
+entry = 42
+
+[[fixtures.exports]]
+name = "max_float_tie_first"
+arity = 0
+entry = 46
 
 [[fixtures.exports]]
 name = "max_nested_hybrid_first"
 arity = 0
-entry = 34
+entry = 36
 
 [[fixtures.exports]]
 name = "max_numeric_first"
 arity = 0
-entry = 30
+entry = 32
 
 [[fixtures.exports]]
 name = "min_first"
 arity = 2
-entry = 38
+entry = 40
+
+[[fixtures.exports]]
+name = "min_float_tie_first"
+arity = 0
+entry = 44
 
 [[fixtures.exports]]
 name = "min_nested_hybrid_first"
 arity = 0
-entry = 36
+entry = 38
 
 [[fixtures.exports]]
 name = "min_numeric_first"
 arity = 0
-entry = 32
+entry = 34
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 64
+entry = 70
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 66
+entry = 72
 
 [[fixtures.exports]]
 name = "neq"
 arity = 2
-entry = 4
+entry = 6
 
 [[fixtures.exports]]
 name = "nested_hybrid_eq"
 arity = 0
-entry = 24
+entry = 26
 
 [[fixtures.exports]]
 name = "nested_hybrid_exact_eq"
 arity = 0
-entry = 26
+entry = 28
 
 [[fixtures.exports]]
 name = "nested_hybrid_order"
 arity = 0
-entry = 28
+entry = 30
 
 [[fixtures.exports]]
 name = "record_order"
 arity = 0
-entry = 48
+entry = 54
+
+[[fixtures.functions]]
+name = "id"
+arity = 1
+entry = 2
+instruction_count = 5
 
 [[fixtures.functions]]
 name = "eq"
-arity = 2
-entry = 2
-instruction_count = 6
-
-[[fixtures.functions]]
-name = "neq"
 arity = 2
 entry = 4
 instruction_count = 6
 
 [[fixtures.functions]]
-name = "lt"
+name = "neq"
 arity = 2
 entry = 6
 instruction_count = 6
 
 [[fixtures.functions]]
-name = "gt"
+name = "lt"
 arity = 2
 entry = 8
 instruction_count = 6
 
 [[fixtures.functions]]
-name = "le"
+name = "gt"
 arity = 2
 entry = 10
 instruction_count = 6
 
 [[fixtures.functions]]
-name = "ge"
+name = "le"
 arity = 2
 entry = 12
 instruction_count = 6
 
 [[fixtures.functions]]
-name = "exact_eq"
+name = "ge"
 arity = 2
 entry = 14
 instruction_count = 6
 
 [[fixtures.functions]]
-name = "exact_neq"
+name = "exact_eq"
 arity = 2
 entry = 16
+instruction_count = 6
+
+[[fixtures.functions]]
+name = "exact_neq"
+arity = 2
+entry = 18
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "apply_compare"
 arity = 3
-entry = 18
+entry = 20
 instruction_count = 10
 
 [[fixtures.functions]]
 name = "apply_compare_nontail"
 arity = 3
-entry = 20
+entry = 22
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "hybrid"
 arity = 1
-entry = 22
+entry = 24
 instruction_count = 9
 
 [[fixtures.functions]]
 name = "nested_hybrid_eq"
 arity = 0
-entry = 24
+entry = 26
 instruction_count = 15
 
 [[fixtures.functions]]
 name = "nested_hybrid_exact_eq"
 arity = 0
-entry = 26
+entry = 28
 instruction_count = 15
 
 [[fixtures.functions]]
 name = "nested_hybrid_order"
 arity = 0
-entry = 28
+entry = 30
 instruction_count = 15
 
 [[fixtures.functions]]
 name = "max_numeric_first"
 arity = 0
-entry = 30
+entry = 32
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "min_numeric_first"
 arity = 0
-entry = 32
+entry = 34
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "max_nested_hybrid_first"
 arity = 0
-entry = 34
+entry = 36
 instruction_count = 17
 
 [[fixtures.functions]]
 name = "min_nested_hybrid_first"
 arity = 0
-entry = 36
+entry = 38
 instruction_count = 17
 
 [[fixtures.functions]]
 name = "min_first"
 arity = 2
-entry = 38
+entry = 40
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "max_first"
 arity = 2
-entry = 40
+entry = 42
 instruction_count = 7
+
+[[fixtures.functions]]
+name = "min_float_tie_first"
+arity = 0
+entry = 44
+instruction_count = 14
+
+[[fixtures.functions]]
+name = "max_float_tie_first"
+arity = 0
+entry = 46
+instruction_count = 14
 
 [[fixtures.functions]]
 name = "cmp_equal"
 arity = 2
-entry = 42
+entry = 48
 instruction_count = 9
 
 [[fixtures.functions]]
 name = "cmp_less"
 arity = 2
-entry = 44
+entry = 50
 instruction_count = 9
 
 [[fixtures.functions]]
 name = "hybrid_key_order"
 arity = 0
-entry = 46
+entry = 52
 instruction_count = 19
 
 [[fixtures.functions]]
 name = "record_order"
 arity = 0
-entry = 48
+entry = 54
 instruction_count = 22
 
 [[fixtures.functions]]
 name = "capture"
 arity = 1
-entry = 50
+entry = 56
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "capture_tuple"
 arity = 1
-entry = 52
+entry = 58
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "capture_same_identity"
 arity = 0
-entry = 54
+entry = 60
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "capture_numeric_equal"
 arity = 0
-entry = 56
+entry = 62
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "capture_numeric_exact"
 arity = 0
-entry = 58
+entry = 64
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "capture_unequal"
 arity = 0
-entry = 60
+entry = 66
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "capture_distinct_identity"
 arity = 0
-entry = 62
+entry = 68
 instruction_count = 14
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 64
+entry = 70
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 66
+entry = 72
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "-capture_tuple/1-fun-0-"
 arity = 1
-entry = 68
+entry = 74
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "-capture/1-fun-0-"
 arity = 1
-entry = 70
+entry = 76
 instruction_count = 5
 
 # Guard sequences and type tests.
