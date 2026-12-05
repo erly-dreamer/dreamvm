@@ -2147,11 +2147,12 @@ impl CoreEtsTable {
 
 /// The fields an ordered select continuation carries unchanged from page to
 /// page: `{Tid, LastKey, EndCondition, ChunkSize, MatchSpec, Accum, Reverse, Got}`.
+/// The `MatchSpec` cold handle is only needed when a page emits a continuation,
+/// so it rides alongside as `Option` and is allocated at that point.
 struct OrderedCont {
     tid: RawWord,
     end: RawWord,
     chunk: usize,
-    ms_ref: RawWord,
     reverse: bool,
 }
 
@@ -3442,16 +3443,18 @@ impl CoreEtsRegistry {
             && got < chunk
             && let Some(last) = walk.last
         {
-            let ms_ref = Self::alloc_select_spec(heap, cold, &ms);
             let fixed = OrderedCont {
                 tid: tab,
                 end: end.unwrap_or(RawWord::nil()),
                 chunk,
-                ms_ref,
                 reverse,
             };
             found.reverse();
-            return self.ordered_resume(heap, atoms, &table, &host, &ms, &fixed, last, found, got);
+            // The internal round allocates its `MatchSpec` cold handle only
+            // when a resumed page ends up carrying a continuation.
+            return self.ordered_resume(
+                heap, atoms, cold, &table, &host, &ms, &fixed, None, last, found, got,
+            );
         }
         let page = list_from_slice(heap, &found);
         let Some(last) = walk.last.filter(|_| got >= chunk) else {
@@ -3478,15 +3481,21 @@ impl CoreEtsRegistry {
     /// `db_select_continue_tree`: resumes an `ordered_set` select continuation after
     /// `last_key` in rounds of `1,000` objects, checking `fixed.end` at round boundaries
     /// when a round ends short of `chunk`.
+    ///
+    /// `ms_ref` is the incoming continuation's `MatchSpec` handle when resuming one;
+    /// `None` allocates a fresh handle for the chunk path, and only when a page ends
+    /// up emitting a continuation.
     #[allow(clippy::too_many_arguments)]
     fn ordered_resume(
         &self,
         heap: &mut HeapMut<'_>,
         atoms: &AtomTable,
+        cold: &SharedColdResourceTable,
         table: &CoreEtsTable,
         host: &dyn dreamvm_core_heap::match_spec::Host,
-        ms: &CompiledMatchSpec,
+        ms: &Arc<CompiledMatchSpec>,
         fixed: &OrderedCont,
+        ms_ref: Option<RawWord>,
         mut last_key: RawWord,
         mut accum: Vec<RawWord>,
         mut got: usize,
@@ -3538,12 +3547,13 @@ impl CoreEtsRegistry {
                             heap.alloc_tuple2(page, eot)
                         });
                     };
+                    let ms_ref = ms_ref.unwrap_or_else(|| Self::alloc_select_spec(heap, cold, ms));
                     let cont = heap.alloc_tuple(&[
                         fixed.tid,
                         last,
                         fixed.end,
                         RawWord::small(chunk as i64),
-                        fixed.ms_ref,
+                        ms_ref,
                         RawWord::nil(),
                         RawWord::small(i64::from(fixed.reverse)),
                         RawWord::small(0),
@@ -3622,14 +3632,16 @@ impl CoreEtsRegistry {
         if cont_term == eot {
             return Ok(cont_term);
         }
-        let elems: Vec<RawWord> = heap
+        // The continuation fields are read straight out of the tuple tail so a
+        // malformed shape is refused without first copying the whole carrier.
+        // The field slice is bounded by the arity, so an adjacent heap object
+        // is never mistaken for the table identifier of a short tuple.
+        let tail = heap
             .object_tail(cont_term, TAG_TUPLE)
-            .and_then(|t| {
-                let n = RawWord::header_payload(t.first()?.0);
-                t.get(1..=n).map(<[RawWord]>::to_vec)
-            })
             .ok_or(HeapErr::BadArg)?;
-        let tab_word = *elems.first().ok_or(HeapErr::BadArg)?;
+        let arity = RawWord::header_payload(tail.first().ok_or(HeapErr::BadArg)?.0);
+        let fields = tail.get(1..=arity).unwrap_or(&[]);
+        let tab_word = *fields.first().ok_or(HeapErr::BadArg)?;
         let Some(table) = self.resolve_table(heap, tab_word) else {
             if is_ets_tab_handle(heap, tab_word) {
                 set_ets_cause("id");
@@ -3644,16 +3656,18 @@ impl CoreEtsRegistry {
         let host = table.process(caller, atoms);
         let small = |w: RawWord| w.as_small().ok_or(HeapErr::BadArg);
         if table.table_type == TableType::OrderedSet {
-            let [
-                tid,
-                last_key,
-                end_w,
-                chunk_w,
-                ms_w,
-                accum_w,
-                reverse_w,
-                got_w,
-            ] = elems[..]
+            let Some(
+                [
+                    tid,
+                    last_key,
+                    end_w,
+                    chunk_w,
+                    ms_w,
+                    accum_w,
+                    reverse_w,
+                    got_w,
+                ],
+            ) = <&[RawWord; 8]>::try_from(fields).ok().copied()
             else {
                 return Err(HeapErr::BadArg);
             };
@@ -3661,20 +3675,29 @@ impl CoreEtsRegistry {
                 tid,
                 end: end_w,
                 chunk: usize::try_from(small(chunk_w)?).map_err(|_| HeapErr::BadArg)?,
-                ms_ref: ms_w,
                 reverse: small(reverse_w)? != 0,
             };
             let got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
             let accum = collect_proper_list(heap, accum_w)?;
             let ms = Self::select_spec(heap, cold, ms_w).ok_or(HeapErr::BadArg)?;
             return self.ordered_resume(
-                heap, atoms, &table, &host, &ms, &fixed, last_key, accum, got,
+                heap,
+                atoms,
+                cold,
+                &table,
+                &host,
+                &ms,
+                &fixed,
+                Some(ms_w),
+                last_key,
+                accum,
+                got,
             );
         }
         // OTP also accepts the 7-tuple its own select trap carries.
-        let (tid, slot_w, chunk_w, ms_w, rest_w, got_w) = match elems[..] {
-            [a, b, c, d, e, f] => (a, b, c, d, e, f),
-            [a, b, c, d, e, f, g] if g.as_small().is_some() => (a, b, c, d, e, f),
+        let (tid, slot_w, chunk_w, ms_w, rest_w, got_w) = match fields {
+            [a, b, c, d, e, f] => (*a, *b, *c, *d, *e, *f),
+            [a, b, c, d, e, f, g] if g.as_small().is_some() => (*a, *b, *c, *d, *e, *f),
             _ => return Err(HeapErr::BadArg),
         };
         let slot = small(slot_w)?;
@@ -7208,16 +7231,6 @@ fn try_fast_ets_compat<'call>(
     }
 }
 
-const fn is_fast_ets_bif(module: &str, name: &str, arity: u8) -> bool {
-    matches!(module.as_bytes(), b"ets")
-        && matches!(
-            (name.as_bytes(), arity),
-            (b"lookup" | b"insert" | b"member", 2)
-                | (b"lookup_element", 3 | 4)
-                | (b"update_counter", 3)
-        )
-}
-
 /// Returns `true` only for lifecycle/control ETS BIFs that consult `host_hooks`
 /// (`new` with heir liveness, `give_away`, `setopts`, `internal_request_all`).
 const fn bif_needs_host_hooks(name: &str) -> bool {
@@ -7338,9 +7351,9 @@ macro_rules! declare_core_ets_bifs {
                 env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
                 args: &[BifVal<'call>],
             ) -> BifRet<'call> {
-                if is_fast_ets_bif($module, $bif_name, $arity)
-                    && let Some(ret) = try_fast_ets_compat(env, args, $bif_name, $arity)
-                {
+                // `try_fast_ets_compat` declines every operation it does not
+                // implement; its match is the single fast-route operation list.
+                if let Some(ret) = try_fast_ets_compat(env, args, $bif_name, $arity) {
                     return ret;
                 }
                 dispatch_via_core_bif_env::<{ bif_needs_host_hooks($bif_name) }>(

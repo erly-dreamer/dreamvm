@@ -1159,6 +1159,77 @@ fn pagination_select_reverse_match_navigation_and_info_contract() {
 }
 
 #[test]
+fn terminal_multi_round_page_ends_at_eot_without_a_deferred_spec_handle() {
+    use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+    use dreamvm_core_heap::match_spec::CompiledMatchSpec;
+    use dreamvm_ets::registry::CoreEtsCreateOptions;
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let cold = SharedColdResourceTable::new();
+    let owner = pid(9);
+
+    let mut region = RegionOwner::with_capacity(65_536, 16_384);
+    let (tab, overflow) = region
+        .with_heap_mut(|h| {
+            let (table, handle) = reg
+                .create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern("multi_round"),
+                    CoreEtsCreateOptions {
+                        table_type: TableType::OrderedSet,
+                        access: AccessMode::Public,
+                        ..CoreEtsCreateOptions::default()
+                    },
+                    None,
+                )
+                .expect("create table");
+            for i in 1..=1_001_i64 {
+                let row = h.alloc_tuple2(RawWord::small(i), RawWord::small(i));
+                table.insert_in_heap(h, owner, row).expect("insert");
+            }
+            handle
+        })
+        .expect("heap mut");
+    assert!(overflow.is_none());
+
+    // 1,001 matches at chunk size 1,002: the first internal round (1,000
+    // objects) ends before both the chunk and the table, and the resumed round
+    // ends the page at '$end_of_table'. A page that carries no continuation
+    // must leave no deferred MatchSpec handle in the cold table either.
+    let ((page_len, cont_s), overflow) = region
+        .with_heap_mut(|h| {
+            let head = h.alloc_tuple2(atom(&atoms, "$1"), atom(&atoms, "_"));
+            let body = list(h, &[atom(&atoms, "$1")]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+            let ms_word = list(h, &[clause]);
+            let ms = Arc::new(
+                CompiledMatchSpec::compile_from_heap(h, &atoms, ms_word).expect("compile ms"),
+            );
+            let heads = [head];
+            let res = reg
+                .select_chunk_in_heap(h, &atoms, &cold, owner, tab, ms, &heads, 1_002, false)
+                .expect("select chunk");
+            let elems = tuple_elems(h, res);
+            (
+                collect_list(h, elems[0]).len(),
+                decode_term(h, &atoms, elems[1]),
+            )
+        })
+        .expect("heap mut");
+    assert!(overflow.is_none());
+    assert_eq!(page_len, 1_001);
+    assert_eq!(cont_s, "'$end_of_table'");
+    assert_eq!(
+        cold.live_count(),
+        0,
+        "a terminal multi-round page must not allocate a deferred spec handle"
+    );
+}
+
+#[test]
 fn concurrent_write_concurrency_stress() {
     let _mem_read_guard = TEST_MEM_RWLOCK
         .read()
@@ -4111,6 +4182,38 @@ fn compat_error_causes_match_otp29_and_fast_path_does_not_retry() {
         });
     assert_eq!(res, Err(BifErr::BadArg));
     assert_eq!(cause, Some("position"));
+}
+
+#[test]
+fn empty_tuple_select_continuation_is_refused_before_table_lookup() {
+    use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+    use dreamvm_core_heap::region::HeapErr;
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    let cold = SharedColdResourceTable::new();
+    let mut region = RegionOwner::with_capacity(1024, 256);
+    let caller = pid(1);
+
+    // A pointer-form `{}` immediately followed by a cons cell in the same
+    // young space: the continuation decoder must bound its field slice by the
+    // arity, so the adjacent cell is never mistaken for the table identifier.
+    let cont = region.try_alloc_tuple(&[]).expect("empty tuple on young");
+    let (_, overflow) = region
+        .with_heap_mut(|h| h.alloc_cons(atom(&atoms, "not_a_table"), RawWord::nil()))
+        .expect("heap mut");
+    assert!(overflow.is_none());
+
+    let (res, overflow) = region
+        .with_heap_mut(|h| reg.select_continue_in_heap(h, &atoms, &cold, caller, cont))
+        .expect("heap mut");
+    assert!(overflow.is_none());
+    assert_eq!(res, Err(HeapErr::BadArg));
+    assert_eq!(
+        dreamvm_core_bif::registry::take_error_cause(),
+        None,
+        "a malformed shape must be refused before the table lookup attaches a cause"
+    );
 }
 
 #[test]
