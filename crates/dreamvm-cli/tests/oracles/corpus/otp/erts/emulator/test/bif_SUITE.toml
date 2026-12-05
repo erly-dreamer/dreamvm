@@ -219,7 +219,7 @@ failed:{{badmatch,ok},[{bif_SUITE,display_string,1,[{file,"bif_SUITE.erl"},{line
 """
 classification = "ADDRESS"
 note = """
-erlang:display_string/1 returns ok instead of true or the expected return value.
+DREAM's erlang:display_string(atom) did not raise badarg as OTP's does, so the case's try body fell through to its literal `ok` (bif_SUITE.erl line 118) and the expected {error,badarg} match failed with {badmatch,ok}. The recorded `ok` is the test's sentinel, not an observed BIF return value.
 """
 
 [[suite.divergence]]
@@ -279,7 +279,7 @@ failed:[{{badmatch,[{bif_SUITE,do_error_2,[apply_const_last],[{file,"bif_SUITE.e
 """
 classification = "ADDRESS"
 note = """
-Stacktrace formatting discrepancy for dynamic apply on constant expressions (apply_const_last).
+Structural stacktrace-shape divergence for dynamic apply on constant expressions (apply_const_last): the spawned process's captured {'DOWN'} reason carries a frame list that fails the case's exact expected-frame pattern match (bif_SUITE.erl:1216-1218; the leading do_error_2 frame in the {badmatch, ...} payload cites the erlang:apply raise site at bif_SUITE.erl:1267). A frame-list construction difference, not rendered formatting.
 """
 
 [[suite.divergence]]
@@ -294,7 +294,7 @@ failed:[{{badmatch,[{bif_SUITE,do_error_2,[apply_const_last],[{file,"bif_SUITE.e
 """
 classification = "ADDRESS"
 note = """
-Stacktrace formatting discrepancy for dynamic apply during active call tracing.
+Structural stacktrace-shape divergence for dynamic apply during active call tracing: the same {badmatch, ...} frame-list mismatch as `error_stacktrace`, recorded under the trace_pattern-enabled variant.
 """
 
 [[suite.divergence]]
@@ -339,7 +339,7 @@ failed: timeout,[{ct_util,call,1069},{ct_framework,error_notification,987},{test
 """
 classification = "ADDRESS"
 note = """
-Timeout during group leader priority modification and test server framework notification.
+Timeout in the Common Test error-notification path (ct_util:call via ct_framework:error_notification). The recorded stack does not reach the case's own group-leader priority operation, so that operation's outcome is unknown from this record.
 """
 
 [[suite.divergence]]
@@ -429,7 +429,7 @@ failed:{badarg,[{erlang,hd,[[]],[{error_info,#{module => erl_erts_errors}}]},{bi
 """
 classification = "ADDRESS"
 note = """
-Error info formatting fails with badarg on erlang:hd([]) during min/max error info evaluation.
+The case crashes with badarg on `erlang:hd(erlang:ports())` (bif_SUITE.erl line 720), its port-inventory prerequisite, before any min/max assertion runs: DREAM's port list was empty at that point. No error-info formatting is involved in the recorded failure.
 """
 
 [[suite.divergence]]

@@ -161,5 +161,5 @@ failed: timeout,[{io_lib_format,build_limited,364},{io_lib,format,342},{ct_frame
 """
 classification = "ADDRESS"
 note = """
-Bignum formatting in io_lib_format:build_limited times out when rendering extremely large bignums exceeding system limits.
+Timeout in io_lib_format:build_limited while the Common Test error-notification path formats this case's failure reason (io_lib:format via ct_framework:error_notification). The retained stack does not identify the value being formatted, and the case operation's own outcome is unknown from this record.
 """

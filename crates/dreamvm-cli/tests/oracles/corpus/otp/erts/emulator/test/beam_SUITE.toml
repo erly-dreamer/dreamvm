@@ -53,7 +53,7 @@ budget_secs = 285
 [incomplete]
 classification = "ADDRESS"
 note = """
-DREAM aborted due to unbounded resident set growth exceeding the 16 GiB memory ceiling after recovering 1 case (`apply_last`). The suite exercises deep BEAM instruction dispatch, large code generation, and recursive apply chains; unbounded allocation during execution indicates a VM memory leak or unbound allocation path in BEAM execution to address.
+DREAM was killed after its sampled resident set crossed the 16 GiB memory ceiling, having recovered 1 case (`init_per_suite`). The suite exercises deep BEAM instruction dispatch, large code generation, and recursive apply chains. The ceiling event records where the run stopped, not a diagnosis: whether allocation was still growing, and which path owned it, remain to be determined by a dedicated investigation.
 """
 
 [[incomplete.abort]]
