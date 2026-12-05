@@ -1,8 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Wave 4.1 Zero-Cost Rustler `0.37.4` Compatibility Core, `OwnedEnv` (`DetachedArena`),
-//! and `Encoder`/`Decoder` Bridge directly over `BifCtx<'call>`, `ColdResourceTable`, and
-//! `OriginAlloc<Binary>` / `OriginAlloc<Processes>` with **zero `TermDocument` / `OwnedTerm` staging**.
+//! Rustler `0.37.4` compatibility core: the `Env`/`NifTerm` encoder and decoder
+//! types, `OwnedEnv` (`DetachedArena`), and the `invoke_rustler_nif` adapters
+//! running directly over `BifCtx<'call>`, `ColdResourceTable`, and
+//! `OriginAlloc<Binary>` / `OriginAlloc<Processes>`.
+//!
+//! Encoding never stages through `TermDocument` / `OwnedTerm`; terms are built
+//! straight into the call's heap. Byte payloads are shared where backing storage
+//! is shared (`RefcBin`/`SubBin` views borrow through a cloned `Arc`) and copied
+//! where it is not (`HeapBin` pins, byte-multiple unaligned views, and the first
+//! freeze of a writable backing).
 
 use core::any::Any;
 use core::cell::{Cell, OnceCell, RefCell};
@@ -11,6 +18,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
+use std::alloc::{Allocator, Global};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::mem::DropGuard;
@@ -484,6 +492,10 @@ impl<'a> Env<'a> {
         NifTerm { env: *self, raw }
     }
 
+    /// Cumulative bytes this call's pin arena has charged so far. Every pin adds
+    /// its full stored slice length, so inspecting the same backing repeatedly
+    /// (for example each subview taken over a cloned refc `Arc`) charges it
+    /// again: this counts pinned extents, not distinct retained backing.
     #[inline]
     pub fn pinned_bytes(&self) -> usize {
         self.0.pins.pinned_bytes.get()
@@ -545,6 +557,11 @@ impl<'a> Env<'a> {
         })
     }
 
+    /// Brands `raw` as a term of this frame. Pointer-bearing words must
+    /// already belong to this environment's heap; a word minted against
+    /// another frame's heap resolves against the wrong storage. Immediates
+    /// carry no pointer, but identity words such as atoms carry dynamic ids
+    /// that must still be valid in this VM.
     #[inline(always)]
     pub fn brand_raw(&self, raw: RawWord) -> NifTerm<'a> {
         NifTerm { env: *self, raw }
@@ -580,7 +597,14 @@ impl<'a> Env<'a> {
     }
 }
 
-/// Opens a zero-cost `Env<'env>` over an active `BifCtx<'call>`.
+/// Opens an `Env<'env>` over an active `BifCtx<'call>`.
+///
+/// The frame reborrows the context's heap fields and transfers its pending
+/// overflow / old-write / literal-upgrade scratch into the NIF call state; a
+/// drop guard copies the (possibly advanced) cursors and any pending scratch
+/// back into the context. Opening the frame itself allocates nothing; the
+/// callback allocates through the same young slice, and bytes it pins live in
+/// the frame's call pin arena for the duration of the call.
 pub fn with_nif_env<'call, R>(
     ctx: &mut BifCtx<'call>,
     atoms: &AtomTable,
@@ -647,7 +671,15 @@ pub fn with_nif_env<'call, R>(
 }
 
 /// Convenience extension opening a NIF environment directly from a `RegionOwner`.
+///
+/// Returns `None` when the owner's watermarks are inconsistent with their
+/// storage (the [`crate::RegionOwnerBifExt::with_bif_ctx`] contract);
+/// otherwise the callback's result plus any [`OverflowScratch`] the callback
+/// spilled into, which the caller owns (typically handed to a subsequent
+/// collection).
 pub trait RegionOwnerNifExt {
+    /// Opens the NIF environment; see the trait docs for the `None` case and
+    /// overflow ownership.
     fn with_nif_env<R>(
         &mut self,
         atoms: &AtomTable,
@@ -1518,6 +1550,10 @@ impl<'a> Decoder<'a> for ListIterator<'a> {
 }
 
 /// Double-ended iterator over `FlatMap` (`<= 32`) or `HAMT` (`> 32`) pairs (`TAG_OVERFLOW`-safe).
+///
+/// `new` walks the source heap once and eagerly collects every pair into an
+/// owned `VecDeque`; iteration then pops from that buffer and never re-reads
+/// the heap.
 pub struct MapIterator<'a> {
     env: Env<'a>,
     pairs: VecDeque<(RawWord, RawWord)>,
@@ -1583,7 +1619,13 @@ impl<'a> Decoder<'a> for MapIterator<'a> {
 // Zero-Copy `NifBinary<'a>`, `NifBitstring<'a>`, `OwnedNifBinary`, `NewBinary<'a>`
 // ============================================================================
 
-/// Zero-copy borrowed BEAM binary view (`RefcBin` borrowed directly; `HeapBin` pinned into `CallPinArena`).
+/// Borrowed BEAM binary view. Zero-copy borrowing is the aligned,
+/// already-shared case: a `RefcBin` (and byte-aligned `SubBin` over one)
+/// whose backing is shared borrows it through a cloned `Arc`; `HeapBin`
+/// bytes are copied into the call's pin arena. Inspecting a `Writable`
+/// backing freezes the inspected window into a tracked shared box, and the
+/// slot keeps that shared buffer only when the whole buffer was frozen, so
+/// inspecting a writable prefix can copy on every call.
 #[derive(Clone, Copy)]
 pub struct NifBinary<'a> {
     bytes: &'a [u8],
@@ -1623,8 +1665,13 @@ impl fmt::Debug for NifBinary<'_> {
     }
 }
 
-fn unpack_heap_bin_words(words: &[RawWord], byte_off: usize, byte_len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(byte_len);
+fn unpack_heap_bin_words<A: Allocator>(
+    words: &[RawWord],
+    byte_off: usize,
+    byte_len: usize,
+    alloc: A,
+) -> Option<Vec<u8, A>> {
+    let mut out = Vec::with_capacity_in(byte_len, alloc);
     for idx in 0..byte_len {
         let abs = byte_off + idx;
         let w = words.get(abs >> 3)?.0;
@@ -1657,6 +1704,12 @@ fn read_root_byte(heap: &HeapMut<'_>, orig_word: RawWord, abs_byte: usize) -> Op
     }
 }
 
+/// Pins the byte window `0..total_len` of refc backing `bin_id` for the call.
+///
+/// A `Shared` backing is borrowed by cloning its `Arc` (no byte copy); a
+/// `Writable` backing is frozen first, which copies its prefix into a tracked
+/// shared box (the slot itself only keeps that shared buffer when the whole
+/// buffer was frozen).
 fn pin_refc_arc<'a>(
     bins: &mut OffHeapBinTable,
     pins: &'a CallPinArena,
@@ -1684,6 +1737,8 @@ impl<'a> NifBinary<'a> {
         self.bytes
     }
 
+    /// Returns the inspected term rebranded to `env`. `env` must be this
+    /// view's own environment: `NifTerm::in_env` panics on any other frame.
     #[inline]
     pub fn to_term<'other>(&self, env: Env<'other>) -> NifTerm<'other> {
         self.term.in_env(env)
@@ -1700,10 +1755,16 @@ impl<'a> NifBinary<'a> {
         Self::from_term(term).expect("released OwnedNifBinary is always a valid binary")
     }
 
-    /// Inspects `term` as a byte-aligned binary:
-    /// - `RefcBin` and byte-aligned `SubBin` over `RefcBin` borrow `&'a [u8]` with **zero byte copy**,
-    /// - `HeapBin` (`<= 64 B`) unpacks and pins into `CallPinArena` (`OriginAlloc<Binary>`),
-    /// - Non-byte-aligned bitstrings (`bit_len % 8 != 0`) are rejected with `NifError::BadArg`.
+    /// Inspects `term` as a binary (bit length a multiple of 8):
+    /// - an already-shared `RefcBin` and byte-aligned `SubBin` over one borrow `&'a [u8]`
+    ///   with **zero byte copy**; a `Writable` backing freezes the inspected window, and
+    ///   because the slot keeps the shared buffer only when the whole buffer was frozen,
+    ///   inspecting a writable prefix can copy on every call,
+    /// - `HeapBin` (`<= 64 B`) unpacks and pins into `CallPinArena` (`OriginAlloc<Binary>`); larger
+    ///   heap binaries unpack into an owned pinned buffer,
+    /// - a `SubBin` whose **length** is a byte multiple but whose source **bit offset** is not is
+    ///   reconstructed bit by bit into pinned storage,
+    /// - bitstrings with `bit_len % 8 != 0` are rejected with `NifError::BadArg`.
     pub fn from_term(term: NifTerm<'a>) -> NifResult<Self> {
         let mut st = term.env.0.state.borrow_mut();
         let pins = &term.env.0.pins;
@@ -1727,10 +1788,8 @@ impl<'a> NifBinary<'a> {
                     }
                     pins.pin_small(buf.get(..len).unwrap_or(&[]))
                 } else {
-                    let unpacked = unpack_heap_bin_words(words, 0, len).ok_or(NifError::BadArg)?;
-                    let mut tracked: Vec<u8, OriginAlloc<Binary>> =
-                        Vec::with_capacity_in(unpacked.len(), OriginAlloc::new());
-                    tracked.extend_from_slice(&unpacked);
+                    let tracked = unpack_heap_bin_words(words, 0, len, OriginAlloc::new())
+                        .ok_or(NifError::BadArg)?;
                     pins.pin_refc(PinnedRefc::Owned(tracked.into_boxed_slice()))
                 }
             }
@@ -1789,11 +1848,13 @@ impl<'a> NifBinary<'a> {
                                 }
                                 pins.pin_small(buf.get(..byte_len).unwrap_or(&[]))
                             } else {
-                                let unpacked = unpack_heap_bin_words(words, byte_off, byte_len)
-                                    .ok_or(NifError::BadArg)?;
-                                let mut tracked: Vec<u8, OriginAlloc<Binary>> =
-                                    Vec::with_capacity_in(unpacked.len(), OriginAlloc::new());
-                                tracked.extend_from_slice(&unpacked);
+                                let tracked = unpack_heap_bin_words(
+                                    words,
+                                    byte_off,
+                                    byte_len,
+                                    OriginAlloc::new(),
+                                )
+                                .ok_or(NifError::BadArg)?;
                                 pins.pin_refc(PinnedRefc::Owned(tracked.into_boxed_slice()))
                             }
                         }
@@ -1808,19 +1869,21 @@ impl<'a> NifBinary<'a> {
                         .checked_mul(8)
                         .and_then(|b| b.checked_add(bit_off_rem as usize))
                         .ok_or(NifError::BadArg)?;
+                    // Each output byte combines two adjacent root bytes across
+                    // the sub-byte offset; carrying the previous root byte
+                    // reconstructs the window with only the output allocated.
+                    let shift = (base_bit & 7) as u32;
+                    let first_byte = base_bit >> 3;
+                    let last_byte = first_byte.checked_add(byte_len).ok_or(NifError::BadArg)?;
                     let mut out: Vec<u8, OriginAlloc<Binary>> =
                         Vec::with_capacity_in(byte_len, OriginAlloc::new());
-                    for byte_i in 0..byte_len {
-                        let bit_start = base_bit + byte_i * 8;
-                        let mut acc = 0u8;
-                        for b in 0..8 {
-                            let abs_bit = bit_start + b;
-                            let src_byte = read_root_byte(&st.heap, orig, abs_bit >> 3)
-                                .ok_or(NifError::BadArg)?;
-                            let bit = (src_byte >> (7 - (abs_bit & 7))) & 1;
-                            acc = (acc << 1) | bit;
-                        }
-                        out.push(acc);
+                    let mut prev =
+                        read_root_byte(&st.heap, orig, first_byte).ok_or(NifError::BadArg)?;
+                    for next_byte in first_byte + 1..=last_byte {
+                        let next =
+                            read_root_byte(&st.heap, orig, next_byte).ok_or(NifError::BadArg)?;
+                        out.push((prev << shift) | (next >> (8 - shift)));
+                        prev = next;
                     }
                     if out.len() <= ON_HEAP_BIN_LIMIT {
                         pins.pin_small(&out)
@@ -1836,12 +1899,16 @@ impl<'a> NifBinary<'a> {
     }
 
     /// Flattens an iolist or binary into a single `NifBinary<'a>` (`BadArg` on invalid iodata).
+    ///
+    /// The flattened bytes are released through `OwnedNifBinary::release`:
+    /// at most 64 B land on the heap, and a larger result moves its tracked
+    /// buffer into refcounted backing without another byte copy.
     pub fn from_iolist(term: NifTerm<'a>) -> NifResult<Self> {
         if term.is_binary() {
             return Self::from_term(term);
         }
         let env = term.env;
-        let mut flat = Vec::new();
+        let mut flat = Vec::new_in(OriginAlloc::new());
         let mut stack = vec![(term.raw, false)];
         {
             let st = env.0.state.borrow();
@@ -1876,11 +1943,17 @@ impl<'a> NifBinary<'a> {
                 return finish_iolist_flatten(env, flat, stack);
             }
         }
-        let raw = alloc_binary_raw(&mut env.0.state.borrow_mut().heap, &flat);
-        Self::from_term(NifTerm { env, raw })
+        Ok(Self::from_owned(OwnedNifBinary(flat), env))
     }
 
-    /// Allocates a 4-word `HDR_SUB_BIN` slice (`0` byte copies!) over `offset..offset+length`.
+    /// Returns the window `offset..offset+length` of this binary as a new view.
+    ///
+    /// The Rust-side `bytes` slice always borrows this view's pinned parent
+    /// storage with zero copies. The returned BEAM term's ownership follows
+    /// `extract_otp_bitstring_raw` instead: windows of at most
+    /// `ON_HEAP_BIN_LIMIT` bytes (and empty windows) are materialized onto the
+    /// heap, and only a larger window becomes a `HDR_SUB_BIN` descriptor that
+    /// retains the parent.
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Self> {
         let end = offset.checked_add(length).ok_or(NifError::BadArg)?;
         let sub_slice = self.bytes.get(offset..end).ok_or(NifError::BadArg)?;
@@ -1904,7 +1977,7 @@ impl<'a> NifBinary<'a> {
 
 fn finish_iolist_flatten<'a>(
     env: Env<'a>,
-    mut flat: Vec<u8>,
+    mut flat: Vec<u8, OriginAlloc<Binary>>,
     mut stack: Vec<(RawWord, bool)>,
 ) -> NifResult<NifBinary<'a>> {
     while let Some((cur, is_head)) = stack.pop() {
@@ -1937,8 +2010,7 @@ fn finish_iolist_flatten<'a>(
         }
         flat.extend_from_slice(bin.as_slice());
     }
-    let raw = alloc_binary_raw(&mut env.0.state.borrow_mut().heap, &flat);
-    NifBinary::from_term(NifTerm { env, raw })
+    Ok(NifBinary::from_owned(OwnedNifBinary(flat), env))
 }
 
 /// Bit-level BEAM bitstring view exposing bit-granularity inspection (including `bit_len % 8 != 0`).
@@ -2006,11 +2078,15 @@ impl<'a> NifBitstring<'a> {
         self.bit_len.div_ceil(8)
     }
 
+    /// `true` when this view's **length** is a whole number of bytes. This says
+    /// nothing about the view's start offset within its root.
     #[inline(always)]
     pub const fn is_byte_aligned(&self) -> bool {
         (self.bit_len & 7) == 0
     }
 
+    /// Returns the inspected term rebranded to `env`. `env` must be this
+    /// view's own environment: `NifTerm::in_env` panics on any other frame.
     #[inline]
     pub fn to_term<'b>(&self, env: Env<'b>) -> NifTerm<'b> {
         self.term.in_env(env)
@@ -4204,10 +4280,11 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
                     .ok_or(HashError::InvalidSource {
                         detail: "bad heapbin",
                     })?;
-                let bytes =
-                    unpack_heap_bin_words(words, 0, len).ok_or(HashError::InvalidSource {
+                let bytes = unpack_heap_bin_words(words, 0, len, Global).ok_or(
+                    HashError::InvalidSource {
                         detail: "bad heapbin",
-                    })?;
+                    },
+                )?;
                 Ok(TermView::BitString(HashBitString {
                     bytes: Cow::Owned(bytes),
                     bit_len: len * 8,
