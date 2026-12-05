@@ -15,9 +15,18 @@ shared_nonliteral() ->
     shared_nonliteral(default).
 
 shared_nonliteral_cross_home() ->
-    0 = process_flag(scheduler, 1),
-    1 = erlang:system_info(scheduler_id),
-    shared_nonliteral(2).
+    Prev = process_flag(scheduler, 1),
+    Result = try
+        1 = erlang:system_info(scheduler_id),
+        shared_nonliteral(2)
+    after
+        %% Pin 0 is the caller's no-explicit-pin default; either value is
+        %% accepted, and the call returns the pin this probe left behind,
+        %% so a retained pin fails the probe itself.
+        1 = process_flag(scheduler, Prev)
+    end,
+    Prev = process_flag(scheduler, Prev),
+    Result.
 
 shared_nonliteral(Home) ->
     List = lists:seq(1, 10),

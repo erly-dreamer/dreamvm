@@ -11,8 +11,10 @@ read_pair(Present, Missing) ->
     {init:get_argument(Present), init:get_argument(Missing)}.
 
 %% A bare runtime has canonical arguments without a registered init owner.
+%% The named lookup is independent of the flag's position, so the presence
+%% check uses keyfind rather than pinning dream_probe to the first position.
 read_bare() ->
-    [{dream_probe, First} | _] = init:get_arguments(),
+    {dream_probe, First} = lists:keyfind(dream_probe, 1, init:get_arguments()),
     {init:get_argument(dream_probe), First, init:get_plain_arguments()}.
 
 %% The original mailbox is the admission witness for public and raw requests.
@@ -56,6 +58,12 @@ queued_queries() ->
         try erlang:resume_process(Init) catch error:badarg -> ok end
     end.
 
+%% Polls the suspended init's mailbox until every worker's request is queued.
+%% `Budget` bounds receive-iteration SAMPLES, not elapsed time: each sample
+%% waits at most 1 ms and also scans the mailbox, so a run's wall clock
+%% exceeds the raw sample count. Exhausting the samples raises
+%% `missing_init_admission`; an init reply arriving before admission takes
+%% the separate `{early, Tag}` branch instead of the queued verdict.
 await_queries(_Init, _Workers, 0) -> erlang:error(missing_init_admission);
 await_queries(Init, Workers, Remaining) ->
     {messages, Messages} = process_info(Init, messages),

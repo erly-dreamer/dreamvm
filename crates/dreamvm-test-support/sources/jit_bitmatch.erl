@@ -3,11 +3,13 @@
 %% Each function is a self-recursive bit-syntax field walk that threads a match
 %% context linearly (the shape the JIT admits): `bs_start_match3` resumes the
 %% context in place, `bs_match` extracts one field per step, and the tail call
-%% carries the context itself. They cover the extraction shapes the JIT
-%% `shim_bs_match` must decode byte-identically to the interpreter: aligned
-%% 32-bit integers, unaligned sub-byte integers, a register-sized sub-binary,
-%% and a tail bind -- plus the fail-branch (the non-matching fall-through
-%% clause) and, over a large binary, a mid-loop GC.
+%% carries the context itself. They cover the extraction shapes the JIT admits
+%% for the same `bs_match` command lists the interpreter runs (both engines
+%% decode fields through the shared `dreamvm-core-heap` `bs_match` helpers):
+%% aligned 32-bit integers, unaligned sub-byte integers, a register-sized
+%% sub-binary, and a tail bind, plus the fail-branch (the non-matching
+%% fall-through clause) and, over a large binary, a mid-loop GC. The summed
+%% values and lengths are the projections the committed oracle rows pin.
 -module(jit_bitmatch).
 -export([
     sum32/2,

@@ -41,22 +41,31 @@ absent_error() ->
 port_logger() ->
     Old = whereis(logger),
     clear_logger(),
-    process_flag(trap_exit, true),
-    Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
-    try
-        true = register(logger, Port),
-        Result = erl_prim_loader:get_file("./candidate_a"),
-        Signal = receive
-                     {'EXIT', Port, badsig} -> badsig
-                 after 5000 ->
-                     missing
-                 end,
-        {Result, Signal, erlang:port_info(Port) =/= undefined}
+    OldTrap = process_flag(trap_exit, true),
+    Result = try
+        Port = open_port({spawn_executable, "/bin/cat"}, [binary]),
+        try
+            true = register(logger, Port),
+            File = erl_prim_loader:get_file("./candidate_a"),
+            Signal = receive
+                         {'EXIT', Port, badsig} -> badsig
+                     after 5000 ->
+                         missing
+                     end,
+            {File, Signal, erlang:port_info(Port) =/= undefined}
+        after
+            clear_logger(),
+            erlang:port_close(Port)
+        end
     after
-        clear_logger(),
-        erlang:port_close(Port),
+        %% Covers open_port failing too, so a raised open cannot retain the
+        %% trap-exit flag or the cleared logger registration.
+        process_flag(trap_exit, OldTrap),
         restore_logger(Old)
-    end.
+    end,
+    OldTrap = process_flag(trap_exit, OldTrap),
+    Old = whereis(logger),
+    Result.
 
 clear_logger() ->
     case whereis(logger) of

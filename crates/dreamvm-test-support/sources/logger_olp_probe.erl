@@ -22,7 +22,9 @@ probe_monotonic_time() ->
 %% Probe: persistent_term put/get round-trip (logger_olp mode storage).
 %% logger_olp:set_mode/3 calls persistent_term:put(Ref, NewMode)
 %% and logger_olp:get_mode/1 calls persistent_term:get(Ref, async).
-%% Returns ok on success, raises badmatch on any step mismatch.
+%% Returns ok on success, raises badmatch on any step mismatch. The key is
+%% erased on the way out so the default-path assertion stays a real absence
+%% witness if the probe runs twice in one VM.
 probe_persistent_term_mode() ->
     Key = {logger_olp, test_mode_probe},
     Default = async,
@@ -34,23 +36,29 @@ probe_persistent_term_mode() ->
     %% overwrite with drop mode
     persistent_term:put(Key, drop),
     drop = persistent_term:get(Key, Default),
-    %% restore to async
-    persistent_term:put(Key, async),
+    %% restore absence
+    true = persistent_term:erase(Key),
     async = persistent_term:get(Key, Default),
     ok.
 
 %% Probe: process_flag(message_queue_data, off_heap) and priority flags.
 %% logger_olp:init/1 calls process_flag(message_queue_data, off_heap).
 %% logger_olp:flush_load/1 calls process_flag(priority, high) then normal.
-%% Returns ok when all flags are accepted without error.
+%% This is the BIF acceptance smoke only: it witnesses that each flag value
+%% is accepted without error, not that the mode was adopted or has an effect.
+%% The caller's previous mailbox mode and priority are restored, so the
+%% probe is safe in a retained actor.
 probe_process_flags() ->
     %% message_queue_data: off_heap / on_heap both must be accepted
-    Prev = process_flag(message_queue_data, off_heap),
-    true = (Prev =:= off_heap orelse Prev =:= on_heap),
+    PrevMqd = process_flag(message_queue_data, off_heap),
+    true = (PrevMqd =:= off_heap orelse PrevMqd =:= on_heap),
     process_flag(message_queue_data, on_heap),
     %% priority: high/normal must be accepted (no scheduling effect in DREAM)
     OldPrio = process_flag(priority, high),
     true = (OldPrio =:= normal orelse OldPrio =:= high
             orelse OldPrio =:= low orelse OldPrio =:= max),
     process_flag(priority, normal),
+    %% restore the caller's modes
+    process_flag(message_queue_data, PrevMqd),
+    process_flag(priority, OldPrio),
     ok.

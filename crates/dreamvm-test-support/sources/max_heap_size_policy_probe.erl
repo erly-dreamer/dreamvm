@@ -300,7 +300,10 @@ remote_kill_phase() ->
         Parent ! {ready, self()},
         retain(Data)
     end),
-    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    receive
+        {ready, Pid} -> ok;
+        {'DOWN', Monitor, process, Pid, ExitReason} -> error({ready_exit, ExitReason})
+    after 5000 -> error(ready_timeout) end,
     1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
     Before = erlang:statistics(garbage_collection),
     Reply = erlang:garbage_collect(Pid),
@@ -386,6 +389,10 @@ persistent_snapshot_binary_origin() ->
     true = persistent_term:erase(Key),
     Report.
 
+%% Select the snapshot pair by its {?MODULE, snapshot_key, _} prefix. The
+%% fixture owns that namespace (the one entry above, erased on exit), so
+%% the first prefix match is the inserted key; the child's Complete check
+%% re-verifies the selected key binary afterwards.
 persistent_snapshot_pair([{{?MODULE, snapshot_key, _}, _} = Pair | _]) -> Pair;
 persistent_snapshot_pair([_ | Rest]) -> persistent_snapshot_pair(Rest).
 
@@ -479,7 +486,10 @@ running_kill_phase() ->
         true = erlang:garbage_collect(),
         retain(Data)
     end),
-    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    receive
+        {ready, Pid} -> ok;
+        {'DOWN', Monitor, process, Pid, ExitReason} -> error({ready_exit, ExitReason})
+    after 5000 -> error(ready_timeout) end,
     1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
     Before = erlang:statistics(garbage_collection),
     Pid ! collect,
@@ -513,7 +523,10 @@ running_minor_kill_phase(Limit) ->
         true = erts_internal:garbage_collect(minor),
         retain(Data)
     end),
-    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    receive
+        {ready, Pid} -> ok;
+        {'DOWN', Monitor, process, Pid, ExitReason} -> error({ready_exit, ExitReason})
+    after 5000 -> error(ready_timeout) end,
     1 = erlang:trace(Pid, true, [garbage_collection, {tracer, Tracer}]),
     Before = erlang:statistics(garbage_collection),
     Pid ! collect,
@@ -783,7 +796,7 @@ introspection_reply_limit() ->
     true = erlang:resume_process(Pid),
     Pid ! inspect,
     receive
-        Data when is_list(Data) ->
+        {reply, Pid, Data} when is_list(Data) ->
             Data = lists:seq(1, 90),
             receive {'DOWN', Monitor, process, Pid, normal} -> complete
             after 5000 -> error(query_limit_down_timeout) end;
@@ -796,7 +809,7 @@ introspection_reply_target(Parent) ->
     Data = lists:seq(1, 90),
     process_flag(max_heap_size, 233),
     Parent ! ready,
-    receive inspect -> Parent ! Data
+    receive inspect -> Parent ! {reply, self(), Data}
     after 5000 -> error(query_limit_inspect_timeout) end.
 
 
@@ -1213,7 +1226,10 @@ persistent_unread_probe(Mode) ->
     Literal = persistent_unread_literal(), Parent = self(),
     {Pid, Monitor} = spawn_opt(?MODULE, persistent_unread_target, [Parent, Mode],
         [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
-    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    receive
+        {ready, Pid} -> ok;
+        {'DOWN', Monitor, process, Pid, ExitReason} -> error({ready_exit, ExitReason})
+    after 5000 -> error(ready_timeout) end,
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     1 = erlang:trace(Pid, true, [garbage_collection]),
     Pid ! {payload, 1, Old, Old, Other, Other, Literal, Literal},
@@ -1341,7 +1357,10 @@ persistent_unread_nested_probe(Mode) ->
     Literal = persistent_unread_nested_literal(), Parent = self(),
     {Pid, Monitor} = spawn_opt(?MODULE, persistent_unread_nested_target, [Parent, Mode],
         [monitor, {min_heap_size, 10000}, {message_queue_data, Mode}]),
-    receive {ready, Pid} -> ok after 5000 -> error(ready_timeout) end,
+    receive
+        {ready, Pid} -> ok;
+        {'DOWN', Monitor, process, Pid, ExitReason} -> error({ready_exit, ExitReason})
+    after 5000 -> error(ready_timeout) end,
     Deadline = erlang:monotonic_time(millisecond) + 5000,
     1 = erlang:trace(Pid, true, [garbage_collection]),
     Pid ! {payload, 1, Old, Old, Other, Other, Literal, Literal},

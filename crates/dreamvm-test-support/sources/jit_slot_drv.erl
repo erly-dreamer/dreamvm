@@ -4,10 +4,12 @@
 %% one cross-module `call_ext` into `jit_slot_caller:hot/1` per iteration.
 %% The driver itself stays on the interpreter (its body mixes a self-tail
 %% `call_only` with a `call_ext`, which recursion mode does not admit) -- by
-%% design: the load-bearing measurement is INSIDE hot, where each
-%% `op_call_ext` routes through `try_jit_ext_leaf` and, once warm, hot runs
-%% natively with its 4 slot-resolved (or baked, on the comparison leg) calls
-%% into `jit_slot_callee:mix/2`.
+%% design: the load-bearing measurement is INSIDE hot, where the JIT lowers
+%% each external call through its per-callsite export inline cache (`ExportIC`,
+%% epoch guard + resolved native entry, `rt_call_ext` fallback when
+%% unresolved), so once warm hot runs natively with its 4 cache-resolved
+%% calls into `jit_slot_callee:mix/2`. (The `try_jit_ext_leaf` routing named
+%% by earlier revisions of this comment is retired; Git history has it.)
 %%
 %% run(N) = sum(hot(k) for k in 1..N); every value stays fixnum (hot's result
 %% is masked to 14 bits by the callee).

@@ -2,15 +2,14 @@
 %%
 %% The A0 measurement workload (retired Gate-2 JIT benchmark, historical doc in Git history): an ACYCLIC
 %% head making K=4 chained cross-module calls into `jit_slot_callee:mix/2` --
-%% a real, non-inlinable callee entered through its own native frame. Under
-%% the A0 slot scheme each site lowers to an epoch guard + a dispatch-slot
-%% entry load + `call_indirect`; under the pre-A0 baked scheme
-%% (`DREAMVM_JIT_EXT_DISPATCH=baked`) each site is an epoch guard + a direct
-%% call to the callee's baked FuncId. The same fixture therefore carries the
-%% slot-vs-baked interleaved A/B, and its interp phase is the
-%% caller-stays-interpreted baseline (what the pre-A0 scheme produces whenever
-%% the callee cannot lower -- the "whole-region deoptimization at the call
-%% site" comparison arm).
+%% a real, non-inlinable callee entered through its own native frame. As
+%% selected today, each site lowers to a guard over the per-callsite export
+%% inline cache (epoch-checked `ExportIC`): a warm site calls the resolved
+%% native entry directly, an unresolved one falls back to the interpreter's
+%% call path. (The retired A0 experiment additionally compared a baked
+%% dispatch scheme selected by `DREAMVM_JIT_EXT_DISPATCH=baked`; no runtime
+%% reads that variable anymore, and its slot-vs-baked interleaved A/B and
+%% caller-stays-interpreted arms are history in Git.)
 %%
 %% hot(N) chains the callee's result through each following call so the four
 %% boundaries cannot be reordered or elided. All values stay fixnum (the

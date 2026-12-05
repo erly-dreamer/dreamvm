@@ -13,9 +13,13 @@
 %% is_tuple + arity-2 tests, so a careless enumerator that emitted keys
 %% would be silently mis-read as a pair.
 %%
-%% This fixture exercises every enumeration path the Elixir/Erlang
-%% comprehension lowerings actually emit over such a map and pins each
-%% against OTP 29.0.1:
+%% The committed artifact pins five curated ERLANG enumeration paths over
+%% such a map (maps:fold/3, the maps:next/1 iterator walk, maps:to_list/1,
+%% and the `K := V <- Map` generator in its pair and value-filtered forms)
+%% as the interp-oracle rows regenerated against the mise-pinned OTP. These
+%% are the paths the Elixir/Erlang comprehension lowerings emit over such a
+%% map; the Elixir citation below is the dated beam_disasm observation that
+%% motivated them, not a path this module itself exercises:
 %%
 %%   - maps:fold/3  -- the path `Enum.reduce/3` over a map (and therefore
 %%     Elixir `for {K,V} <- Map`) compiles to. OTP `Elixir.Enum.reduce/3`
@@ -28,11 +32,10 @@
 %%   - the `K := V <- Map` map generator (erts_internal:mc_iterator path).
 %%
 %% Every path must yield {Key, Value} association data, NEVER a bare key.
-%% The down_filter/0 case mirrors down_replicas/1 exactly:
-%%   `for {Replica, down} <- Replicas, do: Replica` -> a list of the KEYS
-%%   whose value is `down`. A correct result is the down KEYS; a regression
-%%   (keys emitted in the value position) would surface as a crash or the
-%%   wrong list.
+%% down_filter/0's motivating Elixir call is
+%%   `for {Replica, down} <- Replicas, do: Replica`
+%% (Phoenix.Tracker.State.down_replicas/1); the committed witness is the
+%% equivalent Erlang value-filtered generator returning the down KEYS.
 %%
 %% OTP source citations:
 %%   - maps:fold/3, iterator/1, next/1: lib/stdlib/src/maps.erl. fold/3
@@ -73,8 +76,7 @@ to_list_pairs() ->
 comprehension_pairs() ->
     lists:sort([ {K, V} || K := V <- themap() ]).
 
-%% Mirrors Phoenix.Tracker.State.down_replicas/1 exactly:
-%%   for {Replica, down} <- Replicas, do: Replica.
-%% Returns the KEYS whose value is `down` -- here just [{b,2}].
+%% The Erlang witness for the motivating Elixir filter (see the preamble):
+%% returns the KEYS whose value is `down`, here just [{b,2}].
 down_filter() ->
     lists:sort([ K || K := down <- themap() ]).

@@ -4,12 +4,12 @@
 %% distributed `erpc:call(Peer, Fun)` divergence -- a fun decoded off the wire
 %% must resolve to its loaded module's lambda and run, not raise `badarg`.
 %%
-%% A locally-minted closure carries its FunT entry label; a wire-decoded one
-%% carries only the module + FunT index + arity + MD5 uniq (and a placeholder
-%% function atom + the u32::MAX "resolve at call time" label sentinel). The
-%% interpreter must recover the real lambda before apply -- the way OTP's
-%% `erts_fun_entry_get_or_make_stub` resolves the decoded fun against the
-%% loaded `ErlFunEntry` table at call time.
+%% A locally-minted closure names its lambda by its own generation's entry; a
+%% wire-decoded one arrives as the NEW_FUN_EXT wire identity (module +
+%% lambda index + arity + MD5 uniq) and the ETF decoder resolves it at
+%% decode time against the loaded generations (the `LocalFunDecoder` hook),
+%% with term order, `=:=` and the map hash reading the same published
+%% identity from `dreamvm-core-word`'s fun-identity table.
 %%
 %% OTP 29.0.5 oracle (verified live):
 %%   observe_first_closure/0 -> observation tuple for the first FunT entry

@@ -78,8 +78,9 @@ decode_array_of_unicode() ->
     json:decode(<<"[\"\\u00e9\",\"\\u4e2d\"]">>).
 
 %% Round-trip a 2-byte UTF-8 binary (é = <<195,169>>) through encode/decode.
-%% json:encode(Bin) wraps the raw UTF-8 bytes in JSON quotes.
-%% json:decode(Encoded) must recover the original binary.
+%% The check observes RECOVERY: decoding the encoder's output must return the
+%% original binary. It does not pin the encoder's exact output bytes: any
+%% legal string encoding that decodes back to Utf8 satisfies it.
 %% OTP 29.0.1: rt_2byte_utf8() = true
 rt_2byte_utf8() ->
     Utf8 = <<195, 169>>,

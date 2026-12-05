@@ -284,8 +284,9 @@ map_size_result(Value) ->
             end
     end.
 
-%% A non-map in guard position selects the fail label. It must not materialize
-%% the badmap exception used by the expression form above.
+%% A non-map, or an empty map (whose size 0 fails the `> 0` guard), in
+%% guard position selects the fail label. It must not materialize the badmap
+%% exception used by the expression form above.
 map_size_guard(Value) when map_size(Value) > 0 -> nonempty;
 map_size_guard(_) -> not_map.
 
@@ -341,8 +342,9 @@ byte_size_sub_binary(<<_:8, Tail/binary>>) -> erlang:byte_size(Tail).
 byte_size_tail_3(<<_:5, Tail/bitstring>>) -> erlang:byte_size(Tail).
 byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
 
-%% A rejected byte_size/1 guard follows its fail label without materializing
-%% the expression form's badarg terminal.
+%% A rejected byte_size/1 guard (a non-bitstring, or any bitstring whose
+%% byte size is not 2) follows its fail label without materializing the
+%% expression form's badarg terminal.
 byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
 byte_size_guard(_) -> not_bitstring.
 
@@ -1413,6 +1415,7 @@ literal_identity_after_self_send() ->
             C = literal_tuple(),
             {erts_debug:same(B, C),
              erts_debug:same(element(2, B), element(2, C))}
+    after 5000 -> error(literal_roundtrip_timeout)
     end.
 
 %% A literal HAMT keeps this tuple and its list child in immutable Store roots.

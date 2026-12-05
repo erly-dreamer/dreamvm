@@ -8,16 +8,18 @@
 
 main(_) ->
     Pr = fun(K, V) -> io:format("~s=~ts~n", [K, io_lib:print(V, 1, 1 bsl 30, -1)]) end,
-    %% Rows that crash the OTP 29.0.5 emulator itself, so they have no oracle:
-    %% shape_016 aborts in size_object ("bad tag for 0x100"), and a {trace, _, _}
-    %% or {trace, _, _, _} body segfaults (upstream OTP 29 crash; see
-    %% docs/reference/otp-parity-gaps.md).
-    OtpCrashes = ["shape_016", "trace_body_trace_003", "trace_body_trace_004"],
+    %% Rows that crash the pinned OTP 29 emulator itself, so they have no
+    %% oracle: the shape row whose empty object meets a {message, '$_'} body
+    %% aborts in size_object ("bad tag for 0x100"), and a {trace, _, _} or
+    %% {trace, _, _, _} body segfaults (upstream OTP 29 crash; see
+    %% docs/reference/otp-parity-gaps.md). Exclusions match case content,
+    %% not the positional row tag, so inserting an earlier case cannot
+    %% silently retarget an exclusion.
     Run = fun(Group, Cases) ->
         lists:foldl(
           fun({Against, Spec, Type}, N) ->
               Tag = lists:flatten(io_lib:format("~s_~3..0w", [Group, N])),
-              case lists:member(Tag, OtpCrashes) of
+              case otp_crash(Group, Against, Spec, Type) of
                   true -> ok;
                   false -> Pr(Tag, unordered(Group, test(Against, Spec, Type)))
               end,
@@ -330,8 +332,18 @@ test(Against, Spec, Type) ->
 diag({Severity, Text}) when is_list(Text) -> {Severity, list_to_binary(Text)};
 diag(Other) -> Other.
 
-%% Map iteration order is unspecified: the maps rows compare maps as sorted
-%% lists and their diagnostics, which follow that order, as a sorted list.
+%% The two upstream-crashing shapes, matched by content (see the comment at
+%% the Run definition): the shape row whose empty object meets a {message,
+%% '$_'} body, and a 3- or 4-argument {trace, _, _} trace body.
+otp_crash(shape, [], [{[], [], [{message, '$_'}]}], trace) -> true;
+otp_crash("trace_body_trace", _, [{['$1', '$2', '$3'], [], [{trace, _, _}]}], trace) -> true;
+otp_crash("trace_body_trace", _, [{['$1', '$2', '$3'], [], [{trace, _, _, _}]}], trace) -> true;
+otp_crash(_, _, _, _) -> false.
+
+%% Map iteration order is unspecified: the maps rows compare the map result
+%% as a sorted list. On the error branch the diagnostics, which follow that
+%% unspecified order, are sorted too; the success branch passes the flag and
+%% warning lists through unchanged.
 unordered(maps, {ok, V, F, D}) -> {ok, sorted(V), F, D};
 unordered(maps, {error, Diags}) when is_list(Diags) -> {error, lists:sort(Diags)};
 unordered(_, Result) -> Result.

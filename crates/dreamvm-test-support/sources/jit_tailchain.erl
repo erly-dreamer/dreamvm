@@ -12,8 +12,10 @@
 %% with zero frame growth. All arithmetic is fixnum (Tier-2 fast path).
 %%
 %% run(N) = N  (each ping/pong step adds 1 to the accumulator, N steps total).
-%% Deterministic, fixnum for all N that fit a machine word; result is a plain
-%% integer so `scripts/perf-throughput.sh` can compare it verbatim to OTP.
+%% Deterministic, and a fixnum for the benchmark's input range: the committed
+%% `scripts/perf-throughput.sh` inputs fit inside both runtimes' small-integer
+%% ranges; the result is a plain integer so the script can compare it
+%% verbatim to OTP.
 -module(jit_tailchain).
 -export([run/1]).
 

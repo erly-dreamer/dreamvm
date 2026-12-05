@@ -5,8 +5,10 @@
 %% OTP, where no `dreamvm` module exists, this module's gen_server stands in.
 %% The report is proc_lib:crash_report/4 in pinned OTP: `[Info, Neighbours]`
 %% under the label `{proc_lib, crash}`, logged by the dying process, so its
-%% handler runs before the process's 'DOWN' is sent. Each check returns ok or
-%% `{failed, Check, Observed}`.
+%% handler runs before the process's 'DOWN' is sent. Each crash-report check
+%% row passes with the value `true`; the aggregate `checks/1` returns `ok`
+%% when every row passed, otherwise the list of `{failed, Check, Observed}`
+%% rows.
 -module(native_crash_report_app).
 -behaviour(application).
 -behaviour(supervisor).

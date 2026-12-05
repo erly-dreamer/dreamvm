@@ -8,7 +8,9 @@
 %%                    it dispatches to json:encode_value/2 for default behaviour
 %%                    or handles specific types itself.
 %%   json:encode_key_value_list/2 -- encodes [{K,V},...] as a JSON object.
-%%   json:decode/3 -- takes (Binary, InitAcc, Decoders); returns {Term, Acc, <<>>}.
+%%   json:decode/3 takes (Binary, InitAcc, Decoders) and returns
+%%                    {Term, Acc, Rest} where Rest is the unconsumed tail
+%%                    (<<>> only when the input was fully consumed).
 %%                    Custom object_push/3, object_finish/2, array_push/2,
 %%                    array_finish/2, null value, float/1, string/1 callbacks.
 %%
@@ -48,9 +50,11 @@
 
 %% ---- encode/2 -----------------------------------------------------------
 
-%% Custom encoder that maps non-standard atoms to their binary representation
-%% (atoms other than true/false/null fall through to encode_value, which
-%% raises an error by default; the custom encoder intercepts them first).
+%% Custom encoder mapping ordinary atoms to their binary representation.
+%% The stock `json:encode_atom/2` already renders atoms other than
+%% true/false/null as JSON strings (atom_to_binary + the string encoder), so
+%% this callback performs that same conversion explicitly and the output
+%% equals the default path.
 %% OTP 29.0.1: <<"\"hello\"">>
 enc2_custom_atom() ->
     Encoder = fun
@@ -72,7 +76,8 @@ enc2_custom_null() ->
     iolist_to_binary(json:encode(undefined, Encoder)).
 
 %% json:encode_key_value_list/2 encodes a proplist [{K,V},...] as a JSON
-%% object.  Keys must be binaries or atoms.
+%% object. This fixture uses binary keys; the helper also accepts atom,
+%% integer and float keys.
 %% OTP 29.0.1: <<"{\"a\":1,\"b\":[true]}">>
 enc2_kv_list() ->
     Encoder = fun
@@ -81,7 +86,9 @@ enc2_kv_list() ->
     end,
     iolist_to_binary(json:encode([{<<"a">>, 1}, {<<"b">>, [true]}], Encoder)).
 
-%% Nested proplist with a nested map inside.
+%% Nested association lists (both levels routed through
+%% encode_key_value_list/2); the encoded output is one JSON object nested
+%% inside another.
 %% OTP 29.0.1: <<"{\"outer\":{\"inner\":42}}">>
 enc2_nested_kv() ->
     Encoder = fun
@@ -99,8 +106,9 @@ enc2_default_passthrough() ->
 
 %% ---- decode/3 -----------------------------------------------------------
 
-%% Custom object decoder: object_push/3 builds a proplist (insertion order).
-%% object_finish/2 returns {ReversedList, OldAcc} then we reverse it.
+%% Custom object decoder: object_push/3 prepends each member, and
+%% object_finish/2 reverses that accumulated list to insertion order before
+%% returning it with the untouched old accumulator.
 %% OTP 29.0.1: [{<<"a">>,1},{<<"b">>,2}]
 dec3_proplist() ->
     PushFun = fun(Key, Value, Acc) -> [{Key, Value} | Acc] end,
@@ -149,7 +157,10 @@ dec3_array_custom() ->
 
 %% Nested object: both proplist-object and array callbacks active, the array
 %% callbacks tagged as in dec3_array_custom so omitting either changes the
-%% shape the object decoder receives.
+%% shape the object decoder receives. The triple pattern also pins the
+%% decoded accumulator (the supplied `marker` atom, untouched by the member
+%% callbacks) and a nonempty unconsumed rest, so a decode path that always
+%% yields an empty accumulator and an empty rest cannot pass.
 %% OTP 29.1.2: [{<<"k">>,[1,2]}]
 dec3_nested() ->
     PushObj = fun(Key, Value, Acc) -> [{Key, Value} | Acc] end,
@@ -162,14 +173,16 @@ dec3_nested() ->
         object_push => PushObj, object_finish => FinObj,
         array_push => PushArr, array_finish => FinArr
     },
-    {[{Key, {array, Arr}}], _, _} = json:decode(<<"{\"k\":[1,2]}">>, [], Decoders),
+    {[{Key, {array, Arr}}], marker, <<" tail">>} =
+        json:decode(<<"{\"k\":[1,2]} tail">>, marker, Decoders),
     [{Key, Arr}].
 
 %% decode/3 returns {Value, Acc, Rest} where Rest is the unconsumed tail.
-%% Use a value followed by trailing whitespace so Rest is non-empty but
-%% decode/1 would reject it as trailing garbage.  The decode/3 variant
-%% returns the rest as-is; the oracle checks that Rest is correct.
-%% OTP 29.0.1: <<" rest">>
+%% Use a value followed by a space and a bare token (`42 rest`): the tail is
+%% mixed whitespace and non-whitespace, so decode/1 rejects the same input
+%% as trailing garbage (whitespace alone it accepts), while decode/3
+%% returns the tail verbatim for exact comparison.
+%% OTP 29.1.2: <<" rest">>
 dec3_rest_trailing() ->
     {_Value, _Acc, Rest} = json:decode(<<"42 rest">>, ok, #{}),
     Rest.

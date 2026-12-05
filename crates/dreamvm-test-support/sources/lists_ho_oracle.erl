@@ -25,8 +25,14 @@ map_2_doubles_list() ->
 map_2_empty_list() ->
     lists:map(fun(X) -> X end, []).
 
+%% The result alone does not establish that the callback ran for each element,
+%% so each visit is accumulated under a fixture-owned dictionary key and its
+%% reversed order is asserted before the pinned `ok` return.
 foreach_2_returns_ok() ->
-    lists:foreach(fun(X) -> X end, [1, 2]).
+    put(foreach_visits, []),
+    ok = lists:foreach(fun(X) -> put(foreach_visits, [X | get(foreach_visits)]) end, [1, 2]),
+    [2, 1] = erase(foreach_visits),
+    ok.
 
 foreach_2_empty_returns_ok() ->
     lists:foreach(fun(X) -> X end, []).

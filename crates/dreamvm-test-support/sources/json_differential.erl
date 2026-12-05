@@ -163,7 +163,8 @@ dec_float() ->
 dec_int() ->
     42 =:= json:decode(<<"42">>).
 
-%% "-0.0" decodes to the FLOAT -0.0, not integer 0.  OTP 29.0.1: true
+%% "-0.0" decodes to a float rather than integer 0; the predicate observes
+%% the TYPE only; the decoded value's sign is not witnessed.  OTP 29.0.1: true
 dec_neg_zero_is_float() ->
     is_float(json:decode(<<"-0.0">>)).
 

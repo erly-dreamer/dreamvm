@@ -9,8 +9,9 @@ hold(N, T) ->
     _ = rec_hold:hold(N, T),
     T.
 
-%% The harness leaves this prefix interpreted so the real child starts near
-%% the end of an actual slot. Equality reads both values inside the process.
+%% burn/1 performs 3,900 recursive decrements before the sole external
+%% call, a fixed amount of work ahead of it. Equality reads both values
+%% inside the process.
 run(N, T) ->
     _ = burn(3900),
     R = hold(N, T),
