@@ -56,10 +56,11 @@
 //!
 //! # Identities and native records
 //!
-//! - **Pid / Port** use `erly_symbols`' derived `Ord` (node atom, then
-//!   the numeric id fields). OTP's runtime pid/port order additionally
-//!   folds in node creation in ways that depend on distribution state;
-//!   the structural order here is stable and total but is not claimed
+//! - **Pid** compares serial, id, node, then creation, and **Port**
+//!   compares node, creation, then id: the manual `Ord` impls in
+//!   `erly_symbols`. OTP's runtime pid/port order additionally folds in
+//!   node creation in ways that depend on distribution state; the
+//!   structural order here is stable and total but is not claimed
 //!   to be byte-identical to a specific running node.
 //! - **Reference** compares node, then creation, then significant ID words
 //!   from highest to lowest.
@@ -118,22 +119,19 @@ use crate::term::{BigInt, Export, Sign, Term};
 /// assert_eq!(compare_terms(&two_f, &Term::SmallInteger(3)), Ordering::Less);
 /// ```
 ///
-/// # Limitation: atom-keyed map ordering
+/// # Limitation: flatmap *iteration* order on a live node
 ///
-/// Map keys use exact order here, so atom keys sort
-/// by their *name* (Unicode code-point order). A live BEAM node orders
-/// the keys of a *flatmap* (a small map, `map_size =< 32`) by the atom
-/// *table index* --- a runtime-assigned value that is not recoverable
-/// from the term alone. For a map whose atom keys' index order differs
-/// from their name order, this comparator therefore disagrees with a
-/// running node on the internal key order (and hence on the pairwise
-/// comparison of two such maps). Name order is the only stable,
-/// reproducible choice for a table-less, data-model comparator, so it
-/// is deliberate --- but it is exactly the corner the differential
-/// oracle (`tests/order_oracle.rs`) cannot cover, because the atom
-/// index is not expressible in Erlang source. Callers that need
-/// byte-identical agreement with a specific node on atom-keyed-map
-/// order cannot get it from a term-only comparator.
+/// Map keys use exact order here, so atom keys sort by their *name*
+/// (Unicode code-point order). A live node's pairwise map comparison
+/// agrees: when two flatmaps differ in atom keys, OTP's
+/// `compare_flatmap_atom_keys` (`utils.c`) resolves the difference by
+/// the smallest unique atom *name*, exactly this comparator's result.
+/// What is *not* recoverable from the term alone is a live node's
+/// flatmap *iteration* order (`maps:to_list` / `maps:keys` of a small
+/// map walk keys by the runtime atom-table index), but iteration
+/// order is outside a comparator's contract, so nothing here diverges
+/// from a running node on pairwise comparison. This comparator is
+/// therefore the stable, reproducible choice.
 pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
     cmp(a, b, CompareMode::Standard)
 }
