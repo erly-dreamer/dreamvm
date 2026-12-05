@@ -376,7 +376,10 @@ $ ./build/my_app daemon --start my_app
 | `--force` | Overwrite an existing `<DIR>/Cargo.lock` when regenerating with `--eject`. |
 
 `Cargo.toml` and `Cargo.lock` own the Rust dependency graph, while `[rust]` in
-`dreamvm.toml` controls Cargo invocation. Omitted rebar3 and Gleam tools use
+`dreamvm.toml` controls Cargo invocation. When the generated runtime crate
+fails to build, the error names the `[rust] build_tool` driver that ran, such
+as `` `cross build --target aarch64-unknown-linux-gnu` failed with exit status: 101 ``.
+Omitted rebar3 and Gleam tools use
 DREAM's pinned content-addressed build cache (`DREAMVM_BUILD_TOOL_CACHE`).
 Release builds enable ThinLTO (`lto = "thin"`) by default. When
 `[rust] companion_modules` is set, `dreamvm build` synthesizes matching

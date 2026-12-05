@@ -98,3 +98,62 @@ fn build_passes_the_configured_target_to_cargo() {
         );
     }
 }
+
+/// Build failures name the selected `[rust] build_tool` driver, not Cargo.
+#[test]
+fn build_failures_name_the_selected_build_driver() {
+    let tmp = support::tempdir("build-driver");
+    // The generated runtime crate is what `[rust] build_tool` builds.
+    let project = tmp.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        "[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n\
+         [rust]\nbuild_tool = \"cross\"\n",
+    )
+    .unwrap();
+    // A `cross` stub that reports no artifact and exits with `$CROSS_STUB_EXIT`.
+    let bin = tmp.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("cross");
+    std::fs::write(&stub, "#!/bin/sh\nexit \"$CROSS_STUB_EXIT\"\n").expect("write stub");
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&stub)
+        .status()
+        .expect("chmod stub");
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    for (exit, expected) in [
+        ("42", "`cross build --target "),
+        (
+            "0",
+            "`cross build` completed without reporting the generated dreamvm executable",
+        ),
+    ] {
+        let mut build = Command::new(support::dream_bin());
+        build
+            .arg("build")
+            .arg("--scratch-dir")
+            .arg(tmp.join("scratch"))
+            .current_dir(&project)
+            .env("PATH", &path)
+            .env("CROSS_STUB_EXIT", exit)
+            .env("DREAMVM_SCHEDULERS", "0")
+            .env_remove("DREAMVM_TARGET")
+            .stdin(std::process::Stdio::null());
+        let out = output_bounded(&mut build, Duration::from_secs(60));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "exit {exit}: the stub stops the build"
+        );
+        assert!(stderr.contains(expected), "exit {exit}: {stderr}");
+        if exit == "42" {
+            assert!(stderr.contains("failed with exit status: 42"), "{stderr}");
+        }
+    }
+}

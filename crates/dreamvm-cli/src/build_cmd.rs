@@ -4661,7 +4661,7 @@ fn set_generated_replacement_permissions(
 }
 
 /// Shell out to cargo in `dir`. The generator never links cargo -- it drives
-/// it, streaming cargo's own diagnostics to the operator's stderr.
+/// it, and the child inherits this process's stdout and stderr.
 fn run_cargo(dir: &Path, args: &[&str]) -> Result<(), u8> {
     let status = std::process::Command::new("cargo")
         .args(args)
@@ -4683,11 +4683,7 @@ fn run_cargo(dir: &Path, args: &[&str]) -> Result<(), u8> {
     }
 }
 
-/// Build the generated executable and return Cargo's reported artifact path.
-///
-/// Reading the `compiler-artifact` message avoids guessing platform suffixes
-/// such as `.exe` or `.wasm`, and remains correct for targets whose output
-/// layout differs from the host.
+/// Arguments for `cargo fetch` of the generated crate's dependencies for `target`.
 fn cargo_fetch_args(target: &str, locked: bool) -> Vec<&str> {
     let mut args = vec!["fetch"];
     if locked {
@@ -4743,6 +4739,11 @@ fn run_cargo_build_with_rust(
     run_cargo_build_in_target(dir, target, locked, Path::new("target"), rust)
 }
 
+/// Build the generated executable and return Cargo's reported artifact path.
+///
+/// Reading the `compiler-artifact` message avoids guessing platform suffixes
+/// such as `.exe` or `.wasm`, and remains correct for targets whose output
+/// layout differs from the host.
 fn run_cargo_build_in_target(
     dir: &Path,
     target: &str,
@@ -4773,7 +4774,7 @@ fn run_cargo_build_in_target(
     let mut executable = None;
     for line in std::io::BufReader::new(stdout).lines() {
         let line = line.map_err(|error| {
-            eprintln!("dreamvm build: cannot read Cargo build output: {error}");
+            eprintln!("dreamvm build: cannot read `{program} {subcommand}` output: {error}");
             EXIT_BUILD_FAILED
         })?;
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -4800,16 +4801,17 @@ fn run_cargo_build_in_target(
         }
     }
     let status = child.wait().map_err(|error| {
-        eprintln!("dreamvm build: cannot wait for `cargo build`: {error}");
+        eprintln!("dreamvm build: cannot wait for `{program} {subcommand}`: {error}");
         EXIT_BUILD_FAILED
     })?;
     if !status.success() {
-        eprintln!("dreamvm build: `cargo build --target {target}` failed with {status}");
+        eprintln!("dreamvm build: `{program} {subcommand} --target {target}` failed with {status}");
         return Err(EXIT_BUILD_FAILED);
     }
     executable.ok_or_else(|| {
         eprintln!(
-            "dreamvm build: Cargo completed without reporting the generated dreamvm executable"
+            "dreamvm build: `{program} {subcommand}` completed without reporting the generated \
+             dreamvm executable"
         );
         EXIT_BUILD_FAILED
     })
