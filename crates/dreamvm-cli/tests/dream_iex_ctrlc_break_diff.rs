@@ -139,6 +139,26 @@ sys.stdout.write("MENU_HEX=" + menu.hex() + "\n")
 sys.stdout.write("HALTED=" + str(halted) + "\n")
 "#;
 
+/// Parse the driver's single `HALTED=` report strictly: exactly one field,
+/// and it must be `0` or `1`, so a malformed or duplicated report fails
+/// loudly instead of silently reading as "did not halt".
+fn parse_halted(stdout: &str) -> bool {
+    let fields: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("HALTED="))
+        .collect();
+    assert_eq!(
+        fields.len(),
+        1,
+        "driver must report exactly one HALTED= field: {stdout}"
+    );
+    match fields[0] {
+        "0" => false,
+        "1" => true,
+        other => panic!("invalid HALTED value {other:?}: {stdout}"),
+    }
+}
+
 struct CtrlcResult {
     menu_hex: String,
     halted: bool,
@@ -182,16 +202,16 @@ fn capture_ctrlc(
     let menu_hex = stdout
         .lines()
         .find_map(|l| l.strip_prefix("MENU_HEX=").map(str::to_owned))?;
-    let halted = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("HALTED=").map(str::to_owned))?
-        == "1";
+    let halted = parse_halted(&stdout);
     Some(CtrlcResult { menu_hex, halted })
 }
 
 /// The break-menu fix, end to end. After Ctrl+C at the `iex` prompt, DREAM must
-/// render the ERTS BREAK menu (the exact OTP text) and `a` must halt the VM,
-/// matching OTP. Pre-fix DREAM emitted `** (EXIT) interrupted` and stayed alive.
+/// render the ERTS BREAK menu. This test compares a fragment of the menu
+/// text (the load-bearing prefix; the full two-line render depends on terminal
+/// wrapping) against the OTP oracle's bytes, and `a` must halt DREAM's VM.
+/// OTP's own post-menu `a` is not asserted over this harness (see the PTY
+/// note below). Pre-fix DREAM emitted `** (EXIT) interrupted` and stayed alive.
 ///
 /// This test boots both the OTP oracle and DREAM over controlling PTYs. DREAM's
 /// interpreted IEx startup is CPU-heavy enough that full-workspace contention
@@ -273,12 +293,13 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
 }
 
 /// PTY driver for the `(v)ersion` info key. Boot the shell over a pty, wait for
-/// the prompt, raise the BREAK menu (Ctrl+C), press `v`, and capture the bytes
-/// the handler writes in response. Then halt cleanly (Ctrl+C + `a`) so no child
-/// is left running. Output line:
+/// the prompt, raise the BREAK menu (Ctrl+C), require the menu render before
+/// pressing any key, press `v`, and capture the bytes the handler writes in
+/// response. Then halt cleanly (Ctrl+C + `a`) so no child is left running.
+/// Output line:
 ///   `VOUT_HEX=<hex>`  -- bytes written in response to the `v` key.
 const PTY_DRIVER_VKEY: &str = r#"
-import os, sys, pty, select, time, signal, errno
+import os, sys, pty, re, select, time, signal, errno
 CMD = sys.argv[1:]
 HARD_CAP = 120.0
 PROMPT_WAIT = 60.0
@@ -310,9 +331,9 @@ def drain(t, until=None, stop_on_exit=False):
             if matched: break
             if stop_on_exit and not alive(): break
     return got
+VERSION_LINE = re.compile(rb"Erlang \(BEAM\) emulator version [^\r\n]*\r?\n")
 def has_version_line(b):
-    i = b.find(b"Erlang (BEAM) emulator version ")
-    return i != -1 and b"\n" in b[i:]
+    return VERSION_LINE.search(b) is not None
 def kill():
     try: os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
     except OSError: pass
@@ -322,10 +343,14 @@ while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
     buf += drain(1.0, until=b"iex(1)>")
-# Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
+# Ctrl+C: raise the BREAK menu. The render must actually appear before any
+# key is sent: without this guard a lost menu sends `v` to the ordinary
+# IEx prompt and the fixture measures shell errors instead of the handler.
 os.write(fd, b"\x03")
-drain(10.0, until=b"(d)istribution")
-# 'v': print the emulator version, returning to the shell.
+menu = drain(10.0, until=b"(d)istribution")
+if b"BREAK: (a)bort" not in menu:
+    sys.stderr.write("NO_BREAK_MENU\n"); kill(); sys.exit(3)
+# 'v': print the emulator version.
 os.write(fd, b"v\r")
 vout = drain(10.0, until=has_version_line)
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
@@ -393,9 +418,11 @@ fn otp_system_info_version(otp_root: &Path, reference_path: &OsStr) -> Option<St
 }
 
 /// The BREAK-menu `(v)ersion` info key. After Ctrl+C raises the menu, pressing
-/// `v` must print `Erlang (BEAM) emulator version <ERTS_VSN>\n` and return to
-/// the shell -- matching `erts/emulator/beam/break.c::do_break` (`EMULATOR` is
-/// `"BEAM"`, `ERLANG_VERSION` is the ERTS version = `system_info(version)`).
+/// `v` must print the complete line `Erlang (BEAM) emulator version <ERTS_VSN>`
+/// terminated by a newline, matching `erts/emulator/beam/break.c::do_break`
+/// (`EMULATOR` is `"BEAM"`, `ERLANG_VERSION` is the ERTS version =
+/// `system_info(version)`). What the menu does after printing (return to the
+/// shell or re-arm) is not observed by this fixture.
 ///
 /// Differential shape: the version string is oracled from OTP's own `erl`
 /// (`system_info(version)`); the line format is OTP's `break.c` source. We do
@@ -433,8 +460,17 @@ fn break_menu_v_prints_emulator_version() {
     .expect("DREAM iex produced no VOUT_HEX line (failed to reach a prompt)");
     let vout_str = String::from_utf8_lossy(&vout);
 
+    // The full record, as a complete line: some line in the capture must be
+    // exactly the version line, so a version-bearing fragment of other
+    // output (a boot banner, an echoed key) cannot satisfy it. `.lines()`
+    // makes the newline boundary part of the match; CRs on the wire are
+    // line-ending artifacts (the handler's own CR plus the pty's ONLCR
+    // translation of LF), so only a line's trailing CR is trimmed.
+    let version_line_seen = vout_str
+        .lines()
+        .any(|line| line.strip_suffix('\r').unwrap_or(line) == expected_line);
     assert!(
-        vout_str.contains(&expected_line),
+        version_line_seen,
         "DREAM BREAK-menu `v` did not print the emulator version line.\n\
          --- expected (OTP-oracled) ---\n{expected_line}\n\
          --- DREAM `v` output ---\n{vout_str}\n--- raw bytes ---\n{vout:?}"
@@ -485,9 +521,12 @@ while b"iex(1)>" not in buf:
     if time.time() > dl or time.time() - start > HARD_CAP:
         sys.stderr.write("NO_PROMPT\n"); kill(); sys.exit(2)
     buf += drain(1.0, until=b"iex(1)>")
-# Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
+# Ctrl+C: raise the BREAK menu. The render must actually appear before any
+# key is sent (same guard as the version driver).
 os.write(fd, b"\x03")
-drain(10.0, until=b"(d)istribution")
+menu = drain(10.0, until=b"(d)istribution")
+if b"BREAK: (a)bort" not in menu:
+    sys.stderr.write("NO_BREAK_MENU\n"); kill(); sys.exit(3)
 # 'l': dump loaded modules, returning to the shell.
 os.write(fd, b"l\r")
 lout = drain(10.0, until=b"Old code:")
@@ -667,10 +706,8 @@ fn capture_exit_probe(
         Duration::from_secs(130),
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let halted = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("HALTED=").map(str::to_owned))?;
-    Some(halted == "1")
+    let halted = parse_halted(&stdout);
+    Some(halted)
 }
 
 /// Set up the exit-probe driver file once for the control-path tests.
@@ -879,10 +916,7 @@ fn capture_tty_restore(
     };
     let before = parse_pair("BEFORE=")?;
     let after = parse_pair("AFTER=")?;
-    let halted = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("HALTED=").map(str::to_owned))?
-        == "1";
+    let halted = parse_halted(&stdout);
     Some(TtyRestoreResult {
         before,
         after,
