@@ -170,13 +170,6 @@ impl<'a> Context<'a> {
         Ident::new(&format!("atom_field_{index}"), Span::call_site())
     }
 
-    pub fn field_to_atom_fun(field: &Field) -> syn::Result<Ident> {
-        let ident = field.ident.as_ref().ok_or_else(|| {
-            syn::Error::new_spanned(field, "this Rustler derive requires named struct fields")
-        })?;
-        Ok(Self::ident_to_atom_fun(ident))
-    }
-
     pub fn escape_ident_with_index(ident: &str, index: usize, infix: &str) -> Ident {
         Ident::new(
             &format!("rustler_{infix}_field_{index}_{}", Self::remove_raw(ident)),

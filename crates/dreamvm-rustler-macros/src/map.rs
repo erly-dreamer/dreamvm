@@ -1,28 +1,23 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
-use syn::{Data, Field, Fields, Ident, spanned::Spanned};
+use syn::{Data, Field, Ident, spanned::Spanned};
 
 use crate::context::Context;
 
 pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     let ctx = Context::from_ast(ast)?;
-    let fields = match &ast.data {
-        Data::Struct(data) => match &data.fields {
-            Fields::Named(_) | Fields::Unit => ctx.struct_fields.as_deref().unwrap_or_default(),
-            Fields::Unnamed(_) => {
-                return Err(syn::Error::new_spanned(
-                    &data.fields,
-                    "NifMap requires named fields or a unit struct",
-                ));
-            }
-        },
-        _ => {
-            return Err(syn::Error::new_spanned(
-                ast,
-                "NifMap can only be derived for a struct",
-            ));
-        }
+    let (Data::Struct(data), Some(fields)) = (&ast.data, ctx.struct_fields.as_deref()) else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "NifMap can only be derived for a struct",
+        ));
     };
+    if ctx.is_tuple_struct {
+        return Err(syn::Error::new_spanned(
+            &data.fields,
+            "NifMap requires named fields or a unit struct",
+        ));
+    }
 
     let field_atoms = ctx.field_atoms()?;
     let atoms_module_name = ctx.atoms_module_name(Span::call_site());
@@ -98,7 +93,6 @@ fn gen_decoder(
             where
                 T: ::rustler::Decoder<'a>,
             {
-                use ::rustler::Encoder;
                 match ::rustler::Decoder::decode(term.map_get(&field)?) {
                     Err(_) => Err(::rustler::Error::RaiseTerm(Box::new(format!(
                         "Could not decode field :{:?} on %{{}}",

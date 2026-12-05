@@ -2,20 +2,17 @@ use std::collections::BTreeMap;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
-use syn::{Data, Fields, Ident, Variant, spanned::Spanned};
+use syn::{Fields, Ident, Variant, spanned::Spanned};
 
 use crate::context::Context;
 
 pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     let ctx = Context::from_ast(ast)?;
-    let variants = match &ast.data {
-        Data::Enum(_) => ctx.variants.as_deref().unwrap_or_default(),
-        _ => {
-            return Err(syn::Error::new_spanned(
-                ast,
-                "NifUnitEnum can only be derived for an enum",
-            ));
-        }
+    let Some(variants) = ctx.variants.as_deref() else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "NifUnitEnum can only be derived for an enum",
+        ));
     };
 
     let mut seen_atoms = BTreeMap::new();

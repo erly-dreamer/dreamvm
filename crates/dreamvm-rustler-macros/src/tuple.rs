@@ -1,19 +1,16 @@
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
-use syn::{Data, Field, Index, spanned::Spanned};
+use syn::{Field, Index, spanned::Spanned};
 
 use crate::context::Context;
 
 pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     let ctx = Context::from_ast(ast)?;
-    let fields = match &ast.data {
-        Data::Struct(_) => ctx.struct_fields.as_deref().unwrap_or_default(),
-        _ => {
-            return Err(syn::Error::new_spanned(
-                ast,
-                "NifTuple can only be derived for a struct",
-            ));
-        }
+    let Some(fields) = ctx.struct_fields.as_deref() else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "NifTuple can only be derived for a struct",
+        ));
     };
 
     let decoder = if ctx.decode() {
@@ -110,7 +107,6 @@ fn gen_encoder(ctx: &Context<'_>, fields: &[&Field]) -> TokenStream {
         ctx,
         TokenStream::new(),
         quote! {
-            use ::rustler::Encoder;
             let fields = [#(#field_encoders),*];
             ::rustler::types::tuple::make_tuple(env, &fields)
         },

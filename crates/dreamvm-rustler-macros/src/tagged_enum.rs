@@ -2,20 +2,17 @@ use std::collections::BTreeMap;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
-use syn::{Data, Fields, FieldsNamed, FieldsUnnamed, Ident, Variant, spanned::Spanned};
+use syn::{Fields, FieldsNamed, FieldsUnnamed, Ident, Variant, spanned::Spanned};
 
 use crate::context::Context;
 
 pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     let ctx = Context::from_ast(ast)?;
-    let variants = match &ast.data {
-        Data::Enum(_) => ctx.variants.as_deref().unwrap_or_default(),
-        _ => {
-            return Err(syn::Error::new_spanned(
-                ast,
-                "NifTaggedEnum can only be derived for an enum",
-            ));
-        }
+    let Some(variants) = ctx.variants.as_deref() else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "NifTaggedEnum can only be derived for an enum",
+        ));
     };
 
     // Rustler deduplicates atom declarations shared by variants and named
@@ -136,22 +133,6 @@ fn gen_decoder(
         ctx,
         atoms_module,
         quote! {
-            fn try_decode_field<'a, T>(
-                term: ::rustler::Term<'a>,
-                field: ::rustler::Atom,
-            ) -> ::rustler::NifResult<T>
-            where
-                T: ::rustler::Decoder<'a>,
-            {
-                match ::rustler::Decoder::decode(term.map_get(&field)?) {
-                    Err(_) => Err(::rustler::Error::RaiseTerm(Box::new(format!(
-                        "Could not decode field :{:?} on %{{}}",
-                        field
-                    )))),
-                    Ok(value) => Ok(value),
-                }
-            }
-
             if let Ok(unit) = ::rustler::types::atom::Atom::from_term(term) {
                 #(#unit_decoders)*
             } else if let Ok(tuple) = ::rustler::types::tuple::get_tuple(term) {
@@ -279,19 +260,23 @@ fn gen_named_decoder(
     atom_fun: Ident,
 ) -> syn::Result<TokenStream> {
     let enum_name = ctx.ident;
+    let enum_name_string = enum_name.to_string();
     let mut field_defs = Vec::with_capacity(fields.named.len());
     for field in fields.named.iter() {
         let ident = field.ident.as_ref().ok_or_else(|| {
             syn::Error::new_spanned(field, "tagged enum named fields require identifiers")
         })?;
-        let field_atom = Context::field_to_atom_fun(field)?;
+        let field_atom = Context::ident_to_atom_fun(ident);
         let field_name = ident.to_string();
-        let enum_name_string = enum_name.to_string();
         // The decoded expression is inlined into the struct literal so the
         // expansion binds no locals: a caller `const` named like a would-be
         // binding would turn its `let` into a refutable constant pattern.
+        // A missing key and an undecodable value raise the same field error.
         field_defs.push(quote_spanned! { field.span() =>
-            #ident: try_decode_field(tuple[1], #atoms_module_name::#field_atom()).map_err(|_| {
+            #ident: tuple[1]
+                .map_get(#atoms_module_name::#field_atom())
+                .and_then(::rustler::Decoder::decode)
+                .map_err(|_| {
                 ::rustler::Error::RaiseTerm(Box::new(format!(
                     "Could not decode field '{}' on Enum '{}'",
                     #field_name,
@@ -360,7 +345,7 @@ fn gen_named_encoder(
             Span::mixed_site(),
         );
         pattern_bindings.push(binding.clone());
-        let key = Context::field_to_atom_fun(field)?;
+        let key = Context::ident_to_atom_fun(ident);
         field_patterns.push(quote! { #ident: #binding });
         bindings.push(binding);
         keys.push(key);

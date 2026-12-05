@@ -1,20 +1,17 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
-use syn::{Data, Field, Ident, Index, spanned::Spanned};
+use syn::{Field, Ident, Index, spanned::Spanned};
 
 use crate::RustlerAttr;
 use crate::context::Context;
 
 pub(crate) fn transcoder_decorator(ast: &syn::DeriveInput) -> syn::Result<TokenStream> {
     let ctx = Context::from_ast(ast)?;
-    let fields = match &ast.data {
-        Data::Struct(_) => ctx.struct_fields.as_deref().unwrap_or_default(),
-        _ => {
-            return Err(syn::Error::new_spanned(
-                ast,
-                "NifRecord can only be derived for a struct",
-            ));
-        }
+    let Some(fields) = ctx.struct_fields.as_deref() else {
+        return Err(syn::Error::new_spanned(
+            ast,
+            "NifRecord can only be derived for a struct",
+        ));
     };
     let record_tag = ctx
         .attrs
@@ -151,7 +148,6 @@ fn gen_encoder(
         ctx,
         atoms_module,
         quote! {
-            use ::rustler::Encoder;
             let fields = [
                 ::rustler::Encoder::encode(&#atoms_module_name::atom_tag(), env),
                 #(#field_encoders),*

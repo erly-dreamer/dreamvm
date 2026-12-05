@@ -1,0 +1,18 @@
+error: unexpected `cfg` condition name: `dreamvm_dev_reloda`
+ --> tests/ui/resource/cfg_typo_reported.rs:8:15
+  |
+8 |         #[cfg(dreamvm_dev_reloda)]
+  |               ^^^^^^^^^^^^^^^^^^
+  |
+  = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+  = help: consider using a Cargo feature instead
+  = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+           [lints.rust]
+           unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dreamvm_dev_reloda)'] }
+  = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(dreamvm_dev_reloda)");` to the top of the `build.rs`
+  = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+note: the lint level is defined here
+ --> tests/ui/resource/cfg_typo_reported.rs:1:9
+  |
+1 | #![deny(unexpected_cfgs)]
+  |         ^^^^^^^^^^^^^^^

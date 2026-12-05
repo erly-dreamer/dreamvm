@@ -7,4 +7,5 @@ fn resource_declarations_match_rustler_037_source_shapes() {
     tests.pass("tests/ui/resource/value.rs");
     tests.pass("tests/ui/resource/operations.rs");
     tests.compile_fail("tests/ui/resource/make_binary_unrelated.rs");
+    tests.compile_fail("tests/ui/resource/cfg_typo_reported.rs");
 }

@@ -1,11 +1,12 @@
 //! Write Rustler NIFs that compile and run on both stock BEAM and DREAM from
 //! one source.
 //!
-//! `#[nif]` rewrites a Rustler NIF into a DREAM `#[bif]`, `init!` binds the
-//! BEAM module once at the crate root, and Rustler's product and enum derives
-//! generate ordinary `Encoder` and `Decoder` implementations. Each macro emits
-//! ordinary DREAM constructs under Rustler's names, so a Rustler crate whose
-//! Cargo dependency points at the DREAM shim compiles without source changes.
+//! `#[nif]` wraps a Rustler NIF in a DREAM native function and registers it,
+//! `init!` binds the BEAM module once at the crate root, and Rustler's product
+//! and enum derives generate ordinary `Encoder` and `Decoder` implementations.
+//! Each macro emits ordinary DREAM constructs under Rustler's names, so a
+//! Rustler 0.37 crate that stays within the shim's supported surface compiles
+//! without source changes once its Cargo dependency points at the DREAM shim.
 //!
 //! # Quick start
 //!
@@ -27,20 +28,19 @@
 //! ships the same source-level surface by redirecting the `rustler` Cargo
 //! dependency to a compatibility shim. These macros are the proc-macro half of
 //! that shim: they accept Rustler's attribute and derive spellings and expand
-//! to DREAM's native `#[bif]` and codec implementations. One Rustler source
-//! file then builds and runs unchanged on stock BEAM, where real Rustler loads
-//! a compiled `.so`, and on DREAM, where the lowered `#[bif]`s are compiled
-//! into the build.
+//! to a native-function wrapper with link-time registrations, plus codec
+//! implementations. One Rustler source file then builds and runs unchanged on
+//! stock BEAM, where real Rustler loads a compiled `.so`, and on DREAM, where
+//! the wrapped NIFs are linked into the build.
 //!
 //! The pairing rests on a Rustler crate being one BEAM module per crate.
 //! `init!("Mod")` defines a crate-root `const __DREAM_RUSTLER_MODULE`, and each
-//! `#[nif]`-lowered `#[bif]` reads the module from that const via the
-//! const-path `module = crate::__DREAM_RUSTLER_MODULE` form.
+//! `#[nif]` registration reads its module from that const.
 //!
 //! # Main entry points
 //!
-//! - [`nif`]: lower a `#[rustler::nif]` function to a DREAM `#[bif]`.
-//! - [`resource_impl`]: declare a Rustler resource type for registration.
+//! - [`nif`]: wrap and register a `#[rustler::nif]` function.
+//! - [`resource_impl`]: declare a Rustler resource type and its callbacks.
 //! - [`init`]: bind the BEAM module and register the load entry once per crate.
 //! - [`NifMap`], [`NifTuple`], [`NifRecord`], [`NifStruct`], [`NifException`]:
 //!   product-shape derives.
@@ -56,10 +56,11 @@
 //! # Stance
 //!
 //! This is a proc-macro crate: it runs at Rust build time and emits code that
-//! references `::rustler::...` paths only. It carries no runtime and defines
-//! no feature flags. The generated `#[bif]` registrations and codec impls are
-//! ordinary DREAM constructs; the macro layer is a source-compatible
-//! preprocessor over Rustler's attribute and derive names.
+//! reaches the runtime only through `::rustler::...` paths, alongside plain
+//! `::core` and `::std` items. It carries no runtime and defines no feature
+//! flags. The generated registrations and codec impls are ordinary DREAM
+//! constructs; the macro layer is a source-compatible preprocessor over
+//! Rustler's attribute and derive names.
 
 extern crate proc_macro;
 
@@ -98,13 +99,16 @@ enum RustlerAttr {
     Tag(String),
 }
 
-/// `#[rustler::nif]`: lower a Rustler NIF to a DREAM `#[bif]`.
+/// `#[rustler::nif]`: wrap a Rustler NIF as a registered DREAM native function.
 ///
-/// Normal NIF bodies retain their source-level Rustler signature behind a
-/// call-scoped codec boundary; dirty NIF bodies are unchanged. The module
-/// comes from the crate-root const `init!` defines (via a const-path `#[bif]`
-/// module); `name`, `arity`, and `cost` are derived by `#[bif]`. Supported
-/// options mirror the Rustler common profile:
+/// Every NIF body, normal or dirty, keeps its source-level Rustler signature
+/// inside one generated wrapper that decodes the arguments and encodes the
+/// result at a call-scoped codec boundary. The `schedule` option selects the
+/// scheduler class the wrapper runs the body on. The registration takes its
+/// module from the crate-root const `init!` defines, its name from the
+/// function or the `name` option, and its arity from the non-`Env`
+/// parameters; every NIF has the same fixed base cost. Supported options
+/// mirror the Rustler common profile:
 /// `name = "..."` (a BEAM name that is not the fn ident) and
 /// `schedule = "Normal" | "DirtyCpu" | "DirtyIo"`. Repeated `name` and
 /// `schedule` options use Rustler's last-value-wins behavior. The final
@@ -119,9 +123,12 @@ pub fn nif(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// `#[rustler::resource_impl]`: declare a registration-only resource type.
+/// `#[rustler::resource_impl]`: declare a resource type and its callbacks.
 ///
-/// `register = false` leaves registration to `Env::register` in the load
+/// Implemented `destructor` and `down` callbacks are recorded in the
+/// registration, as in Rustler. By default the type registers automatically
+/// when its module loads; `register = false` leaves registration to
+/// `Env::register` in the load
 /// callback. `name = "..."` overrides the default Rust type name. The emitted
 /// inventory row remains keyed by both the `init!` module and declaring crate,
 /// so it can only enter that exact module-generation transaction.
@@ -153,27 +160,34 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
     let type_path = type_path.clone();
 
-    let mut implemented = HashSet::new();
-    let mut existing = HashSet::new();
+    // Like Rustler, each source callback `fn foo` sets `IMPLEMENTS_FOO` once
+    // (cfg-split definitions share it) unless the impl spells that constant.
+    let existing: HashSet<String> = implementation
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ImplItem::Fn(function) => Some(function.sig.ident.to_string()),
+            ImplItem::Const(constant) => Some(constant.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut callback_flags: Vec<String> = Vec::new();
     for item in &implementation.items {
-        match item {
-            ImplItem::Fn(function) => {
-                implemented.insert(format!(
-                    "IMPLEMENTS_{}",
-                    function.sig.ident.to_string().to_uppercase()
-                ));
+        if let ImplItem::Fn(function) = item {
+            let flag = format!(
+                "IMPLEMENTS_{}",
+                function.sig.ident.to_string().to_uppercase()
+            );
+            if !existing.contains(&flag) && !callback_flags.contains(&flag) {
+                callback_flags.push(flag);
             }
-            ImplItem::Const(constant) => {
-                existing.insert(constant.ident.to_string());
-            }
-            _ => {}
         }
     }
-    for name in implemented.difference(&existing) {
-        let ident = Ident::new(name, Span::call_site());
+    for flag in callback_flags {
+        let flag = Ident::new(&flag, Span::call_site());
         implementation
             .items
-            .push(parse_quote!(const #ident: bool = true;));
+            .push(parse_quote!(const #flag: bool = true;));
     }
 
     let last_ident_str = type_path
@@ -202,26 +216,33 @@ pub fn resource_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         ));
     }
     if !existing.contains("dev_reborrow_verified") {
-        implementation
-            .attrs
-            .push(parse_quote!(#[allow(unexpected_cfgs)]));
+        // The dev-reload cfg sits inside the generated body, so its lint
+        // allowance covers only this method and never the user's items.
         implementation.items.push(parse_quote!(
             #[allow(unexpected_cfgs)]
-            #[cfg(dreamvm_dev_reload)]
             fn dev_reborrow_verified<'__a>(
                 __any: &'__a (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync),
                 __stored: &::rustler::__private::resources::ResourceLayoutMeta,
             ) -> ::core::option::Option<&'__a Self> {
-                let __exp = ::rustler::__private::resources::ResourceLayoutMeta::with_shape(
-                    <Self as ::rustler::Resource>::TYPE_NAME,
-                    <Self as ::rustler::Resource>::LAYOUT_HASH,
-                    __stored.dylib_gen.max(1),
-                    ::core::mem::size_of::<Self>(),
-                    ::core::mem::align_of::<Self>(),
-                );
-                ::rustler::__private::dev_reload::borrow_verified_dev_resource::<Self>(
-                    __any, __stored, &__exp,
-                )
+                #[cfg(dreamvm_dev_reload)]
+                let __verified = {
+                    let __exp = ::rustler::__private::resources::ResourceLayoutMeta::with_shape(
+                        <Self as ::rustler::Resource>::TYPE_NAME,
+                        <Self as ::rustler::Resource>::LAYOUT_HASH,
+                        __stored.dylib_gen.max(1),
+                        ::core::mem::size_of::<Self>(),
+                        ::core::mem::align_of::<Self>(),
+                    );
+                    ::rustler::__private::dev_reload::borrow_verified_dev_resource::<Self>(
+                        __any, __stored, &__exp,
+                    )
+                };
+                #[cfg(not(dreamvm_dev_reload))]
+                let __verified = {
+                    let _ = __stored;
+                    __any.downcast_ref::<Self>()
+                };
+                __verified
             }
         ));
     }
@@ -898,7 +919,12 @@ impl Parse for InitArgs {
             if input.is_empty() {
                 break;
             }
-            let option: Ident = input.parse().map_err(|_| unsupported_init_tail(input))?;
+            let option: Ident = input.parse().map_err(|_| {
+                syn::Error::new(
+                    input.span(),
+                    "malformed rustler::init! arguments; expected an optional deprecated function list and `load = callback`",
+                )
+            })?;
             input.parse::<Token![=]>().map_err(|_| {
                 syn::Error::new(
                     option.span(),
@@ -941,34 +967,22 @@ impl Parse for InitArgs {
     }
 }
 
-fn unsupported_init_tail(input: ParseStream) -> syn::Error {
-    let fork = input.fork();
-    if let Ok(option) = fork.parse::<Ident>()
-        && fork.peek(Token![=])
-    {
-        let message = format!(
-            "unsupported rustler::init! option `{option}`; DREAM accepts only `load = callback`"
-        );
-        return syn::Error::new(option.span(), message);
-    }
-
-    syn::Error::new(
-        input.span(),
-        "malformed rustler::init! arguments; expected an optional deprecated function list and `load = callback`",
-    )
-}
-
 /// `rustler::init!("Elixir.Mod")`: bind the BEAM module once for the crate.
 ///
-/// Emits two things:
+/// Emits:
 ///
 /// - a crate-root `const __DREAM_RUSTLER_MODULE` that every `#[nif]` in the
 ///   crate reads (a Rustler crate is one module per crate, so a single const is
-///   exactly right); and
+///   exactly right);
+/// - a module-init registration carrying the optional load callback, which
+///   the module's `load_nif` activation runs;
+/// - a module-init declaration recording whether a load callback exists;
 /// - a module-keyed `ModuleNifInterception` registration so the wrapper's
 ///   `-on_load`/`load_nif` commits on DREAM. Stock BEAM would load the `.so`;
-///   DREAM has no `.so` to key on (the functions are `#[bif]`s compiled into
-///   the build), so the interception is keyed on the module the `init!` names.
+///   DREAM has no `.so` to key on (the NIFs are linked into the build), so the
+///   interception is keyed on the module the `init!` names; and
+/// - a reference that keeps the shim's runtime adapter linked, plus a marker
+///   read only by development reload builds.
 ///
 /// The deprecated function-list argument emits Rustler's deprecation warning
 /// and is then ignored because DREAM derives the function set from the module's
@@ -1057,7 +1071,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nif_names_accept_rustlers_complete_non_control_ascii_profile() {
+    fn nif_names_accept_empty_spaced_and_punctuated_ascii_samples() {
         for name in ["", "plain_name", "name with spaces", "!~"] {
             assert!(
                 validate_nif_name(name, Span::call_site()).is_ok(),
