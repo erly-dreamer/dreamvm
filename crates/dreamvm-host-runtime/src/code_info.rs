@@ -99,13 +99,13 @@ fn build_crate_entry(
 fn crate_entry_pairs(
     env: &mut CoreBifEnv<'_, '_, '_>,
     info: &LoadedDevCrateInfo,
-) -> Result<Vec<(RawWord, RawWord)>, BifErr> {
+) -> Result<[(RawWord, RawWord); 5], BifErr> {
     let mut mod_terms = Vec::with_capacity(info.modules.len());
     for m in &info.modules {
         mod_terms.push(env.alloc_bytes(m.as_bytes())?);
     }
     let modules = env.alloc_proper_list(&mod_terms)?;
-    Ok(vec![
+    Ok([
         (
             env.intern_atom("generation")?,
             env.alloc_u64(u64::from(info.current_gen)),
@@ -323,8 +323,17 @@ fn build_code_info_crate(
     env: &mut CoreBifEnv<'_, '_, '_>,
     crate_info: &LoadedDevCrateInfo,
 ) -> Result<RawWord, BifErr> {
-    let mut pairs = crate_entry_pairs(env, crate_info)?;
-    pairs.push((env.intern_atom("kind")?, env.intern_atom("native_crate")?));
+    // `alloc_map_from_pairs` sorts, so appending `kind` last keeps the shared
+    // encoder's five pairs untouched.
+    let [generation, modules, name, pinned, retained] = crate_entry_pairs(env, crate_info)?;
+    let pairs = [
+        generation,
+        modules,
+        name,
+        pinned,
+        retained,
+        (env.intern_atom("kind")?, env.intern_atom("native_crate")?),
+    ];
     env.alloc_map_from_pairs(&pairs)
 }
 
