@@ -53,23 +53,25 @@ pub enum FleetError {
         /// Captured dist-layer close reason, if any.
         reason: Option<NodeDownReason>,
     },
-    /// The pool lost the peer's outcome: it was removed before dispatch,
-    /// or its worker exited mid-call and dropped the reply channel.
+    /// The pool lost the peer's outcome: the peer was unavailable at
+    /// dispatch (removed from the pool, or its registered worker's
+    /// command channel was already closed), or the worker's reply channel
+    /// disconnected before an outcome was returned.
     ///
     /// This is pool-level churn, distinct from [`FleetError::NodeDown`] (a
     /// dist-layer disconnect detected *during* an in-flight RPC, which may
     /// carry a `NodeDownReason`). A caller chasing `PeerGone` by tuning
-    /// per-peer timeouts is chasing the wrong signal. Because the two
-    /// custody outcomes (removed pre-dispatch vs mid-call worker loss)
-    /// surface identically, this variant does not establish whether the
-    /// per-peer closure ever ran. Mirrors
+    /// per-peer timeouts is chasing the wrong signal. Because these custody
+    /// losses surface identically, this variant does not establish whether
+    /// the per-peer closure ever ran. Mirrors
     /// `erly_dist::pool::blocking::FanOutError::PeerGone`.
     PeerGone {
         /// The peer whose outcome the pool lost.
         node: erly_symbols::NodeName,
     },
-    /// The pool had zero peers in `Up` state at survey start. Distinguishes
-    /// "no survey was possible" from "the survey ran and everything failed."
+    /// The survey produced no successes and no failures: every named peer
+    /// was skipped, or the pool was empty. Distinguishes "no survey was
+    /// possible" from "the survey ran and everything failed."
     NoPeers,
 }
 
@@ -91,7 +93,11 @@ impl fmt::Display for FleetError {
                 f,
                 "peer {node} was lost by the pool before its outcome was attributed"
             ),
-            Self::NoPeers => write!(f, "no peers in Up state at survey start"),
+            Self::NoPeers => write!(
+                f,
+                "survey produced no successes and no failures: every peer was skipped \
+                 or the pool was empty"
+            ),
         }
     }
 }

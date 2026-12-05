@@ -57,15 +57,15 @@
 //! - [`FleetResult<T>`] - the three-bucket outcome (`successes`, `failures`,
 //!   `skipped`).
 //! - [`FleetError`] - per-peer failure cause, preserving the typed source so
-//!   callers can tell retryable failures (`Timeout`, `NodeDown`) from fatal
-//!   ones (`BadRpc`, `BadReply`) without string-matching.
+//!   callers can classify failures programmatically (timeout, disconnect,
+//!   malformed reply, `{badrpc, Reason}`) without string-matching.
 //! - [`PartitionView`] / [`HealthFingerprint`] - cluster-shape diagnostics.
 //!
 //! ## Related crates
 //!
 //! - `erly_inspect::cluster` - the per-node typed introspection codec this crate
 //!   drives against every peer.
-//! - `erly-dist-pool-blocking` - the multi-connection pool this crate
+//! - `erly_dist::pool::blocking` - the multi-connection pool this crate
 //!   borrows. Owns connection lifecycle, reconnect policy, and the per-peer
 //!   worker threads.
 //!
@@ -78,8 +78,11 @@
 //!
 //! [`FleetSession`] holds exclusive (`&mut`) access to the pool for its
 //! lifetime; a caller that wants concurrent surveys wraps the pool in
-//! `Mutex<Pool<A>>` and rebuilds a [`FleetSession`] per access. The surface
-//! is read-only; fleet-wide mutation is out of scope.
+//! `Mutex<Pool<A>>` and rebuilds a [`FleetSession`] per access. The built-in
+//! fleet verbs are read-oriented; fleet-wide mutation is out of scope (the
+//! `fan_out` closure does receive a full [`crate::cluster::Session`], which
+//! also exposes the mutating `system_flag`, so callback authority is the
+//! caller's own choice).
 mod error;
 mod fingerprint;
 mod partition;

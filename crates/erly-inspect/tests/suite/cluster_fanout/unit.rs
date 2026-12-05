@@ -233,7 +233,8 @@ fn fleet_error_peer_gone_display() {
 fn fleet_error_no_peers_display() {
     let e = FleetError::NoPeers;
     let s = e.to_string();
-    assert!(s.contains("no peers"), "got: {s}");
+    assert!(s.contains("no successes"), "got: {s}");
+    assert!(s.contains("skipped"), "got: {s}");
 }
 
 #[test]

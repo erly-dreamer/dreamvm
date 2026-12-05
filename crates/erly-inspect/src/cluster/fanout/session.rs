@@ -13,10 +13,12 @@ use crate::cluster::system::{StatisticsKey, StatisticsValue, SystemInfoKey, Syst
 
 /// Per-peer deadline ceiling for the pool-level `fan_out` dispatcher.
 ///
-/// Each fleet verb carries its own per-RPC `timeout`; this constant is a
-/// safety ceiling so the pool's dispatcher does not wait indefinitely for a
-/// peer whose closure silently hangs. Set well above any realistic fleet verb
-/// timeout.
+/// Each fleet verb carries its own per-RPC `timeout`; this constant bounds
+/// how long the pool's dispatcher will wait for any peer's outcome, even if
+/// the verb timeout alone would not. It does not cancel caller work: a
+/// closure that keeps running still occupies its worker thread, but its
+/// late result is reported as [`FleetError::Timeout`] once the ceiling
+/// elapses. Set well above any realistic fleet verb timeout.
 const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 
 fn extract_process_count(
@@ -113,12 +115,14 @@ where
         for (node, e) in pool_result.failures {
             let fleet_err = match e {
                 FanOutError::Timeout => FleetError::Timeout,
-                // Pool churn: the peer left the pool between the start-of-call
-                // `Up` snapshot and dispatch. Distinct from a dist-layer
-                // mid-call disconnect (which arrives as
+                // Pool churn: the pool lost the peer's outcome (the peer
+                // was unavailable at dispatch, or its worker's reply
+                // channel disconnected before an outcome was returned).
+                // Distinct
+                // from a dist-layer mid-call disconnect (which arrives as
                 // `SessionError::NodeDown` on the success path with a real
                 // `NodeDownReason`). Keep the two apart so a caller can tell
-                // "peer was already gone" from "connection dropped mid-RPC."
+                // "pool lost the peer" from "connection dropped mid-RPC."
                 FanOutError::PeerGone => FleetError::PeerGone { node: node.clone() },
             };
             failures.push((node, fleet_err));
@@ -250,7 +254,13 @@ where
         self.nodes_connected_view(timeout)
     }
 
-    /// Gather a lightweight health fingerprint from every peer in one pass.
+    /// Gather a lightweight health fingerprint from every peer.
+    ///
+    /// Each peer's fingerprint is three sequential reads on that peer:
+    /// `erlang:system_info(process_count)`, `erlang:memory/0` (keeping its
+    /// `total` entry), and `erlang:statistics(run_queue)`. Each read is
+    /// bounded by `timeout`, so one peer's fingerprint can take up to
+    /// `3 * timeout`. The capture timestamp is taken once, before the reads.
     pub fn health_fingerprints(&mut self, timeout: Duration) -> FleetResult<HealthFingerprint> {
         self.fan_out(move |s| {
             let at = Instant::now();
@@ -304,8 +314,12 @@ where
 
     /// Compare every peer's `nodes(connected)` view to detect partition-like splits.
     ///
-    /// Returns [`FleetError::NoPeers`] only when no peer was in `Up` state at
-    /// survey start (nothing was dispatched). Otherwise returns a
+    /// Returns [`FleetError::NoPeers`] only when the survey produced no
+    /// successes and no failures: every peer was skipped (nothing was
+    /// dispatched) or the pool was empty. The per-peer skip reasons are not
+    /// carried on the error: a caller that needs the skip list in that
+    /// case should call [`FleetSession::nodes_connected_view`] directly and
+    /// inspect its `skipped` bucket. Otherwise returns a
     /// [`PartitionView`] whose `consensus_set` / `disagreement` are computed
     /// over the peers that answered, with the peers that failed to answer
     /// carried in [`PartitionView::unreachable`] and the peers that were not
@@ -346,6 +360,7 @@ mod tests {
         ConnectError, PoolConfig, PoolEvent, ReconnectPolicy,
     };
     use dreamvm_test_support::otp_harness::mock::{MockAdapter, mock_local_caller};
+    use erly_etf::Term;
     use std::sync::{Arc, Mutex};
 
     fn node(s: &str) -> NodeName {
@@ -370,20 +385,31 @@ mod tests {
     }
 
     /// With the ADR 0030 thread-per-peer pool, the Rpc lives on the worker thread.
-    /// A reconnect (Up->Down->Up) creates a fresh Rpc on the worker, so any
-    /// pending IDs from the dead connection are automatically dropped.
+    /// A reconnect (Up->Down->Up) creates a fresh Rpc on the worker, so stale
+    /// pending IDs and the dead connection's close state are dropped.
     ///
-    /// This test verifies the reconnect scenario using the new API: a peer
-    /// that cycles Down->Up between two fan_out calls should work correctly
-    /// on the second call with a fresh worker Rpc.
+    /// This test drives the full cycle: the first adapter closes on its very
+    /// first poll, the worker observes PeerDown and reconnects automatically
+    /// onto the healthy adapter, and the next fan_out issues a real RPC
+    /// through the worker. The healthy mock answers `erlang:node/0`, so the
+    /// post-reconnect probe can only succeed on a fresh working Rpc: one
+    /// that reused the closed connection fails at
+    /// `Session::drive_with_deadline`'s once-closed short-circuit as
+    /// `NodeDown`.
     #[test]
     fn reconnect_within_window_works_with_worker_rpc() {
         let peer = node("recycle_a@127.0.0.1");
+        let peer_atom = Atom::known("recycle_a@127.0.0.1");
 
         let queue: Arc<Mutex<std::collections::VecDeque<MockAdapter>>> = Arc::new(Mutex::new(
-            vec![MockAdapter::closing().0, MockAdapter::new(vec![]).0]
-                .into_iter()
-                .collect(),
+            vec![
+                MockAdapter::closing().0,
+                // Healthy second connection: one canned `erlang:node/0`
+                // reply for the post-reconnect probe.
+                MockAdapter::new(vec![Term::Atom(peer_atom.clone())]).0,
+            ]
+            .into_iter()
+            .collect(),
         ));
         let queue_c = queue.clone();
         let config = PoolConfig {
@@ -447,41 +473,26 @@ mod tests {
             }
         }
 
-        // fan_out #1: returns a result from the peer.
-        let r1 = {
-            let mut fleet = FleetSession::new(&mut pool);
-            fleet.fan_out::<_, u32>(|_s| Ok(1))
-        };
-        assert_eq!(r1.success_count(), 1, "first fan_out should reach the peer");
-
-        // The pool self-drives reconnects. After the closing adapter emits
-        // Closed, the worker reconnects automatically with the second adapter.
-        // Wait for the reconnect Down->Up cycle.
-        let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
-        let mut saw_down = false;
-        loop {
-            let events = pool.poll_events(Duration::from_millis(10));
-            for e in &events {
-                match e {
-                    PoolEvent::PeerDown { node, .. } if node == &peer => saw_down = true,
-                    PoolEvent::PeerUp { .. } if saw_down => {}
-                    _ => {}
-                }
-            }
-            if saw_down && pool.healthy_count() >= 1 {
-                break;
-            }
-            if std::time::Instant::now() >= deadline2 {
-                break;
-            }
-        }
-
-        // fan_out #2: the worker has a fresh Rpc.
-        let r2 = {
-            let mut fleet2 = FleetSession::new(&mut pool);
-            fleet2.fan_out::<_, u32>(|_s| Ok(2))
-        };
-        // We accept either 0 or 1 success; the key invariant is no panic.
-        let _ = r2;
+        // The worker reconnected onto the healthy adapter with a fresh Rpc.
+        // Probe the peer through a fan_out so the RPC runs on the worker
+        // thread: the healthy mock's reply completes the round trip, and a
+        // worker that reused the closed Rpc short-circuits the probe as
+        // `NodeDown`.
+        let mut fleet = FleetSession::new(&mut pool);
+        let result = fleet.fan_out(move |s| s.probe(Duration::from_secs(5)));
+        assert!(
+            result.failures.is_empty() && result.skipped.is_empty(),
+            "probe after the observed reconnect should run, got: {result:?}"
+        );
+        assert_eq!(
+            result.success_count(),
+            1,
+            "exactly one probed peer, got: {result:?}"
+        );
+        assert_eq!(
+            result.successes[0].1, peer_atom,
+            "probe should return the peer's node name, got: {:?}",
+            result.successes[0].1
+        );
     }
 }

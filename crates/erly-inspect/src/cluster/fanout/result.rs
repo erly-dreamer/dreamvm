@@ -8,24 +8,31 @@ use crate::cluster::fanout::error::FleetError;
 /// The peer set is partitioned into three disjoint buckets:
 ///
 /// - `successes`: peers that returned a value.
-/// - `failures`: peers that returned an error during the call (timeout,
-///   adapter error, cluster decode failure, `NodeDown`).
-/// - `skipped`: peers that were not in `Up` state at survey start; the
-///   closure was never invoked for them. Each is paired with the
+/// - `failures`: peers whose call did not produce a value: an error
+///   during the call (timeout, adapter error, cluster decode failure,
+///   `NodeDown`), a pool-level loss before a result could be attributed
+///   ([`FleetError::PeerGone`]), or a worker whose command channel was
+///   full at dispatch time (reported as [`FleetError::Timeout`] before
+///   the closure ran).
+/// - `skipped`: peers the survey did not dispatch to, each paired with the
 ///   [`SkipReason`] the pool reported (`Connecting` / `Reconnecting` /
-///   `Failed` / `Removed`), so a caller can tell a peer still dialing in
-///   from one that has exhausted its reconnect budget.
+///   `Failed` / `Removed`); the closure was never invoked for them. When
+///   the pool is configured with `fan_out_wait_connecting` enabled, a
+///   peer that is still `Connecting` is waited on and dispatched only if
+///   it reaches `Up` within the survey budget; one that stays
+///   `Connecting` is reported here.
 ///
 /// Distinct outcomes for distinct causes.
 #[derive(Debug)]
 pub struct FleetResult<T> {
-    /// Peers for which the operation returned a value, in the order they
-    /// were contacted.
+    /// Peers for which the operation returned a value, sorted by
+    /// [`NodeName`] (the pool collects results in lexicographic node
+    /// order, not contact order).
     pub successes: Vec<(NodeName, T)>,
     /// Peers for which the operation returned an error.
     pub failures: Vec<(NodeName, FleetError)>,
-    /// Peers that were not in `Up` state at survey start, each paired with
-    /// the [`SkipReason`] the pool reported.
+    /// Peers that were not dispatched to, each paired with the
+    /// [`SkipReason`] the pool reported.
     pub skipped: Vec<(NodeName, SkipReason)>,
 }
 

@@ -5,10 +5,13 @@ use erly_symbols::NodeName;
 
 use crate::cluster::fanout::error::FleetError;
 
-/// Point-in-time snapshot of cluster-membership agreement.
+/// Cluster-membership agreement assembled from per-peer observations.
 ///
 /// Built by [`FleetSession::partition_view`](crate::cluster::fanout::FleetSession::partition_view) from each peer's
-/// `erlang:nodes(connected)` view. `views_by_node` preserves the raw per-peer
+/// `erlang:nodes(connected)` view. Each peer's view is gathered when its
+/// own answer arrives, so the result reflects observations taken at
+/// slightly different moments rather than one shared instant.
+/// `views_by_node` preserves the raw per-peer
 /// `nodes(connected)` output verbatim (so callers see exactly what each peer
 /// reported); the derived `consensus_set` and `disagreement` treat every
 /// observer as a member of its own view, matching OTP semantics where
@@ -39,9 +42,12 @@ pub struct PartitionView {
     /// self-pairs ever appear. Sorted by `(missing_node, observer)` for
     /// stable output.
     pub disagreement: Vec<(NodeName, NodeName)>,
-    /// Peers that were in `Up` state at survey start but failed to answer
-    /// the `nodes(connected)` query (timeout, adapter error, mid-call
-    /// disconnect, ...). These contribute *nothing* to `consensus_set` or
+    /// Peers that were dispatched to but produced no view: the
+    /// `nodes(connected)` call failed (timeout, adapter error, mid-call
+    /// disconnect, ...), or the peer's worker command channel was full at
+    /// dispatch time so the query never left. With `fan_out_wait_connecting`
+    /// enabled this also covers a peer that reached `Up` during the wait
+    /// window and then failed. These contribute *nothing* to `consensus_set` or
     /// `disagreement`; a caller inspects this set to tell "node
     /// unreachable" from "node sees a different cluster." Empty when the
     /// view is built via [`PartitionView::compute`] from constructed input.
