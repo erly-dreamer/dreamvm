@@ -4148,8 +4148,9 @@ fn read_bounded_file(path: &Path, limit: u64, limit_name: &str) -> std::io::Resu
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "{} grew beyond the {limit_name} of {limit} bytes while being read",
-                path.display()
+                "{} read back {} bytes, past the {limit_name} of {limit} bytes",
+                path.display(),
+                bytes.len()
             ),
         ));
     }
@@ -6559,6 +6560,9 @@ mod tests {
         );
     }
 
+    /// Test-only copy of the generated fixture tree, which contains only
+    /// regular files and directories (no symlinks), so plain recursion and
+    /// `fs::copy` are sufficient.
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).expect("copy destination");
         for entry in std::fs::read_dir(from).expect("read copy source") {
@@ -6572,8 +6576,13 @@ mod tests {
         }
     }
 
+    /// The generated source must EMIT the native-crate registration and the
+    /// caller-supplied build-info stamps: this is a source-text witness, not a
+    /// link or digest-calculation boundary (the copied-project test below runs
+    /// `cargo check` on a generated tree, and the materializer tests cover the
+    /// digests it stamps).
     #[test]
-    fn generated_main_links_natives_and_stamps_build_info() {
+    fn generated_main_emits_native_use_items_and_build_info_stamps() {
         let m = sample_manifest_with_natives();
         let runtime_archives = MaterializedRuntimeArchives {
             otp_sha256: Some("otp-sha".into()),
@@ -6667,6 +6676,29 @@ mod tests {
         .expect("synthesize probe beam")
     }
 
+    /// Rewrite every fixture file's mtime (only metadata changes), so a pack
+    /// after this call sees different host timestamps over identical content.
+    fn bump_tree_mtime(root: &Path) {
+        let thirty_years = std::time::Duration::from_secs(30 * 365 * 24 * 3600);
+        let then = std::time::SystemTime::UNIX_EPOCH + thirty_years;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_modified(then)
+                        .unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn application_archive_is_deterministic_and_runtime_validated() {
         let dir = cargo_test_tempdir().unwrap();
@@ -6687,9 +6719,14 @@ mod tests {
         };
 
         let first = pack_application(&application.name, &application.version, &root).unwrap();
+        bump_tree_mtime(&root);
         let second = pack_application(&application.name, &application.version, &root).unwrap();
         assert_eq!(first, second, "host timestamps must not affect the archive");
         let first_sha = sha256_hex(&first);
+
+        // Runtime-side assertions: the archive must be ADMITTED by the loader
+        // validation (`EmbeddedApplication::from_zip_bytes`) and carry the
+        // manifest identity. Module load/invocation is not exercised here.
         let payload =
             dreamvm_core_code::EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first)
                 .unwrap();
@@ -6704,13 +6741,16 @@ mod tests {
             "payload changes must alter reported build provenance"
         );
 
+        // Provenance end-to-end: materialize the bundle through the
+        // production materializer, then emit its REAL per-application digest
+        // and aggregate bundle digest through `generate_main_rs`.
         let manifest = BuildManifest {
             runtime: RuntimeSection {
                 profile: ManifestRuntimeProfile::Minimal,
                 snapshot: false,
                 snapshot_explicit: true,
             },
-            applications: vec![application],
+            applications: vec![application.clone()],
             beam_projects: Vec::new(),
             native: NativeSection::default(),
             rust: ResolvedRustBuild::default(),
@@ -6718,22 +6758,27 @@ mod tests {
             project: ProjectSection::default(),
             toolchain: ToolchainSection::default(),
         };
-        let provenance = [dreamvm_resources::ApplicationBuildInfo {
-            name: "probe".into(),
-            version: "1.0.0".into(),
-            sha256: changed_sha.clone(),
-        }];
+        let generated = dir.path().join("generated");
+        let bundle = materialize_for_test(&manifest, dir.path(), &generated).unwrap();
+        assert_eq!(
+            bundle.applications[0].sha256, changed_sha,
+            "the materializer must stamp the same digest the packer produced"
+        );
         let main = generate_main_rs(
             &manifest,
             "x86_64-unknown-linux-gnu",
             "manifest",
             "lock",
             &MaterializedRuntimeArchives::default(),
-            &provenance,
-            Some("bundle-sha"),
+            &bundle.applications,
+            bundle.bundle_sha256.as_deref(),
         );
-        assert!(main.contains(&format!("sha256: {changed_sha:?}.to_string()")));
-        assert!(main.contains("application_bundle_sha256: Some(\"bundle-sha\".to_string())"));
+        let app_sha = bundle.applications[0].sha256.as_str();
+        assert!(main.contains(&format!("sha256: {app_sha:?}.to_string()")));
+        let bundle_sha = bundle.bundle_sha256.as_deref().unwrap();
+        assert!(main.contains(&format!(
+            "application_bundle_sha256: Some({bundle_sha:?}.to_string())"
+        )));
     }
 
     #[test]
@@ -6770,6 +6815,7 @@ mod tests {
         materialize_for_test(&manifest("1.0.0"), dir.path(), &generated).unwrap();
         let first = generated.join(".dreamvm/applications/probe-1.0.0.zip");
         let original_archive = std::fs::read(&first).unwrap();
+        let original_mtime = std::fs::metadata(&first).unwrap().modified().unwrap();
         let mut permissions = std::fs::metadata(&first).unwrap().permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(&first, permissions).unwrap();
@@ -6777,6 +6823,11 @@ mod tests {
         assert!(
             std::fs::metadata(&first).unwrap().permissions().readonly(),
             "byte-identical application archives must retain their metadata"
+        );
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().modified().unwrap(),
+            original_mtime,
+            "byte-identical application archives must not be rewritten"
         );
 
         std::fs::write(root.join("ebin/probe.beam"), probe_beam(true)).unwrap();
@@ -6888,16 +6939,25 @@ mod tests {
             b"{application, app_a, [{vsn, \"1\"}, {applications, [kernel, stdlib]}]}.",
         )
         .unwrap();
-        let manifest = BuildManifest::parse(&format!(
-            "[project]\nruntime = \"otp\"\n[[project.applications]]\nname = \"app_a\"\nversion = \"1\"\npath = {:?}\n[[project.applications]]\nname = \"app_b\"\nversion = \"2\"\npath = {:?}\n",
-            root.display().to_string(),
-            root.display().to_string()
-        ))
-        .unwrap();
-        let generated = dir.path().join("generated");
-        let error = materialize_for_test(&manifest, dir.path(), &generated).unwrap_err();
-        assert!(error.to_string().contains("archive roots"));
-        assert!(error.to_string().contains("overlap"));
+        let overlapping = |app_b_path: String, out: &str| {
+            let manifest = BuildManifest::parse(&format!(
+                "[project]\nruntime = \"otp\"\n[[project.applications]]\nname = \"app_a\"\nversion = \"1\"\npath = {:?}\n[[project.applications]]\nname = \"app_b\"\nversion = \"2\"\npath = {:?}\n",
+                root.display().to_string(),
+                app_b_path
+            ))
+            .unwrap();
+            let generated = dir.path().join(out);
+            let error = materialize_for_test(&manifest, dir.path(), &generated).unwrap_err();
+            assert!(error.to_string().contains("archive roots"));
+            assert!(error.to_string().contains("overlap"));
+        };
+
+        // Equal roots.
+        overlapping(root.display().to_string(), "generated-equal");
+        // Distinct ancestor/descendant roots are the same refusal.
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        overlapping(nested.display().to_string(), "generated-nested");
     }
 
     #[cfg(unix)]
@@ -6939,7 +6999,7 @@ mod tests {
     }
 
     #[test]
-    fn application_packer_rejects_an_oversized_file_before_reading_it() {
+    fn application_packer_rejects_an_oversized_file_with_its_metadata_size() {
         let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         let oversized = std::fs::File::create(dir.path().join("ebin/huge.beam")).unwrap();
@@ -6957,10 +7017,14 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("huge.beam"));
         assert!(message.contains("limit"));
+        assert!(message.contains(&format!(
+            "is {} bytes",
+            dreamvm_core_code::MAX_APPLICATION_FILE_BYTES + 1
+        )));
     }
 
     #[test]
-    fn application_resource_rejects_an_oversized_file_before_reading_it() {
+    fn application_resource_rejects_an_oversized_file_with_its_metadata_size() {
         let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
         let resource = std::fs::File::create(dir.path().join("ebin/probe.app")).unwrap();
@@ -6983,6 +7047,11 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("probe.app"));
         assert!(message.contains(".app resource limit"));
+        assert!(message.contains(&format!(
+            "is {} bytes; .app resource limit is {} bytes",
+            dreamvm_core_code::MAX_APP_RESOURCE_BYTES as u64 + 1,
+            dreamvm_core_code::MAX_APP_RESOURCE_BYTES as u64
+        )));
     }
 
     #[cfg(unix)]
@@ -6990,7 +7059,7 @@ mod tests {
     fn bounded_file_read_rejects_content_larger_than_reported_metadata() {
         let error = read_bounded_file(Path::new("/dev/zero"), 32, "test limit").unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("grew beyond"), "{message}");
+        assert!(message.contains("read back 33 bytes"), "{message}");
         assert!(message.contains("test limit"), "{message}");
     }
 
@@ -6998,16 +7067,18 @@ mod tests {
     fn application_resource_must_match_manifest_identity() {
         let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
-        std::fs::write(
-            dir.path().join("ebin/probe.app"),
-            b"{application, probe, [{vsn, \"2.0.0\"}]}.",
-        )
-        .unwrap();
         let application = ApplicationSection {
             name: "probe".to_string(),
             version: "1.0.0".to_string(),
             path: dir.path().to_path_buf(),
         };
+
+        // Version mismatch: same name, different vsn.
+        std::fs::write(
+            dir.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"2.0.0\"}]}.",
+        )
+        .unwrap();
         let error = validate_application_resource(
             &application,
             ManifestRuntimeProfile::Elixir,
@@ -7016,22 +7087,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("does not match .app version"));
+
+        // Name mismatch: the .app file declares a different application.
+        std::fs::write(
+            dir.path().join("ebin/probe.app"),
+            b"{application, other, [{vsn, \"1.0.0\"}]}.",
+        )
+        .unwrap();
+        let error = validate_application_resource(
+            &application,
+            ManifestRuntimeProfile::Elixir,
+            dir.path(),
+            &std::collections::BTreeSet::from(["probe"]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("does not match .app name"));
     }
 
     #[test]
     fn otp_profile_rejects_an_elixir_application_dependency() {
         let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
-        std::fs::write(
-            dir.path().join("ebin/probe.app"),
-            b"{application, probe, [{vsn, \"1.0.0\"}, {applications, [kernel, stdlib, elixir]}]}.",
-        )
-        .unwrap();
         let application = ApplicationSection {
             name: "probe".to_string(),
             version: "1.0.0".to_string(),
             path: dir.path().to_path_buf(),
         };
+
+        // Declared under `applications`.
+        std::fs::write(
+            dir.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {applications, [kernel, stdlib, elixir]}]}.",
+        )
+        .unwrap();
+        let error = validate_application_resource(
+            &application,
+            ManifestRuntimeProfile::Otp,
+            dir.path(),
+            &std::collections::BTreeSet::from(["probe"]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("use runtime = \"elixir\""));
+
+        // Declared under `included_applications` is refused the same way.
+        std::fs::write(
+            dir.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {included_applications, [elixir]}]}.",
+        )
+        .unwrap();
         let error = validate_application_resource(
             &application,
             ManifestRuntimeProfile::Otp,
@@ -7046,33 +7149,43 @@ mod tests {
     fn minimal_profile_requires_declared_application_dependencies() {
         let dir = cargo_test_tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("ebin")).unwrap();
-        std::fs::write(
-            dir.path().join("ebin/probe.app"),
-            b"{application, probe, [{vsn, \"1.0.0\"}, {applications, [missing_app]}]}.",
-        )
-        .unwrap();
         let application = ApplicationSection {
             name: "probe".to_string(),
             version: "1.0.0".to_string(),
             path: dir.path().to_path_buf(),
         };
-        let error = validate_application_resource(
-            &application,
-            ManifestRuntimeProfile::Minimal,
-            dir.path(),
-            &std::collections::BTreeSet::from(["probe"]),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("missing_app"));
-        assert!(
-            error
-                .to_string()
-                .contains("only declared [[project.applications]]")
-        );
+        for field in ["applications", "included_applications"] {
+            for profile in [
+                ManifestRuntimeProfile::None,
+                ManifestRuntimeProfile::Minimal,
+            ] {
+                std::fs::write(
+                    dir.path().join("ebin/probe.app"),
+                    format!(
+                        "{{application, probe, [{{vsn, \"1.0.0\"}}, {{{field}, [missing_app]}}]}}."
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let error = validate_application_resource(
+                    &application,
+                    profile,
+                    dir.path(),
+                    &std::collections::BTreeSet::from(["probe"]),
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("missing_app"));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("only declared [[project.applications]]")
+                );
+            }
+        }
     }
 
     #[test]
-    fn generated_main_compiles_as_a_token_stream() {
+    fn generated_sources_parse_as_rust_and_toml() {
         let m = sample_manifest_with_natives();
         let main = generate_main_rs(
             &m,
@@ -7099,14 +7212,36 @@ mod tests {
         let built = dir.path().join("target/release/dreamvm");
         std::fs::create_dir_all(built.parent().unwrap()).expect("target dir");
         std::fs::write(&built, b"assembled-dreamvm").expect("built binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&built).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&built, permissions).unwrap();
+        }
         let output = dir.path().join("dist/bin/dreamvm");
+        // A previous publication is replaced wholesale: the new bytes and the
+        // built binary's permission bits, not the old file's.
+        std::fs::create_dir_all(output.parent().unwrap()).expect("output parent dir");
+        std::fs::write(&output, b"previous-publication").expect("seed previous output");
 
         publish_artifact(&built, &output).expect("publish artifact");
 
         assert_eq!(
-            std::fs::read(output).expect("published binary"),
+            std::fs::read(&output).expect("published binary"),
             b"assembled-dreamvm"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&output).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o755,
+                "published binary must carry the built binary's exact permission \
+                 bits, executable by the owner: {mode:o}"
+            );
+        }
     }
 
     /// The generated crate must resolve its `dreamvm-runner` dependency from a
@@ -7379,13 +7514,27 @@ mod tests {
             Some(b"elixir-bytes"),
         )
         .unwrap();
-        assert!(
-            archives
-                .cargo_env
-                .contains(&scratch.path().join("runtimes").display().to_string()),
-            "every temp workspace points at the shared archives so embedded-bundles stays warm: {}",
-            archives.cargo_env
-        );
+        let otp_sha = sha256_hex(b"otp-bytes");
+        let elixir_sha = sha256_hex(b"elixir-bytes");
+        for (var, prefix, sha) in [
+            ("DREAMVM_EMBED_OTP_ARCHIVE", "otp", &otp_sha),
+            ("DREAMVM_EMBED_ELIXIR_ARCHIVE", "elixir", &elixir_sha),
+        ] {
+            let path = scratch
+                .path()
+                .join("runtimes")
+                .join(format!("{prefix}-{sha}.zip"));
+            let expected = format!(
+                "{var} = {{ value = {}, force = true }}",
+                toml_string(&path.display().to_string())
+            );
+            assert!(
+                archives.cargo_env.contains(&expected),
+                "the generated Cargo [env] must point {var} at the shared \
+                 content-addressed archive: {}\nexpected: {expected}",
+                archives.cargo_env
+            );
+        }
 
         let manifest = BuildManifest::parse("[project]\nruntime = \"elixir\"\n").unwrap();
         let root = Path::new("../sources").join(&first_hash).join("dreamvm");
