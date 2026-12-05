@@ -217,9 +217,17 @@ impl AtomCache {
     ///   full on the wire and must NOT call [`teach_outbound`](Self::teach_outbound); the existing
     ///   entry is kept.
     ///
-    /// This mirrors OTP's `insert_acache_map` (external.c:283-295): OTP only
-    /// inserts when `cache[ix].iix < 0` (slot empty); a collision does not
-    /// evict -- the colliding atom is encoded in full.
+    /// The keep-existing policy is local: OTP's header encoder instead
+    /// overwrites the connection's outbound slot on a collision and emits
+    /// the colliding atom as a new entry for that index
+    /// (`erts_encode_ext_dist_header_finalize`, `external.c:483`; the
+    /// collision branch at `external.c:581-607`). The two encodings decode
+    /// to the same term, and both keep the two peers' caches consistent:
+    /// OTP re-teaches the colliding atom at the index, this cache sends it
+    /// as a literal atom and keeps the old entry. What this policy does
+    /// mirror is OTP's per-message teaching set, `insert_acache_map`
+    /// (`external.c:284-295`): an atom is only recorded when the message's
+    /// map slot is still empty, and a collision never evicts there.
     pub fn lookup_outbound(&mut self, atom: &Atom) -> OutboundLookup {
         let cix = prime_2039_hash(atom.as_bytes()) as u16;
         match &self.out_arr[cix as usize] {
