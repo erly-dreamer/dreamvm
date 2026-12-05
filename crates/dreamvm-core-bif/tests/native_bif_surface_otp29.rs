@@ -64,13 +64,22 @@ fn run_erl(eval: &str) -> String {
         .stdin(Stdio::null())
         .output()
         .expect("failed to invoke erl");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "erl failed: stdout={} stderr={}",
+        "erl exited with {:?}: stdout={} stderr={stderr}",
+        out.status,
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    String::from_utf8(out.stdout)
+        .unwrap_or_else(|err| {
+            panic!(
+                "erl stdout was not UTF-8: {err}\nstdout bytes: {:?}\nstderr: {stderr}",
+                err.as_bytes(),
+            )
+        })
+        .trim()
+        .to_string()
 }
 
 fn alloc_bitstring(heap: &mut HeapMut<'_>, bytes: &[u8], total_bits: usize) -> RawWord {

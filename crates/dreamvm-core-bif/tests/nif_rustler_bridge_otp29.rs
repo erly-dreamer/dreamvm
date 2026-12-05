@@ -98,7 +98,7 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         .unwrap();
     assert_eq!(ret_ovf, Err(BifErr::BadArg));
 
-    // All `NifError` variants + `badarg_marked` + `catch_unwind` panic isolation!
+    // All `NifError` variants + `badarg_marked` + callback-body panic isolation!
     fn nif_atom_ret<'a>(_env: Env<'a>, _args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
         Err(NifError::Atom("not_found"))
     }
@@ -110,6 +110,9 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
     }
     fn nif_raise_term<'a>(_env: Env<'a>, _args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
         Err(NifError::RaiseTerm(Box::new((123i64, "boom"))))
+    }
+    fn nif_badarg_ret<'a>(_env: Env<'a>, _args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
+        Err(NifError::BadArg)
     }
     fn nif_badarg_sticky<'a>(env: Env<'a>, _args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
         let t = env.make_badarg_term();
@@ -128,6 +131,15 @@ fn size_abi_immediate_mask_and_invoke_rustler_nif_errors() {
         })
         .unwrap();
     assert_eq!(r_atom.unwrap().as_atom(), Some(atoms.intern("not_found")));
+
+    let (r_badarg, _) = owner
+        .with_bif_ctx(|ctx| {
+            invoke_rustler_nif(ctx, &atoms, ResourceTableRef::None, &[], nif_badarg_ret)
+                .into_result()
+                .map(|v| v.raw())
+        })
+        .unwrap();
+    assert_eq!(r_badarg, Err(BifErr::BadArg));
 
     let (r_term, _) = owner
         .with_bif_ctx(|ctx| {
@@ -235,7 +247,16 @@ fn in_env_cross_arena_panics() {
             });
         });
     }));
-    assert!(res.is_err());
+    let err = res.expect_err("cross-arena in_env must panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&'static str>().copied())
+        .expect("panic payload should be a string message");
+    assert!(
+        msg.contains("in_env requires the term's own Env"),
+        "unexpected panic payload: {msg}"
+    );
 }
 
 fn exercise_full_codec_and_collections<'a>(env: Env<'a>, _atoms: &AtomTable) {
@@ -323,7 +344,7 @@ fn exercise_full_codec_and_collections<'a>(env: Env<'a>, _atoms: &AtomTable) {
         Err(NifAtom::badarg())
     );
 
-    // Floats: finite vs NaN/Inf, -0.0 vs +0.0
+    // Floats: finite vs NaN, -0.0 vs +0.0
     assert_eq!(3.25f64.encode(env).decode::<f64>().unwrap(), 3.25);
     assert_eq!(42i64.encode(env).decode::<f64>().unwrap(), 42.0);
     let pos0 = 0.0f64.encode(env);
@@ -388,7 +409,7 @@ fn exercise_full_codec_and_collections<'a>(env: Env<'a>, _atoms: &AtomTable) {
         hamt_atoms
     );
     let iter_count = MapIterator::new(hamt_term).unwrap().count();
-    assert_eq!(iter_count, 48);
+    assert_eq!(iter_count, hamt_atoms.len());
 
     let mut hamt_strs = HashMap::new();
     for i in 0..40 {
@@ -406,7 +427,7 @@ fn exercise_full_codec_and_collections<'a>(env: Env<'a>, _atoms: &AtomTable) {
     );
     assert_eq!(hs_term.decode::<HashMap<String, i64>>().unwrap(), hamt_strs);
 
-    // 6. 5,000-deep list iterative encode/decode/reverse (0 stack overflow!)
+    // 6. 5,000-deep list iterative encode/decode (0 stack overflow!)
     let deep_vec: Vec<i64> = (0..5_000).collect();
     let deep_term = deep_vec.encode(env);
     assert_eq!(deep_term.list_length().unwrap(), 5_000);
@@ -430,7 +451,9 @@ fn dual_arena_parity_with_tiny_16_word_young_tag_overflow_and_zero_origin_leak()
         let (root_raw, ov) = owner
             .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
                 exercise_full_codec_and_collections(env, &atoms);
-                // Reset `badarg_marked` check by building a fresh nested term that definitely spills!
+                // Build a fresh nested term that definitely spills through
+                // `TAG_OVERFLOW`, then reverse it; the retained root is decoded
+                // below after minor GC.
                 let deep: Vec<i64> = (0..5_000).collect();
                 let list_t = deep.encode(env);
                 assert_eq!(list_t.raw().tag(), TAG_OVERFLOW);
@@ -641,6 +664,30 @@ fn zero_copy_owned_binary_subbinary_heap_bin_pin_and_bitstring_limits() {
     drop(owner);
     assert_eq!(Processes::live_bytes(), base_proc);
     assert_eq!(Binary::live_bytes(), base_bin);
+}
+
+#[test]
+fn unaligned_byte_multiple_window_reconstructs_shifted_bytes() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let atoms = AtomTable::with_bootstrap();
+    let mut owner = RegionOwner::with_capacity(64, 32);
+    owner
+        .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+            // A 520-bit (65-byte) window at bit offset 3 spans every root byte
+            // of a 66-byte binary, ending inside the last one, and lands above
+            // the 64-byte on-heap limit.
+            let root_bytes: Vec<u8> = (0..66u32).map(|i| (i * 37 + 11) as u8).collect();
+            let root = OwnedNifBinary::from_slice(&root_bytes)
+                .unwrap()
+                .release(env);
+            let window = env.alloc_sub_bitstring(root, 3, 520).unwrap();
+            let bin = NifBinary::from_term(window).unwrap();
+            let expected: Vec<u8> = (0..65usize)
+                .map(|i| (root_bytes[i] << 3) | (root_bytes[i + 1] >> 5))
+                .collect();
+            assert_eq!(bin.as_slice(), expected.as_slice());
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1422,6 +1469,12 @@ fn nif_atom_rejects_cross_table_to_term_while_allowing_bootstrap_atoms() {
         let bad = dyn_a.to_term(env_b);
         assert!(env_b.is_badarg_marked());
         assert!(bad.atom_to_string().is_err());
+
+        // `brand_raw` validates nothing, so the same raw identity word does
+        // alias the atom at that numeric slot: immediates are only valid when
+        // their dynamic ids are valid in this VM.
+        let aliased = env_b.brand_raw(RawWord::atom(dyn_a.as_u32()));
+        assert_eq!(aliased.atom_to_string().unwrap(), "decoy_in_b");
     });
 }
 

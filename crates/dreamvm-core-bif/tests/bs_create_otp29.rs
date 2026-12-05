@@ -35,14 +35,22 @@ fn run_erl(expr: &str) -> String {
         .stdin(std::process::Stdio::null())
         .output()
         .expect("failed to invoke erl");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "erl exited with {:?}\nstdout: {}\nstderr: {}",
+        "erl exited with {:?}\nstdout: {}\nstderr: {stderr}",
         out.status,
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
     );
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+    String::from_utf8(out.stdout)
+        .unwrap_or_else(|err| {
+            panic!(
+                "erl stdout was not UTF-8: {err}\nstdout bytes: {:?}\nstderr: {stderr}",
+                err.as_bytes(),
+            )
+        })
+        .trim()
+        .to_string()
 }
 
 fn parse_csv_u8(s: &str) -> Vec<u8> {
@@ -88,7 +96,9 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    // Ask pinned OTP 29 `erl` for ground truth bytes across all segment kinds!
+    // Ask pinned OTP 29 `erl` for ground truth bytes for the five construction
+    // rows compared below (mixed aligned/unaligned segments, >64-bit BE/LE
+    // integers, f16/f32/f64 floats, and utf8/utf16/utf32 segments).
     let erl_script = r#"
       FmtBits = fun(Bs) ->
         Bytes = [B || <<B:8>> <= Bs],
@@ -118,9 +128,18 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
 
     let parse_fmt = |line: &str| -> (usize, Vec<u8>, u8) {
         let parts: Vec<&str> = line.split('|').collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "oracle row must be `bits|bytes|tail`: {line:?}"
+        );
         let bit_sz: usize = parts[0].parse().unwrap();
-        let bytes_str = parts[1].trim_start_matches('[').trim_end_matches(']');
-        let bytes = parse_csv_u8(bytes_str);
+        let bytes_str = parts[1];
+        assert!(
+            bytes_str.starts_with('[') && bytes_str.ends_with(']'),
+            "oracle byte list must be bracketed: {line:?}"
+        );
+        let bytes = parse_csv_u8(&bytes_str[1..bytes_str.len() - 1]);
         let tail_val: u8 = parts[2].parse().unwrap();
         (bit_sz, bytes, tail_val)
     };
@@ -264,7 +283,8 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
     assert_eq!(&got2_bytes[..e2_bits / 8], e2_bytes.as_slice());
     assert_eq!(got2_bytes[e2_bits / 8] >> (8 - (e2_bits % 8)), e2_tail);
 
-    // 3. Float f16/f32/f64 edge cases (subnormals, tie-even, overflow, Small->f64, LE/native)
+    // 3. Float f16/f32/f64 edge cases (subnormals, tie-even, overflow,
+    //    Small value -> float, BE/LE; native endian is an integer case below)
     let (res3, _) = owner
         .with_heap_mut(|heap| {
             let f65504 = heap.alloc_float(65504.0);
@@ -421,7 +441,7 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
         })
         .unwrap();
 
-    // 5. Native endianness & > 64 B RefcBin materialization
+    // 5. Native-endian integer & > 64 B RefcBin materialization
     let (res_big, _) = owner
         .with_heap_mut(|heap| {
             let segs = [
@@ -451,8 +471,10 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
         })
         .unwrap();
 
-    // 6. EEP-54 failing 1-based segment indices across all failure modes!
-    owner
+    // 6. EEP-54 failing 1-based segment indices, compared as structured errors:
+    //    BadArg with `Size`, `Invalid` (bad float width), `Type` (UTF surrogate)
+    //    and `Unit` (bitstring divisibility) fail infos, plus `SystemLimit`.
+    let ((nan_res, inf_res), ov6) = owner
         .with_heap_mut(|heap| {
             let nan_w = heap.alloc_float(f64::NAN);
             let inf_w = heap.alloc_float(f64::INFINITY);
@@ -492,49 +514,47 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                 })
             );
 
-            // A float segment writes whatever float it is given, as `erts_bs_put_float` does
-            assert!(
-                bs_create_bin_raw(
-                    heap,
-                    &[
-                        BsCreateSeg::String {
-                            seg: 1,
-                            bytes: b"ok"
-                        },
-                        BsCreateSeg::Float {
-                            seg: 2,
-                            flags: 0,
-                            unit: 1,
-                            size: RawWord::small(64),
-                            value: nan_w
-                        },
-                    ],
-                    &mut 0
-                )
-                .is_ok()
-            );
+            // A float segment writes whatever float it is given, as `erts_bs_put_float`
+            // does; the emitted NaN payload is asserted after the closure below.
+            let nan_res = bs_create_bin_raw(
+                heap,
+                &[
+                    BsCreateSeg::String {
+                        seg: 1,
+                        bytes: b"ok",
+                    },
+                    BsCreateSeg::Float {
+                        seg: 2,
+                        flags: 0,
+                        unit: 1,
+                        size: RawWord::small(64),
+                        value: nan_w,
+                    },
+                ],
+                &mut 0,
+            )
+            .expect("NaN float segment encodes");
 
-            // An infinite float writes too; a 24-bit float is `invalid`, reporting the width
-            assert!(
-                bs_create_bin_raw(
-                    heap,
-                    &[
-                        BsCreateSeg::String {
-                            seg: 1,
-                            bytes: b"ok"
-                        },
-                        BsCreateSeg::Float {
-                            seg: 2,
-                            flags: 0,
-                            unit: 1,
-                            size: RawWord::small(16),
-                            value: inf_w
-                        },
-                    ],
-                    &mut 0
-                )
-                .is_ok()
-            );
+            // An infinite f16 writes too (payload asserted below); a 24-bit float
+            // is `invalid`, reporting the width
+            let inf_res = bs_create_bin_raw(
+                heap,
+                &[
+                    BsCreateSeg::String {
+                        seg: 1,
+                        bytes: b"ok",
+                    },
+                    BsCreateSeg::Float {
+                        seg: 2,
+                        flags: 0,
+                        unit: 1,
+                        size: RawWord::small(16),
+                        value: inf_w,
+                    },
+                ],
+                &mut 0,
+            )
+            .expect("infinite f16 segment encodes");
             assert_eq!(
                 bs_create_bin_raw(
                     heap,
@@ -652,9 +672,34 @@ fn bs_create_aligned_unaligned_f16_utf_and_eep54_match_otp29() {
                     value: BsFailValue::Size,
                 })
             );
+            (nan_res, inf_res)
+        })
+        .unwrap();
+    assert!(ov6.is_none());
+
+    // Nonfinite payloads are preserved bit-exactly, as `erts_bs_put_float` writes
+    // the stored double's IEEE-754 representation: f64 quiet NaN and f16 +inf.
+    owner
+        .with_turn_read(nan_res, |read, bw| {
+            let s = read_binary(read, bw).unwrap();
+            assert_eq!(s.as_slice().len(), 10);
+            assert_eq!(&s.as_slice()[..2], b"ok");
+            assert_eq!(
+                &s.as_slice()[2..],
+                &f64::NAN.to_bits().to_be_bytes(),
+                "f64 NaN payload must be preserved"
+            );
+        })
+        .unwrap();
+    owner
+        .with_turn_read(inf_res, |read, bw| {
+            let s = read_binary(read, bw).unwrap();
+            assert_eq!(s.as_slice(), b"ok\x7C\x00");
         })
         .unwrap();
 
+    // Cleanup guard: this fixture asserts whole-owner lifetime cleanup after
+    // `drop`, not per-call heap rollback inside `bs_create_bin_raw`.
     drop(owner);
     assert_eq!(Binary::live_bytes(), 0);
 }
@@ -725,8 +770,12 @@ fn bs_create_private_append_500_iteration_loop_and_zero_leak() {
             }
         }
 
-        // Exponential growth in-place: 500 iterations only reallocate a handful of times (<< 20)!
-        assert!(ptr_changes <= 10, "too many reallocations: {ptr_changes}");
+        // Exponential growth keeps the writable buffer in place; this counts
+        // observed pointer changes, not allocation events.
+        assert!(
+            ptr_changes <= 10,
+            "buffer base pointer moved too often: {ptr_changes}"
+        );
         assert_eq!(owner.offheap_bin_count(), 1);
 
         // Appending to an older snapshot forks without mutating `acc`!
