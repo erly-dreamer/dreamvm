@@ -360,8 +360,17 @@ fn lower_local_call(
     // name/arity, resolve to the registered local body before falling
     // through to the builtin. The common case (no redefinition) finds no
     // registered local ref and falls through to `lower_builtin` unchanged.
+    // `TypeRef` stores arity as `u8`, and `erly_syntax::spec::from_forms`
+    // refuses wider declarations when building a `SpecDb`. OTP itself does
+    // not bound type arity and can compile wider declarations, so a call
+    // naming more arguments than that identity can hold is reachable from
+    // real modules; it has no representable reference and widens to
+    // `any()` like any other unresolvable shape.
+    let arity = match u8::try_from(args.len()) {
+        Ok(arity) => arity,
+        Err(_) => return ctx.any(),
+    };
     if let Some(local) = local {
-        let arity = clamp_arity(args.len());
         if let Some(kind) = local.declaration(name, arity) {
             let lowered_args = args
                 .iter()
@@ -618,9 +627,15 @@ fn lower_remote_type(
     scope: &TypeParamScope,
     local: Option<&LocalScope>,
 ) -> Type {
+    // Same checked conversion as `lower_local_call`: a call wider than
+    // the `u8` `TypeRef` arity has no representable reference and widens
+    // to `any()` before any argument is lowered.
+    let arity = match u8::try_from(args.len()) {
+        Ok(arity) => arity,
+        Err(_) => return ctx.any(),
+    };
     let lowered_args: Vec<Type> = args.iter().map(|a| lower(ctx, a, scope, local)).collect();
     let module_ref = ModuleRef::from_atom(module);
-    let arity = clamp_arity(args.len());
     // A qualified call naming the enclosing module denotes the same
     // declaration as the unqualified spelling, so it keeps the local
     // declaration's kind: an in-module `-opaque` lowers to an opaque
@@ -666,12 +681,6 @@ fn bigint_to_i128(b: &BigInt) -> Option<i128> {
         Sign::Negative if mag == 1u128 << 127 => Some(i128::MIN),
         Sign::Negative => i128::try_from(mag).ok().map(|v| -v),
     }
-}
-
-/// Clamp a `usize` arity to the `u8` arity space `TypeRef` uses. OTP caps
-/// type arity at 255; anything larger is malformed and saturates.
-fn clamp_arity(arity: usize) -> u8 {
-    u8::try_from(arity).unwrap_or(u8::MAX)
 }
 
 /// A `TypeRef` in the `erlang` prelude module.
@@ -1540,11 +1549,35 @@ mod tests {
     }
 
     #[test]
-    fn type_ref_arity_clamps_to_otp_u8_space() {
-        assert_eq!(clamp_arity(0), 0);
-        assert_eq!(clamp_arity(u8::MAX as usize), u8::MAX);
-        assert_eq!(clamp_arity(u8::MAX as usize + 1), u8::MAX);
-        assert_eq!(clamp_arity(usize::MAX), u8::MAX);
+    fn over_wide_type_calls_widen_to_any_before_resolution() {
+        // OTP 29.1.2 compiles a /256 type declaration and a 256-argument
+        // reference, but `TypeRef` stores arity as `u8` (`erly_syntax`
+        // refuses wider declarations when building a `SpecDb`). A call
+        // naming 256 arguments therefore has no representable reference:
+        // both the local and the remote path widen to `any()` instead of
+        // minting a /255 reference that carries 256 arguments.
+        use crate::spec_lower::lower_type_expr_in_module;
+
+        let ctx = TypeCtx::new();
+        let m = ModuleRef::Erlang(Atom::known("m"));
+        let args = || (0..256).map(|_| builtin("any")).collect::<Vec<_>>();
+
+        let local = lower_type_expr_in_module(&ctx, &call(None, "big", args()), &empty_scope(), &m);
+        assert!(
+            same(&ctx, local, ctx.any()),
+            "256-argument local call widens to any()"
+        );
+
+        let remote = lower_type_expr_in_module(
+            &ctx,
+            &call(Some("other"), "big", args()),
+            &empty_scope(),
+            &m,
+        );
+        assert!(
+            same(&ctx, remote, ctx.any()),
+            "256-argument remote call widens to any()"
+        );
     }
 
     // ---- Records ----------------------------------------------------

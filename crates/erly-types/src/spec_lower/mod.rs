@@ -74,6 +74,16 @@
 //! `-spec id(X) -> X.` keep their linkage the same way: the args /
 //! return walk binds any free variable as a fresh `Param`.
 //!
+//! ## Map association precedence
+//!
+//! Lowering merges a spec's broad (`=>`) map associations into one open
+//! rest slot by unioning their key types and value types independently,
+//! so the leftmost-association precedence OTP gives when several broad
+//! entries compete for that slot is lost: two broad associations that
+//! differ only in order lower to the same lattice type. Ordered
+//! associations (`:=` versus `=>`) are preserved; only the relative
+//! order among broad `=>` entries is not.
+//!
 //! ## Related crates
 //!
 //! - `erly-syntax` - the parsed type-expression grammar
