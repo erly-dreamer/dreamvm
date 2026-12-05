@@ -2722,7 +2722,10 @@ check() ->
 "#;
     let ebin = compile_erl_batch(
         tmp.path(),
-        &[("bad_grain_options", bad_erl), ("bad_grain_options_probe", probe_erl)],
+        &[
+            ("bad_grain_options", bad_erl),
+            ("bad_grain_options_probe", probe_erl),
+        ],
     );
     let mut vm = new_core_vm_with_ebin(&ebin, None);
     assert_eval_ok(&mut vm, "bad_grain_options_probe", "check");

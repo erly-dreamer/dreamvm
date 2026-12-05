@@ -1092,8 +1092,10 @@ mod tests {
         }
         // The populated-metadata row survives with its pairs.
         assert!(
-            dump.recent_log.iter().any(|entry| entry.message == "first marker"
-                && entry.meta == vec![("mfa".to_owned(), "acceptance:loop/1".to_owned())]),
+            dump.recent_log
+                .iter()
+                .any(|entry| entry.message == "first marker"
+                    && entry.meta == vec![("mfa".to_owned(), "acceptance:loop/1".to_owned())]),
             "{:?}",
             dump.recent_log
         );
