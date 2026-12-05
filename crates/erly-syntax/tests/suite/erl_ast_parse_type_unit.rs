@@ -2,11 +2,11 @@
 //
 // Each test constructs a hand-assembled `Term` matching an absform wire shape
 // and asserts the expected `TypeExpr` (or `ParseError`).  No I/O; no compiled
-// BEAM bytes.  Real-fixture and oracle tests land in a later slice.
+// BEAM bytes.  Real-fixture and oracle suites live in tests/realotp/.
 //
 // `parse_type_expr`, `parse_function_type`, and `parse_type_constraint` are
-// exposed as `pub #[doc(hidden)]` from lib.rs so integration tests can reach
-// them.
+// re-exported as `pub #[doc(hidden)]` items under `erly_syntax::erl_ast`
+// so integration tests can reach them.
 
 use erly_etf::Term;
 use erly_symbols::Atom;

@@ -2,11 +2,11 @@
 //
 // Each test constructs a hand-assembled `Term` matching an absform wire shape
 // and asserts the expected `Expr` (or `ParseError`).  No I/O; no compiled
-// BEAM bytes.  Real-fixture and oracle tests land in a later slice.
+// BEAM bytes.  Real-fixture and oracle suites live in tests/realotp/.
 //
-// `parse_expr` and `parse_clause` are exposed as `pub #[doc(hidden)]` from
-// lib.rs so integration tests can reach them.  They do not appear in the
-// rendered crate docs.
+// `parse_expr` and `parse_clause` are re-exported as `pub #[doc(hidden)]`
+// items under `erly_syntax::erl_ast` so integration tests can reach them.
+// They do not appear in the rendered crate docs.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -1658,6 +1658,50 @@ fn parse_clause_with_guard() {
     let cl = parse_clause(term).unwrap();
     assert_eq!(cl.guards.len(), 1);
     assert_eq!(cl.guards[0].len(), 1);
+    // The decoded guard expression is the `X > 0` test.
+    assert!(matches!(
+        &cl.guards[0][0],
+        Expr::BinOp { op: BinOpKind::Gt, left, right, .. }
+            if matches!(**left, Expr::Var { ref name, .. } if name.as_str() == "X")
+                && matches!(**right, Expr::Integer { value: 0, .. })
+    ));
+}
+
+#[test]
+fn parse_clause_keeps_guard_alternative_order() {
+    // Two guard alternatives must decode in input order: the first
+    // alternative is the `X > 0` test, the second the bare `true` guard.
+    let guard_test = tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom(">"),
+        var_expr(1, "X"),
+        integer_expr(1, 0),
+    ]);
+    let guards = list(vec![
+        list(vec![guard_test]),
+        list(vec![atom_expr(1, "true")]),
+    ]);
+    let term = tuple(vec![
+        term_atom("clause"),
+        small_int(1),
+        list(vec![var_expr(1, "X")]),
+        guards,
+        list(vec![var_expr(1, "X")]),
+    ]);
+    let cl = parse_clause(term).unwrap();
+    assert_eq!(cl.guards.len(), 2);
+    assert!(matches!(
+        &cl.guards[0][0],
+        Expr::BinOp {
+            op: BinOpKind::Gt,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &cl.guards[1][0],
+        Expr::Atom { value, .. } if value.as_str() == "true"
+    ));
 }
 
 #[test]
@@ -1677,7 +1721,7 @@ fn parse_clause_if_shape_empty_patterns() {
 }
 
 // ---------------------------------------------------------------------------
-// Complex nesting: case over a cons list
+// Complex nesting: case over a variable subject, call over a lambda
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1776,8 +1820,172 @@ fn error_op_wrong_arity() {
     // {op, 1, '+'}  -- missing operands (only 3 elements instead of 4 or 5)
     let term = tuple(vec![term_atom("op"), small_int(1), term_atom("+")]);
     match parse_expr(term) {
-        Err(ParseError::WrongArity { form: "op", .. }) => {}
+        Err(ParseError::WrongArity {
+            expected: 4,
+            expected_alt: Some(5),
+            got: 3,
+            form: "op",
+        }) => {}
         other => panic!("expected WrongArity for op, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_map_wrong_arity_names_both_accepted_widths() {
+    // {map, 1}: neither the 3-element construction nor the 4-element
+    // update shape. The diagnostic names both accepted widths.
+    let term = tuple(vec![term_atom("map"), small_int(1)]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity {
+            expected: 3,
+            expected_alt: Some(4),
+            got: 2,
+            form: "map",
+        }) => {}
+        other => panic!("expected WrongArity for map, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_non_tuple_qualifier_reports_expected_tuple() {
+    // A qualifier position holding a bare atom: every absform expression
+    // is a tagged tuple, so a non-tuple qualifier has no valid shape and
+    // surfaces as ExpectedTuple below the nesting limit.
+    let term = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![term_atom("not_a_qualifier")]),
+    ]);
+    match parse_expr(term) {
+        Err(ParseError::ExpectedTuple { .. }) => {}
+        other => panic!("expected ExpectedTuple for non-tuple qualifier, got {other:?}"),
+    }
+}
+
+#[test]
+fn qualifier_depth_limit_takes_precedence_over_the_shape_error() {
+    // The qualifier's shape error is raised by parse_expr, which consumes
+    // a nesting level before its tag check: at the reader limit a
+    // non-tuple qualifier reports NestingTooDeep, one level below the
+    // limit it reports ExpectedTuple.
+    let lc = tuple(vec![
+        term_atom("lc"),
+        small_int(1),
+        var_expr(1, "X"),
+        list(vec![term_atom("not_a_qualifier")]),
+    ]);
+    let limit = erly_syntax::MAX_NESTING_DEPTH;
+    let wrap_catch = |inner: Term| tuple(vec![term_atom("catch"), small_int(1), inner]);
+    // `limit - 1` catch levels put the qualifier's own parse_expr call on
+    // the nesting level the limit rejects; one catch fewer leaves it
+    // inside the bound.
+    let at_limit = (0..limit - 1).fold(lc.clone(), |acc, _| wrap_catch(acc));
+    let below_limit = (0..limit - 2).fold(lc, |acc, _| wrap_catch(acc));
+    std::thread::Builder::new()
+        .stack_size(erly_syntax::READER_STACK_SIZE)
+        .spawn(move || {
+            match parse_expr(at_limit) {
+                Err(ParseError::NestingTooDeep { limit: l }) => assert_eq!(l, limit),
+                other => panic!("expected NestingTooDeep at the limit, got {other:?}"),
+            }
+            match parse_expr(below_limit) {
+                Err(ParseError::ExpectedTuple { .. }) => {}
+                other => {
+                    panic!("expected ExpectedTuple one level below the limit, got {other:?}")
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn error_fun_clauses_body_arity_names_its_own_width() {
+    // {'fun', 1, {clauses}}: the clauses body shape requires width 2, and
+    // the diagnostic names that shape's own accepted width.
+    let term = tuple(vec![
+        term_atom("fun"),
+        small_int(1),
+        tuple(vec![term_atom("clauses")]),
+    ]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity {
+            expected: 2,
+            expected_alt: None,
+            got: 1,
+            form: "clauses",
+        }) => {}
+        other => panic!("expected WrongArity for clauses fun body, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_fun_function_body_arity_names_both_widths() {
+    // {'fun', 1, {function}}: the function body shape admits width 3
+    // (fun F/A) and width 4 (fun M:F/A); the diagnostic names both.
+    let term = tuple(vec![
+        term_atom("fun"),
+        small_int(1),
+        tuple(vec![term_atom("function")]),
+    ]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity {
+            expected: 3,
+            expected_alt: Some(4),
+            got: 1,
+            form: "function",
+        }) => {}
+        other => panic!("expected WrongArity for function fun body, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_record_wrong_arity_names_both_accepted_widths() {
+    // {record, 1}: neither the 4-element plain shape nor the 5-element
+    // with-base shape.
+    let term = tuple(vec![term_atom("record"), small_int(1)]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity {
+            expected: 4,
+            expected_alt: Some(5),
+            got: 2,
+            form: "record",
+        }) => {}
+        other => panic!("expected WrongArity for record, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_receive_wrong_arity_names_both_accepted_widths() {
+    // {receive, 1}: neither the 3-element no-after shape nor the
+    // 5-element with-after shape.
+    let term = tuple(vec![term_atom("receive"), small_int(1)]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity {
+            expected: 3,
+            expected_alt: Some(5),
+            got: 2,
+            form: "receive",
+        }) => {}
+        other => panic!("expected WrongArity for receive, got {other:?}"),
+    }
+}
+
+#[test]
+fn error_maybe_wrong_arity_names_both_accepted_widths() {
+    // {maybe, 1}: neither the 3-element no-else shape nor the 4-element
+    // with-else shape.
+    let term = tuple(vec![term_atom("maybe"), small_int(1)]);
+    match parse_expr(term) {
+        Err(ParseError::WrongArity {
+            expected: 3,
+            expected_alt: Some(4),
+            got: 2,
+            form: "maybe",
+        }) => {}
+        other => panic!("expected WrongArity for maybe, got {other:?}"),
     }
 }
 

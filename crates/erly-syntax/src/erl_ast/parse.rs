@@ -112,11 +112,13 @@ pub fn parse_form(term: Term) -> Result<Form, ParseError> {
         "warning" => Err(ParseError::ParseMarkerInDbgi {
             kind: ParseMarker::Warning,
         }),
-        other => {
-            let tag_atom: Atom = other
-                .parse()
-                .map_err(|source| ParseError::BadAtomInForm { source })?;
-            Err(ParseError::UnknownFormTag { tag: tag_atom })
+        _ => {
+            // `term` is still owned in this arm: take the validated tag
+            // atom directly instead of re-parsing the borrowed string.
+            let tag = tuple_tag(&term)
+                .expect("dispatch matched a tagged tuple above")
+                .clone();
+            Err(ParseError::UnknownFormTag { tag })
         }
     }
 }
@@ -163,7 +165,7 @@ fn parse_attribute_form(term: Term) -> Result<Form, ParseError> {
         "type" => parse_type_attribute(anno, TypeKind::Type, value_term),
         "opaque" => parse_type_attribute(anno, TypeKind::Opaque, value_term),
         "nominal" => parse_type_attribute(anno, TypeKind::Nominal, value_term),
-        "spec" => parse_spec_attribute(anno, SpecTarget::Local, value_term),
+        "spec" => parse_spec_attribute(anno, value_term),
         "callback" => parse_callback_attribute(anno, value_term),
         _ => {
             // Any other attribute name: pass through as WildAttribute.
@@ -398,11 +400,13 @@ fn parse_record_field_decl(term: Term) -> Result<RecordFieldDecl, ParseError> {
                 anno,
             })
         }
-        other => {
-            let tag_atom: Atom = other
-                .parse()
-                .map_err(|source| ParseError::BadAtomInForm { source })?;
-            Err(ParseError::UnknownFormTag { tag: tag_atom })
+        _ => {
+            // `term` is still owned in this arm: take the validated tag
+            // atom directly instead of re-parsing the borrowed string.
+            let tag = tuple_tag(&term)
+                .expect("dispatch matched a tagged tuple above")
+                .clone();
+            Err(ParseError::UnknownFormTag { tag })
         }
     }
 }
@@ -504,11 +508,7 @@ fn parse_type_var(term: Term) -> Result<TypeVar, ParseError> {
 // `{attribute, ANNO, spec, {{...}, [FunctionType, ...]}}` form
 // ---------------------------------------------------------------------------
 
-fn parse_spec_attribute(
-    anno: crate::erl_ast::anno::Anno,
-    _default_target: SpecTarget,
-    value: Term,
-) -> Result<Form, ParseError> {
+fn parse_spec_attribute(anno: crate::erl_ast::anno::Anno, value: Term) -> Result<Form, ParseError> {
     parse_spec_or_callback(anno, false, value)
 }
 

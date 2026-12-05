@@ -43,8 +43,9 @@ pub enum ParseError {
         /// Form / expression / type tag whose slot was empty.
         form: &'static str,
     },
-    /// Expected a string-shaped term (`Term::String` or a list of
-    /// integer codepoints); got something else.
+    /// Expected a string-shaped term (a binary, a proper list of
+    /// integer codepoints, or the empty list); got something else, or a
+    /// binary that is not valid UTF-8.
     ExpectedString {
         /// Description of what was actually seen.
         got: TermDescription,
@@ -97,7 +98,13 @@ pub enum ParseError {
         /// Underlying error from the annotation decoder.
         source: AnnoError,
     },
-    /// An embedded atom term failed `Atom::from_utf8` validation.
+    /// An embedded atom term exceeded OTP's 255-character cap during
+    /// reconstruction via `Atom::from_str`.
+    ///
+    /// `Term::Atom` values are already validated at construction, so the
+    /// strings reaching these reconstructions come from carried atoms and
+    /// cannot exceed the cap; the variant completes the reconstruction
+    /// error domain (`FromStr` cannot fail any other way).
     BadAtomInForm {
         /// Underlying construction error.
         source: AtomError,
@@ -115,11 +122,14 @@ pub enum ParseError {
         /// Where the overflow was detected.
         context: &'static str,
     },
-    /// An integer value in a string's codepoint list is not a valid
-    /// Unicode scalar (e.g., a surrogate or a value above
-    /// `0x10FFFF`). Erlang permits arbitrary non-negative integers in
-    /// string literals; converting them to a Rust `String` requires
-    /// valid Unicode codepoints.
+    /// An integer value in a string-position codepoint list is not a
+    /// valid Unicode scalar (e.g., a surrogate or a value above
+    /// `0x10FFFF`). The absform carries string positions as lists of
+    /// integers, and a term that arrived outside a source literal (for
+    /// example, decoded from ETF) may carry any integer in that list;
+    /// converting it to a Rust `String` requires valid Unicode scalars.
+    /// (Source literals cannot produce these values: OTP's scanner
+    /// validates `\x{...}` escape values against the scalar range.)
     InvalidCodepoint {
         /// The offending codepoint value.
         value: u32,
@@ -153,10 +163,11 @@ pub enum ParseError {
 
 /// Which absform parse marker (error or warning) was encountered.
 ///
-/// Both shapes appear in `erl_parse:parse_file/1` output but never
-/// in a `Dbgi`-stored form list; surfacing them as a typed error
-/// signals to the caller that they are feeding us a freshly-parsed
-/// form list rather than a `Dbgi` payload.
+/// The reader observes `{error, _}` and `{warning, _}` marker forms in
+/// abstract form lists (OTP's preprocessor emits them into the form
+/// stream `epp:parse_file/1` returns) and reports either marker as a
+/// typed error instead of decoding it as a form, whatever produced the
+/// list it appeared in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseMarker {
     /// `{error, ErrorInfo}` form.
@@ -322,8 +333,10 @@ impl fmt::Display for ParseError {
             ParseError::ModuleAttributeMissing => f.write_str("-module attribute missing"),
             ParseError::DuplicateModuleAttribute => f.write_str("duplicate -module attribute"),
             ParseError::ParseMarkerInDbgi { kind } => match kind {
-                ParseMarker::Error => f.write_str("parse {error, _} marker in Dbgi form list"),
-                ParseMarker::Warning => f.write_str("parse {warning, _} marker in Dbgi form list"),
+                ParseMarker::Error => f.write_str("parse {error, _} marker in abstract form list"),
+                ParseMarker::Warning => {
+                    f.write_str("parse {warning, _} marker in abstract form list")
+                }
             },
         }
     }

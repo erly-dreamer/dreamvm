@@ -219,11 +219,12 @@ fn unknown_form_tag_display() {
 // ---------------------------------------------------------------------------
 // BadAtomInForm -- Display and Error::source only.
 //
-// Triggering this via parse_form would require putting a >255-char Atom into
-// a Term tuple (which Atom::from_utf8 / Atom::from_str rejects at
-// construction time, so it cannot appear in a well-formed Term).  The
-// variant is kept for hypothetical future callers who construct Terms
-// from raw bytes.  We verify the public contract (Display + source()) here.
+// This variant is not reachable from parsing a well-formed `Term`: the
+// strings reconstructed via `Atom::from_str` at unknown-tag sites already
+// came from validated `Atom` values, and `FromStr` can only fail the
+// 255-character cap, which a carried atom cannot exceed (and `InvalidUtf8`
+// cannot arise from a `&str` at all).  We verify the public contract
+// (Display + source()) with a directly constructed witness here.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -302,8 +303,8 @@ fn parse_marker_error_display() {
     };
     let msg = e.to_string();
     assert!(
-        msg.contains("error"),
-        "ParseMarkerInDbgi(Error) Display should mention 'error': {msg}"
+        msg.contains("{error, _}") && msg.contains("abstract form list"),
+        "ParseMarkerInDbgi(Error) Display should name the marker shape and the abstract form list: {msg}"
     );
 }
 
@@ -314,8 +315,8 @@ fn parse_marker_warning_display() {
     };
     let msg = e.to_string();
     assert!(
-        msg.contains("warning"),
-        "ParseMarkerInDbgi(Warning) Display should mention 'warning': {msg}"
+        msg.contains("{warning, _}") && msg.contains("abstract form list"),
+        "ParseMarkerInDbgi(Warning) Display should name the marker shape and the abstract form list: {msg}"
     );
 }
 
@@ -374,18 +375,11 @@ fn invalid_codepoint_from_surrogate_in_string() {
     // A string codepoint list containing a UTF-16 surrogate (0xD800) is
     // not a valid Unicode codepoint. Our string decoder should return
     // InvalidCodepoint rather than silently dropping or panicking.
-    // Construct {file, 1, {[0xD800, ...], 1}} to exercise expect_string.
-    let surrogate_list = Term::List {
-        elements: vec![Term::SmallInteger(0xD8u8)], // not quite, need i64
-        tail: Box::new(Term::Nil),
-    };
-    // Directly construct a Term::Integer for 0xD800.
-    let surrogate_cp = Term::Integer(0xD800);
+    // Construct {file, 1, {[0xD800], 1}} to exercise expect_string.
     let surrogate_string = Term::List {
-        elements: vec![surrogate_cp],
+        elements: vec![Term::Integer(0xD800)],
         tail: Box::new(Term::Nil),
     };
-    let _ = surrogate_list;
     let file_value = tuple(vec![surrogate_string, small_int(1)]);
     let bad = attribute(small_int(1), "file", file_value);
     match parse_form(bad) {
@@ -406,17 +400,6 @@ fn anno_default_is_line_zero() {
     assert!(anno.column.is_none());
     assert!(!anno.generated);
 }
-
-// `checked_neg` in `parse_type` defends parsing-time negation of a type-
-// position integer literal against overflow at i64::MIN. Triggering the
-// path requires a parser-internal `TypeExpr::Integer { value: i64::MIN }`
-// that reaches the `-` op arm; constructing that through the public
-// `parse_type_expr` entry point requires a richer type-context wrapper
-// than the unit-test scaffolding provides. The fix (replacing `-value`
-// with `value.checked_neg().ok_or(IntegerOverflow)?`) is direct enough
-// that test coverage at the unit level is not load-bearing; the oracle
-// exercises the surrounding type-parser machinery on real curated
-// sources.
 
 // ---------------------------------------------------------------------------
 // NestingTooDeep and ListTooLong

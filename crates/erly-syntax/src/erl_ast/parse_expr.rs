@@ -92,11 +92,13 @@ pub fn parse_expr(term: Term) -> Result<Expr, ParseError> {
         "lc" => parse_lc_expr(term),
         "bc" => parse_bc_expr(term),
         "mc" => parse_mc_expr(term),
-        other => {
-            let tag_atom: Atom = other
-                .parse()
-                .map_err(|source| ParseError::BadAtomInForm { source })?;
-            Err(ParseError::UnknownExpressionTag { tag: tag_atom })
+        _ => {
+            // `term` is still owned in this arm: take the validated tag
+            // atom directly instead of re-parsing the borrowed string.
+            let tag = tuple_tag(&term)
+                .expect("dispatch matched a tagged tuple above")
+                .clone();
+            Err(ParseError::UnknownExpressionTag { tag })
         }
     }
 }
@@ -374,7 +376,7 @@ fn parse_map_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 3,
-            expected_alt: None,
+            expected_alt: Some(4),
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -395,11 +397,13 @@ fn parse_map_entry(term: Term) -> Result<MapEntry, ParseError> {
         Some(t) => match t.as_str() {
             "map_field_assoc" => MapEntryKind::Assoc,
             "map_field_exact" => MapEntryKind::Exact,
-            other => {
-                let tag_atom: Atom = other
-                    .parse()
-                    .map_err(|source| ParseError::BadAtomInForm { source })?;
-                return Err(ParseError::UnknownExpressionTag { tag: tag_atom });
+            _ => {
+                // `term` is still owned here: take the validated tag
+                // atom directly instead of re-parsing the string.
+                let tag = tuple_tag(&term)
+                    .expect("dispatch matched a tagged tuple above")
+                    .clone();
+                return Err(ParseError::UnknownExpressionTag { tag });
             }
         },
         None => {
@@ -541,7 +545,7 @@ fn parse_record_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 4,
-            expected_alt: None,
+            expected_alt: Some(5),
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -622,7 +626,7 @@ fn parse_op_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 4,
-            expected_alt: None,
+            expected_alt: Some(5),
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -717,76 +721,82 @@ fn parse_fun_expr(term: Term) -> Result<Expr, ParseError> {
     let anno = decode_anno(elems.next_field())?;
     let body = elems.next_field();
 
-    let inner_len = match &body {
-        Term::Tuple(inner) => inner.len(),
-        other => {
-            return Err(ParseError::ExpectedTuple {
-                got: describe(other),
-            });
-        }
-    };
-    match inner_len {
-        3 => {
-            // {'fun', ANNO, {function, Name, Arity}} -- local fun ref.
-            // OTP emits bare atoms/integers for Name and Arity in this
-            // two-position form, so we wrap them as Expr::Atom /
-            // Expr::Integer to match the widened LocalFun shape.
-            let mut inner_elems = expect_tuple_arity(body, 3, "fun_body")?;
-            let inner_tag = expect_atom(inner_elems.next_field())?;
-            if inner_tag.as_str() != "function" {
-                return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
-            }
-            let name_atom = expect_atom(inner_elems.next_field())?;
-            let arity_u32 = expect_u32_arity(&inner_elems.next_field(), "fun_arity")?;
-            Ok(Expr::LocalFun {
-                module: None,
-                name: Box::new(Expr::Atom {
-                    value: name_atom,
-                    anno: anno.clone(),
-                }),
-                arity: Box::new(Expr::Integer {
-                    value: arity_u32 as i64,
-                    anno: anno.clone(),
-                }),
-                anno,
-            })
-        }
-        4 => {
-            // {'fun', ANNO, {function, Rep(M), Rep(F), Rep(A)}} -- remote
-            // fun ref (`fun M:F/A`). Each of M, F, A is a full expression
-            // node, so any position may be a variable (`fun Mod:f/3` is
-            // valid Erlang when `Mod` is in scope).
-            let mut inner_elems = expect_tuple_arity(body, 4, "fun_body")?;
-            let inner_tag = expect_atom(inner_elems.next_field())?;
-            if inner_tag.as_str() != "function" {
-                return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
-            }
-            let module_expr = parse_expr(inner_elems.next_field())?;
-            let name_expr = parse_expr(inner_elems.next_field())?;
-            let arity_expr = parse_expr(inner_elems.next_field())?;
-            Ok(Expr::LocalFun {
-                module: Some(Box::new(module_expr)),
-                name: Box::new(name_expr),
-                arity: Box::new(arity_expr),
-                anno,
-            })
-        }
-        2 => {
+    // Dispatch on the body's own tag first, so the arity diagnostic
+    // names the body shape's accepted widths (`clauses` at 2, `function`
+    // at 3 or 4) instead of a single width.
+    match tuple_tag(&body).map(Atom::as_str) {
+        Some("clauses") => {
             // {clauses, [Clause, ...]}
-            let mut inner_elems = expect_tuple_arity(body, 2, "fun_body")?;
-            let inner_tag = expect_atom(inner_elems.next_field())?;
-            if inner_tag.as_str() != "clauses" {
-                return Err(ParseError::UnknownExpressionTag { tag: inner_tag });
-            }
+            let mut inner_elems = untagged(body, 2, "clauses")?;
             let clause_terms = expect_list_proper(inner_elems.next_field())?;
             let clauses = parse_clause_list(clause_terms)?;
             Ok(Expr::LambdaFun { clauses, anno })
         }
-        other_len => Err(ParseError::WrongArity {
-            expected: 3,
-            expected_alt: None,
-            got: other_len,
-            form: "fun_body",
+        Some("function") => {
+            let total_arity = match &body {
+                Term::Tuple(inner) => inner.len(),
+                // The dispatch above matched a tagged tuple, so `body`
+                // is a tuple here.
+                _ => unreachable!("function body dispatch matched a tagged tuple"),
+            };
+            match total_arity {
+                3 => {
+                    // {'fun', ANNO, {function, Name, Arity}} -- local fun
+                    // ref. OTP emits bare atoms/integers for Name and
+                    // Arity in this two-position form, so we wrap them as
+                    // Expr::Atom / Expr::Integer to match the widened
+                    // LocalFun shape.
+                    let mut inner_elems = untagged(body, 3, "function")?;
+                    let name_atom = expect_atom(inner_elems.next_field())?;
+                    let arity_u32 = expect_u32_arity(&inner_elems.next_field(), "fun_arity")?;
+                    Ok(Expr::LocalFun {
+                        module: None,
+                        name: Box::new(Expr::Atom {
+                            value: name_atom,
+                            anno: anno.clone(),
+                        }),
+                        arity: Box::new(Expr::Integer {
+                            value: arity_u32 as i64,
+                            anno: anno.clone(),
+                        }),
+                        anno,
+                    })
+                }
+                4 => {
+                    // {'fun', ANNO, {function, Rep(M), Rep(F), Rep(A)}}
+                    // -- remote fun ref (`fun M:F/A`). Each of M, F, A is
+                    // a full expression node, so any position may be a
+                    // variable (`fun Mod:f/3` is valid Erlang when `Mod`
+                    // is in scope).
+                    let mut inner_elems = untagged(body, 4, "function")?;
+                    let module_expr = parse_expr(inner_elems.next_field())?;
+                    let name_expr = parse_expr(inner_elems.next_field())?;
+                    let arity_expr = parse_expr(inner_elems.next_field())?;
+                    Ok(Expr::LocalFun {
+                        module: Some(Box::new(module_expr)),
+                        name: Box::new(name_expr),
+                        arity: Box::new(arity_expr),
+                        anno,
+                    })
+                }
+                other_len => Err(ParseError::WrongArity {
+                    expected: 3,
+                    expected_alt: Some(4),
+                    got: other_len,
+                    form: "function",
+                }),
+            }
+        }
+        Some(_) => {
+            // `body` is still owned in this arm: take the validated tag
+            // atom directly instead of re-parsing the borrowed string.
+            let tag = tuple_tag(&body)
+                .expect("dispatch matched a tagged tuple above")
+                .clone();
+            Err(ParseError::UnknownExpressionTag { tag })
+        }
+        None => Err(ParseError::ExpectedTuple {
+            got: describe(&body),
         }),
     }
 }
@@ -869,7 +879,7 @@ fn parse_receive_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 3,
-            expected_alt: None,
+            expected_alt: Some(5),
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -890,15 +900,9 @@ fn parse_try_expr(term: Term) -> Result<Expr, ParseError> {
     let of_clauses = parse_clause_list(of_terms)?;
     let catch_terms = expect_list_proper(elems.next_field())?;
     let catch_clauses = parse_clause_list(catch_terms)?;
-    let after_term = elems.next_field();
-    // after_body is either [] (Nil) or a list of expressions
-    let after_body = match after_term {
-        Term::Nil => Vec::new(),
-        other => {
-            let body_terms = expect_list_proper(other)?;
-            parse_expr_list(body_terms)?
-        }
-    };
+    // The after body follows the same proper-list policy as the other
+    // try bodies: `[]` decodes to an empty body via expect_list_proper.
+    let after_body = parse_expr_list(expect_list_proper(elems.next_field())?)?;
     Ok(Expr::Try {
         body,
         of_clauses,
@@ -969,7 +973,7 @@ fn parse_maybe_expr(term: Term) -> Result<Expr, ParseError> {
         }
         other => Err(ParseError::WrongArity {
             expected: 3,
-            expected_alt: None,
+            expected_alt: Some(4),
             got: if let Term::Tuple(e) = &other {
                 e.len()
             } else {
@@ -1070,24 +1074,9 @@ fn parse_mc_expr(term: Term) -> Result<Expr, ParseError> {
 }
 
 fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
-    let tag = match tuple_tag(&term) {
-        Some(t) => t.as_str(),
-        None => {
-            // Not a tagged tuple -> treat as filter expression. The
-            // `Filter` wrapper has no anno of its own in absform; we
-            // borrow the inner expression's anno so the Qualifier
-            // carries a real source position.
-            let expr = parse_expr(term)?;
-            let anno = expr.anno().clone();
-            return Ok(Qualifier::Filter {
-                expr: Box::new(expr),
-                anno,
-            });
-        }
-    };
-
-    match tag {
-        "generate" => {
+    // Match the qualifier tags; every other shape is a filter expression.
+    match tuple_tag(&term).map(Atom::as_str) {
+        Some("generate") => {
             let mut elems = untagged(term, 4, "generate")?;
             let anno = decode_anno(elems.next_field())?;
             let pattern = Box::new(parse_expr(elems.next_field())?);
@@ -1099,7 +1088,7 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
                 anno,
             })
         }
-        "generate_strict" => {
+        Some("generate_strict") => {
             let mut elems = untagged(term, 4, "generate_strict")?;
             let anno = decode_anno(elems.next_field())?;
             let pattern = Box::new(parse_expr(elems.next_field())?);
@@ -1111,7 +1100,7 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
                 anno,
             })
         }
-        "b_generate" => {
+        Some("b_generate") => {
             let mut elems = untagged(term, 4, "b_generate")?;
             let anno = decode_anno(elems.next_field())?;
             let pattern = Box::new(parse_expr(elems.next_field())?);
@@ -1123,7 +1112,7 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
                 anno,
             })
         }
-        "b_generate_strict" => {
+        Some("b_generate_strict") => {
             let mut elems = untagged(term, 4, "b_generate_strict")?;
             let anno = decode_anno(elems.next_field())?;
             let pattern = Box::new(parse_expr(elems.next_field())?);
@@ -1135,11 +1124,14 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
                 anno,
             })
         }
-        "m_generate" => {
+        Some("m_generate") => {
             let mut elems = untagged(term, 4, "m_generate")?;
             let anno = decode_anno(elems.next_field())?;
             let map_field = elems.next_field();
             let expr = Box::new(parse_expr(elems.next_field())?);
+            // The nested map-field pattern carries its own annotation;
+            // the qualifier keeps the outer m_generate annotation, so
+            // the field-position anno is validated and dropped here.
             let (key_pattern, value_pattern, _field_anno) = parse_map_field_pattern(map_field)?;
             Ok(Qualifier::MapGenerate {
                 strict: false,
@@ -1149,11 +1141,13 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
                 anno,
             })
         }
-        "m_generate_strict" => {
+        Some("m_generate_strict") => {
             let mut elems = untagged(term, 4, "m_generate_strict")?;
             let anno = decode_anno(elems.next_field())?;
             let map_field = elems.next_field();
             let expr = Box::new(parse_expr(elems.next_field())?);
+            // Same as `m_generate`: the nested field annotation is
+            // validated and dropped in favour of the outer qualifier's.
             let (key_pattern, value_pattern, _field_anno) = parse_map_field_pattern(map_field)?;
             Ok(Qualifier::MapGenerate {
                 strict: true,
@@ -1163,7 +1157,7 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
                 anno,
             })
         }
-        "zip" => {
+        Some("zip") => {
             let mut elems = untagged(term, 3, "zip")?;
             let anno = decode_anno(elems.next_field())?;
             let sub_terms = expect_list_proper(elems.next_field())?;
@@ -1174,9 +1168,11 @@ fn parse_qualifier(term: Term) -> Result<Qualifier, ParseError> {
             Ok(Qualifier::Zip { qualifiers, anno })
         }
         _ => {
-            // Any other tagged tuple is a filter expression. Borrow
-            // the inner expression's anno (the `Filter` wrapper has
-            // none of its own in absform).
+            // Any other shape is a filter expression. parse_expr enters
+            // the nesting level before its own tag check, so an input at
+            // the reader limit reports NestingTooDeep rather than the
+            // qualifier's shape error, and only a successfully parsed
+            // tagged tuple constructs a Filter.
             let expr = parse_expr(term)?;
             let anno = expr.anno().clone();
             Ok(Qualifier::Filter {

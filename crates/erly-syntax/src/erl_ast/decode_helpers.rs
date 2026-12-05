@@ -459,7 +459,12 @@ pub(crate) fn decode_anno(term: Term) -> Result<Anno, ParseError> {
             Ok(Anno::new(line).with_column(col))
         }
         Term::List { .. } | Term::Nil => {
-            let pairs = expect_list_proper(term)?;
+            // An improper list is an unrecognised annotation shape, not
+            // a generic list error: report it through the annotation
+            // error like every other malformed ANNO shape.
+            let pairs = expect_list_proper(term).map_err(|_| ParseError::BadAnnotation {
+                source: AnnoError::UnrecognisedShape,
+            })?;
             decode_anno_proplist(pairs)
         }
         _ => Err(ParseError::BadAnnotation {

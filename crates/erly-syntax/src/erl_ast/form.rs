@@ -141,7 +141,8 @@ pub enum Form {
     NativeRecord {
         /// Record name.
         name: Atom,
-        /// Field declarations (name and optional default; no type).
+        /// Field declarations: name, optional default, and optional
+        /// `:: Type` annotation (carried by `typed_record_field`).
         fields: Vec<RecordFieldDecl>,
         /// Source position.
         anno: Anno,

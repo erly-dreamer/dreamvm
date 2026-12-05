@@ -440,8 +440,9 @@ impl Printer {
 
     fn print_type_constraint(&mut self, c: &TypeConstraint) {
         // Both shapes (`is_subtype(Var, Type)` and `Var :: Type`) are
-        // stored as `is_subtype` on the wire per absform.md. We emit
-        // the shorthand `Var :: Type` which OTP accepts.
+        // stored as `is_subtype` on the wire (the absform grammar in
+        // OTP's `erl_parse.yrl`). We emit the shorthand `Var :: Type`
+        // which OTP accepts.
         if c.name.as_str() == "is_subtype" && c.args.len() == 2 {
             self.print_type_expr(&c.args[0]);
             self.push(" :: ");

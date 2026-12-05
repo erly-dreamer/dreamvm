@@ -25,9 +25,18 @@ use crate::erl_ast::type_expr::{FunctionTypeShape, TypeConstraint, TypeExpr};
 ///   are collapsed to the integer form, matching how OTP re-parses
 ///   the pretty-printer's integer output.
 /// - **File-form stripping.** [`Form::File`] entries are removed.
-///   They carry source-provenance metadata that diverges by compile
-///   context (tempfile, installed source, in-memory) and carries no
-///   semantic content.
+///   They carry source-provenance metadata (the compiling file path)
+///   that legitimately diverges by compile context (tempfile,
+///   installed source, in-memory); this comparison deliberately
+///   excludes that provenance from both sides rather than treating it
+///   as semantic content.
+/// - **EOF sentinel kept.** [`Form::Eof`] is kept (with a default
+///   annotation) rather than dropped. Printing omits the sentinel,
+///   while compiling the printed source through OTP regenerates one
+///   (`epp:parse_file/1` ends its form list with `{eof, Location}`), so
+///   callers comparing inputs that may disagree on a trailing
+///   [`Form::Eof`] strip it from both sides before calling this
+///   function (as the round-trip property harness does).
 ///
 /// Returns the canonicalised `Module` by value.
 ///
@@ -78,7 +87,9 @@ fn normalise_form(form: Form) -> Form {
             anno: Anno::default(),
         },
         // Form::File is filtered out by for_equivalence before this function
-        // is called; this arm is a passthrough for exhaustiveness only.
+        // is called, so this arm is unreachable in practice. It exists for
+        // match exhaustiveness and mirrors the other arms by resetting the
+        // annotation.
         Form::File { path, line, .. } => Form::File {
             path,
             line,
@@ -719,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn long_improper_integer_cons_spine_normalises_without_tail_rescans() {
+    fn long_improper_integer_cons_spine_normalises_with_tail_identity_preserved() {
         const LEN: usize = 4_096;
 
         let mut expr = Expr::Var {

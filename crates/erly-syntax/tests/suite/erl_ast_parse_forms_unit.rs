@@ -2,15 +2,15 @@
 //
 // Each test constructs a hand-assembled `Term` matching an absform wire shape
 // and asserts the expected `Form` or `ParseError`.  No I/O; no compiled BEAM
-// bytes.  Real-fixture and oracle tests land in a later slice.
+// bytes.  Real-fixture and oracle suites live in tests/realotp/.
 //
-// Term-construction helpers at the bottom of the file mirror the shapes
-// described in absform.md.
+// The construction helpers at the top of the file mirror the absform wire
+// shapes OTP's compiler emits (`erl_parse.yrl` in the pinned OTP source).
 
 use erly_etf::Term;
 use erly_symbols::Atom;
 use erly_syntax::erl_ast::{
-    Anno, AnnoError, EndLocation, ParseError, ParseMarker, parse_form, parse_forms,
+    Anno, AnnoError, EndLocation, ParseError, ParseMarker, TypeExpr, parse_form, parse_forms,
 };
 use erly_syntax::erl_ast::{Form, FunRef};
 
@@ -408,6 +408,23 @@ fn anno_proplist_unknown_key_ignored() {
     );
 }
 
+#[test]
+fn anno_improper_list_reports_bad_annotation() {
+    // An ANNO proplist with a non-Nil tail is an unrecognised annotation
+    // shape: it must surface through BadAnnotation like every other
+    // malformed ANNO, not as a generic ExpectedList.
+    let improper = Term::List {
+        elements: vec![tuple(vec![term_atom("location"), small_int(2)])],
+        tail: Box::new(term_atom("garbage")),
+    };
+    match parse_form(attribute(improper, "module", term_atom("m"))) {
+        Err(ParseError::BadAnnotation {
+            source: AnnoError::UnrecognisedShape,
+        }) => {}
+        other => panic!("expected BadAnnotation(UnrecognisedShape), got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // module attribute
 // ---------------------------------------------------------------------------
@@ -548,16 +565,18 @@ fn import_record_form() {
 
 #[test]
 fn file_form() {
-    // {attribute, 1, file, {"foo.erl", 1}}
+    // {attribute, 1, file, {"foo.erl", 7}}: the directive's own line (7)
+    // and the enclosing annotation's line (1) are independent sources, and
+    // the parsed form must take each field from its own source.
     let path_chars: Vec<Term> = "foo.erl".bytes().map(small_int).collect();
-    let value = tuple(vec![list(path_chars), small_int(1)]);
+    let value = tuple(vec![list(path_chars), small_int(7)]);
     let term = attribute(small_int(1), "file", value);
     let form = parse_form(term).unwrap();
     assert_eq!(
         form,
         Form::File {
             path: "foo.erl".to_owned(),
-            line: 1,
+            line: 7,
             anno: Anno::new(1),
         }
     );
@@ -622,7 +641,8 @@ fn compile_form() {
 
 #[test]
 fn wild_attribute_form() {
-    // {attribute, 1, vsn, "1.0.0"} -- unknown attribute, value passed through.
+    // {attribute, 1, vsn, my_custom_value}: an attribute with no
+    // dedicated form arm is passed through as a wild attribute.
     let value = term_atom("my_custom_value");
     let term = attribute(small_int(1), "vsn", value.clone());
     let form = parse_form(term).unwrap();
@@ -684,7 +704,7 @@ fn parse_marker_warning_form() {
 
 #[test]
 fn parse_forms_simple_module() {
-    // [-module(foo), -export([]), {eof, 1}]
+    // [-module(foo), -export([]), {eof, 3}]
     let mod_form = attribute(small_int(1), "module", term_atom("foo"));
     let exp_form = attribute(small_int(2), "export", nil());
     let eof_form = tuple(vec![term_atom("eof"), small_int(3)]);
@@ -766,12 +786,10 @@ fn fun_ref_arity_overflow_via_bigint() {
     }
 }
 
-// The `unimplemented_form_returns_typed_marker` test has been removed.
-// All four forms (function / record / type / spec) are now implemented.
-// A malformed record value surfaces as WrongArity, not Unimplemented.
 #[test]
-fn malformed_record_value_reports_wrong_arity() {
-    // {attribute, 1, record, bad_atom} -- value must be a 2-tuple, not an atom.
+fn malformed_record_value_reports_expected_tuple() {
+    // {attribute, 1, record, bad_atom}: the value must be a 2-tuple;
+    // a non-tuple value surfaces as ExpectedTuple.
     let bad = attribute(small_int(1), "record", term_atom("bad_atom"));
     match parse_form(bad) {
         Err(ParseError::ExpectedTuple { .. }) => {}
@@ -850,7 +868,19 @@ fn native_record_with_typed_field() {
     match got {
         Form::NativeRecord { fields, .. } => {
             assert_eq!(fields.len(), 1);
-            assert!(fields[0].field_type.is_some());
+            assert_eq!(fields[0].name.as_str(), "x");
+            assert!(fields[0].default.is_none());
+            // The declared type expression is preserved, not just noted
+            // as present.
+            assert_eq!(
+                fields[0].field_type,
+                Some(TypeExpr::Call {
+                    module: None,
+                    name: Atom::known("integer"),
+                    args: vec![],
+                    anno: Anno::new(1),
+                })
+            );
         }
         other => panic!("expected NativeRecord, got {other:?}"),
     }
