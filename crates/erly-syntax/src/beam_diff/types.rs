@@ -15,6 +15,13 @@ use erly_symbols::{Atom, FunctionRef, ModuleRef};
 /// callers diff modules whose underlying byte buffers have different
 /// lifetimes without fighting the borrow checker.
 ///
+/// The struct also has public fields, so it can be built directly in
+/// tests or tooling. `from_parsed_beam` populates the projected fields
+/// (`behaviours`, `compiler_version`, `source`) from `attributes` /
+/// `compile_info` and validates their shapes; a hand-built value must
+/// keep those projections consistent with the raw proplists itself: the
+/// diff reads the projections and does not re-derive them.
+///
 /// `attributes` and `compile_info` carry decoded proplist entries:
 /// each `(Atom, Term)` pair is one element of the OTP proplist. Order
 /// is the compiler-emitted order from the `Attr` chunk (OTP allows
@@ -78,9 +85,9 @@ pub struct CompiledModule {
 /// The combined diff between two [`CompiledModule`] values. Produced
 /// by [`crate::beam_diff::diff_modules`].
 ///
-/// Every axis is walked exactly once. Each diff sub-type's "empty"
-/// shape signals "no differences on this axis"; callers can check
-/// [`ModuleDiff::is_empty`] for the overall verdict.
+/// Each diff sub-type's "empty" shape signals "no differences on this
+/// axis"; callers can check [`ModuleDiff::is_empty`] for the overall
+/// verdict.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleDiff {
     /// Module name comparison. [`ModuleNameDiff::Changed`] is the
@@ -229,8 +236,8 @@ pub struct AttributeValueDiff {
 /// extraction time.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BehavioursDiff {
-    /// Behaviours declared on the left side. Includes both `added`-side
-    /// removed names and the unchanged set.
+    /// Behaviours declared on the left side: the `removed` names plus
+    /// the unchanged overlap.
     pub old_members: BTreeSet<Atom>,
     /// Behaviours declared on the right side.
     pub new_members: BTreeSet<Atom>,
@@ -328,7 +335,9 @@ impl RecordsDiff {
 /// `added` / `removed` are set-differences over field names; the
 /// `reordered` flag fires when the surviving overlap of fields
 /// appears in a different order between the two sides. OTP records
-/// are positionally indexed, so a reorder breaks every caller.
+/// are positionally indexed, so a reorder can break callers of the
+/// changed record that use the affected positions; whether a given
+/// caller is affected is beyond this comparison.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RecordFieldsDiff {
     /// Field names declared on the right but not on the left.

@@ -257,8 +257,7 @@ mod tests {
             tail: Box::new(Term::Nil),
         };
         let v = decode_proplist(term, "Attr").unwrap();
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].0.as_str(), "vsn");
+        assert_eq!(v, vec![(Atom::known("vsn"), Term::SmallInteger(1),)]);
     }
 
     #[test]
@@ -341,18 +340,26 @@ mod tests {
 
     #[test]
     fn extract_behaviours_collapses_alternative_spelling() {
+        // Each spelling contributes its own module and one entry repeats,
+        // so ignoring either spelling loses a module and the set semantics
+        // stay visible.
         let attrs = vec![
             (
                 Atom::known("behaviour"),
-                Term::Atom(Atom::known("supervisor")),
+                Term::Atom(Atom::known("gen_server")),
             ),
             (
                 Atom::known("behavior"),
                 Term::Atom(Atom::known("supervisor")),
             ),
+            (
+                Atom::known("behaviour"),
+                Term::Atom(Atom::known("gen_server")),
+            ),
         ];
         let set = extract_behaviours(&attrs).unwrap();
-        assert_eq!(set.len(), 1);
+        assert_eq!(set.len(), 2);
+        assert!(set.contains(&Atom::known("gen_server")));
         assert!(set.contains(&Atom::known("supervisor")));
     }
 

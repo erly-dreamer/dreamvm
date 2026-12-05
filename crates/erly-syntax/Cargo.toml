@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
-description = "Pure-Rust, sans-I/O BEAM ASTs, Core Erlang, specs, EDoc, behaviours, dialects, and structural module diffing."
+description = "Pure-Rust, sans-I/O BEAM ASTs, Core Erlang, specs, EDoc, behaviours, and cross-dialect rendering, with opt-in Elixir Dbgi/typespec support, Gleam .cache reading, and structural module diffing."
 
 # Layer 2: sans-I/O format/syntax analysis crate (zero C dependencies, zero
 # tree-sitter, zero filesystem probing).

@@ -12,12 +12,12 @@
 //!
 //! ## Quick start
 //!
+//! Requires the opt-in `beam-diff` feature.
+//!
 //! ```
 //! use std::collections::BTreeSet;
 //!
-//! use erly_syntax::beam_diff::{CompiledModule, diff_modules};
-//! use erly_etf::Term;
-//! use erly_symbols::{Atom, ModuleRef};
+//! use erly_syntax::beam_diff::{Atom, CompiledModule, ModuleRef, Term, diff_modules};
 //!
 //! fn module(name: &str) -> CompiledModule {
 //!     CompiledModule {
@@ -55,18 +55,21 @@
 //! `erly-beam` and `erly_syntax::erl_ast`) and reports the structural
 //! delta, axis by axis.
 //!
-//! If you are coming from the BEAM side: this is the typed, decomposed
-//! counterpart of `beam_lib:cmp/2`. Where `beam_lib:cmp/2` returns
-//! `ok | {error, Reason}`, this crate hands back a [`ModuleDiff`] you
-//! can pattern-match on.
+//! If you are coming from the BEAM side: the closest `beam_lib` relative
+//! is `beam_lib:cmp/2`, but the comparison domains differ. `beam_lib:cmp/2`
+//! checks its selected chunks for equality and answers
+//! `ok | {error, Reason}`; this crate lifts the chunks to typed values
+//! and decomposes the structural delta axis by axis, handing back a
+//! [`ModuleDiff`] you can pattern-match on rather than a single
+//! equal/unequal verdict.
 //!
 //! ## Main entry points
 //!
 //! - [`from_parsed_beam`] decodes a single
 //!   [`erly_beam::ParsedBeam`] into a [`CompiledModule`]. This
 //!   is the side that can fail (chunk decode or absform parse errors).
-//! - [`diff_modules`] walks two `CompiledModule` values once and
-//!   produces a [`ModuleDiff`]. Total over both inputs; never fails.
+//! - [`diff_modules`] walks two `CompiledModule` values axis by axis
+//!   and produces a [`ModuleDiff`]. Total over both inputs; never fails.
 //! - [`CompiledModule`] and [`ModuleDiff`] are the input and output
 //!   types. Every axis of `ModuleDiff` exposes an `is_empty()` helper.
 //!
@@ -148,11 +151,14 @@ pub fn from_parsed_beam(parsed: &ParsedBeam<'_>) -> Result<CompiledModule, BeamD
     build::from_parsed_beam(parsed)
 }
 
-/// Walk two [`CompiledModule`] values once and produce a [`ModuleDiff`].
+/// Diff two [`CompiledModule`] values axis by axis and produce a
+/// [`ModuleDiff`].
 ///
 /// Total over both inputs. Because both inputs were already constructed
-/// successfully, the diff itself cannot fail. Each axis is computed
-/// independently.
+/// successfully, the diff itself cannot fail. Each axis (exports,
+/// imports, attributes, behaviours, compile info, and the abstract-form
+/// surface when present on both sides) is computed by its own
+/// independent projection over the inputs.
 pub fn diff_modules(left: &CompiledModule, right: &CompiledModule) -> ModuleDiff {
     diff::diff_modules(left, right)
 }

@@ -1,4 +1,5 @@
-//! Walk two [`CompiledModule`] values once and produce a [`ModuleDiff`].
+//! Diff two [`CompiledModule`] values axis by axis and produce a
+//! [`ModuleDiff`].
 //!
 //! Total over both inputs. No errors: because both inputs were
 //! constructed successfully, the diff itself cannot fail. Each axis is
@@ -377,7 +378,8 @@ fn diff_records(
 /// `RecordFieldsDiff` carries the set difference plus the `reordered`
 /// flag: `reordered = true` iff the fields surviving on both sides
 /// appear in a different relative order (OTP records are positionally
-/// indexed, so a reorder breaks every caller). The flag is computed
+/// indexed, so a reorder can break callers that use the affected
+/// positions). The flag is computed
 /// from the common-field subsequences independently of membership
 /// changes, so a mixed edit that also reorders survivors is reported.
 fn compare_record_fields(left: &[Atom], right: &[Atom]) -> Option<RecordFieldsDiff> {
@@ -632,7 +634,11 @@ mod tests {
     }
 
     #[test]
-    fn behaviours_added_via_either_spelling() {
+    fn behaviours_added_from_collapsed_set() {
+        // Spelling collapse (`behaviour` / `behavior`) happens at build
+        // time (`extract_behaviours_collapses_alternative_spelling` in
+        // build.rs); the diff sees the already-collapsed set, so one
+        // spelling here is enough to witness the added report.
         let mut right = empty_module();
         right.attributes = vec![(
             Atom::known("behaviour"),
@@ -644,10 +650,12 @@ mod tests {
     }
 
     #[test]
-    fn behaviours_collapse_alternative_spelling() {
-        // Both `behaviour` and `behavior` flow into the same set --
-        // collapsing happens at build time; here we just exercise the
-        // diff over the already-collapsed sets.
+    fn behaviours_equal_sets_report_no_change() {
+        // Spelling collapse (`behaviour` / `behavior`) happens at build
+        // time (`extract_behaviours_collapses_alternative_spelling` in
+        // build.rs); the diff sees the already-collapsed sets. Two sides
+        // that spell the attribute differently but project equal sets
+        // must still compare empty.
         let mut left = empty_module();
         left.attributes = vec![(
             Atom::known("behaviour"),
@@ -787,7 +795,11 @@ mod tests {
         let mut right = empty_module();
         right.compile_info = vec![(Atom::known("options"), Term::SmallInteger(99))];
         let d = diff_modules(&left, &right);
-        assert!(d.compile_info.options_changed.is_some());
+        assert_eq!(
+            d.compile_info.options_changed,
+            Some((vec![Term::Nil], vec![Term::SmallInteger(99)])),
+            "the typed slot must carry both sides' option values"
+        );
     }
 
     #[test]
@@ -926,8 +938,16 @@ mod tests {
             .other
             .get(&Atom::known("debug_info"))
             .expect("multi-value key should appear in other");
-        assert_eq!(entry.left.len(), 2, "all left values preserved");
-        assert_eq!(entry.right.len(), 2, "all right values preserved");
+        assert_eq!(
+            entry.left,
+            vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            "all left values preserved in order"
+        );
+        assert_eq!(
+            entry.right,
+            vec![Term::SmallInteger(1), Term::SmallInteger(3)],
+            "all right values preserved in order"
+        );
     }
 
     // -----------------------------------------------------------------
@@ -1015,9 +1035,10 @@ mod tests {
     }
 
     #[test]
-    fn native_records_detected_by_records_map() {
+    fn native_records_detected_by_absform_projection() {
         // Form::NativeRecord (EEP-79) must be diffed alongside Form::Record.
-        // This test exercises the records_map NativeRecord arm: a module
+        // This test exercises the NativeRecord arm of `project_absform`:
+        // a module
         // with only NativeRecord forms on the right side must show the record
         // as added, not silently dropped.
         let mut left = empty_module();

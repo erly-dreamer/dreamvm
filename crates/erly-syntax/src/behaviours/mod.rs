@@ -7,7 +7,11 @@
 //! from a `.beam` file via `erly-beam` and `erly_syntax::erl_ast`); the
 //! callback surface comes from the behaviour module's own `-callback`
 //! attributes, so it tracks the OTP version you run against with no
-//! hardcoded table.
+//! hardcoded table. Only declared `-callback` attributes are read: the
+//! legacy `behaviour_info/1` route (a behaviour exporting
+//! `behaviour_info/1` without `-callback` attributes) is not inferred
+//! here; callers that need such a surface must construct the
+//! [`CallbackSurface`] themselves.
 //!
 //! ## Quick start
 //!
@@ -137,6 +141,11 @@ pub fn discover_behaviours(module: &Module) -> Vec<DeclaredBehaviour> {
 /// Walks `-callback Name(...) -> ...` attributes and the
 /// `-optional_callbacks([Name/Arity, ...])` attribute. Multiple
 /// `-optional_callbacks` declarations are merged.
+///
+/// This is a pure projection of the parsed forms: unlike the compiler's
+/// `erl_lint` pass, it does not diagnose duplicate `-callback`
+/// identities or repeated optional entries. The legacy
+/// `behaviour_info/1` callback route is likewise not consulted.
 ///
 /// A malformed `-optional_callbacks` value (not a proper list, or any
 /// element that is not a `{Name, Arity}` 2-tuple) is dropped wholesale:
