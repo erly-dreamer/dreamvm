@@ -8,18 +8,19 @@
 //             continuation-machinery overhead.
 //
 //   small  -- A small term: `{ok, 42}`. Representative of the distribution
-//             decode hot path (PID, atom, small tuple).
+//             decode hot path (atom, small tuple).
 //
-//   1kb    -- A synthetic "record-like" tuple with strings, ints, and atoms.
+//   record -- A synthetic "record-like" tuple (~237 bytes encoded).
 //             Representative of BEAM chunk payloads.
 //
-//   1mb    -- The small term replicated until the encoded payload reaches ~1 MB.
-//             Tests throughput ceiling.
+//   1mb    -- The small term replicated until the encoded payload reaches
+//             >= 1 MB. Tests throughput ceiling.
 //
 //   64kb string -- A maximum-size STRING_EXT. Guards the memory-layout-sensitive
 //                  byte-list decode path.
 //
-// Each workload benchmarks both encode and decode.
+// Encode covers leaf, small, record, and 1mb; decode covers small, record,
+// 1mb, and the 64kb string (a decode-only input, so no encode case).
 //
 // Performance budget (from the scope doc):
 //   - Decode: >= 200 MB/s sustained on commodity x86_64 for the 1 MB workload.
@@ -40,7 +41,8 @@ fn small_term() -> Term {
 }
 
 fn medium_term() -> Term {
-    // Synthetic record-like tuple with various field types, targeting ~1 KB.
+    // Synthetic record-like tuple with various field types (~237 bytes
+    // encoded).
     Term::Tuple(vec![
         Term::Atom(Atom::known("record")),
         // name: a string (STRING_EXT of small ints)
@@ -92,16 +94,19 @@ fn medium_term() -> Term {
     ])
 }
 
-fn large_encoded_payload() -> Vec<u8> {
-    // Replicate the small term until the encoded payload is >= 1 MB.
-    let unit = encode_with_prefix(&small_term());
-    let copies = (1_000_000 / unit.len()).max(1);
+/// One flat list of `{ok, 42}` tuples sized so the encoded payload
+/// reaches at least 1 MB. Copy count derives from the term's in-list
+/// encoding (the prefixed unit minus the version byte); the list frame
+/// adds the version byte, the `LIST_EXT` header, and the `[]` tail, so
+/// the encoded size lands just above the target.
+fn large_list() -> Term {
+    let element_len = encode_with_prefix(&small_term()).len() - 1;
+    let copies = (1_000_000 / element_len).max(1);
     let elements: Vec<Term> = (0..copies).map(|_| small_term()).collect();
-    let big_list = Term::List {
+    Term::List {
         elements,
         tail: Box::new(Term::Nil),
-    };
-    encode_with_prefix(&big_list)
+    }
 }
 
 fn maximum_string_ext_payload() -> Vec<u8> {
@@ -114,16 +119,6 @@ fn maximum_string_ext_payload() -> Vec<u8> {
     encoded
 }
 
-fn large_term() -> Term {
-    let unit = encode_with_prefix(&small_term());
-    let copies = (1_000_000 / unit.len()).max(1);
-    let elements: Vec<Term> = (0..copies).map(|_| small_term()).collect();
-    Term::List {
-        elements,
-        tail: Box::new(Term::Nil),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Benchmark groups
 // ---------------------------------------------------------------------------
@@ -132,7 +127,7 @@ fn bench_encode(c: &mut Criterion) {
     let leaf = Term::SmallInteger(42);
     let small = small_term();
     let medium = medium_term();
-    let large = large_term();
+    let large = large_list();
 
     let leaf_encoded = encode_with_prefix(&leaf);
     let small_encoded = encode_with_prefix(&small);
@@ -152,7 +147,7 @@ fn bench_encode(c: &mut Criterion) {
     });
 
     group.throughput(Throughput::Bytes(medium_encoded.len() as u64));
-    group.bench_function(BenchmarkId::new("1kb", "record"), |b| {
+    group.bench_function(BenchmarkId::new("record", "237b"), |b| {
         b.iter(|| encode_with_prefix(criterion::black_box(&medium)));
     });
 
@@ -167,7 +162,7 @@ fn bench_encode(c: &mut Criterion) {
 fn bench_decode(c: &mut Criterion) {
     let small_bytes = encode_with_prefix(&small_term());
     let medium_bytes = encode_with_prefix(&medium_term());
-    let large_bytes = large_encoded_payload();
+    let large_bytes = encode_with_prefix(&large_list());
     let string_ext_bytes = maximum_string_ext_payload();
 
     // Every timed closure decodes an input its own setup built; assert
@@ -192,7 +187,7 @@ fn bench_decode(c: &mut Criterion) {
     });
 
     group.throughput(Throughput::Bytes(medium_bytes.len() as u64));
-    group.bench_function(BenchmarkId::new("1kb", "record"), |b| {
+    group.bench_function(BenchmarkId::new("record", "237b"), |b| {
         b.iter(|| decode_with_prefix(criterion::black_box(&medium_bytes)));
     });
 
@@ -212,10 +207,14 @@ fn bench_decode(c: &mut Criterion) {
 // Owned-payload extraction: the `into_*` family against the
 // `expect_*`-plus-clone shape it replaces.
 //
-// Both arms are measured on the same owned term so the comparison is the
-// payload copy and nothing else. `iter_batched` rebuilds the term per
-// iteration -- `into_*` consumes it -- and excludes that setup from the
-// timing, so what is measured is the extraction alone.
+// Both arms are measured on the same owned term shape, with
+// `iter_batched` rebuilding the term per iteration (`into_*` consumes
+// it) and excluding that setup from the timing. Each arm's input
+// teardown differs and stays inside its measurement: the clone arm
+// drops the original payload inside the timed routine, while `into_*`
+// moves the buffer into its return value, which criterion drops after
+// timing. So what is measured is the extraction plus teardown, and the
+// clone arm pays one payload-sized deallocation the move arm avoids.
 //
 // Workloads are the two real shapes the workspace was paying for: a
 // whole compiled BEAM module arriving as one `Term::Binary`, and an RPC
