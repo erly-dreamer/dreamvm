@@ -10,10 +10,13 @@
 //! shard's slot-table read lock and walks that shard's every slot. No wall-clock budget is
 //! asserted here.
 
+use std::sync::Arc;
+
 use dreamvm_bif_macro::bif;
 use dreamvm_core_actor::LingeringCodeProcess;
 use dreamvm_core_bif::registry::CoreBifRegistry;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
+use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::RawWord;
 use dreamvm_nif::imports::registered_beam_module_imports;
 use dreamvm_resources::{
@@ -24,10 +27,11 @@ use dreamvm_resources::{
 use crate::core_host::lookup_atom_existing;
 use crate::native_children::NativeChildHost;
 
-fn collect_dangling_imports(env: &CoreBifEnv<'_, '_, '_>) -> Vec<(String, String, u32)> {
-    let Some(code) =
-        NativeChildHost::for_vm(env.atoms).and_then(|host| host.node.core().current_code_server())
-    else {
+fn collect_dangling_imports(
+    env: &CoreBifEnv<'_, '_, '_>,
+    code: Option<&Arc<CodeServer>>,
+) -> Vec<(String, String, u32)> {
+    let Some(code) = code else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -86,12 +90,22 @@ fn build_crate_entry(
     env: &mut CoreBifEnv<'_, '_, '_>,
     info: &LoadedDevCrateInfo,
 ) -> Result<RawWord, BifErr> {
+    let pairs = crate_entry_pairs(env, info)?;
+    env.alloc_map_from_pairs(&pairs)
+}
+
+/// The shared `LoadedDevCrateInfo` encoding used by both the `code_info/0` summary
+/// entries and the `code_info/1` native-crate detail map.
+fn crate_entry_pairs(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    info: &LoadedDevCrateInfo,
+) -> Result<Vec<(RawWord, RawWord)>, BifErr> {
     let mut mod_terms = Vec::with_capacity(info.modules.len());
     for m in &info.modules {
         mod_terms.push(env.alloc_bytes(m.as_bytes())?);
     }
     let modules = env.alloc_proper_list(&mod_terms)?;
-    let pairs = [
+    Ok(vec![
         (
             env.intern_atom("generation")?,
             env.alloc_u64(u64::from(info.current_gen)),
@@ -109,8 +123,7 @@ fn build_crate_entry(
             env.intern_atom("retained_generations")?,
             env.alloc_u64(u64::from(info.retained_generations)),
         ),
-    ];
-    env.alloc_map_from_pairs(&pairs)
+    ])
 }
 
 fn unpack_cur_mfa(packed: u64) -> Option<(u32, u32, u8)> {
@@ -132,7 +145,9 @@ fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifE
     let dev_reload = code.as_ref().is_some_and(|cs| cs.is_dev_reload_enabled());
     let dev_epoch = code.as_ref().map_or(0, |cs| cs.dev_epoch());
 
-    let old_module_names: Vec<String> = match code.as_ref() {
+    // Publish the name-sorted order the public report documents;
+    // `modules_with_old_code` sorts by numeric atom ID instead.
+    let mut old_module_names: Vec<String> = match code.as_ref() {
         Some(cs) => cs
             .modules_with_old_code()
             .into_iter()
@@ -140,6 +155,7 @@ fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifE
             .collect(),
         None => Vec::new(),
     };
+    old_module_names.sort();
 
     let active_layouts = dev_resource_layouts_snapshot();
     let stale_resources: u64 = match code.as_ref() {
@@ -147,10 +163,14 @@ fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifE
             let live = cs.resources.live_dev_resources();
             live.into_iter()
                 .filter(|slot| {
-                    active_layouts
-                        .iter()
-                        .find(|m| m.type_name == slot.layout.type_name)
-                        .is_some_and(|m| m.layout_hash != slot.layout.layout_hash)
+                    // `active_layouts` is sorted by `type_name`; jump straight to
+                    // the first entry a linear scan would have matched.
+                    let first =
+                        active_layouts.partition_point(|m| m.type_name < slot.layout.type_name);
+                    active_layouts.get(first).is_some_and(|m| {
+                        m.type_name == slot.layout.type_name
+                            && m.layout_hash != slot.layout.layout_hash
+                    })
                 })
                 .count() as u64
         }
@@ -158,7 +178,7 @@ fn build_code_info_all(env: &mut CoreBifEnv<'_, '_, '_>) -> Result<RawWord, BifE
     };
 
     let crates = merged_native_crates();
-    let dangling = collect_dangling_imports(env);
+    let dangling = collect_dangling_imports(env, code.as_ref());
 
     let mut old_mods = Vec::with_capacity(old_module_names.len());
     for name in &old_module_names {
@@ -303,31 +323,8 @@ fn build_code_info_crate(
     env: &mut CoreBifEnv<'_, '_, '_>,
     crate_info: &LoadedDevCrateInfo,
 ) -> Result<RawWord, BifErr> {
-    let mut mod_terms = Vec::with_capacity(crate_info.modules.len());
-    for m in &crate_info.modules {
-        mod_terms.push(env.alloc_bytes(m.as_bytes())?);
-    }
-    let modules = env.alloc_proper_list(&mod_terms)?;
-    let pairs = [
-        (
-            env.intern_atom("generation")?,
-            env.alloc_u64(u64::from(crate_info.current_gen)),
-        ),
-        (env.intern_atom("kind")?, env.intern_atom("native_crate")?),
-        (env.intern_atom("modules")?, modules),
-        (
-            env.intern_atom("name")?,
-            env.alloc_bytes(crate_info.crate_name.as_bytes())?,
-        ),
-        (
-            env.intern_atom("pinned_bytes")?,
-            env.alloc_u64(crate_info.total_pinned_bytes),
-        ),
-        (
-            env.intern_atom("retained_generations")?,
-            env.alloc_u64(u64::from(crate_info.retained_generations)),
-        ),
-    ];
+    let mut pairs = crate_entry_pairs(env, crate_info)?;
+    pairs.push((env.intern_atom("kind")?, env.intern_atom("native_crate")?));
     env.alloc_map_from_pairs(&pairs)
 }
 

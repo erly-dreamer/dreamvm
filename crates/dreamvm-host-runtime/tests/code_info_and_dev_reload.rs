@@ -1,5 +1,8 @@
-//! Integration tests for `dreamvm:code_info/0,1` (`< 200 us` non-blocking scan, zero `sys:get_state/2`)
-//! and `VmConfig::enable_dev_reload()`.
+//! Integration tests for `dreamvm:code_info/0,1` and `VmConfig::enable_dev_reload()`.
+//!
+//! The timed assertion bounds one full SDK evaluation round trip, not an isolated
+//! scan measurement; the implementation's RPC-free, lock-bearing read path is
+//! documented in `src/code_info.rs`.
 
 #![cfg(feature = "beam-std")]
 #![forbid(unsafe_code)]
@@ -85,6 +88,40 @@ loop(State) ->
 "#,
     );
 
+    // A second old-code module whose atom ID interns AFTER `dev_lingering_probe`
+    // but whose name sorts BEFORE it, so the summary's `old_modules` order is
+    // observable.
+    let peer_v1_beam = compile_erl_bytes(
+        &otp,
+        "dev_a_old_code_peer",
+        r#"
+-module(dev_a_old_code_peer).
+-export([version/0, loop/1]).
+
+version() -> 1.
+
+loop(State) ->
+    receive
+        stop -> State
+    end.
+"#,
+    );
+    let peer_v2_beam = compile_erl_bytes(
+        &otp,
+        "dev_a_old_code_peer",
+        r#"
+-module(dev_a_old_code_peer).
+-export([version/0, loop/1]).
+
+version() -> 2.
+
+loop(State) ->
+    receive
+        stop -> State
+    end.
+"#,
+    );
+
     let inspector_beam = compile_erl_bytes(
         &otp,
         "dev_code_info_inspector",
@@ -94,8 +131,13 @@ loop(State) ->
 
 check_summary() ->
     Info = dreamvm:code_info(),
+    Old = maps:get(old_modules, Info),
+    %% `dev_a_old_code_peer` interns after `dev_lingering_probe` (higher atom
+    %% ID) but sorts before it by name, so only a name-sorted report passes.
     {maps:get(dev_reload, Info),
-     lists:member(dev_lingering_probe, maps:get(old_modules, Info)),
+     lists:member(dev_lingering_probe, Old),
+     lists:member(dev_a_old_code_peer, Old),
+     Old == lists:sort(Old),
      is_list(maps:get(native_crates, Info)),
      is_integer(maps:get(stale_resources, Info))}.
 
@@ -119,7 +161,7 @@ check_module(Mod, ExpectedPid) ->
             .with_beam_bytes(inspector_beam.clone()),
     )
     .expect("plain VM starts");
-    let (plain_dev, _, _, _): (bool, bool, bool, bool) = plain_vm
+    let (plain_dev, _, _, _, _, _): (bool, bool, bool, bool, bool, bool) = plain_vm
         .node()
         .eval_blocking(
             "dev_code_info_inspector",
@@ -140,6 +182,7 @@ check_module(Mod, ExpectedPid) ->
             .enable_dev_reload()
             .library_dir(otp.root().join("lib"))
             .with_beam_bytes(v1_beam)
+            .with_beam_bytes(peer_v1_beam)
             .with_beam_bytes(inspector_beam),
     )
     .expect("dev VM starts");
@@ -175,8 +218,27 @@ check_module(Mod, ExpectedPid) ->
         .expect("version 2");
     assert_eq!(v2, 2);
 
+    node.load_beam_bytes(&peer_v2_beam)
+        .expect("hot-load peer v2");
+    let peer_v2: i64 = node
+        .eval_blocking(
+            "dev_a_old_code_peer",
+            "version",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("peer version 2");
+    assert_eq!(peer_v2, 2);
+
     let t0 = Instant::now();
-    let (is_dev, has_old_mod, crates_list, stale_int): (bool, bool, bool, bool) = node
+    let (is_dev, has_old_mod, has_peer_old, old_sorted, crates_list, stale_int): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = node
         .eval_blocking(
             "dev_code_info_inspector",
             "check_summary",
@@ -187,6 +249,11 @@ check_module(Mod, ExpectedPid) ->
     let elapsed = t0.elapsed();
     assert!(is_dev);
     assert!(has_old_mod);
+    assert!(has_peer_old, "the peer's unpurged old module is reported");
+    assert!(
+        old_sorted,
+        "old_modules must be name-sorted, not atom-ID-ordered"
+    );
     assert!(crates_list);
     assert!(stale_int);
     assert!(
@@ -290,7 +357,7 @@ dyn_added() -> 10.
         native_impl: "neg_ic_crate",
         origin: "code_info_and_dev_reload",
     };
-    let _ = CoreBifRegistry::upsert_dev_bif(&DYN_REG, "neg_ic_crate", 1);
+    CoreBifRegistry::upsert_dev_bif(&DYN_REG, "neg_ic_crate", 1).expect("dev row");
 
     // Next call on the dev-reload VM re-probes negative BifIC and immediately returns 777!
     let after: i64 = node
@@ -302,6 +369,11 @@ dyn_added() -> 10.
         )
         .expect("second call after dev BIF upsert");
     assert_eq!(after, 777);
+
+    // Retire the process-wide dev registration so the fixture leaves no custody.
+    let outcome = CoreBifRegistry::retire_dev_bifs("neg_ic_crate", 2);
+    assert_eq!(outcome.retired, [("neg_ic_probe", "dyn_added", 0)]);
+    assert!(outcome.kept.is_empty());
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

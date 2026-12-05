@@ -209,8 +209,8 @@ walks that shard's slots, so its cost scales with the shard count.
 - `dreamvm:code_info()` returns a map with keys:
   - `dev_reload`: `true` or `false`
   - `dev_epoch`: non-negative integer incremented on dev reloads
-  - `old_modules`: sorted list of loaded module atoms holding unpurged `old`
-    code
+  - `old_modules`: name-sorted list of loaded module atoms holding unpurged
+    `old` code
   - `native_crates`: list of `#{name => binary(), generation => integer(),
     retained_generations => integer(), pinned_bytes => integer(), modules =>
     [binary()]}`
