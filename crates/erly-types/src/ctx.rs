@@ -231,6 +231,12 @@ pub struct TypeCtx {
     /// `true` while a top-level bounded lattice op (`sup` / `inf` /
     /// `is_subtype_in` / `is_empty_in`) is in flight.
     pub(crate) bdd_op_toplevel: Cell<bool>,
+    /// Set when a recursive user-type body unfolding gave up at the
+    /// configured `expand_depth` cap during the in-flight emptiness
+    /// walk. Subset proofs that receive a conservative `false` answer
+    /// consult this flag to tell a decided "inhabited" apart from an
+    /// inconclusive descent; reset at the `is_empty_bdd` entry.
+    pub(crate) bdd_unfold_gave_up: Cell<bool>,
 }
 
 impl Default for TypeCtx {
@@ -260,6 +266,7 @@ impl TypeCtx {
             expand_depth: Cell::new(0),
             bdd_node_count: Cell::new(0),
             bdd_op_toplevel: Cell::new(false),
+            bdd_unfold_gave_up: Cell::new(false),
         }
     }
 
@@ -302,6 +309,7 @@ impl TypeCtx {
             expand_depth: Cell::new(0),
             bdd_node_count: Cell::new(0),
             bdd_op_toplevel: Cell::new(false),
+            bdd_unfold_gave_up: Cell::new(false),
         }
     }
 

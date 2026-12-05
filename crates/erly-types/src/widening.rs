@@ -138,7 +138,11 @@ pub(crate) struct ExpandDepthGuard<'ctx> {
 impl<'ctx> ExpandDepthGuard<'ctx> {
     /// Try to enter a recursive expansion. Returns `Some(guard)` when the
     /// `expand_depth` cap permits another level, `None` otherwise. A cap
-    /// of `0` is treated as uncapped.
+    /// of `0` is treated as uncapped. A refused entry records the
+    /// inconclusive descent in the ctx's `bdd_unfold_gave_up` flag so
+    /// enclosing subset proofs can give up instead of reading the
+    /// conservative `false` as a decided "inhabited" (the flag resets at
+    /// the next `is_empty_bdd` entry).
     pub(crate) fn enter(ctx: &'ctx TypeCtx) -> Option<Self> {
         let cap = ctx.widening().expand_depth;
         if cap == 0 {
@@ -146,6 +150,7 @@ impl<'ctx> ExpandDepthGuard<'ctx> {
         }
         let depth = ctx.expand_depth.get();
         if depth >= cap {
+            ctx.bdd_unfold_gave_up.set(true);
             None
         } else {
             ctx.expand_depth.set(depth + 1);

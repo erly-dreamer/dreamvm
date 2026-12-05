@@ -333,6 +333,40 @@ fn expand_depth_caps_unfolding_of_a_type_chain() {
     );
 }
 
+/// A function type whose domain unfolds to `none()` through an alias
+/// chain is inhabited: an arrow over an empty domain is satisfied
+/// vacuously by every function (Frisch's subset rule requires a non-empty
+/// candidate domain). When `expand_depth` stops the domain proof, the
+/// subset walk must give up instead of reading the undecided "not
+/// proven empty" domain as inhabited and claiming the line empty from
+/// the `none()` range.
+#[test]
+fn function_domain_at_the_unfold_limit_stays_conservative() {
+    let build = |ctx: &TypeCtx| -> erly_types::Type {
+        // -type a() :: b().  -type b() :: none().
+        let b = type_ref("m", "b", 0);
+        let a = type_ref("m", "a", 0);
+        ctx.define_body(&a, 0, ctx.user_type(b.clone(), vec![]));
+        ctx.define_body(&b, 0, ctx.none());
+        ctx.function(vec![ctx.user_type(a, vec![])], ctx.none())
+    };
+
+    let free_ctx = TypeCtx::with_widening(uncapped());
+    assert!(
+        !ops::is_empty(&free_ctx, build(&free_ctx)),
+        "uncapped: the empty domain proves vacuous inhabitation"
+    );
+
+    let capped = TypeCtx::with_widening(WideningParams {
+        expand_depth: 1,
+        ..uncapped()
+    });
+    assert!(
+        !ops::is_empty(&capped, build(&capped)),
+        "a domain proof at the unfold limit gives up instead of claiming empty"
+    );
+}
+
 // --- expand_limit ---------------------------------------------------------
 
 #[test]

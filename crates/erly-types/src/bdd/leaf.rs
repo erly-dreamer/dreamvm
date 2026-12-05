@@ -29,6 +29,11 @@ use crate::kind::{
 /// opaque values transparently. `None` (or any other module) preserves
 /// the conservative always-opaque behaviour.
 pub fn is_empty_bdd(ctx: &TypeCtx, t: Type, current_module: Option<&ModuleRef>) -> bool {
+    // Start each outermost emptiness walk with a clean unfold-limit
+    // record; nested proofs (per-kind checks, subset walks) leave the
+    // flag untouched so a give-up stays visible to every consumer inside
+    // this walk.
+    ctx.bdd_unfold_gave_up.set(false);
     is_empty_with_assumptions(ctx, t, &HashMap::new(), current_module)
 }
 
@@ -517,6 +522,15 @@ fn check_function_kind(
         }
     }
 
+    // The classification loops above decide `range_is_top` through
+    // emptiness proofs. One that reached the unfolding limit leaves the
+    // top-range classification undecided, so the bucket checks below
+    // would run on a guessed shape; give up with the conservative
+    // non-empty answer instead.
+    if ctx.bdd_unfold_gave_up.get() {
+        return false;
+    }
+
     let any_positive =
         !pos_by_arity.is_empty() || has_function_any_pos || !pos_any_arity_ranges.is_empty();
 
@@ -756,7 +770,7 @@ fn frisch_arrows_empty(
     // next layer before descending, so no subset-sized table or per-subset
     // allocation is needed.
     let mut domain_scratch = vec![vec![any; arity]; live_n + 1];
-    if positive_subsets_empty(
+    match positive_subsets_empty(
         ctx,
         pos,
         neg,
@@ -768,7 +782,14 @@ fn frisch_arrows_empty(
         any,
         &mut domain_scratch,
     ) {
-        return true;
+        Some(true) => return true,
+        // A subset walk that reached the unfolding limit has not decided
+        // anything: an undecided domain must not be read as inhabited,
+        // or a vacuous domain would let a later range check claim an
+        // emptiness no function refutes. Give up (the caller reads the
+        // conservative non-empty answer).
+        None => return false,
+        Some(false) => {}
     }
 
     // Phase 2: canonical Lemma A.1 witness search.
@@ -779,12 +800,23 @@ fn frisch_arrows_empty(
         .iter()
         .map(|(domain, _)| encode_input(ctx, domain))
         .collect();
-    let mut possible_witnesses: Vec<bool> = neg_inputs
-        .iter()
-        .map(|input| {
-            is_subtype_with_assumptions(ctx, *input, domain_union_full, assumptions, current_module)
-        })
-        .collect();
+    let mut possible_witnesses: Vec<bool> = Vec::with_capacity(neg_inputs.len());
+    for input in &neg_inputs {
+        let possible = is_subtype_with_assumptions(
+            ctx,
+            *input,
+            domain_union_full,
+            assumptions,
+            current_module,
+        );
+        if ctx.bdd_unfold_gave_up.get() {
+            // The coverage proof reached the unfolding limit; discarding
+            // the witness on an undecided answer could report the line
+            // empty. Give up with the conservative non-empty answer.
+            return false;
+        }
+        possible_witnesses.push(possible);
+    }
 
     if possible_witnesses.iter().any(|possible| *possible) {
         retain_frisch_witnesses(
@@ -802,6 +834,12 @@ fn frisch_arrows_empty(
             any,
             &mut possible_witnesses,
         );
+        // A witness-retention proof that hit the unfolding limit may have
+        // discarded witnesses undecidedly, so its result is only trusted
+        // when every proof inside decided.
+        if ctx.bdd_unfold_gave_up.get() {
+            return false;
+        }
     }
     possible_witnesses.into_iter().any(|possible| possible)
 }
@@ -811,6 +849,13 @@ fn frisch_arrows_empty(
 /// `domain_scratch[depth]` is the component-wise domain intersection for the
 /// currently selected subset. If adding an arrow makes that domain empty, all
 /// supersets on that branch are also empty and can be skipped.
+///
+/// Returns `Some(true)` when a subset proves the line empty,
+/// `Some(false)` when every subset was refuted by decided proofs, and
+/// `None` when a domain proof reached the unfolding limit
+/// (`bdd_unfold_gave_up`): an undecided domain must not be read as
+/// inhabited, or a vacuous domain would let the range check claim an
+/// emptiness no function refutes.
 #[allow(clippy::too_many_arguments)]
 fn positive_subsets_empty(
     ctx: &TypeCtx,
@@ -823,7 +868,7 @@ fn positive_subsets_empty(
     depth: usize,
     range: Type,
     domain_scratch: &mut [Vec<Type>],
-) -> bool {
+) -> Option<bool> {
     for live_index in start..live.len() {
         let (domain, arrow_range) = &pos[live[live_index]];
         let domain_empty = {
@@ -833,9 +878,13 @@ fn positive_subsets_empty(
             for (output, (left, right)) in next.iter_mut().zip(current.iter().zip(domain.iter())) {
                 *output = bdd_and(ctx, *left, *right);
             }
-            next.iter().any(|component| {
+            let any_empty = next.iter().any(|component| {
                 is_empty_with_assumptions(ctx, *component, assumptions, current_module)
-            })
+            });
+            if ctx.bdd_unfold_gave_up.get() {
+                return None;
+            }
+            any_empty
         };
         if domain_empty {
             continue;
@@ -843,7 +892,7 @@ fn positive_subsets_empty(
 
         let next_range = bdd_and(ctx, range, *arrow_range);
         if is_empty_with_assumptions(ctx, next_range, assumptions, current_module) {
-            return true;
+            return Some(true);
         }
         let domain = &domain_scratch[depth + 1];
         let covered_by_negative = neg.iter().any(|(negative_domain, negative_range)| {
@@ -867,24 +916,27 @@ fn positive_subsets_empty(
                     current_module,
                 )
         });
-        if covered_by_negative
-            || positive_subsets_empty(
-                ctx,
-                pos,
-                neg,
-                live,
-                assumptions,
-                current_module,
-                live_index + 1,
-                depth + 1,
-                next_range,
-                domain_scratch,
-            )
-        {
-            return true;
+        if covered_by_negative {
+            return Some(true);
+        }
+        match positive_subsets_empty(
+            ctx,
+            pos,
+            neg,
+            live,
+            assumptions,
+            current_module,
+            live_index + 1,
+            depth + 1,
+            next_range,
+            domain_scratch,
+        ) {
+            Some(true) => return Some(true),
+            None => return None,
+            Some(false) => {}
         }
     }
-    false
+    Some(false)
 }
 
 /// Apply Lemma A.1 condition 2 to every proper positive-arrow subset.
