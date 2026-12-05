@@ -16,22 +16,20 @@
 //! escript compiles the suite and drives `ct:run_test/1` with an explicit
 //! `logdir`, emitting two deterministic `tag|value` lines:
 //!
-//! * `ct_result|{Ok, Failed, {UserSkip, AutoSkip}}` -- CT's own pass/fail tally,
-//! * `ct_logs|{IndexHtml, AllRunsHtml, CtRunDirCount}` -- the generated
-//!   log-structure shape (the `index.html` + `all_runs.html` roots and the
-//!   `ct_run.<node>.<ts>` run directory CT writes).
+//! * `ct_result|{Ok, Failed, {UserSkip, AutoSkip}}`: CT's own pass/fail tally,
+//! * `ct_logs|{IndexHtml, AllRunsHtml, CtRunIsDir}`: the generated
+//!   log-structure shape (the `index.html` + `all_runs.html` roots and, for
+//!   each `ct_run.<node>.<ts>` entry CT writes, whether it is a directory).
 //!
-//! Each engine runs in its own working directory (its own compiled suite + log
-//! tree) so the runs never collide; the two `tag|value` lines must be identical:
+//! Each engine gets its own staged directory (its own compiled suite + log
+//! tree), passed to the driver as paths, so the runs never collide; the two
+//! `tag|value` lines must be identical:
 //! the same tests pass and fail, tallied the same, producing the same log
 //! structure. The whole run is process/timer/IO-heavy, which also exercises
 //! DREAM's escript boot-eval robustness under a realistic quiescing workload.
 //!
-//! If this PASSES, Common Test end-to-end was already at parity. If it FAILS,
-//! the gap routes into DREAM's process model / timer / IO-capture substrate or
-//! the CT auto-load path, never `test_server`/`ct_*` `.beam`. (This proves the
-//! core `ct:run_test` path; CT breadth -- `ct_peer`/`ct_master`, hooks, cover,
-//! event handlers -- remains separately scheduled.)
+//! This covers the core `ct:run_test` path; CT breadth (`ct_peer`/`ct_master`,
+//! hooks, cover, event handlers) has its own differentials.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -83,7 +81,8 @@ main([Dir, LogDir]) ->
     io:format("ct_logs|~p~n",
               [{filelib:is_regular(filename:join(LogDir, "index.html")),
                 filelib:is_regular(filename:join(LogDir, "all_runs.html")),
-                length(filelib:wildcard(filename:join(LogDir, "ct_run.*")))}]),
+                [filelib:is_dir(Run)
+                 || Run <- filelib:wildcard(filename:join(LogDir, "ct_run.*"))]}]),
     halt(0).
 "#;
 
@@ -117,10 +116,10 @@ fn run_driver(bin: &Path, prefix_args: &[&str], work: &Path, otp_root: &Path) ->
 
 /// A full `ct:run_test/1` produces byte-identical results on DREAM (`dreamvm
 /// escript` -- real `common_test` `.beam` over DREAM's native process model) and
-/// OTP 29.0.5 (`escript`): the same 2-ok/1-failed tally and the same generated
+/// the pinned OTP (`escript`): the same 2-ok/1-failed tally and the same generated
 /// log structure. OTP runs live as a sanity gate.
 #[test]
-#[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -p dreamvm-cli --test cli_tools_build dream_common_test_suite -- --ignored`"]
 fn dream_common_test_suite_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_common_test_suite_matches_otp requires mise-pinned OTP");
@@ -139,7 +138,7 @@ fn dream_common_test_suite_matches_otp() {
     // and a generated log tree, or the harness is broken and the diff is moot.
     assert_eq!(
         otp_lines,
-        vec!["ct_result|{2,1,{0,0}}", "ct_logs|{true,true,1}"],
+        vec!["ct_result|{2,1,{0,0}}", "ct_logs|{true,true,[true]}"],
         "sanity: pinned OTP ct:run_test produced unexpected signals:\n{}",
         otp_lines.join("\n")
     );
@@ -147,8 +146,6 @@ fn dream_common_test_suite_matches_otp() {
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM common_test run diverged from the pinned OTP (a divergence routes into \
-         DREAM's process model / timer / IO substrate or the CT auto-load path, \
-         never test_server/ct_*.beam)"
+        "DREAM common_test run diverged from the pinned OTP"
     );
 }

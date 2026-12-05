@@ -42,17 +42,21 @@
 //!   remote cases actually executed rather than the tally being reported by
 //!   something local.
 //!
-//! Skips (never fails the gate) when the pinned OTP is absent, or the private
-//! epmd / test node cannot start.
+//! Skips (never fails the gate) when the pinned OTP is absent, the private epmd
+//! does not accept connections, a scratch directory cannot be created, the
+//! test node cannot be spawned, or the host name cannot be read. A test node
+//! that spawns but exits or never reports ready fails the test, as does a
+//! master that cannot reach it.
 
 use dreamvm_test::toolchain::free_port;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 use crate::support;
+
+use support::OwnedChild;
 
 /// Two passing cases and one failure, so the tally has a non-trivial shape that
 /// a partial or fabricated result cannot accidentally match. `tc_ok1` writes a
@@ -71,63 +75,61 @@ tc_ok2(_) -> ok.
 tc_bad(_) -> ct:fail(deliberate).
 "#;
 
-/// A scratch directory under the worktree's on-disk target, retained on failure.
+/// A unique scratch directory under Cargo's on-disk `CARGO_TARGET_TMPDIR`,
+/// retained on failure.
 ///
-/// Not `/tmp`: the development host mounts it as tmpfs, and a Common Test run
-/// writes a whole log tree.
+/// Not the system temporary directory, which may be tmpfs, and a Common Test
+/// run writes a whole log tree.
 struct ScratchDir {
-    path: PathBuf,
+    dir: Option<tempfile::TempDir>,
 }
 
 impl ScratchDir {
     fn new(label: &str) -> std::io::Result<Self> {
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = base.join(format!("{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{label}-"))
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+        Ok(Self { dir: Some(dir) })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.as_ref().expect("scratch dir is live").path()
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else { return };
         if std::thread::panicking() {
             eprintln!(
                 "CTmaster diagnostic files retained at {}",
-                self.path.display()
+                dir.keep().display()
             );
-        } else {
-            let _ = std::fs::remove_dir_all(&self.path);
+        } else if let Err(error) = dir.close() {
+            eprintln!("CTmaster scratch cleanup failed: {error}");
         }
     }
 }
 
-struct ChildGuard {
-    child: Child,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let group = rustix::process::Pid::from_raw(self.child.id() as i32)
-            .expect("spawned child has a positive pid");
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+/// Start a private epmd and wait, within `deadline`, until it accepts
+/// connections.
+fn start_epmd(otp_root: &Path, port: u16, deadline: Instant) -> std::io::Result<OwnedChild> {
+    let epmd = OwnedChild::try_spawn(
+        Command::new(otp_root.join("bin/epmd"))
+            .env("ERL_EPMD_PORT", port.to_string())
+            .args(["-port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )?;
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::other(format!(
+                "epmd did not accept connections on port {port}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-fn start_epmd(otp_root: &Path, port: u16) -> std::io::Result<ChildGuard> {
-    let child = Command::new(otp_root.join("bin/epmd"))
-        .env("ERL_EPMD_PORT", port.to_string())
-        .args(["-port", &port.to_string()])
-        .process_group(0)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    std::thread::sleep(Duration::from_millis(300));
-    Ok(ChildGuard { child })
+    Ok(epmd)
 }
 
 /// The engine under test, which decides both which binary runs the master and
@@ -150,7 +152,7 @@ fn engine_command(engine: Engine, otp_root: &Path) -> Command {
     }
 }
 
-/// The master escript body, as a single `-eval` sequence.
+/// The master node's `-eval` sequence.
 ///
 /// `spec_count` collapses `ct_master:run/1`'s `[{SpecFiles, Result}]` to the
 /// number of specs plus the result atom, so the temp path in `SpecFiles` never
@@ -185,93 +187,62 @@ fn master_eval_src(uname: &str, test_node: &str, cookie: &str, dir: &Path) -> St
     )
 }
 
-/// A tiny helper module compiled beside the suite: find the master log's
-/// `TEST RESULTS` entry for `Node` and return the tally text.
+/// A tiny helper module compiled beside the suite: return the master's
+/// verdict for `Node` from the `TEST RESULTS` block of the run's
+/// `ct_master_log.html`.
 ///
-/// `ct_master_logs` writes the master HTML log with one line per node in the
-/// form `<node>______{Ok,Failed,{US,AS}}` (or `nodedown`). Scraping that line
-/// is how this test observes what the master concluded, which is the exact
-/// value that regressed.
+/// `ct_master` logs that block once, with a line per node in the form
+/// `<node>______{Ok,Failed,{US,AS}}` (or `nodedown`). Scraping that line is how
+/// this test observes what the master concluded, which is the exact value that
+/// regressed. Anything other than one log, one block, and one line for the
+/// node in that block returns a tagged diagnostic instead.
 const SCRAPE_ERL: &str = r#"-module(ctm_scrape).
 -export([tally/2]).
 
 tally(LogDir, Node) ->
-    case filelib:wildcard(filename:join([LogDir, "*", "*.html"]))
-         ++ filelib:wildcard(filename:join(LogDir, "*.html")) of
-        [] -> no_log;
-        Files -> scan(Files, Node, no_entry)
-    end.
-
-scan([], _Node, Acc) -> Acc;
-scan([File | Rest], Node, Acc) ->
-    case file:read_file(File) of
-        {ok, Bin} ->
-            case entry(binary_to_list(Bin), Node) of
-                no_entry -> scan(Rest, Node, Acc);
-                Found -> Found
+    case filelib:wildcard(filename:join([LogDir, "ct_master_run.*", "ct_master_log.html"])) of
+        [Log] ->
+            case file:read_file(Log) of
+                {ok, Bin} -> results(binary_to_list(Bin), Node);
+                {error, Reason} -> {read_error, Reason}
             end;
-        _ ->
-            scan(Rest, Node, Acc)
+        Logs ->
+            {master_logs, length(Logs)}
     end.
 
-%% The master log line is `<node>` followed by underscore padding and then the
-%% verdict, which is either a `{_,_,{_,_}}` tally or the atom `nodedown`.
-entry(Text, Node) ->
-    case string:find(Text, Node ++ "_") of
-        nomatch -> no_entry;
-        Tail ->
-            Rest = string:trim(lists:nthtail(length(Node), Tail), leading, "_"),
-            [Line | _] = string:lexemes(Rest, "\n<"),
-            string:trim(Line)
+results(Text, Node) ->
+    case string:split(Text, "*** TEST RESULTS</b>", all) of
+        [_, After] ->
+            [Block | _] = string:split(After, "</pre>"),
+            Prefix = Node ++ "_",
+            case [L || L <- string:lexemes(Block, "\n"), lists:prefix(Prefix, L)] of
+                [Line] -> string:trim(string:trim(lists:nthtail(length(Node), Line), leading, "_"));
+                Lines -> {node_lines, Lines}
+            end;
+        Parts ->
+            {results_blocks, length(Parts) - 1}
     end.
 "#;
 
-fn stdout_of(cmd: &mut Command, deadline: Instant) -> String {
-    use std::io::Read;
-
+/// Run `cmd` to completion within what is left of `deadline` and return its
+/// stdout, failing on a non-zero exit or on the deadline.
+fn stdout_of(cmd: Command, deadline: Instant) -> String {
+    let remaining = deadline.saturating_duration_since(Instant::now());
     assert!(
-        Instant::now() < deadline,
+        !remaining.is_zero(),
         "CTmaster transaction deadline elapsed before {cmd:?}"
     );
     let program = format!("{cmd:?}");
-    let child = cmd
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn failed");
-    let mut guard = ChildGuard { child };
-    let mut stdout = guard.child.stdout.take().expect("piped stdout");
-    let mut stderr = guard.child.stderr.take().expect("piped stderr");
-    let stdout = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let stderr = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let status = loop {
-        match guard.child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => break Err("shared transaction deadline elapsed".to_owned()),
-            Err(error) => break Err(format!("wait failed: {error}")),
-        }
-    };
-    // Reap and close descendants' inherited pipes before joining readers.
-    drop(guard);
-    let stdout = stdout.join().expect("stdout reader").expect("read stdout");
-    let stderr = stderr.join().expect("stderr reader").expect("read stderr");
+    let run = support::run_bounded(cmd, remaining);
     assert!(
-        status.as_ref().is_ok_and(std::process::ExitStatus::success),
-        "CTmaster program {program} failed: {status:?}\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
+        !run.timed_out && run.status.success(),
+        "CTmaster program {program} failed (timed out: {}): {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.timed_out,
+        run.status,
+        run.stdout,
+        run.stderr
     );
-    String::from_utf8_lossy(&stdout).into_owned()
+    run.stdout
 }
 
 fn ctm_lines(out: &str) -> Vec<String> {
@@ -297,12 +268,9 @@ fn run_engine(
     std::fs::create_dir_all(dir.join("nodelogs")).expect("nodelogs");
     std::fs::create_dir_all(dir.join("masterlogs")).expect("masterlogs");
     for src in ["ctm_SUITE.erl", "ctm_scrape.erl"] {
-        stdout_of(
-            Command::new(otp_root.join("bin/erlc"))
-                .current_dir(dir)
-                .arg(src),
-            deadline,
-        );
+        let mut erlc = Command::new(otp_root.join("bin/erlc"));
+        erlc.current_dir(dir).arg(src);
+        stdout_of(erlc, deadline);
     }
 
     // The test node: a plain node of the engine under test, alive for the whole
@@ -312,8 +280,7 @@ fn run_engine(
         Instant::now() < deadline,
         "CTmaster transaction deadline before node start"
     );
-    let node = node_cmd
-        .process_group(0)
+    node_cmd
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         // Only the test node knows where the probe goes, so a probe file can
         // only have been written by a case that really ran there.
@@ -327,30 +294,34 @@ fn run_engine(
             cookie,
             "-pa",
             ".",
+            // Distribution is up before `-eval` runs, so the ready file means
+            // the node is registered with epmd.
             "-eval",
-            "receive after infinity -> ok end.",
+            "ok = file:write_file(\"node.ready\", <<>>), receive after infinity -> ok end.",
         ])
         // The remote controller reports its progress here. File-backed output
         // cannot block a live peer on an undrained pipe during a stalled run.
         .stdout(std::fs::File::create(dir.join("node.stdout")).expect("create node stdout"))
-        .stderr(std::fs::File::create(dir.join("node.stderr")).expect("create node stderr"))
-        .spawn()
-        .ok()?;
-    let _node = ChildGuard { child: node };
-    std::thread::sleep(
-        Duration::from_millis(2500).min(deadline.saturating_duration_since(Instant::now())),
-    );
+        .stderr(std::fs::File::create(dir.join("node.stderr")).expect("create node stderr"));
+    let mut node = OwnedChild::try_spawn(&mut node_cmd).ok()?;
+    while !dir.join("node.ready").is_file() {
+        let exited = node.try_wait().expect("poll test node");
+        assert!(
+            exited.is_none() && Instant::now() < deadline,
+            "CTmaster test node did not report ready (exit: {exited:?})\nstdout:\n{}\nstderr:\n{}",
+            std::fs::read_to_string(dir.join("node.stdout")).unwrap_or_default(),
+            std::fs::read_to_string(dir.join("node.stderr")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
-    let host = stdout_of(
-        Command::new(otp_root.join("bin/erl"))
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .args([
-                "-noshell",
-                "-eval",
-                "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
-            ]),
-        deadline,
-    );
+    let mut host_cmd = Command::new(otp_root.join("bin/erl"));
+    host_cmd.env("ERL_EPMD_PORT", epmd_port.to_string()).args([
+        "-noshell",
+        "-eval",
+        "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
+    ]);
+    let host = stdout_of(host_cmd, deadline);
     let host = host
         .lines()
         .find_map(|l| l.trim().strip_prefix("HOST="))
@@ -358,21 +329,20 @@ fn run_engine(
     let test_node = format!("{node_short}@{host}");
 
     let mut master_cmd = engine_command(engine, otp_root);
-    let out = stdout_of(
-        master_cmd
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .current_dir(dir)
-            .args([
-                "-noshell",
-                "-setcookie",
-                cookie,
-                "-pa",
-                ".",
-                "-eval",
-                &master_eval_src(master_short, &test_node, cookie, dir),
-            ]),
-        deadline,
-    );
+    master_cmd
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .current_dir(dir)
+        .args([
+            "-noshell",
+            "-setcookie",
+            cookie,
+            "-pa",
+            ".",
+            "-eval",
+            &master_eval_src(master_short, &test_node, cookie, dir),
+        ]);
+    let out = stdout_of(master_cmd, deadline);
+    drop(node);
     Some(ctm_lines(&out))
 }
 
@@ -386,7 +356,11 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
     };
 
     let epmd_port = free_port();
-    let _epmd = match start_epmd(&otp_root, epmd_port) {
+    let _epmd = match start_epmd(
+        &otp_root,
+        epmd_port,
+        Instant::now() + Duration::from_secs(5),
+    ) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("SKIP: could not start a private epmd ({e})");
@@ -409,7 +383,7 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
         epmd_port,
         cookie,
         ("ctmnode_otp", "ctmmaster_otp"),
-        &otp_dir.path,
+        otp_dir.path(),
         deadline,
     ) else {
         eprintln!("SKIP: could not start the OTP test node");
@@ -444,7 +418,7 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
         epmd_port,
         cookie,
         ("ctmnode_drm", "ctmmaster_drm"),
-        &dream_dir.path,
+        dream_dir.path(),
         deadline,
     ) else {
         eprintln!("SKIP: could not start the DREAM test node");
@@ -453,8 +427,9 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
 
     assert_eq!(
         dream, otp,
-        "DREAM's `ct_master:run/1` diverged from OTP-29 (a `tally|\"nodedown\"` \
-         here is the master losing the connection to a live test node).\n\
+        "DREAM's `ct_master:run/1` diverged from the pinned OTP. A `tally|\"nodedown\"` \
+         row is the verdict the master logged for the node; it once came from a \
+         fabricated nodedown on a live connection.\n\
          --- DREAM ---\n{dream:#?}\n--- OTP ---\n{otp:#?}"
     );
 }

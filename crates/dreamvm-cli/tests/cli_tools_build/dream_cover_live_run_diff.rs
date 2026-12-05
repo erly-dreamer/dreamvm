@@ -1,10 +1,8 @@
 //! End-to-end differential for a LIVE `cover` coverage run on DREAM vs OTP 29.
 //!
-//! A prior lane (`fix(code): preserve atom load_binary filename so cover works`)
-//! made the cover tool *load* on DREAM: `code:load_binary(Mod, cover_compiled,
+//! Cover-compiled code loads on DREAM: `code:load_binary(Mod, cover_compiled,
 //! Bin)` records the atom filename verbatim, so `code:which/1 =:= cover_compiled`
-//! and cover's `get_compiled_still_loaded` keeps the module. That proved
-//! `cover:start/compile_module/is_compiled/modules/analyse/.../reset` *run*.
+//! and cover's `get_compiled_still_loaded` keeps the module.
 //!
 //! This test proves the half that matters most: the LIVE coverage *data* is
 //! correct. cover recompiles a module inserting a per-clause/per-line counter
@@ -40,18 +38,17 @@
 //! (which names internal boot modules that legitimately differ between VMs) is
 //! never exercised here, every driver runs clean.
 //!
-//! `#[ignore]`d like the sibling `dream_dialyzer_diff` / `dream_qlc_engine_diff`
-//! differentials: each driver boots the kernel + stdlib + the tools app and runs
-//! cover's gen_server on DREAM's interpreter, which is seconds of CPU per driver
-//! -- too heavy for the default `cargo test` gate. Run on demand:
-//!   cargo test -p dreamvm-cli --test dream_cover_live_run_diff -- --ignored --nocapture
+//! Each driver boots the kernel + stdlib + the tools app and runs cover's
+//! gen_server on DREAM's interpreter, which is seconds of CPU per driver. The
+//! tests run in the default `cli_tools_build` suite; run them alone with:
+//!   cargo nextest run -p dreamvm-cli --test cli_tools_build -E 'test(dream_cover_)'
 //!
 //! OTP citations:
 //! - `lib/tools/src/cover.erl` -- `compile_module`/`compile_beam`/`analyse`/
 //!   `analyse_to_file`/`export`/`import`/`reset`; the `bump` per-line counter
 //!   instrumentation and the `?COVER_TABLE` ets bump table.
 //! - `lib/kernel/src/code_server.erl` -- `loaded_filename()` (the
-//!   `cover_compiled` atom the prior lane preserved).
+//!   `cover_compiled` atom).
 
 #[allow(unused_imports)]
 use crate::support;

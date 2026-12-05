@@ -22,9 +22,9 @@
 //! (`signal_autoload`) raised `undef` directly, never giving a custom
 //! handler a chance. This test drives that missing-module case, an available
 //! but unloaded external-fun target, and a configured handler module without
-//! `undefined_function/3`. The real fixtures under
-//! `tests/fixtures/custom_error_handler/` are compiled with the
-//! `mise.toml`-pinned OTP, and DREAM must byte-match that OTP oracle.
+//! `undefined_function/3`. Both engines run the committed real `.beam`
+//! fixtures under `tests/fixtures/custom_error_handler/`, and DREAM must
+//! byte-match the pinned OTP oracle on them.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -45,7 +45,7 @@ fn fixture_dir() -> PathBuf {
 const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     %%! -noshell\n\
     main([Dir]) ->\n\
-    \x20   code:add_patha(Dir),\n\
+    \x20   true = code:add_patha(Dir),\n\
     \x20   {module, custom_eh} = code:ensure_loaded(custom_eh),\n\
     \x20   false = code:is_loaded(custom_target),\n\
     \x20   process_flag(error_handler, custom_eh),\n\

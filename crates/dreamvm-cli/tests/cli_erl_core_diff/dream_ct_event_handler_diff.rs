@@ -1,5 +1,5 @@
-//! VERIFY differential: Common Test's `event_handler` surface vs pinned
-//! The pinned OTP.
+//! VERIFY differential: Common Test's `event_handler` surface vs the pinned
+//! OTP.
 //!
 //! `dream_common_test_suite_diff` proves
 //! the core `ct:run_test/1` path, and the `ct_run_*_matches_c_beam_oracle`
@@ -21,32 +21,32 @@
 //! grouped case behind `groups/0` (so the `init_per_group`/`end_per_group`
 //! configuration functions appear in the stream too). `ct_probe_evh` is a
 //! `gen_event` handler installed through `{event_handler, {ct_probe_evh, [Out]}}`
-//! that accumulates the stream and writes three comparable lines at
+//! that accumulates the stream and writes five comparable lines at
 //! `terminate/2`:
 //!
-//! * `evh_names|` -- every `#event.name` seen, as a sorted `{Name, Count}`
+//! * `evh_names|`: every `#event.name` seen, as a sorted `{Name, Count}`
 //!   list. This is the breadth assertion: `test_start`, `start_logging`,
 //!   `start_info`, `tc_start`, `tc_logfile`, `tc_done`, `test_stats`,
 //!   `start_write_file`/`finished_write_file`, `test_done`, `stop_logging`.
-//! * `evh_tc_done|` -- the sorted `tc_done` payloads as
+//! * `evh_tc_done|`: the sorted `tc_done` payloads as
 //!   `{Suite, FuncOrGroup, ResultTag}`, so a wrong per-case verdict or a
 //!   missing configuration-function event fails even when the tally agrees.
-//! * `evh_skips|` -- the sorted `tc_user_skip` / `tc_auto_skip` payloads as
+//! * `evh_skips|`: the sorted `tc_user_skip` / `tc_auto_skip` payloads as
 //!   `{EventName, Suite, Case}`, which is where the user-skip/auto-skip split
 //!   shows up on the event surface.
-//! * `evh_test_stats|` -- the final `test_stats` payload.
+//! * `evh_test_stats|`: the last `test_stats` payload.
+//! * `evh_unmatched|`: how many `tc_done` / `tc_user_skip` / `tc_auto_skip`
+//!   events carried a payload shape the handler does not recognise, so the
+//!   name counts cannot include events the payload lines silently dropped.
 //!
-//! Result reasons are normalised to their leading tag (`ok`, `failed`,
-//! `skipped`, `auto_skipped`) because the untouched reasons carry pids and
-//! stack traces, which differ between runs and engines. Nothing else is
-//! trimmed: names, counts, suite/case identities, and the stats tuple are
-//! compared raw.
+//! The lines are a projection of the stream, not the raw stream: event order
+//! is not kept (names are counted, payloads are sorted), result reasons are
+//! normalised to their leading tag (`ok`, `failed`, `skipped`,
+//! `auto_skipped`) because the untouched reasons carry pids and stack traces,
+//! skip reasons are dropped, and only the last `test_stats` payload is kept.
 //!
-//! Each engine runs in its own working directory (own compiled suite, own
-//! handler, own log tree) so the runs never collide. If this PASSES, the CT
-//! event surface was already at parity. If it FAILS, the gap routes into
-//! DREAM's process model, `gen_event` delivery, or CT's log-writing sequence --
-//! never `ct_event`/`test_server` `.beam`, which are OTP's own.
+//! Each engine gets its own staged directory (own compiled suite, own handler,
+//! own log tree), passed to the driver as paths, so the runs never collide.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -107,7 +107,7 @@ tc_autoskipped(_Config) -> ok.
 "#;
 
 /// The `gen_event` handler installed via `{event_handler, {ct_probe_evh, [Out]}}`.
-/// It accumulates the whole `#event{}` stream and writes the three comparable
+/// It accumulates the whole `#event{}` stream and writes the five comparable
 /// `tag|value` lines at `terminate/2`. `~0p` keeps each on one line so the
 /// `tag|value` line filter cannot silently drop a wrapped continuation.
 const HANDLER_ERL: &str = r#"-module(ct_probe_evh).
@@ -116,7 +116,8 @@ const HANDLER_ERL: &str = r#"-module(ct_probe_evh).
 -export([init/1, handle_event/2, handle_call/2, handle_info/2,
          terminate/2, code_change/3]).
 
--record(st, {out, names = [], tc_done = [], skips = [], stats = none}).
+-record(st, {out, names = [], tc_done = [], skips = [], stats = none,
+             unmatched = 0}).
 
 init([Out]) -> {ok, #st{out = Out}}.
 
@@ -131,6 +132,9 @@ record(Name, {Suite, Func, _Reason}, St)
     St#st{skips = [{Name, Suite, Func} | St#st.skips]};
 record(test_stats, Stats, St) ->
     St#st{stats = Stats};
+record(Name, _Data, St)
+  when Name =:= tc_done; Name =:= tc_user_skip; Name =:= tc_auto_skip ->
+    St#st{unmatched = St#st.unmatched + 1};
 record(_Name, _Data, St) ->
     St.
 
@@ -154,6 +158,7 @@ terminate(_Reason, #st{out = Out} = St) ->
     io:format(Fd, "evh_tc_done|~0p~n", [Done]),
     io:format(Fd, "evh_skips|~0p~n", [lists:sort(St#st.skips)]),
     io:format(Fd, "evh_test_stats|~0p~n", [St#st.stats]),
+    io:format(Fd, "evh_unmatched|~0p~n", [St#st.unmatched]),
     ok = file:close(Fd),
     ok.
 
@@ -224,7 +229,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], work: &Path, otp_root: &Path) ->
 /// including the configuration functions, and the same final `test_stats`.
 /// OTP runs live as a sanity gate.
 #[test]
-#[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -p dreamvm-cli --test cli_erl_core_diff dream_ct_event_handler -- --ignored`"]
 fn dream_ct_event_handler_stream_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: dream_ct_event_handler_stream_matches_otp requires mise-pinned OTP");
@@ -252,8 +257,8 @@ fn dream_ct_event_handler_stream_matches_otp() {
     );
     assert_eq!(
         otp_lines.len(),
-        5,
-        "sanity: pinned OTP must emit the tally plus four handler lines:\n{}",
+        6,
+        "sanity: pinned OTP must emit the tally plus five handler lines:\n{}",
         otp_lines.join("\n")
     );
     assert!(
@@ -273,12 +278,15 @@ fn dream_ct_event_handler_stream_matches_otp() {
         "sanity: pinned OTP must publish both skip events:\n{}",
         otp_lines[3]
     );
+    assert_eq!(
+        otp_lines[4..],
+        ["evh_test_stats|{2,1,{2,1}}", "evh_unmatched|0"],
+        "sanity: pinned OTP final stats or payload shapes drifted"
+    );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's common_test event stream diverged from the pinned OTP (a divergence \
-         routes into DREAM's process model, gen_event delivery, or CT's \
-         log-writing sequence, never ct_event/test_server .beam)"
+        "DREAM's common_test event stream diverged from the pinned OTP"
     );
 }
