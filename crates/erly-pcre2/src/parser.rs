@@ -15,8 +15,12 @@ use crate::ucd;
 
 /// Maximum permitted parenthesis nesting depth (matches OTP's compile nesting ceiling).
 pub(crate) const PARENS_NEST_LIMIT: usize = 1000;
-/// Maximum permitted lookbehind length in characters (PCRE2 10.47 `MAX_VARLOOKBEHIND`).
+/// Maximum permitted variable-length lookbehind branch length in characters (PCRE2 10.47 `MAX_VARLOOKBEHIND`).
 pub(crate) const MAX_VARLOOKBEHIND: u32 = 255;
+/// Maximum permitted fixed-length lookbehind branch length in characters (PCRE2 10.47).
+pub(crate) const MAX_FIXLOOKBEHIND: u32 = 65_535;
+/// Maximum permitted `{m,n}` quantifier repeat count (PCRE2 10.47).
+const MAX_REPEAT_COUNT: u32 = 65_535;
 /// Maximum length of a subpattern name.
 const MAX_NAME_LEN: usize = 128;
 
@@ -399,7 +403,7 @@ pub(crate) fn parse_pattern(
         }
     }
 
-    let max_lookbehind = validate_lookbehinds(&mut parser.arena, root)?;
+    let (max_lookbehind, char_bounds) = validate_lookbehinds(&mut parser.arena, root)?;
 
     Ok(ParsedPattern {
         arena: parser.arena,
@@ -416,6 +420,7 @@ pub(crate) fn parse_pattern(
         names,
         named_groups,
         max_lookbehind,
+        char_bounds,
     })
 }
 
@@ -1256,6 +1261,13 @@ impl<'a> Parser<'a> {
                         std::str::from_utf8(&self.pattern[start..self.pos]).expect("ascii"),
                         start,
                     )?;
+                    if d == 0 {
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            self.pos,
+                            "a relative value of zero is not allowed",
+                        ));
+                    }
                     let g = self
                         .next_group
                         .checked_add(d)
@@ -1912,6 +1924,13 @@ impl<'a> Parser<'a> {
             }
         } else if let Some(rest) = cond_str.strip_prefix('+') {
             let delta = parse_positive_u32(rest, cond_start)?;
+            if delta == 0 {
+                return Err(CompileError::new(
+                    ERR_NONEXISTENT_SUBPATTERN,
+                    cond_start + 1 + rest.len(),
+                    "a relative value of zero is not allowed",
+                ));
+            }
             let target = self
                 .next_group
                 .checked_add(delta)
@@ -2087,7 +2106,7 @@ impl<'a> Parser<'a> {
 
     fn parse_brace_or_literal(&mut self) -> Result<(), CompileError> {
         let brace_offset = self.pos;
-        if let Some((min, max, end_pos)) = try_parse_brace_quantifier(self.pattern, self.pos) {
+        if let Some((min, max, end_pos)) = try_parse_brace_quantifier(self.pattern, self.pos)? {
             if let Some(m) = max
                 && min > m
             {
@@ -2295,6 +2314,21 @@ impl<'a> Parser<'a> {
             }
             b'K' => {
                 self.pos += 1;
+                let in_lookaround = self.frames.iter().any(|f| {
+                    matches!(
+                        f.kind,
+                        FrameKind::Group(
+                            GroupKind::Lookahead { .. } | GroupKind::Lookbehind { .. }
+                        ) | FrameKind::CondAssertion { .. }
+                    )
+                });
+                if in_lookaround {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        self.pos,
+                        "\\K is not allowed in lookarounds (but see PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK)",
+                    ));
+                }
                 let id = self.arena.push(HirNode::KeepStart);
                 self.push_item(id);
             }
@@ -2391,6 +2425,13 @@ impl<'a> Parser<'a> {
                     self.push_item(id);
                 } else if let Some(rest) = inner.strip_prefix('+') {
                     let delta = parse_positive_u32(rest, start)?;
+                    if delta == 0 {
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            esc_offset + 2,
+                            "a relative value of zero is not allowed",
+                        ));
+                    }
                     let target = self.next_group.checked_add(delta).ok_or_else(|| {
                         CompileError::new(ERR_SYNTAX, esc_offset, "group overflow")
                     })?;
@@ -2405,12 +2446,11 @@ impl<'a> Parser<'a> {
                 } else if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
                     let num = parse_positive_u32(inner, start)?;
                     if num == 0 {
-                        let id = self.arena.push(HirNode::Recurse {
-                            target: RecurseTarget::Whole,
-                            offset: esc_offset,
-                        });
-                        self.push_item(id);
-                        return Ok(());
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            self.pos,
+                            "reference to non-existent subpattern",
+                        ));
                     }
                     let id = self.arena.push(HirNode::BackrefNum {
                         group: num,
@@ -2457,12 +2497,11 @@ impl<'a> Parser<'a> {
                     self.next_group + 1 - num
                 } else {
                     if num == 0 {
-                        let id = self.arena.push(HirNode::Recurse {
-                            target: RecurseTarget::Whole,
-                            offset: esc_offset,
-                        });
-                        self.push_item(id);
-                        return Ok(());
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            self.pos,
+                            "reference to non-existent subpattern",
+                        ));
                     }
                     num
                 };
@@ -3305,8 +3344,25 @@ fn parse_version_condition(rest: &str, offset: usize) -> Result<bool, CompileErr
 }
 
 /// Try to parse `{m}`, `{m,}`, `{,n}`, or `{m,n}` starting at `pattern[pos] == b'{'`.
-/// Returns `Some((min, max, next_pos))` on valid brace syntax, `None` if `{` should be literal.
-fn try_parse_brace_quantifier(pattern: &[u8], pos: usize) -> Option<(u32, Option<u32>, usize)> {
+/// Returns `Ok(Some((min, max, next_pos)))` on valid brace syntax, `Ok(None)` if `{`
+/// should be literal, or `Err` if a valid brace quantifier exceeds [`MAX_REPEAT_COUNT`].
+fn try_parse_brace_quantifier(
+    pattern: &[u8],
+    pos: usize,
+) -> Result<Option<(u32, Option<u32>, usize)>, CompileError> {
+    let parse_repeat_bound = |digits: &[u8], end_off: usize| -> Result<u32, CompileError> {
+        let s = std::str::from_utf8(digits)
+            .map_err(|_| CompileError::new(ERR_BAD_QUANTIFIER, end_off, "invalid quantifier"))?;
+        match s.parse::<u32>() {
+            Ok(v) if v <= MAX_REPEAT_COUNT => Ok(v),
+            _ => Err(CompileError::new(
+                ERR_BAD_QUANTIFIER,
+                end_off,
+                "number too big in {} quantifier",
+            )),
+        }
+    };
+
     let mut i = pos + 1;
     while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
         i += 1;
@@ -3315,25 +3371,26 @@ fn try_parse_brace_quantifier(pattern: &[u8], pos: usize) -> Option<(u32, Option
     while i < pattern.len() && pattern[i].is_ascii_digit() {
         i += 1;
     }
-    let min_digits = &pattern[min_start..i];
+    let min_end = i;
+    let min_digits = &pattern[min_start..min_end];
     while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
         i += 1;
     }
 
     if i >= pattern.len() {
-        return None;
+        return Ok(None);
     }
 
     if pattern[i] == b'}' {
         if min_digits.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let m = std::str::from_utf8(min_digits).ok()?.parse::<u32>().ok()?;
-        return Some((m, Some(m), i + 1));
+        let m = parse_repeat_bound(min_digits, min_end)?;
+        return Ok(Some((m, Some(m), i + 1)));
     }
 
     if pattern[i] != b',' {
-        return None;
+        return Ok(None);
     }
     i += 1;
     while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
@@ -3344,28 +3401,29 @@ fn try_parse_brace_quantifier(pattern: &[u8], pos: usize) -> Option<(u32, Option
     while i < pattern.len() && pattern[i].is_ascii_digit() {
         i += 1;
     }
-    let max_digits = &pattern[max_start..i];
+    let max_end = i;
+    let max_digits = &pattern[max_start..max_end];
     while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
         i += 1;
     }
     if i >= pattern.len() || pattern[i] != b'}' {
-        return None;
+        return Ok(None);
     }
     if min_digits.is_empty() && max_digits.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let min = if min_digits.is_empty() {
         0
     } else {
-        std::str::from_utf8(min_digits).ok()?.parse::<u32>().ok()?
+        parse_repeat_bound(min_digits, min_end)?
     };
     let max = if max_digits.is_empty() {
         None
     } else {
-        Some(std::str::from_utf8(max_digits).ok()?.parse::<u32>().ok()?)
+        Some(parse_repeat_bound(max_digits, max_end)?)
     };
-    Some((min, max, i + 1))
+    Ok(Some((min, max, i + 1)))
 }
 
 /// Try to parse a POSIX character class `[:name:]` or `[:^name:]` at `pattern[pos]`.
@@ -3417,9 +3475,14 @@ fn try_parse_posix_class(
     Ok(Some((class, negated, i + 2)))
 }
 
-/// Iteratively compute `(min_chars, max_chars)` bounds for every lookbehind in `arena`,
-/// rejecting unbounded lookbehinds or lookbehinds exceeding [`MAX_VARLOOKBEHIND`].
-fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, CompileError> {
+/// Iteratively compute `(min_chars, max_chars)` bounds for every node in `arena`,
+/// validating all lookbehinds (fixed-length branches up to [`MAX_FIXLOOKBEHIND`],
+/// variable-length lookbehinds capped at [`MAX_VARLOOKBEHIND`]) and returning
+/// `(max_lookbehind, per_node_u16_bounds)` for compiler reuse.
+fn validate_lookbehinds(
+    arena: &mut HirArena,
+    root: HirId,
+) -> Result<(u32, Vec<crate::ast::CharBounds>), CompileError> {
     let n = arena.nodes.len();
     let mut order: Vec<HirId> = Vec::with_capacity(n);
     let mut stack: Vec<(HirId, bool)> = vec![(root, false)];
@@ -3587,30 +3650,56 @@ fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, Compil
             } => *body,
             _ => continue,
         };
-        let Some((bmin, bmax)) = bounds[body.0 as usize] else {
-            return Err(CompileError::new(
-                ERR_LOOKBEHIND_UNBOUNDED,
-                0,
-                "lookbehind assertion is not fixed or bounded length",
-            ));
+        let branches: Vec<HirId> = match arena.get(body) {
+            HirNode::Alt(items) if !items.is_empty() => items.clone(),
+            _ => vec![body],
         };
-        if bmax > MAX_VARLOOKBEHIND {
+        let mut branch_bounds: Vec<(u32, u32)> = Vec::with_capacity(branches.len());
+        let mut overall_min = u32::MAX;
+        let mut overall_max = 0u32;
+        for b_id in branches {
+            let Some((mn, mx)) = bounds[b_id.0 as usize] else {
+                return Err(CompileError::new(
+                    ERR_LOOKBEHIND_UNBOUNDED,
+                    0,
+                    "lookbehind assertion is not fixed or bounded length",
+                ));
+            };
+            overall_min = overall_min.min(mn);
+            overall_max = overall_max.max(mx);
+            branch_bounds.push((mn, mx));
+        }
+        let is_variable = branch_bounds.iter().any(|&(mn, mx)| mn != mx);
+        if is_variable {
+            if overall_max > MAX_VARLOOKBEHIND {
+                return Err(CompileError::new(
+                    ERR_LOOKBEHIND_TOO_LONG,
+                    0,
+                    "branch too long in variable-length lookbehind assertion",
+                ));
+            }
+        } else if overall_max > MAX_FIXLOOKBEHIND {
             return Err(CompileError::new(
                 ERR_LOOKBEHIND_TOO_LONG,
                 0,
-                format!(
-                    "lookbehind assertion exceeds maximum length of {MAX_VARLOOKBEHIND} characters"
-                ),
+                "lookbehind assertion is too long",
             ));
         }
-        max_lb = max_lb.max(bmax);
+        max_lb = max_lb.max(overall_max);
         if let HirNode::Group {
             lookbehind_bounds, ..
         } = &mut arena.nodes[idx]
         {
-            *lookbehind_bounds = Some((bmin as u16, bmax as u16));
+            *lookbehind_bounds = Some((overall_min as u16, overall_max as u16));
         }
     }
 
-    Ok(max_lb)
+    let char_bounds: Vec<Option<(u16, u16)>> = bounds
+        .into_iter()
+        .map(|opt| {
+            opt.and_then(|(mn, mx)| (mx <= u16::MAX as u32).then_some((mn as u16, mx as u16)))
+        })
+        .collect();
+
+    Ok((max_lb, char_bounds))
 }

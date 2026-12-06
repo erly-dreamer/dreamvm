@@ -22,7 +22,17 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
     let study = study_pattern(&parsed);
     let utf = parsed.options.contains(CompileOptions::UTF);
     let nullable = compute_nullable(&parsed.arena, parsed.root);
-    let char_bounds = compute_char_bounds(&parsed.arena, parsed.root);
+    let has_cr_or_lf = parsed.arena.nodes.iter().any(|n| match n {
+        HirNode::Char {
+            cp: 0x0A | 0x0D, ..
+        } => true,
+        HirNode::Class(cls) => class_has_explicit_cr_or_lf(cls),
+        HirNode::ExtClass(ops) => ops.iter().any(|op| match op {
+            ExtClassAstOp::Atom(cls) => class_has_explicit_cr_or_lf(cls),
+            _ => false,
+        }),
+        _ => false,
+    });
     let has_then = parsed.arena.nodes.iter().any(|n| {
         matches!(
             n,
@@ -38,7 +48,7 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
         utf,
         has_then,
         nullable: &nullable,
-        char_bounds: &char_bounds,
+        char_bounds: &parsed.char_bounds,
         insns: Vec::new(),
         literals: Vec::new(),
         bitsets: Vec::new(),
@@ -74,6 +84,7 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
         bsr: parsed.bsr,
         default_notempty: parsed.default_notempty,
         default_notempty_atstart: parsed.default_notempty_atstart,
+        has_cr_or_lf,
         limit_match: parsed.limit_match,
         limit_depth: parsed.limit_depth,
         limit_heap: parsed.limit_heap,
@@ -84,12 +95,20 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
     }
 }
 
+fn class_has_explicit_cr_or_lf(cls: &CharClass) -> bool {
+    !(cls.negated && cls.items.len() == 1)
+        && cls
+            .items
+            .iter()
+            .any(|item| matches!(item, ClassItem::Single(0x0A | 0x0D)))
+}
+
 struct Compiler<'a> {
     arena: &'a HirArena,
     utf: bool,
     has_then: bool,
     nullable: &'a [bool],
-    char_bounds: &'a [Option<(u16, u16)>],
+    char_bounds: &'a [crate::ast::CharBounds],
     insns: Vec<Insn>,
     literals: Vec<u8>,
     bitsets: Vec<BitSet>,
@@ -1166,44 +1185,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_class(&mut self, cls: &CharClass) {
-        let (mut low, ranges, props) = build_class_parts(cls);
-
-        // Non-UTF mode with no Unicode properties: always a single 256-bit `Bitset`!
-        if !cls.utf && props.is_empty() {
-            if cls.negated {
-                low.invert();
-            }
-            let idx = self.bitsets.len() as u32;
-            self.bitsets.push(low);
+        if let Some(idx) = self.try_compile_pure_bitset(cls) {
             self.emit(Insn::Bitset { idx });
             return;
         }
-
-        // UTF mode fast path: positive pure-ASCII class (no bits >= 128, no ranges, no props).
-        if cls.utf
-            && !cls.negated
-            && ranges.is_empty()
-            && props.is_empty()
-            && low.words[2] == 0
-            && low.words[3] == 0
-        {
-            let idx = self.bitsets.len() as u32;
-            self.bitsets.push(low);
-            self.emit(Insn::Bitset { idx });
-            return;
-        }
-
-        let idx = self.xclasses.len() as u32;
-        self.xclasses.push(XClass {
-            negated: cls.negated,
-            low_bitmap: low,
-            ranges,
-            props,
-            caseless: cls.caseless,
-            restrict: cls.restrict,
-            turkish: cls.turkish,
-            utf: cls.utf,
-        });
+        let idx = self.build_xclass(cls);
         self.emit(Insn::XClass { idx });
     }
 }
@@ -1257,10 +1243,23 @@ fn build_class_parts(cls: &CharClass) -> ClassParts {
                 compile_shorthand_into(kind, negated, cls.utf, cls.ucp, &mut low, &mut props);
             }
             ClassItem::Posix { kind, negated } => {
-                compile_posix_into(kind, negated, cls.utf, cls.ucp, &mut low, &mut props);
+                compile_posix_into(
+                    kind,
+                    negated,
+                    cls.utf,
+                    cls.ucp,
+                    cls.caseless,
+                    &mut low,
+                    &mut props,
+                );
             }
             ClassItem::Property { prop, negated } => {
-                props.push((prop, negated));
+                let eff_prop = if cls.caseless {
+                    prop.fold_caseless()
+                } else {
+                    prop
+                };
+                props.push((eff_prop, negated));
             }
         }
     }
@@ -1390,6 +1389,7 @@ fn compile_posix_into(
     negated: bool,
     utf: bool,
     ucp: bool,
+    caseless: bool,
     low: &mut BitSet,
     props: &mut Vec<(UnicodeProperty, bool)>,
 ) {
@@ -1414,9 +1414,14 @@ fn compile_posix_into(
         return;
     }
 
+    let eff_kind = if caseless && matches!(kind, PosixClass::Upper | PosixClass::Lower) {
+        PosixClass::Alpha
+    } else {
+        kind
+    };
     let mut tmp = BitSet::default();
     for b in 0u8..=127 {
-        if match_ascii_posix(kind, b) {
+        if match_ascii_posix(eff_kind, b) {
             tmp.set(b);
         }
     }
@@ -1501,164 +1506,4 @@ fn compute_nullable(arena: &HirArena, root: HirId) -> Vec<bool> {
         };
     }
     nullable
-}
-
-/// Iteratively compute per-node `(min_chars, max_chars)` bounds (for per-branch lookbehind stepping).
-fn compute_char_bounds(arena: &HirArena, root: HirId) -> Vec<Option<(u16, u16)>> {
-    let n = arena.nodes.len();
-    let mut order: Vec<HirId> = Vec::with_capacity(n);
-    let mut stack = vec![(root, false)];
-    let mut group_body: HashMap<u32, HirId> = HashMap::new();
-    group_body.insert(0, root);
-
-    while let Some((id, visited)) = stack.pop() {
-        if !visited {
-            stack.push((id, true));
-            match arena.get(id) {
-                HirNode::Concat(items) | HirNode::Alt(items) => {
-                    for &c in items {
-                        stack.push((c, false));
-                    }
-                }
-                HirNode::Group { kind, body, .. } => {
-                    if let GroupKind::Capture(g) = *kind {
-                        group_body.entry(g).or_insert(*body);
-                    }
-                    stack.push((*body, false));
-                }
-                HirNode::Repeat { child, .. } => stack.push((*child, false)),
-                HirNode::Conditional {
-                    cond,
-                    yes_branch,
-                    no_branch,
-                } => {
-                    if let CondKind::Assertion(a) = cond {
-                        stack.push((*a, false));
-                    }
-                    stack.push((*yes_branch, false));
-                    if let Some(nb) = no_branch {
-                        stack.push((*nb, false));
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        order.push(id);
-    }
-
-    let mut bounds: Vec<Option<(u16, u16)>> = vec![None; n];
-    for _ in 0..16 {
-        let mut changed = false;
-        for &id in &order {
-            let computed = match arena.get(id) {
-                HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
-                    Some((0, 0))
-                }
-                HirNode::Char { .. }
-                | HirNode::Dot { .. }
-                | HirNode::NotNewline
-                | HirNode::AnyByte
-                | HirNode::Class(_)
-                | HirNode::ExtClass(_) => Some((1, 1)),
-                HirNode::AnyNewline => Some((1, 2)),
-                HirNode::ExtGrapheme
-                | HirNode::BackrefNum { .. }
-                | HirNode::BackrefName { .. }
-                | HirNode::BackrefNameId { .. } => None,
-                HirNode::Recurse { target, .. } => {
-                    let g = match target {
-                        RecurseTarget::Whole => 0,
-                        RecurseTarget::Group(g) => *g,
-                        RecurseTarget::Named(_) => u32::MAX,
-                    };
-                    group_body.get(&g).and_then(|&b| bounds[b.0 as usize])
-                }
-                HirNode::Concat(items) => {
-                    let mut mn = 0u32;
-                    let mut mx = 0u32;
-                    let mut ok = true;
-                    for &c in items {
-                        if matches!(
-                            arena.get(c),
-                            HirNode::Verb {
-                                kind: VerbKind::Accept,
-                                ..
-                            }
-                        ) {
-                            break;
-                        }
-                        if let Some((a, b)) = bounds[c.0 as usize] {
-                            mn = mn.saturating_add(a as u32);
-                            mx = mx.saturating_add(b as u32);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok && mx <= u16::MAX as u32 {
-                        Some((mn as u16, mx as u16))
-                    } else {
-                        None
-                    }
-                }
-                HirNode::Alt(items) => {
-                    let mut mn = u16::MAX;
-                    let mut mx = 0u16;
-                    let mut ok = !items.is_empty();
-                    for &c in items {
-                        if let Some((a, b)) = bounds[c.0 as usize] {
-                            mn = mn.min(a);
-                            mx = mx.max(b);
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    ok.then_some((mn, mx))
-                }
-                HirNode::Group { kind, body, .. } => match kind {
-                    GroupKind::Lookahead { .. }
-                    | GroupKind::Lookbehind { .. }
-                    | GroupKind::Define
-                    | GroupKind::ScanSubstring { .. } => Some((0, 0)),
-                    _ => bounds[body.0 as usize],
-                },
-                HirNode::Repeat {
-                    child, min, max, ..
-                } => {
-                    if let (Some(mx), Some((a, b))) = (*max, bounds[child.0 as usize]) {
-                        let lo = (a as u32).saturating_mul(*min);
-                        let hi = (b as u32).saturating_mul(mx);
-                        if hi <= u16::MAX as u32 {
-                            Some((lo as u16, hi as u16))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                HirNode::Conditional {
-                    yes_branch,
-                    no_branch,
-                    ..
-                } => match (
-                    bounds[yes_branch.0 as usize],
-                    no_branch.map_or(Some((0, 0)), |nb| bounds[nb.0 as usize]),
-                ) {
-                    (Some((y0, y1)), Some((n0, n1))) => Some((y0.min(n0), y1.max(n1))),
-                    _ => None,
-                },
-            };
-            if bounds[id.0 as usize] != computed {
-                bounds[id.0 as usize] = computed;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    bounds
 }

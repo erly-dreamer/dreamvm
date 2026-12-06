@@ -267,6 +267,9 @@ impl HirArena {
     }
 }
 
+/// Optional `(min_chars, max_chars)` character-length bounds for an HIR node.
+pub(crate) type CharBounds = Option<(u16, u16)>;
+
 /// Complete parser output passed to the compiler and study analyzer.
 #[derive(Debug)]
 pub(crate) struct ParsedPattern {
@@ -290,4 +293,7 @@ pub(crate) struct ParsedPattern {
     pub named_groups: Vec<Vec<u32>>,
     /// Maximum lookbehind length in characters across the entire pattern.
     pub max_lookbehind: u32,
+    /// Per-node `(min_chars, max_chars)` bounds computed once during lookbehind
+    /// validation and reused by the compiler for per-branch lookbehind stepping.
+    pub char_bounds: Vec<CharBounds>,
 }

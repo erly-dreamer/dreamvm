@@ -4053,7 +4053,7 @@ pub struct CodeServerShared {
     pub resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     /// Per-VM lazily initialized compiled regex program cache slot (opaque so
     /// `dreamvm-core-code` does not depend on `dreamvm-bif-stdlib`).
-    pub regex_cache: Arc<std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>>,
+    pub regex_cache: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
     /// The VM's global literal pool: every module's literals and every persistent term.
     pub literals: Arc<dreamvm_core_heap::literal_pool::LiteralPool>,
     pub persistent_terms: dreamvm_core_heap::persistent_term::CorePersistentTermTable,
@@ -4360,7 +4360,7 @@ impl CodeServer {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
                 resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable::new(),
-                regex_cache: Arc::new(std::sync::OnceLock::new()),
+                regex_cache: std::sync::OnceLock::new(),
                 persistent_terms:
                     dreamvm_core_heap::persistent_term::CorePersistentTermTable::with_literals(
                         Arc::clone(&literals),
@@ -4821,7 +4821,7 @@ impl CodeServer {
                 mod_gen_epochs,
                 ets: dreamvm_core_heap::ets::EtsRegistry::new(),
                 resources,
-                regex_cache: Arc::new(std::sync::OnceLock::new()),
+                regex_cache: std::sync::OnceLock::new(),
                 persistent_terms,
                 literals,
                 app_env,

@@ -993,7 +993,8 @@ fn lookbehind_branches_variable_length_and_limits() {
     .unwrap();
     assert_eq!(lb_code.max_lookbehind(), 5);
 
-    // Unbounded or >255 lookbehind fails cleanly at compile time
+    // Unbounded lookbehind fails cleanly at compile time; fixed-length lookbehinds allow up to
+    // 65,535 chars (matching PCRE2 10.47), while variable-length lookbehinds cap branches at 255.
     assert!(
         Code::compile(
             br"(?<=a+)b",
@@ -1003,14 +1004,63 @@ fn lookbehind_branches_variable_length_and_limits() {
         )
         .is_err()
     );
-    assert!(
-        Code::compile(
+    let fixed_256 = Code::compile(
+        br"(?<=a{256})b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .unwrap();
+    assert_eq!(fixed_256.max_lookbehind(), 256);
+    let mut sub_256 = vec![b'a'; 256];
+    sub_256.push(b'b');
+    assert_eq!(
+        find(
             br"(?<=a{256})b",
+            &sub_256,
             CompileOptions::EMPTY,
             Newline::Lf,
-            Bsr::Unicode
-        )
-        .is_err()
+            Bsr::Unicode,
+            MatchOptions::EMPTY,
+            0
+        ),
+        Some(vec![Some((256, 257))])
+    );
+    let mut sub_256_c = vec![b'a'; 256];
+    sub_256_c.push(b'c');
+    assert_eq!(
+        find(
+            br"(?<=a{256}|b)c",
+            &sub_256_c,
+            CompileOptions::EMPTY,
+            Newline::Lf,
+            Bsr::Unicode,
+            MatchOptions::EMPTY,
+            0
+        ),
+        Some(vec![Some((256, 257))])
+    );
+    let var_err = Code::compile(
+        br"(?<=a{256,257})b",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .unwrap_err();
+    assert_eq!(
+        var_err.message,
+        "branch too long in variable-length lookbehind assertion"
+    );
+    let mixed_var_err = Code::compile(
+        br"(?<=a{256}|a{1,2})c",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .unwrap_err();
+    assert_eq!(
+        mixed_var_err.message,
+        "branch too long in variable-length lookbehind assertion"
     );
 
     // Lookbehind at offset > 0 with UTF-8 multi-byte chars preceding start_offset

@@ -60,6 +60,17 @@ pub(crate) enum UnicodeProperty {
     PosixXdigitUcp,
 }
 
+impl UnicodeProperty {
+    /// Under PCRE2 caseless mode, `\p{Lu}`, `\p{Ll}`, and `\p{Lt}` fold to `\p{L&}` (`CasedLetter`).
+    #[inline]
+    pub(crate) const fn fold_caseless(self) -> Self {
+        match self {
+            Self::GeneralCategory(GC_LU | GC_LL | GC_LT) => Self::CasedLetter,
+            other => other,
+        }
+    }
+}
+
 /// Look up the UCD record for a Unicode code point in O(1).
 #[inline]
 pub(crate) fn record(cp: u32) -> UcdRecord {

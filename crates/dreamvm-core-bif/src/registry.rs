@@ -61,6 +61,9 @@ pub struct CoreBifEnv<'ctx, 'call, 'vm> {
     /// harness, has none, and the `persistent_term` functions then raise
     /// `error(notsup)`.
     pub persistent_terms: Option<&'vm CorePersistentTermTable>,
+    /// Per-VM lazily initialized compiled regex program cache slot (borrowed
+    /// directly from `CodeServerShared` with zero per-call refcount traffic).
+    pub regex_cache: Option<&'vm std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>>,
     /// The VM's scheduler count (OTP `erts_no_schedulers`).
     pub schedulers: usize,
     /// Active capability surface for the VM instance.
@@ -86,6 +89,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             ets,
             resources: fallback_resource_table(),
             persistent_terms: None,
+            regex_cache: None,
             schedulers: 1,
             sandbox_surface: SandboxSurface::TrustedNode,
             bif_visibility: &TRUSTED_BIF_VISIBILITY_MASK,
@@ -130,14 +134,6 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     pub fn socket_subsystem<T: 'static + Send + Sync>(&self) -> Option<Arc<T>> {
         let sub = self.ctx.socket_subsystem.as_ref()?;
         Arc::downcast::<T>(Arc::clone(sub)).ok()
-    }
-
-    /// Downcasts the active per-VM compiled regex cache handle attached to `self.ctx`.
-    #[inline(always)]
-    #[must_use]
-    pub fn regex_cache<T: 'static + Send + Sync>(&self) -> Option<Arc<T>> {
-        let cache = self.ctx.regex_cache.as_ref()?;
-        Arc::downcast::<T>(Arc::clone(cache)).ok()
     }
 }
 

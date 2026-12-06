@@ -13,10 +13,9 @@
 //! [`TrackedBinBox`] so subsequent `re:grun/3` calls skip re-validation with
 //! zero copies.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use dreamvm_core_bif::registry::{CoreBifEnv, set_error_cause};
 use dreamvm_core_bif::term_ops::{AlignedBytes, MAX_BINARY_BYTES, MAX_CONTAINER_LEN};
@@ -201,19 +200,15 @@ impl RegexProgramCache {
     }
 }
 
-/// Resolves the active VM's [`RegexProgramCache`] from `env.ctx.regex_cache`.
+/// Resolves the active VM's [`RegexProgramCache`] from `env.regex_cache`.
 ///
-/// Accepts either a directly attached `Arc<RegexProgramCache>` (e.g. unit tests)
-/// or the per-VM `Arc<OnceLock<Arc<dyn Any + Send + Sync>>>` slot owned by
-/// `CodeServerShared`, initializing it lazily on first use. Returns `None` when
-/// no VM cache is attached (never falls back to a process-global static).
-fn cache_for_env(env: &CoreBifEnv<'_, '_, '_>) -> Option<Arc<RegexProgramCache>> {
-    if let Some(direct) = env.regex_cache::<RegexProgramCache>() {
-        return Some(direct);
-    }
-    let slot = env.regex_cache::<OnceLock<Arc<dyn Any + Send + Sync>>>()?;
+/// Borrows the per-VM `OnceLock` slot owned by `CodeServerShared`, initializing
+/// it lazily on first use with zero per-call `Arc` refcount traffic. Returns
+/// `None` when no VM cache slot is attached (never falls back to a global static).
+fn cache_for_env<'vm>(env: &CoreBifEnv<'_, '_, 'vm>) -> Option<&'vm RegexProgramCache> {
+    let slot = env.regex_cache?;
     let any = slot.get_or_init(|| Arc::new(RegexProgramCache::for_env(env)));
-    Arc::downcast::<RegexProgramCache>(Arc::clone(any)).ok()
+    any.downcast_ref::<RegexProgramCache>()
 }
 
 /// Checks whether the active isolate memory quota admits `bytes`.
@@ -240,8 +235,8 @@ fn apply_isolate_match_limits(limits: &mut Limits) -> Result<(), BifErr> {
     }
     let remaining = with_current_isolate_quota(|acct| {
         let rem = acct.remaining_total_bytes();
-        if rem < 256 {
-            acct.record_total_bytes_refusal(256, acct.total_live_bytes());
+        if rem < 1024 {
+            acct.record_total_bytes_refusal(1024, acct.total_live_bytes());
             None
         } else {
             Some(rem)
@@ -251,7 +246,7 @@ fn apply_isolate_match_limits(limits: &mut Limits) -> Result<(), BifErr> {
     let Some(remaining) = remaining else {
         return Err(BifErr::SystemLimit);
     };
-    let max_kib = (remaining / 1024).clamp(1, u32::MAX as usize) as u32;
+    let max_kib = (remaining / 1024).min(u32::MAX as usize) as u32;
     let cur = limits.heap_limit_kib.unwrap_or(DEFAULT_HEAP_LIMIT_KIB);
     limits.heap_limit_kib = Some(cur.min(max_kib));
     Ok(())
@@ -844,7 +839,7 @@ fn compile<'call>(
         return badarg();
     };
     let cache = cache_for_env(env);
-    let program = match Program::compile_with_cache(options.pattern(&bytes), cache.as_deref()) {
+    let program = match Program::compile_with_cache(options.pattern(&bytes), cache) {
         CompileOutcome::Ok(program) => program,
         CompileOutcome::SystemLimit => return BifRet::err(BifErr::SystemLimit),
         CompileOutcome::Compile(_) if is_import => return badarg(),
@@ -963,6 +958,9 @@ pub(crate) fn impl_re_import_1<'call>(
             let Some(source_bytes) = iodata_bytes(env, source) else {
                 return badarg();
             };
+            if let Err(err) = check_isolate_quota(encoded.len()) {
+                return BifRet::err(err);
+            }
             let Ok(code) = Code::from_bytes(&encoded) else {
                 return badarg();
             };
@@ -1087,7 +1085,13 @@ fn finish_match_step(
             }
             select(wanted, &captures)
         }
-        Step::NoMatch { .. } | Step::Error(MatchError::HeapLimit | MatchError::RecurseLoop, _) => {
+        Step::NoMatch { .. } | Step::Error(MatchError::RecurseLoop, _) => {
+            return MatchFinish::Ok(atom_word(atoms, "nomatch"));
+        }
+        Step::Error(MatchError::HeapLimit, _) => {
+            if let Err(err) = check_isolate_quota(state.frame_bytes().max(1024)) {
+                return MatchFinish::Err(err);
+            }
             return MatchFinish::Ok(atom_word(atoms, "nomatch"));
         }
         Step::Error(limit @ (MatchError::MatchLimit | MatchError::DepthLimit), _) => {
@@ -1124,12 +1128,15 @@ fn finish_match_step(
                 Ok(ctx.heap.alloc_tuple2(RawWord::small(-1), RawWord::small(0)))
             }
             (ReturnType::Index, Some((start, end))) => {
+                let len = end.saturating_sub(start);
                 let start_term = alloc_i64_ctx(ctx, start as i64);
-                let length = alloc_i64_ctx(ctx, (end - start) as i64);
+                let length = alloc_i64_ctx(ctx, len as i64);
                 Ok(ctx.heap.alloc_tuple2(start_term, length))
             }
             (ReturnType::Binary, None) => alloc_bytes_ctx(ctx, &[]),
-            (ReturnType::Binary, Some((start, end))) if shares_subject => {
+            (ReturnType::Binary, Some((start, end)))
+                if shares_subject && start <= end && end <= bytes.len() =>
+            {
                 let Some(bit_offset) = start.checked_mul(8) else {
                     return MatchFinish::Err(BifErr::BadArg);
                 };
@@ -1139,10 +1146,13 @@ fn finish_match_step(
                 extract_otp_bitstring_raw(&mut ctx.heap, subject, bit_offset, bit_len)
                     .map_err(BifErr::from_heap_err)
             }
-            (ReturnType::Binary, Some((start, end))) => alloc_bytes_ctx(ctx, &bytes[start..end]),
+            (ReturnType::Binary, Some((start, end))) => {
+                alloc_bytes_ctx(ctx, bytes.get(start..end).unwrap_or(&[]))
+            }
             (ReturnType::List, None) => Ok(RawWord::nil()),
             (ReturnType::List, Some((start, end))) => {
-                let codes: Vec<RawWord> = bytes[start..end]
+                let slice = bytes.get(start..end).unwrap_or(&[]);
+                let codes: Vec<RawWord> = slice
                     .iter()
                     .map(|&byte| RawWord::small(i64::from(byte)))
                     .collect();
@@ -1345,8 +1355,7 @@ fn run<'call>(
             return badarg();
         };
         let cache = cache_for_env(env);
-        let program = match Program::compile_with_cache(options.pattern(&source), cache.as_deref())
-        {
+        let program = match Program::compile_with_cache(options.pattern(&source), cache) {
             CompileOutcome::Ok(program) => program,
             CompileOutcome::SystemLimit => return BifRet::err(BifErr::SystemLimit),
             CompileOutcome::Compile(error) if options.report_errors => {
@@ -1420,7 +1429,13 @@ fn run<'call>(
     let shares_subject = binary.is_some() && bytes.len() > SUB_BINARY_MIN_SUBJECT;
 
     // Slice 0: run inline against the calling process's remaining reduction budget.
-    let mut state = MatchState::new(program.code.capture_count() + 1);
+    let cap_slots = program.code.capture_count().saturating_add(1);
+    let est_state_bytes =
+        std::mem::size_of::<MatchState>().saturating_add((cap_slots as usize).saturating_mul(32));
+    if let Err(err) = check_isolate_quota(est_state_bytes) {
+        return BifRet::err(err);
+    }
+    let mut state = MatchState::new(cap_slots);
     state.reset(&program.code, options.offset, exec_opts, options.limits);
     let inline_reds = env.reductions_remaining().max(1);
     let inline_budget = inline_reds.saturating_mul(WORK_UNITS_PER_REDUCTION);
@@ -1456,6 +1471,9 @@ fn run<'call>(
     }
 
     // Completed inline on Slice 0 (zero boxing).
+    if let Err(err) = check_isolate_quota(state.frame_bytes()) {
+        return BifRet::err(err);
+    }
     if let Some(verified) = state.verified_utf8_range()
         && let Some(AlignedBytes::Shared { arc, range }) = &binary
     {
@@ -1553,6 +1571,9 @@ pub(crate) fn impl_re_internal_run_4<'call>(
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::sync::OnceLock;
+
     use dreamvm_core_bif::RegionOwnerBifExt;
     use dreamvm_core_bif::registry::take_error_cause;
     use dreamvm_core_bif::yielding::{BifColdOutcome, take_pending_cold_outcome};
@@ -1877,12 +1898,12 @@ mod tests {
     fn with_env(test: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>)) {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let ets = Arc::new(EtsRegistry::new());
-        let cache = Arc::new(RegexProgramCache::trusted());
+        let cache_slot: OnceLock<Arc<dyn Any + Send + Sync>> = OnceLock::new();
         let mut owner = RegionOwner::with_capacity(16 * 1024, 256);
         owner
             .with_bif_ctx(|ctx| {
-                ctx.set_regex_cache(Some(cache));
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                env.regex_cache = Some(&cache_slot);
                 test(&mut env);
             })
             .unwrap();
@@ -2313,13 +2334,13 @@ mod tests {
     fn large_utf8_subject_yields_and_completes_via_core_yielding_bif() {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let ets = Arc::new(EtsRegistry::new());
-        let cache = Arc::new(RegexProgramCache::trusted());
+        let cache_slot: OnceLock<Arc<dyn Any + Send + Sync>> = OnceLock::new();
         let mut owner = RegionOwner::with_capacity(16 * 1024, 256);
         owner
             .with_bif_ctx(|ctx| {
-                ctx.set_regex_cache(Some(cache));
                 ctx.reductions_remaining = 100;
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                env.regex_cache = Some(&cache_slot);
                 let big = vec![b'a'; 100_000];
                 let subj = env.alloc_bytes(&big).unwrap();
                 let pat = env.alloc_bytes(b"z").unwrap();
@@ -2429,5 +2450,79 @@ mod tests {
             2,
             "only `first` and `hit` remain"
         );
+    }
+
+    #[test]
+    fn isolate_quota_enforced_for_import_and_heap_limit() {
+        use dreamvm_core_heap::quota::{
+            ExhaustionPolicy, IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        // 1. Tiny isolate quota refuses `re:import/1` before decoding the IR payload.
+        let tight_quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 32,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        with_env(|env| {
+            let exported = compiled(env, "(a|b|c){1,5}", vec![Atom("export")]);
+            let exported_word = build(env, &exported);
+            with_isolate_quota(Some(&tight_quota), || {
+                assert_eq!(
+                    call(env, impl_re_import_1, &[Raw(exported_word)]),
+                    "SystemLimit"
+                );
+            });
+        });
+
+        // 2. Remaining isolate quota < 1 KiB refuses match instead of rounding up to 1 KiB.
+        let sub_1k_quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 512,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        with_env(|env| {
+            let sub = build(env, &Bin(b"abc"));
+            let pat = build(env, &Bin(b"a"));
+            with_isolate_quota(Some(&sub_1k_quota), || {
+                assert_eq!(
+                    call(env, impl_re_run_2, &[Raw(sub), Raw(pat)]),
+                    "SystemLimit"
+                );
+            });
+        });
+
+        // 3. Genuine pattern `(*LIMIT_HEAP=1)` without quota exhaustion still returns `nomatch`.
+        let generous_quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 64 * 1024 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        let mut long_ab = vec![b'a'; 2000];
+        long_ab.push(b'b');
+        with_env(|env| {
+            let sub = env.alloc_bytes(&long_ab).unwrap();
+            let pat = build(env, &Bin(b"(*LIMIT_HEAP=1)(a)*b"));
+            with_isolate_quota(Some(&generous_quota), || {
+                assert_eq!(call(env, impl_re_run_2, &[Raw(sub), Raw(pat)]), "nomatch");
+            });
+        });
+
+        // 4. Quota-capped `HeapLimit` surfaces `system_limit` rather than silent `nomatch`.
+        let small_heap_quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 2 * 1024,
+            on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
+            ..IsolateMemoryQuota::unlimited()
+        });
+        with_env(|env| {
+            let sub = env.alloc_bytes(&long_ab).unwrap();
+            let pat = build(env, &Bin(b"(a)*b"));
+            with_isolate_quota(Some(&small_heap_quota), || {
+                assert_eq!(
+                    call(env, impl_re_run_2, &[Raw(sub), Raw(pat)]),
+                    "SystemLimit"
+                );
+            });
+        });
     }
 }

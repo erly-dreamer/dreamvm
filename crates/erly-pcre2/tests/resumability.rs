@@ -448,3 +448,74 @@ fn deep_nesting_uses_heap_stack_and_enforces_parens_limit() {
         .expect_err("must reject > PARENS_NEST_LIMIT");
     assert!(err.message.contains("nested"), "err: {err}");
 }
+
+#[test]
+fn repeat_backref_budget_one_makes_forward_progress() {
+    // Regression test: `exec_repeat_backref` must advance at least one iteration per slice even
+    // when `work_budget == 1` instead of livelocking forever.
+    let cases: &[(&[u8], &[u8])] = &[
+        (br"(a)\1+", b"aaaaa"),
+        (br"(ab)\1{2,5}c", b"ababababc"),
+        (br"(a*)\1*b", b"aaaab"),
+        (br"(x)\1++", b"xxxxx"),
+    ];
+    for &(pat, sub) in cases {
+        let code = Code::compile(pat, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode).unwrap();
+        let (r1, y1, _) = run_with_budget(&code, sub, 0, MatchOptions::EMPTY, Limits::default(), 1);
+        let (rmax, _, _) = run_with_budget(
+            &code,
+            sub,
+            0,
+            MatchOptions::EMPTY,
+            Limits::default(),
+            u32::MAX,
+        );
+        assert_eq!(
+            r1,
+            rmax,
+            "budget=1 diverged for {:?}",
+            std::str::from_utf8(pat)
+        );
+        assert!(y1 > 0, "budget=1 should yield cleanly");
+    }
+}
+
+#[test]
+fn match_limit_resets_per_attempt_start() {
+    // PCRE2 / OTP 29.1.2 resets `match_calls` at each top-level starting offset, while
+    // `match_limit == 0 | 1` trips immediately on the first match call.
+    let code = Code::compile(
+        br"(*NO_START_OPT)a",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .unwrap();
+    let (res_ok, _, _) = run_with_budget(
+        &code,
+        b"xxxxxxxxa",
+        0,
+        MatchOptions::EMPTY,
+        Limits {
+            match_limit: Some(2),
+            ..Limits::default()
+        },
+        1000,
+    );
+    assert_eq!(res_ok, Ok(Some(vec![Some((8, 9))])));
+
+    for limit in [0u32, 1u32] {
+        let (res_err, _, _) = run_with_budget(
+            &code,
+            b"a",
+            0,
+            MatchOptions::EMPTY,
+            Limits {
+                match_limit: Some(limit),
+                ..Limits::default()
+            },
+            1000,
+        );
+        assert_eq!(res_err, Err(MatchError::MatchLimit), "limit={limit}");
+    }
+}

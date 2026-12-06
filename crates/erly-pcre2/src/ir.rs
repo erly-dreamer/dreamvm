@@ -399,6 +399,7 @@ pub struct Code {
     pub(crate) bsr: Bsr,
     pub(crate) default_notempty: bool,
     pub(crate) default_notempty_atstart: bool,
+    pub(crate) has_cr_or_lf: bool,
     pub(crate) limit_match: Option<u32>,
     pub(crate) limit_depth: Option<u32>,
     pub(crate) limit_heap: Option<u32>,

@@ -3096,6 +3096,7 @@ mod zero_copy_aead_tests {
                     ets: &ets,
                     resources: &resources,
                     persistent_terms: None,
+                    regex_cache: None,
                     schedulers: 1,
                     sandbox_surface: dreamvm_core_bif::SandboxSurface::TrustedNode,
                     bif_visibility: &dreamvm_core_bif::TRUSTED_BIF_VISIBILITY_MASK,

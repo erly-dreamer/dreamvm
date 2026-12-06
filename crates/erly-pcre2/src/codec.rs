@@ -25,8 +25,9 @@ impl Code {
         w.write_u32(self.options.bits());
         w.write_u8(encode_newline(self.newline));
         w.write_u8(encode_bsr(self.bsr));
-        let bool_flags =
-            u8::from(self.default_notempty) | (u8::from(self.default_notempty_atstart) << 1);
+        let bool_flags = u8::from(self.default_notempty)
+            | (u8::from(self.default_notempty_atstart) << 1)
+            | (u8::from(self.has_cr_or_lf) << 2);
         w.write_u8(bool_flags);
         w.write_u32(self.capture_count);
         w.write_u32(self.progress_slot_count);
@@ -175,11 +176,12 @@ impl Code {
         let newline = decode_newline(r.read_u8()?)?;
         let bsr = decode_bsr(r.read_u8()?)?;
         let bool_flags = r.read_u8()?;
-        if (bool_flags & !0b11) != 0 {
+        if (bool_flags & !0b111) != 0 {
             return Err(DecodeError::new("unknown header bool flags"));
         }
         let default_notempty = (bool_flags & 1) != 0;
         let default_notempty_atstart = (bool_flags & 2) != 0;
+        let has_cr_or_lf = (bool_flags & 4) != 0;
 
         let capture_count = r.read_u32()?;
         let progress_slot_count = r.read_u32()?;
@@ -455,8 +457,15 @@ impl Code {
                 | Insn::AtomicEnd
                 | Insn::AltEnd
                 | Insn::LookaroundEnd
-                | Insn::ScanSubEnd
-                | Insn::StepBack { .. } => {}
+                | Insn::ScanSubEnd => {}
+                Insn::StepBack {
+                    min_chars,
+                    max_chars,
+                } => {
+                    if min_chars > max_chars {
+                        return Err(DecodeError::new("StepBack min_chars > max_chars"));
+                    }
+                }
                 Insn::Jump(t) => check_pc(t)?,
                 Insn::Split { first, second } | Insn::AltSplit { first, second } => {
                     check_pc(first)?;
@@ -621,10 +630,16 @@ impl Code {
                     }
                 }
                 Insn::RepeatBackRef {
-                    group, min, max, ..
+                    group,
+                    min,
+                    max,
+                    mode,
                 } => {
                     if group == 0 || group > capture_count {
                         return Err(DecodeError::new("RepeatBackRef group out of bounds"));
+                    }
+                    if mode == RepeatMode::Lazy {
+                        return Err(DecodeError::new("RepeatBackRef does not support Lazy mode"));
                     }
                     if let Some(m) = max
                         && min > m
@@ -652,6 +667,7 @@ impl Code {
             bsr,
             default_notempty,
             default_notempty_atstart,
+            has_cr_or_lf,
             limit_match,
             limit_depth,
             limit_heap,

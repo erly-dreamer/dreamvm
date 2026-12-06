@@ -1575,10 +1575,6 @@ fn eval_core_bif_inner(
                 };
                 ctx.reductions_remaining = reductions_remaining;
                 ctx.dirty_slot = dirty_slot.take();
-                if let Some(cs) = env.code_server {
-                    ctx.regex_cache = Some(std::sync::Arc::clone(&cs.regex_cache)
-                        as std::sync::Arc<dyn core::any::Any + Send + Sync>);
-                }
                 let mut cenv = CoreBifEnv {
                     ctx,
                     self_pid,
@@ -1586,6 +1582,7 @@ fn eval_core_bif_inner(
                     ets: ets_ref,
                     resources: res_ref,
                     persistent_terms: pt_ref,
+                    regex_cache: env.code_server.map(|cs| &cs.regex_cache),
                     schedulers,
                     sandbox_surface,
                     bif_visibility,
@@ -2082,10 +2079,6 @@ fn try_eval_core_bif_fast_inner(
                 small_args[i] = ctx.brand_raw(args_raw[i]);
             }
             ctx.can_park = false;
-            if let Some(cs) = code_server {
-                ctx.regex_cache = Some(std::sync::Arc::clone(&cs.regex_cache)
-                    as std::sync::Arc<dyn core::any::Any + Send + Sync>);
-            }
             let mut cenv = CoreBifEnv {
                 ctx,
                 self_pid,
@@ -2093,6 +2086,7 @@ fn try_eval_core_bif_fast_inner(
                 ets: ets_ref,
                 resources: res_ref,
                 persistent_terms: pt_ref,
+                regex_cache: code_server.map(|cs| &cs.regex_cache),
                 schedulers: code_server.map_or(1, |cs| {
                     cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
                 }),

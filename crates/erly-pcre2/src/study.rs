@@ -450,6 +450,8 @@ fn atoms_disjoint(a: &HirNode, b: &HirNode, utf: bool, newline: Newline) -> bool
                     negated: nb,
                 },
             ) => {
+                let pa = if ca.caseless { pa.fold_caseless() } else { pa };
+                let pb = if cb.caseless { pb.fold_caseless() } else { pb };
                 if pa == pb && na != nb {
                     return true;
                 }
@@ -598,6 +600,24 @@ fn atom_ascii_or_byte_set(node: &HirNode, utf: bool) -> Option<(BitSet, bool)> {
                                 bs.set(cp as u8);
                             }
                         }
+                        // Non-ASCII code points inside `lo..=hi` (e.g. U+212A Kelvin sign
+                        // or U+017F long s) can fold into ASCII under caseless matching.
+                        if cls.caseless && hi >= 128 {
+                            let mut eqs = Vec::with_capacity(4);
+                            for b in 0u8..=127 {
+                                eqs.clear();
+                                ucd::caseless_equivalents(
+                                    b as u32,
+                                    true,
+                                    cls.restrict,
+                                    cls.turkish,
+                                    &mut eqs,
+                                );
+                                if eqs.iter().any(|&eq| eq >= lo && eq <= hi) {
+                                    bs.set(b);
+                                }
+                            }
+                        }
                     }
                     ClassItem::Shorthand { kind, negated } => {
                         if negated
@@ -625,8 +645,16 @@ fn atom_ascii_or_byte_set(node: &HirNode, utf: bool) -> Option<(BitSet, bool)> {
                         if negated || (cls.ucp && kind != PosixClass::Ascii) {
                             only_ascii = false;
                         }
+                        let eff_kind = if cls.caseless
+                            && !(cls.ucp && kind != PosixClass::Ascii)
+                            && matches!(kind, PosixClass::Upper | PosixClass::Lower)
+                        {
+                            PosixClass::Alpha
+                        } else {
+                            kind
+                        };
                         for b in 0u8..=127 {
-                            if match_ascii_posix(kind, b) ^ negated {
+                            if match_ascii_posix(eff_kind, b) ^ negated {
                                 bs.set(b);
                             }
                         }
@@ -635,8 +663,13 @@ fn atom_ascii_or_byte_set(node: &HirNode, utf: bool) -> Option<(BitSet, bool)> {
                         if prop != UnicodeProperty::Ascii || negated {
                             only_ascii = false;
                         }
+                        let eff_prop = if cls.caseless {
+                            prop.fold_caseless()
+                        } else {
+                            prop
+                        };
                         for b in 0u8..=127 {
-                            if prop.matches(b as u32, true) ^ negated {
+                            if eff_prop.matches(b as u32, true) ^ negated {
                                 bs.set(b);
                             }
                         }
@@ -1089,8 +1122,14 @@ fn fill_ascii_item(bm: &mut BitSet, item: ClassItem, cls: &CharClass) -> Option<
             if negated || (cls.utf && cls.ucp && kind != PosixClass::Ascii) {
                 return None;
             }
+            let eff_kind = if cls.caseless && matches!(kind, PosixClass::Upper | PosixClass::Lower)
+            {
+                PosixClass::Alpha
+            } else {
+                kind
+            };
             for b in 0u8..=127 {
-                if match_ascii_posix(kind, b) {
+                if match_ascii_posix(eff_kind, b) {
                     bm.set(b);
                 }
             }

@@ -510,3 +510,241 @@ fn binary_ir_codec_roundtrip_and_corruption_safety() {
     bomb.extend_from_slice(&[0xFF; 64]);
     assert!(Code::from_bytes(&bomb).is_err());
 }
+
+#[test]
+fn review_regression_compile_and_runtime_parity() {
+    // 1. `\K` inside any lookaround is rejected at compile time (matches OTP 29.1.2).
+    for pat in [&b"a(?=bc\\K)"[..], &b"(?<=a\\K)b"[..], &b"a(?!b\\K)"[..]] {
+        let err = Code::compile(pat, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+            .expect_err("must reject \\K inside lookaround");
+        assert!(
+            err.message.contains("\\K is not allowed in lookarounds"),
+            "{err}"
+        );
+    }
+
+    // 2. Caseless POSIX/Unicode class & auto-possessification parity with OTP 29.1.2.
+    let run_opts = |pat: &[u8], opts: CompileOptions, nl: Newline, sub: &[u8]| {
+        let code = Code::compile(pat, opts, nl, Bsr::Unicode).expect("compile");
+        run_code(&code, sub, 64)
+    };
+    assert_eq!(
+        run_opts(
+            br"(?i)[[:upper:]]",
+            CompileOptions::EMPTY,
+            Newline::Lf,
+            b"a"
+        ),
+        Ok(Some((vec![Some((0, 1))], None)))
+    );
+    assert_eq!(
+        run_opts(
+            br"(?i)[[:upper:]]+k",
+            CompileOptions::EMPTY,
+            Newline::Lf,
+            b"Kk"
+        ),
+        Ok(Some((vec![Some((0, 2))], None)))
+    );
+    assert_eq!(
+        run_opts(
+            br"(?i)[\x{212A}-\x{212B}]+k",
+            CompileOptions::UTF,
+            Newline::Lf,
+            b"kk"
+        ),
+        Ok(Some((vec![Some((0, 2))], None)))
+    );
+    assert_eq!(
+        run_opts(br"(?i)[\p{Lu}]+k", CompileOptions::UTF, Newline::Lf, b"Kk"),
+        Ok(Some((vec![Some((0, 2))], None)))
+    );
+    assert_eq!(
+        run_opts(br"(?i)\p{Lu}", CompileOptions::UTF, Newline::Lf, b"a"),
+        Ok(Some((vec![Some((0, 1))], None)))
+    );
+    assert_eq!(
+        run_opts(
+            br"(?i)[[:upper:]]",
+            CompileOptions::UTF | CompileOptions::UCP,
+            Newline::Lf,
+            b"a"
+        ),
+        Ok(None)
+    );
+
+    // 3. Zero-consumption recursion cycle aborts with `RecurseLoop` (matching OTP 29.1.2).
+    assert_eq!(
+        run_opts(br"((?1)|b)", CompileOptions::EMPTY, Newline::Lf, b"b"),
+        Err(MatchError::RecurseLoop)
+    );
+    assert_eq!(
+        run_opts(br"((?1)?a)|a", CompileOptions::EMPTY, Newline::Lf, b"a"),
+        Err(MatchError::RecurseLoop)
+    );
+
+    // 4. Relative `+0` and `\g0` / `\g{0}` rejected at compile time.
+    for pat in [
+        &b"(*scan_substring:(+0)a)"[..],
+        &b"(?(+0)a|b)"[..],
+        &b"\\g{+0}"[..],
+    ] {
+        let err = Code::compile(pat, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+            .expect_err("must reject +0");
+        assert_eq!(err.message, "a relative value of zero is not allowed");
+    }
+    for pat in [&b"\\g0"[..], &b"\\g{0}"[..]] {
+        let err = Code::compile(pat, CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+            .expect_err("must reject \\g0");
+        assert_eq!(err.message, "reference to non-existent subpattern");
+    }
+
+    // 5. Explicit `\n` matches inside CRLF while `.` skips CRLF as a 2-byte newline.
+    assert_eq!(
+        run_opts(br"\n", CompileOptions::EMPTY, Newline::CrLf, b"a\r\nb"),
+        Ok(Some((vec![Some((2, 3))], None)))
+    );
+    assert_eq!(
+        run_opts(
+            br"(*NO_START_OPT)\n",
+            CompileOptions::EMPTY,
+            Newline::CrLf,
+            b"a\r\nb"
+        ),
+        Ok(Some((vec![Some((2, 3))], None)))
+    );
+    assert_eq!(
+        run_opts(br".", CompileOptions::EMPTY, Newline::CrLf, b"\r\n"),
+        Ok(None)
+    );
+
+    // 6. `{m,n}` quantifier bounds capped at 65,535.
+    assert!(
+        Code::compile(
+            br"a{65535}",
+            CompileOptions::EMPTY,
+            Newline::Lf,
+            Bsr::Unicode
+        )
+        .is_ok()
+    );
+    let err_65536 = Code::compile(
+        br"a{65536}",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .unwrap_err();
+    assert_eq!(err_65536.message, "number too big in {} quantifier");
+    assert_eq!(err_65536.offset, 7);
+    let err_overflow = Code::compile(
+        br"a{4294967296}",
+        CompileOptions::EMPTY,
+        Newline::Lf,
+        Bsr::Unicode,
+    )
+    .unwrap_err();
+    assert_eq!(err_overflow.message, "number too big in {} quantifier");
+    assert_eq!(err_overflow.offset, 12);
+}
+
+#[test]
+fn adversarial_untrusted_ir_is_rejected_or_bounded_without_panics() {
+    // Helper: build a minimal valid ERLYRE01 binary with custom counts and raw instruction bytes.
+    fn build_ir(
+        capture_count: u32,
+        counter_slots: u32,
+        insn_count: u32,
+        insn_bytes: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ERLYRE01");
+        out.extend_from_slice(&0u32.to_le_bytes()); // options
+        out.push(0); // Newline::Lf
+        out.push(0); // Bsr::Unicode
+        out.push(0); // bool_flags
+        out.extend_from_slice(&capture_count.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // progress_slot_count
+        out.extend_from_slice(&counter_slots.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // max_lookbehind
+        out.push(0); // limit_match: None
+        out.push(0); // limit_depth: None
+        out.push(0); // limit_heap: None
+        out.push(0); // study_flags
+        out.extend_from_slice(&0u32.to_le_bytes()); // min_len_bytes
+        for _ in 0..7 {
+            // literals, bitsets, xclasses, ext_classes, marks, names, named_groups
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // group_entry_pcs: capture_count + 1 entries (all 0)
+        out.extend_from_slice(&(capture_count + 1).to_le_bytes());
+        for _ in 0..=capture_count {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // scan_lists: 0
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // insns
+        out.extend_from_slice(&insn_count.to_le_bytes());
+        out.extend_from_slice(insn_bytes);
+        out
+    }
+
+    // 1. `StepBack` with min_chars > max_chars must be rejected at decode time.
+    let mut bad_stepback = vec![25u8];
+    bad_stepback.extend_from_slice(&5u16.to_le_bytes());
+    bad_stepback.extend_from_slice(&2u16.to_le_bytes());
+    bad_stepback.push(0); // Match
+    assert!(Code::from_bytes(&build_ir(0, 0, 2, &bad_stepback)).is_err());
+
+    // 2. `RepeatBackRef` with `RepeatMode::Lazy` (1) must be rejected at decode time.
+    let mut bad_rbr = vec![43u8];
+    bad_rbr.extend_from_slice(&1u32.to_le_bytes()); // group 1
+    bad_rbr.extend_from_slice(&0u32.to_le_bytes()); // min 0
+    bad_rbr.push(0); // max None
+    bad_rbr.push(1); // Lazy
+    bad_rbr.push(0); // Match
+    assert!(Code::from_bytes(&build_ir(1, 0, 2, &bad_rbr)).is_err());
+
+    // 3. Fallthrough past end of insns is rejected at decode time, and unmatched `AtomicEnd`
+    // followed by `Match` executes safely without panicking.
+    assert!(Code::from_bytes(&build_ir(0, 0, 1, &[23u8])).is_err());
+    let unmatched_atomic = build_ir(0, 0, 2, &[23u8, 0u8]);
+    let code = Code::from_bytes(&unmatched_atomic).expect("valid structure");
+    let mut st = MatchState::new(1);
+    st.reset(&code, 0, MatchOptions::EMPTY, Limits::default());
+    assert!(matches!(st.step(&code, b"abc", 100), Step::Match { .. }));
+
+    // 4. Backward `CounterIncLtJump` infinite loop is bounded by MatchLimit / HeapLimit.
+    let mut loop_insns = vec![39u8];
+    loop_insns.extend_from_slice(&0u32.to_le_bytes()); // slot 0
+    loop_insns.extend_from_slice(&u32::MAX.to_le_bytes()); // target_count
+    loop_insns.extend_from_slice(&0u32.to_le_bytes()); // loop_pc = 0
+    loop_insns.push(0); // Match (terminator so fallthrough validation passes)
+    let loop_code = Code::from_bytes(&build_ir(0, 1, 2, &loop_insns)).expect("valid structure");
+    let mut st2 = MatchState::new(1);
+    st2.reset(
+        &loop_code,
+        0,
+        MatchOptions::EMPTY,
+        Limits {
+            match_limit: Some(50),
+            heap_limit_kib: Some(16),
+            ..Limits::default()
+        },
+    );
+    assert!(matches!(
+        st2.step(&loop_code, b"abc", 1000),
+        Step::Error(MatchError::MatchLimit | MatchError::HeapLimit, _)
+    ));
+
+    // 5. Inverted `SaveStart` after `SaveEnd` (or after advancing) never yields `start > end`.
+    let mut inv_insns = Vec::new();
+    inv_insns.push(16); // SaveStart(1) at pos 0
+    inv_insns.extend_from_slice(&1u32.to_le_bytes());
+    inv_insns.push(17); // SaveEnd(1) at pos 0
+    inv_insns.extend_from_slice(&1u32.to_le_bytes());
+    inv_insns.push(0); // Match
+    let inv_code = Code::from_bytes(&build_ir(1, 0, 3, &inv_insns)).expect("valid structure");
+    let res = run_code(&inv_code, b"abc", 64).expect("no error");
+    assert_eq!(res, Some((vec![Some((0, 0)), Some((0, 0))], None)));
+}
