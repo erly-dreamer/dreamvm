@@ -224,6 +224,7 @@ fn run_core_node_inner(
     let jit_startup_grace = launch_state
         .elixir_cli_startup
         .then(|| Arc::new(AtomicBool::new(true)));
+    let bindir = boot_bindir(&otp_root_str, &bundle);
     let CoreInitArgs {
         mut boot_args,
         peer_cookies,
@@ -232,7 +233,7 @@ fn run_core_node_inner(
         &args,
         effective_vm_args,
         &otp_root_str,
-        boot_bindir(&otp_root_str, &bundle),
+        bindir.clone(),
         release_layout.as_ref(),
         daemon && !args.shell,
     )?;
@@ -283,6 +284,7 @@ fn run_core_node_inner(
             &vm_flags,
             &env_tuples,
             &bundle,
+            &bindir,
             &candidate_boot_args,
             unicode_stdio,
         ) {
@@ -290,9 +292,12 @@ fn run_core_node_inner(
             {
                 restored_image = Some(img);
                 cached_boot = Some(sel);
-            } else if let Some(img) =
-                capture_standard_boot_snapshot(sel.profile, &bundle, unicode_stdio)
-            {
+            } else if let Some(img) = capture_standard_boot_snapshot(
+                sel.profile,
+                &bundle,
+                unicode_stdio,
+                &sel.capture_boot_args,
+            ) {
                 boot_cache::store_cached_snapshot(&sel.cache_dir, &sel.snap_path, &img.to_bytes());
                 restored_image = Some(img);
                 cached_boot = Some(sel);
@@ -2175,23 +2180,64 @@ const OTP_CLI_PREWARM_COHORT: &[&str] = &[
     "string",
 ];
 
+/// The `erl` arguments a standard boot snapshot for `profile` is captured with. They decide
+/// what the image holds, the code path above all, so the boot cache keys an image by them.
+pub(super) fn standard_boot_capture_args(
+    profile: boot_cache::BootCacheProfile,
+    bundle: &RuntimeBundle,
+    bindir: &Path,
+) -> Option<Vec<String>> {
+    bundle.otp_archive()?;
+    if profile == boot_cache::BootCacheProfile::Elixir && bundle.elixir_archive().is_none() {
+        return None;
+    }
+    // Mirror `run_core_node_inner`, which prepends `code_server_path_groups`
+    // for every bundled Elixir launch including `dreamvm erl`.
+    let mut capture_boot_args = code_server_path_groups(&[], bundle);
+    capture_boot_args.extend([
+        "-root".to_owned(),
+        EMBEDDED_OTP_ROOT.to_owned(),
+        "-bindir".to_owned(),
+        bindir.to_string_lossy().into_owned(),
+        "-progname".to_owned(),
+        "erl".to_owned(),
+        "-home".to_owned(),
+        "/".to_owned(),
+        "-noshell".to_owned(),
+        "-noinput".to_owned(),
+        "-boot".to_owned(),
+        // Qualified so a `no_dot_erlang.boot` in the working directory cannot
+        // shadow the embedded script.
+        "$ROOT/no_dot_erlang".to_owned(),
+    ]);
+    if profile == boot_cache::BootCacheProfile::Elixir {
+        capture_boot_args.extend(crate::elixir_root_flag_pair(Path::new(
+            dreamvm_core_code::EMBEDDED_ELIXIR_LIB,
+        )));
+    }
+    capture_boot_args.extend([
+        "-s".to_owned(),
+        "dreamvm_boot".to_owned(),
+        "snapshot_barrier".to_owned(),
+        match profile {
+            boot_cache::BootCacheProfile::Otp => "otp",
+            boot_cache::BootCacheProfile::Elixir => "elixir",
+        }
+        .to_owned(),
+    ]);
+    Some(capture_boot_args)
+}
+
 fn capture_standard_boot_snapshot(
     profile: boot_cache::BootCacheProfile,
     bundle: &RuntimeBundle,
     unicode_stdio: bool,
+    capture_boot_args: &[String],
 ) -> Option<dreamvm_host_runtime::core_vm::PrevalidatedBootImage> {
     let otp = bundle.otp_archive()?.clone();
-    let bindir = boot_bindir(EMBEDDED_OTP_ROOT, bundle)
-        .to_string_lossy()
-        .into_owned();
-    let mut capture_boot_args = Vec::new();
     let mut entries = otp.lib_ebin_dirs();
-    if profile == boot_cache::BootCacheProfile::Elixir {
-        let elixir = bundle.elixir_archive()?;
-        let elx_ebins = elixir.lib_ebin_dirs();
-        capture_boot_args.push("-pa".to_owned());
-        capture_boot_args.extend(elx_ebins.iter().map(|p| p.to_string_lossy().into_owned()));
-        for ebin in elx_ebins {
+    if let Some(elixir) = bundle.elixir_archive() {
+        for ebin in elixir.lib_ebin_dirs() {
             if !entries.contains(&ebin) {
                 entries.push(ebin);
             }
@@ -2205,51 +2251,6 @@ fn capture_standard_boot_snapshot(
     code_path.set_path(entries);
     code_path.add_embedded_archive(otp);
     bundle.register_archives(&mut code_path);
-
-    capture_boot_args.extend([
-        "-root".to_owned(),
-        EMBEDDED_OTP_ROOT.to_owned(),
-        "-bindir".to_owned(),
-        bindir,
-        "-progname".to_owned(),
-        "erl".to_owned(),
-        "-home".to_owned(),
-        "/".to_owned(),
-        "-noshell".to_owned(),
-        "-noinput".to_owned(),
-        "-boot".to_owned(),
-        // Qualified so a `no_dot_erlang.boot` in the working directory cannot
-        // shadow the embedded script.
-        "$ROOT/no_dot_erlang".to_owned(),
-    ]);
-    if profile == boot_cache::BootCacheProfile::Elixir {
-        let elixir_lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)
-            .join("lib")
-            .to_string_lossy()
-            .into_owned();
-        let elixir_ebin = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)
-            .join("lib")
-            .join("elixir")
-            .join("ebin")
-            .to_string_lossy()
-            .into_owned();
-        capture_boot_args.extend([
-            "-elixir_root".to_owned(),
-            elixir_lib,
-            "-pa".to_owned(),
-            elixir_ebin,
-        ]);
-    }
-    capture_boot_args.extend([
-        "-s".to_owned(),
-        "dreamvm_boot".to_owned(),
-        "snapshot_barrier".to_owned(),
-        match profile {
-            boot_cache::BootCacheProfile::Otp => "otp",
-            boot_cache::BootCacheProfile::Elixir => "elixir",
-        }
-        .to_owned(),
-    ]);
 
     let cfg = dreamvm_host_runtime::core_vm::VmIsolateConfig {
         schedulers: 1,
@@ -2284,20 +2285,20 @@ fn capture_standard_boot_snapshot(
         }
     }
 
-    let (init_flags, plain_args) = init_flag_groups(&capture_boot_args);
+    let (init_flags, plain_args) = init_flag_groups(capture_boot_args);
     vm.set_init_args(init_flags, plain_args);
     prewarm_boot_and_elixir_modules(
         &vm,
         &code_path,
         EMBEDDED_OTP_ROOT,
-        &capture_boot_args,
+        capture_boot_args,
         profile == boot_cache::BootCacheProfile::Elixir,
     );
     if profile == boot_cache::BootCacheProfile::Elixir {
         prewarm_module_list_parallel(&vm, &code_path, SNAPSHOT_ELIXIR_EVAL_MODULES);
     }
     vm.enable_real_time_clock();
-    if vm.boot_through_init(&capture_boot_args).is_err() {
+    if vm.boot_through_init(capture_boot_args).is_err() {
         return None;
     }
     match vm.run_scheduled_etf("dreamvm_boot", "await_snapshot_ready", &[]) {

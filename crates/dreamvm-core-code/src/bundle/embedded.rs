@@ -56,6 +56,19 @@ pub const EMBEDDED_OTP_ROOT: &str = "/__dream_embedded_otp__";
 /// each virtual path to the archive that owns it.
 pub const EMBEDDED_ELIXIR_ROOT: &str = "/__dream_embedded_elixir__";
 
+/// The embedded Elixir `lib` directory, spelled as Elixir's own launcher
+/// spells it.
+///
+/// `bin/elixir` passes `-elixir_root "$SCRIPT_PATH"/../lib` and
+/// `-pa "$SCRIPT_PATH"/../lib/elixir/ebin`, so every Elixir application's
+/// code-path entry reads `<install>/bin/../lib/<app>/ebin`. Code that runs on
+/// the VM acts on those strings: Mix deletes the `Path.expand/1` form of the
+/// entries a project does not need, and OTP's `code:del_path/1` compares
+/// strings exactly, so the unexpanded entries stay. Every embedded Elixir
+/// code-path entry uses this spelling, and the archive resolves it to its
+/// `lib/` members.
+pub const EMBEDDED_ELIXIR_LIB: &str = "/__dream_embedded_elixir__/bin/../lib";
+
 /// Owns an `Arc` clone of the blob so the cached [`zip::ZipArchive`] is not
 /// self-referential (it would otherwise borrow `EmbeddedArchive::blob`). Derefs to
 /// the byte slice, satisfying `Cursor`'s `AsRef<[u8]>` bound.
@@ -1403,11 +1416,17 @@ impl EmbeddedArchive {
     /// The virtual `<root>/lib/<app>-<vsn>/ebin` directories present in the
     /// embedded set, sorted. The CLI adds these to the code path (and sticks
     /// them) exactly as it does for a discovered on-disk install, so kernel /
-    /// stdlib / etc. resolve on first reference.
+    /// stdlib / etc. resolve on first reference. The Elixir archive's
+    /// directories are spelled under [`EMBEDDED_ELIXIR_LIB`].
     pub fn lib_ebin_dirs(&self) -> Vec<std::path::PathBuf> {
+        let lib = if self.root.as_ref() == EMBEDDED_ELIXIR_ROOT {
+            Path::new(EMBEDDED_ELIXIR_LIB).to_path_buf()
+        } else {
+            Path::new(self.root.as_ref()).join("lib")
+        };
         let to_paths = |apps: &[Box<str>]| {
             apps.iter()
-                .map(|app| Path::new(self.root.as_ref()).join(format!("lib/{app}/ebin")))
+                .map(|app| lib.join(format!("{app}/ebin")))
                 .collect()
         };
         if let Ok(idx) = self.ensure_index() {
@@ -1466,6 +1485,10 @@ impl EmbeddedArchive {
     /// with `U+FFFD`), and normalizes `\` to `/` (so a backslash in a caller
     /// path always acts as a separator, and non-UTF-8 bytes only match a ZIP
     /// key containing `U+FFFD` at the same position).
+    ///
+    /// The Elixir archive also answers for [`EMBEDDED_ELIXIR_LIB`]: a leading
+    /// `bin/../lib` names its `lib` directory. No other `..` component
+    /// resolves.
     #[inline]
     fn strip_root_cow<'a>(&self, path: &'a Path) -> Option<Cow<'a, str>> {
         if let Some(s) = path.to_str()
@@ -1478,24 +1501,44 @@ impl EmbeddedArchive {
         {
             let root = self.root.trim_end_matches('/');
             if !root.is_empty() {
-                if let Some(rest) = s.strip_prefix(root) {
-                    if rest.is_empty() {
-                        return Some(Cow::Borrowed(""));
+                let has_cur_dir = |p: &str| p.contains("/./") || p.ends_with("/.");
+                match s.strip_prefix(root) {
+                    Some("") => return Some(Cow::Borrowed("")),
+                    Some(rest) => {
+                        if let Some(after_slash) = rest.strip_prefix('/') {
+                            let after_slash = self.resolve_launcher_lib(after_slash);
+                            if !after_slash.starts_with('.') && !after_slash.contains("/.") {
+                                return Some(Cow::Borrowed(after_slash));
+                            }
+                        }
                     }
-                    if let Some(after_slash) = rest.strip_prefix('/')
-                        && !after_slash.starts_with('.')
-                        && !after_slash.contains("/.")
-                    {
-                        return Some(Cow::Borrowed(after_slash));
-                    }
-                }
-                if !s.contains("/.") && !self.root.contains("/.") {
-                    return None;
+                    // The component-wise fallback skips `.` components and
+                    // nothing else, so without one a path that does not start
+                    // with the root is not under it. This keeps the miss for
+                    // another archive's `bin/../lib` entries allocation-free.
+                    None if !has_cur_dir(s) && !has_cur_dir(root) => return None,
+                    None => {}
                 }
             }
         }
         let rel = path.strip_prefix(self.root.as_ref()).ok()?;
-        Some(Cow::Owned(rel.to_string_lossy().replace('\\', "/")))
+        let mut rel = rel.to_string_lossy().replace('\\', "/");
+        let launcher_prefix = rel.len() - self.resolve_launcher_lib(&rel).len();
+        rel.drain(..launcher_prefix);
+        Some(Cow::Owned(rel))
+    }
+
+    /// `lib[/...]` for a root-relative `bin/../lib[/...]` in the Elixir
+    /// archive; any other path unchanged.
+    fn resolve_launcher_lib<'a>(&self, rel: &'a str) -> &'a str {
+        if self.root.as_ref() == EMBEDDED_ELIXIR_ROOT
+            && let Some(lib) = rel.strip_prefix("bin/../")
+            && (lib == "lib" || lib.starts_with("lib/"))
+        {
+            lib
+        } else {
+            rel
+        }
     }
 
     /// Read a single named entry from the blob, inflating it on demand against
@@ -1925,6 +1968,90 @@ mod tests {
         assert!(elixir.read_module_bytes(&otp_dir, "Elixir.Enum").is_none());
         assert!(!elixir.owns(&otp_dir));
         assert!(elixir.owns(&dir));
+    }
+
+    /// The Elixir archive serves its applications under the launcher's
+    /// `bin/../lib` spelling and lists its code-path entries that way. The
+    /// spelling is that one leading prefix, not `..` resolution: every other
+    /// path through `..` stays unowned content, as does the same prefix in an
+    /// archive under another root.
+    #[test]
+    fn elixir_archive_resolves_only_the_launcher_lib_spelling() {
+        let blob = make_zip(&[
+            ("lib/elixir/ebin/Elixir.Enum.beam", b"ENUM"),
+            ("lib/elixir/ebin/elixir.app", b"APP"),
+            ("lib/mix/ebin/Elixir.Mix.beam", b"MIX"),
+            ("library/note", b"NOTE"),
+        ]);
+        let elixir = EmbeddedArchive::from_zip_bytes(blob.clone(), EMBEDDED_ELIXIR_ROOT);
+        let lib = Path::new(EMBEDDED_ELIXIR_LIB);
+        assert_eq!(
+            elixir.lib_ebin_dirs(),
+            vec![lib.join("elixir/ebin"), lib.join("mix/ebin")]
+        );
+
+        let ebin = lib.join("elixir/ebin");
+        assert_eq!(
+            elixir.read_module_bytes(&ebin, "Elixir.Enum").as_deref(),
+            Some(&b"ENUM"[..])
+        );
+        assert_eq!(
+            elixir.read_file(&ebin.join("elixir.app")).as_deref(),
+            Some(&b"APP"[..])
+        );
+        assert_eq!(elixir.module_stems_in_dir(&ebin), vec!["Elixir.Enum"]);
+        assert_eq!(
+            elixir.list_dir(lib),
+            Some(vec!["elixir".to_owned(), "mix".to_owned()])
+        );
+        for lib_dir in [lib.to_path_buf(), lib.join("")] {
+            assert!(
+                elixir
+                    .metadata(&lib_dir)
+                    .is_some_and(|m| m.file_type == EmbeddedFileType::Directory),
+                "{}",
+                lib_dir.display()
+            );
+        }
+        let windows_separators = format!("{EMBEDDED_ELIXIR_ROOT}/bin\\..\\lib\\elixir\\ebin");
+        assert_eq!(
+            elixir
+                .read_module_bytes(Path::new(&windows_separators), "Elixir.Enum")
+                .as_deref(),
+            Some(&b"ENUM"[..])
+        );
+
+        let root = Path::new(EMBEDDED_ELIXIR_ROOT);
+        for unresolved in [
+            "lib/../lib/elixir/ebin",
+            "bin/../lib/mix/../elixir/ebin",
+            "bin/../lib/elixir/ebin/..",
+            "bin/../../lib/elixir/ebin",
+            "sbin/../lib/elixir/ebin",
+            "bin//../lib/elixir/ebin",
+            "bin/./../lib/elixir/ebin",
+            "bin/../library",
+            "bin/..",
+        ] {
+            let path = root.join(unresolved);
+            assert!(elixir.metadata(&path).is_none(), "{unresolved}");
+            assert!(elixir.list_dir(&path).is_none(), "{unresolved}");
+            assert!(
+                elixir.read_module_bytes(&path, "Elixir.Enum").is_none(),
+                "{unresolved}"
+            );
+        }
+
+        let otp = EmbeddedArchive::from_zip_bytes(blob, EMBEDDED_OTP_ROOT);
+        let otp_spelled = Path::new(EMBEDDED_OTP_ROOT).join("bin/../lib/elixir/ebin");
+        assert!(otp.read_module_bytes(&otp_spelled, "Elixir.Enum").is_none());
+        assert_eq!(
+            otp.lib_ebin_dirs(),
+            vec![
+                Path::new(EMBEDDED_OTP_ROOT).join("lib/elixir/ebin"),
+                Path::new(EMBEDDED_OTP_ROOT).join("lib/mix/ebin"),
+            ]
+        );
     }
 
     #[test]

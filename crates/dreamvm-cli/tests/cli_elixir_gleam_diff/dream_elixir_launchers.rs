@@ -880,3 +880,255 @@ fn elixir_cli_resolves_logger_and_stdlib_from_dream_elixir_root() {
     );
     assert_eq!(candidate.stdout, oracle.stdout);
 }
+
+#[cfg(unix)]
+fn boot_cache_snap_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("read boot cache directory")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(|s| s.to_str()) == Some("snap"))
+        .count()
+}
+
+/// With the embedded runtime, the code path an Elixir program sees is stock
+/// Elixir's with only the install roots changed: the same entries in the same
+/// order, Elixir's own under `bin/../lib` as `bin/elixir` spells them.
+///
+/// Programs act on those strings. `Code.delete_path/1` expands its argument
+/// and `code:del_path/1` compares exactly, so deleting Elixir's `ebin` by its
+/// expanded name removes nothing and modules not yet loaded stay loadable; Mix
+/// relies on that whenever it compiles an Erlang-only project.
+///
+/// Three boots must agree with OTP, including the file a module loaded during
+/// boot reports: one through `init` with the boot cache off, one that captures
+/// a boot snapshot and runs from it, and one that restores the stored
+/// snapshot.
+#[cfg(unix)]
+#[test]
+fn embedded_elixir_code_path_matches_stock_launcher() {
+    let (Some(_), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
+        return;
+    };
+    let expression = ":erlang.display({:code.root_dir(), :code.lib_dir(:elixir), \
+         :code.get_path(), :code.which(Enum), :code.which(:elixir_parser), :code.which(Mix), \
+         Code.delete_path(:code.lib_dir(:elixir) ++ ~c\"/ebin\"), :code.ensure_loaded(URI), \
+         :code.get_path()})";
+    let scrub = |command: &mut std::process::Command| {
+        for name in [
+            "ELIXIR_ERL_OPTIONS",
+            "ERL_AFLAGS",
+            "ERL_FLAGS",
+            "ERL_ZFLAGS",
+            "ERL_LIBS",
+        ] {
+            command.env_remove(name);
+        }
+    };
+    // `{"<otp root>","<elixir root>/bin/../lib/elixir",...}` with both roots
+    // replaced by placeholders.
+    let rooted = |stdout: &str| {
+        let mut strings = stdout.split('"');
+        let otp = strings.nth(1).expect("code:root_dir/0").to_owned();
+        let elixir_lib = strings.nth(1).expect("code:lib_dir(elixir)");
+        let elixir = elixir_lib
+            .strip_suffix("/bin/../lib/elixir")
+            .unwrap_or_else(|| panic!("Elixir lib dir is not under bin/../lib: {elixir_lib}"))
+            .to_owned();
+        stdout.replace(&elixir, "<elixir>").replace(&otp, "<otp>")
+    };
+
+    let mut oracle = std::process::Command::new(elixir_root.join("bin/elixir"));
+    oracle.args(["-e", expression]);
+    scrub(&mut oracle);
+    let oracle = command_output_with_timeout(
+        oracle,
+        std::time::Duration::from_secs(30),
+        "stock Elixir code path oracle",
+    );
+    assert!(oracle.status.success(), "oracle: {}", oracle.stderr);
+    let expected = rooted(&oracle.stdout);
+
+    let boot_cache = tempfile::TempDir::new().expect("create boot cache directory");
+    for (boot, no_boot_cache) in [("uncached", "1"), ("capturing", "0"), ("restored", "0")] {
+        let mut candidate = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+        candidate
+            .args(["elixir", "-e", expression])
+            .env_remove("DREAMVM_OTP_ROOT")
+            .env_remove("DREAMVM_ELIXIR_ROOT")
+            .env("DREAMVM_NO_BOOT_CACHE", no_boot_cache)
+            .env("DREAMVM_BOOT_CACHE_DIR", boot_cache.path())
+            .env("DREAMVM_NO_EVAL_CACHE", "1")
+            .env("DREAMVM_LOG", "warn");
+        scrub(&mut candidate);
+        let candidate = command_output_with_timeout(
+            candidate,
+            std::time::Duration::from_secs(45),
+            "embedded Elixir code path candidate",
+        );
+        assert!(
+            candidate.status.success(),
+            "{boot} boot: {}",
+            candidate.stderr
+        );
+        assert_eq!(rooted(&candidate.stdout), expected, "{boot} boot");
+        match boot {
+            "uncached" => assert_eq!(boot_cache_snap_count(boot_cache.path()), 0),
+            "capturing" | "restored" => assert_eq!(
+                boot_cache_snap_count(boot_cache.path()),
+                1,
+                "{boot} leg must populate and reuse a cached boot snapshot"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// `dreamvm erl` with the embedded Elixir bundle must report the identical
+/// `code:lib_dir(elixir)` whether boot caching is disabled, capturing, or
+/// restoring from cache.
+#[cfg(unix)]
+#[test]
+fn embedded_erl_code_lib_dir_elixir_matches_with_and_without_boot_cache() {
+    let boot_cache = tempfile::TempDir::new().expect("create boot cache directory");
+    let mut outputs = Vec::new();
+    for (boot, no_boot_cache) in [("uncached", "1"), ("capturing", "0"), ("restored", "0")] {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+        cmd.args([
+            "erl",
+            "-noshell",
+            "-eval",
+            "io:format(\"~p~n\", [code:lib_dir(elixir)]), halt().",
+        ])
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS")
+        .env_remove("ERL_LIBS")
+        .env("DREAMVM_NO_BOOT_CACHE", no_boot_cache)
+        .env("DREAMVM_BOOT_CACHE_DIR", boot_cache.path())
+        .env("DREAMVM_LOG", "warn");
+        let out = command_output_with_timeout(
+            cmd,
+            std::time::Duration::from_secs(30),
+            "embedded erl code:lib_dir(elixir)",
+        );
+        assert!(out.status.success(), "{boot} boot: {}", out.stderr);
+        match boot {
+            "uncached" => assert_eq!(boot_cache_snap_count(boot_cache.path()), 0),
+            "capturing" | "restored" => assert_eq!(
+                boot_cache_snap_count(boot_cache.path()),
+                1,
+                "{boot} leg must populate and reuse a cached OTP boot snapshot"
+            ),
+            _ => unreachable!(),
+        }
+        outputs.push(out.stdout);
+    }
+    assert!(
+        outputs[0].contains("/bin/../lib/elixir"),
+        "expected embedded Elixir lib dir, got: {:?}",
+        outputs[0]
+    );
+    assert_eq!(
+        outputs[1], outputs[0],
+        "capturing boot diverged from uncached"
+    );
+    assert_eq!(
+        outputs[2], outputs[0],
+        "restored boot diverged from uncached"
+    );
+}
+
+/// `mix deps.compile` builds an Erlang-only dependency and then an Elixir one
+/// in the same VM. Compiling the Erlang project makes Mix prune the code path
+/// down to what that project needs; the Elixir dependency's `mix.exs` and
+/// sources then need compiler modules that were not loaded before the prune.
+#[cfg(unix)]
+#[test]
+fn embedded_mix_compiles_an_elixir_dependency_after_an_erlang_one() {
+    /// Release-build, idle-host budget for one `mix deps.compile` of two tiny
+    /// path dependencies. Multiplied by [`support::timeout_scale`]; the debug
+    /// default takes it to 150s, inside the nextest slow-timeout so this
+    /// deadline fires first and reports the child's output.
+    const DEPS_COMPILE_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+
+    let tmp = tempfile::TempDir::new().expect("create Mix project tempdir");
+    let project = tmp.path().join("top");
+    for (relative, contents) in [
+        (
+            "top/mix.exs",
+            "defmodule Top.MixProject do\n  use Mix.Project\n\n  def project do\n    \
+             [app: :top, version: \"0.1.0\", \
+             deps: [{:erl_dep, path: \"../erl_dep\"}, {:ex_dep, path: \"../ex_dep\"}]]\n  \
+             end\nend\n",
+        ),
+        (
+            "erl_dep/mix.exs",
+            "defmodule ErlDep.MixProject do\n  use Mix.Project\n\n  def project do\n    \
+             [app: :erl_dep, version: \"0.1.0\", language: :erlang, deps: []]\n  end\nend\n",
+        ),
+        (
+            "erl_dep/src/erl_dep.erl",
+            "-module(erl_dep).\n-export([answer/0]).\n\nanswer() -> 42.\n",
+        ),
+        (
+            "ex_dep/mix.exs",
+            "defmodule ExDep.MixProject do\n  use Mix.Project\n\n  def project do\n    \
+             [app: :ex_dep, version: \"0.1.0\", deps: [{:erl_dep, path: \"../erl_dep\"}]]\n  \
+             end\nend\n",
+        ),
+        (
+            "ex_dep/lib/ex_dep.ex",
+            "defmodule ExDep do\n  def answer, do: inspect(:erl_dep.answer())\nend\n",
+        ),
+    ] {
+        let path = tmp.path().join(relative);
+        std::fs::create_dir_all(path.parent().expect("fixture file parent"))
+            .expect("create fixture directory");
+        std::fs::write(&path, contents).expect("write fixture file");
+    }
+
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+    command
+        .args(["mix", "deps.compile"])
+        .current_dir(&project)
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env_remove("MIX_ENV")
+        .env_remove("MIX_TARGET")
+        .env_remove("MIX_BUILD_PATH")
+        .env_remove("MIX_DEPS_PATH")
+        .env_remove("MIX_OS_DEPS_COMPILE_PARTITION_COUNT")
+        .env_remove("ELIXIR_ERL_OPTIONS")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS")
+        .env_remove("ERL_LIBS")
+        .env("DREAMVM_LOG", "warn")
+        .env("DREAMVM_BOOT_CACHE_DIR", tmp.path().join("boot-cache"))
+        .env("MIX_HOME", tmp.path().join("mix-home"))
+        .env("HEX_HOME", tmp.path().join("hex-home"));
+    let output = command_output_with_timeout(
+        command,
+        support::scaled(DEPS_COMPILE_BUDGET),
+        "embedded mix deps.compile of an Erlang then an Elixir dependency",
+    );
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    let erlang = output.stdout.find("Generated erl_dep app");
+    let elixir = output.stdout.find("Generated ex_dep app");
+    assert!(
+        matches!((erlang, elixir), (Some(erlang), Some(elixir)) if erlang < elixir),
+        "the Erlang dependency compiles before the Elixir one\nstdout:\n{}",
+        output.stdout
+    );
+    let build = project.join("_build/dev/lib");
+    assert!(build.join("erl_dep/ebin/erl_dep.beam").is_file());
+    assert!(build.join("ex_dep/ebin/Elixir.ExDep.beam").is_file());
+}

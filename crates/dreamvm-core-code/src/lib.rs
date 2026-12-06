@@ -91,8 +91,8 @@ pub use code_path::{
 };
 #[cfg(feature = "loader")]
 pub use embedded::{
-    EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
-    EmbeddedFileType,
+    EMBEDDED_ELIXIR_LIB, EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive,
+    EmbeddedFileMetadata, EmbeddedFileType,
 };
 #[cfg(feature = "loader")]
 pub use erts_bindir::otp_bindir;

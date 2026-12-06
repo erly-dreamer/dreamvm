@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dreamvm_core_code::{EMBEDDED_ELIXIR_ROOT, RuntimeBundle, RuntimeProfile};
+use dreamvm_core_code::{EMBEDDED_ELIXIR_LIB, RuntimeBundle, RuntimeProfile};
 use dreamvm_host_runtime::config::{EnvTuple, VmConfig, VmFlags};
 use dreamvm_host_runtime::core_vm::PrevalidatedBootImage;
 use erly_etf::Term as EtfTerm;
@@ -68,6 +68,8 @@ pub(super) struct BootCacheSelection {
     pub(super) cache_dir: PathBuf,
     pub(super) snap_path: PathBuf,
     pub(super) parsed: ParsedBootArgs,
+    /// The arguments the image at `snap_path` is captured with.
+    pub(super) capture_boot_args: Vec<String>,
 }
 
 pub(super) fn boot_cache_disabled() -> bool {
@@ -223,10 +225,11 @@ pub(super) fn boot_cache_key(
     profile: BootCacheProfile,
     bundle: &RuntimeBundle,
     unicode_stdio: bool,
+    capture_boot_args: &[String],
 ) -> Option<String> {
     let otp = bundle.otp_archive()?;
     let elixir_sha = match profile {
-        BootCacheProfile::Otp => None,
+        BootCacheProfile::Otp => bundle.elixir_archive().map(|elx| elx.sha256()),
         BootCacheProfile::Elixir => Some(bundle.elixir_archive()?.sha256()),
     };
     let mut hasher = Sha256::new();
@@ -242,6 +245,10 @@ pub(super) fn boot_cache_key(
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update([0]);
     hasher.update(runner_support_modules_fingerprint());
+    for arg in capture_boot_args {
+        hasher.update(arg.as_bytes());
+        hasher.update([0]);
+    }
     // The image holds modules as loaded, with the Erlang functions a native
     // BIF replaces patched to call it, so another BIF set must not reuse it.
     let registry = dreamvm_core_bif::CoreBifRegistry::static_slot_count();
@@ -418,6 +425,7 @@ pub(super) fn select_boot_cache(
     vm_flags: &VmFlags,
     env_tuples: &[EnvTuple],
     bundle: &RuntimeBundle,
+    bindir: &Path,
     boot_args: &[String],
     unicode_stdio: bool,
 ) -> Option<BootCacheSelection> {
@@ -507,16 +515,7 @@ pub(super) fn select_boot_cache(
     if parsed.empty_terminal_s {
         return None;
     }
-    let embedded_elixir_ebin = Path::new(EMBEDDED_ELIXIR_ROOT)
-        .join("lib")
-        .join("elixir")
-        .join("ebin")
-        .to_string_lossy()
-        .into_owned();
-    let embedded_elixir_lib = Path::new(EMBEDDED_ELIXIR_ROOT)
-        .join("lib")
-        .to_string_lossy()
-        .into_owned();
+    let embedded_elixir_ebin = format!("{EMBEDDED_ELIXIR_LIB}/elixir/ebin");
     let expected_elixir_ebins: Vec<String> = bundle
         .elixir_archive()
         .map(|elx| {
@@ -564,7 +563,7 @@ pub(super) fn select_boot_cache(
                 let [val] = vals.as_slice() else {
                     return None;
                 };
-                if val != &embedded_elixir_lib {
+                if val != EMBEDDED_ELIXIR_LIB {
                     return None;
                 }
                 saw_elixir_root = true;
@@ -625,17 +624,35 @@ pub(super) fn select_boot_cache(
         BootCacheProfile::Otp
     };
 
+    let capture_boot_args =
+        super::core_daemon::standard_boot_capture_args(profile, bundle, bindir)?;
+    // Require exact `-pa` group parity between the launch and the snapshot
+    // capture so cached boots always observe the same `code:get_path/0` and
+    // `code:lib_dir/1` as uncached boots.
+    let capture_parsed = parse_boot_args_for_cache(&capture_boot_args);
+    fn pa_groups(raw_flags: &[(String, Vec<String>)]) -> Vec<&[String]> {
+        raw_flags
+            .iter()
+            .filter(|(flag, _)| flag == "pa")
+            .map(|(_, vals)| vals.as_slice())
+            .collect()
+    }
+    if pa_groups(&parsed.raw_flags) != pa_groups(&capture_parsed.raw_flags) {
+        return None;
+    }
+
     let cache_dir = std::env::var_os("DREAMVM_BOOT_CACHE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| private_cache_subdir("boot-cache"))?;
-    let key = boot_cache_key(profile, bundle, unicode_stdio)?;
+    let key = boot_cache_key(profile, bundle, unicode_stdio, &capture_boot_args)?;
     let snap_path = cache_dir.join(format!("{key}.snap"));
     Some(BootCacheSelection {
         profile,
         cache_dir,
         snap_path,
         parsed,
+        capture_boot_args,
     })
 }
 
@@ -911,6 +928,119 @@ mod tests {
         let bare_s = parse_boot_args_for_cache(&["-noshell".to_owned(), "-S".to_owned()]);
         assert!(bare_s.empty_terminal_s);
         assert!(bare_s.start_instructions.is_empty());
+    }
+
+    /// An image captured with other arguments holds another code path, so it
+    /// is another cache entry.
+    #[test]
+    fn boot_cache_key_follows_the_capture_arguments() {
+        let otp = dreamvm_core_code::EmbeddedArchive::from_files(
+            dreamvm_core_code::EMBEDDED_OTP_ROOT,
+            &[("lib/kernel-1.0/ebin/kernel.app", b"app")],
+        );
+        let bundle = RuntimeBundle::from_archives(
+            RuntimeProfile::Otp,
+            Some(otp),
+            None,
+            dreamvm_core_code::ApplicationBundle::empty(),
+        )
+        .expect("OTP bundle");
+        let key = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            boot_cache_key(BootCacheProfile::Otp, &bundle, false, &args).expect("key")
+        };
+        assert_eq!(key(&["-pa", "a/ebin"]), key(&["-pa", "a/ebin"]));
+        assert_ne!(key(&["-pa", "a/ebin"]), key(&["-pa", "a/bin/../ebin"]));
+        assert_ne!(key(&["-pa", "ab"]), key(&["-pa", "a", "b"]));
+    }
+
+    /// Launch and capture `-pa` groups must match exactly: an OTP launch on an
+    /// Elixir bundle captures the bundle's Elixir `-pa` group, while an extra
+    /// `-pa` group that does not belong to the OTP capture rejects caching.
+    #[test]
+    fn select_boot_cache_enforces_pa_group_parity_with_capture() {
+        let otp = dreamvm_core_code::EmbeddedArchive::from_files(
+            dreamvm_core_code::EMBEDDED_OTP_ROOT,
+            &[("lib/kernel-1.0/ebin/kernel.app", b"app")],
+        );
+        let elixir = dreamvm_core_code::EmbeddedArchive::from_files(
+            dreamvm_core_code::EMBEDDED_ELIXIR_ROOT,
+            &[("lib/elixir/ebin/elixir.app", b"app")],
+        );
+        let bundle = RuntimeBundle::from_archives(
+            RuntimeProfile::Elixir,
+            Some(otp),
+            Some(elixir),
+            dreamvm_core_code::ApplicationBundle::empty(),
+        )
+        .expect("Elixir bundle");
+        let bindir = Path::new("/__dream_embedded_otp__/erts-16.0/bin");
+        let args = DaemonArgs::default();
+        let launch_state = DaemonLaunchState {
+            erlexec_prepared: true,
+            ..DaemonLaunchState::default()
+        };
+        let config = VmConfig::default();
+        let vm_flags = VmFlags::default();
+        let env_tuples: [EnvTuple; 1] = [(
+            "kernel".to_owned(),
+            EtfTerm::Atom(Atom::from_static("logger_level")),
+            EtfTerm::Atom(Atom::from_static("notice")),
+        )];
+        let embedded_elixir_ebin = format!("{EMBEDDED_ELIXIR_LIB}/elixir/ebin");
+        let base_otp_args = vec![
+            "-pa".to_owned(),
+            embedded_elixir_ebin.clone(),
+            "-root".to_owned(),
+            dreamvm_core_code::EMBEDDED_OTP_ROOT.to_owned(),
+            "-bindir".to_owned(),
+            bindir.to_string_lossy().into_owned(),
+            "-progname".to_owned(),
+            "erl".to_owned(),
+            "-noshell".to_owned(),
+            "-boot".to_owned(),
+            "$ROOT/no_dot_erlang".to_owned(),
+            "-s".to_owned(),
+            "dreamvm_boot".to_owned(),
+            "start".to_owned(),
+        ];
+        let sel = select_boot_cache(
+            &args,
+            &launch_state,
+            &config,
+            None,
+            None,
+            &vm_flags,
+            &env_tuples,
+            &bundle,
+            bindir,
+            &base_otp_args,
+            true,
+        )
+        .expect("matching OTP launch with bundle Elixir -pa is cacheable");
+        assert_eq!(sel.profile, BootCacheProfile::Otp);
+        assert!(sel.capture_boot_args.contains(&embedded_elixir_ebin));
+
+        let mut extra_pa = base_otp_args;
+        extra_pa.insert(2, "-pa".to_owned());
+        extra_pa.insert(3, embedded_elixir_ebin);
+        assert!(
+            select_boot_cache(
+                &args,
+                &launch_state,
+                &config,
+                None,
+                None,
+                &vm_flags,
+                &env_tuples,
+                &bundle,
+                bindir,
+                &extra_pa,
+                true,
+            )
+            .is_none(),
+            "mismatched -pa groups must reject boot caching"
+        );
     }
 
     #[test]

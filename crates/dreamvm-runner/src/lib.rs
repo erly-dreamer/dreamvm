@@ -750,8 +750,9 @@ fn elixir_root_flags(has_embedded_elixir: bool) -> Result<Vec<String>, ExitCode>
     }
 
     if has_embedded_elixir {
-        let lib = Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT).join("lib");
-        return Ok(elixir_root_flag_pair(&lib));
+        return Ok(elixir_root_flag_pair(Path::new(
+            dreamvm_core_code::EMBEDDED_ELIXIR_LIB,
+        )));
     }
 
     if let Some(root) = discover_elixir_root_on_path() {
@@ -824,8 +825,9 @@ fn explicit_env_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
     Err(ExitCode::from(EXIT_USAGE))
 }
 
+/// The `-elixir_root <lib> -pa <lib>/elixir/ebin` pair `bin/elixir` passes to `erl`.
 #[cfg(feature = "beam-std")]
-fn elixir_root_flag_pair(lib: &Path) -> Vec<String> {
+pub(crate) fn elixir_root_flag_pair(lib: &Path) -> Vec<String> {
     let elixir_ebin = lib.join("elixir").join("ebin");
     vec![
         "-elixir_root".to_string(),
@@ -2925,6 +2927,14 @@ mod unit_tests {
         let lib = elixir_root_lib(Path::new("/opt/elixir"));
         assert_eq!(lib, Path::new("/opt/elixir/bin/../lib"));
         assert_ne!(lib, Path::new("/opt/elixir/lib"));
+    }
+
+    #[test]
+    fn embedded_elixir_lib_has_the_on_disk_launcher_shape() {
+        assert_eq!(
+            elixir_root_lib(Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_ROOT)),
+            Path::new(dreamvm_core_code::EMBEDDED_ELIXIR_LIB)
+        );
     }
 
     #[test]

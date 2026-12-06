@@ -424,14 +424,11 @@ impl Vm {
             let guard = TempDirGuard(root.clone());
             for (idx, archive) in self.embedded_archives.iter().enumerate() {
                 let arc_root = root.join(format!("arc_{idx}"));
-                let virtual_root = archive.root().trim_end_matches('/');
                 for virtual_ebin in archive.lib_ebin_dirs() {
-                    let v_str = virtual_ebin.to_string_lossy();
-                    let rel = v_str
-                        .strip_prefix(virtual_root)
-                        .unwrap_or(&v_str)
-                        .trim_start_matches('/');
-                    let host_ebin = arc_root.join(rel);
+                    let Some(app) = virtual_ebin.parent().and_then(Path::file_name) else {
+                        continue;
+                    };
+                    let host_ebin = arc_root.join("lib").join(app).join("ebin");
                     std::fs::create_dir_all(&host_ebin).map_err(|err| {
                         TestVmError::Oracle(crate::toolchain::OtpOracleError::Io(err))
                     })?;
