@@ -106,13 +106,30 @@ pub(super) fn hostname_or_fallback(hostname: String, shell_hostname: Option<Stri
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
+/// The `PROGNAME` environment variable, which `erlexec` reports verbatim as
+/// `-progname` when it is set.
+fn explicit_program_name() -> Option<String> {
+    std::env::var_os("PROGNAME")
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// The `-progname` of a daemon VM whose child `PATH` maps `erl` to this executable.
+///
+/// OTP's `peer`, `slave`, and `ct_slave` start another node by looking
+/// `progname` up on `PATH` and passing it emulator flags. Every stock launcher
+/// (`erl`, `elixir`, `iex`, `mix`, `escript`) ends in the `erl` script, which
+/// reports `erl`, so that is the default. An explicit `PROGNAME` still wins for
+/// daemon invocations, while compatibility tool launches always default to `erl`.
+pub(super) fn vm_program_name() -> String {
+    explicit_program_name().unwrap_or_else(|| "erl".to_owned())
+}
+
 /// Resolve the invoked program name (`PROGNAME`, `argv[0]` basename, or `"dreamvm"`).
+#[cfg(feature = "cli")]
 pub(super) fn invoked_program_name() -> String {
-    if let Some(name) = std::env::var_os("PROGNAME") {
-        let name = name.to_string_lossy().into_owned();
-        if !name.is_empty() {
-            return name;
-        }
+    if let Some(name) = explicit_program_name() {
+        return name;
     }
     std::env::args_os()
         .next()

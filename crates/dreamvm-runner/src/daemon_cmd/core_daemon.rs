@@ -156,9 +156,19 @@ fn run_core_node_inner(
         config
     };
 
+    // Compatibility tool launches (`erl`, `elixir`, `mix`, `iex`, `elixirc`,
+    // etc.) always default `-progname` to `erl`, matching stock `bin/erl` /
+    // `bin/elixir`, even when `PROGNAME` is inherited from the parent
+    // environment so `peer`/`slave` always start `erl` rather than `mix`.
+    let default_progname = if launch_state.erlexec_prepared {
+        "erl".to_owned()
+    } else {
+        vm_program_name()
+    };
     let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
     let _self_tool_commands =
-        expose_self_tool_commands(&environment, args.beam_env).map_err(DaemonError::load)?;
+        expose_self_tool_commands(&environment, args.beam_env, &default_progname)
+            .map_err(DaemonError::load)?;
 
     let mut env_tuples = match launch_state.prepared_env.take() {
         Some(env) => env,
@@ -236,6 +246,7 @@ fn run_core_node_inner(
         bindir.clone(),
         release_layout.as_ref(),
         daemon && !args.shell,
+        &default_progname,
     )?;
 
     let otp_level = super::config::effective_otp_logger_level(
@@ -1069,6 +1080,7 @@ fn assemble_core_init_args(
     bindir: PathBuf,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     headless: bool,
+    default_progname: &str,
 ) -> Result<CoreInitArgs, DaemonError> {
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
@@ -1190,7 +1202,7 @@ fn assemble_core_init_args(
         ));
     }
     if !has_flag(&pairs, "progname") {
-        leading.push(("-progname".to_owned(), vec![invoked_program_name()]));
+        leading.push(("-progname".to_owned(), vec![default_progname.to_owned()]));
     }
     if !has_flag(&pairs, "home")
         && let Some(home) = std::env::var_os("HOME")
@@ -1245,6 +1257,7 @@ fn assemble_core_init_args(
 /// `erl -pa`/`-pz` would put it: `pa` first, in order, then `dreamvm.toml` `[project] code_paths` and
 /// the bundled ebins, then OTP, then `pz`. The last start instruction runs the entry
 /// function where `init` runs `-run` and `-eval` (`dreamvm_boot:run_entry/0`).
+#[cfg(feature = "cli")]
 pub(crate) fn run_boot_args(
     bundle: &RuntimeBundle,
     config_otp_root: Option<&Path>,
@@ -1601,6 +1614,7 @@ pub(crate) fn append_elixir_paths(
     Ok(true)
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn augment_run_code_path_with_otp_libs(
     code_path: &mut CodePath,
     config_otp_root: Option<&Path>,
@@ -2525,6 +2539,7 @@ fn resolve_process_limit(
 }
 
 /// Resolved VM topology and resource limits shared by single-call `dreamvm run` and `dreamvm erl`.
+#[cfg(feature = "cli")]
 pub(crate) struct ResolvedRunVmSettings {
     pub(crate) scheduler_total: usize,
     pub(crate) scheduler_online: usize,
@@ -2538,6 +2553,7 @@ pub(crate) struct ResolvedRunVmSettings {
     pub(crate) port_limit: Option<usize>,
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn resolve_run_vm_settings(
     config: &VmConfig,
 ) -> Result<ResolvedRunVmSettings, DaemonError> {

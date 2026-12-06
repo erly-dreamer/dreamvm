@@ -16,7 +16,7 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
   redirect macros used by a library that depends on the SDK facade.
 - `embedded-child-tools` proves a custom Rust embedder can expose its bundled
   language tools to Mix tasks and other VM-spawned child programs without host
-  tool installations.
+  tool installations, using only the facade's `toolchain` feature.
 - `test-facade-consumer` proves test helpers expose their public return types
   through the `dreamvm-test` facade alone.
 - `linked-rustler` loads a committed wrapper through the public VM builder

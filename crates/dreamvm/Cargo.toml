@@ -26,6 +26,7 @@ tokio = [
 fiber = [
     "dep:dreamvm-fiber",
     "dreamvm-host-runtime/fiber",
+    "dreamvm-runner?/fiber",
 ]
 
 # 2. Multi-node Erlang distribution (`actors + cluster` over TCP has 0 BEAM bytecode and 0 C deps)
@@ -34,15 +35,18 @@ cluster = [
     "dep:dreamvm-cluster",
     "dreamvm-cluster/distribution",
     "dreamvm-host-runtime/cluster",
+    "dreamvm-runner?/distribution",
 ]
 tls = [
     "dreamvm-cluster?/tls",
     "dreamvm-host-runtime/tls",
+    "dreamvm-runner?/tls",
 ]
 quic = [
     "tls",
     "dreamvm-cluster?/quic",
     "dreamvm-host-runtime/quic",
+    "dreamvm-runner?/quic",
 ]
 
 # 3. Minimal embedded / sandboxed BEAM interpreter (`tokio` off, `corosensei` off, `ring` off)
@@ -52,23 +56,23 @@ beam-core = [
     "dreamvm-host-runtime/beam-core",
 ]
 
-aot = ["beam-core", "dreamvm-host-runtime/aot"]
-jit = ["aot", "dreamvm-host-runtime/jit"]
-ets = ["beam-core", "dreamvm-host-runtime/ets"]
-fs = ["beam-core", "dreamvm-host-runtime/fs"]
-net = ["beam-core", "dreamvm-host-runtime/net"]
-ports = ["beam-core", "dreamvm-host-runtime/ports"]
-os-mon = ["beam-core", "dreamvm-host-runtime/os-mon"]
+aot = ["beam-core", "dreamvm-host-runtime/aot", "dreamvm-runner?/aot"]
+jit = ["aot", "dreamvm-host-runtime/jit", "dreamvm-runner?/jit"]
+ets = ["beam-core", "dreamvm-host-runtime/ets", "dreamvm-runner?/ets"]
+fs = ["beam-core", "dreamvm-host-runtime/fs", "dreamvm-runner?/fs"]
+net = ["beam-core", "dreamvm-host-runtime/net", "dreamvm-runner?/net"]
+ports = ["beam-core", "dreamvm-host-runtime/ports", "dreamvm-runner?/ports"]
+os-mon = ["beam-core", "dreamvm-host-runtime/os-mon", "dreamvm-runner?/os-mon"]
 io = ["fs", "net", "ports", "os-mon", "dreamvm-host-runtime/io"]
-crypto = ["beam-core", "dreamvm-host-runtime/crypto"]
-password = ["beam-core", "dreamvm-host-runtime/password"]
-zstd = ["beam-core", "dreamvm-host-runtime/zstd"]
-asn1 = ["beam-core", "dreamvm-host-runtime/asn1"]
-json = ["beam-core", "dreamvm-host-runtime/json"]
-logging = ["beam-core", "dreamvm-host-runtime/logging"]
+crypto = ["beam-core", "dreamvm-host-runtime/crypto", "dreamvm-runner?/crypto"]
+password = ["beam-core", "dreamvm-host-runtime/password", "dreamvm-runner?/password"]
+zstd = ["beam-core", "dreamvm-host-runtime/zstd", "dreamvm-runner?/zstd"]
+asn1 = ["beam-core", "dreamvm-host-runtime/asn1", "dreamvm-runner?/asn1"]
+json = ["beam-core", "dreamvm-host-runtime/json", "dreamvm-runner?/json"]
+logging = ["beam-core", "dreamvm-host-runtime/logging", "dreamvm-runner?/logging"]
 config = ["dreamvm-host-runtime/config"]
-grains = ["dreamvm-host-runtime/grains", "dreamvm-cluster?/grains"]
-rustler-compat = ["beam-core", "dreamvm-host-runtime/rustler-compat"]
+grains = ["dreamvm-host-runtime/grains", "dreamvm-cluster?/grains", "dreamvm-runner?/grains"]
+rustler-compat = ["beam-core", "dreamvm-host-runtime/rustler-compat", "dreamvm-runner?/rustler-compat"]
 dev-reload = ["dreamvm-host-runtime/dev-reload"]
 
 beam-std = [
@@ -82,8 +86,23 @@ beam-std = [
     "logging",
     "dreamvm-host-runtime/beam-std",
 ]
-embedded-otp = ["beam-std", "dreamvm-host-runtime/embedded-otp"]
-embedded-elixir = ["embedded-otp", "dreamvm-host-runtime/embedded-elixir"]
+embedded-otp = ["beam-std", "dreamvm-host-runtime/embedded-otp", "dreamvm-runner?/embedded-otp"]
+embedded-elixir = [
+    "embedded-otp",
+    "dreamvm-host-runtime/embedded-elixir",
+    "dreamvm-runner?/embedded-elixir",
+]
+# Run the Erlang and Elixir tools (`mix`, `erl`, `elixir`, ...) from the
+# application executable: `dreamvm::toolchain` (Unix). Add `embedded-elixir`
+# for an executable that needs no Erlang or Elixir installation.
+toolchain = [
+    "beam-std",
+    "config",
+    "ports",
+    "dep:dreamvm-runner",
+    "dreamvm-runner/beam-std",
+    "dreamvm-runner/ports",
+]
 mobile-aot = [
     "actors",
     "beam-std",
@@ -112,9 +131,9 @@ full = [
 ]
 
 # C-backed optional backends and test observability
-test-observability = ["dreamvm-host-runtime/test-observability"]
-c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl"]
-c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2"]
+test-observability = ["dreamvm-host-runtime/test-observability", "dreamvm-runner?/test-observability"]
+c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl", "dreamvm-runner?/c-openssl"]
+c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2", "dreamvm-runner?/c-pcre2"]
 c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
@@ -132,6 +151,9 @@ dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+dreamvm-runner = { path = "../dreamvm-runner", version = "0.1.0-dev", default-features = false, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

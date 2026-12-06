@@ -28,7 +28,7 @@ dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["full", "dev-reload-builder", "dev-reload-beam", "force-dev-reload"] }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-runner = { workspace = true, default-features = false, features = ["server", "global-allocator"] }
+dreamvm-runner = { workspace = true, default-features = false, features = ["cli", "server", "global-allocator"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 erly-beam = { workspace = true }
 erly-dist = { workspace = true, features = ["tokio"] }
@@ -92,6 +92,12 @@ signal-hook = { workspace = true }
 
 [[bench]]
 name = "embedded_cold_start"
+harness = false
+
+# The test binary is itself an application that embeds DREAM: its `main`
+# calls `dreamvm_runner::toolchain::dispatch()` before running the tests.
+[[test]]
+name = "toolchain_host"
 harness = false
 
 [lints]

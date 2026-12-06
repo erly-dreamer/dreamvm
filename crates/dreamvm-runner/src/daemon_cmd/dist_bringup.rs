@@ -12,7 +12,9 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use dreamvm_cluster::core_node::{CoreDistributionRuntime, CoreDreamNode, NodeTlsConfig};
+#[cfg(feature = "tls")]
+use dreamvm_cluster::core_node::NodeTlsConfig;
+use dreamvm_cluster::core_node::{CoreDistributionRuntime, CoreDreamNode};
 use dreamvm_cluster::{
     EpmdLease, NodeBringup, NodeStartError, NodeStartOptions, PreparedNode, StartedNode,
 };
@@ -20,7 +22,9 @@ use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
-use dreamvm_host_runtime::config::{DistTlsVerify, NodeNameMode, VmConfig};
+#[cfg(feature = "tls")]
+use dreamvm_host_runtime::config::DistTlsVerify;
+use dreamvm_host_runtime::config::{NodeNameMode, VmConfig};
 use erly_symbols::NodeName;
 
 use super::{
@@ -185,6 +189,13 @@ impl DistBringup {
         node = node
             .with_net_ticktime(opts.net_ticktime)
             .with_tick_intensity(opts.tick_intensity);
+        #[cfg(not(feature = "tls"))]
+        if config.dist.tls.is_some() {
+            return Err(invalid(
+                &"distribution over TLS needs DREAM's `tls` Cargo feature",
+            ));
+        }
+        #[cfg(feature = "tls")]
         if let Some(tls_params) = &config.dist.tls {
             let core_tls = match tls_params.verify {
                 DistTlsVerify::MutualAuth => {

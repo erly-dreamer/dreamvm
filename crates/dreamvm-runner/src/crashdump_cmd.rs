@@ -160,15 +160,12 @@ fn render_otp_text_dump(bytes: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    const PINNED_OTP_MINIMAL_DUMP: &[u8] =
-        include_bytes!("../../erly-crashdump/tests/fixtures/minimal.dump");
-
     const OTP_TEXT_DUMP: &[u8] = b"=erl_crash_dump:0.5\n\
 Mon Jan  1 00:00:00 2025\n\
 Slogan: test crash\n\
 System version: Erlang/OTP 29 [erts-16.0]\n\
 Taints: \n\
-Atoms: 5\n\
+Atoms: 7\n\
 Calling Thread: scheduler:1\n\
 =no_distribution\n\
 =memory\n\
@@ -185,6 +182,8 @@ erlang\n\
 init\n\
 test\n\
 crash\n\
+'X'\n\
+'\\\\'\n\
 =end\n";
 
     #[test]
@@ -192,13 +191,22 @@ crash\n\
         let rendered = render_otp_text_dump(OTP_TEXT_DUMP).expect("valid OTP crashdump");
         let json: serde_json::Value = serde_json::from_str(&rendered).expect("JSON output");
         assert_eq!(json["header"]["slogan"], "test crash");
-        assert_eq!(json["header"]["atom_count"], 5);
+        assert_eq!(json["header"]["atom_count"], 7);
         assert_eq!(json["atoms"]["atoms"][1], "erlang");
     }
 
     #[test]
     fn real_otp_text_dump_json_preserves_quoted_atom_identity() {
-        let source = std::str::from_utf8(PINNED_OTP_MINIMAL_DUMP).expect("UTF-8 OTP fixture");
+        // Test the inline fixture unconditionally (so packaged tarballs work
+        // without sibling crates) and also verify the pinned workspace fixture
+        // when running inside the monorepo checkout.
+        let workspace_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../erly-crashdump/tests/fixtures/minimal.dump");
+        let dump_bytes = match std::fs::read(&workspace_fixture) {
+            Ok(bytes) => std::borrow::Cow::Owned(bytes),
+            Err(_) => std::borrow::Cow::Borrowed(OTP_TEXT_DUMP),
+        };
+        let source = std::str::from_utf8(&dump_bytes).expect("UTF-8 OTP fixture");
         assert!(
             source.contains("\n'X'\n"),
             "fixture must carry a quoted atom"
@@ -208,8 +216,8 @@ crash\n\
             "fixture must carry an escaped-backslash atom"
         );
 
-        let rendered = render_otp_text_dump(PINNED_OTP_MINIMAL_DUMP)
-            .expect("pinned OTP minimal.dump should render");
+        let rendered =
+            render_otp_text_dump(&dump_bytes).expect("OTP text dump should render as JSON");
         let json: serde_json::Value = serde_json::from_str(&rendered).expect("JSON output");
         let atoms = json["atoms"]["atoms"]
             .as_array()

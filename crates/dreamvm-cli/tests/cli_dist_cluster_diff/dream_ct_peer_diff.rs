@@ -56,12 +56,11 @@ use crate::support;
 ///
 /// `peer` resolves the child's executable with
 /// `os:find_executable(init:get_argument(progname))`
-/// (`lib/stdlib/src/peer.erl::exec/1`), and DREAM reports a bare `dreamvm` as
-/// its progname -- exactly as OTP reports a bare `erl`. So the peer child is
-/// whichever `dreamvm` the ambient `PATH` finds FIRST, which on a developer
-/// host is an installed one, not the build under test. Every peer assertion
-/// here would then be measuring some other binary, and would keep passing
-/// across a regression.
+/// (`lib/stdlib/src/peer.erl::exec/1`). DREAM reports `erl` as its progname,
+/// exactly as OTP does, and maps `erl` to itself on the VM's child `PATH`.
+/// Keeping the build under test first on the ambient `PATH` as well means a
+/// regression in that mapping cannot pass by finding some other installed
+/// `dreamvm`.
 fn dream_path_env() -> std::ffi::OsString {
     let mut path =
         std::ffi::OsString::from(support::dream_bin().parent().expect("bin has a parent"));

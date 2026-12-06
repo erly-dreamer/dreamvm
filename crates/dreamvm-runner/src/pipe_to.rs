@@ -19,7 +19,12 @@ use std::time::{Duration, Instant};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
-const INTERNAL_MODE: &str = "__dreamvm_pipe_to_supervisor";
+/// Program name under which this executable re-runs itself as the detached
+/// `--pipe-to` supervisor.
+pub(super) const SUPERVISOR_PROGRAM: &str = "dreamvm-pipe-supervisor";
+/// Program name under which the supervisor re-runs this executable to give the
+/// supervised VM its PTY as controlling terminal.
+pub(super) const PTY_EXEC_PROGRAM: &str = "dreamvm-pty-exec";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 // How long an attached client may take to drain queued output once the VM is
 // gone, matching run_erl's post-exit `alarm(5)` (run_erl.c:568-588).
@@ -160,8 +165,7 @@ fn launch_target(
     };
     let mut command = Command::new(executable);
     command
-        .arg0("dreamvm-pipe-supervisor")
-        .arg(INTERNAL_MODE)
+        .arg0(SUPERVISOR_PROGRAM)
         .arg(tool)
         .arg(target.mode())
         .arg(target.path())
@@ -586,27 +590,20 @@ fn launch_error(tool: &str, detail: String) -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
-const INTERNAL_CTTY_EXEC_MODE: &str = "__dreamvm-internal-pty-exec";
-
-/// Enter the private supervisor or PTY-session exec mode before normal basename
-/// or Clap dispatch.
-pub(super) fn maybe_run_internal_supervisor() -> Option<ExitCode> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some(INTERNAL_CTTY_EXEC_MODE) {
-        return Some(run_ctty_exec(&args));
+/// Run the private supervisor or PTY-session helper when `program` names one.
+/// `args` are the arguments after the program name.
+pub(super) fn run_reserved_program(program: &str, args: &[String]) -> Option<ExitCode> {
+    match program {
+        PTY_EXEC_PROGRAM => Some(run_ctty_exec(args)),
+        SUPERVISOR_PROGRAM => Some(match InternalArgs::parse(args) {
+            Ok(args) => run_supervisor(args),
+            Err(message) => {
+                eprintln!("dreamvm internal pipe supervisor: {message}");
+                ExitCode::from(EXIT_USAGE)
+            }
+        }),
+        _ => None,
     }
-    if args.first().map(String::as_str) != Some(INTERNAL_MODE) {
-        return None;
-    }
-
-    let exit = match InternalArgs::parse(&args) {
-        Ok(args) => run_supervisor(args),
-        Err(message) => {
-            eprintln!("dreamvm internal pipe supervisor: {message}");
-            ExitCode::from(EXIT_USAGE)
-        }
-    };
-    Some(exit)
 }
 
 /// Safe controlling-terminal trampoline invoked inside the spawned child process
@@ -615,13 +612,13 @@ pub(super) fn maybe_run_internal_supervisor() -> Option<ExitCode> {
 /// terminal per POSIX), duplicates it onto stdin/stdout/stderr, and `exec`s the
 /// target command without requiring `unsafe` `pre_exec`.
 fn run_ctty_exec(args: &[String]) -> ExitCode {
-    if args.len() < 4 || args.get(3).map(String::as_str) != Some("--") {
+    if args.len() < 3 || args.get(2).map(String::as_str) != Some("--") {
         eprintln!("dreamvm internal pty exec: malformed invocation");
         return ExitCode::from(EXIT_USAGE);
     }
-    let slave_path = &args[1];
-    let tool = &args[2];
-    let child_args = &args[4..];
+    let slave_path = &args[0];
+    let tool = &args[1];
+    let child_args = &args[3..];
 
     if let Err(error) = setsid() {
         eprintln!("dreamvm internal pty exec: setsid failed: {error}");
@@ -676,28 +673,28 @@ struct InternalArgs {
 
 impl InternalArgs {
     fn parse(args: &[String]) -> Result<Self, &'static str> {
-        if args.len() < 7 || args.get(6).map(String::as_str) != Some("--") {
+        if args.len() < 6 || args.get(5).map(String::as_str) != Some("--") {
             return Err("malformed private invocation");
         }
-        let tool = args[1].clone();
+        let tool = args[0].clone();
         if !matches!(tool.as_str(), "elixir" | "elixirc" | "iex" | "run_erl") {
             return Err("unknown detached tool");
         }
-        let path = PathBuf::from(&args[3]);
-        let target = match args[2].as_str() {
+        let path = PathBuf::from(&args[2]);
+        let target = match args[1].as_str() {
             "dir" => PipeTarget::Directory(path),
             "pipe" => PipeTarget::Named(path),
             _ => return Err("unknown pipe target mode"),
         };
-        if tool == "run_erl" && args.len() < 8 {
+        if tool == "run_erl" && args.len() < 7 {
             return Err("malformed run_erl command invocation");
         }
         Ok(Self {
             tool,
             target,
-            log_dir: PathBuf::from(&args[4]),
-            ready_path: PathBuf::from(&args[5]),
-            child_args: args[7..].to_vec(),
+            log_dir: PathBuf::from(&args[3]),
+            ready_path: PathBuf::from(&args[4]),
+            child_args: args[6..].to_vec(),
         })
     }
 }
@@ -1353,7 +1350,7 @@ impl Supervisor {
             .map_err(|_| "PTY slave path is not valid UTF-8".to_string())?;
         let mut command = Command::new(executable);
         command
-            .arg(INTERNAL_CTTY_EXEC_MODE)
+            .arg0(PTY_EXEC_PROGRAM)
             .arg(slave_path_str)
             .arg(&args.tool)
             .arg("--")

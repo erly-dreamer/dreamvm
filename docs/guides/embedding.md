@@ -104,6 +104,55 @@ let config = VmConfig::new()
 `init:get_plain_arguments()` returns `["input.csv"]`. Pure-Rust actor hosts
 skip BEAM code paths altogether.
 
+## Run Mix and the other tools from your binary
+
+A host that runs Elixir code often needs Mix: to build its Mix project, and
+because BEAM code starts tools of its own. A Mix alias calls
+`System.cmd("mix", ...)`, Mix compiles a rebar3 dependency with `escript`, and
+`peer` starts another node through `erl`. DREAM can run each of these from your
+executable, so neither you nor your users need Erlang or Elixir installed.
+
+### Call `dispatch()` first
+
+Enable the `toolchain` feature (Unix), plus `embedded-elixir` so the executable
+carries its own Erlang/OTP and Elixir:
+
+```toml
+[dependencies]
+dreamvm = { path = "../dreamvm/crates/dreamvm", features = ["toolchain", "embedded-elixir"] }
+```
+
+Call `dreamvm::toolchain::dispatch()` first in `main`. When the process was
+started under a tool name (`mix`, `erl`, `elixir`, `iex`, etc.), `dispatch()`
+runs that tool and returns its `ExitCode`. Under your application's own name,
+it returns `None` without reading the remaining arguments or building a bundle:
+
+```rust,no_run
+use std::path::Path;
+use std::process::ExitCode;
+
+use dreamvm::embed::{MixBuild, VmConfig};
+use dreamvm::toolchain::{MixOutput, compile_mix_project};
+
+fn main() -> ExitCode {
+    if let Some(exit) = dreamvm::toolchain::dispatch() {
+        return exit;
+    }
+
+    let build = MixBuild::new("dev");
+    if let Err(error) = compile_mix_project(Path::new("beam"), &build, MixOutput::Inherit) {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    let _config = VmConfig::from_project_dir_with_mix_build(Path::new("."), &build);
+    ExitCode::SUCCESS
+}
+```
+
+`compile_mix_project` runs `mix compile` only. When a project needs dependencies
+fetched first, run `dreamvm::toolchain::mix(dir, &build)?.arg("deps.get")`
+explicitly.
+
 ## Async and blocking APIs
 
 Every lifecycle and messaging operation has both an async and a blocking form.

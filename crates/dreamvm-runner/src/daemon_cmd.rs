@@ -4,10 +4,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(feature = "cli")]
 use clap::Args;
 #[cfg(feature = "distribution")]
 use dreamvm_cluster::{EpmdLease, EpmdStrategy};
-use dreamvm_core_code::{EmbeddedArchive, RuntimeBundle};
+#[cfg(feature = "cli")]
+use dreamvm_core_code::EmbeddedArchive;
+use dreamvm_core_code::RuntimeBundle;
 use dreamvm_host_runtime::config::{
     CliOverrides, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
     collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve_from_unified,
@@ -28,14 +31,17 @@ use cookie::print_banner;
 use cookie::start_custom_epmd;
 #[cfg(feature = "distribution")]
 use cookie::{acquire_epmd, resolve_configured_cookie};
+pub(crate) use core_daemon::path_candidates;
 use core_daemon::{
-    OtpSource, discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source,
-    resolve_otp_source_opt, resolved_async_threads, validate_preboot_vm_flags,
+    OtpSource, resolve_otp_source, resolved_async_threads, validate_preboot_vm_flags,
 };
+#[cfg(feature = "cli")]
 pub(crate) use core_daemon::{
-    append_elixir_paths, augment_run_code_path_with_otp_libs, halt_code_for_exit, path_candidates,
+    append_elixir_paths, augment_run_code_path_with_otp_libs, halt_code_for_exit,
     resolve_run_vm_settings, run_boot_args,
 };
+#[cfg(feature = "cli")]
+use core_daemon::{discover_otp_root_auto, otp_lib_ebins_on_disk, resolve_otp_source_opt};
 use erlexec::{
     check_elixir_cli_flag_support, compat_flag_support, dispatch_erlexec_man,
     erl_shim_halts_before_shell, expand_args_file_in_erl_flags, extract_erlexec_frontend_flags,
@@ -44,9 +50,11 @@ use erlexec::{
 pub(crate) use erlexec::{
     erl_shim_wants_shell, normalize_erlexec_mode_flags, prepare_erlexec_args,
 };
+#[cfg(feature = "cli")]
+use init_args::invoked_program_name;
 use init_args::{
-    boot_option_operand, effective_boot_operand, host_part_for_bare_name, invoked_program_name,
-    resolve_named_boot,
+    boot_option_operand, effective_boot_operand, host_part_for_bare_name, resolve_named_boot,
+    vm_program_name,
 };
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
 use signals::{
@@ -112,7 +120,8 @@ pub(crate) use signals::register_live_crashdump_vm;
 mod sys_config;
 
 /// Initial environment policy for a CLI-started VM.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum BeamEnvMode {
     /// Snapshot the command's host environment when the VM starts.
     #[default]
@@ -141,6 +150,7 @@ pub(crate) struct DaemonLaunchState {
 
 /// `dreamvm daemon`: the shared options, then Erlang runtime flags only after
 /// `--`, so a misspelled option is a usage error instead of an Erlang flag.
+#[cfg(feature = "cli")]
 #[derive(Args, Debug)]
 pub struct DaemonCommand {
     #[command(flatten)]
@@ -160,6 +170,7 @@ pub struct DaemonCommand {
     erl_flags: Vec<String>,
 }
 
+#[cfg(feature = "cli")]
 impl DaemonCommand {
     /// The parsed options with the Erlang flags after `--`.
     #[must_use]
@@ -173,6 +184,7 @@ impl DaemonCommand {
 
 /// `dreamvm erl`: the shared options, then `erl` emulator flags and arguments,
 /// which need no `--` as with `erl` itself.
+#[cfg(feature = "cli")]
 #[derive(Args, Debug)]
 pub struct ErlCommand {
     #[command(flatten)]
@@ -187,6 +199,7 @@ pub struct ErlCommand {
     erl_flags: Vec<String>,
 }
 
+#[cfg(feature = "cli")]
 impl ErlCommand {
     /// The parsed options with the trailing `erl` flags.
     #[must_use]
@@ -199,140 +212,156 @@ impl ErlCommand {
 }
 
 /// Options shared by `dreamvm daemon` and `dreamvm erl`.
-#[derive(Args, Debug, Default)]
+#[derive(Debug, Default)]
+#[cfg_attr(feature = "cli", derive(Args))]
 pub struct DaemonArgs {
     /// Path to a project `dreamvm.toml` manifest (Rung 7 base file; replaces
     /// automatic discovery of `dreamvm.toml` in the current directory).
-    #[arg(
-        long = "manifest",
-        visible_alias = "manifest-path",
-        value_name = "FILE"
+    #[cfg_attr(
+        feature = "cli",
+        arg(
+            long = "manifest",
+            visible_alias = "manifest-path",
+            value_name = "FILE"
+        )
     )]
     pub manifest: Option<PathBuf>,
 
     /// Path to an operator runtime configuration overlay (Rung 3; overrides
     /// `DREAMVM_CONFIG` and layers over any discovered or `--manifest` file).
-    #[arg(long = "config", value_name = "FILE")]
+    #[cfg_attr(feature = "cli", arg(long = "config", value_name = "FILE"))]
     pub config: Option<PathBuf>,
 
     /// Active profile in `dreamvm.toml` (`[profiles.<NAME>]`; overrides `DREAMVM_PROFILE`).
-    #[arg(long = "profile", value_name = "NAME")]
+    #[cfg_attr(feature = "cli", arg(long = "profile", value_name = "NAME"))]
     pub profile: Option<String>,
 
     /// Long node name (`name@host`, like `erl -name`). This overrides
     /// `DREAMVM_NODE`, `dreamvm.toml`, and `-name` or `-sname` in the trailing
     /// Erlang flags.
-    #[arg(long = "name", value_name = "NODE", conflicts_with = "sname")]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long = "name", value_name = "NODE", conflicts_with = "sname")
+    )]
     pub name: Option<String>,
 
     /// Short node name (`name` or `name@host` with an undotted host, like
     /// `erl -sname`). Overrides the same sources as `--name`.
-    #[arg(long = "sname", value_name = "NODE")]
+    #[cfg_attr(feature = "cli", arg(long = "sname", value_name = "NODE"))]
     pub sname: Option<String>,
 
     /// Distribution cookie. This overrides `DREAMVM_COOKIE`, `ERL_COOKIE`,
     /// `dreamvm.toml`, and `-setcookie` in the trailing Erlang flags.
-    #[arg(long = "cookie", value_name = "COOKIE")]
+    #[cfg_attr(feature = "cli", arg(long = "cookie", value_name = "COOKIE"))]
     pub cookie: Option<String>,
 
     /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
-    #[arg(long = "log-level", value_name = "LEVEL")]
+    #[cfg_attr(feature = "cli", arg(long = "log-level", value_name = "LEVEL"))]
     pub log_level: Option<String>,
 
     /// Initial environment visible to BEAM code and programs it starts.
     /// Both modes expose this executable's DREAM language-tool commands.
     /// DREAM supplies a private writable HOME when neither mode provides one.
-    #[arg(long = "beam-env", value_enum, default_value_t = BeamEnvMode::Inherit)]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long = "beam-env", value_enum, default_value_t = BeamEnvMode::Inherit)
+    )]
     pub beam_env: BeamEnvMode,
 
     /// Set one variable in the VM environment after applying --beam-env.
     /// Repeat for additional variables. The first '=' separates name and value.
     /// An explicit PATH follows DREAM's private language-tool directory.
-    #[arg(long = "beam-env-set", value_name = "NAME=VALUE")]
+    #[cfg_attr(feature = "cli", arg(long = "beam-env-set", value_name = "NAME=VALUE"))]
     pub beam_env_set: Vec<String>,
 
     /// OTP release root directory.
-    #[arg(long = "release-root", value_name = "DIR")]
+    #[cfg_attr(feature = "cli", arg(long = "release-root", value_name = "DIR"))]
     pub release_root: Option<PathBuf>,
 
     /// Select an OTP root. A directory uses that on-disk installation. `auto`
     /// discovers the installation through `erl` on PATH. If omitted, DREAM
     /// uses `DREAMVM_OTP_ROOT`, then the OTP runtime embedded in this executable.
-    #[arg(long = "otp-root", value_name = "DIR|auto")]
+    #[cfg_attr(feature = "cli", arg(long = "otp-root", value_name = "DIR|auto"))]
     pub otp_root: Option<String>,
 
     /// Path to an OTP `vm.args` file (`-args_file` equivalent).
-    #[arg(long = "vm-args", value_name = "FILE")]
+    #[cfg_attr(feature = "cli", arg(long = "vm-args", value_name = "FILE"))]
     pub vm_args: Option<PathBuf>,
 
     /// Path to an OTP `sys.config` file (`-config` equivalent).
-    #[arg(long = "sys-config", value_name = "FILE")]
+    #[cfg_attr(feature = "cli", arg(long = "sys-config", value_name = "FILE"))]
     pub sys_config: Vec<PathBuf>,
 
     /// Path to a `.app` / `.app.src` resource whose `{env, ...}` defaults seed
     /// the env table first (below `sys.config`). Repeatable.
-    #[arg(long = "boot-app", value_name = "FILE")]
+    #[cfg_attr(feature = "cli", arg(long = "boot-app", value_name = "FILE"))]
     pub boot_app: Vec<PathBuf>,
 
     /// Path to an OTP `.boot` release script (`-boot` equivalent).
-    #[arg(long = "boot", value_name = "FILE")]
+    #[cfg_attr(feature = "cli", arg(long = "boot", value_name = "FILE"))]
     pub boot: Option<PathBuf>,
 
     /// Bind a variable used by an OTP boot script (`-boot_var VAR VALUE`).
-    #[arg(long = "boot-var", value_names = ["VAR", "VALUE"], num_args = 2, action = clap::ArgAction::Append)]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long = "boot-var", value_names = ["VAR", "VALUE"], num_args = 2, action = clap::ArgAction::Append)
+    )]
     pub boot_var: Vec<String>,
 
     /// OTP application to start after the boot script.
-    #[arg(long = "start", value_name = "APP")]
+    #[cfg_attr(feature = "cli", arg(long = "start", value_name = "APP"))]
     pub start: Vec<String>,
 
     /// Distribution listen port. `0` (the default) binds an ephemeral port.
-    #[arg(long = "listen-port", value_name = "PORT")]
+    #[cfg_attr(feature = "cli", arg(long = "listen-port", value_name = "PORT"))]
     pub listen_port: Option<u16>,
 
     /// EPMD daemon address (`host:port`).
-    #[arg(long = "epmd-address", value_name = "ADDR")]
+    #[cfg_attr(feature = "cli", arg(long = "epmd-address", value_name = "ADDR"))]
     pub epmd_address: Option<String>,
 
     /// EPMD sourcing policy: `auto` (default), `embedded`, or `external`.
-    #[arg(long = "epmd-mode", value_name = "MODE")]
+    #[cfg_attr(feature = "cli", arg(long = "epmd-mode", value_name = "MODE"))]
     pub epmd_mode: Option<String>,
 
     /// Maximum milliseconds to wait for applications to shut down cleanly.
     /// OTP's `-shutdown_time` equivalent. When omitted, the kernel application's
     /// `shutdown_timeout` setting may supply the deadline; without either value,
     /// DREAM waits indefinitely. `0` also means no deadline.
-    #[arg(long = "shutdown-time", value_name = "MS")]
+    #[cfg_attr(feature = "cli", arg(long = "shutdown-time", value_name = "MS"))]
     pub shutdown_time: Option<u64>,
 
     /// HTTP health probe bind address (`host:port`).
-    #[arg(long = "healthz-addr", value_name = "ADDR")]
+    #[cfg_attr(feature = "cli", arg(long = "healthz-addr", value_name = "ADDR"))]
     pub healthz_addr: Option<String>,
 
     /// Resolve config, init logging, print the banner, parse env-config files,
     /// and exit 0 without binding a socket.
-    #[arg(long = "check")]
+    #[cfg_attr(feature = "cli", arg(long = "check"))]
     pub check: bool,
 
     /// Boot DREAM as an interactive Erlang shell (`erl`-style REPL).
-    #[arg(long = "shell")]
+    #[cfg_attr(feature = "cli", arg(long = "shell"))]
     pub shell: bool,
 
     /// Crashdump format: `text`, `cbor`, or `both` (the default).
-    #[arg(long = "crashdump-format", value_name = "FORMAT")]
+    #[cfg_attr(feature = "cli", arg(long = "crashdump-format", value_name = "FORMAT"))]
     pub crashdump_format: Option<String>,
 
     /// Scheduler preemption slice reduction budget (`>= 1` or `"cooperative"`).
-    #[arg(long = "slice-reductions", value_name = "N|cooperative")]
+    #[cfg_attr(
+        feature = "cli",
+        arg(long = "slice-reductions", value_name = "N|cooperative")
+    )]
     pub slice_reductions: Option<String>,
 
     /// Erlang runtime flags: the arguments after `--` for `dreamvm daemon`, or
     /// every argument after the options for `dreamvm erl`.
-    #[arg(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
     pub erl_flags: Vec<String>,
 
     /// Effective parsed VM and inline flags cached for reuse across boot resolution.
-    #[arg(skip)]
+    #[cfg_attr(feature = "cli", arg(skip))]
     pub(crate) effective_flags: Option<EffectiveFlags>,
 }
 
@@ -392,6 +421,7 @@ impl DaemonArgs {
 }
 
 /// Run a daemon with the supplied runtime bundle.
+#[cfg(feature = "cli")]
 pub(crate) fn run_with_bundle(args: DaemonArgs, bundle: RuntimeBundle) -> std::process::ExitCode {
     run_with_bundle_and_launch_state(args, DaemonLaunchState::default(), bundle)
 }
@@ -532,6 +562,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
 
 /// Discover OTP `ebin` directories (including `erts-*/ebin` when on disk) and optional
 /// embedded OTP archive for [`dreamvm_host_runtime::VmIsolate`].
+#[cfg(feature = "cli")]
 pub(crate) fn discover_otp_ebins_for_core_vm(
     otp_root: Option<&str>,
     config_otp_root: Option<&Path>,
@@ -586,6 +617,7 @@ impl std::fmt::Display for DaemonError {
 impl std::error::Error for DaemonError {}
 
 impl DaemonError {
+    #[cfg(feature = "cli")]
     pub(crate) const fn exit_code(&self) -> u8 {
         self.code
     }

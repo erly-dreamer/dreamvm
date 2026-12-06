@@ -1118,42 +1118,26 @@ pub(super) fn build_beam_environment(
 pub(super) fn expose_self_tool_commands(
     environment: &dreamvm_resources::env_store::EnvStore,
     mode: BeamEnvMode,
+    progname: &str,
 ) -> Result<Option<dreamvm_host_runtime::ChildCommandGuard>, String> {
-    // The launcher's own name joins the compat basenames, because OTP re-execs
-    // the emulator by looking `progname` up on PATH.
+    // The VM's `progname` must resolve on this PATH, because OTP starts a
+    // child node by looking it up. `peer:exec/1` (lib/stdlib/src/peer.erl)
+    // takes `os:find_executable(progname)` and, on `false`, falls through
+    // `maybe_otp_test_suite/1` into `default_erts()`, which derives
+    // `code:root_dir()/erts-<vsn>/bin/erlexec`. Under the embedded OTP that
+    // root has no on-disk tree, so `open_port` raises `badarg`; where a real
+    // OTP root is reachable the fallback silently starts OTP's own `beam.smp`
+    // instead of DREAM. `slave:start/5` and `ct_slave` re-exec the same way.
     //
-    // `erlexec.c::get_parameters` sets progname from `$PROGNAME` or the
-    // hardcoded `"erl"`, so it is always a BARE NAME, never a path -- which is
-    // why `invoked_program_name` returning `argv[0]`'s basename is right and
-    // stays as it is. OTP gets away with a bare name because its `erl` script
-    // is on PATH by construction; DREAM's binary usually is not, being run by
-    // absolute path out of a build or release directory. The name was therefore
-    // faithful but unresolvable, and `os:find_executable(progname)` answered
-    // `false`.
-    //
-    // That answer decides which emulator a CHILD NODE is.  `peer:exec/1`
-    // (lib/stdlib/src/peer.erl) takes `os:find_executable(progname)` and, on
-    // `false`, falls through `maybe_otp_test_suite/1` into `default_erts()`,
-    // which derives `code:root_dir()/erts-<vsn>/bin/erlexec`. Under the
-    // embedded OTP that root has no on-disk tree, so `open_port` raised
-    // `badarg`; where a real OTP root happened to be reachable the fallback
-    // succeeded SILENTLY and started OTP's own `beam.smp` instead of DREAM.
-    // `slave:start/5` and `ct_slave` re-exec the same way.
-    //
-    // Adding the basename here is the whole fix: it resolves through the
-    // directory DREAM already puts on the VM PATH for `erl`, `mix`, and the
-    // rest, so the fallback stops being reachable and the child is DREAM.
-    //
-    // A rejected name is SKIPPED, not fatal. `invoked_program_name` honours
-    // `$PROGNAME` verbatim, exactly as `erlexec` does, so a launcher is free to
-    // export a path there; that is not a valid command basename and the policy
-    // refuses it. Failing the VM's boot over a cosmetic environment choice
-    // would be worse than losing the re-exec lookup this one entry adds, and
-    // the standard compat basenames are installed either way.
+    // Compatibility tool launches report `erl`, which the standard names below
+    // already map to this executable; daemon launches honor `$PROGNAME` when
+    // set, and that name joins the standard ones. A rejected name is SKIPPED,
+    // not fatal: `$PROGNAME` may hold a path, which is not a valid command
+    // basename.
     let base = dreamvm_host_runtime::ChildCommandPolicy::current_executable();
     let policy = base
         .clone()
-        .with_current_executable(invoked_program_name())
+        .with_current_executable(progname)
         .unwrap_or(base);
     #[cfg(unix)]
     if mode == BeamEnvMode::Inherit

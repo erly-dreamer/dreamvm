@@ -2,8 +2,11 @@
 
 //! Runner runtime execution adapter over [`VmIsolate`] (`ADR 0048` single runtime authority).
 
+#[cfg(feature = "aot")]
 use std::collections::HashMap;
+#[cfg(feature = "cli")]
 use std::path::Path;
+#[cfg(feature = "cli")]
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
@@ -15,23 +18,28 @@ use dreamvm_cluster::{
 use dreamvm_core_actor::CoreSubsystemHooks;
 #[cfg(feature = "distribution")]
 use dreamvm_core_actor::PidSlotDirectory;
-use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
+#[cfg(any(feature = "aot", feature = "distribution"))]
+use dreamvm_core_code::CodeServer;
+#[cfg(feature = "cli")]
+use dreamvm_core_code::{CodePath, RuntimeBundle};
 #[cfg(feature = "distribution")]
 use dreamvm_core_heap::etf_wire::VmIdentity;
-use dreamvm_host_runtime::core_vm::{
-    CoreJitBackend, ExecOutcome, IsolateBootError, PrevalidatedBootImage, VmIsolate,
-    VmIsolateConfig,
-};
+#[cfg(feature = "aot")]
+use dreamvm_host_runtime::core_vm::CoreJitBackend;
+#[cfg(feature = "cli")]
+use dreamvm_host_runtime::core_vm::{ExecOutcome, IsolateBootError};
+use dreamvm_host_runtime::core_vm::{PrevalidatedBootImage, VmIsolate, VmIsolateConfig};
 use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
 
+use crate::daemon_cmd;
 #[cfg(feature = "distribution")]
 use crate::daemon_cmd::DistBringup;
-use crate::{
-    EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE, RunTarget, daemon_cmd,
-};
+#[cfg(feature = "cli")]
+use crate::{EXIT_EXCEPTION, EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE, RunTarget};
 
 static ACTIVE_BOOT_SNAPSHOT: OnceLock<&'static PrevalidatedBootImage> = OnceLock::new();
 
+#[cfg(feature = "cli")]
 pub(crate) fn register_static_boot_snapshot(snapshot: &'static PrevalidatedBootImage) {
     let _ = ACTIVE_BOOT_SNAPSHOT.set(snapshot);
 }
@@ -573,6 +581,7 @@ pub(crate) const fn core_slice_policy_from_config(
     }
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn build_core_vm_configured(
     mode: CoreEngineMode,
     schedulers_total: usize,
@@ -753,6 +762,7 @@ fn finish_core_vm_setup(
 /// How the installed hooks reach a distribution node.
 pub(crate) enum CoreDistAttachment {
     /// Not distributed, and `net_kernel:start/1,2` cannot start a node (`dreamvm run`).
+    #[cfg(any(feature = "cli", test, not(feature = "distribution")))]
     Unavailable,
     /// A `-sname`/`-name` boot node, fixed for the VM's lifetime.
     #[cfg(feature = "distribution")]
@@ -819,6 +829,7 @@ pub(crate) fn install_core_vm_subsystems(
     #[cfg(feature = "distribution")]
     let node = {
         let (boot, bringup) = match attachment {
+            #[cfg(any(feature = "cli", test))]
             CoreDistAttachment::Unavailable => (None, None),
             CoreDistAttachment::Boot {
                 prepared,
@@ -894,6 +905,7 @@ pub(crate) fn install_core_vm_subsystems(
     }
 }
 
+#[cfg(feature = "cli")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cmd_on_core_vm(
     run_target: &RunTarget,
@@ -931,6 +943,7 @@ pub(crate) fn run_cmd_on_core_vm(
     })
 }
 
+#[cfg(feature = "cli")]
 #[allow(clippy::too_many_arguments)]
 fn run_cmd_on_core_vm_inner(
     run_target: &RunTarget,

@@ -38,6 +38,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// `dreamvm config {check, effective}` validation and 8-rung provenance display.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
 pub mod config_cmd;
 
 /// Exit 0: success; result printed.
@@ -103,7 +105,7 @@ pub mod __aot_rt {
     pub use dreamvm_core_jit::{JitModuleEntryFn, StaticNativeArtifact};
 }
 
-#[cfg(not(feature = "beam-std"))]
+#[cfg(all(feature = "cli", not(feature = "beam-std")))]
 mod minimal_runner {
     use clap::{Parser, Subcommand};
     use std::process::ExitCode;
@@ -136,7 +138,7 @@ mod minimal_runner {
 }
 
 /// Run an assembled executable using its compiled runtime configuration.
-#[cfg(not(feature = "beam-std"))]
+#[cfg(all(feature = "cli", not(feature = "beam-std")))]
 pub fn run_assembled() -> ExitCode {
     minimal_runner::run_minimal()
 }
@@ -147,21 +149,25 @@ pub fn run_assembled() -> ExitCode {
 
 #[cfg(feature = "beam-std")]
 mod accounted_future;
-#[cfg(all(feature = "beam-std", feature = "distribution"))]
+#[cfg(all(feature = "cli", feature = "beam-std", feature = "distribution"))]
 /// Operator cluster probes (`ping`, `nodes`, `status`, `app-status`, `global-converge`, `rpc`).
+#[doc(hidden)]
 pub mod cluster_cmd;
 #[cfg(feature = "beam-std")]
 mod compat_help;
 #[cfg(feature = "beam-std")]
 pub(crate) mod core_engine;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 /// Crashdump inspection (`dreamvm inspect crashdump`).
+#[doc(hidden)]
 pub mod crashdump_cmd;
 #[cfg(feature = "beam-std")]
 /// Long-lived node daemon and `erl`-family launcher (`dreamvm daemon` / `erl`).
+#[doc(hidden)]
 pub mod daemon_cmd;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 /// Runtime health and compatibility report (`dreamvm doctor`).
+#[doc(hidden)]
 pub mod doctor_cmd;
 #[cfg(feature = "beam-std")]
 pub(crate) mod embedded_elixir;
@@ -173,21 +179,26 @@ mod erl_call_cmd;
 pub(crate) mod health_probe;
 #[cfg(feature = "beam-std")]
 mod heart_cmd;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 /// Compatibility command link installer (`dreamvm link`).
+#[doc(hidden)]
 pub mod link_cmd;
 #[cfg(all(feature = "beam-std", unix))]
 mod pipe_to;
 #[cfg(feature = "beam-std")]
 pub(crate) mod release_layout;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 mod result_format;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 /// `run`: packaged-application entry and single-function BEAM calls.
+#[doc(hidden)]
 pub mod run_cmd;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 mod rustler_compatibility;
-#[cfg(all(test, feature = "beam-std"))]
+/// Embedded Erlang and Elixir toolchain dispatch and Mix helpers for host binaries.
+#[cfg(feature = "beam-std")]
+pub mod toolchain;
+#[cfg(all(test, feature = "cli", feature = "beam-std"))]
 rustler::init!(
     "Elixir.RunnerMacroProbeWithLoad",
     load = rustler_compatibility::tests::macro_probe_load
@@ -197,7 +208,7 @@ rustler::init!(
 pub use core_engine::DevModeHooks;
 #[cfg(all(feature = "beam-std", feature = "aot"))]
 pub use core_engine::StaticAotModuleSpec;
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub use run_cmd::{
     EmbeddedProjectEntry, ProjectEntry, RunArgs, RunInvocation, entry_erl_flags,
     parse_project_entry, register_project_entry,
@@ -248,15 +259,6 @@ pub fn run_as_erl_tool_with_bundle(
     elixir_cli_startup: bool,
 ) -> ExitCode {
     daemon_cmd::run_as_erl_tool_with_bundle(tool, erl_flags, bundle, elixir_cli_startup)
-}
-
-/// Marks this process as an interactive tool launch: daemon banner notes no
-/// longer print on stdout, stderr notes go through logging, and default
-/// tracing is quiet.
-#[cfg(feature = "beam-std")]
-#[doc(hidden)]
-pub fn mark_quiet_launcher() {
-    daemon_cmd::mark_quiet_launcher();
 }
 
 #[cfg(feature = "beam-std")]
@@ -942,16 +944,28 @@ fn tool_run_erl_flags(module: &str, function: &str, user_args: Vec<String>) -> V
     flags
 }
 
+/// Extracts the exact executable basename from `argv[0]`.
+///
+/// On Unix the basename is matched literally (no extension stripping), so an
+/// application binary named e.g. `mix.dev` is never hijacked as `mix`.
+/// On Windows a trailing `.exe` suffix is stripped.
 #[cfg(feature = "beam-std")]
 fn argv0_basename(argv0: &str) -> &str {
     let name = argv0
         .rsplit_once(['/', '\\'])
         .map(|(_, base)| base)
         .unwrap_or(argv0);
-    name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name)
+    #[cfg(windows)]
+    if let Some(stem) = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+    {
+        return stem;
+    }
+    name
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
 
 /// Whether this process is an OTP discovery probe, which sets the sentinel to
@@ -962,7 +976,7 @@ fn is_otp_discovery_probe() -> bool {
         .is_some_and(|v| v == "1")
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn is_emulator_self_exec(args: &[String]) -> bool {
     args.first().is_some_and(|first| {
         first.starts_with(['-', '+']) && !LAUNCHER_OWN_OPTIONS.contains(&first.as_str())
@@ -970,7 +984,7 @@ fn is_emulator_self_exec(args: &[String]) -> bool {
 }
 
 /// Subcommands provided by `dreamvm-runner` (also flattened into `dreamvm-cli`).
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[derive(clap::Subcommand)]
 pub enum RunnerCommand {
     /// Run the packaged application, or call one exported BEAM function.
@@ -1052,7 +1066,7 @@ pub enum RunnerCommand {
 }
 
 /// Targets for `dreamvm inspect`.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[derive(clap::Subcommand)]
 pub enum InspectWhat {
     /// Report the Rustler source-shim surface linked into this executable.
@@ -1082,7 +1096,7 @@ pub enum InspectWhat {
     Crashdump(crashdump_cmd::CrashdumpArgs),
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[derive(clap::Parser)]
 #[command(
     name = "dreamvm",
@@ -1096,7 +1110,7 @@ struct RunnerCli {
 
 /// Root `--help` lines for the runtime commands shared by assembled
 /// executables and the workstation CLI, grouped under "Operations & Runtime".
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[doc(hidden)]
 #[must_use]
 pub fn operations_help_lines() -> String {
@@ -1111,14 +1125,14 @@ pub fn operations_help_lines() -> String {
 }
 
 /// Root `--help` section listing the BEAM toolchain compatibility commands.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[doc(hidden)]
 pub const TOOLCHAIN_SHIMS_HELP: &str = "BEAM Toolchain Shims:\n\
 \x20 Erlang    erl, erlc, escript, ct_run, dialyzer, typer\n\
 \x20 Elixir    elixir, elixirc, iex, mix\n\
 \x20 Run `{bin} <tool> --help` for options, or `{bin} link <dir>` for bare names.\n";
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn runner_help_template() -> String {
     format!(
         "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n\
@@ -1136,7 +1150,7 @@ fn runner_help_template() -> String {
     )
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn parse_runner_cli() -> RunnerCli {
     use clap::{CommandFactory as _, FromArgMatches as _};
     let matches = RunnerCli::command()
@@ -1165,25 +1179,25 @@ pub fn default_runtime_bundle() -> RuntimeBundle {
 }
 
 /// Run an assembled executable using the default runtime bundle.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub fn run_assembled() -> ExitCode {
     run()
 }
 
 /// Run the command-line application using the default runtime bundle.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub fn run() -> ExitCode {
     run_with_bundle_provider(RuntimeBundleProvider::LazyDefault(None))
 }
 
 /// Run an assembled executable with its explicit [`RuntimeBundle`].
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub fn run_with_bundle(bundle: RuntimeBundle) -> ExitCode {
     run_with_bundle_provider(RuntimeBundleProvider::Supplied(bundle))
 }
 
 /// Run an assembled executable with its [`RuntimeBundle`] and `.rodata` [`PrevalidatedBootImage`].
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub fn run_with_snapshot(
     bundle: RuntimeBundle,
     snapshot: &'static PrevalidatedBootImage,
@@ -1213,18 +1227,27 @@ pub fn compiled_runtime_bundle(
     RuntimeBundle::from_archives(profile, otp, elixir, applications)
 }
 
-/// Dispatch an Erlang or Elixir compatibility command selected by `argv[0]`.
+/// Dispatch a reserved internal helper or an Erlang/Elixir compatibility tool
+/// selected solely by `argv[0]`.
+///
+/// Any other program name returns `None` without inspecting the remaining
+/// arguments or resolving `provider`.
 #[cfg(feature = "beam-std")]
-#[must_use]
-pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCode> {
+pub(crate) fn dispatch_program(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
+    let mut raw_args = std::env::args();
+    let argv0 = raw_args.next()?;
+    let program = argv0_basename(&argv0);
+
     #[cfg(unix)]
-    if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
-        return Some(exit);
+    if matches!(
+        program,
+        pipe_to::SUPERVISOR_PROGRAM | pipe_to::PTY_EXEC_PROGRAM
+    ) {
+        let rest: Vec<String> = raw_args.collect();
+        return pipe_to::run_reserved_program(program, &rest);
     }
 
-    let argv0 = std::env::args().next()?;
-    let tool = argv0_basename(&argv0);
-    if !link_cmd::COMPAT_BASENAMES.contains(&tool) {
+    if !dreamvm_host_runtime::DREAM_COMPAT_COMMANDS.contains(&program) {
         return None;
     }
 
@@ -1233,13 +1256,13 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
     }
 
     initialize_runtime_support();
-    let user_args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(tool, "elixir" | "elixirc" | "iex")
-        && let Some(exit) = maybe_launch_pipe_to(tool, &user_args)
+    let user_args: Vec<String> = raw_args.collect();
+    if matches!(program, "elixir" | "elixirc" | "iex")
+        && let Some(exit) = maybe_launch_pipe_to(program, &user_args)
     {
         return Some(exit);
     }
-    let exit = match tool {
+    let exit = match program {
         tool if OTP_SHIM_NAMES.contains(&tool) => {
             if is_otp_discovery_probe() {
                 eprintln!(
@@ -1247,18 +1270,18 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
                 );
                 ExitCode::FAILURE
             } else {
-                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, bundle.clone(), false)
+                daemon_cmd::run_as_erl_tool_with_bundle("erl", user_args, provider.resolve(), false)
             }
         }
         "erlc" | "escript" | "ct_run" | "dialyzer" | "typer" | "elixir" | "elixirc" | "iex"
-        | "mix" => dispatch_named_erl_tool(tool, user_args, bundle),
+        | "mix" => dispatch_named_erl_tool(program, user_args, &provider.resolve()),
         #[cfg(unix)]
         "run_erl" => pipe_to::run_run_erl(&user_args),
         #[cfg(unix)]
         "to_erl" => pipe_to::run_to_erl(&user_args),
         #[cfg(not(unix))]
         "run_erl" | "to_erl" => {
-            eprintln!("dreamvm: {tool}: this compatibility command is only supported on Unix");
+            eprintln!("dreamvm: {program}: this compatibility command is only supported on Unix");
             ExitCode::FAILURE
         }
         "heart" => heart_cmd::run(&user_args),
@@ -1266,7 +1289,6 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
         "erl_call" => erl_call_cmd::run(&argv0, &user_args),
         #[cfg(not(feature = "distribution"))]
         "erl_call" => {
-            let _ = argv0;
             eprintln!("dreamvm: erl_call requires Cargo feature `distribution`");
             ExitCode::FAILURE
         }
@@ -1402,31 +1424,25 @@ pub fn with_tty_restore(f: impl FnOnce() -> ExitCode) -> ExitCode {
     code
 }
 
-/// Handles allocator observation, `pipe_to` supervisor, `argv[0]` compat dispatch, compat help,
-/// logger bridge setup, and emulator self-exec routing before clap subcommand parsing.
+/// The `dreamvm` command line's entry, run before Clap parses arguments.
+///
+/// Runs the embedded toolchain program the executable's name selects, then
+/// the command line's own early forms: namespaced tool help, the OTP discovery
+/// probe, and a leading emulator flag, which runs `erl`, as OTP's `peer` and
+/// `slave` expect when they start a node from a VM whose program name is this
+/// executable's. Assembled executables share this entry.
 ///
 /// Returns `Some(exit_code)` when handled early, or `None` when the caller should parse clap CLI args.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[doc(hidden)]
-pub fn intercept_pre_clap_entry(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
+pub fn dispatch_cli(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
     if let Err(msg) = observe_global_allocator() {
         eprintln!("{msg}");
         return Some(ExitCode::FAILURE);
     }
 
-    #[cfg(unix)]
-    if let Some(exit) = pipe_to::maybe_run_internal_supervisor() {
+    if let Some(exit) = dispatch_program(provider) {
         return Some(exit);
-    }
-
-    if let Some(argv0) = std::env::args().next() {
-        let tool = argv0_basename(&argv0);
-        if link_cmd::COMPAT_BASENAMES.contains(&tool) {
-            let bundle = provider.resolve();
-            if let Some(exit) = dispatch_compat_tool_with_bundle(&bundle) {
-                return Some(exit);
-            }
-        }
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1456,7 +1472,7 @@ pub fn intercept_pre_clap_entry(provider: &mut RuntimeBundleProvider) -> Option<
 }
 
 /// Dispatches a parsed [`RunnerCommand`].
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub fn dispatch_runner_command(
     command: RunnerCommand,
     provider: &mut RuntimeBundleProvider,
@@ -1533,10 +1549,10 @@ pub fn dispatch_runner_command(
     }
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
     with_tty_restore(|| {
-        if let Some(exit) = intercept_pre_clap_entry(&mut provider) {
+        if let Some(exit) = dispatch_cli(&mut provider) {
             return exit;
         }
         let cli = parse_runner_cli();
@@ -1544,7 +1560,7 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
     })
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub(crate) fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
     let colon_pos = mfa.find(':').ok_or_else(|| {
         format!("MFA {mfa:?}: missing ':' separator (expected module:function/arity)")
@@ -1573,7 +1589,7 @@ pub(crate) fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
     Ok((module.to_string(), function.to_string(), arity))
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
     use erly_etf::Term;
     enum Work<'a> {
@@ -1663,7 +1679,7 @@ fn parse_term_arg(input: &str) -> Result<erly_etf::Term, String> {
 
 /// Parse an optionally signed decimal integer of any size, or `None` when
 /// `source` is not one.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn parse_integer_arg(source: &str) -> Result<Option<erly_etf::Term>, String> {
     use erly_etf::{BigInt, Sign, Term};
     let (negative, digits) = match source.as_bytes().first() {
@@ -1718,7 +1734,7 @@ fn parse_integer_arg(source: &str) -> Result<Option<erly_etf::Term>, String> {
 }
 
 /// Decode the escapes of a single-quoted atom body: `\'` and `\\`.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn unquote_atom(inner: &str) -> Result<String, String> {
     let mut name = String::new();
     name.try_reserve(inner.len())
@@ -1747,7 +1763,7 @@ fn unquote_atom(inner: &str) -> Result<String, String> {
     Ok(name)
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn split_elements(source: &str) -> Result<Vec<&str>, String> {
     let mut elements = Vec::new();
     let mut depth = 0i64;
@@ -1792,7 +1808,7 @@ fn split_elements(source: &str) -> Result<Vec<&str>, String> {
     Ok(elements)
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn build_code_path(
     pa: Vec<PathBuf>,
     dream_toml_paths: Vec<PathBuf>,
@@ -1807,7 +1823,7 @@ fn build_code_path(
     CodePath::from_sources(&sources)
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn resolve_vm_config(
     manifest: Option<&Path>,
     config: Option<&Path>,
@@ -1898,7 +1914,7 @@ pub(crate) fn logging_file_target(
         })
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn resolve_run_target(
     arg: &Path,
     module: &str,
@@ -1925,7 +1941,7 @@ fn resolve_run_target(
         .find_map(|name| resolve_run_module(name, path))
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn resolve_run_module(
     module_name: &str,
     path: &dreamvm_core_code::CodePath,
@@ -1935,20 +1951,20 @@ fn resolve_run_module(
     Some((RunTarget::Module(atom), resolved))
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub(crate) enum RunTarget {
     File,
     Module(erly_symbols::Atom),
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 pub(crate) struct RunCodeSources {
     pub(crate) pa: Vec<PathBuf>,
     pub(crate) pz: Vec<PathBuf>,
     pub(crate) bundle: RuntimeBundle,
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_run(
     target: Option<PathBuf>,
@@ -2081,7 +2097,7 @@ pub(crate) fn cmd_run(
     )
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn cmd_inspect(what: InspectWhat) -> ExitCode {
     match what {
         InspectWhat::RustlerCompatibility { json } => {
@@ -2100,7 +2116,7 @@ fn cmd_inspect(what: InspectWhat) -> ExitCode {
     }
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn read_beam_file(beam_file: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(beam_file).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -2113,13 +2129,13 @@ fn read_beam_file(beam_file: &Path) -> Result<Vec<u8>, String> {
 
 /// Write an inspector's complete output to `out`, reporting a failed write
 /// (a closed pipe, a full disk) as an error instead of panicking.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn write_checked(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.flush()
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn print_report(text: &str) -> ExitCode {
     match write_checked(&mut std::io::stdout().lock(), text) {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
@@ -2132,7 +2148,7 @@ fn print_report(text: &str) -> ExitCode {
 
 /// Summarize a parsed container from its chunks alone, so a file that is
 /// structurally readable gets a summary even when it would not load.
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn chunk_summary(parsed: &erly_beam::ParsedBeam<'_>) -> Result<String, String> {
     use std::fmt::Write as _;
     let table_error = |error: erly_beam::BeamError| error.to_string();
@@ -2186,7 +2202,7 @@ fn chunk_summary(parsed: &erly_beam::ParsedBeam<'_>) -> Result<String, String> {
     Ok(out)
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
     let raw = match read_beam_file(&beam_file) {
         Ok(bytes) => bytes,
@@ -2207,7 +2223,7 @@ fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
     }
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
     use std::fmt::Write as _;
     let raw = match read_beam_file(&beam_file) {
@@ -2236,7 +2252,7 @@ fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
     }
 }
 
-#[cfg(feature = "beam-std")]
+#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
     use std::fmt::Write as _;
     let (module_name, function_name, arity) = match parse_mfa(mfa) {
@@ -2346,14 +2362,20 @@ mod unit_tests {
         assert_eq!(argv0_basename("../bin/erl"), "erl");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn argv0_basename_with_extension() {
-        assert_eq!(argv0_basename("erl.exe"), "erl");
+    fn argv0_basename_does_not_strip_suffixes_on_unix() {
+        assert_eq!(argv0_basename("mix.dev"), "mix.dev");
+        assert_eq!(argv0_basename("/usr/local/bin/mix.dev"), "mix.dev");
+        assert_eq!(argv0_basename("erl.exe"), "erl.exe");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn argv0_basename_windows_path_with_extension() {
+    fn argv0_basename_strips_exe_only_on_windows() {
+        assert_eq!(argv0_basename("erl.exe"), "erl");
         assert_eq!(argv0_basename(r"C:\Program Files\DREAM\mix.exe"), "mix");
+        assert_eq!(argv0_basename("mix.dev"), "mix.dev");
     }
 
     #[test]
@@ -2499,7 +2521,7 @@ mod unit_tests {
         assert!(!is_emulator_self_exec(&v(&["not_a_subcommand"])));
     }
 
-    #[cfg(feature = "distribution")]
+    #[cfg(all(feature = "cli", feature = "distribution"))]
     fn parsed_cluster_probe_epmd(subcommand: &str) -> Option<String> {
         use clap::Parser as _;
         let cli = RunnerCli::try_parse_from([
@@ -2527,7 +2549,7 @@ mod unit_tests {
         }
     }
 
-    #[cfg(feature = "distribution")]
+    #[cfg(all(feature = "cli", feature = "distribution"))]
     #[test]
     fn cluster_ping_accepts_epmd_address() {
         assert_eq!(
@@ -2536,7 +2558,7 @@ mod unit_tests {
         );
     }
 
-    #[cfg(feature = "distribution")]
+    #[cfg(all(feature = "cli", feature = "distribution"))]
     #[test]
     fn cluster_nodes_accepts_epmd_address() {
         assert_eq!(
@@ -2545,7 +2567,7 @@ mod unit_tests {
         );
     }
 
-    #[cfg(feature = "distribution")]
+    #[cfg(all(feature = "cli", feature = "distribution"))]
     #[test]
     fn cluster_status_accepts_epmd_address() {
         assert_eq!(
@@ -3605,6 +3627,7 @@ mod unit_tests {
         assert_eq!(parse_term_arg("ok").unwrap(), parse_term_arg("ok").unwrap());
     }
 
+    #[cfg(feature = "cli")]
     #[test]
     fn root_help_lists_every_runner_command_on_one_screen() {
         use clap::CommandFactory as _;

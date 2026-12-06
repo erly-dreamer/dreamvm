@@ -576,8 +576,9 @@ Any first argument beginning with `-` or `+` (apart from `-h`, `--help`, `-V`,
 $ dreamvm -noshell -eval 'io:format("~p~n", [node()]), halt().'
 ```
 
-This preserves `peer`, `slave`, and Common Test child-node spawning, which
-invokes `progname` directly with runtime flags. Because unrecognized leading
+A VM that `dreamvm run` starts reports `dreamvm` as its `progname`, and
+`peer`, `slave`, and Common Test start child nodes by running `progname`
+directly with runtime flags; this form keeps those child nodes working. Because unrecognized leading
 flags start a VM instead of printing usage, pass an explicit subcommand when
 forwarding untrusted arguments.
 

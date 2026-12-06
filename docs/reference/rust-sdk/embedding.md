@@ -49,6 +49,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   (`config` feature): resolve project configuration, code paths, and
   application settings from `dreamvm.toml` (honoring `DREAMVM_CONFIG`,
   `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`, and `DREAMVM_BEAM_LIB_DIRS`).
+- `VmConfig::from_project_with_mix_build(build: &MixBuild) -> Result<VmConfig, ConfigError>`
+  and
+  `VmConfig::from_project_dir_with_mix_build(start_dir, build: &MixBuild) -> Result<VmConfig, ConfigError>`
+  (`config` feature): like `from_project` / `from_project_dir`, resolving Mix
+  subprojects from `build` ahead of `MIX_ENV`, `MIX_BUILD_PATH`, and default
+  Mix entries in `DREAMVM_BEAM_LIB_DIRS`, while keeping rebar3, Gleam,
+  `[[project.applications]]`, and non-Mix `DREAMVM_BEAM_LIB_DIRS` entries on
+  their existing resolution.
 - `VmConfig::with_otp() -> Result<VmConfig, ConfigError>` and
   `VmConfig::with_elixir() -> Result<VmConfig, ConfigError>` (`beam-std`
   feature): resolve OTP (and Elixir) runtimes via `DREAMVM_OTP_ROOT` /
@@ -266,8 +274,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   directory routing `erl`, Erlang tools, `elixir`, `iex`, and `mix` child
   spawns back to the current executable (extendable via
   `.with_current_executable("...")`, paired with
-  `dreamvm_cli::dispatch_compat_tool_with_bundle` in `main`). Each configured
-  VM gets its own private directory without mutating `std::env`.
+  `dreamvm::toolchain::dispatch()` under the `toolchain` feature in `main`).
+  Each configured VM gets its own private directory without mutating `std::env`.
+- `dreamvm::toolchain` (`toolchain` feature, Unix):
+  - `dispatch() -> Option<ExitCode>`: dispatches `erl`, `elixir`, `iex`, `mix`,
+    and sibling tools or internal helpers when `argv[0]` matches their exact
+    name; returns `None` without touching arguments or building a bundle for
+    any other program name.
+  - `mix(project_dir, build) -> Result<Command, MixError>`: returns a `Command`
+    running the current executable as `mix` in `project_dir` with `MIX_ENV`
+    from `build.env`, `DREAMVM_CONFIG` cleared, and `MIX_BUILD_PATH` set only
+    when `build.build_path` is `Some(...)`.
+  - `compile_mix_project(project_dir, build, output) -> Result<(), MixError>`:
+    runs `mix compile` via `mix(project_dir, build)`. Callers that need to
+    fetch dependencies run `mix(project_dir, build)?.arg("deps.get")` first.
 
 ## Lending a Tokio runtime and running multiple local VMs
 

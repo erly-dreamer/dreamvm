@@ -2608,19 +2608,30 @@ pub struct MixBuild {
 }
 
 impl MixBuild {
-    /// Mix environment `env`, with the process's `MIX_BUILD_PATH`.
+    /// Mix environment `env`, building into `_build/<env>`.
     #[must_use]
     pub fn new(env: impl Into<String>) -> Self {
         Self {
             env: env.into(),
-            build_path: std::env::var_os("MIX_BUILD_PATH")
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from),
+            build_path: None,
         }
     }
 
-    /// The process's `MIX_ENV`, else the environment that `profile` selects:
-    /// `prod` and `test` map to themselves and every other profile to `dev`.
+    /// This build, or the process's `MIX_BUILD_PATH` when that is set.
+    #[must_use]
+    pub fn with_process_build_path(self) -> Self {
+        match std::env::var_os("MIX_BUILD_PATH").filter(|path| !path.is_empty()) {
+            Some(path) => Self {
+                build_path: Some(PathBuf::from(path)),
+                ..self
+            },
+            None => self,
+        }
+    }
+
+    /// The build this process selects for `profile`: the process's `MIX_ENV`,
+    /// else `prod` and `test` for those profiles and `dev` for every other,
+    /// and the process's `MIX_BUILD_PATH`.
     #[must_use]
     pub fn for_profile(profile: &str) -> Self {
         let env = std::env::var("MIX_ENV")
@@ -2630,20 +2641,70 @@ impl MixBuild {
                 "prod" | "test" => profile.to_owned(),
                 _ => "dev".to_owned(),
             });
-        Self::new(env)
+        Self::new(env).with_process_build_path()
+    }
+
+    /// The build directory for the Mix project in `project`: `build_path`
+    /// resolved against `project`, else `<project>/_build/<env>`.
+    #[must_use]
+    pub fn build_dir(&self, project: &Path) -> PathBuf {
+        match &self.build_path {
+            Some(build) => project.join(build),
+            None => project.join("_build").join(&self.env),
+        }
     }
 
     /// `<build>/lib` for the Mix project in `project`.
     #[must_use]
     pub fn lib_dir(&self, project: &Path) -> PathBuf {
-        match &self.build_path {
-            Some(build) => project.join(build).join("lib"),
-            None => project.join("_build").join(&self.env).join("lib"),
-        }
+        self.build_dir(project).join("lib")
     }
 }
 
 impl EffectiveDreamConfig {
+    /// Library directories (each holding `<app>/ebin`) that Mix subprojects
+    /// compile into under `mix`. Relative paths resolve against `project_dir`.
+    #[must_use]
+    pub fn mix_lib_dirs(&self, project_dir: &Path, mix: &MixBuild) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .beam_projects
+            .iter()
+            .filter(|spec| spec.kind == BeamProjectKind::Mix)
+            .map(|spec| mix.lib_dir(&spec.project_dir(project_dir)))
+            .collect();
+        dirs.dedup();
+        dirs
+    }
+
+    /// Library directories for non-Mix BEAM subprojects (rebar3, Gleam) plus
+    /// the parent of each `[[project.applications]]` path.
+    #[must_use]
+    pub fn non_mix_beam_lib_dirs(&self, project_dir: &Path, mix: &MixBuild) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .beam_projects
+            .iter()
+            .filter_map(|spec| {
+                let dir = spec.project_dir(project_dir);
+                match spec.kind {
+                    BeamProjectKind::Mix => None,
+                    BeamProjectKind::Rebar3 => Some(
+                        dir.join("_build")
+                            .join(rebar3_profile(&mix.env))
+                            .join("lib"),
+                    ),
+                    BeamProjectKind::Gleam => Some(dir.join("build/dev/erlang")),
+                }
+            })
+            .collect();
+        for app in &self.applications {
+            if let Some(parent) = project_dir.join(&app.path).parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs.dedup();
+        dirs
+    }
+
     /// Library directories (each holding `<app>/ebin`) that the BEAM
     /// subprojects compile into under `mix` (rebar3 uses the matching
     /// profile), plus the parent of each `[[project.applications]]` path.

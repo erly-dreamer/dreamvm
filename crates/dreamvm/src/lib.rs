@@ -534,6 +534,12 @@ pub mod embed {
     #[cfg(feature = "beam-core")]
     pub use dreamvm_core_code::AppKeysLoadError;
     pub use dreamvm_host_runtime::boot_error::{BootExecError, SchedulerRuntimeError};
+    /// Where Mix builds a project, shared by
+    /// [`VmConfig::from_project_with_mix_build`],
+    /// [`VmConfig::from_project_dir_with_mix_build`], and the `toolchain`
+    /// feature's Mix functions so a VM loads what Mix built.
+    #[cfg(feature = "config")]
+    pub use dreamvm_host_runtime::config::MixBuild;
     #[cfg(feature = "beam-core")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
@@ -555,6 +561,52 @@ pub mod embed {
 /// change before 1.0.
 #[cfg(feature = "beam-core")]
 pub mod sandbox;
+
+#[cfg(all(feature = "toolchain", unix))]
+pub mod toolchain {
+    //! Run the embedded Erlang and Elixir toolchain from an application executable.
+    //!
+    //! **Stability: experimental.** This API may change before 1.0.
+    //!
+    //! Mix, `peer`, and other BEAM tools start `mix`, `erl`, `elixir`, and
+    //! their siblings as child processes. When an application embeds DREAM,
+    //! [`ChildCommandPolicy::current_executable`](crate::embed::ChildCommandPolicy::current_executable)
+    //! maps those names to the application's own executable, so `main` hands
+    //! tool runs to [`dispatch`] first:
+    //!
+    //! ```no_run
+    //! use std::process::ExitCode;
+    //!
+    //! fn main() -> ExitCode {
+    //!     if let Some(exit) = dreamvm::toolchain::dispatch() {
+    //!         return exit;
+    //!     }
+    //!     ExitCode::SUCCESS
+    //! }
+    //! ```
+    //!
+    //! [`compile_mix_project`] runs `mix compile` in a Mix project using this
+    //! executable. Pass the same [`MixBuild`](crate::embed::MixBuild) to
+    //! [`VmConfig::from_project_dir_with_mix_build`](crate::embed::VmConfig::from_project_dir_with_mix_build)
+    //! so the VM loads what was built:
+    //!
+    //! ```no_run
+    //! use std::path::Path;
+    //!
+    //! use dreamvm::embed::MixBuild;
+    //! use dreamvm::toolchain::{MixOutput, compile_mix_project};
+    //!
+    //! fn build_beam() -> Result<(), dreamvm::toolchain::MixError> {
+    //!     let build = MixBuild::new("dev");
+    //!     compile_mix_project(Path::new("beam"), &build, MixOutput::Inherit)
+    //! }
+    //! ```
+    //!
+    //! [`mix`] returns a `Command` for any other Mix task (such as `deps.get`).
+    //! Enable `embedded-elixir` as well for an executable that carries its own
+    //! Erlang/OTP and Elixir and needs neither installed.
+    pub use dreamvm_runner::toolchain::{MixError, MixOutput, compile_mix_project, dispatch, mix};
+}
 
 #[cfg(feature = "cluster")]
 pub mod distribution {

@@ -27,8 +27,7 @@ pub use dreamvm_runner::{
     __snapshot_rt, ApplicationBuildInfo, ApplicationBundle, BuildInfo, EXIT_EXCEPTION,
     EXIT_INTERNAL, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE, EmbeddedApplication, NativeCrate,
     PrevalidatedBootImage, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
-    compiled_runtime_bundle, default_runtime_bundle, dispatch_compat_tool_with_bundle,
-    register_build_info, run_assembled,
+    compiled_runtime_bundle, default_runtime_bundle, register_build_info, run_assembled,
 };
 
 mod bisect_cmd;
@@ -164,7 +163,7 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
             eprintln!("dreamvm: {message}");
             return ExitCode::from(EXIT_INTERNAL);
         }
-        if let Some(exit) = dreamvm_runner::intercept_pre_clap_entry(&mut provider) {
+        if let Some(exit) = dreamvm_runner::dispatch_cli(&mut provider) {
             return exit;
         }
         let cli = parse_cli();

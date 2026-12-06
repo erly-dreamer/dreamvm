@@ -77,7 +77,7 @@ pub use unified::{
     BeamBuildSpec, BeamProjectKind, BuildAllocator, BuildCodegen, BuildTable, ByteSize,
     ClusterTopology, ConfigOverlay, ConfigRung, DetectedProjectLayout, DevTable, DistTransport,
     DurationSpec, EffectiveDreamConfig, EffectiveJsonValue, EffectiveSettingEntry, LimitsTable,
-    LoadedConfig, ManifestSearch, NodeTable, NodeTlsTable, ObservabilityTable,
+    LoadedConfig, ManifestSearch, MixBuild, NodeTable, NodeTlsTable, ObservabilityTable,
     ProjectApplicationSpec, ProjectRoot, ProjectRuntime, ProjectTable, ResolvedDreamConfig,
     RustBuildTool, RustTable, SubcommandKind, TestSimScenarioSpec, TestTable, ToolchainTable,
     TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedCrashdumpTable,

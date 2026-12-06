@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use clap::Args;
-use dreamvm_host_runtime::config::unified::{BeamProjectKind, SubcommandKind, TestSimScenarioSpec};
+use dreamvm_host_runtime::config::unified::{
+    BeamProjectKind, MixBuild, SubcommandKind, TestSimScenarioSpec,
+};
 
 use crate::EXIT_USAGE;
 use crate::project::{BeamProject, NativePrep, Project};
@@ -344,24 +346,10 @@ fn run_beam_suite(
                 );
                 return Ok(0);
             }
-            let mut command = match &project.tool {
-                Some(tool) => {
-                    let mut command = Command::new(tool);
-                    command.current_dir(&project.dir);
-                    crate::project::apply_child_env(&mut command, envs);
-                    command
-                }
-                None => {
-                    let mut command = crate::project::self_command(&project.dir, envs)?;
-                    command.arg("mix");
-                    command
-                }
-            };
-            command
-                .arg("test")
-                .args(filters)
-                .args(runner_args)
-                .env("MIX_ENV", "test");
+            let build = MixBuild::new("test").with_process_build_path();
+            let mut command =
+                crate::project::mix_command(&project.dir, project.tool.as_deref(), &build, envs)?;
+            command.arg("test").args(filters).args(runner_args);
             crate::project::run_child(command, "`mix test`")
         }
         BeamProjectKind::Gleam => {

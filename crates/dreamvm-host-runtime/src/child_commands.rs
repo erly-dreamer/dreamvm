@@ -16,9 +16,9 @@ use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 
 /// Command basenames understood by DREAM's compatibility launcher.
 ///
-/// An application which uses `dreamvm_cli::dispatch_compat_tool_with_bundle`
-/// can expose any subset of these names. [`ChildCommandPolicy::current_executable`]
-/// selects the complete set.
+/// An application whose `main` first calls `dreamvm::toolchain::dispatch()`
+/// runs each of these tools when the operating system starts it under that
+/// name. [`ChildCommandPolicy::current_executable`] selects the complete set.
 pub const DREAM_COMPAT_COMMANDS: &[&str] = &[
     "erl", "erlc", "escript", "ct_run", "dialyzer", "typer", "run_erl", "to_erl", "heart",
     "erl_call", "elixir", "elixirc", "iex", "mix",
@@ -29,9 +29,9 @@ pub const DREAM_COMPAT_COMMANDS: &[&str] = &[
 /// The policy is opt-in. It changes only the VM-owned `PATH`; it does not
 /// modify the Rust process environment. The application must handle each
 /// selected basename when the operating system starts it. Standard DREAM
-/// language tools can use
-/// `dreamvm_cli::dispatch_compat_tool_with_bundle`; custom entries such as a
-/// packaged `rebar3` command remain application-defined.
+/// language tools are handled by `dreamvm::toolchain::dispatch()`, which the
+/// application calls first in `main`; custom entries such as a packaged
+/// `rebar3` command remain application-defined.
 ///
 /// ```
 /// use dreamvm_host_runtime::ChildCommandPolicy;
@@ -59,7 +59,7 @@ impl ChildCommandPolicy {
     /// Expose DREAM's standard Erlang and Elixir command names through the
     /// current application executable.
     ///
-    /// Call `dreamvm_cli::dispatch_compat_tool_with_bundle` before parsing the
+    /// Call `dreamvm::toolchain::dispatch()` before parsing the
     /// application's ordinary arguments so these basenames reach their bundled
     /// runtime.
     #[must_use]

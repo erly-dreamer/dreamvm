@@ -12115,6 +12115,33 @@ impl VmConfig {
         Self::from_project_dir(&cwd)
     }
 
+    /// Like [`Self::from_project`], resolving Mix subprojects from `build`.
+    ///
+    /// `build` names where Mix built the project's Mix subprojects, such as
+    /// the [`MixBuild`](crate::config::MixBuild) passed to
+    /// `dreamvm::toolchain::compile_mix_project`. It applies only to Mix
+    /// subprojects and wins over `MIX_ENV`, `MIX_BUILD_PATH`, and any default
+    /// Mix entries in `DREAMVM_BEAM_LIB_DIRS`, while keeping rebar3, Gleam,
+    /// `[[project.applications]]`, and non-Mix `DREAMVM_BEAM_LIB_DIRS` entries
+    /// on their existing resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] on missing manifest, invalid configuration,
+    /// missing Cargo feature, or unresolved runtime roots.
+    #[cfg(feature = "config")]
+    pub fn from_project_with_mix_build(
+        build: &crate::config::MixBuild,
+    ) -> Result<Self, ConfigError> {
+        let cwd = std::env::current_dir().map_err(|source| {
+            ConfigError::ProjectConfig(crate::config::UnifiedConfigError::Io {
+                path: std::path::PathBuf::from("."),
+                source,
+            })
+        })?;
+        Self::from_project_dir_with_mix_build(&cwd, build)
+    }
+
     /// Like [`Self::from_project`], starting upward `dreamvm.toml` discovery
     /// from `start_dir` (when `DREAMVM_CONFIG` is not set).
     ///
@@ -12128,7 +12155,30 @@ impl VmConfig {
         let locked = std::env::var("DREAMVM_PROJECT_LOCKED")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-        Self::from_project_dir_with_env(start_dir, &env, locked)
+        Self::from_project_dir_with_env(start_dir, &env, locked, None)
+    }
+
+    /// Like [`Self::from_project_dir`], resolving Mix subprojects from `build`.
+    ///
+    /// `build` applies only to Mix subprojects (winning over `MIX_ENV`,
+    /// `MIX_BUILD_PATH`, and default Mix entries in `DREAMVM_BEAM_LIB_DIRS`)
+    /// while preserving rebar3, Gleam, `[[project.applications]]`, and non-Mix
+    /// `DREAMVM_BEAM_LIB_DIRS` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] on missing manifest, invalid configuration,
+    /// missing Cargo feature, or unresolved runtime roots.
+    #[cfg(feature = "config")]
+    pub fn from_project_dir_with_mix_build(
+        start_dir: &Path,
+        build: &crate::config::MixBuild,
+    ) -> Result<Self, ConfigError> {
+        let env = crate::config::unified::UnifiedEnvOverrides::from_process_env()?;
+        let locked = std::env::var("DREAMVM_PROJECT_LOCKED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        Self::from_project_dir_with_env(start_dir, &env, locked, Some(build))
     }
 
     #[cfg(feature = "config")]
@@ -12136,6 +12186,7 @@ impl VmConfig {
         start_dir: &Path,
         env: &crate::config::unified::UnifiedEnvOverrides,
         locked: bool,
+        mix_build: Option<&crate::config::MixBuild>,
     ) -> Result<Self, ConfigError> {
         use crate::config::unified::{
             MAX_SCHEDULER_THREADS, ManifestSearch, ProjectRuntime, SubcommandKind,
@@ -12263,11 +12314,38 @@ impl VmConfig {
                 cfg =
                     cfg.library_dir(resolved.anchor_path("project.code_paths", cp, &manifest_dir));
             }
-            // `dreamvm` exports the compiled BEAM library directories; under a
-            // plain `cargo run` or `cargo test` derive them the way it does.
-            let lib_dirs = match std::env::var_os("DREAMVM_BEAM_LIB_DIRS") {
-                Some(lib_dirs) => std::env::split_paths(&lib_dirs).collect(),
-                None => eff.beam_lib_dirs(
+            // An explicit Mix build applies only to Mix subprojects; rebar3,
+            // Gleam, [[project.applications]], and non-Mix DREAMVM_BEAM_LIB_DIRS
+            // entries keep their existing resolution.
+            let lib_dirs = match (mix_build, std::env::var_os("DREAMVM_BEAM_LIB_DIRS")) {
+                (Some(build), Some(env_dirs)) => {
+                    let profile_build =
+                        crate::config::unified::MixBuild::for_profile(&resolved.active_profile);
+                    let default_mix_dirs = eff.mix_lib_dirs(&manifest_dir, &profile_build);
+                    let mut dirs = eff.mix_lib_dirs(&manifest_dir, build);
+                    for dir in std::env::split_paths(&env_dirs) {
+                        if !dir.as_os_str().is_empty()
+                            && !default_mix_dirs.contains(&dir)
+                            && !dirs.contains(&dir)
+                        {
+                            dirs.push(dir);
+                        }
+                    }
+                    dirs
+                }
+                (Some(build), None) => {
+                    let profile_build =
+                        crate::config::unified::MixBuild::for_profile(&resolved.active_profile);
+                    let mut dirs = eff.mix_lib_dirs(&manifest_dir, build);
+                    for dir in eff.non_mix_beam_lib_dirs(&manifest_dir, &profile_build) {
+                        if !dirs.contains(&dir) {
+                            dirs.push(dir);
+                        }
+                    }
+                    dirs
+                }
+                (None, Some(lib_dirs)) => std::env::split_paths(&lib_dirs).collect(),
+                (None, None) => eff.beam_lib_dirs(
                     &manifest_dir,
                     &crate::config::unified::MixBuild::for_profile(&resolved.active_profile),
                 ),
@@ -13738,15 +13816,15 @@ mod serialized_custody_tests {
             .clamp(1, MAX_SCHEDULER_THREADS);
 
         let unset_env = UnifiedEnvOverrides::default();
-        let cfg_default =
-            VmConfig::from_project_dir_with_env(&repo, &unset_env, false).expect("load manifest");
+        let cfg_default = VmConfig::from_project_dir_with_env(&repo, &unset_env, false, None)
+            .expect("load manifest");
         assert_eq!(cfg_default.core.scheduler_count(), expected_default);
 
         let env_override = UnifiedEnvOverrides {
             schedulers: Some((5, "DREAMVM_SCHEDULERS")),
             ..UnifiedEnvOverrides::default()
         };
-        let cfg_env = VmConfig::from_project_dir_with_env(&repo, &env_override, false)
+        let cfg_env = VmConfig::from_project_dir_with_env(&repo, &env_override, false, None)
             .expect("load manifest with env override");
         assert_eq!(cfg_env.core.scheduler_count(), 5);
 
@@ -13755,12 +13833,13 @@ mod serialized_custody_tests {
             "[project]\nname = \"sched_default\"\nruntime = \"none\"\n\n[vm]\nschedulers = 3\n",
         )
         .expect("write explicit schedulers manifest");
-        let cfg_file =
-            VmConfig::from_project_dir_with_env(&repo, &unset_env, false).expect("load manifest");
+        let cfg_file = VmConfig::from_project_dir_with_env(&repo, &unset_env, false, None)
+            .expect("load manifest");
         assert_eq!(cfg_file.core.scheduler_count(), 3);
 
-        let cfg_env_over_file = VmConfig::from_project_dir_with_env(&repo, &env_override, false)
-            .expect("env overrides file");
+        let cfg_env_over_file =
+            VmConfig::from_project_dir_with_env(&repo, &env_override, false, None)
+                .expect("env overrides file");
         assert_eq!(cfg_env_over_file.core.scheduler_count(), 5);
     }
 }

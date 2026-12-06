@@ -779,6 +779,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-nif-derive",
  "dreamvm-resources",
+ "dreamvm-runner",
  "erly-symbols",
  "inventory",
  "tokio",
@@ -1172,6 +1173,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-runner"
+version = "0.1.0-dev"
+dependencies = [
+ "dreamvm-alloc",
+ "dreamvm-bif-io",
+ "dreamvm-bif-stdlib",
+ "dreamvm-cluster",
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-jit",
+ "dreamvm-core-word",
+ "dreamvm-ets",
+ "dreamvm-host-runtime",
+ "dreamvm-resources",
+ "erly-beam",
+ "erly-crashdump",
+ "erly-dist",
+ "erly-epmd",
+ "erly-etf",
+ "erly-release",
+ "erly-symbols",
+ "erly-syntax",
+ "inventory",
+ "jiff",
+ "nix",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1291,6 +1333,8 @@ dependencies = [
 name = "erly-epmd"
 version = "0.1.0-dev"
 dependencies = [
+ "erly-symbols",
+ "rand 0.9.5",
  "thiserror",
  "tokio",
 ]

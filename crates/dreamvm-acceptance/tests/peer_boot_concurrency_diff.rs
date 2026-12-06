@@ -81,20 +81,12 @@ run() ->
         {{peer_started, Node}} ->
             Connected = lists:member(Node, nodes()),
             %% Which EMULATOR is the child? `peer` re-execs whatever
-            %% `os:find_executable(progname)` resolves to, so this is the
-            %% observable that says whether the child is DREAM or OTP.
-            ChildProg = case rpc:call(Node, init, get_argument, [progname]) of
-                            {{ok, [[CP]]}} -> CP;
-                            Other -> lists:flatten(io_lib:format("~0p", [Other]))
-                        end,
-            SelfProg = case init:get_argument(progname) of
-                           {{ok, [[SP]]}} -> SP;
-                           _ -> "unknown"
-                       end,
+            %% `os:find_executable(progname)` resolves to; only DREAM has
+            %% `dreamvm:build_info/0`.
+            ChildDream = is_map(rpc:call(Node, dreamvm, build_info, [])),
             "started=" ++ atom_to_list(Node) ++
                 "|connected=" ++ atom_to_list(Connected) ++
-                "|childprog=" ++ ChildProg ++
-                "|selfprog=" ++ SelfProg ++
+                "|childdream=" ++ atom_to_list(ChildDream) ++
                 "|execresolves=" ++ atom_to_list(ExecResolves);
         {{peer_failed, Reason}} ->
             "started=none|connected=false|execresolves=" ++
@@ -213,18 +205,15 @@ fn default_dist_peer_start_link_child_connects_back() {
     // `peer:exec/1` fell through to `default_erts()` and started OTP's own
     // `beam.smp`. The suite was green-by-construction on the parts that did
     // pass, because a test written to prove DREAM's peer support was proving
-    // OTP's. Comparing the child's progname to the ORIGIN's is the direct
-    // observable and survives renaming the binary, where hardcoding "dreamvm"
-    // would not.
-    let child_prog = field(&outcome, "childprog");
-    let self_prog = field(&outcome, "selfprog");
+    // OTP's. Asking the child for `dreamvm:build_info/0` is the direct
+    // observable.
     assert_eq!(
-        child_prog, self_prog,
-        "the peer child must re-exec the SAME emulator as its origin; origin \
-         reported {outcome:?}. A child progname of \"erl\" means \
-         `os:find_executable(progname)` failed on the origin and `peer:exec/1` \
-         fell back to `default_erts()`, so this test is exercising OTP's peer \
-         support rather than DREAM's."
+        field(&outcome, "childdream"),
+        "true",
+        "the peer child must run DREAM, like its origin; origin reported \
+         {outcome:?}. Otherwise `os:find_executable(progname)` resolved to \
+         another emulator, so this test is exercising OTP's peer support \
+         rather than DREAM's."
     );
 }
 

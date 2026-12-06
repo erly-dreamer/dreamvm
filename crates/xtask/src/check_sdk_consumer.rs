@@ -254,6 +254,11 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         .iter()
         .find(|package| package.name.as_str() == "test-facade-consumer")
         .ok_or_else(|| "external consumers must include test-facade-consumer".to_owned())?;
+    let child_tools = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "embedded-child-tools")
+        .ok_or_else(|| "external consumers must include embedded-child-tools".to_owned())?;
     let rustler_default = fixture
         .packages
         .iter()
@@ -371,6 +376,48 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         return Err(format!(
             "test facade consumer must depend only on dreamvm-test; found {test_facade_dependencies:?}"
         ));
+    }
+
+    // The toolchain host reaches `dispatch()` through the facade alone; the
+    // CLI crate and `clap` must not be needed (or linked) to run embedded tools.
+    let child_tools_dependencies = dependencies(child_tools);
+    let expected_child_tools = HashSet::from([
+        ("dreamvm".to_owned(), DependencyKind::Normal),
+        ("tempfile".to_owned(), DependencyKind::Development),
+    ]);
+    if child_tools_dependencies != expected_child_tools {
+        return Err(format!(
+            "toolchain consumer must depend only on dreamvm plus the tempfile dev dependency; found {child_tools_dependencies:?}"
+        ));
+    }
+    let child_tools_sdk = child_tools
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "dreamvm")
+        .ok_or_else(|| "toolchain consumer must depend on dreamvm".to_owned())?;
+    if !child_tools_sdk
+        .features
+        .iter()
+        .any(|feature| feature == "toolchain")
+    {
+        return Err(format!(
+            "toolchain consumer must request the `toolchain` feature; features={:?}",
+            child_tools_sdk.features
+        ));
+    }
+    if feature_graph
+        .packages
+        .iter()
+        .any(|package| package.name.as_str() == "dreamvm-cli")
+    {
+        return Err("external consumers must not pull in dreamvm-cli".to_owned());
+    }
+    if feature_graph
+        .packages
+        .iter()
+        .any(|package| package.name.as_str() == "clap")
+    {
+        return Err("external consumers must not pull in clap via dreamvm/toolchain".to_owned());
     }
 
     let rustler_only = HashSet::from([("rustler".to_owned(), DependencyKind::Normal)]);

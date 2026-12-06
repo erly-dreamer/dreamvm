@@ -2,8 +2,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
-use dreamvm::embed::{BeamEnvironment, ChildCommandPolicy, ShutdownOutcome, Vm, VmConfig};
+use dreamvm::embed::{
+    ApplicationBundle, BeamEnvironment, ChildCommandPolicy, RuntimeBundle, ShutdownOutcome, Vm,
+    VmConfig,
+};
 
 const PROBE: &str = r#"
 -module(child_tool_probe).
@@ -36,13 +38,6 @@ fn basename() -> Option<String> {
     std::env::args()
         .next()
         .and_then(|path| Path::new(&path).file_stem()?.to_str().map(str::to_owned))
-}
-
-fn runtime_bundle() -> Result<RuntimeBundle, Box<dyn std::error::Error>> {
-    Ok(dreamvm_cli::compiled_runtime_bundle(
-        RuntimeProfile::Elixir,
-        ApplicationBundle::empty(),
-    )?)
 }
 
 fn start(
@@ -98,21 +93,21 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> ExitCode {
-    let bundle = match runtime_bundle() {
-        Ok(bundle) => bundle,
-        Err(error) => {
-            eprintln!("could not bind the embedded runtime: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Some(exit) = dreamvm_cli::dispatch_compat_tool_with_bundle(&bundle) {
+    if let Some(exit) = dreamvm::toolchain::dispatch() {
         return exit;
     }
     if basename().as_deref() == Some("rebar3") {
         println!("embedded rebar3 entry point");
         return ExitCode::SUCCESS;
     }
+
+    let bundle = match RuntimeBundle::embedded_elixir(ApplicationBundle::empty()) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("could not bind the embedded runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     match run(bundle) {
         Ok(()) => ExitCode::SUCCESS,

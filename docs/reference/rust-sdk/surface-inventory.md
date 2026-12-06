@@ -352,7 +352,7 @@ The named modules below remain the complete facade.
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm::embed` (tier `experimental`, 38 items)
+### `dreamvm::embed` (tier `experimental`, 39 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -376,6 +376,7 @@ The named modules below remain the complete facade.
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
 | `LimitError` | `dreamvm-host-runtime` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
+| `MixBuild` | `dreamvm-host-runtime` |
 | `PrevalidatedBootImage` | `dreamvm-host-runtime` |
 | `ProcessLimit` | `dreamvm-host-runtime` |
 | `RuntimeArchiveError` | `dreamvm-host-runtime` |

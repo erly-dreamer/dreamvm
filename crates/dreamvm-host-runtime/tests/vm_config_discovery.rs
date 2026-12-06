@@ -555,6 +555,181 @@ fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
 }
 
 #[test]
+fn explicit_mix_build_wins_for_mix_and_preserves_non_mix_lib_dirs() {
+    use dreamvm_host_runtime::config::MixBuild;
+
+    const CHILD_SENTINEL: &str = "DREAMVM_CONFIG_DISCOVERY_MIX_BUILD_CHILD";
+    if std::env::var_os(CHILD_SENTINEL).is_some() {
+        let repo = std::path::PathBuf::from(std::env::var_os("DREAMVM_TEST_REPO_DIR").unwrap());
+        let build = MixBuild {
+            env: "bench".to_owned(),
+            build_path: Some("out/bench".into()),
+        };
+        let cfg =
+            VmConfig::from_project_dir_with_mix_build(&repo, &build).expect("load with mix build");
+        let vm = Vm::start_blocking(cfg).expect("boot VM with mix build");
+        let mix_answer: i64 = vm
+            .node()
+            .eval_blocking(
+                "mix_probe",
+                "answer",
+                &[] as &[i64],
+                scaled_deadline(Duration::from_secs(5)),
+            )
+            .expect("Mix subproject compiled into explicit MixBuild is on the code path");
+        let extra_answer: i64 = vm
+            .node()
+            .eval_blocking(
+                "extra_probe",
+                "answer",
+                &[] as &[i64],
+                scaled_deadline(Duration::from_secs(5)),
+            )
+            .expect("non-Mix DREAMVM_BEAM_LIB_DIRS entry is preserved");
+        assert_eq!(mix_answer, 42);
+        assert_eq!(extra_answer, 99);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+        // Without the explicit MixBuild, the env points elsewhere so mix_probe is not loaded.
+        let cfg_env = VmConfig::from_project_dir(&repo).expect("load without mix build");
+        let vm_env = Vm::start_blocking(cfg_env).expect("boot VM without mix build");
+        let env_res: Result<i64, _> = vm_env.node().eval_blocking(
+            "mix_probe",
+            "answer",
+            &[] as &[i64],
+            scaled_deadline(Duration::from_secs(5)),
+        );
+        assert!(
+            env_res.is_err(),
+            "without explicit MixBuild the environment points elsewhere"
+        );
+        assert_eq!(vm_env.stop_blocking(), ShutdownOutcome::Drained);
+        return;
+    }
+
+    let otp =
+        dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
+    let erlc = otp.executable("erlc").expect("erlc");
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("rust_outer");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join("dreamvm.toml"),
+        "[project]\nname = \"rust_outer\"\nruntime = \"otp\"\n\
+         beam_projects = [{ kind = \"mix\", project = \"beam\" }, { kind = \"rebar3\", project = \"erl_sub\" }]\n\n\
+         [vm]\nschedulers = 1\n",
+    )
+    .unwrap();
+
+    // Compile Mix module into `beam/out/bench/lib/mix_probe/ebin`.
+    let mix_ebin = repo.join("beam/out/bench/lib/mix_probe/ebin");
+    std::fs::create_dir_all(&mix_ebin).unwrap();
+    let mix_src = repo.join("mix_probe.erl");
+    std::fs::write(
+        &mix_src,
+        "-module(mix_probe).\n-export([answer/0]).\nanswer() -> 42.\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(&mix_ebin)
+            .arg(&mix_src)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("erlc mix_probe")
+            .success()
+    );
+
+    // Compile a non-Mix library into an external DREAMVM_BEAM_LIB_DIRS entry.
+    let extra_lib = tmp.path().join("extra_lib");
+    let extra_ebin = extra_lib.join("extra_probe/ebin");
+    std::fs::create_dir_all(&extra_ebin).unwrap();
+    let extra_src = repo.join("extra_probe.erl");
+    std::fs::write(
+        &extra_src,
+        "-module(extra_probe).\n-export([answer/0]).\nanswer() -> 99.\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(&extra_ebin)
+            .arg(&extra_src)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("erlc extra_probe")
+            .success()
+    );
+
+    // Also check without DREAMVM_BEAM_LIB_DIRS: rebar3 keeps the profile build
+    // (`default` for `dev` profile) even when MixBuild sets env = "test".
+    let rebar_ebin = repo.join("erl_sub/_build/default/lib/rebar_probe/ebin");
+    std::fs::create_dir_all(&rebar_ebin).unwrap();
+    let rebar_src = repo.join("rebar_probe.erl");
+    std::fs::write(
+        &rebar_src,
+        "-module(rebar_probe).\n-export([answer/0]).\nanswer() -> 7.\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new(&erlc)
+            .arg("-o")
+            .arg(&rebar_ebin)
+            .arg(&rebar_src)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("erlc rebar_probe")
+            .success()
+    );
+    let cfg_rebar = VmConfig::from_project_dir_with_mix_build(
+        &repo,
+        &MixBuild {
+            env: "test".to_owned(),
+            build_path: Some("out/bench".into()),
+        },
+    )
+    .expect("load with mix build (no env)");
+    let vm_rebar = Vm::start_blocking(cfg_rebar).expect("boot VM checking rebar3 preservation");
+    let rebar_answer: i64 = vm_rebar
+        .node()
+        .eval_blocking(
+            "rebar_probe",
+            "answer",
+            &[] as &[i64],
+            scaled_deadline(Duration::from_secs(5)),
+        )
+        .expect("rebar3 subproject keeps profile resolution unaffected by MixBuild");
+    assert_eq!(rebar_answer, 7);
+    assert_eq!(vm_rebar.stop_blocking(), ShutdownOutcome::Drained);
+
+    let elsewhere = tmp.path().join("elsewhere");
+    let joined_env_dirs = std::env::join_paths([&elsewhere, &extra_lib]).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "explicit_mix_build_wins_for_mix_and_preserves_non_mix_lib_dirs",
+            "--nocapture",
+        ])
+        .env(CHILD_SENTINEL, "1")
+        .env("DREAMVM_TEST_REPO_DIR", &repo)
+        .env("MIX_ENV", "prod")
+        .env("MIX_BUILD_PATH", &elsewhere)
+        .env("DREAMVM_BEAM_LIB_DIRS", &joined_env_dirs)
+        .env_remove("DREAMVM_CONFIG")
+        .env_remove("DREAMVM_MANIFEST")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn child test");
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn starting_an_application_that_is_not_on_the_code_path_says_how_to_fix_it() {
     let config = VmConfig::with_otp()
         .expect("VmConfig::with_otp must discover OTP")

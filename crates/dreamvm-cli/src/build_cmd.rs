@@ -1096,6 +1096,7 @@ pub(super) fn generated_runner_features(manifest: &BuildManifest) -> Vec<String>
         BuildAllocator::Mimalloc => push_unique(&mut features, "alloc-mimalloc"),
         BuildAllocator::System => {}
     }
+    push_unique(&mut features, "cli");
     push_unique(&mut features, "global-allocator");
 
     match manifest.runtime.profile {

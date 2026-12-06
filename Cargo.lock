@@ -1204,6 +1204,7 @@ dependencies = [
  "dreamvm-nif",
  "dreamvm-nif-derive",
  "dreamvm-resources",
+ "dreamvm-runner",
  "dreamvm-test",
  "dreamvm-test-support",
  "erly-symbols",

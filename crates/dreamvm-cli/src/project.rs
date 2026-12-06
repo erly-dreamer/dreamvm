@@ -23,6 +23,7 @@ use dreamvm_host_runtime::dev_reload::{
     DevReloadRegistry, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
     parse_leaf_manifest,
 };
+use dreamvm_runner::toolchain::{self, MixOutput};
 
 /// Process-list variable naming leaf `cdylib`s a child `dreamvm` loads at startup.
 pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
@@ -246,7 +247,7 @@ impl Project {
     /// compile into under `mix_env` (`dev`, `test`, or `prod`).
     pub(crate) fn beam_lib_dirs(&self, mix_env: &str) -> Vec<PathBuf> {
         self.config()
-            .beam_lib_dirs(&self.dir, &MixBuild::new(mix_env))
+            .beam_lib_dirs(&self.dir, &MixBuild::new(mix_env).with_process_build_path())
     }
 
     /// Every `ebin` directory below the compiled library directories and code paths.
@@ -636,11 +637,19 @@ pub(crate) fn compile_beam_projects(
     for project in projects {
         match project.kind {
             BeamProjectKind::Mix => {
-                let envs = [envs, mix_envs].concat();
+                let build = MixBuild::new(mix_env).with_process_build_path();
+                let all_envs = [envs, mix_envs].concat();
                 if !project.dir.join("deps").is_dir() && project.dir.join("mix.lock").is_file() {
-                    run_mix(project, &["deps.get"], mix_env, &envs)?;
+                    let mut deps_cmd =
+                        mix_command(&project.dir, project.tool.as_deref(), &build, &all_envs)?;
+                    deps_cmd.arg("deps.get");
+                    toolchain::run_mix_task(deps_cmd, "deps.get", &project.dir, MixOutput::Inherit)
+                        .map_err(|error| error.to_string())?;
                 }
-                run_mix(project, &["compile"], mix_env, &envs)?;
+                let command =
+                    mix_command(&project.dir, project.tool.as_deref(), &build, &all_envs)?;
+                toolchain::compile_with_command(command, &project.dir, MixOutput::Inherit)
+                    .map_err(|error| error.to_string())?;
             }
             BeamProjectKind::Rebar3 => {
                 let profile = rebar3_profile(mix_env);
@@ -687,6 +696,24 @@ pub(crate) fn apply_child_env(command: &mut Command, envs: &[(String, OsString)]
     command.envs(envs.iter().map(|(k, v)| (k, v)));
 }
 
+/// Mix in `dir` with `envs`, building into `build`: `tool` when the project
+/// names its own Mix executable, else this executable.
+///
+/// # Errors
+///
+/// Returns a message when this executable cannot be located.
+pub(crate) fn mix_command(
+    dir: &Path,
+    tool: Option<&Path>,
+    build: &MixBuild,
+    envs: &[(String, OsString)],
+) -> Result<Command, String> {
+    let mut command =
+        toolchain::mix_command(dir, build, tool).map_err(|error| error.to_string())?;
+    apply_child_env(&mut command, envs);
+    Ok(command)
+}
+
 /// A `dreamvm` command (this executable) running in `dir` with `envs`.
 pub(crate) fn self_command(dir: &Path, envs: &[(String, OsString)]) -> Result<Command, String> {
     let exe = std::env::current_exe()
@@ -707,33 +734,6 @@ pub(crate) fn run_child(mut command: Command, label: &str) -> Result<i32, String
         .status()
         .map_err(|error| format!("cannot start {label}: {error}"))?;
     Ok(status.code().unwrap_or(1))
-}
-
-fn run_mix(
-    project: &BeamProject,
-    args: &[&str],
-    mix_env: &str,
-    envs: &[(String, OsString)],
-) -> Result<(), String> {
-    let mut command = match &project.tool {
-        Some(tool) => {
-            let mut command = Command::new(tool);
-            command.current_dir(&project.dir);
-            apply_child_env(&mut command, envs);
-            command
-        }
-        None => {
-            let mut command = self_command(&project.dir, envs)?;
-            command.arg("mix");
-            command
-        }
-    };
-    command.args(args).env("MIX_ENV", mix_env);
-    let label = format!("`mix {}` in {}", args.join(" "), project.dir.display());
-    match run_child(command, &label)? {
-        0 => Ok(()),
-        code => Err(format!("{label} failed with exit status {code}")),
-    }
 }
 
 fn run_beam_tool(
