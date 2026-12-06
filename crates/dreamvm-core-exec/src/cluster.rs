@@ -4237,6 +4237,20 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
             }
             let trace = spawn_trace(env, kctx.dir, false);
             note_inherited_tracers(kctx.dir, child_pid, &trace);
+            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+                && let Some(hop) = crate::provenance::prepare_causal_hop(
+                    env.cold_suspended,
+                    env.self_pid,
+                    child_pid,
+                    kctx.dir,
+                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                    "spawn_request",
+                )
+            {
+                let _ = kctx
+                    .dir
+                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+            }
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -4260,20 +4274,6 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 trace,
                 seq_token: None,
             });
-            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-                && let Some(hop) = crate::provenance::prepare_causal_hop(
-                    env.cold_suspended,
-                    env.self_pid,
-                    child_pid,
-                    kctx.dir,
-                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
-                    "spawn_request",
-                )
-            {
-                let _ = kctx
-                    .dir
-                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
-            }
             Some(Ok(child_pid))
         }
         ("is_system_process", 1) => {
@@ -4997,6 +4997,20 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 }
             }
             note_inherited_tracers(kctx.dir, child_pid, &trace);
+            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+                && let Some(hop) = crate::provenance::prepare_causal_hop(
+                    env.cold_suspended,
+                    env.self_pid,
+                    child_pid,
+                    kctx.dir,
+                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
+                    "spawn_request",
+                )
+            {
+                let _ = kctx
+                    .dir
+                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+            }
             kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
                 pid: child_pid,
                 slot_idx,
@@ -5017,20 +5031,6 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 trace,
                 seq_token: None,
             });
-            if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-                && let Some(hop) = crate::provenance::prepare_causal_hop(
-                    env.cold_suspended,
-                    env.self_pid,
-                    child_pid,
-                    kctx.dir,
-                    env.timer_wheel.current_ms.saturating_mul(1_000_000),
-                    "spawn_request",
-                )
-            {
-                let _ = kctx
-                    .dir
-                    .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
-            }
             env.saved_words.push(reply_tag);
             let ref_w = alloc_local_ref_gc(env, req_ref_id);
             let tag_restored = env.saved_words.pop().unwrap_or(reply_tag);
@@ -6320,6 +6320,20 @@ fn spawn_fun_with_opts(
     fun_reloc = env.saved_words.pop().unwrap_or(fun_reloc);
     let ret_word = env.saved_words.pop().unwrap_or(ret_word);
     note_inherited_tracers(kctx.dir, child_pid, &trace);
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+        && let Some(hop) = crate::provenance::prepare_causal_hop(
+            env.cold_suspended,
+            env.self_pid,
+            child_pid,
+            kctx.dir,
+            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+            "spawn_fun",
+        )
+    {
+        let _ = kctx
+            .dir
+            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+    }
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -6335,20 +6349,6 @@ fn spawn_fun_with_opts(
         trace,
         seq_token: None,
     });
-    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-        && let Some(hop) = crate::provenance::prepare_causal_hop(
-            env.cold_suspended,
-            env.self_pid,
-            child_pid,
-            kctx.dir,
-            env.timer_wheel.current_ms.saturating_mul(1_000_000),
-            "spawn_fun",
-        )
-    {
-        let _ = kctx
-            .dir
-            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
-    }
     if let Some(atoms) = env.atoms
         && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
             || env
@@ -6557,6 +6557,20 @@ fn spawn_mfa_with_opts(
         slot.set_initial_call(m_atom, f_atom, arity);
     }
     note_inherited_tracers(kctx.dir, child_pid, &trace);
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+        && let Some(hop) = crate::provenance::prepare_causal_hop(
+            env.cold_suspended,
+            env.self_pid,
+            child_pid,
+            kctx.dir,
+            env.timer_wheel.current_ms.saturating_mul(1_000_000),
+            "spawn_mfa",
+        )
+    {
+        let _ = kctx
+            .dir
+            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
+    }
     kctx.dir.shards[target_sched as usize].enqueue_spawn(PendingSpawn {
         pid: child_pid,
         slot_idx,
@@ -6577,20 +6591,6 @@ fn spawn_mfa_with_opts(
         trace,
         seq_token: None,
     });
-    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
-        && let Some(hop) = crate::provenance::prepare_causal_hop(
-            env.cold_suspended,
-            env.self_pid,
-            child_pid,
-            kctx.dir,
-            env.timer_wheel.current_ms.saturating_mul(1_000_000),
-            "spawn_mfa",
-        )
-    {
-        let _ = kctx
-            .dir
-            .send_signal(child_pid, SignalEnvelope::InitCausalToken { token: hop });
-    }
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         || env
             .cold_suspended
@@ -9058,9 +9058,11 @@ impl SchedulerShard {
     }
 
     /// Moves parked `WaitingRecv` / `WaitingTimer` processes on this shard to the
-    /// pool's latest published literal snapshot when neither the latest snapshot nor
-    /// the actor's held snapshot requires a release-hazard check, so long-lived idle
-    /// processes do not retain superseded pool copies across lazy module loads.
+    /// pool's latest published literal snapshot when no active literal release is in
+    /// progress, so long-lived idle processes do not retain superseded pool copies
+    /// across lazy module loads or completed purges. Parked BEAM heaps follow the
+    /// same completed-copy invariant as normal dispatch; non-BEAM heaps still require
+    /// `!lit.needs_release_check()`.
     pub fn sweep_idle_literal_snapshots(&mut self) {
         if self.in_progress_slot.is_some() {
             return;
@@ -9094,7 +9096,9 @@ impl SchedulerShard {
                 continue;
             }
             let lit = &actor.exec.heap.lit;
-            if lit.is_of(pool) && !lit.needs_release_check() {
+            if lit.is_of(pool)
+                && (matches!(actor.exec.home, ExecutionHome::Beam(_)) || !lit.needs_release_check())
+            {
                 actor.exec.heap.adopt_literals(&latest);
             }
         }
@@ -19841,6 +19845,64 @@ mod idle_literal_refresh_tests {
                 .lit
                 .ptr_eq(&pre_active),
             "idle sweep must leave heap.lit untouched while an active literal release hazard is pending"
+        );
+
+        // Once the active area is reclaimed (all copies complete), the hazard floor
+        // advances past `pre_active` (`pre_active.needs_release_check()` stays true),
+        // while the freshly published post-reclaim snapshot has no active release.
+        // The idle sweep must advance the parked BEAM actor past `pre_active` and
+        // continue advancing it on subsequent publications.
+        assert!(!sim.code_server.literal_pool().switch_area());
+        assert!(pre_active.needs_release_check());
+        let post_reclaim = sim.code_server.global_literals();
+        assert!(!post_reclaim.needs_release_check());
+        for shard in &mut sim.shards {
+            shard.drain_spawns_and_signals();
+        }
+        assert!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .unwrap()
+                .exec
+                .heap
+                .lit
+                .ptr_eq(&post_reclaim),
+            "idle sweep must advance parked BEAM actor after reclaim completes"
+        );
+        assert_eq!(
+            pre_active.strong_count(),
+            1,
+            "pre-reclaim snapshot must not remain pinned by the parked BEAM actor"
+        );
+
+        sim.mutate_code_server(|cs| {
+            let m = literal_module(
+                &atoms,
+                "post_reclaim_mod",
+                "run",
+                &[Insn::load_literal(0, 0), Insn::ret(0)],
+                1001,
+            );
+            cs.register_module(m);
+        });
+        let worker = sim.spawn_beam_mfa("post_reclaim_mod", "run", &[]);
+        let _ = sim.run_until_quiescent(64, 64);
+        assert!(sim.completed_record(worker).is_some());
+        let after_reclaim_load = sim.code_server.global_literals();
+        assert!(
+            sim.shards[waiter_sched as usize].slots[waiter_slot as usize]
+                .as_ref()
+                .unwrap()
+                .exec
+                .heap
+                .lit
+                .ptr_eq(&after_reclaim_load),
+            "idle sweep must continue advancing parked BEAM actor on subsequent publications"
+        );
+        assert_eq!(
+            post_reclaim.strong_count(),
+            1,
+            "post-reclaim snapshot must be released after subsequent publication"
         );
     }
 }

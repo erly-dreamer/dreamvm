@@ -511,3 +511,92 @@ fn causal_token_ingress_multinode_propagation_and_state_lineage_cbor_roundtrip()
         ));
     }
 }
+
+#[test]
+fn round_robin_spawn_delivers_causal_token_before_child_first_turn_on_peer_schedulers() {
+    let dir = std::env::temp_dir().join(format!("dreamvm_wave_f_rr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let erl = dir.join("rr_causal_spawn.erl");
+    std::fs::write(
+        &erl,
+        "-module(rr_causal_spawn).\n\
+         -export([run/0, boom/0]).\n\
+         run() ->\n\
+             {ok, _} = dreamvm:context(<<\"rr-req\">>),\n\
+             Refs1 = [begin\n\
+                 {_Pid, Ref} = spawn_monitor(?MODULE, boom, []),\n\
+                 Ref\n\
+             end || _ <- lists:seq(1, 16)],\n\
+             Refs2 = [begin\n\
+                 {_Pid, Ref} = spawn_monitor(fun() -> erlang:error(immediate_fun_boom) end),\n\
+                 Ref\n\
+             end || _ <- lists:seq(1, 16)],\n\
+             [receive {'DOWN', Ref, process, _, _} -> ok end || Ref <- Refs1 ++ Refs2],\n\
+             ok.\n\
+         boom() ->\n\
+             erlang:error(immediate_boom).\n",
+    )
+    .unwrap();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let erlc = otp.executable("erlc").expect("erlc");
+    let mut cmd = Command::new(erlc);
+    cmd.arg("-o").arg(&dir).arg(&erl);
+    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, std::time::Duration::from_secs(30));
+    assert!(
+        out.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let beam = std::fs::read(dir.join("rr_causal_spawn.beam")).unwrap();
+    let lists_beam = otp
+        .root()
+        .join("lib")
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .find_map(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("stdlib-")
+                .then(|| entry.path().join("ebin").join("lists.beam"))
+        })
+        .expect("stdlib lists.beam");
+
+    let atoms = std::sync::Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+    let mut cs = dreamvm_core_code::CodeServer::new();
+    cs.register_module(load_beam_module(&std::fs::read(lists_beam).unwrap(), &atoms).unwrap());
+    cs.register_module(load_beam_module(&beam, &atoms).unwrap());
+
+    let pool = dreamvm_core_exec::MultiSchedulerPool::new(
+        4,
+        std::sync::Arc::new(cs),
+        std::sync::Arc::clone(&atoms),
+        64,
+    );
+    let root = pool.spawn_beam_mfa("rr_causal_spawn", "run", &[]);
+    assert!(
+        pool.wait_for_target_or_halt(root, std::time::Duration::from_secs(10)),
+        "MultiSchedulerPool timed out"
+    );
+    let rec = pool.completed_record(root).expect("root completed");
+    assert!(
+        rec.uncaught_exception.is_none(),
+        "root failed: {:?}",
+        rec.exit_reason
+    );
+    let incidents = pool.dir.incidents.recent();
+    assert_eq!(
+        incidents.len(),
+        32,
+        "all 32 immediate-crash children recorded"
+    );
+    for (idx, inc) in incidents.iter().enumerate() {
+        assert!(
+            inc.causal_token.is_some(),
+            "child incident #{idx} lost its inherited causal token across round-robin spawn"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

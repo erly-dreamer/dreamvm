@@ -14,6 +14,7 @@ use dreamvm_core_actor::{
 };
 use dreamvm_core_code::{CodeModule, CodeServer, NUM_F_REGS};
 use dreamvm_core_heap::OriginAlloc;
+use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{ATOM_NORMAL, ATOM_TIMEOUT, AtomTable, RawWord};
 
 use crate::interp::{InterpTurnEnv, run_turn};
@@ -138,6 +139,18 @@ pub fn poll_actor_turn_with_code(
     actor.hot.reds = reduction_budget;
     let outcome = match &mut actor.exec.home {
         ExecutionHome::Beam(beam) => {
+            if let Some(cs) = code_server {
+                let heap = &mut actor.exec.heap;
+                // Adopt/refresh from the owning CodeServer's literal pool while preserving
+                // standalone lowered modules that keep module-local literals outside any pool.
+                if heap.lit.is_of(cs.literal_pool()) || heap.lit.len() <= 1 {
+                    if heap.lit.version() < cs.literal_version() {
+                        heap.adopt_literals(&cs.global_literals());
+                    } else {
+                        heap.refresh_literals(cs.literal_pool());
+                    }
+                }
+            }
             let x_window = xregs.load(&actor.hot.x, &actor.exec.x_ext);
 
             let active_mod: &CodeModule = code_server
@@ -312,7 +325,13 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
         old_cap: usize,
     ) -> RawWord {
         let pid = self.actors.alloc_pid();
-        let mut actor = Actor::new_beam(pid, module, young_cap, old_cap);
+        let literals = if module.literal_pool.len() <= 1 {
+            self.code_server.global_literals()
+        } else {
+            module.literal_pool.clone()
+        };
+        let heap = RegionOwner::with_literals(young_cap, old_cap, literals);
+        let mut actor = Actor::new_beam_with_heap(pid, module, heap);
         // A tight young capacity is this process's `min_heap_size`, as `spawn_opt` sets it.
         actor
             .exec

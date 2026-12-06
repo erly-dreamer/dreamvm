@@ -1035,3 +1035,141 @@ fn breakpoint_enumeration_of_a_large_module_survives_collection() {
     sim.run_until_quiescent(1_000, 100);
     assert_true(&sim, pid);
 }
+
+#[test]
+fn cooperative_runtime_seeds_and_refreshes_code_server_literals_while_keeping_standalone_literals()
+{
+    let dir = scratch().join("coop_literals");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mod_a_erl = dir.join("coop_lit_a.erl");
+    let mod_b_erl = dir.join("coop_lit_b.erl");
+    let mod_c_erl = dir.join("coop_lit_c.erl");
+    let mod_standalone_erl = dir.join("coop_lit_standalone.erl");
+
+    std::fs::write(
+        &mod_a_erl,
+        "-module(coop_lit_a).\n\
+         -export([boxed/0]).\n\
+         boxed() -> {ok, 42, [1, 2, 3]}.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &mod_b_erl,
+        "-module(coop_lit_b).\n\
+         -export([call_a/0, call_c/0]).\n\
+         call_a() ->\n\
+             T = coop_lit_a:boxed(),\n\
+             element(2, T).\n\
+         call_c() ->\n\
+             T = coop_lit_c:boxed(),\n\
+             element(2, T).\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &mod_c_erl,
+        "-module(coop_lit_c).\n\
+         -export([boxed/0]).\n\
+         boxed() -> {late, 99, [4, 5, 6]}.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &mod_standalone_erl,
+        "-module(coop_lit_standalone).\n\
+         -export([read_local/0]).\n\
+         read_local() ->\n\
+             T = {local, 77, [7, 8, 9]},\n\
+             element(2, T).\n",
+    )
+    .unwrap();
+
+    let output = output_bounded(
+        Command::new("mise")
+            .current_dir(CRATE_DIR)
+            .args(["exec", "--", "erlc", "+deterministic", "-o"])
+            .arg(&dir)
+            .arg(&mod_a_erl)
+            .arg(&mod_b_erl)
+            .arg(&mod_c_erl)
+            .arg(&mod_standalone_erl)
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(10),
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let a_bytes = std::fs::read(dir.join("coop_lit_a.beam")).unwrap();
+    let b_bytes = std::fs::read(dir.join("coop_lit_b.beam")).unwrap();
+    let c_bytes = std::fs::read(dir.join("coop_lit_c.beam")).unwrap();
+    let standalone_bytes = std::fs::read(dir.join("coop_lit_standalone.beam")).unwrap();
+
+    let mut runtime = SchedulerRuntime::new(SimDriver::new(0, false));
+    let _mod_a = runtime
+        .code_server
+        .register_module(load_beam_module(&a_bytes, &runtime.atoms).unwrap());
+    // Publish A's literal block before registering/spawning B.
+    let _ = runtime.code_server.global_literals();
+    let mod_b = runtime
+        .code_server
+        .register_module(load_beam_module(&b_bytes, &runtime.atoms).unwrap());
+
+    // 1. Registered B spawned in `SchedulerRuntime` calls A and reads A's boxed tuple literal.
+    let b_atom = runtime.atoms.intern("coop_lit_b");
+    let call_a_atom = runtime.atoms.intern("call_a");
+    let (b_mod_id, call_a_pc) = runtime
+        .code_server
+        .resolve_export(b_atom, call_a_atom, 0)
+        .unwrap();
+    let pid_a = runtime.spawn_beam(Arc::clone(&mod_b), RawWord::NIL, 64, 64);
+    {
+        let actor = runtime.actors.get_mut(pid_a).unwrap();
+        actor.hot.pc = call_a_pc;
+        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+            unreachable!()
+        };
+        beam.active_mod_id = b_mod_id;
+    }
+    runtime.run_until_quiescent(1_000, 16);
+    let actor_a = runtime.actors.get(pid_a).unwrap();
+    assert_eq!(actor_a.hot.status, ActorStatus::Completed);
+    assert_eq!(actor_a.hot.x[0], RawWord::small(42));
+
+    // 2. Spawn another registered B actor BEFORE registering C, then register C and run:
+    //    `poll_actor_turn_with_code` must refresh the actor's heap from `code_server`.
+    let call_c_atom = runtime.atoms.intern("call_c");
+    let (b_mod_id, call_c_pc) = runtime
+        .code_server
+        .resolve_export(b_atom, call_c_atom, 0)
+        .unwrap();
+    let pid_c = runtime.spawn_beam(Arc::clone(&mod_b), RawWord::NIL, 64, 64);
+    {
+        let actor = runtime.actors.get_mut(pid_c).unwrap();
+        actor.hot.pc = call_c_pc;
+        let ExecutionHome::Beam(beam) = &mut actor.exec.home else {
+            unreachable!()
+        };
+        beam.active_mod_id = b_mod_id;
+    }
+    let _mod_c = runtime
+        .code_server
+        .register_module(load_beam_module(&c_bytes, &runtime.atoms).unwrap());
+    runtime.run_until_quiescent(1_000, 16);
+    let actor_c = runtime.actors.get(pid_c).unwrap();
+    assert_eq!(actor_c.hot.status, ActorStatus::Completed);
+    assert_eq!(actor_c.hot.x[0], RawWord::small(99));
+
+    // 3. A standalone lowered module NOT registered in `CodeServer` keeps its module-local
+    //    boxed tuple literal even when `runtime.code_server` has published modules.
+    let standalone = Arc::new(load_beam_module(&standalone_bytes, &runtime.atoms).unwrap());
+    assert!(
+        standalone.literal_pool.len() > 1,
+        "unregistered module should retain module-local literals"
+    );
+    let read_local_atom = runtime.atoms.intern("read_local");
+    let read_local_pc = *standalone.exports.get(&(read_local_atom, 0)).unwrap();
+    let pid_local = runtime.spawn_beam(standalone, RawWord::NIL, 64, 64);
+    runtime.actors.get_mut(pid_local).unwrap().hot.pc = read_local_pc;
+    runtime.run_until_quiescent(1_000, 16);
+    let actor_local = runtime.actors.get(pid_local).unwrap();
+    assert_eq!(actor_local.hot.status, ActorStatus::Completed);
+    assert_eq!(actor_local.hot.x[0], RawWord::small(77));
+}
