@@ -18,11 +18,12 @@ use cargo_metadata::{DependencyKind, MetadataCommand};
 ///                crates (snapping to `L4..L10` once `S3-B`/`S3-C` complete).
 pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
     let entries: &[(&str, u32)] = &[
-        // Layers 0..3: 14 publishable erly foundation, format, syntax, type, forensics, wire, and inspection crates.
+        // Layers 0..3: 15 publishable erly foundation, format, syntax, type, forensics, wire, and inspection crates.
         // Strictly below DREAM runtime crates (layers 10..16) so erly-* never depends upward on dreamvm-*.
         ("erly-symbols", 0),
         ("erly-etf", 1),
         ("erly-beam", 1),
+        ("erly-pcre2", 1),
         ("erly-release", 2),
         ("erly-syntax", 2),
         ("erly-source", 2),

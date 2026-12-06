@@ -2106,6 +2106,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-pcre2"
+version = "0.1.0-dev"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "erly-release"
 version = "0.1.0-dev"
 dependencies = [

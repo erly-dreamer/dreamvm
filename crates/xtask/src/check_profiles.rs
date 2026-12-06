@@ -7,8 +7,8 @@ use std::process::Command;
 use cargo_metadata::{DependencyKind, MetadataCommand};
 
 /// Target unified monorepo crate totals when `dreamvm` exposes all four profiles at L10.
-pub(crate) const TARGET_WORKSPACE_CRATES: usize = 49;
-pub(crate) const TARGET_PUBLISHABLE_CRATES: usize = 43;
+pub(crate) const TARGET_WORKSPACE_CRATES: usize = 50;
+pub(crate) const TARGET_PUBLISHABLE_CRATES: usize = 44;
 pub(crate) const TARGET_INTERNAL_CRATES: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

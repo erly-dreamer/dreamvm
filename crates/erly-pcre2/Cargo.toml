@@ -1,0 +1,18 @@
+[package]
+name = "erly-pcre2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+description = "Pure-Rust, resumable PCRE2 10.47 regular expression engine for the erly toolbox."
+
+# Layer 1: standalone format/engine crate with zero workspace dependencies
+# (see crates/xtask/src/check_layers.rs). Pure safe Rust (`#![forbid(unsafe_code)]`).
+
+[dependencies]
+memchr = { workspace = true }
+
+[lints]
+workspace = true
