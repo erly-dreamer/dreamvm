@@ -106,15 +106,13 @@ embedded-elixir = ["embedded-otp", "dreamvm-embedded-bundles/embedded-elixir"]
 alloc-mimalloc = ["dep:mimalloc"]
 alloc-jemalloc = ["dep:tikv-jemallocator", "dreamvm-alloc/jemalloc"]
 c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl"]
-c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2"]
-c-backends = ["c-openssl", "c-pcre2"]
 test-observability = ["dreamvm-host-runtime/test-observability"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
 dreamvm-alloc = { path = "../dreamvm-alloc", version = "0.1.0-dev" }
 dreamvm-bif-io = { path = "../dreamvm-bif-io", version = "0.1.0-dev", default-features = false, optional = true }
-dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, features = ["regex"], optional = true }
+dreamvm-bif-stdlib = { path = "../dreamvm-bif-stdlib", version = "0.1.0-dev", default-features = false, optional = true }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", version = "0.1.0-dev", default-features = false, features = ["native-processes"] }
 dreamvm-core-bif = { path = "../dreamvm-core-bif", version = "0.1.0-dev", optional = true }
 dreamvm-core-code = { path = "../dreamvm-core-code", version = "0.1.0-dev", optional = true }

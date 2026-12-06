@@ -133,8 +133,6 @@ full = [
 # C-backed optional backends and test observability
 test-observability = ["dreamvm-host-runtime/test-observability", "dreamvm-runner?/test-observability"]
 c-openssl = ["crypto", "dreamvm-host-runtime/c-openssl", "dreamvm-runner?/c-openssl"]
-c-pcre2 = ["beam-core", "dreamvm-host-runtime/c-pcre2", "dreamvm-runner?/c-pcre2"]
-c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro", version = "0.1.0-dev", optional = true }

@@ -8,13 +8,7 @@ license.workspace = true
 description = "Erlang, stdlib, lists, maps, binary, unicode, math, re, zlib, asn1, and JSON BIF implementations for DREAM"
 
 [features]
-default = ["regex", "asn1", "json"]
-regex = ["dep:fancy-regex"]
-# Use PCRE2 for pattern features that the default pure-Rust backend cannot
-# represent faithfully, including recursion, subroutine calls, duplicate names,
-# and several newline modes. The safe `pcre2` wrapper contains the FFI; see ADR
-# 0021 and `src/re_pcre2.rs`.
-c-pcre2 = ["regex", "dep:pcre2"]
+default = ["asn1", "json"]
 asn1 = []
 json = ["dep:num-bigint"]
 
@@ -30,8 +24,8 @@ dreamvm-core-word = { workspace = true }
 dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev" }
 erly-beam = { workspace = true }
 erly-etf = { workspace = true, features = ["packet"] }
+erly-pcre2 = { workspace = true }
 erly-symbols = { workspace = true }
-fancy-regex = { workspace = true, optional = true }
 html5ever = { workspace = true }
 inventory = { workspace = true }
 # Zone transitions and DST flags behind local/universal time conversion.
@@ -40,7 +34,6 @@ libc = "0.2"
 libm = { workspace = true }
 memchr = { workspace = true }
 num-bigint = { workspace = true, optional = true }
-pcre2 = { version = "0.2", optional = true }
 rustix = { workspace = true }
 terminfo = "0.9"
 unicode-width = "0.2"

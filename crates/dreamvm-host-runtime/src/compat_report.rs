@@ -93,8 +93,8 @@ pub struct RuntimeCapabilities {
     pub native_processes: bool,
     /// Optional OpenSSL 3.x C backend (`c-openssl` Cargo feature).
     pub c_openssl: bool,
-    /// Optional bundled PCRE2 C backend (`c-pcre2` Cargo feature).
-    pub c_pcre2: bool,
+    /// Pure-Rust PCRE2 10.47 regular expression engine (`erly-pcre2`).
+    pub pcre2: bool,
     /// Selected runtime archive profile (`"minimal"`, `"otp"`, `"elixir"`, or `"host"`).
     pub runtime_profile: String,
 }
@@ -151,10 +151,10 @@ impl CompatReport {
                 false
             }
         };
-        let c_pcre2 = {
+        let pcre2 = {
             #[cfg(feature = "beam-core")]
             {
-                dreamvm_bif_stdlib::C_PCRE2_ENABLED
+                dreamvm_bif_stdlib::PCRE2_ENABLED
             }
             #[cfg(not(feature = "beam-core"))]
             {
@@ -168,7 +168,7 @@ impl CompatReport {
             rustler: cfg!(feature = "rustler-compat"),
             native_processes: cfg!(feature = "actors"),
             c_openssl,
-            c_pcre2,
+            pcre2,
             runtime_profile,
         })
     }
@@ -442,8 +442,8 @@ fn build_compat_report<'call>(
             bool_w(report.capabilities.c_openssl)?,
         ),
         (
-            env.intern_atom("c_pcre2")?,
-            bool_w(report.capabilities.c_pcre2)?,
+            env.intern_atom("pcre2")?,
+            bool_w(report.capabilities.pcre2)?,
         ),
         (
             env.intern_atom("distribution")?,
@@ -618,10 +618,7 @@ mod tests {
                 report.capabilities.c_openssl,
                 dreamvm_bif_crypto::C_OPENSSL_ENABLED
             );
-            assert_eq!(
-                report.capabilities.c_pcre2,
-                dreamvm_bif_stdlib::C_PCRE2_ENABLED
-            );
+            assert_eq!(report.capabilities.pcre2, dreamvm_bif_stdlib::PCRE2_ENABLED);
         }
         assert!(!report.boundaries.c_nif_dlopen);
         assert!(!report.boundaries.erl_ddll_dlopen);

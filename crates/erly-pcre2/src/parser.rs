@@ -13,8 +13,8 @@ use crate::ast::{
 use crate::options::{Bsr, CompileError, CompileOptions, Newline};
 use crate::ucd;
 
-/// Maximum permitted parenthesis nesting depth.
-pub(crate) const PARENS_NEST_LIMIT: usize = 10_000;
+/// Maximum permitted parenthesis nesting depth (matches OTP's compile nesting ceiling).
+pub(crate) const PARENS_NEST_LIMIT: usize = 1000;
 /// Maximum permitted lookbehind length in characters (PCRE2 10.47 `MAX_VARLOOKBEHIND`).
 pub(crate) const MAX_VARLOOKBEHIND: u32 = 255;
 /// Maximum length of a subpattern name.
@@ -104,6 +104,7 @@ struct ParseFrame {
 struct PendingDecimalEscape {
     node_id: HirId,
     decimal_val: u32,
+    groups_so_far: u32,
     octal_val: Option<u8>,
     offset: usize,
     caseless: bool,
@@ -264,6 +265,7 @@ pub(crate) fn parse_pattern(
         pattern,
         pos,
         utf,
+        newline,
         options,
         flags: ActiveFlags::from_options(options),
         arena: HirArena::new(),
@@ -283,7 +285,6 @@ pub(crate) fn parse_pattern(
 
     let root = parser.parse_all()?;
     parser.resolve_references()?;
-    let max_lookbehind = validate_lookbehinds(&mut parser.arena, root)?;
 
     // Build sorted `(name, group_number)` table and `named_groups` table.
     let mut names: Vec<(String, u32)> = Vec::new();
@@ -398,6 +399,8 @@ pub(crate) fn parse_pattern(
         }
     }
 
+    let max_lookbehind = validate_lookbehinds(&mut parser.arena, root)?;
+
     Ok(ParsedPattern {
         arena: parser.arena,
         root,
@@ -432,6 +435,7 @@ struct Parser<'a> {
     pattern: &'a [u8],
     pos: usize,
     utf: bool,
+    newline: Newline,
     options: CompileOptions,
     flags: ActiveFlags,
     arena: HirArena,
@@ -504,23 +508,61 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Return the byte length of an extended-mode (`(?x)`) whitespace character at `self.pos`.
+    fn extended_ws_len(&self) -> Option<usize> {
+        let b = *self.pattern.get(self.pos)?;
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+            return Some(1);
+        }
+        if !self.utf {
+            return (b == 0x85).then_some(1);
+        }
+        // In UTF mode, PCRE2 extended whitespace also includes U+0085 (NEL),
+        // U+200E (LRM), U+200F (RLM), U+2028 (LS), and U+2029 (PS).
+        if b == 0xC2 && self.peek_at(1) == Some(0x85) {
+            return Some(2);
+        }
+        if b == 0xE2
+            && self.peek_at(1) == Some(0x80)
+            && matches!(self.peek_at(2), Some(0x8E | 0x8F | 0xA8 | 0xA9))
+        {
+            return Some(3);
+        }
+        None
+    }
+
+    /// Skip extended-mode whitespace and `#` comments when `(?x)` is active.
+    fn skip_extended_trivia(&mut self) {
+        if !self.flags.extended {
+            return;
+        }
+        while self.pos < self.pattern.len() {
+            if let Some(ws_len) = self.extended_ws_len() {
+                self.pos += ws_len;
+                continue;
+            }
+            if self.pattern[self.pos] == b'#' {
+                self.pos += 1;
+                while self.pos < self.pattern.len() {
+                    if let Some(nl_len) = self.newline.match_at(self.pattern, self.pos, self.utf) {
+                        self.pos += nl_len;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
     fn parse_all(&mut self) -> Result<HirId, CompileError> {
         while self.pos < self.pattern.len() {
-            let b = self.pattern[self.pos];
-
-            // Extended mode whitespace & `#` line comments.
-            if self.flags.extended {
-                if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
-                    self.pos += 1;
-                    continue;
-                }
-                if b == b'#' {
-                    while self.pos < self.pattern.len() && self.pattern[self.pos] != b'\n' {
-                        self.pos += 1;
-                    }
-                    continue;
-                }
+            self.skip_extended_trivia();
+            if self.pos >= self.pattern.len() {
+                break;
             }
+            let b = self.pattern[self.pos];
 
             match b {
                 b'(' => self.parse_open_paren()?,
@@ -572,10 +614,9 @@ impl<'a> Parser<'a> {
         }
 
         if self.frames.len() > 1 {
-            let unclosed = self.frames.last().expect("frame present");
             return Err(CompileError::new(
                 ERR_MISSING_CLOSING_PAREN,
-                unclosed.open_offset,
+                self.pattern.len(),
                 "missing closing parenthesis",
             ));
         }
@@ -611,7 +652,7 @@ impl<'a> Parser<'a> {
             return Err(CompileError::new(
                 ERR_PARENS_NEST_LIMIT,
                 open_offset,
-                "parentheses are too deeply nested",
+                "parentheses are too deeply nested (stack check)",
             ));
         }
         self.frames.push(ParseFrame {
@@ -656,6 +697,10 @@ impl<'a> Parser<'a> {
         };
 
         match next {
+            b')' => {
+                // Empty option-setting group `(?)` is a valid PCRE2 no-op.
+                self.pos += 1;
+            }
             b':' => {
                 self.pos += 1;
                 self.push_frame(FrameKind::Group(GroupKind::NonCapture), open_offset, None)?;
@@ -1337,6 +1382,16 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 continue;
             }
+            if b == b'\\' {
+                if self.peek_at(1) == Some(b'E') {
+                    self.pos += 2;
+                    continue;
+                }
+                if self.pattern[self.pos..].starts_with(b"\\Q\\E") {
+                    self.pos += 4;
+                    continue;
+                }
+            }
             if b == b'#' && self.flags.extended {
                 while self.pos < self.pattern.len() && self.pattern[self.pos] != b'\n' {
                     self.pos += 1;
@@ -1405,8 +1460,30 @@ impl<'a> Parser<'a> {
                         }
                     }
                     b'[' => {
-                        let cls = self.parse_char_class()?;
-                        out.push(ExtClassAstOp::Atom(cls));
+                        if let Some((posix_kind, posix_neg, next_pos)) =
+                            try_parse_posix_class(self.pattern, self.pos)?
+                        {
+                            self.pos = next_pos;
+                            out.push(ExtClassAstOp::Atom(CharClass {
+                                negated: false,
+                                caseless: self.flags.caseless,
+                                ucp: self.flags.ucp,
+                                utf: self.utf,
+                                restrict: self.flags.caseless_restrict,
+                                turkish: self.flags.turkish_casing,
+                                items: vec![ClassItem::Posix {
+                                    kind: posix_kind,
+                                    negated: posix_neg,
+                                }],
+                            }));
+                        } else {
+                            let saved_ext_more = self.flags.extended_more;
+                            self.flags.extended_more = true;
+                            let cls_res = self.parse_char_class();
+                            self.flags.extended_more = saved_ext_more;
+                            let cls = cls_res?;
+                            out.push(ExtClassAstOp::Atom(cls));
+                        }
                         expect_operand = false;
                     }
                     b'\\' => {
@@ -1557,7 +1634,7 @@ impl<'a> Parser<'a> {
                         return Err(CompileError::new(
                             ERR_PARENS_NEST_LIMIT,
                             open_offset,
-                            "parentheses are too deeply nested",
+                            "parentheses are too deeply nested (stack check)",
                         ));
                     }
                     self.frames.push(ParseFrame {
@@ -1611,20 +1688,15 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
                 b'x' => {
-                    self.pos += 1;
+                    let mut x_count = 0usize;
+                    while self.peek() == Some(b'x') {
+                        self.pos += 1;
+                        x_count += 1;
+                    }
                     if setting {
-                        if self.peek() == Some(b'x') {
-                            self.pos += 1;
-                            new_flags.extended = true;
-                            new_flags.extended_more = true;
-                        } else {
-                            new_flags.extended = true;
-                            new_flags.extended_more = false;
-                        }
+                        new_flags.extended = true;
+                        new_flags.extended_more = x_count >= 2;
                     } else {
-                        if self.peek() == Some(b'x') {
-                            self.pos += 1;
-                        }
                         new_flags.extended = false;
                         new_flags.extended_more = false;
                     }
@@ -1708,6 +1780,69 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                _ => {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        assert_offset,
+                        "invalid assertion in conditional",
+                    ));
+                }
+            };
+            self.push_frame(FrameKind::Conditional { cond: None }, open_offset, None)?;
+            self.push_frame(
+                FrameKind::CondAssertion { kind: assert_kind },
+                assert_offset,
+                None,
+            )?;
+            return Ok(());
+        }
+
+        // Verb-form assertion conditions: `(?(*pla:...)...)`, `(?(*plb:...)...)`, etc.
+        if self.peek() == Some(b'*') {
+            let assert_offset = self.pos - 1;
+            self.pos += 1;
+            let name_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let name = std::str::from_utf8(&self.pattern[name_start..self.pos]).unwrap_or("");
+            if self.peek() != Some(b':') {
+                return Err(CompileError::new(
+                    ERR_SYNTAX,
+                    assert_offset,
+                    "invalid assertion in conditional",
+                ));
+            }
+            self.pos += 1; // consume ':'
+            let assert_kind = match name {
+                "pla" | "positive_lookahead" => GroupKind::Lookahead {
+                    positive: true,
+                    atomic: true,
+                },
+                "nla" | "negative_lookahead" => GroupKind::Lookahead {
+                    positive: false,
+                    atomic: true,
+                },
+                "plb" | "positive_lookbehind" => GroupKind::Lookbehind {
+                    positive: true,
+                    atomic: true,
+                },
+                "nlb" | "negative_lookbehind" => GroupKind::Lookbehind {
+                    positive: false,
+                    atomic: true,
+                },
+                "napla" | "non_atomic_positive_lookahead" => GroupKind::Lookahead {
+                    positive: true,
+                    atomic: false,
+                },
+                "naplb" | "non_atomic_positive_lookbehind" => GroupKind::Lookbehind {
+                    positive: true,
+                    atomic: false,
+                },
                 _ => {
                     return Err(CompileError::new(
                         ERR_SYNTAX,
@@ -1873,7 +2008,7 @@ impl<'a> Parser<'a> {
         if self.frames.len() <= 1 {
             return Err(CompileError::new(
                 ERR_UNMATCHED_CLOSING_PAREN,
-                close_offset,
+                close_offset + 1,
                 "unmatched closing parenthesis",
             ));
         }
@@ -1979,6 +2114,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_quantifier_mode(&mut self) -> RepeatMode {
+        self.skip_extended_trivia();
         match self.peek() {
             Some(b'?') => {
                 self.pos += 1;
@@ -2141,7 +2277,8 @@ impl<'a> Parser<'a> {
             }
             b'N' => {
                 self.pos += 1;
-                if self.peek() == Some(b'{') {
+                if self.peek() == Some(b'{') && !matches!(self.peek_at(1), Some(b'0'..=b'9' | b','))
+                {
                     return Err(CompileError::new(
                         ERR_UNSUPPORTED_ESCAPE,
                         esc_offset,
@@ -2228,11 +2365,12 @@ impl<'a> Parser<'a> {
                         "unterminated \\g{...}",
                     ));
                 };
-                let inner =
+                let raw_inner =
                     std::str::from_utf8(&self.pattern[start..start + rel]).map_err(|_| {
                         CompileError::new(ERR_SYNTAX, start, "invalid UTF-8 in \\g{...}")
                     })?;
                 self.pos = start + rel + 1;
+                let inner = raw_inner.trim_matches(|c| matches!(c, ' ' | '\t'));
                 if let Some(rest) = inner.strip_prefix('-') {
                     let delta = parse_positive_u32(rest, start)?;
                     if delta == 0 || delta > self.next_group {
@@ -2362,7 +2500,25 @@ impl<'a> Parser<'a> {
             }
         };
         self.pos += 1;
-        let name = self.parse_group_name(term, esc_offset)?;
+        let name = if term == b'}' {
+            let start = self.pos;
+            let Some(rel) = self.pattern[self.pos..].iter().position(|&c| c == b'}') else {
+                return Err(CompileError::new(
+                    ERR_BAD_NAME,
+                    esc_offset,
+                    "unterminated subpattern name",
+                ));
+            };
+            let raw = std::str::from_utf8(&self.pattern[start..start + rel]).map_err(|_| {
+                CompileError::new(ERR_BAD_NAME, start, "invalid UTF-8 in group name")
+            })?;
+            self.pos = start + rel + 1;
+            let trimmed = raw.trim_matches(|c| matches!(c, ' ' | '\t'));
+            validate_name(trimmed, start)?;
+            trimmed.to_owned()
+        } else {
+            self.parse_group_name(term, esc_offset)?
+        };
         let id = self.arena.push(HirNode::BackrefName {
             name,
             offset: esc_offset,
@@ -2448,6 +2604,7 @@ impl<'a> Parser<'a> {
         self.pending_decimals.push(PendingDecimalEscape {
             node_id: placeholder,
             decimal_val: val,
+            groups_so_far: self.max_group,
             octal_val,
             offset: esc_offset,
             caseless: self.flags.caseless,
@@ -2491,8 +2648,8 @@ impl<'a> Parser<'a> {
             if !ch.is_ascii_alphabetic() {
                 return Err(CompileError::new(
                     ERR_UNKNOWN_PROPERTY,
-                    self.pos,
-                    "invalid single-letter property after \\p or \\P",
+                    self.pos + 1,
+                    "malformed \\P or \\p sequence",
                 ));
             }
             self.pos += 1;
@@ -2682,6 +2839,11 @@ impl<'a> Parser<'a> {
     fn parse_char_class(&mut self) -> Result<CharClass, CompileError> {
         let open_offset = self.pos;
         self.pos += 1; // consume '['
+        if self.flags.extended_more {
+            while matches!(self.peek(), Some(b' ' | b'\t')) {
+                self.pos += 1;
+            }
+        }
         let negated = if self.peek() == Some(b'^') {
             self.pos += 1;
             true
@@ -2693,10 +2855,11 @@ impl<'a> Parser<'a> {
         let mut first_item = true;
         let mut in_quote = false;
 
-        // Helper buffer: track the last single literal emitted so `-` can form a range.
-        // `pending_single` holds `Some((cp, item_index_in_items))` when the previous atom
-        // was a single character eligible as a range start.
+        // Helper buffer: track the last single literal emitted so `-` can form a range,
+        // and whether the previous atom was a shorthand/property/POSIX set (which cannot
+        // start a range unless `-` is immediately before `]`).
         let mut pending_single: Option<u32> = None;
+        let mut prev_was_set = false;
 
         while self.pos < self.pattern.len() {
             if in_quote {
@@ -2712,11 +2875,26 @@ impl<'a> Parser<'a> {
                     items.push(ClassItem::Single(prev));
                 }
                 pending_single = Some(cp);
+                prev_was_set = false;
                 first_item = false;
                 continue;
             }
 
             let b = self.pattern[self.pos];
+
+            // `\Q` / `\E` are zero-width quote toggles: they do not flush `pending_single`
+            // or count as a character item (so `[a\E-c]` and `[\Qa\E-\Qz\E]` form ranges).
+            if b == b'\\' {
+                if self.peek_at(1) == Some(b'Q') {
+                    self.pos += 2;
+                    in_quote = true;
+                    continue;
+                }
+                if self.peek_at(1) == Some(b'E') {
+                    self.pos += 2;
+                    continue;
+                }
+            }
 
             if self.flags.extended_more && matches!(b, b' ' | b'\t') {
                 self.pos += 1;
@@ -2756,20 +2934,41 @@ impl<'a> Parser<'a> {
                     kind: posix,
                     negated: posix_neg,
                 });
+                prev_was_set = true;
                 continue;
             }
 
-            // Check for range `prev - next` when `pending_single` is set and next is not `]`.
-            if b == b'-' && pending_single.is_some() {
-                // Peek past `-` (skipping space/tab in extended_more, and empty \Q\E).
+            // Check for range `prev - next` when `pending_single` or `prev_was_set` is active.
+            if b == b'-' && (pending_single.is_some() || prev_was_set) {
+                // Peek past `-` (skipping space/tab in extended_more, and empty \Q\E pairs).
                 let dash_pos = self.pos;
                 let mut look = self.pos + 1;
-                if self.flags.extended_more {
-                    while look < self.pattern.len() && matches!(self.pattern[look], b' ' | b'\t') {
-                        look += 1;
+                loop {
+                    if self.flags.extended_more {
+                        while look < self.pattern.len()
+                            && matches!(self.pattern[look], b' ' | b'\t')
+                        {
+                            look += 1;
+                        }
                     }
+                    if self.pattern[look..].starts_with(b"\\Q\\E") {
+                        look += 4;
+                        continue;
+                    }
+                    if self.pattern[look..].starts_with(b"\\E") {
+                        look += 2;
+                        continue;
+                    }
+                    break;
                 }
                 if look < self.pattern.len() && self.pattern[look] != b']' {
+                    if prev_was_set {
+                        return Err(CompileError::new(
+                            ERR_RANGE_OUT_OF_ORDER,
+                            dash_pos,
+                            "invalid range in character class",
+                        ));
+                    }
                     self.pos = look;
                     // Check if the right-hand side of `-` is a single char or a class/escape.
                     if let Some(rhs_cp) = self.try_parse_class_single_atom(&mut in_quote)? {
@@ -2782,13 +2981,14 @@ impl<'a> Parser<'a> {
                             ));
                         }
                         items.push(ClassItem::Range(start_cp, rhs_cp));
+                        prev_was_set = false;
                         continue;
                     } else {
-                        // RHS was a shorthand/property/POSIX class: treat `-` as literal.
-                        let start_cp = pending_single.take().expect("checked");
-                        items.push(ClassItem::Single(start_cp));
-                        items.push(ClassItem::Single(b'-' as u32));
-                        continue;
+                        return Err(CompileError::new(
+                            ERR_RANGE_OUT_OF_ORDER,
+                            dash_pos,
+                            "invalid range in character class",
+                        ));
                     }
                 }
             }
@@ -2797,6 +2997,7 @@ impl<'a> Parser<'a> {
             if let Some(prev) = pending_single.take() {
                 items.push(ClassItem::Single(prev));
             }
+            prev_was_set = false;
 
             if b == b'\\' {
                 let esc_offset = self.pos;
@@ -2809,13 +3010,6 @@ impl<'a> Parser<'a> {
                     ));
                 };
                 match eb {
-                    b'Q' => {
-                        self.pos += 1;
-                        in_quote = true;
-                    }
-                    b'E' => {
-                        self.pos += 1;
-                    }
                     b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'h' | b'H' | b'v' | b'V' => {
                         self.pos += 1;
                         let (kind, sh_neg) = shorthand_from_byte(eb);
@@ -2823,6 +3017,7 @@ impl<'a> Parser<'a> {
                             kind,
                             negated: sh_neg,
                         });
+                        prev_was_set = true;
                     }
                     b'p' | b'P' => {
                         let p_neg = eb == b'P';
@@ -2832,6 +3027,7 @@ impl<'a> Parser<'a> {
                             prop,
                             negated: p_neg ^ caret_inv,
                         });
+                        prev_was_set = true;
                     }
                     b'F' | b'L' | b'l' | b'U' | b'u' => {
                         return Err(CompileError::new(
@@ -2878,18 +3074,25 @@ impl<'a> Parser<'a> {
         &mut self,
         in_quote: &mut bool,
     ) -> Result<Option<u32>, CompileError> {
-        while self.pattern[self.pos..].starts_with(b"\\Q") {
-            self.pos += 2;
-            *in_quote = true;
+        loop {
             if self.pattern[self.pos..].starts_with(b"\\E") {
                 self.pos += 2;
-                *in_quote = false;
                 continue;
             }
-            let cp = self.next_char().ok_or_else(|| {
-                CompileError::new(ERR_INVALID_UTF, self.pos, "invalid UTF-8 in \\Q")
-            })?;
-            return Ok(Some(cp));
+            if self.pattern[self.pos..].starts_with(b"\\Q") {
+                self.pos += 2;
+                *in_quote = true;
+                if self.pattern[self.pos..].starts_with(b"\\E") {
+                    self.pos += 2;
+                    *in_quote = false;
+                    continue;
+                }
+                let cp = self.next_char().ok_or_else(|| {
+                    CompileError::new(ERR_INVALID_UTF, self.pos, "invalid UTF-8 in \\Q")
+                })?;
+                return Ok(Some(cp));
+            }
+            break;
         }
 
         let b = self.pattern[self.pos];
@@ -2927,8 +3130,15 @@ impl<'a> Parser<'a> {
     fn resolve_references(&mut self) -> Result<(), CompileError> {
         let total = self.max_group;
         for pending in &self.pending_decimals {
-            if pending.decimal_val <= total {
-                // Valid backreference.
+            // In PCRE2, `\1`..`\9` are always backreferences (even forward), while `\10`+
+            // is a backreference only if at least that many capturing groups have already
+            // opened to its left; otherwise it is parsed as an octal escape.
+            let is_backref = if pending.decimal_val < 10 {
+                pending.decimal_val <= total
+            } else {
+                pending.decimal_val <= pending.groups_so_far
+            };
+            if is_backref {
                 continue;
             }
             if let Some(oct) = pending.octal_val {
@@ -2938,6 +3148,8 @@ impl<'a> Parser<'a> {
                     restrict: pending.restrict,
                     turkish: pending.turkish,
                 };
+            } else if pending.decimal_val <= total {
+                continue;
             } else {
                 return Err(CompileError::new(
                     ERR_NONEXISTENT_SUBPATTERN,
@@ -3096,11 +3308,17 @@ fn parse_version_condition(rest: &str, offset: usize) -> Result<bool, CompileErr
 /// Returns `Some((min, max, next_pos))` on valid brace syntax, `None` if `{` should be literal.
 fn try_parse_brace_quantifier(pattern: &[u8], pos: usize) -> Option<(u32, Option<u32>, usize)> {
     let mut i = pos + 1;
+    while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
+        i += 1;
+    }
     let min_start = i;
     while i < pattern.len() && pattern[i].is_ascii_digit() {
         i += 1;
     }
     let min_digits = &pattern[min_start..i];
+    while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
+        i += 1;
+    }
 
     if i >= pattern.len() {
         return None;
@@ -3118,12 +3336,18 @@ fn try_parse_brace_quantifier(pattern: &[u8], pos: usize) -> Option<(u32, Option
         return None;
     }
     i += 1;
+    while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
+        i += 1;
+    }
 
     let max_start = i;
     while i < pattern.len() && pattern[i].is_ascii_digit() {
         i += 1;
     }
     let max_digits = &pattern[max_start..i];
+    while i < pattern.len() && matches!(pattern[i], b' ' | b'\t') {
+        i += 1;
+    }
     if i >= pattern.len() || pattern[i] != b'}' {
         return None;
     }
@@ -3196,14 +3420,13 @@ fn try_parse_posix_class(
 /// Iteratively compute `(min_chars, max_chars)` bounds for every lookbehind in `arena`,
 /// rejecting unbounded lookbehinds or lookbehinds exceeding [`MAX_VARLOOKBEHIND`].
 fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, CompileError> {
-    // Post-order traversal over the DAG/tree rooted at `root`.
     let n = arena.nodes.len();
-    let mut bounds: Vec<Option<(u32, u32)>> = vec![None; n];
+    let mut order: Vec<HirId> = Vec::with_capacity(n);
     let mut stack: Vec<(HirId, bool)> = vec![(root, false)];
-    let mut max_lb = 0u32;
+    let mut group_body: HashMap<u32, HirId> = HashMap::new();
+    group_body.insert(0, root);
 
     while let Some((id, visited)) = stack.pop() {
-        let idx = id.0 as usize;
         if !visited {
             stack.push((id, true));
             match arena.get(id) {
@@ -3212,7 +3435,10 @@ fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, Compil
                         stack.push((c, false));
                     }
                 }
-                HirNode::Group { body, .. } => {
+                HirNode::Group { kind, body, .. } => {
+                    if let GroupKind::Capture(g) = *kind {
+                        group_body.entry(g).or_insert(*body);
+                    }
                     stack.push((*body, false));
                 }
                 HirNode::Repeat { child, .. } => {
@@ -3235,111 +3461,155 @@ fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, Compil
             }
             continue;
         }
+        order.push(id);
+    }
 
-        let computed: Option<(u32, u32)> = match arena.get(id) {
-            HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
-                Some((0, 0))
-            }
-            HirNode::Char { .. }
-            | HirNode::Dot { .. }
-            | HirNode::NotNewline
-            | HirNode::AnyByte
-            | HirNode::Class(_)
-            | HirNode::ExtClass(_) => Some((1, 1)),
-            HirNode::AnyNewline => Some((1, 2)),
-            HirNode::ExtGrapheme
-            | HirNode::BackrefNum { .. }
-            | HirNode::BackrefName { .. }
-            | HirNode::BackrefNameId { .. }
-            | HirNode::Recurse { .. } => None,
-            HirNode::Concat(items) => {
-                let mut mn = 0u32;
-                let mut mx = 0u32;
-                let mut ok = true;
-                for &c in items {
-                    if let Some((cmn, cmx)) = bounds[c.0 as usize] {
-                        mn = mn.saturating_add(cmn);
-                        mx = mx.saturating_add(cmx);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok.then_some((mn, mx))
-            }
-            HirNode::Alt(items) => {
-                let mut mn = u32::MAX;
-                let mut mx = 0u32;
-                let mut ok = !items.is_empty();
-                for &c in items {
-                    if let Some((cmn, cmx)) = bounds[c.0 as usize] {
-                        mn = mn.min(cmn);
-                        mx = mx.max(cmx);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok.then_some((mn, mx))
-            }
-            HirNode::Group { kind, body, .. } => match kind {
-                GroupKind::Lookahead { .. }
-                | GroupKind::Define
-                | GroupKind::ScanSubstring { .. } => Some((0, 0)),
-                GroupKind::Lookbehind { .. } => {
-                    let Some((bmin, bmax)) = bounds[body.0 as usize] else {
-                        return Err(CompileError::new(
-                            ERR_LOOKBEHIND_UNBOUNDED,
-                            0,
-                            "lookbehind assertion is not fixed or bounded length",
-                        ));
-                    };
-                    if bmax > MAX_VARLOOKBEHIND {
-                        return Err(CompileError::new(
-                            ERR_LOOKBEHIND_TOO_LONG,
-                            0,
-                            format!(
-                                "lookbehind assertion exceeds maximum length of {MAX_VARLOOKBEHIND} characters"
-                            ),
-                        ));
-                    }
-                    max_lb = max_lb.max(bmax);
-                    if let HirNode::Group {
-                        lookbehind_bounds, ..
-                    } = &mut arena.nodes[idx]
-                    {
-                        *lookbehind_bounds = Some((bmin as u16, bmax as u16));
-                    }
+    // Bounded fixed-point evaluation so non-recursive subroutine calls like
+    // `(a)(?<=b(?1))` resolve their exact character bounds while recursive
+    // calls remain unbounded (`None`).
+    let mut bounds: Vec<Option<(u32, u32)>> = vec![None; n];
+    for _ in 0..16 {
+        let mut changed = false;
+        for &id in &order {
+            let idx = id.0 as usize;
+            let computed: Option<(u32, u32)> = match arena.get(id) {
+                HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
                     Some((0, 0))
                 }
-                GroupKind::Capture(_)
-                | GroupKind::NonCapture
-                | GroupKind::Atomic
-                | GroupKind::BranchReset
-                | GroupKind::ScriptRun { .. } => bounds[body.0 as usize],
-            },
-            HirNode::Repeat {
-                child, min, max, ..
-            } => {
-                if let (Some(max_rep), Some((cmn, cmx))) = (*max, bounds[child.0 as usize]) {
-                    Some((cmn.saturating_mul(*min), cmx.saturating_mul(max_rep)))
-                } else {
-                    None
+                HirNode::Char { .. }
+                | HirNode::Dot { .. }
+                | HirNode::NotNewline
+                | HirNode::AnyByte
+                | HirNode::Class(_)
+                | HirNode::ExtClass(_) => Some((1, 1)),
+                HirNode::AnyNewline => Some((1, 2)),
+                HirNode::ExtGrapheme
+                | HirNode::BackrefNum { .. }
+                | HirNode::BackrefName { .. }
+                | HirNode::BackrefNameId { .. } => None,
+                HirNode::Recurse { target, .. } => {
+                    let g = match target {
+                        RecurseTarget::Whole => 0,
+                        RecurseTarget::Group(g) => *g,
+                        RecurseTarget::Named(_) => u32::MAX,
+                    };
+                    group_body.get(&g).and_then(|&b| bounds[b.0 as usize])
                 }
+                HirNode::Concat(items) => {
+                    let mut mn = 0u32;
+                    let mut mx = 0u32;
+                    let mut ok = true;
+                    for &c in items {
+                        if matches!(
+                            arena.get(c),
+                            HirNode::Verb {
+                                kind: VerbKind::Accept,
+                                ..
+                            }
+                        ) {
+                            break;
+                        }
+                        if let Some((cmn, cmx)) = bounds[c.0 as usize] {
+                            mn = mn.saturating_add(cmn);
+                            mx = mx.saturating_add(cmx);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok.then_some((mn, mx))
+                }
+                HirNode::Alt(items) => {
+                    let mut mn = u32::MAX;
+                    let mut mx = 0u32;
+                    let mut ok = !items.is_empty();
+                    for &c in items {
+                        if let Some((cmn, cmx)) = bounds[c.0 as usize] {
+                            mn = mn.min(cmn);
+                            mx = mx.max(cmx);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok.then_some((mn, mx))
+                }
+                HirNode::Group { kind, body, .. } => match kind {
+                    GroupKind::Lookahead { .. }
+                    | GroupKind::Lookbehind { .. }
+                    | GroupKind::Define
+                    | GroupKind::ScanSubstring { .. } => Some((0, 0)),
+                    GroupKind::Capture(_)
+                    | GroupKind::NonCapture
+                    | GroupKind::Atomic
+                    | GroupKind::BranchReset
+                    | GroupKind::ScriptRun { .. } => bounds[body.0 as usize],
+                },
+                HirNode::Repeat {
+                    child, min, max, ..
+                } => {
+                    if let (Some(max_rep), Some((cmn, cmx))) = (*max, bounds[child.0 as usize]) {
+                        Some((cmn.saturating_mul(*min), cmx.saturating_mul(max_rep)))
+                    } else {
+                        None
+                    }
+                }
+                HirNode::Conditional {
+                    yes_branch,
+                    no_branch,
+                    ..
+                } => match (
+                    bounds[yes_branch.0 as usize],
+                    no_branch.map_or(Some((0, 0)), |nb| bounds[nb.0 as usize]),
+                ) {
+                    (Some((y0, y1)), Some((n0, n1))) => Some((y0.min(n0), y1.max(n1))),
+                    _ => None,
+                },
+            };
+            if bounds[idx] != computed {
+                bounds[idx] = computed;
+                changed = true;
             }
-            HirNode::Conditional {
-                yes_branch,
-                no_branch,
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut max_lb = 0u32;
+    for &id in &order {
+        let idx = id.0 as usize;
+        let body = match arena.get(id) {
+            HirNode::Group {
+                kind: GroupKind::Lookbehind { .. },
+                body,
                 ..
-            } => match (
-                bounds[yes_branch.0 as usize],
-                no_branch.map_or(Some((0, 0)), |nb| bounds[nb.0 as usize]),
-            ) {
-                (Some((y0, y1)), Some((n0, n1))) => Some((y0.min(n0), y1.max(n1))),
-                _ => None,
-            },
+            } => *body,
+            _ => continue,
         };
-        bounds[idx] = computed;
+        let Some((bmin, bmax)) = bounds[body.0 as usize] else {
+            return Err(CompileError::new(
+                ERR_LOOKBEHIND_UNBOUNDED,
+                0,
+                "lookbehind assertion is not fixed or bounded length",
+            ));
+        };
+        if bmax > MAX_VARLOOKBEHIND {
+            return Err(CompileError::new(
+                ERR_LOOKBEHIND_TOO_LONG,
+                0,
+                format!(
+                    "lookbehind assertion exceeds maximum length of {MAX_VARLOOKBEHIND} characters"
+                ),
+            ));
+        }
+        max_lb = max_lb.max(bmax);
+        if let HirNode::Group {
+            lookbehind_bounds, ..
+        } = &mut arena.nodes[idx]
+        {
+            *lookbehind_bounds = Some((bmin as u16, bmax as u16));
+        }
     }
 
     Ok(max_lb)

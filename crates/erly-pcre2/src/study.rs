@@ -114,14 +114,29 @@ pub(crate) fn study_pattern(parsed: &ParsedPattern) -> StudyInfo {
         }
     }
 
-    let min_len_bytes = compute_min_len_bytes(arena, root);
-    let start_bitmap = if min_len_bytes > 0 {
+    let has_accept = arena.nodes.iter().any(|n| {
+        matches!(
+            n,
+            HirNode::Verb {
+                kind: VerbKind::Accept,
+                ..
+            }
+        )
+    });
+    let min_len_bytes = if has_accept {
+        0
+    } else {
+        compute_min_len_bytes(arena, root)
+    };
+    let no_verb = !has_any_verb(arena);
+    let raw_bitmap = if min_len_bytes > 0 {
         compute_start_bitmap(arena, root, utf)
     } else {
         None
     };
-    let first_byte = start_bitmap.and_then(|bm| bm.single_byte());
-    let req_byte = if !has_any_verb(arena) {
+    let first_byte = raw_bitmap.and_then(|bm| bm.single_byte());
+    let start_bitmap = if no_verb { raw_bitmap } else { None };
+    let req_byte = if no_verb {
         compute_req_byte(arena, root, utf, first_byte)
     } else {
         None

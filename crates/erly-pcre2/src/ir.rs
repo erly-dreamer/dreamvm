@@ -213,6 +213,8 @@ pub(crate) enum Insn {
     Split { first: u32, second: u32 },
     /// Alternation split: same as `Split`, but tagged as an alternation boundary for `(*THEN)`.
     AltSplit { first: u32, second: u32 },
+    /// Marks completion of a non-final alternation branch so outer `(*THEN)` skips closed inner alternations.
+    AltEnd,
     /// Match an exact byte slice `code.literals[offset..offset + len]`.
     LiteralBytes { offset: u32, len: u32 },
     /// Match a single code point (UTF mode) or raw byte (non-UTF mode).
@@ -342,6 +344,13 @@ pub(crate) enum Insn {
     /// Fast 256-bit byte-bitset repeat (`\w+`, `\d+`, `[a-z]+`, etc.), O(1) backtrack frames.
     RepeatBitset {
         idx: u32,
+        min: u32,
+        max: Option<u32>,
+        mode: RepeatMode,
+    },
+    /// Fast exact-byte backreference repeat (`\1+`, `\1*`, `\1{m,n}`), O(1) backtrack frames.
+    RepeatBackRef {
+        group: u32,
         min: u32,
         max: Option<u32>,
         mode: RepeatMode,

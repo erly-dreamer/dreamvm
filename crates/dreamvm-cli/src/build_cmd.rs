@@ -5839,7 +5839,7 @@ mod tests {
     #[test]
     fn aot_only_removes_jit_from_a_composed_server_feature_list() {
         let manifest = BuildManifest::parse(
-            "[project]\nruntime = \"otp\"\n[build]\ncodegen = \"aot-only\"\nruntime_features = [\"server\", \"c-pcre2\"]\n",
+            "[project]\nruntime = \"otp\"\n[build]\ncodegen = \"aot-only\"\nruntime_features = [\"server\", \"c-openssl\"]\n",
         )
         .unwrap();
         let features = generated_runner_features(&manifest);
@@ -5847,7 +5847,7 @@ mod tests {
             !features.iter().any(|f| f == "jit" || f == "server"),
             "{features:?}"
         );
-        for expected in ["beam-std", "aot", "grains", "c-pcre2"] {
+        for expected in ["beam-std", "aot", "grains", "c-openssl"] {
             assert!(
                 features.iter().any(|f| f == expected),
                 "{expected} in {features:?}"

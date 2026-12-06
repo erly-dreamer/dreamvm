@@ -453,6 +453,7 @@ impl Code {
                 | Insn::KeepStart
                 | Insn::AtomicStart
                 | Insn::AtomicEnd
+                | Insn::AltEnd
                 | Insn::LookaroundEnd
                 | Insn::ScanSubEnd
                 | Insn::StepBack { .. } => {}
@@ -617,6 +618,18 @@ impl Code {
                         && min > m
                     {
                         return Err(DecodeError::new("RepeatBitset min > max"));
+                    }
+                }
+                Insn::RepeatBackRef {
+                    group, min, max, ..
+                } => {
+                    if group == 0 || group > capture_count {
+                        return Err(DecodeError::new("RepeatBackRef group out of bounds"));
+                    }
+                    if let Some(m) = max
+                        && min > m
+                    {
+                        return Err(DecodeError::new("RepeatBackRef min > max"));
                     }
                 }
             }
@@ -1235,6 +1248,19 @@ fn encode_insn(w: &mut Writer, insn: Insn) {
             w.write_opt_u32(max);
             w.write_u8(encode_repeat_mode(mode));
         }
+        Insn::RepeatBackRef {
+            group,
+            min,
+            max,
+            mode,
+        } => {
+            w.write_u8(43);
+            w.write_u32(group);
+            w.write_u32(min);
+            w.write_opt_u32(max);
+            w.write_u8(encode_repeat_mode(mode));
+        }
+        Insn::AltEnd => w.write_u8(44),
     }
 }
 
@@ -1444,6 +1470,13 @@ fn decode_insn(r: &mut Reader<'_>) -> Result<Insn, DecodeError> {
             max: r.read_opt_u32()?,
             mode: decode_repeat_mode(r.read_u8()?)?,
         }),
+        43 => Ok(Insn::RepeatBackRef {
+            group: r.read_u32()?,
+            min: r.read_u32()?,
+            max: r.read_opt_u32()?,
+            mode: decode_repeat_mode(r.read_u8()?)?,
+        }),
+        44 => Ok(Insn::AltEnd),
         _ => Err(DecodeError::new("unknown Insn opcode")),
     }
 }

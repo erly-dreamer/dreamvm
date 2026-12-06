@@ -131,6 +131,14 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         let sub = self.ctx.socket_subsystem.as_ref()?;
         Arc::downcast::<T>(Arc::clone(sub)).ok()
     }
+
+    /// Downcasts the active per-VM compiled regex cache handle attached to `self.ctx`.
+    #[inline(always)]
+    #[must_use]
+    pub fn regex_cache<T: 'static + Send + Sync>(&self) -> Option<Arc<T>> {
+        let cache = self.ctx.regex_cache.as_ref()?;
+        Arc::downcast::<T>(Arc::clone(cache)).ok()
+    }
 }
 
 /// Zero-`dyn` static BIF function pointer returning `BifRet<'call>` in `rax`.

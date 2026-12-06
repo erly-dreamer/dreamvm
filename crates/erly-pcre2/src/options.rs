@@ -63,6 +63,16 @@ impl CompileOptions {
         self.0
     }
 
+    /// Construct from raw bits, returning `None` if any unknown bits are set.
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if (bits & !((1 << 20) - 1)) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
     /// Construct from raw bits, ignoring unknown bits.
     #[inline]
     pub const fn from_bits_truncate(bits: u32) -> Self {

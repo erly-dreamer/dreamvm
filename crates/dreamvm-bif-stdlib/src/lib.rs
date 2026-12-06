@@ -32,7 +32,6 @@ mod prim_buffer;
 pub mod prim_tty;
 mod prim_tty_caps;
 pub mod prim_tty_nif;
-#[cfg(feature = "regex")]
 mod re;
 pub mod stdlib_ext;
 mod term_conversions;
@@ -56,8 +55,8 @@ pub use stdlib_ext::{
     bif_maps_values, bif_tuple_to_list,
 };
 
-/// Whether the optional bundled PCRE2 C backend (`c-pcre2`) is enabled in this build.
-pub const C_PCRE2_ENABLED: bool = cfg!(feature = "c-pcre2");
+/// Whether the PCRE2 regular expression engine (`erly-pcre2`) is enabled in this build.
+pub const PCRE2_ENABLED: bool = true;
 
 inventory::submit! {
     dreamvm_core_bif::CoreBifTableContribution {

@@ -137,7 +137,7 @@ num-traits = "0.2"
 # Pure-Rust libm provides error functions used by `math:erf/1` and
 # `math:erfc/1` in `dreamvm-bif-stdlib`.
 libm = "0.2"
-fancy-regex = "0.18"
+erly-pcre2 = { path = "crates/erly-pcre2", version = "0.1.0-dev" }
 html5ever = "0.40"
 # The workspace disables chrono's defaults and enables `clock` for every
 # inheritor. `dreamvm-bif-stdlib` reads the system clock and the `fs` feature
@@ -394,7 +394,7 @@ opt-level = 2
 opt-level = 2
 [profile.test.package.zstd]
 opt-level = 2
-[profile.test.package.fancy-regex]
+[profile.test.package.erly-pcre2]
 opt-level = 2
 [profile.test.package.html5ever]
 opt-level = 2

@@ -45,7 +45,6 @@ beam-core = [
     "erly-etf/io-lib",
     "dep:ciborium",
     "dep:dreamvm-bif-stdlib",
-    "dreamvm-bif-stdlib/regex",
     "dep:dreamvm-bif-macro",
     "dep:dreamvm-core-code",
     "dep:dreamvm-core-exec",
@@ -165,8 +164,6 @@ full = [
 # C-backed optional backends and test observability
 test-observability = ["beam-core"]
 c-openssl = ["crypto", "dreamvm-bif-crypto/c-openssl"]
-c-pcre2 = ["beam-core", "dreamvm-bif-stdlib/c-pcre2"]
-c-backends = ["c-openssl", "c-pcre2"]
 
 [dependencies]
 arc-swap = { workspace = true, optional = true }

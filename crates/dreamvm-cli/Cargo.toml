@@ -72,8 +72,6 @@ embedded-source = []
 alloc-mimalloc = ["dreamvm-runner/alloc-mimalloc"]
 alloc-jemalloc = ["dreamvm-runner/alloc-jemalloc"]
 c-openssl = ["dreamvm-runner/c-openssl"]
-c-pcre2 = ["dreamvm-runner/c-pcre2"]
-c-backends = ["c-openssl", "c-pcre2"]
 
 [build-dependencies]
 zip = { workspace = true }

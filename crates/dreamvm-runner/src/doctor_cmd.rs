@@ -101,7 +101,7 @@ struct JsonRuntimeCapabilities<'a> {
     rustler: bool,
     native_processes: bool,
     c_openssl: bool,
-    c_pcre2: bool,
+    pcre2: bool,
     runtime_profile: &'a str,
 }
 
@@ -155,7 +155,7 @@ fn build_cli_compat_report(
             rustler: cfg!(feature = "rustler-compat"),
             native_processes: cfg!(feature = "actors"),
             c_openssl: cfg!(feature = "c-openssl"),
-            c_pcre2: cfg!(feature = "c-pcre2"),
+            pcre2: cfg!(feature = "beam-core"),
             runtime_profile: runtime_profile_label(bundle.profile()).to_owned(),
         },
     )
@@ -235,8 +235,8 @@ fn format_compat_report_human(
     );
     let _ = writeln!(
         s,
-        "  c_pcre2:                         {}",
-        report.capabilities.c_pcre2
+        "  pcre2:                           {}",
+        report.capabilities.pcre2
     );
     let _ = writeln!(s, "Compatibility matrix & BIF surface:");
     let _ = writeln!(
@@ -340,7 +340,7 @@ fn format_compat_report_json(report: &dreamvm_host_runtime::compat_report::Compa
             rustler: report.capabilities.rustler,
             native_processes: report.capabilities.native_processes,
             c_openssl: report.capabilities.c_openssl,
-            c_pcre2: report.capabilities.c_pcre2,
+            pcre2: report.capabilities.pcre2,
             runtime_profile: &report.capabilities.runtime_profile,
         },
         boundaries: JsonArchitecturalBoundaries {

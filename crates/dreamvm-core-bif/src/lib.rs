@@ -293,6 +293,9 @@ pub struct BifCtx<'call> {
     pub file_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Optional per-VM socket subsystem handle (`Arc<CoreSocketRegistry>`).
     pub socket_subsystem: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    /// Optional per-VM compiled regex program cache (`Arc<RegexProgramCache>` or a
+    /// lazily initialized `Arc<OnceLock<Arc<dyn Any + Send + Sync>>>` owned by the VM).
+    pub regex_cache: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
     /// Whether this dispatch site can park the caller on a trap / dirty job (`false`
     /// inside unsynchronized JIT fast-BIF probes, where parking BIFs decline cleanly).
     pub can_park: bool,
@@ -346,6 +349,7 @@ impl RegionOwnerBifExt for RegionOwner {
             input_bytes_hint: 0,
             file_subsystem: None,
             socket_subsystem: None,
+            regex_cache: None,
             can_park: true,
             dirty_slot: None,
             _brand: PhantomData,
@@ -409,6 +413,15 @@ impl<'call> BifCtx<'call> {
     ) {
         self.file_subsystem = file_subsystem;
         self.socket_subsystem = socket_subsystem;
+    }
+
+    /// Binds a per-VM compiled regex program cache onto this `'call` scope.
+    #[inline(always)]
+    pub fn set_regex_cache(
+        &mut self,
+        regex_cache: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    ) {
+        self.regex_cache = regex_cache;
     }
 
     #[inline(always)]

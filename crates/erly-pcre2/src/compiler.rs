@@ -23,10 +23,20 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
     let utf = parsed.options.contains(CompileOptions::UTF);
     let nullable = compute_nullable(&parsed.arena, parsed.root);
     let char_bounds = compute_char_bounds(&parsed.arena, parsed.root);
+    let has_then = parsed.arena.nodes.iter().any(|n| {
+        matches!(
+            n,
+            HirNode::Verb {
+                kind: VerbKind::Then,
+                ..
+            }
+        )
+    });
 
     let mut compiler = Compiler {
         arena: &parsed.arena,
         utf,
+        has_then,
         nullable: &nullable,
         char_bounds: &char_bounds,
         insns: Vec::new(),
@@ -77,6 +87,7 @@ pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
 struct Compiler<'a> {
     arena: &'a HirArena,
     utf: bool,
+    has_then: bool,
     nullable: &'a [bool],
     char_bounds: &'a [Option<(u16, u16)>],
     insns: Vec<Insn>,
@@ -363,6 +374,9 @@ impl<'a> Compiler<'a> {
                     prev_split_pc,
                     mut end_jumps,
                 } => {
+                    if self.has_then {
+                        self.emit(Insn::AltEnd);
+                    }
                     let jmp_pc = self.emit(Insn::Jump(0));
                     end_jumps.push(jmp_pc);
                     let next_pc = self.here();
@@ -866,9 +880,18 @@ impl<'a> Compiler<'a> {
         stack: &mut Vec<Task>,
     ) {
         if max == Some(0) {
+            // Still compile `child` behind a skip `Jump` so subroutine calls
+            // like `(?1)(?:(b)){0}` can invoke capturing groups defined inside `{0}`.
+            let jmp_pc = self.emit(Insn::Jump(0));
+            stack.push(Task::PatchJumpHere(jmp_pc));
+            stack.push(Task::Node(child));
             return;
         }
         if min == 1 && max == Some(1) {
+            if mode == RepeatMode::Possessive {
+                self.emit(Insn::AtomicStart);
+                stack.push(Task::Emit(Insn::AtomicEnd));
+            }
             stack.push(Task::Node(child));
             return;
         }
@@ -899,6 +922,19 @@ impl<'a> Compiler<'a> {
                     });
                     return;
                 }
+            }
+            HirNode::BackrefNum {
+                group,
+                caseless: false,
+                ..
+            } if matches!(mode, RepeatMode::Greedy | RepeatMode::Possessive) => {
+                self.emit(Insn::RepeatBackRef {
+                    group: *group,
+                    min,
+                    max,
+                    mode,
+                });
+                return;
             }
             _ => {}
         }
@@ -1218,26 +1254,10 @@ fn build_class_parts(cls: &CharClass) -> ClassParts {
                 }
             }
             ClassItem::Shorthand { kind, negated } => {
-                compile_shorthand_into(
-                    kind,
-                    negated,
-                    cls.utf,
-                    cls.ucp,
-                    &mut low,
-                    &mut ranges,
-                    &mut props,
-                );
+                compile_shorthand_into(kind, negated, cls.utf, cls.ucp, &mut low, &mut props);
             }
             ClassItem::Posix { kind, negated } => {
-                compile_posix_into(
-                    kind,
-                    negated,
-                    cls.utf,
-                    cls.ucp,
-                    &mut low,
-                    &mut ranges,
-                    &mut props,
-                );
+                compile_posix_into(kind, negated, cls.utf, cls.ucp, &mut low, &mut props);
             }
             ClassItem::Property { prop, negated } => {
                 props.push((prop, negated));
@@ -1292,7 +1312,6 @@ fn compile_shorthand_into(
     utf: bool,
     ucp: bool,
     low: &mut BitSet,
-    ranges: &mut Vec<(u32, u32)>,
     props: &mut Vec<(UnicodeProperty, bool)>,
 ) {
     // `\h`/`\H` and `\v`/`\V` always use Unicode definitions in UTF mode.
@@ -1359,7 +1378,7 @@ fn compile_shorthand_into(
         tmp.invert();
         low.union_with(&tmp);
         if utf {
-            ranges.push((256, 0x10_FFFF));
+            props.push((UnicodeProperty::Ascii, true));
         }
     } else {
         low.union_with(&tmp);
@@ -1372,7 +1391,6 @@ fn compile_posix_into(
     utf: bool,
     ucp: bool,
     low: &mut BitSet,
-    ranges: &mut Vec<(u32, u32)>,
     props: &mut Vec<(UnicodeProperty, bool)>,
 ) {
     if utf && ucp && kind != PosixClass::Ascii {
@@ -1406,7 +1424,7 @@ fn compile_posix_into(
         tmp.invert();
         low.union_with(&tmp);
         if utf {
-            ranges.push((256, 0x10_FFFF));
+            props.push((UnicodeProperty::Ascii, true));
         }
     } else {
         low.union_with(&tmp);
@@ -1488,8 +1506,10 @@ fn compute_nullable(arena: &HirArena, root: HirId) -> Vec<bool> {
 /// Iteratively compute per-node `(min_chars, max_chars)` bounds (for per-branch lookbehind stepping).
 fn compute_char_bounds(arena: &HirArena, root: HirId) -> Vec<Option<(u16, u16)>> {
     let n = arena.nodes.len();
-    let mut bounds: Vec<Option<(u16, u16)>> = vec![None; n];
+    let mut order: Vec<HirId> = Vec::with_capacity(n);
     let mut stack = vec![(root, false)];
+    let mut group_body: HashMap<u32, HirId> = HashMap::new();
+    group_body.insert(0, root);
 
     while let Some((id, visited)) = stack.pop() {
         if !visited {
@@ -1500,13 +1520,21 @@ fn compute_char_bounds(arena: &HirArena, root: HirId) -> Vec<Option<(u16, u16)>>
                         stack.push((c, false));
                     }
                 }
-                HirNode::Group { body, .. } => stack.push((*body, false)),
+                HirNode::Group { kind, body, .. } => {
+                    if let GroupKind::Capture(g) = *kind {
+                        group_body.entry(g).or_insert(*body);
+                    }
+                    stack.push((*body, false));
+                }
                 HirNode::Repeat { child, .. } => stack.push((*child, false)),
                 HirNode::Conditional {
+                    cond,
                     yes_branch,
                     no_branch,
-                    ..
                 } => {
+                    if let CondKind::Assertion(a) = cond {
+                        stack.push((*a, false));
+                    }
                     stack.push((*yes_branch, false));
                     if let Some(nb) = no_branch {
                         stack.push((*nb, false));
@@ -1516,91 +1544,121 @@ fn compute_char_bounds(arena: &HirArena, root: HirId) -> Vec<Option<(u16, u16)>>
             }
             continue;
         }
+        order.push(id);
+    }
 
-        bounds[id.0 as usize] = match arena.get(id) {
-            HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
-                Some((0, 0))
-            }
-            HirNode::Char { .. }
-            | HirNode::Dot { .. }
-            | HirNode::NotNewline
-            | HirNode::AnyByte
-            | HirNode::Class(_)
-            | HirNode::ExtClass(_) => Some((1, 1)),
-            HirNode::AnyNewline => Some((1, 2)),
-            HirNode::ExtGrapheme
-            | HirNode::BackrefNum { .. }
-            | HirNode::BackrefName { .. }
-            | HirNode::BackrefNameId { .. }
-            | HirNode::Recurse { .. } => None,
-            HirNode::Concat(items) => {
-                let mut mn = 0u32;
-                let mut mx = 0u32;
-                let mut ok = true;
-                for &c in items {
-                    if let Some((a, b)) = bounds[c.0 as usize] {
-                        mn = mn.saturating_add(a as u32);
-                        mx = mx.saturating_add(b as u32);
-                    } else {
-                        ok = false;
-                        break;
+    let mut bounds: Vec<Option<(u16, u16)>> = vec![None; n];
+    for _ in 0..16 {
+        let mut changed = false;
+        for &id in &order {
+            let computed = match arena.get(id) {
+                HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
+                    Some((0, 0))
+                }
+                HirNode::Char { .. }
+                | HirNode::Dot { .. }
+                | HirNode::NotNewline
+                | HirNode::AnyByte
+                | HirNode::Class(_)
+                | HirNode::ExtClass(_) => Some((1, 1)),
+                HirNode::AnyNewline => Some((1, 2)),
+                HirNode::ExtGrapheme
+                | HirNode::BackrefNum { .. }
+                | HirNode::BackrefName { .. }
+                | HirNode::BackrefNameId { .. } => None,
+                HirNode::Recurse { target, .. } => {
+                    let g = match target {
+                        RecurseTarget::Whole => 0,
+                        RecurseTarget::Group(g) => *g,
+                        RecurseTarget::Named(_) => u32::MAX,
+                    };
+                    group_body.get(&g).and_then(|&b| bounds[b.0 as usize])
+                }
+                HirNode::Concat(items) => {
+                    let mut mn = 0u32;
+                    let mut mx = 0u32;
+                    let mut ok = true;
+                    for &c in items {
+                        if matches!(
+                            arena.get(c),
+                            HirNode::Verb {
+                                kind: VerbKind::Accept,
+                                ..
+                            }
+                        ) {
+                            break;
+                        }
+                        if let Some((a, b)) = bounds[c.0 as usize] {
+                            mn = mn.saturating_add(a as u32);
+                            mx = mx.saturating_add(b as u32);
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
-                }
-                if ok && mx <= u16::MAX as u32 {
-                    Some((mn as u16, mx as u16))
-                } else {
-                    None
-                }
-            }
-            HirNode::Alt(items) => {
-                let mut mn = u16::MAX;
-                let mut mx = 0u16;
-                let mut ok = !items.is_empty();
-                for &c in items {
-                    if let Some((a, b)) = bounds[c.0 as usize] {
-                        mn = mn.min(a);
-                        mx = mx.max(b);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok.then_some((mn, mx))
-            }
-            HirNode::Group { kind, body, .. } => match kind {
-                GroupKind::Lookahead { .. }
-                | GroupKind::Lookbehind { .. }
-                | GroupKind::Define
-                | GroupKind::ScanSubstring { .. } => Some((0, 0)),
-                _ => bounds[body.0 as usize],
-            },
-            HirNode::Repeat {
-                child, min, max, ..
-            } => {
-                if let (Some(mx), Some((a, b))) = (*max, bounds[child.0 as usize]) {
-                    let lo = (a as u32).saturating_mul(*min);
-                    let hi = (b as u32).saturating_mul(mx);
-                    if hi <= u16::MAX as u32 {
-                        Some((lo as u16, hi as u16))
+                    if ok && mx <= u16::MAX as u32 {
+                        Some((mn as u16, mx as u16))
                     } else {
                         None
                     }
-                } else {
-                    None
                 }
+                HirNode::Alt(items) => {
+                    let mut mn = u16::MAX;
+                    let mut mx = 0u16;
+                    let mut ok = !items.is_empty();
+                    for &c in items {
+                        if let Some((a, b)) = bounds[c.0 as usize] {
+                            mn = mn.min(a);
+                            mx = mx.max(b);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok.then_some((mn, mx))
+                }
+                HirNode::Group { kind, body, .. } => match kind {
+                    GroupKind::Lookahead { .. }
+                    | GroupKind::Lookbehind { .. }
+                    | GroupKind::Define
+                    | GroupKind::ScanSubstring { .. } => Some((0, 0)),
+                    _ => bounds[body.0 as usize],
+                },
+                HirNode::Repeat {
+                    child, min, max, ..
+                } => {
+                    if let (Some(mx), Some((a, b))) = (*max, bounds[child.0 as usize]) {
+                        let lo = (a as u32).saturating_mul(*min);
+                        let hi = (b as u32).saturating_mul(mx);
+                        if hi <= u16::MAX as u32 {
+                            Some((lo as u16, hi as u16))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                HirNode::Conditional {
+                    yes_branch,
+                    no_branch,
+                    ..
+                } => match (
+                    bounds[yes_branch.0 as usize],
+                    no_branch.map_or(Some((0, 0)), |nb| bounds[nb.0 as usize]),
+                ) {
+                    (Some((y0, y1)), Some((n0, n1))) => Some((y0.min(n0), y1.max(n1))),
+                    _ => None,
+                },
+            };
+            if bounds[id.0 as usize] != computed {
+                bounds[id.0 as usize] = computed;
+                changed = true;
             }
-            HirNode::Conditional {
-                yes_branch,
-                no_branch,
-                ..
-            } => match (
-                bounds[yes_branch.0 as usize],
-                no_branch.map_or(Some((0, 0)), |nb| bounds[nb.0 as usize]),
-            ) {
-                (Some((y0, y1)), Some((n0, n1))) => Some((y0.min(n0), y1.max(n1))),
-                _ => None,
-            },
-        };
+        }
+        if !changed {
+            break;
+        }
     }
     bounds
 }

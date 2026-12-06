@@ -5,6 +5,8 @@
 
 use core::hint::cold_path;
 use core::marker::PhantomData;
+use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::mem::DropGuard;
 use std::sync::Arc;
@@ -58,6 +60,19 @@ impl TrackedBinStorage {
     }
 }
 
+/// Sentinel for [`TrackedBinBox::utf8_valid`] indicating no span has been verified yet.
+const UTF8_SPAN_UNVERIFIED: u64 = u64::MAX;
+
+#[inline(always)]
+const fn pack_utf8_span(start: u32, end: u32) -> u64 {
+    ((start as u64) << 32) | (end as u64)
+}
+
+#[inline(always)]
+const fn unpack_utf8_span(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize)
+}
+
 /// Immutable off-heap binary bytes tracked under the `Binary` category (or borrowed zero-copy
 /// from `.rodata` when rehydrated from a `PrevalidatedBootImage`).
 ///
@@ -67,6 +82,10 @@ impl TrackedBinStorage {
 pub struct TrackedBinBox {
     bytes: TrackedBinStorage,
     resource: Option<ColdRef>,
+    /// Lock-free packed `(start: u32, end: u32)` byte span known to be valid UTF-8,
+    /// or [`UTF8_SPAN_UNVERIFIED`]. Enables zero-copy, zero-rescan UTF-8 skipping on
+    /// repeated `re:grun/3` / `re:run` calls over the same immutable off-heap binary.
+    utf8_valid: AtomicU64,
 }
 
 impl TrackedBinBox {
@@ -77,6 +96,7 @@ impl TrackedBinBox {
         Self {
             bytes: TrackedBinStorage::Static(bytes),
             resource: None,
+            utf8_valid: AtomicU64::new(UTF8_SPAN_UNVERIFIED),
         }
     }
 
@@ -87,6 +107,7 @@ impl TrackedBinBox {
         Self {
             bytes: TrackedBinStorage::SharedSlice(bytes),
             resource: None,
+            utf8_valid: AtomicU64::new(UTF8_SPAN_UNVERIFIED),
         }
     }
 
@@ -132,6 +153,71 @@ impl TrackedBinBox {
         self.bytes.as_slice().len()
     }
 
+    /// Returns `true` if `range` lies inside an already-verified UTF-8 span of this
+    /// immutable binary AND both `range.start` and `range.end` fall on UTF-8 character
+    /// boundaries (`O(1)`, zero-copy, race-free).
+    #[inline]
+    #[must_use]
+    pub fn has_verified_utf8(&self, range: &Range<usize>) -> bool {
+        let bytes = self.bytes.as_slice();
+        if range.start > range.end || range.end > bytes.len() {
+            return false;
+        }
+        if range.start == range.end {
+            return true;
+        }
+        let packed = self.utf8_valid.load(Ordering::Acquire);
+        if packed == UTF8_SPAN_UNVERIFIED {
+            return false;
+        }
+        let (from, end) = unpack_utf8_span(packed);
+        if from > range.start || range.end > end {
+            return false;
+        }
+        let start_ok = range.start == from || (bytes[range.start] & 0xC0) != 0x80;
+        let end_ok = range.end == end || (bytes[range.end] & 0xC0) != 0x80;
+        start_ok && end_ok
+    }
+
+    /// Atomically records that `self[range]` has been verified as valid UTF-8.
+    ///
+    /// Overlapping or adjacent verified spans are merged lock-free; disjoint spans keep
+    /// the wider span. Spans above `u32::MAX` are silently ignored so `has_verified_utf8`
+    /// simply falls back to normal validation.
+    #[inline]
+    pub fn mark_verified_utf8(&self, range: Range<usize>) {
+        let len = self.bytes.as_slice().len();
+        if range.start >= range.end || range.end > len {
+            return;
+        }
+        let (Ok(start_u32), Ok(end_u32)) = (u32::try_from(range.start), u32::try_from(range.end))
+        else {
+            return;
+        };
+        let _ = self
+            .utf8_valid
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur == UTF8_SPAN_UNVERIFIED {
+                    return Some(pack_utf8_span(start_u32, end_u32));
+                }
+                let (cur_start, cur_end) = unpack_utf8_span(cur);
+                if cur_start <= range.start && range.end <= cur_end {
+                    return None;
+                }
+                // Overlapping or adjacent valid UTF-8 spans form a valid UTF-8 union.
+                if range.start <= cur_end && cur_start <= range.end {
+                    let merged_start = cur_start.min(range.start) as u32;
+                    let merged_end = cur_end.max(range.end) as u32;
+                    return Some(pack_utf8_span(merged_start, merged_end));
+                }
+                if range.end - range.start > cur_end - cur_start {
+                    Some(pack_utf8_span(start_u32, end_u32))
+                } else {
+                    None
+                }
+            });
+    }
+
     /// A copy of the first `len` bytes, belonging to the same resource.
     #[must_use]
     pub fn prefix(&self, len: usize) -> Option<Self> {
@@ -147,6 +233,7 @@ impl From<TrackedBinVec> for TrackedBinBox {
         Self {
             bytes: TrackedBinStorage::Owned(bytes.into_boxed_slice()),
             resource: None,
+            utf8_valid: AtomicU64::new(UTF8_SPAN_UNVERIFIED),
         }
     }
 }
@@ -5003,5 +5090,36 @@ mod tests {
             .unwrap();
         assert_eq!(owner.bins.slots.len(), slots_len_before);
         assert_eq!(owner.offheap_bin_count(), 3);
+    }
+
+    #[test]
+    fn tracked_bin_box_tracks_verified_utf8_spans_and_char_boundaries() {
+        // "né ça" = [0x6e, 0xc3, 0xa9, 0x20, 0xc3, 0xa7, 0x61] (len 7)
+        // char boundaries: 0, 1, 3, 4, 6, 7. Continuation bytes at 2 and 5.
+        let bin = TrackedBinBox::from_shared_slice("né ça".as_bytes().into());
+        assert!(!bin.has_verified_utf8(&(0..7)));
+        assert!(bin.has_verified_utf8(&(3..3))); // empty range is trivially UTF-8
+        assert!(!bin.has_verified_utf8(&(0..8))); // out of bounds
+
+        // Verify suffix [4..7] ("ça"), then overlapping/adjacent prefix [0..4] ("né ").
+        bin.mark_verified_utf8(4..7);
+        assert!(bin.has_verified_utf8(&(4..7)));
+        assert!(bin.has_verified_utf8(&(4..6)));
+        assert!(!bin.has_verified_utf8(&(5..7))); // starts mid-char
+        assert!(!bin.has_verified_utf8(&(4..5))); // ends mid-char
+        assert!(!bin.has_verified_utf8(&(0..7))); // prefix not verified yet
+
+        bin.mark_verified_utf8(0..4);
+        assert!(bin.has_verified_utf8(&(0..7))); // merged to 0..7!
+        assert!(bin.has_verified_utf8(&(1..6))); // "é ç"
+        assert!(!bin.has_verified_utf8(&(2..7))); // starts on continuation byte
+        assert!(!bin.has_verified_utf8(&(0..2))); // ends on continuation byte
+        assert!(!bin.has_verified_utf8(&(1..5))); // ends on continuation byte
+
+        // Static binary keeps `const fn` construction and tracks spans too.
+        static STATIC_BIN: TrackedBinBox = TrackedBinBox::from_static("hello".as_bytes());
+        assert!(!STATIC_BIN.has_verified_utf8(&(0..5)));
+        STATIC_BIN.mark_verified_utf8(0..5);
+        assert!(STATIC_BIN.has_verified_utf8(&(1..4)));
     }
 }
