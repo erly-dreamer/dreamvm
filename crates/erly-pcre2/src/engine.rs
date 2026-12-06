@@ -5,7 +5,7 @@
 //! schedulers) can slice arbitrarily large matches without blocking.
 
 use crate::ast::AnchorKind;
-use crate::ir::{Captures, Code, Insn};
+use crate::ir::{Captures, Code, Insn, VerbOp};
 use crate::options::{
     CompileOptions, DEFAULT_DEPTH_LIMIT, DEFAULT_HEAP_LIMIT_KIB, DEFAULT_MATCH_LIMIT, Limits,
     MatchError, MatchOptions, Newline, Step,
@@ -26,8 +26,27 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum VerbFrameOp {
+    Prune,
+    Skip(usize),
+    Then,
+    Commit,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveCall {
+    group: u32,
+    entry_pos: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum MatchFrame {
     Choice {
+        pc: u32,
+        pos: usize,
+        trail_len: u32,
+    },
+    AltChoice {
         pc: u32,
         pos: usize,
         trail_len: u32,
@@ -36,16 +55,36 @@ enum MatchFrame {
     Lookaround {
         positive: bool,
         behind: bool,
+        atomic: bool,
+        exited: bool,
         saved_pos: usize,
         yes_pc: u32,
         no_pc: Option<u32>,
         trail_len: u32,
+    },
+    ReenterLookaround {
+        frame_idx: usize,
     },
     StepBackChoice {
         next_k: u16,
         min_k: u16,
         saved_pos: usize,
         body_pc: u32,
+        trail_len: u32,
+    },
+    Call {
+        group: u32,
+        ret_pc: u32,
+        trail_len: u32,
+    },
+    Verb {
+        op: VerbFrameOp,
+    },
+    ScanSub {
+        saved_pos: usize,
+        saved_sub_start: usize,
+        saved_sub_end: usize,
+        after: u32,
         trail_len: u32,
     },
 }
@@ -69,6 +108,8 @@ enum UndoEntry {
         slot: u32,
         prev: u32,
     },
+    Mark(Option<u32>),
+    MarkPos,
 }
 
 /// Reusable, resumable match execution state.
@@ -93,6 +134,11 @@ pub struct MatchState {
     scan_initialized: bool,
     attempt_start: usize,
     scan_limit: usize,
+    commit_abort: bool,
+    skip_to_pos: Option<usize>,
+    // Active subject window (full subject normally; narrowed inside `(*scan_substring:...)`)
+    subject_start: usize,
+    subject_end: usize,
     // Phase::Backtrack state
     pc: u32,
     pos: usize,
@@ -100,10 +146,16 @@ pub struct MatchState {
     match_calls: u32,
     frames: Vec<MatchFrame>,
     undo_trail: Vec<UndoEntry>,
+    active_calls: Vec<ActiveCall>,
     captures: Vec<Option<(usize, usize)>>,
     pending_starts: Vec<Option<usize>>,
     progress_slots: Vec<usize>,
     counter_slots: Vec<u32>,
+    // `(*MARK:name)` tracking
+    mark: Option<u32>,
+    nomatch_mark: Option<u32>,
+    mark_positions: Vec<(u32, usize)>,
+    final_mark: Option<Vec<u8>>,
 }
 
 impl MatchState {
@@ -124,16 +176,25 @@ impl MatchState {
             scan_initialized: false,
             attempt_start: 0,
             scan_limit: 0,
+            commit_abort: false,
+            skip_to_pos: None,
+            subject_start: 0,
+            subject_end: 0,
             pc: 0,
             pos: 0,
             keep_start: 0,
             match_calls: 0,
             frames: Vec::new(),
             undo_trail: Vec::new(),
+            active_calls: Vec::new(),
             captures: vec![None; cap_len],
             pending_starts: vec![None; cap_len],
             progress_slots: Vec::new(),
             counter_slots: Vec::new(),
+            mark: None,
+            nomatch_mark: None,
+            mark_positions: Vec::new(),
+            final_mark: None,
         }
     }
 
@@ -165,6 +226,11 @@ impl MatchState {
 
         self.frames.clear();
         self.undo_trail.clear();
+        self.active_calls.clear();
+        self.mark = None;
+        self.nomatch_mark = None;
+        self.mark_positions.clear();
+        self.final_mark = None;
 
         self.initial_start_offset = start_offset;
         self.options = options;
@@ -187,6 +253,10 @@ impl MatchState {
         self.scan_initialized = false;
         self.attempt_start = start_offset;
         self.scan_limit = 0;
+        self.commit_abort = false;
+        self.skip_to_pos = None;
+        self.subject_start = 0;
+        self.subject_end = 0;
         self.pc = 0;
         self.pos = start_offset;
         self.keep_start = start_offset;
@@ -194,20 +264,28 @@ impl MatchState {
         self.phase = Phase::ValidateUtf8;
     }
 
-    /// Return a borrowed view of capture slots from the most recent match.
+    /// Return a borrowed view of capture slots and the active mark from the most recent match.
     #[inline]
     pub fn captures(&self) -> Captures<'_> {
-        Captures::new(&self.captures)
+        Captures::new(&self.captures, self.final_mark.as_deref())
+    }
+
+    /// Return the last `(*MARK:name)` / `(*:name)` encountered on match or no-match, if any.
+    #[inline]
+    pub fn mark(&self) -> Option<&[u8]> {
+        self.final_mark.as_deref()
     }
 
     /// Return the current heap memory reserved by internal matcher frames and trails in bytes.
     pub fn frame_bytes(&self) -> usize {
         self.frames.capacity() * std::mem::size_of::<MatchFrame>()
             + self.undo_trail.capacity() * std::mem::size_of::<UndoEntry>()
+            + self.active_calls.capacity() * std::mem::size_of::<ActiveCall>()
             + self.captures.capacity() * std::mem::size_of::<Option<(usize, usize)>>()
             + self.pending_starts.capacity() * std::mem::size_of::<Option<usize>>()
             + self.progress_slots.capacity() * std::mem::size_of::<usize>()
             + self.counter_slots.capacity() * std::mem::size_of::<u32>()
+            + self.mark_positions.capacity() * std::mem::size_of::<(u32, usize)>()
     }
 
     /// Advance matching by at most `work_budget` work units.
@@ -250,6 +328,18 @@ impl MatchState {
                 }
             }
         }
+    }
+
+    fn finish_match(&mut self, code: &Code, units_spent: u32) -> Step {
+        self.final_mark = self.mark.map(|id| code.marks[id as usize].clone());
+        self.phase = Phase::Finished;
+        Step::Match { units_spent }
+    }
+
+    fn finish_nomatch(&mut self, code: &Code, units_spent: u32) -> Step {
+        self.final_mark = self.nomatch_mark.map(|id| code.marks[id as usize].clone());
+        self.phase = Phase::Finished;
+        Step::NoMatch { units_spent }
     }
 
     fn step_validate_utf8(
@@ -350,20 +440,14 @@ impl MatchState {
         let no_opt = code.options.contains(CompileOptions::NO_START_OPTIMIZE);
 
         loop {
-            if self.attempt_start > self.scan_limit {
-                self.phase = Phase::Finished;
-                return PhaseOut::Done(Step::NoMatch {
-                    units_spent: *units_spent,
-                });
+            if self.commit_abort || self.attempt_start > self.scan_limit {
+                return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
             }
 
             if !no_opt
                 && self.attempt_start.saturating_add(code.study.min_len_bytes) > subject.len()
             {
-                self.phase = Phase::Finished;
-                return PhaseOut::Done(Step::NoMatch {
-                    units_spent: *units_spent,
-                });
+                return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
             }
 
             if *remaining == 0 {
@@ -376,17 +460,13 @@ impl MatchState {
                 if let Some(fb) = code.study.first_byte {
                     let scan_end = self.scan_limit.min(subject.len());
                     if self.attempt_start >= scan_end {
-                        self.phase = Phase::Finished;
-                        return PhaseOut::Done(Step::NoMatch {
-                            units_spent: *units_spent,
-                        });
+                        return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
                     }
                     let chunk_end = (self.attempt_start + SCAN_CHUNK_BYTES).min(scan_end);
                     *remaining -= 1;
                     *units_spent += 1;
                     if let Some(rel) = memchr::memchr(fb, &subject[self.attempt_start..chunk_end]) {
                         let cand = self.attempt_start + rel;
-                        // Under `Newline::CrLf`, never start an unanchored match between `\r` and `\n`.
                         if code.newline == Newline::CrLf
                             && cand > self.initial_start_offset
                             && subject[cand] == b'\n'
@@ -399,10 +479,7 @@ impl MatchState {
                     } else {
                         self.attempt_start = chunk_end;
                         if self.attempt_start >= scan_end {
-                            self.phase = Phase::Finished;
-                            return PhaseOut::Done(Step::NoMatch {
-                                units_spent: *units_spent,
-                            });
+                            return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
                         }
                         continue;
                     }
@@ -417,10 +494,7 @@ impl MatchState {
                         *remaining -= 1;
                         *units_spent += 1;
                         if !self.advance_attempt_start(code, subject, utf) {
-                            self.phase = Phase::Finished;
-                            return PhaseOut::Done(Step::NoMatch {
-                                units_spent: *units_spent,
-                            });
+                            return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
                         }
                         continue;
                     }
@@ -431,18 +505,13 @@ impl MatchState {
                     *remaining -= 1;
                     *units_spent += 1;
                     if !self.advance_attempt_start(code, subject, utf) {
-                        self.phase = Phase::Finished;
-                        return PhaseOut::Done(Step::NoMatch {
-                            units_spent: *units_spent,
-                        });
+                        return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
                     }
                     continue;
                 }
             }
 
             // Prepare VM state for an attempt at `self.attempt_start`.
-            // Note: `Phase::Backtrack` checks `remaining == 0` before its first instruction,
-            // so we only charge a unit here if we didn't already spend one scanning in this iteration.
             if *remaining > 0 {
                 *remaining -= 1;
                 *units_spent += 1;
@@ -450,25 +519,28 @@ impl MatchState {
             self.pc = 0;
             self.pos = self.attempt_start;
             self.keep_start = self.attempt_start;
+            self.subject_start = 0;
+            self.subject_end = subject.len();
             self.frames.clear();
             self.undo_trail.clear();
+            self.active_calls.clear();
             self.captures.fill(None);
             self.pending_starts.fill(None);
             self.progress_slots.fill(usize::MAX);
             self.counter_slots.fill(0);
+            self.mark = None;
+            self.mark_positions.clear();
+            self.skip_to_pos = None;
             self.phase = Phase::Backtrack;
             return PhaseOut::Continue;
         }
     }
 
-    /// Advance `self.attempt_start` by one bump-along character/byte.
-    /// Returns `false` if already at or past `self.scan_limit`.
     #[inline]
     fn advance_attempt_start(&mut self, code: &Code, subject: &[u8], utf: bool) -> bool {
         if self.attempt_start >= self.scan_limit || self.attempt_start >= subject.len() {
             return false;
         }
-        // Under `Newline::CrLf`, bump-along steps over `\r\n` as a single unit.
         if code.newline == Newline::CrLf
             && subject[self.attempt_start] == b'\r'
             && subject.get(self.attempt_start + 1) == Some(&b'\n')
@@ -486,6 +558,34 @@ impl MatchState {
             self.attempt_start += 1;
         }
         self.attempt_start <= self.scan_limit
+    }
+
+    fn return_from_call(&mut self, call_frame_idx: usize) {
+        let MatchFrame::Call {
+            ret_pc, trail_len, ..
+        } = self.frames[call_frame_idx]
+        else {
+            unreachable!();
+        };
+        let cur_keep = self.keep_start;
+        let cur_mark = self.mark;
+
+        self.frames.truncate(call_frame_idx);
+        self.active_calls.pop();
+        // Unwinding the trail back to `call.trail_len` restores all captures, pending starts,
+        // counters, and progress slots to their exact pre-call values in O(delta).
+        self.unwind_trail(trail_len as usize);
+
+        // Preserve `\K` and `(*MARK)` effects from the successful subroutine.
+        if cur_keep != self.keep_start {
+            self.undo_trail.push(UndoEntry::KeepStart(self.keep_start));
+            self.keep_start = cur_keep;
+        }
+        if cur_mark != self.mark {
+            self.undo_trail.push(UndoEntry::Mark(self.mark));
+            self.mark = cur_mark;
+        }
+        self.pc = ret_pc;
     }
 
     fn step_backtrack(
@@ -507,24 +607,32 @@ impl MatchState {
             *remaining -= 1;
             *units_spent += 1;
 
+            let sub = &subject[..self.subject_end];
             let insn = code.insns[self.pc as usize];
             let mut failed = false;
 
             match insn {
                 Insn::Match => {
-                    let is_empty = self.pos == self.keep_start;
-                    let reject = is_empty
-                        && (self.effective_notempty
-                            || (self.effective_notempty_atstart
-                                && self.attempt_start == self.initial_start_offset));
-                    if reject {
-                        failed = true;
+                    // If inside a whole-pattern recursion `(?R)` / `(?0)`, return from that call.
+                    if self.active_calls.last().is_some_and(|c| c.group == 0) {
+                        let call_idx = self
+                            .frames
+                            .iter()
+                            .rposition(|f| matches!(f, MatchFrame::Call { group: 0, .. }))
+                            .expect("active call 0 must have matching Call frame");
+                        self.return_from_call(call_idx);
                     } else {
-                        self.captures[0] = Some((self.keep_start, self.pos));
-                        self.phase = Phase::Finished;
-                        return PhaseOut::Done(Step::Match {
-                            units_spent: *units_spent,
-                        });
+                        let is_empty = self.pos == self.keep_start;
+                        let reject = is_empty
+                            && (self.effective_notempty
+                                || (self.effective_notempty_atstart
+                                    && self.attempt_start == self.initial_start_offset));
+                        if reject {
+                            failed = true;
+                        } else {
+                            self.captures[0] = Some((self.keep_start, self.pos));
+                            return PhaseOut::Done(self.finish_match(code, *units_spent));
+                        }
                     }
                 }
                 Insn::Jump(target) => {
@@ -541,9 +649,20 @@ impl MatchState {
                     }
                     self.pc = first;
                 }
+                Insn::AltSplit { first, second } => {
+                    if let Err(err) = self.push_frame_checked(MatchFrame::AltChoice {
+                        pc: second,
+                        pos: self.pos,
+                        trail_len: self.undo_trail.len() as u32,
+                    }) {
+                        self.phase = Phase::Finished;
+                        return PhaseOut::Done(Step::Error(err, *units_spent));
+                    }
+                    self.pc = first;
+                }
                 Insn::LiteralBytes { offset, len } => {
                     let lit = &code.literals[offset as usize..(offset + len) as usize];
-                    if subject.get(self.pos..self.pos + lit.len()) == Some(lit) {
+                    if sub.get(self.pos..self.pos + lit.len()) == Some(lit) {
                         self.pos += lit.len();
                         self.pc += 1;
                     } else {
@@ -556,7 +675,7 @@ impl MatchState {
                     restrict,
                     turkish,
                 } => {
-                    if let Some((subj_cp, next)) = read_char(subject, self.pos, utf) {
+                    if let Some((subj_cp, next)) = read_char(sub, self.pos, utf) {
                         let ok = if caseless {
                             ucd::caseless_eq(subj_cp, cp, utf, restrict, turkish)
                         } else {
@@ -573,11 +692,11 @@ impl MatchState {
                     }
                 }
                 Insn::Dot { dotall } => {
-                    if self.pos >= subject.len()
-                        || (!dotall && code.newline.match_at(subject, self.pos, utf).is_some())
+                    if self.pos >= self.subject_end
+                        || (!dotall && code.newline.match_at(sub, self.pos, utf).is_some())
                     {
                         failed = true;
-                    } else if let Some((_, next)) = read_char(subject, self.pos, utf) {
+                    } else if let Some((_, next)) = read_char(sub, self.pos, utf) {
                         self.pos = next;
                         self.pc += 1;
                     } else {
@@ -585,11 +704,11 @@ impl MatchState {
                     }
                 }
                 Insn::NotNewline => {
-                    if self.pos >= subject.len()
-                        || code.newline.match_at(subject, self.pos, utf).is_some()
+                    if self.pos >= self.subject_end
+                        || code.newline.match_at(sub, self.pos, utf).is_some()
                     {
                         failed = true;
-                    } else if let Some((_, next)) = read_char(subject, self.pos, utf) {
+                    } else if let Some((_, next)) = read_char(sub, self.pos, utf) {
                         self.pos = next;
                         self.pc += 1;
                     } else {
@@ -597,7 +716,7 @@ impl MatchState {
                     }
                 }
                 Insn::AnyByte => {
-                    if self.pos < subject.len() {
+                    if self.pos < self.subject_end {
                         self.pos += 1;
                         self.pc += 1;
                     } else {
@@ -605,7 +724,7 @@ impl MatchState {
                     }
                 }
                 Insn::AnyNewline => {
-                    if let Some(len) = code.bsr.match_at(subject, self.pos, utf) {
+                    if let Some(len) = code.bsr.match_at(sub, self.pos, utf) {
                         self.pos += len;
                         self.pc += 1;
                     } else {
@@ -613,7 +732,7 @@ impl MatchState {
                     }
                 }
                 Insn::ExtGrapheme => {
-                    if let Some(next) = ucd::match_grapheme_cluster(subject, self.pos, utf) {
+                    if let Some(next) = ucd::match_grapheme_cluster(sub, self.pos, utf) {
                         self.pos = next;
                         self.pc += 1;
                     } else {
@@ -621,7 +740,7 @@ impl MatchState {
                     }
                 }
                 Insn::Bitset { idx } => {
-                    if let Some(&b) = subject.get(self.pos)
+                    if let Some(&b) = sub.get(self.pos)
                         && code.bitsets[idx as usize].contains(b)
                     {
                         self.pos += 1;
@@ -631,7 +750,7 @@ impl MatchState {
                     }
                 }
                 Insn::XClass { idx } => {
-                    if let Some((cp, next)) = read_char(subject, self.pos, utf)
+                    if let Some((cp, next)) = read_char(sub, self.pos, utf)
                         && code.xclasses[idx as usize].matches(cp)
                     {
                         self.pos = next;
@@ -640,8 +759,18 @@ impl MatchState {
                         failed = true;
                     }
                 }
+                Insn::ExtClass { idx } => {
+                    if let Some((cp, next)) = read_char(sub, self.pos, utf)
+                        && code.ext_classes[idx as usize].matches(cp, &code.xclasses)
+                    {
+                        self.pos = next;
+                        self.pc += 1;
+                    } else {
+                        failed = true;
+                    }
+                }
                 Insn::Anchor(kind) => {
-                    if self.eval_anchor(kind, code, subject, utf) {
+                    if self.eval_anchor(kind, code, sub, utf) {
                         self.pc += 1;
                     } else {
                         failed = true;
@@ -671,6 +800,46 @@ impl MatchState {
                     self.captures[idx] = Some((start, self.pos));
                     self.pc += 1;
                 }
+                Insn::GroupReturn(group) => {
+                    if self.active_calls.last().is_some_and(|c| c.group == group) {
+                        let call_idx = self
+                            .frames
+                            .iter()
+                            .rposition(
+                                |f| matches!(f, MatchFrame::Call { group: g, .. } if *g == group),
+                            )
+                            .expect("active call must have matching Call frame");
+                        self.return_from_call(call_idx);
+                    } else {
+                        self.pc += 1;
+                    }
+                }
+                Insn::Call { group } => {
+                    // Zero-consumption recursion cycle detection.
+                    let is_zero_loop = (group == 0 && self.pos == self.attempt_start)
+                        || self
+                            .active_calls
+                            .iter()
+                            .any(|c| c.group == group && c.entry_pos == self.pos);
+                    if is_zero_loop {
+                        self.phase = Phase::Finished;
+                        return PhaseOut::Done(Step::Error(MatchError::RecurseLoop, *units_spent));
+                    }
+                    let ret_pc = self.pc + 1;
+                    if let Err(err) = self.push_frame_checked(MatchFrame::Call {
+                        group,
+                        ret_pc,
+                        trail_len: self.undo_trail.len() as u32,
+                    }) {
+                        self.phase = Phase::Finished;
+                        return PhaseOut::Done(Step::Error(err, *units_spent));
+                    }
+                    self.active_calls.push(ActiveCall {
+                        group,
+                        entry_pos: self.pos,
+                    });
+                    self.pc = code.group_entry_pcs[group as usize];
+                }
                 Insn::Backref {
                     group,
                     caseless,
@@ -679,7 +848,7 @@ impl MatchState {
                 } => {
                     if let Some((s, e)) = self.captures[group as usize] {
                         if let Some(next) = match_backref_slice(
-                            subject,
+                            sub,
                             self.pos,
                             &subject[s..e],
                             utf,
@@ -707,7 +876,7 @@ impl MatchState {
                         .find_map(|&g| self.captures[g as usize]);
                     if let Some((s, e)) = cap {
                         if let Some(next) = match_backref_slice(
-                            subject,
+                            sub,
                             self.pos,
                             &subject[s..e],
                             utf,
@@ -742,11 +911,14 @@ impl MatchState {
                 Insn::LookaroundStart {
                     positive,
                     behind,
+                    atomic,
                     after,
                 } => {
                     if let Err(err) = self.push_frame_checked(MatchFrame::Lookaround {
                         positive,
                         behind,
+                        atomic,
+                        exited: false,
                         saved_pos: self.pos,
                         yes_pc: after,
                         no_pc: None,
@@ -760,12 +932,15 @@ impl MatchState {
                 Insn::CondAssertStart {
                     positive,
                     behind,
+                    atomic,
                     yes_pc,
                     no_pc,
                 } => {
                     if let Err(err) = self.push_frame_checked(MatchFrame::Lookaround {
                         positive,
                         behind,
+                        atomic,
+                        exited: false,
                         saved_pos: self.pos,
                         yes_pc,
                         no_pc: Some(no_pc),
@@ -780,13 +955,12 @@ impl MatchState {
                     min_chars,
                     max_chars,
                 } => {
-                    // PCRE2 variable-length lookbehind tries longest/leftmost first (`max_chars` down to `min_chars`).
                     let saved_pos = self.pos;
                     let mut chosen: Option<(u16, usize)> = None;
                     let mut k = max_chars;
                     loop {
-                        if let Some(stepped) =
-                            ucd::step_back_chars(subject, saved_pos, k as usize, utf)
+                        if let Some(stepped) = ucd::step_back_chars(sub, saved_pos, k as usize, utf)
+                            && stepped >= self.subject_start
                         {
                             chosen = Some((k, stepped));
                             break;
@@ -816,41 +990,59 @@ impl MatchState {
                     }
                 }
                 Insn::LookaroundEnd => {
-                    // Locate innermost active `Lookaround` frame.
-                    let lb_idx = self
+                    if let Some(lb_idx) = self
                         .frames
                         .iter()
-                        .rposition(|f| matches!(f, MatchFrame::Lookaround { .. }))
-                        .expect("LookaroundEnd must match an active Lookaround frame");
-                    let MatchFrame::Lookaround {
-                        positive,
-                        behind,
-                        saved_pos,
-                        yes_pc,
-                        no_pc,
-                        trail_len,
-                    } = self.frames[lb_idx]
-                    else {
-                        unreachable!()
-                    };
+                        .rposition(|f| matches!(f, MatchFrame::Lookaround { exited: false, .. }))
+                    {
+                        let MatchFrame::Lookaround {
+                            positive,
+                            behind,
+                            atomic,
+                            saved_pos,
+                            yes_pc,
+                            no_pc,
+                            trail_len,
+                            ..
+                        } = self.frames[lb_idx]
+                        else {
+                            unreachable!()
+                        };
 
-                    if behind && self.pos != saved_pos {
-                        // Lookbehind body did not terminate at the assertion position: backtrack!
-                        failed = true;
-                    } else {
-                        // Body succeeded: commit atomically by popping down to `lb_idx`.
-                        self.frames.truncate(lb_idx);
-                        self.pos = saved_pos;
-                        if positive {
+                        if behind && self.pos != saved_pos {
+                            failed = true;
+                        } else if positive && !atomic {
+                            if let MatchFrame::Lookaround { ref mut exited, .. } =
+                                self.frames[lb_idx]
+                            {
+                                *exited = true;
+                            }
+                            if let Err(err) =
+                                self.push_frame_checked(MatchFrame::ReenterLookaround {
+                                    frame_idx: lb_idx,
+                                })
+                            {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.pos = saved_pos;
                             self.pc = yes_pc;
                         } else {
-                            self.unwind_trail(trail_len as usize);
-                            if let Some(npc) = no_pc {
-                                self.pc = npc;
+                            self.frames.truncate(lb_idx);
+                            self.pos = saved_pos;
+                            if positive {
+                                self.pc = yes_pc;
                             } else {
-                                failed = true;
+                                self.unwind_trail(trail_len as usize);
+                                if let Some(npc) = no_pc {
+                                    self.pc = npc;
+                                } else {
+                                    failed = true;
+                                }
                             }
                         }
+                    } else {
+                        failed = true;
                     }
                 }
                 Insn::CondGroup {
@@ -858,11 +1050,11 @@ impl MatchState {
                     yes_pc,
                     no_pc,
                 } => {
-                    if self.captures[group as usize].is_some() {
-                        self.pc = yes_pc;
+                    self.pc = if self.captures[group as usize].is_some() {
+                        yes_pc
                     } else {
-                        self.pc = no_pc;
-                    }
+                        no_pc
+                    };
                 }
                 Insn::CondNamed {
                     name_id,
@@ -873,6 +1065,225 @@ impl MatchState {
                         .iter()
                         .any(|&g| self.captures[g as usize].is_some());
                     self.pc = if any_set { yes_pc } else { no_pc };
+                }
+                Insn::CondInRecursion {
+                    group,
+                    yes_pc,
+                    no_pc,
+                } => {
+                    let hit = if group == 0 {
+                        !self.active_calls.is_empty()
+                    } else {
+                        self.active_calls.last().is_some_and(|c| c.group == group)
+                    };
+                    self.pc = if hit { yes_pc } else { no_pc };
+                }
+                Insn::CondInRecursionNamed {
+                    name_id,
+                    yes_pc,
+                    no_pc,
+                } => {
+                    let hit = self
+                        .active_calls
+                        .last()
+                        .is_some_and(|c| code.named_groups[name_id as usize].contains(&c.group));
+                    self.pc = if hit { yes_pc } else { no_pc };
+                }
+                Insn::Verb { op, mark } => {
+                    if let Some(mid) = mark {
+                        let prev = self.mark;
+                        self.undo_trail.push(UndoEntry::Mark(prev));
+                        self.mark = Some(mid);
+                        self.nomatch_mark = Some(mid);
+                    }
+                    match op {
+                        VerbOp::Mark(mid) => {
+                            self.mark_positions.push((mid, self.pos));
+                            self.undo_trail.push(UndoEntry::MarkPos);
+                            self.pc += 1;
+                        }
+                        VerbOp::Fail => {
+                            failed = true;
+                        }
+                        VerbOp::Accept => {
+                            // Find innermost enclosing boundary: Call, active Lookaround, or ScanSub.
+                            let boundary = self.frames.iter().rposition(|f| {
+                                matches!(
+                                    f,
+                                    MatchFrame::Call { .. }
+                                        | MatchFrame::Lookaround { exited: false, .. }
+                                        | MatchFrame::ScanSub { .. }
+                                )
+                            });
+                            match boundary {
+                                Some(idx) => match self.frames[idx] {
+                                    MatchFrame::Call { .. } => {
+                                        self.return_from_call(idx);
+                                    }
+                                    MatchFrame::Lookaround {
+                                        positive,
+                                        saved_pos,
+                                        yes_pc,
+                                        no_pc,
+                                        trail_len,
+                                        ..
+                                    } => {
+                                        self.frames.truncate(idx);
+                                        self.pos = saved_pos;
+                                        if positive {
+                                            self.pc = yes_pc;
+                                        } else {
+                                            self.unwind_trail(trail_len as usize);
+                                            if let Some(npc) = no_pc {
+                                                self.pc = npc;
+                                            } else {
+                                                failed = true;
+                                            }
+                                        }
+                                    }
+                                    MatchFrame::ScanSub {
+                                        saved_pos,
+                                        saved_sub_start,
+                                        saved_sub_end,
+                                        after,
+                                        ..
+                                    } => {
+                                        self.frames.truncate(idx);
+                                        self.pos = saved_pos;
+                                        self.subject_start = saved_sub_start;
+                                        self.subject_end = saved_sub_end;
+                                        self.pc = after;
+                                    }
+                                    _ => unreachable!(),
+                                },
+                                None => {
+                                    let is_empty = self.pos == self.keep_start;
+                                    let reject = is_empty
+                                        && (self.effective_notempty
+                                            || (self.effective_notempty_atstart
+                                                && self.attempt_start
+                                                    == self.initial_start_offset));
+                                    if reject {
+                                        failed = true;
+                                    } else {
+                                        self.captures[0] = Some((self.keep_start, self.pos));
+                                        return PhaseOut::Done(
+                                            self.finish_match(code, *units_spent),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        VerbOp::Prune => {
+                            if let Err(err) = self.push_frame_checked(MatchFrame::Verb {
+                                op: VerbFrameOp::Prune,
+                            }) {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.pc += 1;
+                        }
+                        VerbOp::Skip => {
+                            if let Err(err) = self.push_frame_checked(MatchFrame::Verb {
+                                op: VerbFrameOp::Skip(self.pos),
+                            }) {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.pc += 1;
+                        }
+                        VerbOp::SkipMark(target_mid) => {
+                            if let Some(&(_, mpos)) = self
+                                .mark_positions
+                                .iter()
+                                .rev()
+                                .find(|&&(id, _)| id == target_mid)
+                                && let Err(err) = self.push_frame_checked(MatchFrame::Verb {
+                                    op: VerbFrameOp::Skip(mpos),
+                                })
+                            {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.pc += 1;
+                        }
+                        VerbOp::Then => {
+                            if let Err(err) = self.push_frame_checked(MatchFrame::Verb {
+                                op: VerbFrameOp::Then,
+                            }) {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.pc += 1;
+                        }
+                        VerbOp::Commit => {
+                            if let Err(err) = self.push_frame_checked(MatchFrame::Verb {
+                                op: VerbFrameOp::Commit,
+                            }) {
+                                self.phase = Phase::Finished;
+                                return PhaseOut::Done(Step::Error(err, *units_spent));
+                            }
+                            self.pc += 1;
+                        }
+                    }
+                }
+                Insn::CheckScriptRun { start_slot } => {
+                    let start_pos = self.progress_slots[start_slot as usize];
+                    if start_pos <= self.pos
+                        && ucd::is_valid_script_run(sub, start_pos, self.pos, utf)
+                    {
+                        self.pc += 1;
+                    } else {
+                        failed = true;
+                    }
+                }
+                Insn::ScanSubStart { list_id, after } => {
+                    let found = code.scan_lists[list_id as usize]
+                        .iter()
+                        .find_map(|&g| self.captures[g as usize]);
+                    if let Some((cap_s, cap_e)) = found {
+                        if let Err(err) = self.push_frame_checked(MatchFrame::ScanSub {
+                            saved_pos: self.pos,
+                            saved_sub_start: self.subject_start,
+                            saved_sub_end: self.subject_end,
+                            after,
+                            trail_len: self.undo_trail.len() as u32,
+                        }) {
+                            self.phase = Phase::Finished;
+                            return PhaseOut::Done(Step::Error(err, *units_spent));
+                        }
+                        self.subject_start = cap_s;
+                        self.subject_end = cap_e;
+                        self.pos = cap_s;
+                        self.pc += 1;
+                    } else {
+                        failed = true;
+                    }
+                }
+                Insn::ScanSubEnd => {
+                    if let Some(idx) = self
+                        .frames
+                        .iter()
+                        .rposition(|f| matches!(f, MatchFrame::ScanSub { .. }))
+                    {
+                        let MatchFrame::ScanSub {
+                            saved_pos,
+                            saved_sub_start,
+                            saved_sub_end,
+                            after,
+                            ..
+                        } = self.frames[idx]
+                        else {
+                            unreachable!()
+                        };
+                        self.frames.truncate(idx);
+                        self.pos = saved_pos;
+                        self.subject_start = saved_sub_start;
+                        self.subject_end = saved_sub_end;
+                        self.pc = after;
+                    } else {
+                        failed = true;
+                    }
                 }
                 Insn::SaveProgress { slot } => {
                     let prev = self.progress_slots[slot as usize];
@@ -919,7 +1330,6 @@ impl MatchState {
                     if cur >= max_extra {
                         self.pc = after_pc;
                     } else if greedy {
-                        // Greedy: push fallback `after_pc` with current counter, then increment and enter `body_pc`.
                         if let Err(err) = self.push_frame_checked(MatchFrame::Choice {
                             pc: after_pc,
                             pos: self.pos,
@@ -932,10 +1342,6 @@ impl MatchState {
                         self.counter_slots[slot as usize] = cur + 1;
                         self.pc = body_pc;
                     } else {
-                        // Lazy: increment counter for the body fallback, push `body_pc`, and jump to `after_pc`.
-                        // Wait: if we push `body_pc` AFTER incrementing, `after_pc` doesn't depend on this counter
-                        // (each loop gets its own unique counter slot), and if `after_pc` backtracks to `body_pc`,
-                        // `counter_slots[slot]` has `cur + 1`!
                         self.undo_trail.push(UndoEntry::Counter { slot, prev: cur });
                         self.counter_slots[slot as usize] = cur + 1;
                         if let Err(err) = self.push_frame_checked(MatchFrame::Choice {
@@ -959,17 +1365,18 @@ impl MatchState {
                         return PhaseOut::Done(Step::Error(err, *units_spent));
                     }
                     BacktrackOutcome::Exhausted => {
-                        if anchored {
-                            self.phase = Phase::Finished;
-                            return PhaseOut::Done(Step::NoMatch {
-                                units_spent: *units_spent,
-                            });
+                        if anchored || self.commit_abort {
+                            return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
                         }
-                        if !self.advance_attempt_start(code, subject, utf) {
-                            self.phase = Phase::Finished;
-                            return PhaseOut::Done(Step::NoMatch {
-                                units_spent: *units_spent,
-                            });
+                        if let Some(skip_pos) = self.skip_to_pos.take()
+                            && skip_pos > self.attempt_start
+                        {
+                            self.attempt_start = skip_pos;
+                            if self.attempt_start > self.scan_limit {
+                                return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
+                            }
+                        } else if !self.advance_attempt_start(code, subject, utf) {
+                            return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
                         }
                         self.phase = Phase::ScanStart;
                         return PhaseOut::Continue;
@@ -1012,6 +1419,12 @@ impl MatchState {
                 UndoEntry::Counter { slot, prev } => {
                     self.counter_slots[slot as usize] = prev;
                 }
+                UndoEntry::Mark(prev) => {
+                    self.mark = prev;
+                }
+                UndoEntry::MarkPos => {
+                    self.mark_positions.pop();
+                }
             }
         }
     }
@@ -1023,14 +1436,36 @@ impl MatchState {
                 return BacktrackOutcome::Error(MatchError::MatchLimit);
             }
             match frame {
-                MatchFrame::Choice { pc, pos, trail_len } => {
+                MatchFrame::Choice { pc, pos, trail_len }
+                | MatchFrame::AltChoice { pc, pos, trail_len } => {
                     self.unwind_trail(trail_len as usize);
                     self.pc = pc;
                     self.pos = pos;
                     return BacktrackOutcome::Resumed;
                 }
-                MatchFrame::AtomicMark => {
-                    // Backtracking out of an already-failed atomic group: keep unwinding.
+                MatchFrame::AtomicMark => {}
+                MatchFrame::ReenterLookaround { frame_idx } => {
+                    if let Some(MatchFrame::Lookaround { exited, .. }) =
+                        self.frames.get_mut(frame_idx)
+                    {
+                        *exited = false;
+                    }
+                }
+                MatchFrame::Call { trail_len, .. } => {
+                    self.active_calls.pop();
+                    self.unwind_trail(trail_len as usize);
+                }
+                MatchFrame::ScanSub {
+                    saved_pos,
+                    saved_sub_start,
+                    saved_sub_end,
+                    trail_len,
+                    ..
+                } => {
+                    self.unwind_trail(trail_len as usize);
+                    self.pos = saved_pos;
+                    self.subject_start = saved_sub_start;
+                    self.subject_end = saved_sub_end;
                 }
                 MatchFrame::Lookaround {
                     positive,
@@ -1047,9 +1482,7 @@ impl MatchState {
                             self.pc = npc;
                             return BacktrackOutcome::Resumed;
                         }
-                        // Standalone positive lookaround failed: continue backtracking.
                     } else {
-                        // Negative lookaround succeeded because its body failed!
                         self.pc = yes_pc;
                         return BacktrackOutcome::Resumed;
                     }
@@ -1062,8 +1495,10 @@ impl MatchState {
                     trail_len,
                 } => {
                     self.unwind_trail(trail_len as usize);
+                    let sub = &subject[..self.subject_end];
                     if let Some(stepped) =
-                        ucd::step_back_chars(subject, saved_pos, next_k as usize, utf)
+                        ucd::step_back_chars(sub, saved_pos, next_k as usize, utf)
+                        && stepped >= self.subject_start
                     {
                         if next_k > min_k
                             && let Err(err) = self.push_frame_checked(MatchFrame::StepBackChoice {
@@ -1081,26 +1516,138 @@ impl MatchState {
                         return BacktrackOutcome::Resumed;
                     }
                 }
+                MatchFrame::Verb { op } => match op {
+                    VerbFrameOp::Prune => {
+                        self.discard_to_scope_boundary();
+                    }
+                    VerbFrameOp::Skip(target_pos) => {
+                        self.discard_to_scope_boundary();
+                        if self.frames.is_empty() {
+                            self.skip_to_pos = Some(target_pos);
+                            return BacktrackOutcome::Exhausted;
+                        }
+                    }
+                    VerbFrameOp::Then => {
+                        while let Some(top) = self.frames.last().copied() {
+                            match top {
+                                MatchFrame::AltChoice { pc, pos, trail_len } => {
+                                    self.frames.pop();
+                                    self.unwind_trail(trail_len as usize);
+                                    self.pc = pc;
+                                    self.pos = pos;
+                                    return BacktrackOutcome::Resumed;
+                                }
+                                MatchFrame::Lookaround { exited: false, .. }
+                                | MatchFrame::Call { .. }
+                                | MatchFrame::ScanSub { .. } => {
+                                    break;
+                                }
+                                MatchFrame::ReenterLookaround { frame_idx } => {
+                                    self.frames.pop();
+                                    if let Some(MatchFrame::Lookaround { exited, .. }) =
+                                        self.frames.get_mut(frame_idx)
+                                    {
+                                        *exited = false;
+                                    }
+                                }
+                                _ => {
+                                    self.frames.pop();
+                                }
+                            }
+                        }
+                    }
+                    VerbFrameOp::Commit => {
+                        while let Some(top) = self.frames.pop() {
+                            match top {
+                                MatchFrame::Lookaround {
+                                    exited: false,
+                                    positive: false,
+                                    saved_pos,
+                                    yes_pc,
+                                    trail_len,
+                                    ..
+                                } => {
+                                    // Inside negative lookaround: cancel assertion without aborting ScanStart.
+                                    self.unwind_trail(trail_len as usize);
+                                    self.pos = saved_pos;
+                                    self.pc = yes_pc;
+                                    return BacktrackOutcome::Resumed;
+                                }
+                                MatchFrame::Lookaround {
+                                    exited: false,
+                                    positive: true,
+                                    trail_len,
+                                    ..
+                                } => {
+                                    // Inside positive lookaround: propagate COMMIT outward!
+                                    self.unwind_trail(trail_len as usize);
+                                }
+                                MatchFrame::Call { trail_len, .. } => {
+                                    self.active_calls.pop();
+                                    self.unwind_trail(trail_len as usize);
+                                }
+                                MatchFrame::ScanSub {
+                                    saved_sub_start,
+                                    saved_sub_end,
+                                    trail_len,
+                                    ..
+                                } => {
+                                    self.unwind_trail(trail_len as usize);
+                                    self.subject_start = saved_sub_start;
+                                    self.subject_end = saved_sub_end;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.commit_abort = true;
+                        return BacktrackOutcome::Exhausted;
+                    }
+                },
             }
         }
         BacktrackOutcome::Exhausted
     }
 
-    fn eval_anchor(&self, kind: AnchorKind, code: &Code, subject: &[u8], utf: bool) -> bool {
+    /// Discard choice/verb frames up to (but not including) the innermost enclosing
+    /// assertion, subroutine call, or `scan_substring` boundary.
+    fn discard_to_scope_boundary(&mut self) {
+        while let Some(top) = self.frames.last().copied() {
+            match top {
+                MatchFrame::Lookaround { exited: false, .. }
+                | MatchFrame::Call { .. }
+                | MatchFrame::ScanSub { .. } => break,
+                MatchFrame::ReenterLookaround { frame_idx } => {
+                    self.frames.pop();
+                    if let Some(MatchFrame::Lookaround { exited, .. }) =
+                        self.frames.get_mut(frame_idx)
+                    {
+                        *exited = false;
+                    }
+                }
+                _ => {
+                    self.frames.pop();
+                }
+            }
+        }
+    }
+
+    fn eval_anchor(&self, kind: AnchorKind, code: &Code, sub: &[u8], utf: bool) -> bool {
         let pos = self.pos;
+        let start = self.subject_start;
+        let end = self.subject_end;
         match kind {
-            AnchorKind::StartOfSubject => pos == 0,
-            AnchorKind::EndOfSubject => pos == subject.len(),
+            AnchorKind::StartOfSubject => pos == start,
+            AnchorKind::EndOfSubject => pos == end,
             AnchorKind::EndOfSubjectBeforeNewline => {
-                pos == subject.len()
-                    || matches!(code.newline.match_at(subject, pos, utf), Some(len) if pos + len == subject.len())
+                pos == end
+                    || matches!(code.newline.match_at(sub, pos, utf), Some(len) if pos + len == end)
             }
             AnchorKind::StartOfMatch => pos == self.initial_start_offset,
             AnchorKind::Bol { multiline } => {
-                if pos == 0 {
+                if pos == start {
                     !self.options.contains(MatchOptions::NOTBOL)
                 } else if multiline {
-                    pos < subject.len() && code.newline.ends_before(subject, pos, utf)
+                    pos < end && code.newline.ends_before(sub, pos, utf)
                 } else {
                     false
                 }
@@ -1109,33 +1656,33 @@ impl MatchState {
                 multiline,
                 dollar_endonly,
             } => {
-                if pos == subject.len() {
+                if pos == end {
                     !self.options.contains(MatchOptions::NOTEOL)
                 } else if multiline {
-                    code.newline.match_at(subject, pos, utf).is_some()
+                    code.newline.match_at(sub, pos, utf).is_some()
                 } else if !dollar_endonly {
                     !self.options.contains(MatchOptions::NOTEOL)
-                        && matches!(code.newline.match_at(subject, pos, utf), Some(len) if pos + len == subject.len())
+                        && matches!(code.newline.match_at(sub, pos, utf), Some(len) if pos + len == end)
                 } else {
                     false
                 }
             }
             AnchorKind::WordBoundary { negated, ucp } => {
                 let use_ucp = ucp && utf;
-                let before = if pos == 0 {
+                let before = if pos == start {
                     false
                 } else if utf {
-                    ucd::decode_utf8_before(subject, pos)
-                        .is_some_and(|(cp, _)| is_word_cp(cp, use_ucp))
+                    ucd::decode_utf8_before(sub, pos)
+                        .is_some_and(|(cp, p)| p >= start && is_word_cp(cp, use_ucp))
                 } else {
-                    is_word_cp(subject[pos - 1] as u32, false)
+                    is_word_cp(sub[pos - 1] as u32, false)
                 };
-                let after = if pos >= subject.len() {
+                let after = if pos >= end {
                     false
                 } else if utf {
-                    ucd::decode_utf8(subject, pos).is_some_and(|(cp, _)| is_word_cp(cp, use_ucp))
+                    ucd::decode_utf8(sub, pos).is_some_and(|(cp, _)| is_word_cp(cp, use_ucp))
                 } else {
-                    is_word_cp(subject[pos] as u32, false)
+                    is_word_cp(sub[pos] as u32, false)
                 };
                 (before != after) ^ negated
             }

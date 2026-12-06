@@ -5,8 +5,8 @@
 //! when [`CompileOptions::NO_START_OPTIMIZE`] is set.
 
 use crate::ast::{
-    AnchorKind, CharClass, ClassItem, GroupKind, HirArena, HirId, HirNode, ParsedPattern,
-    PosixClass, Shorthand,
+    AnchorKind, CharClass, ClassItem, CondKind, GroupKind, HirArena, HirId, HirNode, ParsedPattern,
+    PosixClass, Shorthand, VerbKind,
 };
 use crate::ir::{BitSet, StudyInfo};
 use crate::options::CompileOptions;
@@ -62,7 +62,13 @@ fn is_anchored(arena: &HirArena, root: HirId) -> bool {
                 let mut found = false;
                 for &item in items {
                     match arena.get(item) {
-                        HirNode::Empty | HirNode::KeepStart => continue,
+                        HirNode::Empty
+                        | HirNode::KeepStart
+                        | HirNode::Group {
+                            kind: GroupKind::Define,
+                            ..
+                        } => continue,
+                        HirNode::Verb { kind, .. } if *kind != VerbKind::Accept => continue,
                         _ => {
                             stack.push(item);
                             found = true;
@@ -87,7 +93,8 @@ fn is_anchored(arena: &HirArena, root: HirId) -> bool {
                     GroupKind::Capture(_)
                     | GroupKind::NonCapture
                     | GroupKind::Atomic
-                    | GroupKind::BranchReset,
+                    | GroupKind::BranchReset
+                    | GroupKind::ScriptRun { .. },
                 body,
                 ..
             } => stack.push(*body),
@@ -108,7 +115,13 @@ fn is_startline(arena: &HirArena, root: HirId) -> bool {
                 let mut found = false;
                 for &item in items {
                     match arena.get(item) {
-                        HirNode::Empty | HirNode::KeepStart => continue,
+                        HirNode::Empty
+                        | HirNode::KeepStart
+                        | HirNode::Group {
+                            kind: GroupKind::Define,
+                            ..
+                        } => continue,
+                        HirNode::Verb { kind, .. } if *kind != VerbKind::Accept => continue,
                         _ => {
                             stack.push(item);
                             found = true;
@@ -133,7 +146,8 @@ fn is_startline(arena: &HirArena, root: HirId) -> bool {
                     GroupKind::Capture(_)
                     | GroupKind::NonCapture
                     | GroupKind::Atomic
-                    | GroupKind::BranchReset,
+                    | GroupKind::BranchReset
+                    | GroupKind::ScriptRun { .. },
                 body,
                 ..
             } => stack.push(*body),
@@ -161,7 +175,10 @@ fn compute_min_len_bytes(arena: &HirArena, root: HirId) -> usize {
                 HirNode::Group { kind, body, .. } => {
                     if !matches!(
                         kind,
-                        GroupKind::Lookahead { .. } | GroupKind::Lookbehind { .. }
+                        GroupKind::Lookahead { .. }
+                            | GroupKind::Lookbehind { .. }
+                            | GroupKind::Define
+                            | GroupKind::ScanSubstring { .. }
                     ) {
                         stack.push((*body, false));
                     }
@@ -190,34 +207,58 @@ fn compute_min_len_bytes(arena: &HirArena, root: HirId) -> usize {
             | HirNode::KeepStart
             | HirNode::BackrefNum { .. }
             | HirNode::BackrefName { .. }
-            | HirNode::BackrefNameId { .. } => 0,
+            | HirNode::BackrefNameId { .. }
+            | HirNode::Recurse { .. }
+            | HirNode::Verb { .. } => 0,
             HirNode::Char { .. }
             | HirNode::Dot { .. }
             | HirNode::NotNewline
             | HirNode::AnyByte
             | HirNode::AnyNewline
             | HirNode::ExtGrapheme
-            | HirNode::Class(_) => 1,
-            HirNode::Concat(items) => items
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(mins[c.0 as usize])),
+            | HirNode::Class(_)
+            | HirNode::ExtClass(_) => 1,
+            HirNode::Concat(items) => {
+                // Stop summing if an `(*ACCEPT)` is reached, since it can succeed early.
+                let mut acc = 0usize;
+                for &c in items {
+                    if matches!(
+                        arena.get(c),
+                        HirNode::Verb {
+                            kind: VerbKind::Accept,
+                            ..
+                        }
+                    ) {
+                        break;
+                    }
+                    acc = acc.saturating_add(mins[c.0 as usize]);
+                }
+                acc
+            }
             HirNode::Alt(items) => items.iter().map(|c| mins[c.0 as usize]).min().unwrap_or(0),
             HirNode::Group { kind, body, .. } => match kind {
-                GroupKind::Lookahead { .. } | GroupKind::Lookbehind { .. } => 0,
+                GroupKind::Lookahead { .. }
+                | GroupKind::Lookbehind { .. }
+                | GroupKind::Define
+                | GroupKind::ScanSubstring { .. } => 0,
                 _ => mins[body.0 as usize],
             },
             HirNode::Repeat { child, min, .. } => {
                 mins[child.0 as usize].saturating_mul(*min as usize)
             }
             HirNode::Conditional {
+                cond,
                 yes_branch,
                 no_branch,
-                ..
-            } => {
-                let ym = mins[yes_branch.0 as usize];
-                let nm = no_branch.map_or(0, |nb| mins[nb.0 as usize]);
-                ym.min(nm)
-            }
+            } => match cond {
+                CondKind::Always(true) => mins[yes_branch.0 as usize],
+                CondKind::Always(false) => no_branch.map_or(0, |nb| mins[nb.0 as usize]),
+                _ => {
+                    let ym = mins[yes_branch.0 as usize];
+                    let nm = no_branch.map_or(0, |nb| mins[nb.0 as usize]);
+                    ym.min(nm)
+                }
+            },
         };
     }
     mins[root.0 as usize]
@@ -264,9 +305,14 @@ fn compute_start_bitmap(arena: &HirArena, root: HirId, utf: bool) -> Option<BitS
                         | HirNode::Anchor(_)
                         | HirNode::KeepStart
                         | HirNode::Group {
-                            kind: GroupKind::Lookahead { .. } | GroupKind::Lookbehind { .. },
+                            kind:
+                                GroupKind::Lookahead { .. }
+                                | GroupKind::Lookbehind { .. }
+                                | GroupKind::Define
+                                | GroupKind::ScanSubstring { .. },
                             ..
                         } => continue,
+                        HirNode::Verb { kind, .. } if *kind != VerbKind::Accept => continue,
                         _ => {
                             stack.push(item);
                             found = true;
@@ -291,7 +337,8 @@ fn compute_start_bitmap(arena: &HirArena, root: HirId, utf: bool) -> Option<BitS
                     GroupKind::Capture(_)
                     | GroupKind::NonCapture
                     | GroupKind::Atomic
-                    | GroupKind::BranchReset,
+                    | GroupKind::BranchReset
+                    | GroupKind::ScriptRun { .. },
                 body,
                 ..
             } => stack.push(*body),

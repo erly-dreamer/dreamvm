@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
-    AnchorKind, CharClass, ClassItem, CondKind, GroupKind, HirArena, HirId, HirNode, ParsedPattern,
-    PosixClass, RepeatMode, Shorthand,
+    AnchorKind, CharClass, ClassItem, CondKind, ExtClassAstOp, GroupKind, HirArena, HirId, HirNode,
+    ParsedPattern, PosixClass, RecurseTarget, RepeatMode, ScanTarget, Shorthand, VerbKind,
 };
 use crate::options::{Bsr, CompileError, CompileOptions, Newline};
 use crate::ucd;
@@ -41,7 +41,6 @@ const ERR_PARENS_NEST_LIMIT: i32 = 119;
 const ERR_NEVER_UTF: i32 = 173;
 const ERR_INVALID_UTF: i32 = 199;
 const ERR_UNKNOWN_VERB: i32 = 160;
-const ERR_UNSUPPORTED_FEATURE: i32 = 190;
 const ERR_COND_TOO_MANY_BRANCHES: i32 = 127;
 const ERR_SYNTAX: i32 = 124;
 
@@ -301,7 +300,7 @@ pub(crate) fn parse_pattern(
         name_to_id.insert(name, id);
     }
 
-    // Rewrite `BackrefName` / `CondKind::NamedGroupSet` to indexed IDs.
+    // Rewrite named backrefs, named conditionals, named recursions, and scan_substring targets.
     for node in &mut parser.arena.nodes {
         match node {
             HirNode::BackrefName {
@@ -325,8 +324,21 @@ pub(crate) fn parse_pattern(
                     turkish: *turkish,
                 };
             }
-            HirNode::Conditional { cond, .. } => {
-                if let CondKind::NamedGroupSet { name, offset } = cond {
+            HirNode::Recurse { target, offset } => {
+                if let RecurseTarget::Named(name) = target {
+                    let Some(&name_id) = name_to_id.get(name.as_str()) else {
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            *offset,
+                            format!("subroutine call to non-existent named subpattern `{name}`"),
+                        ));
+                    };
+                    let first_group = named_groups[name_id as usize][0];
+                    *target = RecurseTarget::Group(first_group);
+                }
+            }
+            HirNode::Conditional { cond, .. } => match cond {
+                CondKind::NamedGroupSet { name, offset } => {
                     let Some(&name_id) = name_to_id.get(name.as_str()) else {
                         return Err(CompileError::new(
                             ERR_NONEXISTENT_SUBPATTERN,
@@ -335,6 +347,51 @@ pub(crate) fn parse_pattern(
                         ));
                     };
                     *cond = CondKind::NamedGroupId(name_id);
+                }
+                CondKind::InRecursionNamed { name, offset } => {
+                    let Some(&name_id) = name_to_id.get(name.as_str()) else {
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            *offset,
+                            format!("reference to non-existent named subpattern `{name}`"),
+                        ));
+                    };
+                    *cond = CondKind::InRecursionNameId(name_id);
+                }
+                _ => {}
+            },
+            HirNode::Group {
+                kind: GroupKind::ScanSubstring { targets, resolved },
+                ..
+            } => {
+                resolved.clear();
+                for t in targets.iter() {
+                    match t {
+                        ScanTarget::Group { group, offset } => {
+                            if *group == 0 || *group > parser.max_group {
+                                return Err(CompileError::new(
+                                    ERR_NONEXISTENT_SUBPATTERN,
+                                    *offset,
+                                    format!(
+                                        "scan_substring reference to non-existent group {group}"
+                                    ),
+                                ));
+                            }
+                            resolved.push(*group);
+                        }
+                        ScanTarget::Named { name, offset } => {
+                            let Some(&name_id) = name_to_id.get(name.as_str()) else {
+                                return Err(CompileError::new(
+                                    ERR_NONEXISTENT_SUBPATTERN,
+                                    *offset,
+                                    format!(
+                                        "scan_substring reference to non-existent named group `{name}`"
+                                    ),
+                                ));
+                            };
+                            resolved.extend_from_slice(&named_groups[name_id as usize]);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -572,13 +629,10 @@ impl<'a> Parser<'a> {
         let open_offset = self.pos;
         self.pos += 1; // consume '('
 
-        // Check for `(*VERB)` mid-pattern (Phase 2 backtracking control verbs).
+        // Check for `(*...)` backtracking control verbs and verb-form groups.
         if self.peek() == Some(b'*') {
-            return Err(CompileError::new(
-                ERR_UNSUPPORTED_FEATURE,
-                open_offset,
-                "backtracking control verbs (*...) are not yet supported",
-            ));
+            self.pos += 1; // consume '*'
+            return self.parse_star_verb_or_group(open_offset);
         }
 
         if self.peek() != Some(b'?') {
@@ -622,7 +676,10 @@ impl<'a> Parser<'a> {
             b'=' => {
                 self.pos += 1;
                 self.push_frame(
-                    FrameKind::Group(GroupKind::Lookahead { positive: true }),
+                    FrameKind::Group(GroupKind::Lookahead {
+                        positive: true,
+                        atomic: true,
+                    }),
                     open_offset,
                     None,
                 )?;
@@ -630,10 +687,30 @@ impl<'a> Parser<'a> {
             b'!' => {
                 self.pos += 1;
                 self.push_frame(
-                    FrameKind::Group(GroupKind::Lookahead { positive: false }),
+                    FrameKind::Group(GroupKind::Lookahead {
+                        positive: false,
+                        atomic: true,
+                    }),
                     open_offset,
                     None,
                 )?;
+            }
+            b'*' => {
+                self.pos += 1;
+                self.push_frame(
+                    FrameKind::Group(GroupKind::Lookahead {
+                        positive: true,
+                        atomic: false,
+                    }),
+                    open_offset,
+                    None,
+                )?;
+            }
+            b'[' => {
+                self.pos += 1;
+                let ops = self.parse_extended_char_class(open_offset)?;
+                let id = self.arena.push(HirNode::ExtClass(ops));
+                self.push_item(id);
             }
             b'<' => {
                 self.pos += 1;
@@ -641,7 +718,10 @@ impl<'a> Parser<'a> {
                     Some(b'=') => {
                         self.pos += 1;
                         self.push_frame(
-                            FrameKind::Group(GroupKind::Lookbehind { positive: true }),
+                            FrameKind::Group(GroupKind::Lookbehind {
+                                positive: true,
+                                atomic: true,
+                            }),
                             open_offset,
                             None,
                         )?;
@@ -649,7 +729,21 @@ impl<'a> Parser<'a> {
                     Some(b'!') => {
                         self.pos += 1;
                         self.push_frame(
-                            FrameKind::Group(GroupKind::Lookbehind { positive: false }),
+                            FrameKind::Group(GroupKind::Lookbehind {
+                                positive: false,
+                                atomic: true,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                    }
+                    Some(b'*') => {
+                        self.pos += 1;
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookbehind {
+                                positive: true,
+                                atomic: false,
+                            }),
                             open_offset,
                             None,
                         )?;
@@ -700,11 +794,13 @@ impl<'a> Parser<'a> {
                         self.push_item(id);
                     }
                     Some(b'>') => {
-                        return Err(CompileError::new(
-                            ERR_UNSUPPORTED_FEATURE,
-                            open_offset,
-                            "subroutine calls (?P>name) are not yet supported",
-                        ));
+                        self.pos += 1;
+                        let name = self.parse_group_name(b')', open_offset)?;
+                        let id = self.arena.push(HirNode::Recurse {
+                            target: RecurseTarget::Named(name),
+                            offset: open_offset,
+                        });
+                        self.push_item(id);
                     }
                     _ => {
                         return Err(CompileError::new(
@@ -730,19 +826,46 @@ impl<'a> Parser<'a> {
             b'(' => {
                 self.parse_conditional_open(open_offset)?;
             }
-            b'R' | b'&' | b'0'..=b'9' | b'+' => {
-                return Err(CompileError::new(
-                    ERR_UNSUPPORTED_FEATURE,
-                    open_offset,
-                    "recursion and subroutine calls are not yet supported",
-                ));
+            b'R' => {
+                self.pos += 1;
+                if self.peek() != Some(b')') {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        self.pos,
+                        "expected ')' after (?R",
+                    ));
+                }
+                self.pos += 1;
+                let id = self.arena.push(HirNode::Recurse {
+                    target: RecurseTarget::Whole,
+                    offset: open_offset,
+                });
+                self.push_item(id);
+            }
+            b'&' => {
+                self.pos += 1;
+                let name = self.parse_group_name(b')', open_offset)?;
+                let id = self.arena.push(HirNode::Recurse {
+                    target: RecurseTarget::Named(name),
+                    offset: open_offset,
+                });
+                self.push_item(id);
+            }
+            b'0'..=b'9' | b'+' => {
+                let target = self.parse_numeric_subroutine_target(b')', open_offset)?;
+                let id = self.arena.push(HirNode::Recurse {
+                    target,
+                    offset: open_offset,
+                });
+                self.push_item(id);
             }
             b'-' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => {
-                return Err(CompileError::new(
-                    ERR_UNSUPPORTED_FEATURE,
-                    open_offset,
-                    "relative subroutine calls are not yet supported",
-                ));
+                let target = self.parse_numeric_subroutine_target(b')', open_offset)?;
+                let id = self.arena.push(HirNode::Recurse {
+                    target,
+                    offset: open_offset,
+                });
+                self.push_item(id);
             }
             b'i' | b'J' | b'm' | b'n' | b's' | b'U' | b'x' | b'r' | b'-' | b'^' => {
                 self.parse_inline_flags(open_offset)?;
@@ -756,6 +879,650 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(())
+    }
+
+    fn parse_numeric_subroutine_target(
+        &mut self,
+        terminator: u8,
+        open_offset: usize,
+    ) -> Result<RecurseTarget, CompileError> {
+        let sign = match self.peek() {
+            Some(b'+') => {
+                self.pos += 1;
+                1i8
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                -1i8
+            }
+            _ => 0i8,
+        };
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.peek() != Some(terminator) {
+            return Err(CompileError::new(
+                ERR_SYNTAX,
+                self.pos,
+                "expected closing delimiter in subroutine call",
+            ));
+        }
+        let digits = std::str::from_utf8(&self.pattern[start..self.pos]).expect("ascii");
+        self.pos += 1; // consume terminator
+        let num = parse_positive_u32(digits, start)?;
+        match sign {
+            0 => {
+                if num == 0 {
+                    Ok(RecurseTarget::Whole)
+                } else {
+                    Ok(RecurseTarget::Group(num))
+                }
+            }
+            1 => {
+                if num == 0 {
+                    return Err(CompileError::new(
+                        ERR_NONEXISTENT_SUBPATTERN,
+                        open_offset,
+                        "relative subroutine offset cannot be 0",
+                    ));
+                }
+                let target = self
+                    .next_group
+                    .checked_add(num)
+                    .ok_or_else(|| CompileError::new(ERR_SYNTAX, open_offset, "group overflow"))?;
+                Ok(RecurseTarget::Group(target))
+            }
+            -1 => {
+                if num == 0 || num > self.next_group {
+                    return Err(CompileError::new(
+                        ERR_NONEXISTENT_SUBPATTERN,
+                        open_offset,
+                        "relative subroutine reference out of range",
+                    ));
+                }
+                Ok(RecurseTarget::Group(self.next_group + 1 - num))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn parse_star_verb_or_group(&mut self, open_offset: usize) -> Result<(), CompileError> {
+        // Shorthand mark `(*:name)`
+        if self.peek() == Some(b':') {
+            self.pos += 1;
+            let arg = self.read_verb_arg(open_offset)?;
+            if arg.is_empty() || arg.len() > 255 {
+                return Err(CompileError::new(
+                    ERR_SYNTAX,
+                    open_offset,
+                    "invalid mark name length in (*:name)",
+                ));
+            }
+            let id = self.arena.push(HirNode::Verb {
+                kind: VerbKind::Mark,
+                arg: Some(arg),
+            });
+            self.push_item(id);
+            return Ok(());
+        }
+
+        // Read verb identifier up to `:` or `)`.
+        let name_start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            self.pos += 1;
+        }
+        let name_str = std::str::from_utf8(&self.pattern[name_start..self.pos])
+            .map_err(|_| CompileError::new(ERR_UNKNOWN_VERB, open_offset, "invalid verb name"))?;
+
+        match self.peek() {
+            Some(b':') => {
+                self.pos += 1; // consume ':'
+                // Check group-opening verbs first (body continues until matching ')').
+                match name_str {
+                    "pla" | "positive_lookahead" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookahead {
+                                positive: true,
+                                atomic: true,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "nla" | "negative_lookahead" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookahead {
+                                positive: false,
+                                atomic: true,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "plb" | "positive_lookbehind" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookbehind {
+                                positive: true,
+                                atomic: true,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "nlb" | "negative_lookbehind" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookbehind {
+                                positive: false,
+                                atomic: true,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "napla" | "non_atomic_positive_lookahead" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookahead {
+                                positive: true,
+                                atomic: false,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "naplb" | "non_atomic_positive_lookbehind" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::Lookbehind {
+                                positive: true,
+                                atomic: false,
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "atomic" => {
+                        self.push_frame(FrameKind::Group(GroupKind::Atomic), open_offset, None)?;
+                        return Ok(());
+                    }
+                    "script_run" | "sr" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::ScriptRun { atomic: false }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "atomic_script_run" | "asr" => {
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::ScriptRun { atomic: true }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    "scan_substring" | "scs" => {
+                        let targets = self.parse_scan_substring_targets(open_offset)?;
+                        self.push_frame(
+                            FrameKind::Group(GroupKind::ScanSubstring {
+                                targets,
+                                resolved: Vec::new(),
+                            }),
+                            open_offset,
+                            None,
+                        )?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+
+                // Backtracking control verb with `:arg` up to `)`.
+                let arg = self.read_verb_arg(open_offset)?;
+                if arg.len() > 255 {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        open_offset,
+                        "verb argument exceeds 255 bytes",
+                    ));
+                }
+                let kind = match name_str {
+                    "MARK" => {
+                        if arg.is_empty() {
+                            return Err(CompileError::new(
+                                ERR_SYNTAX,
+                                open_offset,
+                                "(*MARK) requires a non-empty name",
+                            ));
+                        }
+                        VerbKind::Mark
+                    }
+                    "ACCEPT" => VerbKind::Accept,
+                    "FAIL" | "F" => VerbKind::Fail,
+                    "PRUNE" => VerbKind::Prune,
+                    "SKIP" => VerbKind::Skip,
+                    "THEN" => VerbKind::Then,
+                    "COMMIT" => VerbKind::Commit,
+                    _ => {
+                        return Err(CompileError::new(
+                            ERR_UNKNOWN_VERB,
+                            open_offset,
+                            format!("unrecognized verb (*{name_str}:...)"),
+                        ));
+                    }
+                };
+                let arg_opt = (!arg.is_empty()).then_some(arg);
+                let id = self.arena.push(HirNode::Verb { kind, arg: arg_opt });
+                self.push_item(id);
+                Ok(())
+            }
+            Some(b')') => {
+                self.pos += 1; // consume ')'
+                let kind = match name_str {
+                    "ACCEPT" => VerbKind::Accept,
+                    "FAIL" | "F" => VerbKind::Fail,
+                    "PRUNE" => VerbKind::Prune,
+                    "SKIP" => VerbKind::Skip,
+                    "THEN" => VerbKind::Then,
+                    "COMMIT" => VerbKind::Commit,
+                    _ => {
+                        return Err(CompileError::new(
+                            ERR_UNKNOWN_VERB,
+                            open_offset,
+                            format!("unrecognized verb (*{name_str})"),
+                        ));
+                    }
+                };
+                let id = self.arena.push(HirNode::Verb { kind, arg: None });
+                self.push_item(id);
+                Ok(())
+            }
+            _ => Err(CompileError::new(
+                ERR_MISSING_CLOSING_PAREN,
+                open_offset,
+                "unterminated (*...) verb",
+            )),
+        }
+    }
+
+    fn read_verb_arg(&mut self, open_offset: usize) -> Result<Vec<u8>, CompileError> {
+        let start = self.pos;
+        let Some(rel) = self.pattern[self.pos..].iter().position(|&c| c == b')') else {
+            return Err(CompileError::new(
+                ERR_MISSING_CLOSING_PAREN,
+                open_offset,
+                "unterminated (*VERB:arg)",
+            ));
+        };
+        let arg = self.pattern[start..start + rel].to_vec();
+        self.pos = start + rel + 1;
+        Ok(arg)
+    }
+
+    fn parse_scan_substring_targets(
+        &mut self,
+        open_offset: usize,
+    ) -> Result<Vec<ScanTarget>, CompileError> {
+        if self.peek() != Some(b'(') {
+            return Err(CompileError::new(
+                ERR_SYNTAX,
+                self.pos,
+                "expected '(' group list after (*scan_substring:",
+            ));
+        }
+        self.pos += 1; // consume '('
+        let mut targets = Vec::new();
+        loop {
+            while self.peek().is_some_and(|c| c == b' ' || c == b'\t') {
+                self.pos += 1;
+            }
+            let item_off = self.pos;
+            match self.peek() {
+                Some(b'<') => {
+                    self.pos += 1;
+                    let name = self.parse_group_name(b'>', item_off)?;
+                    targets.push(ScanTarget::Named {
+                        name,
+                        offset: item_off,
+                    });
+                }
+                Some(b'\'') => {
+                    self.pos += 1;
+                    let name = self.parse_group_name(b'\'', item_off)?;
+                    targets.push(ScanTarget::Named {
+                        name,
+                        offset: item_off,
+                    });
+                }
+                Some(b'+') => {
+                    self.pos += 1;
+                    let start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    let d = parse_positive_u32(
+                        std::str::from_utf8(&self.pattern[start..self.pos]).expect("ascii"),
+                        start,
+                    )?;
+                    let g = self
+                        .next_group
+                        .checked_add(d)
+                        .ok_or_else(|| CompileError::new(ERR_SYNTAX, item_off, "group overflow"))?;
+                    targets.push(ScanTarget::Group {
+                        group: g,
+                        offset: item_off,
+                    });
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    let start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    let d = parse_positive_u32(
+                        std::str::from_utf8(&self.pattern[start..self.pos]).expect("ascii"),
+                        start,
+                    )?;
+                    if d == 0 || d > self.next_group {
+                        return Err(CompileError::new(
+                            ERR_NONEXISTENT_SUBPATTERN,
+                            item_off,
+                            "relative group out of range in scan_substring",
+                        ));
+                    }
+                    targets.push(ScanTarget::Group {
+                        group: self.next_group + 1 - d,
+                        offset: item_off,
+                    });
+                }
+                Some(b'0'..=b'9') => {
+                    let start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    let g = parse_positive_u32(
+                        std::str::from_utf8(&self.pattern[start..self.pos]).expect("ascii"),
+                        start,
+                    )?;
+                    targets.push(ScanTarget::Group {
+                        group: g,
+                        offset: item_off,
+                    });
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        item_off,
+                        "invalid capture reference in (*scan_substring:(...))",
+                    ));
+                }
+            }
+            while self.peek().is_some_and(|c| c == b' ' || c == b'\t') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b')') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        open_offset,
+                        "expected ',' or ')' in (*scan_substring:(...))",
+                    ));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err(CompileError::new(
+                ERR_SYNTAX,
+                open_offset,
+                "empty group list in (*scan_substring:())",
+            ));
+        }
+        Ok(targets)
+    }
+
+    fn parse_extended_char_class(
+        &mut self,
+        open_offset: usize,
+    ) -> Result<Vec<ExtClassAstOp>, CompileError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum OpTok {
+            LParen,
+            LBracket, // nested (?[ ... ])
+            Not,
+            And,
+            Or,
+            Sub,
+            Xor,
+        }
+        fn prec(op: OpTok) -> u8 {
+            match op {
+                OpTok::Not => 3,
+                OpTok::And => 2,
+                OpTok::Or | OpTok::Sub | OpTok::Xor => 1,
+                OpTok::LParen | OpTok::LBracket => 0,
+            }
+        }
+        fn push_op(out: &mut Vec<ExtClassAstOp>, op: OpTok) {
+            match op {
+                OpTok::Not => out.push(ExtClassAstOp::Not),
+                OpTok::And => out.push(ExtClassAstOp::And),
+                OpTok::Or => out.push(ExtClassAstOp::Or),
+                OpTok::Sub => out.push(ExtClassAstOp::Sub),
+                OpTok::Xor => out.push(ExtClassAstOp::Xor),
+                OpTok::LParen | OpTok::LBracket => {}
+            }
+        }
+
+        let mut out: Vec<ExtClassAstOp> = Vec::new();
+        let mut ops: Vec<OpTok> = vec![OpTok::LBracket];
+        let mut expect_operand = true;
+
+        while self.pos < self.pattern.len() {
+            let b = self.pattern[self.pos];
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+                continue;
+            }
+            if b == b'#' && self.flags.extended {
+                while self.pos < self.pattern.len() && self.pattern[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+                continue;
+            }
+
+            if b == b']' && self.peek_at(1) == Some(b')') {
+                if expect_operand {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        self.pos,
+                        "expected operand before ]) in extended character class",
+                    ));
+                }
+                self.pos += 2;
+                let mut closed = false;
+                while let Some(top) = ops.pop() {
+                    if top == OpTok::LBracket {
+                        closed = true;
+                        break;
+                    }
+                    if top == OpTok::LParen {
+                        return Err(CompileError::new(
+                            ERR_MISSING_CLOSING_PAREN,
+                            open_offset,
+                            "unclosed '(' inside (?[...])",
+                        ));
+                    }
+                    push_op(&mut out, top);
+                }
+                if !closed {
+                    return Err(CompileError::new(
+                        ERR_SYNTAX,
+                        open_offset,
+                        "unmatched ]) in extended character class",
+                    ));
+                }
+                if ops.is_empty() {
+                    if out.is_empty() {
+                        return Err(CompileError::new(
+                            ERR_SYNTAX,
+                            open_offset,
+                            "empty extended character class (?[])",
+                        ));
+                    }
+                    return Ok(out);
+                }
+                expect_operand = false;
+                continue;
+            }
+
+            if expect_operand {
+                match b {
+                    b'!' => {
+                        self.pos += 1;
+                        ops.push(OpTok::Not);
+                    }
+                    b'(' => {
+                        if self.peek_at(1) == Some(b'?') && self.peek_at(2) == Some(b'[') {
+                            self.pos += 3;
+                            ops.push(OpTok::LBracket);
+                        } else {
+                            self.pos += 1;
+                            ops.push(OpTok::LParen);
+                        }
+                    }
+                    b'[' => {
+                        let cls = self.parse_char_class()?;
+                        out.push(ExtClassAstOp::Atom(cls));
+                        expect_operand = false;
+                    }
+                    b'\\' => {
+                        let esc_offset = self.pos;
+                        self.pos += 1;
+                        let Some(eb) = self.peek() else {
+                            return Err(CompileError::new(
+                                ERR_END_BACKSLASH,
+                                esc_offset,
+                                "\\ at end of pattern",
+                            ));
+                        };
+                        let item = match eb {
+                            b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'h' | b'H' | b'v' | b'V' => {
+                                self.pos += 1;
+                                let (kind, neg) = shorthand_from_byte(eb);
+                                ClassItem::Shorthand { kind, negated: neg }
+                            }
+                            b'p' | b'P' => {
+                                let p_neg = eb == b'P';
+                                self.pos += 1;
+                                let (prop, caret_inv) = self.parse_unicode_property(esc_offset)?;
+                                ClassItem::Property {
+                                    prop,
+                                    negated: p_neg ^ caret_inv,
+                                }
+                            }
+                            _ => {
+                                let cp = self.parse_char_escape(esc_offset, true)?;
+                                ClassItem::Single(cp)
+                            }
+                        };
+                        out.push(ExtClassAstOp::Atom(CharClass {
+                            negated: false,
+                            caseless: self.flags.caseless,
+                            ucp: self.flags.ucp,
+                            utf: self.utf,
+                            restrict: self.flags.caseless_restrict,
+                            turkish: self.flags.turkish_casing,
+                            items: vec![item],
+                        }));
+                        expect_operand = false;
+                    }
+                    _ => {
+                        return Err(CompileError::new(
+                            ERR_SYNTAX,
+                            self.pos,
+                            "unexpected token in extended character class (?[...])",
+                        ));
+                    }
+                }
+            } else {
+                match b {
+                    b')' => {
+                        self.pos += 1;
+                        let mut matched = false;
+                        while let Some(top) = ops.pop() {
+                            if top == OpTok::LParen {
+                                matched = true;
+                                break;
+                            }
+                            if top == OpTok::LBracket {
+                                return Err(CompileError::new(
+                                    ERR_UNMATCHED_CLOSING_PAREN,
+                                    self.pos - 1,
+                                    "unmatched ')' inside (?[...])",
+                                ));
+                            }
+                            push_op(&mut out, top);
+                        }
+                        if !matched {
+                            return Err(CompileError::new(
+                                ERR_UNMATCHED_CLOSING_PAREN,
+                                self.pos - 1,
+                                "unmatched ')' inside (?[...])",
+                            ));
+                        }
+                    }
+                    b'&' | b'+' | b'|' | b'-' | b'^' => {
+                        let cur_op = match b {
+                            b'&' => OpTok::And,
+                            b'+' | b'|' => OpTok::Or,
+                            b'-' => OpTok::Sub,
+                            b'^' => OpTok::Xor,
+                            _ => unreachable!(),
+                        };
+                        self.pos += 1;
+                        while let Some(&top) = ops.last() {
+                            if top == OpTok::LParen || top == OpTok::LBracket {
+                                break;
+                            }
+                            if prec(top) >= prec(cur_op) {
+                                push_op(&mut out, ops.pop().expect("non-empty"));
+                            } else {
+                                break;
+                            }
+                        }
+                        ops.push(cur_op);
+                        expect_operand = true;
+                    }
+                    _ => {
+                        return Err(CompileError::new(
+                            ERR_SYNTAX,
+                            self.pos,
+                            "expected operator or ]) in extended character class (?[...])",
+                        ));
+                    }
+                }
+            }
+        }
+
+        Err(CompileError::new(
+            ERR_MISSING_CLOSING_PAREN,
+            open_offset,
+            "unterminated extended character class (?[...])",
+        ))
     }
 
     fn parse_inline_flags(&mut self, open_offset: usize) -> Result<(), CompileError> {
@@ -881,29 +1648,56 @@ impl<'a> Parser<'a> {
     fn parse_conditional_open(&mut self, open_offset: usize) -> Result<(), CompileError> {
         self.pos += 1; // consume inner '('
 
-        // Check for assertion condition `(?(?=...)...)` / `(?(?!...)...)` / `(?(?<=...)...)` / `(?(?<!...)...)`.
+        // Check for assertion condition `(?(?=...)...)` / `(?(?!...)...)` / `(?(?*...)...)` /
+        // `(?(?<=...)...)` / `(?(?<!...)...)` / `(?(?<*...)...)`.
         if self.peek() == Some(b'?') {
             let assert_offset = self.pos - 1;
             self.pos += 1;
             let assert_kind = match self.peek() {
                 Some(b'=') => {
                     self.pos += 1;
-                    GroupKind::Lookahead { positive: true }
+                    GroupKind::Lookahead {
+                        positive: true,
+                        atomic: true,
+                    }
                 }
                 Some(b'!') => {
                     self.pos += 1;
-                    GroupKind::Lookahead { positive: false }
+                    GroupKind::Lookahead {
+                        positive: false,
+                        atomic: true,
+                    }
+                }
+                Some(b'*') => {
+                    self.pos += 1;
+                    GroupKind::Lookahead {
+                        positive: true,
+                        atomic: false,
+                    }
                 }
                 Some(b'<') => {
                     self.pos += 1;
                     match self.peek() {
                         Some(b'=') => {
                             self.pos += 1;
-                            GroupKind::Lookbehind { positive: true }
+                            GroupKind::Lookbehind {
+                                positive: true,
+                                atomic: true,
+                            }
                         }
                         Some(b'!') => {
                             self.pos += 1;
-                            GroupKind::Lookbehind { positive: false }
+                            GroupKind::Lookbehind {
+                                positive: false,
+                                atomic: true,
+                            }
+                        }
+                        Some(b'*') => {
+                            self.pos += 1;
+                            GroupKind::Lookbehind {
+                                positive: true,
+                                atomic: false,
+                            }
                         }
                         _ => {
                             return Err(CompileError::new(
@@ -946,17 +1740,27 @@ impl<'a> Parser<'a> {
         let cond_str = std::str::from_utf8(cond_bytes)
             .map_err(|_| CompileError::new(ERR_SYNTAX, cond_start, "invalid conditional header"))?;
 
-        let cond = if cond_str == "DEFINE"
-            || cond_str == "R"
-            || cond_str.starts_with("R&")
-            || (cond_str.starts_with('R') && cond_str[1..].bytes().all(|b| b.is_ascii_digit()))
-            || cond_str.starts_with("VERSION")
+        if cond_str == "DEFINE" {
+            self.push_frame(FrameKind::Group(GroupKind::Define), open_offset, None)?;
+            return Ok(());
+        }
+
+        let cond = if cond_str == "R" {
+            CondKind::InRecursion(0)
+        } else if let Some(rest) = cond_str.strip_prefix("R&") {
+            validate_name(rest, cond_start)?;
+            CondKind::InRecursionNamed {
+                name: rest.to_owned(),
+                offset: cond_start,
+            }
+        } else if let Some(rest) = cond_str.strip_prefix('R')
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(CompileError::new(
-                ERR_UNSUPPORTED_FEATURE,
-                cond_start,
-                format!("conditional (({cond_str})) is not yet supported"),
-            ));
+            let num = parse_positive_u32(rest, cond_start)?;
+            CondKind::InRecursion(num)
+        } else if let Some(rest) = cond_str.strip_prefix("VERSION") {
+            CondKind::Always(parse_version_condition(rest, cond_start)?)
         } else if let Some(inner) = cond_str
             .strip_prefix('<')
             .and_then(|s| s.strip_suffix('>'))
@@ -1038,6 +1842,13 @@ impl<'a> Parser<'a> {
         let alt_offset = self.pos;
         self.pos += 1;
         let frame = self.frames.last_mut().expect("frame present");
+        if matches!(frame.kind, FrameKind::Group(GroupKind::Define)) {
+            return Err(CompileError::new(
+                ERR_COND_TOO_MANY_BRANCHES,
+                alt_offset,
+                "DEFINE group contains more than one branch",
+            ));
+        }
         if matches!(frame.kind, FrameKind::Conditional { .. }) && !frame.alts.is_empty() {
             return Err(CompileError::new(
                 ERR_COND_TOO_MANY_BRANCHES,
@@ -1208,7 +2019,7 @@ impl<'a> Parser<'a> {
         };
         if matches!(
             self.arena.get(child),
-            HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Repeat { .. }
+            HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Repeat { .. } | HirNode::Verb { .. }
         ) {
             return Err(CompileError::new(
                 ERR_NOTHING_TO_REPEAT,
@@ -1389,12 +2200,23 @@ impl<'a> Parser<'a> {
 
     fn parse_g_backref(&mut self, esc_offset: usize) -> Result<(), CompileError> {
         match self.peek() {
-            Some(b'<' | b'\'') => {
-                return Err(CompileError::new(
-                    ERR_UNSUPPORTED_FEATURE,
-                    esc_offset,
-                    "subroutine calls \\g<...> / \\g'...' are not yet supported",
-                ));
+            Some(delim @ (b'<' | b'\'')) => {
+                let term = if delim == b'<' { b'>' } else { b'\'' };
+                self.pos += 1;
+                let target = match self.peek() {
+                    Some(b'+' | b'-' | b'0'..=b'9') => {
+                        self.parse_numeric_subroutine_target(term, esc_offset)?
+                    }
+                    _ => {
+                        let name = self.parse_group_name(term, esc_offset)?;
+                        RecurseTarget::Named(name)
+                    }
+                };
+                let id = self.arena.push(HirNode::Recurse {
+                    target,
+                    offset: esc_offset,
+                });
+                self.push_item(id);
             }
             Some(b'{') => {
                 self.pos += 1;
@@ -1445,11 +2267,12 @@ impl<'a> Parser<'a> {
                 } else if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
                     let num = parse_positive_u32(inner, start)?;
                     if num == 0 {
-                        return Err(CompileError::new(
-                            ERR_UNSUPPORTED_FEATURE,
-                            esc_offset,
-                            "\\g{0} recursion is not yet supported",
-                        ));
+                        let id = self.arena.push(HirNode::Recurse {
+                            target: RecurseTarget::Whole,
+                            offset: esc_offset,
+                        });
+                        self.push_item(id);
+                        return Ok(());
                     }
                     let id = self.arena.push(HirNode::BackrefNum {
                         group: num,
@@ -1496,11 +2319,12 @@ impl<'a> Parser<'a> {
                     self.next_group + 1 - num
                 } else {
                     if num == 0 {
-                        return Err(CompileError::new(
-                            ERR_UNSUPPORTED_FEATURE,
-                            esc_offset,
-                            "\\g0 recursion is not yet supported",
-                        ));
+                        let id = self.arena.push(HirNode::Recurse {
+                            target: RecurseTarget::Whole,
+                            offset: esc_offset,
+                        });
+                        self.push_item(id);
+                        return Ok(());
                     }
                     num
                 };
@@ -2147,6 +2971,28 @@ impl<'a> Parser<'a> {
                         format!("conditional reference to non-existent subpattern {group}"),
                     ));
                 }
+                HirNode::Conditional {
+                    cond: CondKind::InRecursion(group),
+                    ..
+                } if *group > total => {
+                    return Err(CompileError::new(
+                        ERR_NONEXISTENT_SUBPATTERN,
+                        0,
+                        format!(
+                            "conditional recursion check references non-existent group {group}"
+                        ),
+                    ));
+                }
+                HirNode::Recurse {
+                    target: RecurseTarget::Group(group),
+                    offset,
+                } if *group == 0 || *group > total => {
+                    return Err(CompileError::new(
+                        ERR_NONEXISTENT_SUBPATTERN,
+                        *offset,
+                        format!("subroutine call to non-existent subpattern {group}"),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -2214,6 +3060,36 @@ fn parse_positive_u32(s: &str, offset: usize) -> Result<u32, CompileError> {
     }
     s.parse::<u32>()
         .map_err(|_| CompileError::new(ERR_SYNTAX, offset, "integer out of range"))
+}
+
+/// Evaluate `(?(VERSION>=M.m)...)` or `(?(VERSION=M.m)...)` against PCRE2 10.47.
+fn parse_version_condition(rest: &str, offset: usize) -> Result<bool, CompileError> {
+    const CURRENT_MAJOR: u32 = 10;
+    const CURRENT_MINOR: u32 = 47;
+
+    let (ge, ver_str) = if let Some(s) = rest.strip_prefix(">=") {
+        (true, s)
+    } else if let Some(s) = rest.strip_prefix('=') {
+        (false, s)
+    } else {
+        return Err(CompileError::new(
+            ERR_SYNTAX,
+            offset,
+            "invalid VERSION condition (expected = or >=)",
+        ));
+    };
+
+    let (maj_s, min_s) = match ver_str.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (ver_str, "0"),
+    };
+    let major = parse_positive_u32(maj_s, offset)?;
+    let minor = parse_positive_u32(min_s, offset)?;
+    if ge {
+        Ok((CURRENT_MAJOR, CURRENT_MINOR) >= (major, minor))
+    } else {
+        Ok((CURRENT_MAJOR, CURRENT_MINOR) == (major, minor))
+    }
 }
 
 /// Try to parse `{m}`, `{m,}`, `{,n}`, or `{m,n}` starting at `pattern[pos] == b'{'`.
@@ -2361,17 +3237,21 @@ fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, Compil
         }
 
         let computed: Option<(u32, u32)> = match arena.get(id) {
-            HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart => Some((0, 0)),
+            HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
+                Some((0, 0))
+            }
             HirNode::Char { .. }
             | HirNode::Dot { .. }
             | HirNode::NotNewline
             | HirNode::AnyByte
-            | HirNode::Class(_) => Some((1, 1)),
+            | HirNode::Class(_)
+            | HirNode::ExtClass(_) => Some((1, 1)),
             HirNode::AnyNewline => Some((1, 2)),
             HirNode::ExtGrapheme
             | HirNode::BackrefNum { .. }
             | HirNode::BackrefName { .. }
-            | HirNode::BackrefNameId { .. } => None,
+            | HirNode::BackrefNameId { .. }
+            | HirNode::Recurse { .. } => None,
             HirNode::Concat(items) => {
                 let mut mn = 0u32;
                 let mut mx = 0u32;
@@ -2403,7 +3283,9 @@ fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, Compil
                 ok.then_some((mn, mx))
             }
             HirNode::Group { kind, body, .. } => match kind {
-                GroupKind::Lookahead { .. } => Some((0, 0)),
+                GroupKind::Lookahead { .. }
+                | GroupKind::Define
+                | GroupKind::ScanSubstring { .. } => Some((0, 0)),
                 GroupKind::Lookbehind { .. } => {
                     let Some((bmin, bmax)) = bounds[body.0 as usize] else {
                         return Err(CompileError::new(
@@ -2433,7 +3315,8 @@ fn validate_lookbehinds(arena: &mut HirArena, root: HirId) -> Result<u32, Compil
                 GroupKind::Capture(_)
                 | GroupKind::NonCapture
                 | GroupKind::Atomic
-                | GroupKind::BranchReset => bounds[body.0 as usize],
+                | GroupKind::BranchReset
+                | GroupKind::ScriptRun { .. } => bounds[body.0 as usize],
             },
             HirNode::Repeat {
                 child, min, max, ..

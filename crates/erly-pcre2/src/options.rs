@@ -430,6 +430,29 @@ impl fmt::Display for MatchError {
 
 impl std::error::Error for MatchError {}
 
+/// Error returned when decoding a serialized [`Code`](crate::Code) fails validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    /// Human-readable reason the binary IR was rejected.
+    pub message: String,
+}
+
+impl DecodeError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid ERLYRE01 bytecode: {}", self.message)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
 /// Outcome of one bounded execution slice of [`MatchState::step`](crate::MatchState::step).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {

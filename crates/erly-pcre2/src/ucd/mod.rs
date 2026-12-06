@@ -642,3 +642,113 @@ pub(crate) fn match_grapheme_cluster(subject: &[u8], pos: usize, utf: bool) -> O
 
     Some(cur)
 }
+
+/// Check whether `subject[start..end]` is a valid PCRE2 10.47 script run
+/// (`(*script_run:...)` / `(*atomic_script_run:...)`).
+///
+/// Rules (PCRE2 10.47 / UTS #39):
+/// - In non-UTF mode, all runs are valid.
+/// - All decimal digits (`Nd`) in the run must belong to the same decimal digit set.
+/// - All non-`Common`/non-`Inherited` characters must share at least one common script
+///   (via `Script_Extensions`), OR all belong to one of the three East Asian multi-script
+///   sets: Japanese (`Han` + `Hiragana` + `Katakana`), Taiwanese (`Han` + `Bopomofo`),
+///   or Korean (`Han` + `Hangul`).
+pub(crate) fn is_valid_script_run(subject: &[u8], start: usize, end: usize, utf: bool) -> bool {
+    if !utf || start >= end {
+        return true;
+    }
+
+    // Script IDs assigned deterministically by `gen-pcre2-ucd`:
+    // 0 = Unknown, 1 = Common, 2 = Inherited.
+    const SCRIPT_COMMON: u8 = 1;
+    const SCRIPT_INHERITED: u8 = 2;
+
+    let han_id = lookup_alias_u8(SCRIPT_ALIASES, "han").unwrap_or(255);
+    let hira_id = lookup_alias_u8(SCRIPT_ALIASES, "hiragana").unwrap_or(255);
+    let kata_id = lookup_alias_u8(SCRIPT_ALIASES, "katakana").unwrap_or(255);
+    let bopo_id = lookup_alias_u8(SCRIPT_ALIASES, "bopomofo").unwrap_or(255);
+    let hang_id = lookup_alias_u8(SCRIPT_ALIASES, "hangul").unwrap_or(255);
+
+    let mut required_scripts: Option<Vec<u8>> = None;
+    let mut allow_japanese = true;
+    let mut allow_taiwanese = true;
+    let mut allow_korean = true;
+    let mut digit_base: Option<u32> = None;
+
+    let mut pos = start;
+    while pos < end {
+        let Some((cp, next)) = decode_utf8(subject, pos) else {
+            return false;
+        };
+        pos = next;
+        let rec = record(cp);
+
+        // 1. Decimal digit set consistency check.
+        if rec.gc == GC_ND {
+            let base = decimal_digit_zero_base(cp);
+            if let Some(prev_base) = digit_base {
+                if prev_base != base {
+                    return false;
+                }
+            } else {
+                digit_base = Some(base);
+            }
+        }
+
+        // 2. Script / Script_Extensions check.
+        let single_buf = [rec.script];
+        let cp_scripts: &[u8] = if rec.scx_idx == 0 {
+            if rec.script == SCRIPT_COMMON || rec.script == SCRIPT_INHERITED {
+                continue;
+            }
+            &single_buf
+        } else {
+            let s = rec.scx_idx as usize;
+            let len = SCX_LISTS[s] as usize;
+            &SCX_LISTS[s + 1..s + 1 + len]
+        };
+
+        if allow_japanese {
+            allow_japanese = cp_scripts
+                .iter()
+                .any(|&s| s == han_id || s == hira_id || s == kata_id);
+        }
+        if allow_taiwanese {
+            allow_taiwanese = cp_scripts.iter().any(|&s| s == han_id || s == bopo_id);
+        }
+        if allow_korean {
+            allow_korean = cp_scripts.iter().any(|&s| s == han_id || s == hang_id);
+        }
+
+        match &mut required_scripts {
+            None => {
+                required_scripts = Some(cp_scripts.to_vec());
+            }
+            Some(req) => {
+                req.retain(|s| cp_scripts.contains(s));
+            }
+        }
+
+        let single_ok = required_scripts.as_ref().is_none_or(|req| !req.is_empty());
+        if !single_ok && !allow_japanese && !allow_taiwanese && !allow_korean {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Return the code point of digit `0` for any `Nd` decimal digit code point.
+fn decimal_digit_zero_base(cp: u32) -> u32 {
+    // Mathematical Alphanumeric Symbols contain 5 contiguous 10-digit blocks starting at U+1D7CE.
+    if (0x1D7CE..=0x1D7FF).contains(&cp) {
+        return 0x1D7CE + ((cp - 0x1D7CE) / 10) * 10;
+    }
+    let mut base = cp;
+    let mut steps = 0u32;
+    while base > 0 && steps < 9 && record(base - 1).gc == GC_ND {
+        base -= 1;
+        steps += 1;
+    }
+    base
+}

@@ -55,7 +55,7 @@ impl BitSet {
 }
 
 /// Extended Unicode / general character class compiled into `Code::xclasses`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct XClass {
     pub negated: bool,
     /// Fast-path bitmap for `cp < 256` (pre-negation, i.e., positive membership).
@@ -128,8 +128,82 @@ fn binary_search_ranges(ranges: &[(u32, u32)], cp: u32) -> bool {
     idx < ranges.len() && ranges[idx].0 <= cp
 }
 
+/// Postfix operation in an extended character class `(?[...])`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtClassOp {
+    AtomXClass(u32),
+    Not,
+    And,
+    Or,
+    Sub,
+    Xor,
+}
+
+/// Compiled extended character class (`(?[...])`) stored in `Code::ext_classes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtClass {
+    pub ops: Vec<ExtClassOp>,
+}
+
+impl ExtClass {
+    /// Evaluate the RPN boolean expression for `cp`.
+    pub(crate) fn matches(&self, cp: u32, xclasses: &[XClass]) -> bool {
+        let mut stack: Vec<bool> = Vec::with_capacity(8);
+        for &op in &self.ops {
+            match op {
+                ExtClassOp::AtomXClass(idx) => {
+                    stack.push(xclasses[idx as usize].matches(cp));
+                }
+                ExtClassOp::Not => {
+                    if let Some(top) = stack.last_mut() {
+                        *top = !*top;
+                    }
+                }
+                ExtClassOp::And => {
+                    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+                        stack.push(a && b);
+                    }
+                }
+                ExtClassOp::Or => {
+                    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+                        stack.push(a || b);
+                    }
+                }
+                ExtClassOp::Sub => {
+                    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+                        stack.push(a && !b);
+                    }
+                }
+                ExtClassOp::Xor => {
+                    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+                        stack.push(a ^ b);
+                    }
+                }
+            }
+        }
+        stack.pop().unwrap_or(false)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.ops.len() * std::mem::size_of::<ExtClassOp>()
+    }
+}
+
+/// Backtracking control verb instruction payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerbOp {
+    Accept,
+    Fail,
+    Mark(u32),
+    Prune,
+    Skip,
+    SkipMark(u32),
+    Then,
+    Commit,
+}
+
 /// One bytecode instruction executed by the resumable backtracking VM.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Insn {
     /// Pattern matched; subject to `NOTEMPTY` / `NOTEMPTY_ATSTART` validation.
     Match,
@@ -137,6 +211,8 @@ pub(crate) enum Insn {
     Jump(u32),
     /// Push backtrack choice `second`, continue at `first`.
     Split { first: u32, second: u32 },
+    /// Alternation split: same as `Split`, but tagged as an alternation boundary for `(*THEN)`.
+    AltSplit { first: u32, second: u32 },
     /// Match an exact byte slice `code.literals[offset..offset + len]`.
     LiteralBytes { offset: u32, len: u32 },
     /// Match a single code point (UTF mode) or raw byte (non-UTF mode).
@@ -160,6 +236,8 @@ pub(crate) enum Insn {
     Bitset { idx: u32 },
     /// Match one character (or byte in non-UTF mode) against `code.xclasses[idx]`.
     XClass { idx: u32 },
+    /// Match one character (or byte in non-UTF mode) against `code.ext_classes[idx]`.
+    ExtClass { idx: u32 },
     /// Zero-width assertion (`^`, `$`, `\A`, `\z`, `\Z`, `\G`, `\b`, `\B`).
     Anchor(AnchorKind),
     /// `\K`: reset match start (`cap[0].start`) to current `pos`.
@@ -168,6 +246,10 @@ pub(crate) enum Insn {
     SaveStart(u32),
     /// Commit capture `(pending_start, pos)` for 1-based `group`.
     SaveEnd(u32),
+    /// Return from a subroutine call to `group` if currently executing a call to `group`.
+    GroupReturn(u32),
+    /// Invoke whole-pattern recursion (`group == 0`) or subroutine call (`group >= 1`).
+    Call { group: u32 },
     /// Match backreference to 1-based `group`.
     Backref {
         group: u32,
@@ -186,10 +268,11 @@ pub(crate) enum Insn {
     AtomicStart,
     /// Leave atomic group, discarding choice frames back to matching `AtomicStart`.
     AtomicEnd,
-    /// Enter lookahead or lookbehind assertion.
+    /// Enter lookahead or lookbehind assertion (`atomic = false` for `(?*...)` / `(?<*...)`).
     LookaroundStart {
         positive: bool,
         behind: bool,
+        atomic: bool,
         after: u32,
     },
     /// Step backward `min_chars..=max_chars` characters at the start of a lookbehind branch.
@@ -204,14 +287,31 @@ pub(crate) enum Insn {
         yes_pc: u32,
         no_pc: u32,
     },
+    /// Branch on whether currently inside recursion (`group == 0`: any; `group >= 1`: specific group).
+    CondInRecursion { group: u32, yes_pc: u32, no_pc: u32 },
+    /// Branch on whether currently inside recursion of any group with `name_id`.
+    CondInRecursionNamed {
+        name_id: u32,
+        yes_pc: u32,
+        no_pc: u32,
+    },
     /// Conditional assertion `(?(?=...)yes|no)` / `(?(?<=...)yes|no)`.
     CondAssertStart {
         positive: bool,
         behind: bool,
+        atomic: bool,
         yes_pc: u32,
         no_pc: u32,
     },
-    /// Save current `pos` in nullable-loop progress slot `slot`.
+    /// Backtracking control verb (`(*ACCEPT)`, `(*FAIL)`, `(*PRUNE)`, `(*SKIP)`, `(*THEN)`, `(*COMMIT)`, `(*MARK)`).
+    Verb { op: VerbOp, mark: Option<u32> },
+    /// Validate that `subject[progress_slots[start_slot]..pos]` is a valid Unicode script run.
+    CheckScriptRun { start_slot: u32 },
+    /// Enter `(*scan_substring:(...)...)` targeting `code.scan_lists[list_id]`.
+    ScanSubStart { list_id: u32, after: u32 },
+    /// Leave `(*scan_substring:...)`, restoring outer subject slice and position.
+    ScanSubEnd,
+    /// Save current `pos` in nullable-loop or script-run progress slot `slot`.
     SaveProgress { slot: u32 },
     /// If `pos == progress_slots[slot]`, jump to `exit_pc` to prevent empty-match infinite loops.
     CheckProgressOrExit { slot: u32, exit_pc: u32 },
@@ -235,7 +335,7 @@ pub(crate) enum Insn {
 }
 
 /// Precomputed start-of-match study metadata.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StudyInfo {
     /// Pattern can only match at the start of the subject (or start offset if `ANCHORED`).
     pub anchored: bool,
@@ -253,12 +353,16 @@ pub(crate) struct StudyInfo {
 ///
 /// `Code` is `Send + Sync` and can be shared freely across threads while each
 /// caller drives its own [`MatchState`](crate::MatchState).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Code {
     pub(crate) insns: Vec<Insn>,
     pub(crate) literals: Vec<u8>,
     pub(crate) bitsets: Vec<BitSet>,
     pub(crate) xclasses: Vec<XClass>,
+    pub(crate) ext_classes: Vec<ExtClass>,
+    pub(crate) marks: Vec<Vec<u8>>,
+    pub(crate) group_entry_pcs: Vec<u32>,
+    pub(crate) scan_lists: Vec<Vec<u32>>,
     pub(crate) capture_count: u32,
     pub(crate) progress_slot_count: u32,
     pub(crate) counter_slot_count: u32,
@@ -319,6 +423,22 @@ impl Code {
                 .xclasses
                 .iter()
                 .map(|x| std::mem::size_of::<XClass>() + x.heap_bytes())
+                .sum::<usize>()
+            + self
+                .ext_classes
+                .iter()
+                .map(|x| std::mem::size_of::<ExtClass>() + x.heap_bytes())
+                .sum::<usize>()
+            + self
+                .marks
+                .iter()
+                .map(|m| std::mem::size_of::<Vec<u8>>() + m.len())
+                .sum::<usize>()
+            + self.group_entry_pcs.len() * std::mem::size_of::<u32>()
+            + self
+                .scan_lists
+                .iter()
+                .map(|l| std::mem::size_of::<Vec<u32>>() + l.len() * std::mem::size_of::<u32>())
                 .sum::<usize>()
             + self
                 .names
@@ -405,16 +525,17 @@ impl<'a> IntoIterator for Names<'a> {
     }
 }
 
-/// Borrowed view of capture slots from a completed [`MatchState`](crate::MatchState).
+/// Borrowed view of capture slots and the active `(*MARK:...)` from a [`MatchState`](crate::MatchState).
 #[derive(Clone, Copy, Debug)]
 pub struct Captures<'a> {
     slots: &'a [Option<(usize, usize)>],
+    mark: Option<&'a [u8]>,
 }
 
 impl<'a> Captures<'a> {
     #[inline]
-    pub(crate) fn new(slots: &'a [Option<(usize, usize)>]) -> Self {
-        Self { slots }
+    pub(crate) fn new(slots: &'a [Option<(usize, usize)>], mark: Option<&'a [u8]>) -> Self {
+        Self { slots, mark }
     }
 
     /// Return the total number of capture slots (including group 0).
@@ -443,6 +564,12 @@ impl<'a> Captures<'a> {
             }
         }
         None
+    }
+
+    /// Return the last `(*MARK:name)` / `(*:name)` passed on the winning or failing path, if any.
+    #[inline]
+    pub fn mark(&self) -> Option<&'a [u8]> {
+        self.mark
     }
 
     /// Return the raw slice of capture slots.

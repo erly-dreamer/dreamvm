@@ -55,6 +55,7 @@
 #![forbid(unsafe_code)]
 
 mod ast;
+mod codec;
 mod compiler;
 mod engine;
 mod ir;
@@ -67,7 +68,7 @@ pub use engine::MatchState;
 pub use ir::{Captures, Code, Names};
 pub use options::{
     Bsr, CompileError, CompileOptions, DEFAULT_DEPTH_LIMIT, DEFAULT_HEAP_LIMIT_KIB,
-    DEFAULT_MATCH_LIMIT, Limits, MatchError, MatchOptions, Newline, Step,
+    DEFAULT_MATCH_LIMIT, DecodeError, Limits, MatchError, MatchOptions, Newline, Step,
 };
 
 /// Return the PCRE2 specification compatibility version string.

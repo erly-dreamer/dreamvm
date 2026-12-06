@@ -5,11 +5,13 @@
 //! nullable-group (`SBRA`) empty-match loop guarding, counted-loop emission for
 //! `{m,n}` quantifiers, and branch-preserving lookbehind stepping.
 
+use std::collections::HashMap;
+
 use crate::ast::{
-    CharClass, ClassItem, CondKind, GroupKind, HirArena, HirId, HirNode, ParsedPattern, PosixClass,
-    RepeatMode, Shorthand,
+    CharClass, ClassItem, CondKind, ExtClassAstOp, GroupKind, HirArena, HirId, HirNode,
+    ParsedPattern, PosixClass, RecurseTarget, RepeatMode, Shorthand, VerbKind,
 };
-use crate::ir::{BitSet, Code, Insn, XClass};
+use crate::ir::{BitSet, Code, ExtClass, ExtClassOp, Insn, VerbOp, XClass};
 use crate::options::CompileOptions;
 use crate::study::{match_ascii_posix, study_pattern};
 use crate::ucd::{self, UnicodeProperty};
@@ -30,9 +32,16 @@ pub(crate) fn compile_pattern(parsed: ParsedPattern) -> Code {
         literals: Vec::new(),
         bitsets: Vec::new(),
         xclasses: Vec::new(),
+        ext_classes: Vec::new(),
+        marks: Vec::new(),
+        mark_intern: HashMap::new(),
+        group_entry_pcs: vec![0u32; parsed.capture_count as usize + 1],
+        group_entry_seen: vec![false; parsed.capture_count as usize + 1],
+        scan_lists: Vec::new(),
         progress_slots: 0,
         counter_slots: 0,
     };
+    compiler.group_entry_seen[0] = true;
 
     compiler.compile_root(parsed.root);
     compiler.emit(Insn::Match);
@@ -42,6 +51,10 @@ pub(crate) fn compile_pattern(parsed: ParsedPattern) -> Code {
         literals: compiler.literals,
         bitsets: compiler.bitsets,
         xclasses: compiler.xclasses,
+        ext_classes: compiler.ext_classes,
+        marks: compiler.marks,
+        group_entry_pcs: compiler.group_entry_pcs,
+        scan_lists: compiler.scan_lists,
         capture_count: parsed.capture_count,
         progress_slot_count: compiler.progress_slots,
         counter_slot_count: compiler.counter_slots,
@@ -69,6 +82,12 @@ struct Compiler<'a> {
     literals: Vec<u8>,
     bitsets: Vec<BitSet>,
     xclasses: Vec<XClass>,
+    ext_classes: Vec<ExtClass>,
+    marks: Vec<Vec<u8>>,
+    mark_intern: HashMap<Vec<u8>, u32>,
+    group_entry_pcs: Vec<u32>,
+    group_entry_seen: Vec<bool>,
+    scan_lists: Vec<Vec<u32>>,
     progress_slots: u32,
     counter_slots: u32,
 }
@@ -86,9 +105,11 @@ enum Task {
     PatchSplitSecondHere(usize),
     /// Patch a `LookaroundStart`'s `after` field at `pc` to current `insns.len()`.
     PatchLookaroundAfterHere(usize),
-    /// Patch `CondGroup` / `CondNamed` / `CondAssertStart` `yes_pc` field to current `insns.len()`.
+    /// Patch a `ScanSubStart`'s `after` field at `pc` to current `insns.len()`.
+    PatchScanSubAfterHere(usize),
+    /// Patch conditional `yes_pc` field to current `insns.len()`.
     PatchCondYesHere(usize),
-    /// Patch `CondGroup` / `CondNamed` / `CondAssertStart` `no_pc` field to current `insns.len()`.
+    /// Patch conditional `no_pc` field to current `insns.len()`.
     PatchCondNoHere(usize),
     /// Emit `Jump(after)` after a conditional's yes-branch, then emit `no_branch` and patch `Jump`.
     CondAfterYes {
@@ -221,11 +242,19 @@ impl<'a> Compiler<'a> {
                         *after = target;
                     }
                 }
+                Task::PatchScanSubAfterHere(pc) => {
+                    let target = self.here();
+                    if let Insn::ScanSubStart { ref mut after, .. } = self.insns[pc] {
+                        *after = target;
+                    }
+                }
                 Task::PatchCondYesHere(pc) => {
                     let target = self.here();
                     match self.insns[pc] {
                         Insn::CondGroup { ref mut yes_pc, .. }
                         | Insn::CondNamed { ref mut yes_pc, .. }
+                        | Insn::CondInRecursion { ref mut yes_pc, .. }
+                        | Insn::CondInRecursionNamed { ref mut yes_pc, .. }
                         | Insn::CondAssertStart { ref mut yes_pc, .. } => *yes_pc = target,
                         _ => {}
                     }
@@ -235,6 +264,8 @@ impl<'a> Compiler<'a> {
                     match self.insns[pc] {
                         Insn::CondGroup { ref mut no_pc, .. }
                         | Insn::CondNamed { ref mut no_pc, .. }
+                        | Insn::CondInRecursion { ref mut no_pc, .. }
+                        | Insn::CondInRecursionNamed { ref mut no_pc, .. }
                         | Insn::CondAssertStart { ref mut no_pc, .. } => *no_pc = target,
                         _ => {}
                     }
@@ -245,6 +276,8 @@ impl<'a> Compiler<'a> {
                     match self.insns[cond_pc] {
                         Insn::CondGroup { ref mut no_pc, .. }
                         | Insn::CondNamed { ref mut no_pc, .. }
+                        | Insn::CondInRecursion { ref mut no_pc, .. }
+                        | Insn::CondInRecursionNamed { ref mut no_pc, .. }
                         | Insn::CondAssertStart { ref mut no_pc, .. } => *no_pc = no_target,
                         _ => {}
                     }
@@ -301,7 +334,7 @@ impl<'a> Compiler<'a> {
                         }
                         stack.push(Task::Node(branches[idx]));
                     } else {
-                        let split_pc = self.emit(Insn::Split {
+                        let split_pc = self.emit(Insn::AltSplit {
                             first: self.here() + 1,
                             second: 0,
                         });
@@ -332,7 +365,7 @@ impl<'a> Compiler<'a> {
                     let jmp_pc = self.emit(Insn::Jump(0));
                     end_jumps.push(jmp_pc);
                     let next_pc = self.here();
-                    if let Insn::Split { ref mut second, .. } = self.insns[prev_split_pc] {
+                    if let Insn::AltSplit { ref mut second, .. } = self.insns[prev_split_pc] {
                         *second = next_pc;
                     }
                     stack.push(Task::AltNext {
@@ -590,6 +623,54 @@ impl<'a> Compiler<'a> {
             HirNode::Class(cls) => {
                 self.compile_class(cls);
             }
+            HirNode::ExtClass(ast_ops) => {
+                let mut ops = Vec::with_capacity(ast_ops.len());
+                for op in ast_ops {
+                    match op {
+                        ExtClassAstOp::Atom(cls) => {
+                            let x_idx = self.build_xclass(cls);
+                            ops.push(ExtClassOp::AtomXClass(x_idx));
+                        }
+                        ExtClassAstOp::Not => ops.push(ExtClassOp::Not),
+                        ExtClassAstOp::And => ops.push(ExtClassOp::And),
+                        ExtClassAstOp::Or => ops.push(ExtClassOp::Or),
+                        ExtClassAstOp::Sub => ops.push(ExtClassOp::Sub),
+                        ExtClassAstOp::Xor => ops.push(ExtClassOp::Xor),
+                    }
+                }
+                let idx = self.ext_classes.len() as u32;
+                self.ext_classes.push(ExtClass { ops });
+                self.emit(Insn::ExtClass { idx });
+            }
+            HirNode::Recurse { target, .. } => {
+                let group = match target {
+                    RecurseTarget::Whole => 0,
+                    RecurseTarget::Group(g) => *g,
+                    RecurseTarget::Named(_) => {
+                        unreachable!("named recursion resolved during parsing")
+                    }
+                };
+                self.emit(Insn::Call { group });
+            }
+            HirNode::Verb { kind, arg } => {
+                let interned = arg.as_ref().map(|bytes| self.intern_mark(bytes));
+                let (op, mark) = match *kind {
+                    VerbKind::Accept => (VerbOp::Accept, interned),
+                    VerbKind::Fail => (VerbOp::Fail, interned),
+                    VerbKind::Mark => {
+                        let id = interned.expect("MARK always has name");
+                        (VerbOp::Mark(id), Some(id))
+                    }
+                    VerbKind::Prune => (VerbOp::Prune, interned),
+                    VerbKind::Skip => match interned {
+                        Some(id) => (VerbOp::SkipMark(id), None),
+                        None => (VerbOp::Skip, None),
+                    },
+                    VerbKind::Then => (VerbOp::Then, interned),
+                    VerbKind::Commit => (VerbOp::Commit, interned),
+                };
+                self.emit(Insn::Verb { op, mark });
+            }
             HirNode::BackrefNum {
                 group,
                 caseless,
@@ -678,12 +759,19 @@ impl<'a> Compiler<'a> {
                 kind,
                 body,
                 lookbehind_bounds,
-            } => match *kind {
+            } => match kind {
                 GroupKind::NonCapture | GroupKind::BranchReset => {
                     stack.push(Task::Node(*body));
                 }
                 GroupKind::Capture(num) => {
+                    let num = *num;
+                    let entry_pc = self.here();
+                    if !self.group_entry_seen[num as usize] {
+                        self.group_entry_pcs[num as usize] = entry_pc;
+                        self.group_entry_seen[num as usize] = true;
+                    }
                     self.emit(Insn::SaveStart(num));
+                    stack.push(Task::Emit(Insn::GroupReturn(num)));
                     stack.push(Task::Emit(Insn::SaveEnd(num)));
                     stack.push(Task::Node(*body));
                 }
@@ -692,21 +780,23 @@ impl<'a> Compiler<'a> {
                     stack.push(Task::Emit(Insn::AtomicEnd));
                     stack.push(Task::Node(*body));
                 }
-                GroupKind::Lookahead { positive } => {
+                GroupKind::Lookahead { positive, atomic } => {
                     let start_pc = self.emit(Insn::LookaroundStart {
-                        positive,
+                        positive: *positive,
                         behind: false,
+                        atomic: *atomic,
                         after: 0,
                     });
                     stack.push(Task::PatchLookaroundAfterHere(start_pc));
                     stack.push(Task::Emit(Insn::LookaroundEnd));
                     stack.push(Task::Node(*body));
                 }
-                GroupKind::Lookbehind { positive } => {
+                GroupKind::Lookbehind { positive, atomic } => {
                     let bounds = lookbehind_bounds.unwrap_or((0, 0));
                     let start_pc = self.emit(Insn::LookaroundStart {
-                        positive,
+                        positive: *positive,
                         behind: true,
+                        atomic: *atomic,
                         after: 0,
                     });
                     stack.push(Task::PatchLookaroundAfterHere(start_pc));
@@ -715,6 +805,32 @@ impl<'a> Compiler<'a> {
                         body: *body,
                         fallback_bounds: bounds,
                     });
+                }
+                GroupKind::ScriptRun { atomic } => {
+                    let slot = self.alloc_progress_slot();
+                    if *atomic {
+                        self.emit(Insn::AtomicStart);
+                        self.emit(Insn::SaveProgress { slot });
+                        stack.push(Task::Emit(Insn::CheckScriptRun { start_slot: slot }));
+                        stack.push(Task::Emit(Insn::AtomicEnd));
+                    } else {
+                        self.emit(Insn::SaveProgress { slot });
+                        stack.push(Task::Emit(Insn::CheckScriptRun { start_slot: slot }));
+                    }
+                    stack.push(Task::Node(*body));
+                }
+                GroupKind::Define => {
+                    let jmp_pc = self.emit(Insn::Jump(0));
+                    stack.push(Task::PatchJumpHere(jmp_pc));
+                    stack.push(Task::Node(*body));
+                }
+                GroupKind::ScanSubstring { resolved, .. } => {
+                    let list_id = self.scan_lists.len() as u32;
+                    self.scan_lists.push(resolved.clone());
+                    let start_pc = self.emit(Insn::ScanSubStart { list_id, after: 0 });
+                    stack.push(Task::PatchScanSubAfterHere(start_pc));
+                    stack.push(Task::Emit(Insn::ScanSubEnd));
+                    stack.push(Task::Node(*body));
                 }
             },
             HirNode::Repeat {
@@ -848,8 +964,31 @@ impl<'a> Compiler<'a> {
                 });
                 self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
             }
-            CondKind::NamedGroupSet { .. } => {
+            CondKind::NamedGroupSet { .. } | CondKind::InRecursionNamed { .. } => {
                 unreachable!("named conditional resolved during parsing");
+            }
+            CondKind::InRecursion(group) => {
+                let cond_pc = self.emit(Insn::CondInRecursion {
+                    group: *group,
+                    yes_pc: 0,
+                    no_pc: 0,
+                });
+                self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
+            }
+            CondKind::InRecursionNameId(name_id) => {
+                let cond_pc = self.emit(Insn::CondInRecursionNamed {
+                    name_id: *name_id,
+                    yes_pc: 0,
+                    no_pc: 0,
+                });
+                self.schedule_cond_branches(cond_pc, yes_branch, no_branch, stack);
+            }
+            CondKind::Always(val) => {
+                if *val {
+                    stack.push(Task::Node(yes_branch));
+                } else if let Some(nb) = no_branch {
+                    stack.push(Task::Node(nb));
+                }
             }
             CondKind::Assertion(assert_id) => {
                 let HirNode::Group {
@@ -860,14 +999,15 @@ impl<'a> Compiler<'a> {
                 else {
                     unreachable!("conditional assertion must be a lookaround group");
                 };
-                let (positive, behind) = match *kind {
-                    GroupKind::Lookahead { positive } => (positive, false),
-                    GroupKind::Lookbehind { positive } => (positive, true),
+                let (positive, behind, atomic) = match *kind {
+                    GroupKind::Lookahead { positive, atomic } => (positive, false, atomic),
+                    GroupKind::Lookbehind { positive, atomic } => (positive, true, atomic),
                     _ => unreachable!("conditional assertion must be lookahead or lookbehind"),
                 };
                 let cond_pc = self.emit(Insn::CondAssertStart {
                     positive,
                     behind,
+                    atomic,
                     yes_pc: 0,
                     no_pc: 0,
                 });
@@ -908,78 +1048,34 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile_class(&mut self, cls: &CharClass) {
-        let mut low = BitSet::default();
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        let mut props: Vec<(UnicodeProperty, bool)> = Vec::new();
-
-        for &item in &cls.items {
-            match item {
-                ClassItem::Single(cp) => {
-                    if cls.caseless {
-                        let mut eqs = Vec::with_capacity(4);
-                        ucd::caseless_equivalents(cp, cls.utf, cls.restrict, cls.turkish, &mut eqs);
-                        for eq in eqs {
-                            insert_cp(&mut low, &mut ranges, eq, cls.utf);
-                        }
-                    } else {
-                        insert_cp(&mut low, &mut ranges, cp, cls.utf);
-                    }
-                }
-                ClassItem::Range(lo, hi) => {
-                    let hi_clamped = if cls.utf { hi } else { hi.min(0xFF) };
-                    let low_hi = hi_clamped.min(255);
-                    if lo <= 255 {
-                        for cp in lo..=low_hi {
-                            low.set(cp as u8);
-                            if cls.caseless {
-                                let mut eqs = Vec::with_capacity(4);
-                                ucd::caseless_equivalents(
-                                    cp,
-                                    cls.utf,
-                                    cls.restrict,
-                                    cls.turkish,
-                                    &mut eqs,
-                                );
-                                for eq in eqs {
-                                    insert_cp(&mut low, &mut ranges, eq, cls.utf);
-                                }
-                            }
-                        }
-                    }
-                    if hi_clamped >= 256 {
-                        ranges.push((lo.max(256), hi_clamped));
-                    }
-                }
-                ClassItem::Shorthand { kind, negated } => {
-                    compile_shorthand_into(
-                        kind,
-                        negated,
-                        cls.utf,
-                        cls.ucp,
-                        &mut low,
-                        &mut ranges,
-                        &mut props,
-                    );
-                }
-                ClassItem::Posix { kind, negated } => {
-                    compile_posix_into(
-                        kind,
-                        negated,
-                        cls.utf,
-                        cls.ucp,
-                        &mut low,
-                        &mut ranges,
-                        &mut props,
-                    );
-                }
-                ClassItem::Property { prop, negated } => {
-                    props.push((prop, negated));
-                }
-            }
+    fn intern_mark(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(&id) = self.mark_intern.get(bytes) {
+            return id;
         }
+        let id = self.marks.len() as u32;
+        self.marks.push(bytes.to_vec());
+        self.mark_intern.insert(bytes.to_vec(), id);
+        id
+    }
 
-        merge_ranges(&mut ranges);
+    fn build_xclass(&mut self, cls: &CharClass) -> u32 {
+        let (low, ranges, props) = build_class_parts(cls);
+        let idx = self.xclasses.len() as u32;
+        self.xclasses.push(XClass {
+            negated: cls.negated,
+            low_bitmap: low,
+            ranges,
+            props,
+            caseless: cls.caseless,
+            restrict: cls.restrict,
+            turkish: cls.turkish,
+            utf: cls.utf,
+        });
+        idx
+    }
+
+    fn compile_class(&mut self, cls: &CharClass) {
+        let (mut low, ranges, props) = build_class_parts(cls);
 
         // Non-UTF mode with no Unicode properties: always a single 256-bit `Bitset`!
         if !cls.utf && props.is_empty() {
@@ -1019,6 +1115,83 @@ impl<'a> Compiler<'a> {
         });
         self.emit(Insn::XClass { idx });
     }
+}
+
+type ClassParts = (BitSet, Vec<(u32, u32)>, Vec<(UnicodeProperty, bool)>);
+
+fn build_class_parts(cls: &CharClass) -> ClassParts {
+    let mut low = BitSet::default();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut props: Vec<(UnicodeProperty, bool)> = Vec::new();
+
+    for &item in &cls.items {
+        match item {
+            ClassItem::Single(cp) => {
+                if cls.caseless {
+                    let mut eqs = Vec::with_capacity(4);
+                    ucd::caseless_equivalents(cp, cls.utf, cls.restrict, cls.turkish, &mut eqs);
+                    for eq in eqs {
+                        insert_cp(&mut low, &mut ranges, eq, cls.utf);
+                    }
+                } else {
+                    insert_cp(&mut low, &mut ranges, cp, cls.utf);
+                }
+            }
+            ClassItem::Range(lo, hi) => {
+                let hi_clamped = if cls.utf { hi } else { hi.min(0xFF) };
+                let low_hi = hi_clamped.min(255);
+                if lo <= 255 {
+                    for cp in lo..=low_hi {
+                        low.set(cp as u8);
+                        if cls.caseless {
+                            let mut eqs = Vec::with_capacity(4);
+                            ucd::caseless_equivalents(
+                                cp,
+                                cls.utf,
+                                cls.restrict,
+                                cls.turkish,
+                                &mut eqs,
+                            );
+                            for eq in eqs {
+                                insert_cp(&mut low, &mut ranges, eq, cls.utf);
+                            }
+                        }
+                    }
+                }
+                if hi_clamped >= 256 {
+                    ranges.push((lo.max(256), hi_clamped));
+                }
+            }
+            ClassItem::Shorthand { kind, negated } => {
+                compile_shorthand_into(
+                    kind,
+                    negated,
+                    cls.utf,
+                    cls.ucp,
+                    &mut low,
+                    &mut ranges,
+                    &mut props,
+                );
+            }
+            ClassItem::Posix { kind, negated } => {
+                compile_posix_into(
+                    kind,
+                    negated,
+                    cls.utf,
+                    cls.ucp,
+                    &mut low,
+                    &mut ranges,
+                    &mut props,
+                );
+            }
+            ClassItem::Property { prop, negated } => {
+                props.push((prop, negated));
+            }
+        }
+    }
+
+    merge_ranges(&mut ranges);
+    (low, ranges, props)
 }
 
 fn push_encoded_cp(out: &mut Vec<u8>, cp: u32, utf: bool) {
@@ -1223,18 +1396,24 @@ fn compute_nullable(arena: &HirArena, root: HirId) -> Vec<bool> {
             | HirNode::KeepStart
             | HirNode::BackrefNum { .. }
             | HirNode::BackrefName { .. }
-            | HirNode::BackrefNameId { .. } => true,
+            | HirNode::BackrefNameId { .. }
+            | HirNode::Recurse { .. }
+            | HirNode::Verb { .. } => true,
             HirNode::Char { .. }
             | HirNode::Dot { .. }
             | HirNode::NotNewline
             | HirNode::AnyByte
             | HirNode::AnyNewline
             | HirNode::ExtGrapheme
-            | HirNode::Class(_) => false,
+            | HirNode::Class(_)
+            | HirNode::ExtClass(_) => false,
             HirNode::Concat(items) => items.iter().all(|c| nullable[c.0 as usize]),
             HirNode::Alt(items) => items.iter().any(|c| nullable[c.0 as usize]),
             HirNode::Group { kind, body, .. } => match kind {
-                GroupKind::Lookahead { .. } | GroupKind::Lookbehind { .. } => true,
+                GroupKind::Lookahead { .. }
+                | GroupKind::Lookbehind { .. }
+                | GroupKind::Define
+                | GroupKind::ScanSubstring { .. } => true,
                 _ => nullable[body.0 as usize],
             },
             HirNode::Repeat { child, min, .. } => *min == 0 || nullable[child.0 as usize],
@@ -1284,17 +1463,21 @@ fn compute_char_bounds(arena: &HirArena, root: HirId) -> Vec<Option<(u16, u16)>>
         }
 
         bounds[id.0 as usize] = match arena.get(id) {
-            HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart => Some((0, 0)),
+            HirNode::Empty | HirNode::Anchor(_) | HirNode::KeepStart | HirNode::Verb { .. } => {
+                Some((0, 0))
+            }
             HirNode::Char { .. }
             | HirNode::Dot { .. }
             | HirNode::NotNewline
             | HirNode::AnyByte
-            | HirNode::Class(_) => Some((1, 1)),
+            | HirNode::Class(_)
+            | HirNode::ExtClass(_) => Some((1, 1)),
             HirNode::AnyNewline => Some((1, 2)),
             HirNode::ExtGrapheme
             | HirNode::BackrefNum { .. }
             | HirNode::BackrefName { .. }
-            | HirNode::BackrefNameId { .. } => None,
+            | HirNode::BackrefNameId { .. }
+            | HirNode::Recurse { .. } => None,
             HirNode::Concat(items) => {
                 let mut mn = 0u32;
                 let mut mx = 0u32;
@@ -1330,7 +1513,10 @@ fn compute_char_bounds(arena: &HirArena, root: HirId) -> Vec<Option<(u16, u16)>>
                 ok.then_some((mn, mx))
             }
             HirNode::Group { kind, body, .. } => match kind {
-                GroupKind::Lookahead { .. } | GroupKind::Lookbehind { .. } => Some((0, 0)),
+                GroupKind::Lookahead { .. }
+                | GroupKind::Lookbehind { .. }
+                | GroupKind::Define
+                | GroupKind::ScanSubstring { .. } => Some((0, 0)),
                 _ => bounds[body.0 as usize],
             },
             HirNode::Repeat {

@@ -1103,19 +1103,11 @@ fn conditionals_and_honest_phase2_errors() {
         Some(vec![Some((0, 2)), Some((0, 1))])
     );
 
-    // Honest CompileErrors for unsupported Phase 2 constructs (never silent mismatch!)
-    for pat in [
-        b"(?R)".as_slice(),
-        b"(?0)",
-        b"(a)(?1)",
-        b"(?<a>x)(?&a)",
-        b"(?(DEFINE)(?<a>x))",
-        b"a(*FAIL)b",
-        b"\\u0041",
-    ] {
+    // Unsupported PCRE2 escape sequences still return honest CompileErrors.
+    for pat in [b"\\u0041".as_slice(), b"\\L", b"\\U", b"\\N{SPACE}"] {
         assert!(
             Code::compile(pat, CompileOptions::UTF, Newline::Lf, Bsr::Unicode).is_err(),
-            "pattern `{}` should return an honest CompileError in Phase 1",
+            "pattern `{}` should return an honest CompileError",
             String::from_utf8_lossy(pat)
         );
     }

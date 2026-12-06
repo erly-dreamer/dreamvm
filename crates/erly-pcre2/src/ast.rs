@@ -70,6 +70,17 @@ pub(crate) struct CharClass {
     pub items: Vec<ClassItem>,
 }
 
+/// RPN token for an extended character class `(?[...])`.
+#[derive(Clone, Debug)]
+pub(crate) enum ExtClassAstOp {
+    Atom(CharClass),
+    Not,
+    And,
+    Or,
+    Sub,
+    Xor,
+}
+
 /// Zero-width anchor / assertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AnchorKind {
@@ -98,15 +109,56 @@ pub(crate) enum RepeatMode {
     Possessive,
 }
 
+/// Target inside `(*scan_substring:(...)...)`.
+#[derive(Clone, Debug)]
+pub(crate) enum ScanTarget {
+    Group { group: u32, offset: usize },
+    Named { name: String, offset: usize },
+}
+
 /// Parenthesized group kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum GroupKind {
     Capture(u32),
     NonCapture,
     Atomic,
     BranchReset,
-    Lookahead { positive: bool },
-    Lookbehind { positive: bool },
+    Lookahead {
+        positive: bool,
+        atomic: bool,
+    },
+    Lookbehind {
+        positive: bool,
+        atomic: bool,
+    },
+    ScriptRun {
+        atomic: bool,
+    },
+    Define,
+    ScanSubstring {
+        targets: Vec<ScanTarget>,
+        resolved: Vec<u32>,
+    },
+}
+
+/// Target of a recursion or subroutine call (`(?R)`, `(?N)`, `(?&name)`).
+#[derive(Clone, Debug)]
+pub(crate) enum RecurseTarget {
+    Whole,
+    Group(u32),
+    Named(String),
+}
+
+/// Backtracking control verb kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerbKind {
+    Accept,
+    Fail,
+    Mark,
+    Prune,
+    Skip,
+    Then,
+    Commit,
 }
 
 /// Condition for `(?(cond)yes|no)`.
@@ -116,6 +168,10 @@ pub(crate) enum CondKind {
     NamedGroupSet { name: String, offset: usize },
     NamedGroupId(u32),
     Assertion(HirId),
+    InRecursion(u32),
+    InRecursionNamed { name: String, offset: usize },
+    InRecursionNameId(u32),
+    Always(bool),
 }
 
 /// One node in the HIR arena.
@@ -137,6 +193,7 @@ pub(crate) enum HirNode {
     ExtGrapheme,
     KeepStart,
     Class(CharClass),
+    ExtClass(Vec<ExtClassAstOp>),
     Anchor(AnchorKind),
     BackrefNum {
         group: u32,
@@ -157,6 +214,14 @@ pub(crate) enum HirNode {
         caseless: bool,
         restrict: bool,
         turkish: bool,
+    },
+    Recurse {
+        target: RecurseTarget,
+        offset: usize,
+    },
+    Verb {
+        kind: VerbKind,
+        arg: Option<Vec<u8>>,
     },
     Concat(Vec<HirId>),
     Alt(Vec<HirId>),
