@@ -73,8 +73,8 @@ pub struct TopArgs {
     /// list; prefer `--cookie-file`.
     #[arg(long = "cookie", value_name = "COOKIE", default_value = "")]
     pub cookie: String,
-    /// File holding the distribution cookie used with `--node`; trailing line endings are
-    /// ignored.
+    /// File holding the distribution cookie used with `--node` (read with OTP
+    /// `.erlang.cookie` rules: regular file, owner-only permissions on Unix).
     #[arg(long = "cookie-file", value_name = "FILE", conflicts_with = "cookie")]
     pub cookie_file: Option<PathBuf>,
     /// EPMD `host:port` used with `--node` (defaults to `127.0.0.1:4369`).
@@ -614,25 +614,20 @@ impl<E: std::error::Error + Send + Sync + 'static> From<DriveError<E>> for TopRp
 
 /// The distribution cookie from `--cookie-file`, or else `--cookie`.
 ///
-/// Matches OTP's `.erlang.cookie` reader: strips trailing `\r` and `\n` only,
-/// preserves any interior or leading characters, and rejects an empty file.
+/// Validates `--cookie-file` with OTP's `.erlang.cookie` rules via
+/// `erly_epmd::cookie::read_from_path` (regular file, owner-only Unix
+/// permissions, printable ASCII body, trailing `\r`/`\n`/space padding after
+/// the first line ending stripped).
 fn cookie_for(args: &TopArgs) -> Result<String, (u8, String)> {
     match &args.cookie_file {
         Some(path) => {
-            let raw = std::fs::read_to_string(path).map_err(|e| {
+            let cookie = erly_epmd::cookie::read_from_path(path).map_err(|e| {
                 (
                     EXIT_USAGE,
                     format!("can't read --cookie-file {}: {e}", path.display()),
                 )
             })?;
-            let cookie = raw.trim_end_matches(['\r', '\n']);
-            if cookie.is_empty() {
-                return Err((
-                    EXIT_USAGE,
-                    format!("--cookie-file {} is empty", path.display()),
-                ));
-            }
-            Ok(cookie.to_owned())
+            Ok(cookie.as_atom().as_str().to_owned())
         }
         None => Ok(args.cookie.clone()),
     }
@@ -1053,25 +1048,61 @@ mod tests {
     }
 
     #[test]
-    fn cookie_file_trims_only_trailing_line_endings_and_rejects_empty_files() {
+    fn cookie_file_uses_otp_cookie_rules_and_rejects_invalid_inputs() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("vm.cookie");
         let path_str = path.to_str().expect("utf-8 path");
 
-        std::fs::write(&path, "secret-cookie\r\n").expect("write cookie");
+        let write_private = |contents: &[u8]| {
+            std::fs::write(&path, contents).expect("write cookie");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod 0600");
+            }
+        };
+
+        write_private(b"secret-cookie\r\n");
         let args = parse(&["--cookie-file", path_str]).expect("parse");
         assert_eq!(cookie_for(&args).expect("cookie"), "secret-cookie");
 
-        std::fs::write(&path, " leading-kept \n").expect("write cookie with spaces");
+        // OTP accepts spaces after the first line ending as trailing padding.
+        write_private(b"secret-cookie\n   \r\n");
+        assert_eq!(cookie_for(&args).expect("cookie"), "secret-cookie");
+
+        write_private(b" leading-kept \n");
         assert_eq!(cookie_for(&args).expect("cookie"), " leading-kept ");
 
-        for empty in ["", "\n", "\r\n"] {
-            std::fs::write(&path, empty).expect("write empty cookie");
+        for empty in [b"".as_slice(), b"\n", b"\r\n"] {
+            write_private(empty);
             assert_eq!(
                 cookie_for(&args).expect_err("empty cookie rejected").0,
                 EXIT_USAGE
             );
         }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write_private(b"secret-cookie\n");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            assert_eq!(
+                cookie_for(&args)
+                    .expect_err("group/other-readable cookie rejected")
+                    .0,
+                EXIT_USAGE
+            );
+        }
+
+        // Non-regular targets (e.g. directories and FIFOs) are rejected without hanging.
+        let dir_args =
+            parse(&["--cookie-file", dir.path().to_str().expect("utf-8 dir")]).expect("parse");
+        assert_eq!(
+            cookie_for(&dir_args).expect_err("directory rejected").0,
+            EXIT_USAGE
+        );
 
         assert_eq!(
             cookie_for(&parse(&["--cookie", "c"]).expect("parse")).expect("cookie"),

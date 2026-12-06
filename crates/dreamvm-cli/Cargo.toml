@@ -32,6 +32,7 @@ dreamvm-runner = { workspace = true, default-features = false, features = ["serv
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 erly-beam = { workspace = true }
 erly-dist = { workspace = true, features = ["tokio"] }
+erly-epmd = { workspace = true }
 erly-etf = { workspace = true }
 erly-release = { workspace = true }
 erly-symbols = { workspace = true }
