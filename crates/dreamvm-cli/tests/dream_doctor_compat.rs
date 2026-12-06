@@ -65,9 +65,7 @@ fn doctor_compat_human_and_json_match_dreamvm_compat_report_and_live_otp() {
     let cli_c_openssl = parsed["capabilities"]["c_openssl"]
         .as_bool()
         .expect("c_openssl bool");
-    let cli_c_pcre2 = parsed["capabilities"]["c_pcre2"]
-        .as_bool()
-        .expect("c_pcre2 bool");
+    assert_eq!(parsed["capabilities"]["pcre2"], true);
     assert_eq!(parsed["boundaries"]["c_nif_dlopen"], false);
     assert_eq!(parsed["boundaries"]["erl_ddll_dlopen"], false);
     assert_eq!(parsed["boundaries"]["small_integer_bits"], 61);
@@ -132,7 +130,7 @@ main(_) ->
     R = dreamvm:compat_report(),
     R = apply(dreamvm, compat_report, []),
     #{toolchain := Tc, matrix := Mx, capabilities := Cap, boundaries := Bd} = R,
-    io:format("otp=~s~nerts=~s~nelixir=~s~ngleam=~s~ndoc_mods=~w~nbifs=~w~njit=~w~naot=~w~ndist=~w~nrustler=~w~nc_openssl=~w~nc_pcre2=~w~nc_nif=~w~nsmall_bits=~w~nmap_iter=~w~n", [
+    io:format("otp=~s~nerts=~s~nelixir=~s~ngleam=~s~ndoc_mods=~w~nbifs=~w~njit=~w~naot=~w~ndist=~w~nrustler=~w~nc_openssl=~w~npcre2=~w~nc_nif=~w~nsmall_bits=~w~nmap_iter=~w~n", [
         maps:get(otp_release, Tc),
         maps:get(erts_version, Tc),
         maps:get(elixir_version, Tc),
@@ -144,7 +142,7 @@ main(_) ->
         maps:get(distribution, Cap),
         maps:get(rustler, Cap),
         maps:get(c_openssl, Cap),
-        maps:get(c_pcre2, Cap),
+        maps:get(pcre2, Cap),
         maps:get(c_nif_dlopen, Bd),
         maps:get(small_integer_bits, Bd),
         lists:member(map_iteration, maps:get(bucket2_unspecified_orderings, Bd))
@@ -169,7 +167,7 @@ main(_) ->
     );
     let vm_stdout = String::from_utf8_lossy(&vm_out.stdout);
     let expected_lines = format!(
-        "otp=29.1.2\nerts=17.1.1\nelixir=1.20.5-otp-29\ngleam=1.19.2\ndoc_mods={doc_mods}\nbifs={cli_bifs}\njit=true\naot=true\ndist=true\nrustler=true\nc_openssl={cli_c_openssl}\nc_pcre2={cli_c_pcre2}\nc_nif=false\nsmall_bits=61\nmap_iter=true"
+        "otp=29.1.2\nerts=17.1.1\nelixir=1.20.5-otp-29\ngleam=1.19.2\ndoc_mods={doc_mods}\nbifs={cli_bifs}\njit=true\naot=true\ndist=true\nrustler=true\nc_openssl={cli_c_openssl}\npcre2=true\nc_nif=false\nsmall_bits=61\nmap_iter=true"
     );
     assert_eq!(vm_stdout.trim(), expected_lines);
 }

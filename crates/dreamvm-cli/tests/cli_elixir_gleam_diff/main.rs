@@ -15,6 +15,7 @@ mod dream_elixir_metaprogramming_diff;
 mod dream_elixir_mix_fprof_diff;
 mod dream_elixir_mix_project_diff;
 mod dream_elixir_protocol_consolidation_diff;
+mod dream_elixir_regex_literal_diff;
 mod dream_elixir_smoke;
 mod dream_elixir_stdlib_diff;
 mod dream_elixir_system_cmd_port_opts_diff;

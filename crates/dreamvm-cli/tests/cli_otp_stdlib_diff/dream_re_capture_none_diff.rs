@@ -342,8 +342,7 @@ global_error_source(F, Pattern, Options) ->
     end.
 "#;
 
-#[cfg(feature = "c-pcre2")]
-const OPTIONAL_PROBE: &str = r#"
+const PCRE2_PROBE: &str = r#"
     Pr("pcre2_split_grapheme", re:split(<<101,204,129,120>>,<<"\\X">>,[unicode,{return,binary},trim])),
     Pr("pcre2_replace_recursion", re:replace(<<"x(a(b)c)y">>,<<"\\((?:[^()]|(?R))*\\)">>,<<"<>">>,[{return,binary}])),
     {ok, DirectiveMP} = re:compile(<<"(*UTF)(*CRLF)\\X">>),
@@ -412,8 +411,6 @@ const OPTIONAL_PROBE: &str = r#"
                                re:compile(<<255,"a)">>,[{newline,crlf}]),
                                re:compile(<<255,"\\p\\Qx">>,[{newline,crlf}])}),
 "#;
-#[cfg(not(feature = "c-pcre2"))]
-const OPTIONAL_PROBE: &str = "";
 
 #[test]
 fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
@@ -424,7 +421,7 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
     let script = dir.join("probe.escript");
     std::fs::write(
         &script,
-        PROBE_SRC.replace("%% optional-pcre2-cases", OPTIONAL_PROBE),
+        PROBE_SRC.replace("%% optional-pcre2-cases", PCRE2_PROBE),
     )
     .expect("write probe escript");
 
@@ -568,7 +565,6 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         );
     }
 
-    #[cfg(feature = "c-pcre2")]
     for expected in [
         "pcre2_count_cast={{match,[{0,1}]},nomatch,nomatch,{match,[{0,1}]}}",
         "pcre2_split_grapheme=[]",

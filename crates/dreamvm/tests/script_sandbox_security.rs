@@ -44,7 +44,10 @@ const SEC_PROBE_ERL: &str = r#"
     raise_rule_error/1,
     raise_shared/1,
     watch_raise_shared/1,
-    allowed_helper/1
+    allowed_helper/1,
+    re_pure_match/0,
+    re_scan_pathological/0,
+    re_kill_yielding/0
 ]).
 
 pure_compute(N, List) when is_integer(N), N >= 0, is_list(List) ->
@@ -158,6 +161,27 @@ raise_rule_error(X) ->
 
 allowed_helper(X) ->
     X + 10.
+
+re_pure_match() ->
+    re:run(<<"hello 42">>, <<"\\w+\\s+(\\d+)">>).
+
+re_scan_pathological() ->
+    Subj = binary:copy(<<"a">>, 200000),
+    re:run(Subj, <<"\\w+\\d">>).
+
+re_kill_yielding() ->
+    Subj = binary:copy(<<"a">>, 200000),
+    Self = self(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Self ! started,
+        re:run(Subj, <<"\\w+\\d">>)
+    end),
+    receive started -> ok end,
+    erlang:yield(),
+    erlang:exit(Pid, kill),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} -> Reason
+    end.
 "#;
 
 const EXTRA_HELPER_ERL: &str = r#"
@@ -1261,4 +1285,52 @@ fn vm_isolate_atom_delta_limit_blocks_unseen_mfa_and_args() {
 
     let outcome = iso.shutdown(Duration::from_secs(1));
     assert_eq!(outcome, VmIsolateShutdownOutcome::Drained);
+}
+
+#[test]
+fn re_pathological_scan_respects_sandbox_fuel_and_exit_kill() {
+    // 1. PureScript has pure-Rust `erly-pcre2` enabled by default and enforces fuel
+    //    limits cooperatively on pathological non-backtracking scans (`\w+\d` on 200 KiB).
+    let mut pure_sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::PureScript)
+        .with_beam_module(sec_probe_beam())
+        .build()
+        .expect("build PureScript sandbox");
+
+    let matched: OwnedTerm = pure_sandbox
+        .eval_call("sec_probe", "re_pure_match", (), 100_000)
+        .expect("re:run works in PureScript");
+    assert_eq!(matched.display_limited(128), "{match,[{0,8},{6,2}]}");
+
+    let started = std::time::Instant::now();
+    let fuel_err = pure_sandbox
+        .eval_call::<_, OwnedTerm>("sec_probe", "re_scan_pathological", (), 5_000)
+        .expect_err("pathological 200 KiB \\w+\\d scan must exhaust 5000 fuel");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(fuel_err, ScriptEvalError::FuelExhausted { .. }),
+        "expected FuelExhausted, got {fuel_err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "fuel exhaustion took too long ({elapsed:?}); regex matcher must yield cooperatively"
+    );
+
+    // 2. SupervisedActors: `exit(Pid, kill)` interrupts a yielding regex scan in milliseconds.
+    let mut actor_sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::SupervisedActors)
+        .with_beam_module(sec_probe_beam())
+        .build()
+        .expect("build SupervisedActors sandbox");
+
+    let started = std::time::Instant::now();
+    let kill_reason: Atom = actor_sandbox
+        .eval_call("sec_probe", "re_kill_yielding", (), 200_000)
+        .expect("re_kill_yielding completes cleanly");
+    let elapsed = started.elapsed();
+    assert_eq!(kill_reason.as_str(), "killed");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "exit(Pid, kill) took too long ({elapsed:?}); regex matcher must yield cooperatively"
+    );
 }
