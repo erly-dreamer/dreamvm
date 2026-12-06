@@ -218,6 +218,7 @@ mod companion_beams;
 mod corpus;
 mod ecosystem;
 mod fixtures;
+mod gen_pcre2_ucd;
 mod gen_utf8_compose;
 mod install;
 mod markdown_mask;
@@ -307,6 +308,10 @@ pub(crate) fn main() {
         Some("check-types-stdlib") => exit_on_err(types_stdlib::check_types_stdlib()),
         Some("check-types-stdlib-coverage") => {
             exit_on_err(types_stdlib::check_types_stdlib_coverage())
+        }
+        Some("gen-pcre2-ucd") => {
+            let remaining: Vec<String> = args.collect();
+            exit_on_err(gen_pcre2_ucd::gen_pcre2_ucd(&remaining))
         }
         Some("gen-utf8-compose") => {
             let remaining: Vec<String> = args.collect();

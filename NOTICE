@@ -76,3 +76,17 @@ Apache-2.0`). Both upstream license texts travel with this repository in
 `licenses/rustler/LICENSE-APACHE` and `licenses/rustler/LICENSE-MIT`.
 
 Source: https://github.com/rusterlium/rustler
+
+Unicode Character Database
+--------------------------
+
+`erly-pcre2` embeds generated Unicode 16.0.0 property, script, grapheme
+break, bidi class, and case-folding lookup tables in
+`crates/erly-pcre2/src/ucd/tables.rs`, derived from the Unicode Character
+Database (UCD) 16.0.0 data files.
+
+The Unicode Character Database is Copyright (c) 1991-2024 Unicode, Inc. and
+is licensed under the Unicode License V3 (`Unicode-3.0`). The full license
+text travels with this repository in `licenses/unicode/LICENSE`.
+
+Source: https://www.unicode.org/Public/16.0.0/ucd/
