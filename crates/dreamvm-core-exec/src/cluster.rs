@@ -16501,9 +16501,15 @@ impl MultiSchedulerPool {
 
         let mut initial_shards = Vec::with_capacity(shards.len());
         let mut eager_workers = Vec::new();
+        let origin = dir.real_time_origin();
         for (idx, mut shard) in shards.into_iter().enumerate() {
             if idx == 0 || !shard.active_slot_indices.is_empty() || shard.has_work() {
                 eager_workers.push(idx);
+            }
+            // A worker advances its wheel only once a timer is due, so the wheel
+            // reads the real clock before its first timer is armed.
+            if let Some(origin) = origin {
+                shard.timer_wheel.set_origin(origin);
             }
             shard.results = Some(Arc::clone(&results));
             shard.done_pair = Some(Arc::clone(&done_pair));
