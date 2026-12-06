@@ -75,28 +75,22 @@ when booted with `+D`. A process stopped before the body of a BIF it calls in
 tail position has already released its frame, where OTP still shows that
 frame's slots.
 
-### Default regular-expression backend
+### Optional OpenSSL crypto tail
 
-The default `re` implementation uses the pure-Rust `fancy-regex` backend and
-supports common lookaround, backreference, named-group, and conditional forms.
-A small PCRE2-specific tail (`\X` graphemes, `(?R)` recursion and subroutine
-calls, `(?(DEFINE))`, and the CR and any-Unicode newline modes) is rejected
-with an explicit error rather than answered wrongly. Under `unicode`, the
-default backend needs the whole subject to be valid UTF-8, so an invalid byte
-before the `{offset, N}` start raises `badarg` where OTP still searches from
-the offset.
+Regular expressions (`re`) run in every BEAM profile, including `beam-core` and
+`PureScript`, via DREAM's pure-Rust, cooperatively yielding `erly-pcre2` engine
+with Unicode 16.0.0 tables and no C toolchain requirement.
 
-Build with `--features c-pcre2` to enable the PCRE2 backend and close that
-tail; `--features c-openssl` does the same for the exotic crypto tail, and
-`--features c-backends` turns on both. All three are off by default, so the
-ordinary build stays pure-Rust and single-binary. `c-openssl` needs OpenSSL 3.x
-and a C toolchain; `c-pcre2` compiles bundled PCRE2 source and needs a C
-compiler. `dreamvm doctor` reports which backends the running executable has.
+The exotic crypto tail (Ed448, brainpool and binary elliptic curves, DSS, and
+RSA-X9.31) remains gated behind the additive default-off `--features c-openssl`
+Cargo feature, which requires OpenSSL 3.x and a C compiler. Leaving `c-openssl`
+off keeps the ordinary build single-binary without a host OpenSSL dependency.
+`dreamvm doctor --compat` reports which capabilities (`pcre2`, `c_openssl`,
+`jit`, `aot`, `distribution`, `rustler`) the running executable has.
 
-Enabling them does **not** make DREAM OTP-parity-complete: SLH-DSA, wx, and the
-other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. These
-optional C-backed Cargo features are forwarded by the `dreamvm` CLI strictly as
-opt-ins.
+Enabling `c-openssl` does **not** make DREAM OTP-parity-complete: SLH-DSA, wx,
+and the other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open.
+`c-openssl` is forwarded by the `dreamvm` CLI strictly as an opt-in.
 
 ### SSL compatibility awaits end-to-end verification
 

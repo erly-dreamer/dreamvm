@@ -59,11 +59,13 @@ today's manifest behavior.
   intended posture.
 - The shipped `dreamvm` CLI binary enables the JIT, the arena collector, the
   tuned allocator, and the embedded OTP/Elixir runtime by default (ADR 0024).
-- The C-backed regex and crypto tails (`c-openssl`, `c-pcre2`, and `c-backends`)
-  remain additive default-off features (ADRs 0026, 0027, and 0047).
-  `dreamvm-cli` forwards them on explicit Cargo feature opt-in while leaving
-  them disabled by default. A future full-parity default distribution needs an
-  explicit packaging design and any necessary ADR amendment.
+- Regular expressions (`re`) run natively in safe pure Rust via `erly-pcre2` in
+  every BEAM profile (including `beam-core` and `PureScript`) with no C
+  toolchain requirement (ADR 0067). The C-backed crypto tail (`c-openssl`)
+  remains an additive default-off feature (ADRs 0026 and 0047) that
+  `dreamvm-cli` forwards on explicit Cargo feature opt-in. A future full-parity
+  default distribution needs an explicit packaging design and any necessary ADR
+  amendment.
 - Advanced-customization knobs are welcome, but the default is chosen for the
   majority, not the cautious minority.
 

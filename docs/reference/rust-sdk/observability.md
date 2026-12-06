@@ -196,7 +196,7 @@ capabilities, and architectural boundaries (matching `dreamvm doctor --compat --
         rustler := Rustler,
         native_processes := NativeProcesses,
         c_openssl := COpenssl,
-        c_pcre2 := CPcre2,
+        pcre2 := Pcre2,
         runtime_profile := Profile
     },
     boundaries := #{

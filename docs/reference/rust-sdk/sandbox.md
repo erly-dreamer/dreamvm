@@ -124,9 +124,11 @@ process the script spawned, makes a call that ends in `system_limit` or
 ## Capability rings (`SandboxSurface`)
 
 1. `PureScript`: pure compute, pattern matching, arithmetic, lists, maps,
-   binaries, math, unicode, regex, JSON, zlib, and `[safe]`-enforced
-   `binary_to_term`. Blocks processes, mailboxes, `self/0`, `node/0`, ETS,
-   process dictionary, timers, introspection, and all host I/O.
+   binaries, math, unicode, regex (`re` via cooperatively yielding pure-Rust
+   `erly-pcre2`, bounded by the isolate's fuel and memory quotas with a per-VM
+   pattern cache and zero-copy `TrackedBinBox` UTF-8 tracking), JSON, zlib, and
+   `[safe]`-enforced `binary_to_term`. Blocks processes, mailboxes, `self/0`,
+   `node/0`, ETS, process dictionary, timers, introspection, and all host I/O.
 2. `SupervisedActors`: adds isolate-local processes, links, monitors, timers,
    mailboxes, and process dictionaries.
 3. `StatefulIsolate`: adds isolate-private ETS tables (with the `ets` Cargo

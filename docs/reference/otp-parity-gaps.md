@@ -64,13 +64,13 @@ Consumer, workload, and measurement triggers apply to optimization work, not to
 skipping documented OTP semantics.
 
 The stock `dreamvm` CLI retains jemalloc, Cranelift JIT native execution,
-and the embedded OTP/Elixir bundle. The curated C backends are different:
-`c-openssl` and `c-pcre2` are default-off optional Cargo features, forwarded by
-the CLI as `c-openssl`, `c-pcre2`, and the aggregate `c-backends`, still
-default-off. That keeps the C-only crypto and regular-expression tails
-reachable by opt-in while the ordinary build stays pure Rust for both. Enabling
-them is not "full parity" and the aggregate feature is deliberately not named
-that: the DEFERRED and OUT-OF-DOMAIN rows below are untouched by it.
+and the embedded OTP/Elixir bundle. Regular expressions (`re`) run natively in
+every BEAM profile through DREAM's safe pure-Rust `erly-pcre2` engine with no C
+toolchain requirement. The curated C crypto backend is different: `c-openssl`
+is a default-off optional Cargo feature, forwarded by the CLI as `c-openssl`,
+still default-off. That keeps the C-only crypto tail reachable by opt-in while
+the ordinary build stays free of a host OpenSSL dependency. Enabling it is not
+"full parity": the DEFERRED and OUT-OF-DOMAIN rows below are untouched by it.
 
 ## Detailed register
 
@@ -296,31 +296,25 @@ No open rows.
 
 ### FEATURE-FLAG: explicit optional capabilities
 
-The C backends are default-off in both the library crates and the stock CLI.
-Explicit feature builds are maintained, but they do not make the default
-executable parity-complete. wx is a separate host-capability gate.
+The optional C crypto backend (`c-openssl`) is default-off in both the library
+crates and the stock CLI. Explicit feature builds are maintained, but they do
+not make the default executable parity-complete. wx is a separate
+host-capability gate.
 
 | Item | Feature / area | Shape |
 |---|---|---|
-| `re` PCRE2-only constructs (`\X` graphemes, `(?R)`/subroutines, `(?(DEFINE))`, `{newline, cr \| any}` modes) | `c-pcre2` (`re` module) | The safe default is differential-locked for the subset it accepts. Explicit `c-pcre2` builds cover the PCRE2 tail; the optional harness has one environment-dependent compile-test defect, while its runtime assertions pass. Stock CLI builds do not enable it. |
-| Importing a valid serialized regex recompiles its edited fallback fields | `re:import/1` | Given the same OTP-exported version-1 pattern bytes, OTP runs the serialized program even if its original-source or original-options tuple fields are edited. DREAM recompiles those fallback fields, so changing a caseless `abc` export to source `xyz` or options `[]` changes a match for `AbC` into `nomatch`; OTP still matches. The unedited export matches on both engines. Header and CRC validation does not establish serialized-program equivalence. OTP `erl_bif_re.c::re_import_1` uses the decoded program when decoding succeeds and consults source/options only after an unsupported-format result. The optional PCRE2 backend owns a safe `pcre2::bytes::Regex`, whose current API exposes neither deserialization nor adoption of decoded code, so serialized regex execution requires a safe owned-code API before it can match OTP byte-for-byte. Portable unknown-version exports use OTP's fallback contract and do not close this obligation. |
 | c-openssl exotic crypto (Ed448, brainpool/binary curves, DSS, RSA-X9.31) | `c-openssl` (`crypto` module) | The optional suite passes under `c-openssl`; stock CLI builds do not enable it. X448 has moved to the safe default. Ed448 remains optional until a stable mature Rust backend exists. |
 | **wx** (+ `observer`/`debugger`/`et`/`reltool` GUI frontends riding it) | Optional GUI | See below. The GUI frontends ride the wx flag; the backends (`observer_backend`, `et_collector`, `reltool_server`) already auto-load and work. |
 
 #### Packaging direction
 
-The C backends (`c-openssl` and `c-pcre2`) are additive default-off features,
-forwarded by the stock `dreamvm` CLI as `c-openssl`, `c-pcre2`, and the
-aggregate `c-backends`. All three stay off by default, so `--no-default-features`
-remains the leanest build, and ordinary defaults stay pure Rust for both
-capability tails.
-
-The tails are therefore reachable by opt-in rather than unreachable. They are
-still not *on* out of the box, and the aggregate feature is deliberately not
-called "full parity", because enabling it leaves SLH-DSA, wx, and every other
+`c-openssl` is an additive default-off feature forwarded by the stock `dreamvm`
+CLI. Leaving it off keeps `--no-default-features` lean and avoids a host
+OpenSSL dependency in ordinary builds, while keeping the exotic crypto tail
+reachable by opt-in. Enabling `c-openssl` leaves SLH-DSA, wx, and every other
 DEFERRED and OUT-OF-DOMAIN row below untouched. There is no static-packaging or
-prebuilt-binary promise; an embedder enables the same features on its own
-dependency edge.
+prebuilt-binary promise; an embedder enables `c-openssl` on its own dependency
+edge.
 
 #### wx detail
 

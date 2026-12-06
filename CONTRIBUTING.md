@@ -12,7 +12,8 @@ DREAM is a single unified Cargo workspace under `crates/`:
 
 - `crates/erly-*` (layers 0 to 3): standalone BEAM primitives (identity,
   ETF, `.beam` codec, syntax, types, crashdump, storage, trace, EPMD,
-  distribution, and inspection) with zero upward coupling to `dreamvm-*`.
+  distribution, PCRE2 10.47 engine, and inspection) with zero upward coupling
+  to `dreamvm-*`.
 - `crates/dreamvm-*` (layers 10 to 16): the DREAM runtime, BIFs, execution
   engine, JIT, cluster, CLI, and public Rust SDK.
 

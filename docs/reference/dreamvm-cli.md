@@ -644,7 +644,7 @@ checking a source-development checkout.
 
 `doctor --compat` prints the embedded compatibility report: pinned OTP, ERTS,
 Elixir, Gleam, `rebar3`, and Rust versions; active runtime capabilities (`jit`,
-`aot`, `distribution`, `rustler`, `c_openssl`, `c_pcre2`, `runtime_profile`);
+`aot`, `distribution`, `rustler`, `c_openssl`, `pcre2`, `runtime_profile`);
 module and linked native BIF counts; and explicit architectural boundaries.
 Combine with `--json` for the schema matching `dreamvm:compat_report/0`.
 
