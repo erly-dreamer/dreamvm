@@ -29,17 +29,14 @@ enum CompatTool {
 /// Compatibility basenames retain the pinned launcher's stream and exit
 /// contract. Namespaced DREAM commands use a conventional successful help exit
 /// and can state DREAM-specific support limits.
-pub(crate) fn dispatch() -> Option<ExitCode> {
-    let args: Vec<String> = std::env::args().collect();
-    let basename = super::argv0_basename(args.first()?);
-
+pub(crate) fn dispatch_for(basename: &str, args: &[String]) -> Option<ExitCode> {
     // The library is also used by assembled application binaries, whose name
     // is chosen by the application. Treat any non-launcher basename as the
     // namespaced CLI rather than baking `dreamvm` into the dispatch rule.
     if CompatTool::from_name(basename).is_none() {
-        let tool = CompatTool::from_name(args.get(1)?.as_str())?;
-        let tool_args = &args[2..];
-        let invocation = format!("{basename} {}", args[1]);
+        let tool = CompatTool::from_name(args.first()?.as_str())?;
+        let tool_args = &args[1..];
+        let invocation = format!("{basename} {}", args[0]);
         if matches!(tool_args, [arg] if arg == "-h" || arg == "--help") {
             println!("{}", namespaced_help(tool, &invocation));
             return Some(ExitCode::SUCCESS);
@@ -57,7 +54,7 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
         return None;
     }
 
-    if basename == "erl" && matches!(&args[1..], [arg] if arg == "-version") {
+    if basename == "erl" && matches!(args, [arg] if arg == "-version") {
         // OTP's erl launcher writes this one successful query to stderr.
         // Preserve that contract without pretending DREAM is ERTS.
         eprint!("{}\r\n", dream_version());
@@ -70,8 +67,7 @@ pub(crate) fn dispatch() -> Option<ExitCode> {
         "iex" => CompatTool::Iex,
         _ => return None,
     };
-    let tool_args = &args[1..];
-    if wants_help(tool, tool_args) {
+    if wants_help(tool, args) {
         eprintln!("{}", compatibility_help(tool, basename));
         return Some(ExitCode::from(1));
     }

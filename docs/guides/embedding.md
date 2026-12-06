@@ -128,7 +128,7 @@ runs that tool and returns its `ExitCode`. Under your application's own name,
 it returns `None` without reading the remaining arguments or building a bundle:
 
 ```rust,no_run
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dreamvm::embed::{MixBuild, VmConfig};
@@ -139,7 +139,13 @@ fn main() -> ExitCode {
         return exit;
     }
 
-    let build = MixBuild::new("dev");
+    // Setting an explicit `build_path` guarantees `compile_mix_project` and
+    // `VmConfig::from_project_dir_with_mix_build` agree on the build directory
+    // even when `MIX_BUILD_ROOT` is set in the environment.
+    let build = MixBuild {
+        env: "dev".to_owned(),
+        build_path: Some(PathBuf::from("_build/dev")),
+    };
     if let Err(error) = compile_mix_project(Path::new("beam"), &build, MixOutput::Inherit) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
@@ -149,9 +155,10 @@ fn main() -> ExitCode {
 }
 ```
 
-`compile_mix_project` runs `mix compile` only. When a project needs dependencies
-fetched first, run `dreamvm::toolchain::mix(dir, &build)?.arg("deps.get")`
-explicitly.
+`compile_mix_project` runs `mix compile` only. When `build.build_path` is
+`None`, `MIX_BUILD_PATH` is not set so Mix honors `MIX_BUILD_ROOT` and any
+project `:build_path` in `mix.exs`. When a project needs dependencies fetched
+first, run `dreamvm::toolchain::mix(dir, &build)?.arg("deps.get")` explicitly.
 
 ## Async and blocking APIs
 

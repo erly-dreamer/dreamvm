@@ -7,6 +7,7 @@
 //! source archives out of deployed executables.
 //!
 //! ```no_run
+//! #[cfg(feature = "cli")]
 //! let _ = dreamvm_runner::run_assembled;
 //! ```
 
@@ -944,25 +945,23 @@ fn tool_run_erl_flags(module: &str, function: &str, user_args: Vec<String>) -> V
     flags
 }
 
-/// Extracts the exact executable basename from `argv[0]`.
+/// Extracts the exact executable basename from `argv[0]` using platform path rules.
 ///
-/// On Unix the basename is matched literally (no extension stripping), so an
-/// application binary named e.g. `mix.dev` is never hijacked as `mix`.
-/// On Windows a trailing `.exe` suffix is stripped.
+/// On Unix, only `/` is a path separator (so `host\erl` is not treated as `erl`),
+/// suffixes are never stripped (so `mix.dev` is not hijacked as `mix`), and
+/// non-UTF-8 basenames return `None` without panicking. On Windows, a trailing
+/// `.exe` suffix is stripped.
 #[cfg(feature = "beam-std")]
-fn argv0_basename(argv0: &str) -> &str {
-    let name = argv0
-        .rsplit_once(['/', '\\'])
-        .map(|(_, base)| base)
-        .unwrap_or(argv0);
+fn argv0_basename(argv0: &std::ffi::OsStr) -> Option<&str> {
+    let name = Path::new(argv0).file_name()?.to_str()?;
     #[cfg(windows)]
     if let Some(stem) = name
         .strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".EXE"))
     {
-        return stem;
+        return Some(stem);
     }
-    name
+    Some(name)
 }
 
 #[cfg(all(feature = "cli", feature = "beam-std"))]
@@ -1230,20 +1229,22 @@ pub fn compiled_runtime_bundle(
 /// Dispatch a reserved internal helper or an Erlang/Elixir compatibility tool
 /// selected solely by `argv[0]`.
 ///
-/// Any other program name returns `None` without inspecting the remaining
-/// arguments or resolving `provider`.
+/// Any other program name (or a non-UTF-8 `argv[0]` basename) returns `None`
+/// without inspecting the remaining arguments or resolving `provider`.
 #[cfg(feature = "beam-std")]
 pub(crate) fn dispatch_program(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
-    let mut raw_args = std::env::args();
+    let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next()?;
-    let program = argv0_basename(&argv0);
+    let program = argv0_basename(&argv0)?;
 
     #[cfg(unix)]
     if matches!(
         program,
         pipe_to::SUPERVISOR_PROGRAM | pipe_to::PTY_EXEC_PROGRAM
     ) {
-        let rest: Vec<String> = raw_args.collect();
+        let rest: Vec<String> = raw_args
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         return pipe_to::run_reserved_program(program, &rest);
     }
 
@@ -1251,12 +1252,14 @@ pub(crate) fn dispatch_program(provider: &mut RuntimeBundleProvider) -> Option<E
         return None;
     }
 
-    if let Some(exit) = compat_help::dispatch() {
+    let user_args: Vec<String> = raw_args
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if let Some(exit) = compat_help::dispatch_for(program, &user_args) {
         return Some(exit);
     }
 
     initialize_runtime_support();
-    let user_args: Vec<String> = raw_args.collect();
     if matches!(program, "elixir" | "elixirc" | "iex")
         && let Some(exit) = maybe_launch_pipe_to(program, &user_args)
     {
@@ -1286,7 +1289,7 @@ pub(crate) fn dispatch_program(provider: &mut RuntimeBundleProvider) -> Option<E
         }
         "heart" => heart_cmd::run(&user_args),
         #[cfg(feature = "distribution")]
-        "erl_call" => erl_call_cmd::run(&argv0, &user_args),
+        "erl_call" => erl_call_cmd::run(&argv0.to_string_lossy(), &user_args),
         #[cfg(not(feature = "distribution"))]
         "erl_call" => {
             eprintln!("dreamvm: erl_call requires Cargo feature `distribution`");
@@ -1445,7 +1448,11 @@ pub fn dispatch_cli(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
         return Some(exit);
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut raw_args = std::env::args_os();
+    let argv0 = raw_args.next();
+    let args: Vec<String> = raw_args
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     if is_otp_discovery_probe()
         && (is_emulator_self_exec(&args) || args.first().is_some_and(|a| a == "erl"))
     {
@@ -1455,7 +1462,9 @@ pub fn dispatch_cli(provider: &mut RuntimeBundleProvider) -> Option<ExitCode> {
         return Some(ExitCode::FAILURE);
     }
 
-    if let Some(exit) = compat_help::dispatch() {
+    if let Some(basename) = argv0.as_deref().and_then(argv0_basename)
+        && let Some(exit) = compat_help::dispatch_for(basename, &args)
+    {
         return Some(exit);
     }
 
@@ -2349,38 +2358,75 @@ mod unit_tests {
 
     #[test]
     fn argv0_basename_plain_name() {
-        assert_eq!(argv0_basename("erl"), "erl");
+        assert_eq!(argv0_basename(std::ffi::OsStr::new("erl")), Some("erl"));
     }
 
     #[test]
     fn argv0_basename_absolute_path() {
-        assert_eq!(argv0_basename("/usr/local/bin/erl"), "erl");
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("/usr/local/bin/erl")),
+            Some("erl")
+        );
     }
 
     #[test]
     fn argv0_basename_relative_path() {
-        assert_eq!(argv0_basename("../bin/erl"), "erl");
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("../bin/erl")),
+            Some("erl")
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn argv0_basename_does_not_strip_suffixes_on_unix() {
-        assert_eq!(argv0_basename("mix.dev"), "mix.dev");
-        assert_eq!(argv0_basename("/usr/local/bin/mix.dev"), "mix.dev");
-        assert_eq!(argv0_basename("erl.exe"), "erl.exe");
+    fn argv0_basename_uses_unix_path_rules_and_preserves_suffixes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("mix.dev")),
+            Some("mix.dev")
+        );
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("/usr/local/bin/mix.dev")),
+            Some("mix.dev")
+        );
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("erl.exe")),
+            Some("erl.exe")
+        );
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new(r"host\erl")),
+            Some(r"host\erl")
+        );
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::from_bytes(b"\xff/erl")),
+            Some("erl")
+        );
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::from_bytes(b"/bin/\xff")),
+            None
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn argv0_basename_strips_exe_only_on_windows() {
-        assert_eq!(argv0_basename("erl.exe"), "erl");
-        assert_eq!(argv0_basename(r"C:\Program Files\DREAM\mix.exe"), "mix");
-        assert_eq!(argv0_basename("mix.dev"), "mix.dev");
+        assert_eq!(argv0_basename(std::ffi::OsStr::new("erl.exe")), Some("erl"));
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new(r"C:\Program Files\DREAM\mix.exe")),
+            Some("mix")
+        );
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("mix.dev")),
+            Some("mix.dev")
+        );
     }
 
     #[test]
     fn argv0_basename_dreamvm() {
-        assert_eq!(argv0_basename("dreamvm"), "dreamvm");
+        assert_eq!(
+            argv0_basename(std::ffi::OsStr::new("dreamvm")),
+            Some("dreamvm")
+        );
     }
 
     #[test]

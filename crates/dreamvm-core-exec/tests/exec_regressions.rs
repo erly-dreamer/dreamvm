@@ -1076,10 +1076,9 @@ fn cooperative_runtime_seeds_and_refreshes_code_server_literals_while_keeping_st
     std::fs::write(
         &mod_standalone_erl,
         "-module(coop_lit_standalone).\n\
-         -export([read_local/0]).\n\
-         read_local() ->\n\
-             T = {local, 77, [7, 8, 9]},\n\
-             element(2, T).\n",
+         -export([read_local/1]).\n\
+         read_local(Index) ->\n\
+             element(Index, {local, 77, [7, 8, 9]}).\n",
     )
     .unwrap();
 
@@ -1161,13 +1160,17 @@ fn cooperative_runtime_seeds_and_refreshes_code_server_literals_while_keeping_st
     //    boxed tuple literal even when `runtime.code_server` has published modules.
     let standalone = Arc::new(load_beam_module(&standalone_bytes, &runtime.atoms).unwrap());
     assert!(
-        standalone.literal_pool.len() > 1,
-        "unregistered module should retain module-local literals"
+        standalone.literal_pool.len() > 1 && !standalone.root_literals.is_empty(),
+        "unregistered module should retain module-local boxed literals referenced by code"
     );
     let read_local_atom = runtime.atoms.intern("read_local");
-    let read_local_pc = *standalone.exports.get(&(read_local_atom, 0)).unwrap();
+    let read_local_pc = *standalone.exports.get(&(read_local_atom, 1)).unwrap();
     let pid_local = runtime.spawn_beam(standalone, RawWord::NIL, 64, 64);
-    runtime.actors.get_mut(pid_local).unwrap().hot.pc = read_local_pc;
+    {
+        let actor = runtime.actors.get_mut(pid_local).unwrap();
+        actor.hot.pc = read_local_pc;
+        actor.hot.x[0] = RawWord::small(2);
+    }
     runtime.run_until_quiescent(1_000, 16);
     let actor_local = runtime.actors.get(pid_local).unwrap();
     assert_eq!(actor_local.hot.status, ActorStatus::Completed);

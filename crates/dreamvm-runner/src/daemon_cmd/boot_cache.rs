@@ -515,16 +515,6 @@ pub(super) fn select_boot_cache(
     if parsed.empty_terminal_s {
         return None;
     }
-    let embedded_elixir_ebin = format!("{EMBEDDED_ELIXIR_LIB}/elixir/ebin");
-    let expected_elixir_ebins: Vec<String> = bundle
-        .elixir_archive()
-        .map(|elx| {
-            elx.lib_ebin_dirs()
-                .into_iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
 
     let mut saw_elixir_root = false;
     let mut saw_noshell_or_noinput = false;
@@ -568,16 +558,8 @@ pub(super) fn select_boot_cache(
                 }
                 saw_elixir_root = true;
             }
-            "pa" => {
-                // Allow only the automatic embedded Elixir `-pa` entries emitted by
-                // `code_server_path_groups` and `elixir_root_flags`.
-                let is_embedded_single = vals.len() == 1 && vals[0] == embedded_elixir_ebin;
-                let is_embedded_bundle_group =
-                    !expected_elixir_ebins.is_empty() && vals == &expected_elixir_ebins;
-                if !is_embedded_single && !is_embedded_bundle_group {
-                    return None;
-                }
-            }
+            // Validated below by exact `-pa` group parity against `capture_boot_args`.
+            "pa" => {}
             _ => return None,
         }
     }

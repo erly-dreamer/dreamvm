@@ -320,9 +320,9 @@ pub fn entry_erl_flags(
 }
 
 fn program_name() -> String {
-    std::env::args()
+    std::env::args_os()
         .next()
-        .map(|argv0| crate::argv0_basename(&argv0).to_owned())
+        .and_then(|argv0| crate::argv0_basename(&argv0).map(str::to_owned))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "dreamvm".to_owned())
 }
