@@ -13,11 +13,12 @@ use crate::ast::{
 };
 use crate::ir::{BitSet, Code, ExtClass, ExtClassOp, Insn, VerbOp, XClass};
 use crate::options::CompileOptions;
-use crate::study::{match_ascii_posix, study_pattern};
+use crate::study::{auto_possess_pass, match_ascii_posix, study_pattern};
 use crate::ucd::{self, UnicodeProperty};
 
 /// Compile a [`ParsedPattern`] into an immutable [`Code`].
-pub(crate) fn compile_pattern(parsed: ParsedPattern) -> Code {
+pub(crate) fn compile_pattern(mut parsed: ParsedPattern) -> Code {
+    auto_possess_pass(&mut parsed);
     let study = study_pattern(&parsed);
     let utf = parsed.options.contains(CompileOptions::UTF);
     let nullable = compute_nullable(&parsed.arena, parsed.root);
@@ -872,6 +873,36 @@ impl<'a> Compiler<'a> {
             return;
         }
 
+        // Fast single-atom repeat instructions (`RepeatByte`, `RepeatBitset`) for O(1)
+        // backtrack frames while maintaining exact `work_budget` preemption per byte.
+        match self.arena.get(child) {
+            HirNode::Char {
+                cp,
+                caseless: false,
+                ..
+            } if !self.utf || *cp < 128 => {
+                self.emit(Insn::RepeatByte {
+                    byte: (*cp & 0xFF) as u8,
+                    min,
+                    max,
+                    mode,
+                });
+                return;
+            }
+            HirNode::Class(cls) => {
+                if let Some(bs_idx) = self.try_compile_pure_bitset(cls) {
+                    self.emit(Insn::RepeatBitset {
+                        idx: bs_idx,
+                        min,
+                        max,
+                        mode,
+                    });
+                    return;
+                }
+            }
+            _ => {}
+        }
+
         // Possessive quantifiers wrap the equivalent greedy repeat in `AtomicStart`..`AtomicEnd`.
         if mode == RepeatMode::Possessive {
             self.emit(Insn::AtomicStart);
@@ -1072,6 +1103,30 @@ impl<'a> Compiler<'a> {
             utf: cls.utf,
         });
         idx
+    }
+
+    fn try_compile_pure_bitset(&mut self, cls: &CharClass) -> Option<u32> {
+        let (mut low, ranges, props) = build_class_parts(cls);
+        if !cls.utf && props.is_empty() {
+            if cls.negated {
+                low.invert();
+            }
+            let idx = self.bitsets.len() as u32;
+            self.bitsets.push(low);
+            return Some(idx);
+        }
+        if cls.utf
+            && !cls.negated
+            && ranges.is_empty()
+            && props.is_empty()
+            && low.words[2] == 0
+            && low.words[3] == 0
+        {
+            let idx = self.bitsets.len() as u32;
+            self.bitsets.push(low);
+            return Some(idx);
+        }
+        None
     }
 
     fn compile_class(&mut self, cls: &CharClass) {

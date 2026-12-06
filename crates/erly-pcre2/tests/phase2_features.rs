@@ -243,10 +243,24 @@ fn backtracking_control_verbs_marks_and_scoping() {
         run(br"a(*PRUNE)c|ab", b"aab", CompileOptions::EMPTY, 7),
         Ok(None)
     );
-    // (*PRUNE) inside assertion does not escape the assertion
+    // (*PRUNE) propagates out of positive assertions, cancels negative assertions,
+    // and does not escape subroutines (verified against OTP 29.1.2 / PCRE2 10.47).
     assert_eq!(
         run(br"(?=a(*PRUNE)c)ab|ab", b"ab", CompileOptions::EMPTY, 7),
+        Ok(None)
+    );
+    assert_eq!(
+        run(br"(?!a(*PRUNE)c|ab)ab", b"ab", CompileOptions::EMPTY, 7),
         Ok(Some((vec![Some((0, 2))], None)))
+    );
+    assert_eq!(
+        run(
+            br"(?(DEFINE)(a(*PRUNE)c))(?1)ab|ab",
+            b"ab",
+            CompileOptions::EMPTY,
+            7
+        ),
+        Ok(Some((vec![Some((0, 2)), None], None)))
     );
 
     // (*SKIP) and (*SKIP:name)

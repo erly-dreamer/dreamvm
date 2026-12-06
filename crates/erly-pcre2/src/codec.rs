@@ -5,7 +5,7 @@
 //! corrupted, out-of-bounds, or structurally invalid byte stream without
 //! panicking or allocating unbounded memory.
 
-use crate::ast::AnchorKind;
+use crate::ast::{AnchorKind, RepeatMode};
 use crate::ir::{BitSet, Code, ExtClass, ExtClassOp, Insn, StudyInfo, VerbOp, XClass};
 use crate::options::{Bsr, CompileOptions, DecodeError, Newline};
 use crate::ucd::UnicodeProperty;
@@ -40,13 +40,18 @@ impl Code {
         let study_flags = u8::from(self.study.anchored)
             | (u8::from(self.study.startline) << 1)
             | (u8::from(self.study.start_bitmap.is_some()) << 2)
-            | (u8::from(self.study.first_byte.is_some()) << 3);
+            | (u8::from(self.study.first_byte.is_some()) << 3)
+            | (u8::from(self.study.dotstar_startline) << 4)
+            | (u8::from(self.study.req_byte.is_some()) << 5);
         w.write_u8(study_flags);
         if let Some(bm) = self.study.start_bitmap {
             w.write_bitset(bm);
         }
         if let Some(fb) = self.study.first_byte {
             w.write_u8(fb);
+        }
+        if let Some(rb) = self.study.req_byte {
+            w.write_u8(rb);
         }
         w.write_u32(self.study.min_len_bytes as u32);
 
@@ -186,7 +191,7 @@ impl Code {
 
         // StudyInfo
         let study_flags = r.read_u8()?;
-        if (study_flags & !0b1111) != 0 {
+        if (study_flags & !0b11_1111) != 0 {
             return Err(DecodeError::new("unknown study flags"));
         }
         let anchored = (study_flags & 1) != 0;
@@ -201,12 +206,20 @@ impl Code {
         } else {
             None
         };
+        let dotstar_startline = (study_flags & 16) != 0;
+        let req_byte = if (study_flags & 32) != 0 {
+            Some(r.read_u8()?)
+        } else {
+            None
+        };
         let min_len_bytes = r.read_u32()? as usize;
         let study = StudyInfo {
             anchored,
             startline,
+            dotstar_startline,
             start_bitmap,
             first_byte,
+            req_byte,
             min_len_bytes,
         };
 
@@ -588,6 +601,23 @@ impl Code {
                     }
                     check_pc(body_pc)?;
                     check_pc(after_pc)?;
+                }
+                Insn::RepeatByte { min, max, .. } => {
+                    if let Some(m) = max
+                        && min > m
+                    {
+                        return Err(DecodeError::new("RepeatByte min > max"));
+                    }
+                }
+                Insn::RepeatBitset { idx, min, max, .. } => {
+                    if (idx as usize) >= bitsets.len() {
+                        return Err(DecodeError::new("RepeatBitset index out of bounds"));
+                    }
+                    if let Some(m) = max
+                        && min > m
+                    {
+                        return Err(DecodeError::new("RepeatBitset min > max"));
+                    }
                 }
             }
         }
@@ -1181,6 +1211,47 @@ fn encode_insn(w: &mut Writer, insn: Insn) {
             w.write_u32(after_pc);
             w.write_u8(u8::from(greedy));
         }
+        Insn::RepeatByte {
+            byte,
+            min,
+            max,
+            mode,
+        } => {
+            w.write_u8(41);
+            w.write_u8(byte);
+            w.write_u32(min);
+            w.write_opt_u32(max);
+            w.write_u8(encode_repeat_mode(mode));
+        }
+        Insn::RepeatBitset {
+            idx,
+            min,
+            max,
+            mode,
+        } => {
+            w.write_u8(42);
+            w.write_u32(idx);
+            w.write_u32(min);
+            w.write_opt_u32(max);
+            w.write_u8(encode_repeat_mode(mode));
+        }
+    }
+}
+
+fn encode_repeat_mode(mode: RepeatMode) -> u8 {
+    match mode {
+        RepeatMode::Greedy => 0,
+        RepeatMode::Lazy => 1,
+        RepeatMode::Possessive => 2,
+    }
+}
+
+fn decode_repeat_mode(b: u8) -> Result<RepeatMode, DecodeError> {
+    match b {
+        0 => Ok(RepeatMode::Greedy),
+        1 => Ok(RepeatMode::Lazy),
+        2 => Ok(RepeatMode::Possessive),
+        _ => Err(DecodeError::new("unknown RepeatMode tag")),
     }
 }
 
@@ -1360,6 +1431,18 @@ fn decode_insn(r: &mut Reader<'_>) -> Result<Insn, DecodeError> {
             body_pc: r.read_u32()?,
             after_pc: r.read_u32()?,
             greedy: r.read_bool()?,
+        }),
+        41 => Ok(Insn::RepeatByte {
+            byte: r.read_u8()?,
+            min: r.read_u32()?,
+            max: r.read_opt_u32()?,
+            mode: decode_repeat_mode(r.read_u8()?)?,
+        }),
+        42 => Ok(Insn::RepeatBitset {
+            idx: r.read_u32()?,
+            min: r.read_u32()?,
+            max: r.read_opt_u32()?,
+            mode: decode_repeat_mode(r.read_u8()?)?,
         }),
         _ => Err(DecodeError::new("unknown Insn opcode")),
     }

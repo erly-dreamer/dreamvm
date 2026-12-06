@@ -8,8 +8,8 @@ use tables::{
     GC_LM, GC_LO, GC_LT, GC_LU, GC_MC, GC_ME, GC_MN, GC_ND, GC_NL, GC_NO, GC_PC, GC_PD, GC_PE,
     GC_PF, GC_PI, GC_PO, GC_PS, GC_SC, GC_SK, GC_SM, GC_SO, GC_ZL, GC_ZP, GC_ZS, GCB_CONTROL,
     GCB_CR, GCB_EXTEND, GCB_L, GCB_LF, GCB_LV, GCB_LVT, GCB_PREPEND, GCB_REGIONAL_INDICATOR,
-    GCB_SPACINGMARK, GCB_T, GCB_V, GCB_ZWJ, INCB_CONSONANT, INCB_EXTEND, INCB_LINKER, RECORDS,
-    SCRIPT_ALIASES, SCX_LISTS, STAGE1, STAGE2, UcdRecord,
+    GCB_SPACINGMARK, GCB_T, GCB_V, GCB_ZWJ, RECORDS, SCRIPT_ALIASES, SCX_LISTS, STAGE1, STAGE2,
+    UcdRecord,
 };
 
 /// Major General Category indices.
@@ -546,20 +546,15 @@ pub(crate) fn match_grapheme_cluster(subject: &[u8], pos: usize, utf: bool) -> O
         return Some(cur);
     }
 
-    // Track state for GB11 (Extended_Pictographic Extend* ZWJ x Extended_Pictographic),
-    // GB9c (InCB=Consonant [InCB=Extend|Linker]* InCB=Linker [InCB=Extend|Linker]* x InCB=Consonant),
+    // Track state for GB11 (Extended_Pictographic Extend* ZWJ x Extended_Pictographic)
     // and GB12/13 (RI pair counting within this cluster).
+    // Note: PCRE2 10.47 (OTP 29.1.2) does not apply UAX #29 GB9c (Indic Conjunct Break)
+    // in `\X` even though it exposes `\p{InCB}` as a property.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum EmojiState {
         None,
         PictOrExtend,
         AfterZwj,
-    }
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum IncbState {
-        None,
-        Consonant,
-        AfterLinker,
     }
 
     let mut emoji_state = if (first_rec.bprops & BPROP_EXTENDED_PICTOGRAPHIC) != 0 {
@@ -567,17 +562,11 @@ pub(crate) fn match_grapheme_cluster(subject: &[u8], pos: usize, utf: bool) -> O
     } else {
         EmojiState::None
     };
-    let mut incb_state = if first_rec.incb() == INCB_CONSONANT {
-        IncbState::Consonant
-    } else {
-        IncbState::None
-    };
     let mut ri_count: usize = usize::from(prev_gcb == GCB_REGIONAL_INDICATOR);
 
     while let Some((next_cp, next_pos)) = decode_utf8(subject, cur) {
         let next_rec = record(next_cp);
         let next_gcb = next_rec.gcb();
-        let next_incb = next_rec.incb();
         let next_is_ext_pict = (next_rec.bprops & BPROP_EXTENDED_PICTOGRAPHIC) != 0;
 
         // GB4 / GB5: always break around Control, CR, LF (CR x LF already handled above).
@@ -598,8 +587,6 @@ pub(crate) fn match_grapheme_cluster(subject: &[u8], pos: usize, utf: bool) -> O
             || next_gcb == GCB_SPACINGMARK
             // GB9b: Prepend x
             || prev_gcb == GCB_PREPEND
-            // GB9c: Indic Conjunct Break
-            || (incb_state == IncbState::AfterLinker && next_incb == INCB_CONSONANT)
             // GB11: ExtPict Extend* ZWJ x ExtPict
             || (emoji_state == EmojiState::AfterZwj && next_is_ext_pict)
             // GB12/13: RI x RI when an odd number of RIs precede
@@ -629,14 +616,6 @@ pub(crate) fn match_grapheme_cluster(subject: &[u8], pos: usize, utf: bool) -> O
             EmojiState::AfterZwj
         } else {
             EmojiState::None
-        };
-
-        incb_state = match (incb_state, next_incb) {
-            (_, INCB_CONSONANT) => IncbState::Consonant,
-            (IncbState::Consonant | IncbState::AfterLinker, INCB_LINKER) => IncbState::AfterLinker,
-            (IncbState::Consonant, INCB_EXTEND) => IncbState::Consonant,
-            (IncbState::AfterLinker, INCB_EXTEND) => IncbState::AfterLinker,
-            _ => IncbState::None,
         };
     }
 

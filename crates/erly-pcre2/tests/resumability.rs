@@ -348,7 +348,9 @@ fn trust_utf8_skips_body_validation_but_checks_start_offset_boundary() {
 fn match_depth_and_heap_limits_enforced() {
     let code = Code::compile(br"(a+)+b", CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
         .expect("compile");
-    let subject = b"aaaaaaaaaaaaaaaaaaaaaaaaac";
+    // Include trailing `b` after `c` so `req_byte` prefilter passes and exponential
+    // backtracking executes on the leading `a` run.
+    let subject = b"aaaaaaaaaaaaaaaaaaaaaaaaacb";
 
     let (ml_res, _, _) = run_with_budget(
         &code,
@@ -394,10 +396,12 @@ fn match_depth_and_heap_limits_enforced() {
     );
     assert_eq!(verb_res, Err(MatchError::MatchLimit));
 
-    // Heap limit of 1 KiB trips when backtracking stack grows.
-    let code_deep =
-        Code::compile(br"a*b", CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode).expect("compile");
-    let long_a = vec![b'a'; 2000];
+    // Heap limit of 1 KiB trips when backtracking stack grows (use capturing group inside `*`
+    // so choice & undo frames accumulate rather than using O(1)-frame `RepeatByte`).
+    let code_deep = Code::compile(br"(a)*b", CompileOptions::EMPTY, Newline::Lf, Bsr::Unicode)
+        .expect("compile");
+    let mut long_a = vec![b'a'; 2000];
+    long_a.push(b'b');
     let (hl_res, _, _) = run_with_budget(
         &code_deep,
         &long_a,

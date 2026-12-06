@@ -552,11 +552,12 @@ fn unicode_16_properties_ucp_and_grapheme_clusters() {
         find_code(&x_code, family, MatchOptions::EMPTY, 0),
         Some(vec![Some((0, family.len()))])
     );
-    // 2. Indic Conjunct Break (GB9c): Devanagari Ka + Virama + Ka = 1 cluster (9 bytes)
+    // 2. Devanagari Ka + Virama + Ka: PCRE2 10.47 (OTP 29.1.2) matches Ka + Virama (6 bytes)
+    //    because PCRE2 10.47's \X implements UAX #29 without GB9c.
     let conjunct = "\u{0915}\u{094D}\u{0915}".as_bytes();
     assert_eq!(
         find_code(&x_code, conjunct, MatchOptions::EMPTY, 0),
-        Some(vec![Some((0, conjunct.len()))])
+        Some(vec![Some((0, 6))])
     );
     // 3. Regional Indicator pairs: two flags = 2 clusters of 8 bytes each
     let flags = "🇺🇸🇬🇧".as_bytes();

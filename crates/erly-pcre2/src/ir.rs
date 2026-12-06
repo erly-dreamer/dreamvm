@@ -1,6 +1,6 @@
 //! Flat indexed VM bytecode, character-class tables, study metadata, and `Code`.
 
-use crate::ast::AnchorKind;
+use crate::ast::{AnchorKind, RepeatMode};
 use crate::options::{Bsr, CompileOptions, Newline};
 use crate::ucd::{self, UnicodeProperty};
 
@@ -332,6 +332,20 @@ pub(crate) enum Insn {
         after_pc: u32,
         greedy: bool,
     },
+    /// Fast single-byte repeat (`a+`, `a*`, `a++`, `a*?`, `a{m,n}`), O(1) backtrack frames.
+    RepeatByte {
+        byte: u8,
+        min: u32,
+        max: Option<u32>,
+        mode: RepeatMode,
+    },
+    /// Fast 256-bit byte-bitset repeat (`\w+`, `\d+`, `[a-z]+`, etc.), O(1) backtrack frames.
+    RepeatBitset {
+        idx: u32,
+        min: u32,
+        max: Option<u32>,
+        mode: RepeatMode,
+    },
 }
 
 /// Precomputed start-of-match study metadata.
@@ -341,10 +355,15 @@ pub(crate) struct StudyInfo {
     pub anchored: bool,
     /// Every branch begins with a multiline `^`, so unanchored scans can jump line by line.
     pub startline: bool,
+    /// Implicit `.*` (without `DOTALL`) line-start optimization: always tries `start_offset`
+    /// even under `NOTBOL`, then jumps line by line.
+    pub dotstar_startline: bool,
     /// Bitmap of possible first bytes of a match, if constrained.
     pub start_bitmap: Option<BitSet>,
     /// Single required first byte for `memchr` fast-forward.
     pub first_byte: Option<u8>,
+    /// A literal byte required to exist at or after `attempt_start` for any match (`memchr` prefilter).
+    pub req_byte: Option<u8>,
     /// Guaranteed minimum number of bytes required for any match.
     pub min_len_bytes: usize,
 }

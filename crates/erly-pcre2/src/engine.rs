@@ -4,7 +4,7 @@
 //! chunk consumes `work_budget`, so cooperative callers (such as BEAM BIF
 //! schedulers) can slice arbitrarily large matches without blocking.
 
-use crate::ast::AnchorKind;
+use crate::ast::{AnchorKind, RepeatMode};
 use crate::ir::{Captures, Code, Insn, VerbOp};
 use crate::options::{
     CompileOptions, DEFAULT_DEPTH_LIMIT, DEFAULT_HEAP_LIMIT_KIB, DEFAULT_MATCH_LIMIT, Limits,
@@ -37,6 +37,12 @@ enum VerbFrameOp {
 struct ActiveCall {
     group: u32,
     entry_pos: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveRepeat {
+    start_pos: usize,
+    count: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +93,19 @@ enum MatchFrame {
         after: u32,
         trail_len: u32,
     },
+    RepeatGreedy {
+        pc: u32,
+        min_pos: usize,
+        cur_pos: usize,
+        trail_len: u32,
+    },
+    RepeatLazy {
+        repeat_pc: u32,
+        next_pos: usize,
+        next_count: u32,
+        max: Option<u32>,
+        trail_len: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,6 +153,8 @@ pub struct MatchState {
     scan_initialized: bool,
     attempt_start: usize,
     scan_limit: usize,
+    req_byte_found_pos: Option<usize>,
+    req_byte_scan_cursor: usize,
     commit_abort: bool,
     skip_to_pos: Option<usize>,
     // Active subject window (full subject normally; narrowed inside `(*scan_substring:...)`)
@@ -144,6 +165,7 @@ pub struct MatchState {
     pos: usize,
     keep_start: usize,
     match_calls: u32,
+    active_repeat: Option<ActiveRepeat>,
     frames: Vec<MatchFrame>,
     undo_trail: Vec<UndoEntry>,
     active_calls: Vec<ActiveCall>,
@@ -176,6 +198,8 @@ impl MatchState {
             scan_initialized: false,
             attempt_start: 0,
             scan_limit: 0,
+            req_byte_found_pos: None,
+            req_byte_scan_cursor: 0,
             commit_abort: false,
             skip_to_pos: None,
             subject_start: 0,
@@ -184,6 +208,7 @@ impl MatchState {
             pos: 0,
             keep_start: 0,
             match_calls: 0,
+            active_repeat: None,
             frames: Vec::new(),
             undo_trail: Vec::new(),
             active_calls: Vec::new(),
@@ -253,6 +278,8 @@ impl MatchState {
         self.scan_initialized = false;
         self.attempt_start = start_offset;
         self.scan_limit = 0;
+        self.req_byte_found_pos = None;
+        self.req_byte_scan_cursor = start_offset;
         self.commit_abort = false;
         self.skip_to_pos = None;
         self.subject_start = 0;
@@ -261,6 +288,7 @@ impl MatchState {
         self.pos = start_offset;
         self.keep_start = start_offset;
         self.match_calls = 0;
+        self.active_repeat = None;
         self.phase = Phase::ValidateUtf8;
     }
 
@@ -428,6 +456,8 @@ impl MatchState {
 
         if !self.scan_initialized {
             self.attempt_start = self.initial_start_offset;
+            self.req_byte_found_pos = None;
+            self.req_byte_scan_cursor = self.initial_start_offset;
             self.scan_limit = if code.options.contains(CompileOptions::FIRSTLINE) {
                 find_first_newline(subject, self.initial_start_offset, code.newline, utf)
             } else {
@@ -454,6 +484,37 @@ impl MatchState {
                 return PhaseOut::Done(Step::Yielded {
                     units_spent: *units_spent,
                 });
+            }
+
+            // `req_byte` prefilter: verify required literal byte exists at or after `attempt_start`.
+            if !no_opt
+                && let Some(rb) = code.study.req_byte
+                && self
+                    .req_byte_found_pos
+                    .is_none_or(|p| p < self.attempt_start)
+            {
+                let scan_from = self.req_byte_scan_cursor.max(self.attempt_start);
+                if scan_from >= subject.len() {
+                    return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
+                }
+                let chunk_end = (scan_from + SCAN_CHUNK_BYTES).min(subject.len());
+                *remaining -= 1;
+                *units_spent += 1;
+                if let Some(rel) = memchr::memchr(rb, &subject[scan_from..chunk_end]) {
+                    self.req_byte_found_pos = Some(scan_from + rel);
+                    self.req_byte_scan_cursor = scan_from + rel + 1;
+                } else {
+                    self.req_byte_scan_cursor = chunk_end;
+                    if chunk_end >= subject.len() {
+                        return PhaseOut::Done(self.finish_nomatch(code, *units_spent));
+                    }
+                    continue;
+                }
+                if *remaining == 0 {
+                    return PhaseOut::Done(Step::Yielded {
+                        units_spent: *units_spent,
+                    });
+                }
             }
 
             if !anchored && !no_opt {
@@ -483,8 +544,12 @@ impl MatchState {
                         }
                         continue;
                     }
-                } else if code.study.startline {
-                    let at_line_start = if self.attempt_start == 0 {
+                } else if code.study.startline || code.study.dotstar_startline {
+                    let at_line_start = if self.attempt_start == self.initial_start_offset
+                        && code.study.dotstar_startline
+                    {
+                        true
+                    } else if self.attempt_start == 0 {
                         !self.options.contains(MatchOptions::NOTBOL)
                     } else {
                         self.attempt_start < subject.len()
@@ -521,6 +586,7 @@ impl MatchState {
             self.keep_start = self.attempt_start;
             self.subject_start = 0;
             self.subject_end = subject.len();
+            self.active_repeat = None;
             self.frames.clear();
             self.undo_trail.clear();
             self.active_calls.clear();
@@ -1355,10 +1421,55 @@ impl MatchState {
                         self.pc = after_pc;
                     }
                 }
+                Insn::RepeatByte {
+                    byte,
+                    min,
+                    max,
+                    mode,
+                } => {
+                    match self.exec_fast_repeat(sub, min, max, mode, remaining, units_spent, |b| {
+                        b == byte
+                    }) {
+                        FastRepeatOut::Done => self.pc += 1,
+                        FastRepeatOut::Failed => failed = true,
+                        FastRepeatOut::Yielded => {
+                            return PhaseOut::Done(Step::Yielded {
+                                units_spent: *units_spent,
+                            });
+                        }
+                        FastRepeatOut::Error(err) => {
+                            self.phase = Phase::Finished;
+                            return PhaseOut::Done(Step::Error(err, *units_spent));
+                        }
+                    }
+                }
+                Insn::RepeatBitset {
+                    idx,
+                    min,
+                    max,
+                    mode,
+                } => {
+                    let bs = code.bitsets[idx as usize];
+                    match self.exec_fast_repeat(sub, min, max, mode, remaining, units_spent, |b| {
+                        bs.contains(b)
+                    }) {
+                        FastRepeatOut::Done => self.pc += 1,
+                        FastRepeatOut::Failed => failed = true,
+                        FastRepeatOut::Yielded => {
+                            return PhaseOut::Done(Step::Yielded {
+                                units_spent: *units_spent,
+                            });
+                        }
+                        FastRepeatOut::Error(err) => {
+                            self.phase = Phase::Finished;
+                            return PhaseOut::Done(Step::Error(err, *units_spent));
+                        }
+                    }
+                }
             }
 
             if failed {
-                match self.backtrack(subject, utf) {
+                match self.backtrack(code, subject, utf) {
                     BacktrackOutcome::Resumed => {}
                     BacktrackOutcome::Error(err) => {
                         self.phase = Phase::Finished;
@@ -1429,7 +1540,125 @@ impl MatchState {
         }
     }
 
-    fn backtrack(&mut self, subject: &[u8], utf: bool) -> BacktrackOutcome {
+    #[allow(clippy::too_many_arguments)]
+    fn exec_fast_repeat(
+        &mut self,
+        sub: &[u8],
+        min: u32,
+        max: Option<u32>,
+        mode: RepeatMode,
+        remaining: &mut u32,
+        units_spent: &mut u32,
+        pred: impl Fn(u8) -> bool,
+    ) -> FastRepeatOut {
+        let mut ar = self.active_repeat.unwrap_or(ActiveRepeat {
+            start_pos: self.pos,
+            count: 0,
+        });
+        let mut first_step_paid = true;
+
+        // Phase 1: mandatory `min` matches.
+        while ar.count < min {
+            if !first_step_paid {
+                if *remaining == 0 {
+                    self.active_repeat = Some(ar);
+                    return FastRepeatOut::Yielded;
+                }
+                *remaining -= 1;
+                *units_spent += 1;
+            }
+            first_step_paid = false;
+            if let Some(&b) = sub.get(self.pos)
+                && pred(b)
+            {
+                self.pos += 1;
+                ar.count += 1;
+            } else {
+                self.active_repeat = None;
+                return FastRepeatOut::Failed;
+            }
+        }
+
+        // Phase 2: optional matches according to `mode`.
+        match mode {
+            RepeatMode::Possessive => {
+                while max.is_none_or(|m| ar.count < m) {
+                    if !first_step_paid {
+                        if *remaining == 0 {
+                            self.active_repeat = Some(ar);
+                            return FastRepeatOut::Yielded;
+                        }
+                        *remaining -= 1;
+                        *units_spent += 1;
+                    }
+                    first_step_paid = false;
+                    if let Some(&b) = sub.get(self.pos)
+                        && pred(b)
+                    {
+                        self.pos += 1;
+                        ar.count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.active_repeat = None;
+                FastRepeatOut::Done
+            }
+            RepeatMode::Greedy => {
+                while max.is_none_or(|m| ar.count < m) {
+                    if !first_step_paid {
+                        if *remaining == 0 {
+                            self.active_repeat = Some(ar);
+                            return FastRepeatOut::Yielded;
+                        }
+                        *remaining -= 1;
+                        *units_spent += 1;
+                    }
+                    first_step_paid = false;
+                    if let Some(&b) = sub.get(self.pos)
+                        && pred(b)
+                    {
+                        self.pos += 1;
+                        ar.count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let min_pos = ar.start_pos + min as usize;
+                self.active_repeat = None;
+                if self.pos > min_pos
+                    && let Err(err) = self.push_frame_checked(MatchFrame::RepeatGreedy {
+                        pc: self.pc + 1,
+                        min_pos,
+                        cur_pos: self.pos,
+                        trail_len: self.undo_trail.len() as u32,
+                    })
+                {
+                    return FastRepeatOut::Error(err);
+                }
+                FastRepeatOut::Done
+            }
+            RepeatMode::Lazy => {
+                self.active_repeat = None;
+                if max.is_none_or(|m| ar.count < m)
+                    && let Some(&b) = sub.get(self.pos)
+                    && pred(b)
+                    && let Err(err) = self.push_frame_checked(MatchFrame::RepeatLazy {
+                        repeat_pc: self.pc,
+                        next_pos: self.pos + 1,
+                        next_count: ar.count + 1,
+                        max,
+                        trail_len: self.undo_trail.len() as u32,
+                    })
+                {
+                    return FastRepeatOut::Error(err);
+                }
+                FastRepeatOut::Done
+            }
+        }
+    }
+
+    fn backtrack(&mut self, code: &Code, subject: &[u8], utf: bool) -> BacktrackOutcome {
         while let Some(frame) = self.frames.pop() {
             self.match_calls = self.match_calls.saturating_add(1);
             if self.match_calls > self.effective_match_limit {
@@ -1516,12 +1745,73 @@ impl MatchState {
                         return BacktrackOutcome::Resumed;
                     }
                 }
+                MatchFrame::RepeatGreedy {
+                    pc,
+                    min_pos,
+                    cur_pos,
+                    trail_len,
+                } => {
+                    self.unwind_trail(trail_len as usize);
+                    let next_pos = cur_pos - 1;
+                    if next_pos > min_pos
+                        && let Err(err) = self.push_frame_checked(MatchFrame::RepeatGreedy {
+                            pc,
+                            min_pos,
+                            cur_pos: next_pos,
+                            trail_len,
+                        })
+                    {
+                        return BacktrackOutcome::Error(err);
+                    }
+                    self.pos = next_pos;
+                    self.pc = pc;
+                    return BacktrackOutcome::Resumed;
+                }
+                MatchFrame::RepeatLazy {
+                    repeat_pc,
+                    next_pos,
+                    next_count,
+                    max,
+                    trail_len,
+                } => {
+                    self.unwind_trail(trail_len as usize);
+                    let sub = &subject[..self.subject_end];
+                    if max.is_none_or(|m| next_count < m)
+                        && let Some(&b) = sub.get(next_pos)
+                    {
+                        let matches_next = match code.insns[repeat_pc as usize] {
+                            Insn::RepeatByte { byte, .. } => b == byte,
+                            Insn::RepeatBitset { idx, .. } => {
+                                code.bitsets[idx as usize].contains(b)
+                            }
+                            _ => false,
+                        };
+                        if matches_next
+                            && let Err(err) = self.push_frame_checked(MatchFrame::RepeatLazy {
+                                repeat_pc,
+                                next_pos: next_pos + 1,
+                                next_count: next_count + 1,
+                                max,
+                                trail_len,
+                            })
+                        {
+                            return BacktrackOutcome::Error(err);
+                        }
+                    }
+                    self.pos = next_pos;
+                    self.pc = repeat_pc + 1;
+                    return BacktrackOutcome::Resumed;
+                }
                 MatchFrame::Verb { op } => match op {
                     VerbFrameOp::Prune => {
-                        self.discard_to_scope_boundary();
+                        if self.unwind_prune_or_skip() {
+                            return BacktrackOutcome::Resumed;
+                        }
                     }
                     VerbFrameOp::Skip(target_pos) => {
-                        self.discard_to_scope_boundary();
+                        if self.unwind_prune_or_skip() {
+                            return BacktrackOutcome::Resumed;
+                        }
                         if self.frames.is_empty() {
                             self.skip_to_pos = Some(target_pos);
                             return BacktrackOutcome::Exhausted;
@@ -1608,14 +1898,37 @@ impl MatchState {
         BacktrackOutcome::Exhausted
     }
 
-    /// Discard choice/verb frames up to (but not including) the innermost enclosing
-    /// assertion, subroutine call, or `scan_substring` boundary.
-    fn discard_to_scope_boundary(&mut self) {
+    /// Unwind frames for `(*PRUNE)` / `(*SKIP)` following PCRE2 10.47 scoping:
+    /// - Propagates out of positive lookarounds (unwinding their trail).
+    /// - Cancels negative lookarounds (causing the negative assertion to succeed) and returns `true`.
+    /// - Does not escape subroutine calls (`Call`) or `(*scan_substring:...)`.
+    fn unwind_prune_or_skip(&mut self) -> bool {
         while let Some(top) = self.frames.last().copied() {
             match top {
-                MatchFrame::Lookaround { exited: false, .. }
-                | MatchFrame::Call { .. }
-                | MatchFrame::ScanSub { .. } => break,
+                MatchFrame::Call { .. } | MatchFrame::ScanSub { .. } => return false,
+                MatchFrame::Lookaround {
+                    exited: false,
+                    positive: false,
+                    saved_pos,
+                    yes_pc,
+                    trail_len,
+                    ..
+                } => {
+                    self.frames.pop();
+                    self.unwind_trail(trail_len as usize);
+                    self.pos = saved_pos;
+                    self.pc = yes_pc;
+                    return true;
+                }
+                MatchFrame::Lookaround {
+                    exited: false,
+                    positive: true,
+                    trail_len,
+                    ..
+                } => {
+                    self.frames.pop();
+                    self.unwind_trail(trail_len as usize);
+                }
                 MatchFrame::ReenterLookaround { frame_idx } => {
                     self.frames.pop();
                     if let Some(MatchFrame::Lookaround { exited, .. }) =
@@ -1629,6 +1942,7 @@ impl MatchState {
                 }
             }
         }
+        false
     }
 
     fn eval_anchor(&self, kind: AnchorKind, code: &Code, sub: &[u8], utf: bool) -> bool {
@@ -1688,6 +2002,13 @@ impl MatchState {
             }
         }
     }
+}
+
+enum FastRepeatOut {
+    Done,
+    Failed,
+    Yielded,
+    Error(MatchError),
 }
 
 enum PhaseOut {
