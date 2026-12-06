@@ -4991,3 +4991,285 @@ async fn async_grain_recovers_after_transient_wake_failure() {
     .await
     .expect("async_grain_recovers_after_transient_wake_failure timed out");
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_and_blocking_resolvers_surface_wake_error_across_transient_failure() {
+    struct TransientSyncFailGrain;
+
+    static FAIL_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    impl dreamvm_host_runtime::grain_host::GrainSpec for TransientSyncFailGrain {
+        const GRAIN_TYPE: &'static str = "transient_sync_fail_resolver";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .idle_timeout(None);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            1
+        }
+
+        async fn on_activate(
+            _ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+            _restored: bool,
+        ) -> Result<(), GrainError> {
+            if FAIL_NEXT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return Err(GrainError::Storage(
+                    dreamvm_core_actor::grain::StorageError::Io(
+                        "transient resolver wake error".into(),
+                    ),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn handle_call(
+            delta: u64,
+            ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+        ) -> Result<u64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let vm = dreamvm_host_runtime::sdk::Vm::start(
+            dreamvm_host_runtime::sdk::VmConfig::new().native_only(),
+        )
+        .await
+        .expect("start vm");
+        let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        vm.node()
+            .register_grain::<TransientSyncFailGrain>(store)
+            .expect("register");
+
+        // Exercise both async and blocking resolvers concurrently on the same failing
+        // activation (one-shot failure per round): callers that observe the failed handle
+        // must get the wake error rather than `GrainNotFound`.
+        for round in 0..16u32 {
+            let key_id = format!("transient-{round}");
+            let grain = vm.node().grain::<TransientSyncFailGrain>(&key_id);
+            FAIL_NEXT.store(true, std::sync::atomic::Ordering::Release);
+            let mut async_tasks = Vec::new();
+            for _ in 0..4 {
+                let g = grain.clone();
+                async_tasks.push(tokio::spawn(async move { g.call(1).await }));
+            }
+            let mut blocking_tasks = Vec::new();
+            for _ in 0..4 {
+                let g = grain.clone();
+                blocking_tasks.push(tokio::task::spawn_blocking(move || {
+                    g.call_blocking(1, Duration::from_secs(5))
+                }));
+            }
+            let mut saw_wake_err = false;
+            for t in async_tasks {
+                match t.await.expect("join async") {
+                    Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::Io(msg)))
+                        if msg == "transient resolver wake error" =>
+                    {
+                        saw_wake_err = true;
+                    }
+                    Ok(_) => {}
+                    other => panic!("async caller got unexpected error: {other:?}"),
+                }
+            }
+            for t in blocking_tasks {
+                match t.await.expect("join blocking") {
+                    Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::Io(msg)))
+                        if msg == "transient resolver wake error" =>
+                    {
+                        saw_wake_err = true;
+                    }
+                    Ok(_) => {}
+                    other => panic!("blocking caller got unexpected error: {other:?}"),
+                }
+            }
+            assert!(saw_wake_err, "round {round} must observe the wake error");
+        }
+        vm.stop().await.expect("stop vm");
+    })
+    .await
+    .expect("async_and_blocking_resolvers_surface_wake_error_across_transient_failure timed out");
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_forwarded_calls_surface_destination_wake_error() {
+    use dreamvm_cluster::epmd::{EpmdLease, EpmdStrategy};
+    use dreamvm_core_actor::grain::GrainKey;
+    use dreamvm_host_runtime::embedded_node::{NamedNodeConfig, NamedVm};
+    use dreamvm_host_runtime::sdk::VmConfig;
+    use erly_symbols::NodeName;
+
+    static LOCAL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct FailRestoreOnHandoffGrain;
+
+    impl dreamvm_host_runtime::grain_host::GrainSpec for FailRestoreOnHandoffGrain {
+        const GRAIN_TYPE: &'static str = "fail_restore_on_handoff";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .idle_timeout(None);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            10
+        }
+
+        async fn on_activate(
+            _ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+            restored: bool,
+        ) -> Result<(), GrainError> {
+            if restored {
+                return Err(GrainError::Storage(
+                    dreamvm_core_actor::grain::StorageError::Io(
+                        "handoff destination activate failed".into(),
+                    ),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn handle_call(
+            delta: u64,
+            ctx: &dreamvm_host_runtime::grain_host::GrainCtx<Self>,
+        ) -> Result<u64, GrainError> {
+            LOCAL_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(ctx.update(|s| {
+                *s += delta;
+                *s
+            }))
+        }
+    }
+
+    LOCAL_CALLS.store(0, std::sync::atomic::Ordering::Release);
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let epmd_lease = EpmdLease::start(
+            EpmdStrategy::Private,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .expect("isolated EPMD");
+        let epmd_addr = epmd_lease.address();
+        let cookie = "handoff-wake-err-cookie";
+        let n1 = NodeName::parse("handoff_wake_n1@127.0.0.1").unwrap();
+        let n2 = NodeName::parse("handoff_wake_n2@127.0.0.1").unwrap();
+        let voters = [n1.clone(), n2.clone()];
+
+        let vm1 = NamedVm::start(
+            VmConfig::new().native_only(),
+            NamedNodeConfig::new(n1.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm1");
+        let vm2 = NamedVm::start(
+            VmConfig::new().native_only(),
+            NamedNodeConfig::new(n2.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm2");
+        assert!(vm1.connect(&n2).await.expect("connect"));
+
+        let mem_store = Arc::new(InMemoryGrainStore::new());
+        let store: Arc<dyn GrainStorageAdapter> = Arc::clone(&mem_store) as _;
+        for m in [&vm1, &vm2] {
+            m.node()
+                .register_grain::<FailRestoreOnHandoffGrain>(Arc::clone(&store))
+                .expect("register");
+            m.node()
+                .enable_grain_cluster(Arc::clone(m.core_node()), voters.iter().cloned())
+                .await
+                .expect("enable_grain_cluster");
+        }
+        for m in [&vm1, &vm2] {
+            let _ = m.node().grain_host().refresh_connected_ring_members().await;
+        }
+        let ring = vm1
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..600)
+            .map(|i| format!("handoff-fail-{i}"))
+            .find(|cand| {
+                ring.owner_for(&GrainKey::from_static("fail_restore_on_handoff", cand))
+                    .unwrap()
+                    .node
+                    == n1
+            })
+            .expect("key owned by n1");
+        let grain = vm1.node().grain::<FailRestoreOnHandoffGrain>(&id);
+        assert_eq!(grain.call(1).await.expect("activate on n1"), 11);
+        assert_eq!(LOCAL_CALLS.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // Delay the handoff's post-freeze fence bump so calls queued while the grain is
+        // frozen on n1 are guaranteed to enter the forwarded handoff prefix (`ordered_envelopes`)
+        // and reach n2's destination installer, where `on_activate` fails immediately.
+        mem_store.faults().inject(
+            Some(FaultOp::FenceBumpAndLoad),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::Delay(Duration::from_millis(300)),
+        );
+
+        let host1 = vm1.node().grain_host();
+        let key = grain.key().clone();
+        let dest = n2.clone();
+        let migration = tokio::spawn(async move { host1.migrate_grain_to(&key, &dest).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut forwarded = Vec::new();
+        for _ in 0..8 {
+            let g = grain.clone();
+            forwarded.push(tokio::spawn(async move { g.call(1).await }));
+        }
+
+        let mig_res = migration.await.expect("join migration");
+        assert!(
+            matches!(
+                &mig_res,
+                Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::Io(msg)))
+                    if msg == "handoff destination activate failed"
+            ),
+            "migration must report destination wake error, got: {mig_res:?}"
+        );
+        for (idx, call) in forwarded.into_iter().enumerate() {
+            let res = call.await.expect("join forwarded");
+            assert!(
+                matches!(
+                    &res,
+                    Err(GrainError::Storage(dreamvm_core_actor::grain::StorageError::Io(msg)))
+                        if msg == "handoff destination activate failed"
+                ),
+                "forwarded call #{idx} must report destination wake error (not GrainNotFound), got: {res:?}"
+            );
+        }
+        assert_eq!(
+            LOCAL_CALLS.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "forwarded calls must not have executed locally on n1"
+        );
+
+        vm1.stop().await.expect("stop vm1");
+        vm2.stop().await.expect("stop vm2");
+        drop(epmd_lease);
+    })
+    .await
+    .expect("handoff_forwarded_calls_surface_destination_wake_error timed out");
+}

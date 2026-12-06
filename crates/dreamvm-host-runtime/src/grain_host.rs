@@ -9984,9 +9984,14 @@ impl GrainHost {
                 },
             );
             match probe {
-                SlotProbe::Resident(ResidentHandle::Async(existing))
-                    if !existing.tx.is_closed() =>
-                {
+                SlotProbe::Resident(ResidentHandle::Async(existing)) => {
+                    if existing.tx.is_closed() {
+                        let _ = self.slots.remove_resident_if(key, |_, h| !h.is_live());
+                        if let Some(err) = existing.wake_error() {
+                            return Err(err);
+                        }
+                        continue;
+                    }
                     if let Some(branch_id) = existing
                         .branch
                         .filter(|&id| self.branch_outdated(key, options, id))
@@ -10059,9 +10064,14 @@ impl GrainHost {
                 },
             );
             match probe {
-                SlotProbe::Resident(ResidentHandle::Async(existing))
-                    if !existing.tx.is_closed() =>
-                {
+                SlotProbe::Resident(ResidentHandle::Async(existing)) => {
+                    if existing.tx.is_closed() {
+                        let _ = self.slots.remove_resident_if(key, |_, h| !h.is_live());
+                        if let Some(err) = existing.wake_error() {
+                            return Err(err);
+                        }
+                        continue;
+                    }
                     if let Some(branch_id) = existing
                         .branch
                         .filter(|&id| self.branch_outdated(key, options, id))
@@ -10643,9 +10653,14 @@ impl GrainHost {
                     },
                 );
                 match probe {
-                    SlotProbe::Resident(ResidentHandle::Async(handle))
-                        if !handle.tx.is_closed() =>
-                    {
+                    SlotProbe::Resident(ResidentHandle::Async(handle)) => {
+                        if handle.tx.is_closed() {
+                            let _ = self.slots.remove_resident_if(key, |_, h| !h.is_live());
+                            if let Some(err) = handle.wake_error() {
+                                return Err(err);
+                            }
+                            continue;
+                        }
                         if let Some(branch_id) = handle
                             .branch
                             .filter(|&id| self.branch_outdated(key, options, id))
@@ -13086,12 +13101,17 @@ impl GrainHost {
                         payload,
                     } => {
                         let (reply, rx) = ReplyResponder::new_async();
-                        let _ = handle.tx.send(GrainEnvelope::Call {
+                        if let Err(unsent) = handle.tx.send(GrainEnvelope::Call {
                             chain_id: ChainId(chain_id),
                             request_id: request_id.map(RequestId),
                             payload: payload.into_vec(),
                             reply,
-                        });
+                        }) {
+                            abort_envelope(
+                                unsent.0,
+                                &handle.wake_error().unwrap_or(GrainError::GrainNotFound),
+                            );
+                        }
                         self.answer_forwarded(cs, origin_node, forward_id, rx, pid, new_ep, schema);
                     }
                     // A Rust grain folds its branches before a merge reaches its mailbox, so

@@ -636,7 +636,8 @@ fn vm_config_from_project_dir_honors_available_parallelism_and_dreamvm_scheduler
                 cmd.env_remove("DREAMVM_SCHEDULERS");
             }
         }
-        let out = cmd.output().expect("spawn child test");
+        let out =
+            dreamvm_test::toolchain::output_bounded(&mut cmd, std::time::Duration::from_secs(30));
         assert!(
             out.status.success(),
             "child mode {mode} failed:\nstdout: {}\nstderr: {}",
