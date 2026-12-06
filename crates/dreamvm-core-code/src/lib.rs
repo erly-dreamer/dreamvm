@@ -3850,23 +3850,13 @@ impl CodeModule {
         literal_words: &[RawWord],
         atoms: Option<&dreamvm_core_word::AtomTable>,
     ) -> bool {
-        let attr_verified = match &self.type_table.module_spec_verified {
-            type_table::SpecVerifiedAttr::Known(v) => *v,
-            type_table::SpecVerifiedAttr::AtomPairs(pairs) => atoms.is_some_and(|atoms| {
-                atoms.lookup("dreamvm_spec_verified").is_some_and(|key| {
-                    pairs.iter().any(|&(k, v)| {
-                        k == key
-                            && (v == dreamvm_core_word::ATOM_TRUE
-                                || atoms.resolve(v).as_deref() == Some("true"))
-                    })
-                })
-            }),
-            type_table::SpecVerifiedAttr::Unresolved => atoms.is_some_and(|atoms| {
+        let attr_verified = self.type_table.module_spec_verified.unwrap_or_else(|| {
+            atoms.is_some_and(|atoms| {
                 atoms.lookup("dreamvm_spec_verified").is_some_and(|key| {
                     attr_proplist_has_true(literal_words, self.attributes_lit, key, atoms)
                 })
-            }),
-        };
+            })
+        });
         if attr_verified {
             return true;
         }
@@ -3882,60 +3872,6 @@ impl CodeModule {
                 })
         })
     }
-}
-
-pub(crate) fn harvest_attr_atom_pairs(lits: &[RawWord], list_word: RawWord) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let mut cur = list_word;
-    let mut steps = 0usize;
-    while cur.tag() == dreamvm_core_word::TAG_CONS
-        && cur.ptr_space() == SPACE_LITERAL
-        && steps < 4096
-    {
-        steps += 1;
-        let idx = cur.ptr_index();
-        let Some(&head) = lits.get(idx) else {
-            break;
-        };
-        let Some(&tail) = lits.get(idx + 1) else {
-            break;
-        };
-        if head.tag() == dreamvm_core_word::TAG_TUPLE && head.ptr_space() == SPACE_LITERAL {
-            let tidx = head.ptr_index();
-            if let Some(&hdr) = lits.get(tidx)
-                && (hdr.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
-                && RawWord::header_payload(hdr.0) == 2
-                && let Some(key_atom) = lits.get(tidx + 1).and_then(|w| w.as_atom())
-                && let Some(&val) = lits.get(tidx + 2)
-            {
-                if let Some(val_atom) = val.as_atom() {
-                    out.push((key_atom, val_atom));
-                } else {
-                    let mut vcur = val;
-                    let mut vsteps = 0usize;
-                    while vcur.tag() == dreamvm_core_word::TAG_CONS
-                        && vcur.ptr_space() == SPACE_LITERAL
-                        && vsteps < 64
-                    {
-                        vsteps += 1;
-                        let vidx = vcur.ptr_index();
-                        let Some(&vhead) = lits.get(vidx) else {
-                            break;
-                        };
-                        let Some(&vtail) = lits.get(vidx + 1) else {
-                            break;
-                        };
-                        if let Some(val_atom) = vhead.as_atom() {
-                            out.push((key_atom, val_atom));
-                        }
-                        vcur = vtail;
-                    }
-                }
-            }
-        }
-        cur = tail;
-    }
-    out
 }
 
 fn attr_proplist_has_true(
@@ -4791,9 +4727,6 @@ impl CodeServer {
                 let module = module.as_ref()?;
                 if input.isolate_fresh_ics {
                     let mut cloned = module.clone_with_fresh_ics();
-                    cloned
-                        .type_table
-                        .freeze_spec_verified_from_literals(&lit_snap, cloned.attributes_lit);
                     cloned.literal_pool = LiteralSnapshot::empty();
                     Some(Arc::new(cloned))
                 } else {
@@ -7782,9 +7715,6 @@ impl CodeServer {
     /// needs it: a process adopts [`Self::global_literals`] before it runs code of this
     /// version, so it never sees an unpublished module's literal pointer.
     fn relocate_module_literals(&mut self, module: &mut CodeModule) {
-        module
-            .type_table
-            .freeze_spec_verified_from_literals(&module.literal_pool, module.attributes_lit);
         if module.literal_pool.len() <= 1 {
             module.literal_pool = LiteralSnapshot::empty();
             return;

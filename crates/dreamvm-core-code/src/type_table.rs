@@ -1008,26 +1008,6 @@ impl Clone for LazyDbgiSeed {
     }
 }
 
-/// Cached `-dreamvm_spec_verified(true)` `"Attr"` status for [`CodeModule::is_spec_verified`].
-pub(super) enum SpecVerifiedAttr {
-    Known(bool),
-    /// `(key_atom, value_atom)` pairs harvested from `attributes_lit` before
-    /// `module.literal_pool` was cleared, so `is_spec_verified` resolves
-    /// `-dreamvm_spec_verified(true)` without keeping a copy of the literal pool.
-    AtomPairs(Box<[(u32, u32)], OriginAlloc<Code>>),
-    Unresolved,
-}
-
-impl Clone for SpecVerifiedAttr {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Known(v) => Self::Known(*v),
-            Self::AtomPairs(pairs) => Self::AtomPairs(alloc_code_slice(pairs)),
-            Self::Unresolved => Self::Unresolved,
-        }
-    }
-}
-
 /// Lazily distilled `CodeModule::type_table` wrapper (`Deref<Target = ModuleTypeTable>`):
 /// - Cold boot (`load_beam_module_with`) eagerly builds only the binary `"Type"` chunk, `"Attr"`
 ///   behaviour/import attributes, optional `"DrmT"` chunk, and (when `"__struct__"` is present)
@@ -1038,9 +1018,9 @@ pub struct LazyTypeTable {
     module_name: CodeBytes,
     has_declared_behaviours: bool,
     has_explicit_import_specs: bool,
-    /// The loader's `"Attr"` result, or candidate `(key_atom, value_atom)` pairs
-    /// frozen before clearing `CodeModule::literal_pool`.
-    pub(super) module_spec_verified: SpecVerifiedAttr,
+    /// The loader's `"Attr"` result (`Some(true/false)`), or `None` for hand-built modules
+    /// whose `"Attr"` list lives in the literal pool.
+    pub(super) module_spec_verified: Option<bool>,
     eager_base: ModuleTypeTable,
     cell: std::sync::OnceLock<ModuleTypeTable>,
     #[cfg(feature = "loader")]
@@ -1066,7 +1046,7 @@ impl Clone for LazyTypeTable {
     fn clone(&self) -> Self {
         if let Some(tbl) = self.cell.get() {
             return Self {
-                module_spec_verified: self.module_spec_verified.clone(),
+                module_spec_verified: self.module_spec_verified,
                 ..Self::ready(tbl.clone())
             };
         }
@@ -1081,7 +1061,7 @@ impl Clone for LazyTypeTable {
             module_name: alloc_code_slice(&self.module_name),
             has_declared_behaviours: self.has_declared_behaviours,
             has_explicit_import_specs: self.has_explicit_import_specs,
-            module_spec_verified: self.module_spec_verified.clone(),
+            module_spec_verified: self.module_spec_verified,
             eager_base: self.eager_base.clone(),
             cell: std::sync::OnceLock::new(),
             #[cfg(feature = "loader")]
@@ -1107,7 +1087,7 @@ impl LazyTypeTable {
             module_name: alloc_code_slice(&[]),
             has_declared_behaviours: false,
             has_explicit_import_specs: false,
-            module_spec_verified: SpecVerifiedAttr::Unresolved,
+            module_spec_verified: None,
             eager_base: ModuleTypeTable::empty(),
             cell: {
                 let c = std::sync::OnceLock::new();
@@ -1130,31 +1110,12 @@ impl LazyTypeTable {
             module_name,
             has_declared_behaviours,
             has_explicit_import_specs,
-            module_spec_verified: SpecVerifiedAttr::Unresolved,
+            module_spec_verified: None,
             eager_base: ModuleTypeTable::empty(),
             cell,
             #[cfg(feature = "loader")]
             seed: std::sync::Mutex::new(None),
         }
-    }
-
-    /// Harvests `(key_atom, value_atom)` pairs from `attributes_lit` inside `lits`
-    /// while `lits` is still available, so [`CodeModule::is_spec_verified`] never
-    /// falls back to reading an emptied module literal snapshot.
-    pub(crate) fn freeze_spec_verified_from_literals(
-        &mut self,
-        lits: &[dreamvm_core_word::RawWord],
-        attributes_lit: dreamvm_core_word::RawWord,
-    ) {
-        if !matches!(self.module_spec_verified, SpecVerifiedAttr::Unresolved) {
-            return;
-        }
-        let pairs = crate::harvest_attr_atom_pairs(lits, attributes_lit);
-        self.module_spec_verified = if pairs.is_empty() {
-            SpecVerifiedAttr::Known(false)
-        } else {
-            SpecVerifiedAttr::AtomPairs(alloc_code_slice(&pairs))
-        };
     }
 
     /// `O(1)` non-forcing module name query for cold-boot `CodeServer` registration.
@@ -1239,7 +1200,7 @@ impl LazyTypeTable {
                     Some(seed) => distill_from_lazy_seed(
                         *seed,
                         &self.eager_base,
-                        matches!(self.module_spec_verified, SpecVerifiedAttr::Known(true)),
+                        self.module_spec_verified == Some(true),
                         live_atoms,
                     ),
                     None => self.eager_base.clone(),
@@ -2144,7 +2105,7 @@ mod loader_distill {
 
         let Some(dbgi_bytes) = raw_dbgi.filter(|b| !b.is_empty()) else {
             return LazyTypeTable {
-                module_spec_verified: SpecVerifiedAttr::Known(module_spec_verified),
+                module_spec_verified: Some(module_spec_verified),
                 ..LazyTypeTable::ready(base_table)
             };
         };
@@ -2180,7 +2141,7 @@ mod loader_distill {
             module_name,
             has_declared_behaviours,
             has_explicit_import_specs,
-            module_spec_verified: SpecVerifiedAttr::Known(module_spec_verified),
+            module_spec_verified: Some(module_spec_verified),
             eager_base: base_table,
             cell: std::sync::OnceLock::new(),
             seed: std::sync::Mutex::new(Some(Box::new_in(seed, OriginAlloc::new()))),

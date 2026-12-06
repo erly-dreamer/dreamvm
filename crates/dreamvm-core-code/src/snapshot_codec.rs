@@ -872,7 +872,8 @@ fn decode_param_summary(r: &mut Reader<'_>) -> Result<crate::type_table::ParamTy
     })
 }
 
-fn encode_type_table(w: &mut Writer, tt: &crate::type_table::ModuleTypeTable) {
+fn encode_type_table(w: &mut Writer, lazy_tt: &crate::type_table::LazyTypeTable) {
+    let tt: &crate::type_table::ModuleTypeTable = lazy_tt;
     w.bytes(&tt.module_name);
 
     w.len(tt.functions.len());
@@ -966,11 +967,17 @@ fn encode_type_table(w: &mut Writer, tt: &crate::type_table::ModuleTypeTable) {
     for s in &tt.strings {
         w.bytes(s);
     }
+
+    w.u8(match lazy_tt.module_spec_verified {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
 }
 
-fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleTypeTable, String> {
+fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::LazyTypeTable, String> {
     if r.remaining() == 0 {
-        return Ok(crate::type_table::ModuleTypeTable::empty());
+        return Ok(crate::type_table::LazyTypeTable::empty());
     }
     let module_name = alloc_code_slice(r.bytes()?);
 
@@ -1098,7 +1105,18 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
         strings.push(alloc_code_slice(r.bytes()?));
     }
 
-    Ok(crate::type_table::ModuleTypeTable {
+    let module_spec_verified = if r.remaining() == 0 {
+        None
+    } else {
+        match r.u8()? {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            other => return Err(format!("invalid module_spec_verified tag {other}")),
+        }
+    };
+
+    let mut lazy = crate::type_table::LazyTypeTable::ready(crate::type_table::ModuleTypeTable {
         module_name,
         functions: alloc_code_slice(&functions),
         param_types: alloc_code_slice(&param_types),
@@ -1111,7 +1129,9 @@ fn decode_type_table(r: &mut Reader<'_>) -> Result<crate::type_table::ModuleType
         behaviour_exports: alloc_code_slice(&behaviour_exports),
         callbacks: alloc_code_slice(&callbacks),
         strings: into_code_box(strings),
-    })
+    });
+    lazy.module_spec_verified = module_spec_verified;
+    Ok(lazy)
 }
 
 /// Decodes metadata and attaches its pre-lowered instruction and literal backing.
@@ -1775,8 +1795,7 @@ pub fn decode_module_meta(
     let fjs_len = raw_fjs_len.max(1);
     let ic_count = r.u32()? as usize;
     let x_regs_needed = r.u32()?;
-    let mut type_table = crate::type_table::LazyTypeTable::ready(decode_type_table(&mut r)?);
-    type_table.freeze_spec_verified_from_literals(&literal_pool, attributes_lit);
+    let type_table = decode_type_table(&mut r)?;
 
     Ok(CodeModule {
         name_atom,
@@ -1982,6 +2001,23 @@ mod tests {
             (checked_literal, checked_ic_count, checks_width(&module)),
             (true, true, true)
         );
+    }
+
+    #[test]
+    fn snapshot_round_trips_module_spec_verified() {
+        let mut module = CodeModule::new(1, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0);
+        for flag in [None, Some(false), Some(true)] {
+            module.type_table.module_spec_verified = flag;
+            let meta = encode_module_meta(&module);
+            let restored = decode_module_meta(
+                module.insns.clone(),
+                &meta,
+                dreamvm_core_heap::literal_pool::LiteralSnapshot::empty(),
+            )
+            .unwrap();
+            assert_eq!(restored.type_table.module_spec_verified, flag);
+            assert_eq!(restored.is_spec_verified(None), flag == Some(true));
+        }
     }
 }
 

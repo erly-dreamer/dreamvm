@@ -392,8 +392,8 @@ fn loaded_modules_keep_no_pool_copy_and_preserve_spec_verified_attrs() {
     }
 
     // A hand-built module whose `-dreamvm_spec_verified(true)` lives only in `attributes_lit`
-    // (with `LazyTypeTable::empty()`) preserves `is_spec_verified` after relocation clears its
-    // module-local literal snapshot.
+    // (with `LazyTypeTable::empty()`) resolves via `is_spec_verified_with_literals` against
+    // `global_literals()` after relocation clears its module-local literal snapshot.
     let mut verified = module(atoms.intern("synthetic_verified"));
     verified.literal_pool = LiteralSnapshot::from_words(&[
         RawWord::nil(),
@@ -409,9 +409,9 @@ fn loaded_modules_keep_no_pool_copy_and_preserve_spec_verified_attrs() {
     assert!(verified.is_spec_verified(Some(&atoms)));
     let loaded_verified = server.register_module(verified);
     assert!(loaded_verified.literal_pool.len() <= 1);
-    assert!(loaded_verified.is_spec_verified(Some(&atoms)));
 
     let literals = server.global_literals();
+    assert!(loaded_verified.is_spec_verified_with_literals(&literals, Some(&atoms)));
     for name in 7..12 {
         let loaded = server.get_active(name).unwrap();
         assert_eq!(literal_element(loaded, &literals), Some(i64::from(name)));
@@ -493,5 +493,5 @@ fn a_restored_boot_snapshot_reads_each_modules_literals_without_pinning_pool_cop
     }
     let restored_verified = restored.get_active(verified_mod_atom).unwrap();
     assert!(restored_verified.literal_pool.len() <= 1);
-    assert!(restored_verified.is_spec_verified(Some(&atoms)));
+    assert!(restored_verified.is_spec_verified_with_literals(&literals, Some(&atoms)));
 }
