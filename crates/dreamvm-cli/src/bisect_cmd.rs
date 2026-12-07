@@ -395,10 +395,7 @@ fn replay_verdict(engine: &SimReplayEngine, budget: usize) -> ProbeVerdict {
     if let Some(reason) = engine.evaluate_failure_reason() {
         return ProbeVerdict::Bad(reason);
     }
-    // The scenario's entry process is the only process the replay spawns from the host on
-    // node 0, so its exit record is the only completed record there.
-    let (_, completed) = engine.cluster.nodes[0].result_watch_and_completed_counts();
-    if completed == 0 {
+    if !engine.root_completed() {
         return ProbeVerdict::Skip(format!(
             "the scenario entry did not complete within {budget} replay turns (stopped at turn \
              {}), so the revision is neither good nor bad",

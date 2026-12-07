@@ -205,7 +205,9 @@ fn json_len(value: &Value) -> usize {
 
 /// [`query_crashdump_value`] with the `summary` tier held to [`SNAPSHOT_SUMMARY_MAX_BYTES`] of
 /// serialized JSON: the item limit shrinks until the projection fits, and a card that still does
-/// not fit is reduced to its identity and counts with an explicit truncation marker.
+/// not fit is reduced to its identity and counts. Either reduction adds a `summary_max_bytes`
+/// truncation marker whose `omitted_bytes` is the serialized size the budget removed (the marker
+/// itself excluded), and the budget check includes the marker.
 fn query_snapshot(
     dump: &CrashDump,
     tier: SnapshotTier,
@@ -221,11 +223,27 @@ fn query_snapshot(
         .filter(|&limit| limit <= start)
         .collect();
     limits.dedup();
-    let mut size = 0;
+    let marker = |omitted: usize| {
+        json!({
+            "reason": "summary_max_bytes",
+            "limit_bytes": SNAPSHOT_SUMMARY_MAX_BYTES,
+            "omitted_bytes": omitted,
+            "next_verbs": ["dreamvm_snapshot_query(tier: 'section', sections: [...])"],
+        })
+    };
+    let mut requested_size = 0;
     for limit in limits {
-        let card = query_crashdump_value(dump, tier, sections, Some(limit));
-        size = json_len(&card);
-        if size <= SNAPSHOT_SUMMARY_MAX_BYTES {
+        let mut card = query_crashdump_value(dump, tier, sections, Some(limit));
+        let size = json_len(&card);
+        if requested_size == 0 {
+            requested_size = size;
+        }
+        if limit != start
+            && let Some(markers) = card.get_mut("truncations").and_then(Value::as_array_mut)
+        {
+            markers.push(marker(requested_size.saturating_sub(size)));
+        }
+        if json_len(&card) <= SNAPSHOT_SUMMARY_MAX_BYTES {
             return card;
         }
     }
@@ -237,14 +255,10 @@ fn query_snapshot(
         }
     }
     minimal.insert("tier".to_owned(), json!("summary"));
+    let kept = json_len(&Value::Object(minimal.clone()));
     minimal.insert(
         "truncated".to_owned(),
-        json!({
-            "reason": "summary_max_bytes",
-            "limit_bytes": SNAPSHOT_SUMMARY_MAX_BYTES,
-            "omitted_bytes": size.saturating_sub(SNAPSHOT_SUMMARY_MAX_BYTES),
-            "next_verbs": ["dreamvm_snapshot_query(tier: 'section', sections: [...])"],
-        }),
+        marker(requested_size.saturating_sub(kept)),
     );
     Value::Object(minimal)
 }
@@ -1056,7 +1070,17 @@ fn unix_time_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Largest MCP request body on either transport: a `Content-Length` body, or one newline-delimited
+/// JSON line.
 const MAX_MCP_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Longest `Content-Length`-framing header line.
+const MAX_MCP_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Most header lines in one `Content-Length` frame.
+const MAX_MCP_HEADERS: usize = 64;
+
+fn invalid_data(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
 
 fn parse_header_kv(trimmed: &str) -> Option<(&str, &str)> {
     let (k, v) = trimmed.split_once(':')?;
@@ -1067,6 +1091,30 @@ fn parse_header_kv(trimmed: &str) -> Option<(&str, &str)> {
     Some((key, v.trim()))
 }
 
+fn parse_content_length(value: &str) -> std::io::Result<usize> {
+    value
+        .parse::<usize>()
+        .map_err(|e| invalid_data(format!("invalid Content-Length: {e}")))
+}
+
+/// Reads one `\n`-terminated line into `line` without buffering more than `limit` bytes, and
+/// returns the byte count (0 at end of input). A longer line is an error, not a truncation.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    limit: usize,
+    what: &str,
+) -> std::io::Result<usize> {
+    line.clear();
+    let mut bytes = Vec::new();
+    let n = std::io::Read::take(&mut *reader, limit as u64 + 1).read_until(b'\n', &mut bytes)?;
+    if n > limit {
+        return Err(invalid_data(format!("MCP {what} exceeds {limit} bytes")));
+    }
+    *line = String::from_utf8(bytes).map_err(|_| invalid_data("MCP input is not UTF-8"))?;
+    Ok(n)
+}
+
 fn serve_mcp_lines(
     mut reader: impl BufRead,
     mut writer: impl Write,
@@ -1074,8 +1122,8 @@ fn serve_mcp_lines(
 ) -> std::io::Result<()> {
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
+        // The first line is either a whole newline-delimited request or the first frame header.
+        let n = read_bounded_line(&mut reader, &mut line, MAX_MCP_FRAME_BYTES, "request line")?;
         if n == 0 {
             break;
         }
@@ -1086,63 +1134,61 @@ fn serve_mcp_lines(
         if !trimmed.starts_with('{')
             && let Some((first_k, first_v)) = parse_header_kv(trimmed)
         {
+            if n > MAX_MCP_HEADER_LINE_BYTES {
+                return Err(invalid_data(format!(
+                    "MCP header line exceeds {MAX_MCP_HEADER_LINE_BYTES} bytes"
+                )));
+            }
             let mut content_len: Option<usize> = None;
             if first_k.eq_ignore_ascii_case("content-length") {
-                content_len = Some(first_v.parse::<usize>().map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("invalid Content-Length: {e}"),
-                    )
-                })?);
+                content_len = Some(parse_content_length(first_v)?);
             }
             // Read remaining headers until blank `\r\n` / `\n` line.
+            let mut headers = 1;
             loop {
                 let mut hdr = String::new();
-                let hn = reader.read_line(&mut hdr)?;
+                let hn = read_bounded_line(
+                    &mut reader,
+                    &mut hdr,
+                    MAX_MCP_HEADER_LINE_BYTES,
+                    "header line",
+                )?;
                 if hn == 0 || hdr.trim().is_empty() {
                     break;
+                }
+                headers += 1;
+                if headers > MAX_MCP_HEADERS {
+                    return Err(invalid_data(format!(
+                        "MCP frame has more than {MAX_MCP_HEADERS} headers"
+                    )));
                 }
                 if let Some((hk, hv)) = parse_header_kv(hdr.trim())
                     && hk.eq_ignore_ascii_case("content-length")
                 {
-                    content_len = Some(hv.parse::<usize>().map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("invalid Content-Length: {e}"),
-                        )
-                    })?);
+                    content_len = Some(parse_content_length(hv)?);
                 }
             }
-            let len = content_len.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "missing Content-Length header in MCP frame",
-                )
-            })?;
+            let len = content_len
+                .ok_or_else(|| invalid_data("missing Content-Length header in MCP frame"))?;
             if len > MAX_MCP_FRAME_BYTES {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("MCP Content-Length {len} exceeds {MAX_MCP_FRAME_BYTES} byte limit"),
-                ));
+                return Err(invalid_data(format!(
+                    "MCP Content-Length {len} exceeds {MAX_MCP_FRAME_BYTES} byte limit"
+                )));
             }
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body)?;
-            let val: Value = serde_json::from_slice(&body)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let val: Value = serde_json::from_slice(&body).map_err(invalid_data)?;
             if let Some(resp) = session.handle_rpc(&val) {
-                let out_bytes = serde_json::to_vec(&resp)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let out_bytes = serde_json::to_vec(&resp).map_err(invalid_data)?;
                 write!(writer, "Content-Length: {}\r\n\r\n", out_bytes.len())?;
                 writer.write_all(&out_bytes)?;
                 writer.flush()?;
             }
             continue;
         }
-        let req: Value = serde_json::from_str(trimmed)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let req: Value = serde_json::from_str(trimmed).map_err(invalid_data)?;
         if let Some(resp) = session.handle_rpc(&req) {
-            let encoded = serde_json::to_string(&resp)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let encoded = serde_json::to_string(&resp).map_err(invalid_data)?;
             writeln!(writer, "{encoded}")?;
             writer.flush()?;
         }
@@ -1466,12 +1512,24 @@ mod tests {
         );
         assert_eq!(card["incidents"].as_array().unwrap().len(), 3);
         assert_eq!(card["counts"]["incidents"], 6);
+        // The byte budget removed incidents, so the card says so.
+        let marker = card["truncations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["reason"] == "summary_max_bytes")
+            .expect("budget trimming leaves a marker");
+        assert!(marker["omitted_bytes"].as_u64().unwrap() > 0, "{marker}");
 
         // Unbounded identity text cannot fit at any item limit: only counts and a marker remain.
         s.dump.as_mut().unwrap().slogan = "x".repeat(10_000);
         let card = snapshot_text(&mut s, json!({ "tier": "summary" })).unwrap();
         assert!(json_len(&card) <= SNAPSHOT_SUMMARY_MAX_BYTES);
         assert_eq!(card["truncated"]["reason"], "summary_max_bytes");
+        assert!(
+            card["truncated"]["omitted_bytes"].as_u64().unwrap() > 10_000,
+            "the fallback reports what it dropped: {card}"
+        );
         assert_eq!(card["counts"]["incidents"], 6);
         assert!(card.get("slogan").is_none());
         // The resource route returns the same bounded projection.
@@ -1582,5 +1640,68 @@ mod tests {
                 .unwrap()
                 .contains("--dump")
         );
+    }
+
+    fn serve(input: Vec<u8>) -> (std::io::Result<()>, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        let mut out = Vec::new();
+        let result = serve_mcp_lines(std::io::Cursor::new(input), &mut out, &mut s);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn both_transports_answer_requests_within_the_bounds() {
+        let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let (result, out) = serve([ping.as_slice(), b"\n"].concat());
+        result.unwrap();
+        assert!(out.contains("\"id\":1"), "{out}");
+
+        let framed = [
+            format!("Content-Length: {}\r\n\r\n", ping.len()).as_bytes(),
+            ping,
+        ]
+        .concat();
+        let (result, out) = serve(framed);
+        result.unwrap();
+        assert!(out.starts_with("Content-Length: "), "{out}");
+    }
+
+    #[test]
+    fn oversized_input_is_rejected_in_both_framing_modes_before_it_is_buffered() {
+        // Newline-delimited: a line past the body cap, with no newline in sight.
+        let mut line = br#"{"jsonrpc":"2.0","method":""#.to_vec();
+        line.resize(MAX_MCP_FRAME_BYTES + 1024, b'a');
+        let (result, out) = serve(line);
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("request line exceeds"), "{err}");
+        assert!(out.is_empty());
+
+        // Content-Length: a body longer than the cap is refused without reading it.
+        let framed = format!("Content-Length: {}\r\n\r\n", MAX_MCP_FRAME_BYTES + 1);
+        let err = serve(framed.into_bytes()).0.unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        // Content-Length: a header line without a newline cannot grow past its cap.
+        let mut header = b"Content-Length: 2\r\nX-Pad: ".to_vec();
+        header.resize(header.len() + MAX_MCP_HEADER_LINE_BYTES * 2, b'a');
+        let err = serve(header).0.unwrap_err();
+        assert!(err.to_string().contains("header line exceeds"), "{err}");
+
+        // The first header is held to the same cap as later ones.
+        let mut first = b"X-Pad: ".to_vec();
+        first.resize(MAX_MCP_HEADER_LINE_BYTES * 2, b'a');
+        first.extend_from_slice(b"\r\nContent-Length: 2\r\n\r\n{}");
+        let err = serve(first).0.unwrap_err();
+        assert!(err.to_string().contains("header line exceeds"), "{err}");
+
+        // Content-Length: an endless run of short headers stops at the header-count cap.
+        let mut many = b"Content-Length: 2\r\n".to_vec();
+        for n in 0..=MAX_MCP_HEADERS {
+            many.extend_from_slice(format!("X-{n}: v\r\n").as_bytes());
+        }
+        many.extend_from_slice(b"\r\n{}");
+        let err = serve(many).0.unwrap_err();
+        assert!(err.to_string().contains("more than"), "{err}");
     }
 }

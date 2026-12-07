@@ -51,7 +51,8 @@ pub struct CheckArgs {
     /// Run only the BEAM cross-module spec and behaviour phase.
     #[arg(long = "specs")]
     pub only_specs: bool,
-    /// Turn lint warnings into errors (non-zero exit for CI).
+    /// Fail on lint findings (exit 1), and when any input was skipped or no Rust file was
+    /// scanned (exit 3), so an unchecked tree is never a clean CI pass.
     #[arg(long = "deny-lints")]
     pub deny_lints: bool,
     /// Include allow-by-default advisory lints.
@@ -215,7 +216,7 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
     let (paths, manifest) = match project {
         _ if !args.paths.is_empty() => (args.paths.clone(), None),
         Some(project) => {
-            let mut dirs: Vec<PathBuf> = project
+            let libs: Vec<PathBuf> = project
                 .leaf_crates()?
                 .into_iter()
                 .map(|leaf| {
@@ -226,15 +227,7 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
                 })
                 .collect();
             let manifest = project.rust_manifest();
-            if let Some(src) = manifest
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|dir| dir.join("src"))
-                && !dirs.contains(&src)
-            {
-                dirs.push(src);
-            }
-            dirs.retain(|dir| dir.is_dir());
+            let dirs = lint_source_roots(libs, manifest.as_deref());
             (dirs, manifest.filter(|_| !args.no_compile))
         }
         None => (vec![PathBuf::from(".")], None),
@@ -256,6 +249,26 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
         }
     }
     Ok(status)
+}
+
+/// The source roots a project lint scans: every declared library root, handed to the scanner
+/// as named inputs so a missing or unreadable one is reported as skipped rather than
+/// disappearing, plus the root manifest's `src` directory. That one is optional (a virtual
+/// workspace root has none), so only a plain absence drops it.
+fn lint_source_roots(libs: Vec<PathBuf>, root_manifest: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = libs;
+    if let Some(src) = root_manifest
+        .and_then(Path::parent)
+        .map(|dir| dir.join("src"))
+        && !dirs.contains(&src)
+        && !matches!(
+            std::fs::metadata(&src),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        dirs.push(src);
+    }
+    dirs
 }
 
 /// The `ebin` directories of the installed OTP and Elixir that specs'
@@ -397,5 +410,36 @@ fn diagnostic_kind_str(kind: SpecDiagnosticKind) -> &'static str {
         SpecDiagnosticKind::CallbackSpecMismatch => "callback_spec_mismatch",
         SpecDiagnosticKind::UnresolvedRemoteType => "unresolved_remote_type",
         SpecDiagnosticKind::EmptySpecDomain => "empty_spec_domain",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_lint_roots_keep_declared_libraries_and_drop_only_an_absent_root_src() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_lib = tmp.path().join("crates/gone/src");
+        let manifest = tmp.path().join("Cargo.toml");
+
+        // A declared library root that does not exist stays, so the scanner reports it.
+        let roots = lint_source_roots(vec![missing_lib.clone()], Some(&manifest));
+        assert_eq!(roots, vec![missing_lib.clone()]);
+
+        // The root `src` joins once it exists, and is not repeated when already declared.
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        let roots = lint_source_roots(vec![missing_lib.clone()], Some(&manifest));
+        assert_eq!(roots, vec![missing_lib, tmp.path().join("src")]);
+        let declared = tmp.path().join("src");
+        assert_eq!(
+            lint_source_roots(vec![declared.clone()], Some(&manifest)),
+            vec![declared]
+        );
+
+        // The scan then names the missing library instead of passing over it.
+        let report = crate::lint_cmd::scan_paths(&roots, false);
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.starts_with("cannot read"));
     }
 }

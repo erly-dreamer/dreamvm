@@ -377,6 +377,14 @@ fn report_from_local_vm(args: &TopArgs) -> Result<TopReport, (u8, String)> {
     for dir in &args.beam_paths {
         preload_dir_beams(node, dir)?;
     }
+    report_from_loaded_node(node, args)
+}
+
+/// Asks a local VM that already has `dreamvm:top/1` loaded for its report.
+fn report_from_loaded_node(
+    node: &dreamvm_host_runtime::Node,
+    args: &TopArgs,
+) -> Result<TopReport, (u8, String)> {
     let opts: Vec<(Atom, OwnedTerm)> = vec![
         (
             Atom::known("sort"),
@@ -585,7 +593,10 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
     for na in &dump.native_actors {
         native_by_pid.insert(na.pid.as_str(), na);
     }
-    let total_rust_bytes: u64 = dump.native_actors.iter().map(|n| n.rust_heap_bytes).sum();
+    let total_rust_bytes = dump
+        .native_actors
+        .iter()
+        .fold(0u64, |sum, n| sum.saturating_add(n.rust_heap_bytes));
     // Native records are totalled from their own section; the join to process rows below only
     // decides which rows are native, and its misses are reported rather than dropped.
     let process_pids: std::collections::HashSet<&str> =
@@ -669,18 +680,18 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
             turns: s.turns.unwrap_or(0),
         })
         .collect();
-    let run_queue: u64 = schedulers.iter().map(|s| s.run_queue_len).sum();
-    let total_reductions: u64 = schedulers.iter().map(|s| s.reductions).sum();
+    let run_queue = schedulers
+        .iter()
+        .fold(0u64, |sum, s| sum.saturating_add(s.run_queue_len));
+    let total_reductions = schedulers
+        .iter()
+        .fold(0u64, |sum, s| sum.saturating_add(s.reductions));
     let mem_stats = dump.memory.as_ref();
     let code_bytes = mem_stats.and_then(|m| m.code).unwrap_or_else(|| {
-        dump.modules
-            .iter()
-            .map(|m| {
-                m.current_size_bytes
-                    .unwrap_or(0)
-                    .saturating_add(m.old_size_bytes.unwrap_or(0))
-            })
-            .sum()
+        dump.modules.iter().fold(0u64, |sum, m| {
+            sum.saturating_add(m.current_size_bytes.unwrap_or(0))
+                .saturating_add(m.old_size_bytes.unwrap_or(0))
+        })
     });
     let processes_bytes = mem_stats
         .and_then(|m| m.processes)
@@ -824,12 +835,16 @@ fn decode_process(term: &Term, path: &str) -> Result<TopProcess, String> {
     let m = Fields::new(term, path)?;
     let current_function = match m.get("current_function")? {
         Term::Tuple(elems) if elems.len() == 3 => {
-            let (Some(module), Some(function), Some(arity)) =
-                (as_atom(&elems[0]), as_atom(&elems[1]), as_u64(&elems[2]))
-            else {
+            let (Some(module), Some(function)) = (as_atom(&elems[0]), as_atom(&elems[1])) else {
                 return Err(m.wrong("current_function", "an {Module, Function, Arity} tuple"));
             };
-            Some(format!("{module}:{function}/{arity}"))
+            match (as_u64(&elems[2]), &elems[2]) {
+                (Some(arity), _) => Some(format!("{module}:{function}/{arity}")),
+                // Native processes have no BEAM arity; the VM publishes `-1` and the
+                // function names the process kind, so the label carries no arity.
+                (None, Term::Integer(-1)) => Some(format!("{module}:{function}")),
+                _ => return Err(m.wrong("current_function", "an {Module, Function, Arity} tuple")),
+            }
         }
         Term::Atom(a) if a.as_str() == "undefined" => None,
         _ => {
@@ -1242,5 +1257,118 @@ mod tests {
         assert_eq!(report.native_without_process_row, Some(1));
         assert_eq!(report.processes.len(), 2);
         assert!(render_human_table(&report).contains("1 native record(s) have no process row"));
+    }
+
+    /// A process the VM runs natively in Rust.
+    struct Vault;
+
+    impl dreamvm_host_runtime::TypedGenServer for Vault {
+        type Calls = dreamvm_host_runtime::NoMessage;
+        type Cast = dreamvm_host_runtime::NoMessage;
+        type Info = dreamvm_host_runtime::NoMessage;
+    }
+
+    #[test]
+    fn live_native_process_row_decodes_with_its_native_function_label() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start local VM");
+        load_beam(
+            vm.node(),
+            "the built-in dreamvm module",
+            dreamvm_host_runtime::DREAMVM_MODULE_BEAM,
+        )
+        .expect("the monitor module loads");
+        let vault = vm
+            .node()
+            .spawn_service_once_blocking(Vault)
+            .expect("native service spawns");
+
+        let args = parse(&["--native"]).unwrap();
+        let report = report_from_loaded_node(vm.node(), &args).expect("native rows decode");
+        let row = report
+            .processes
+            .iter()
+            .find(|p| p.is_native)
+            .expect("the native service has a row");
+        let label = row.current_function.as_deref().expect("native label kept");
+        assert!(label.starts_with("dreamvm_native:"), "{label}");
+        assert!(!label.contains('/'), "native rows carry no arity: {label}");
+        drop(vault);
+    }
+
+    #[test]
+    fn native_arity_sentinel_decodes_but_other_negatives_do_not() {
+        let mfa = |arity: Term| {
+            let mut row = process_row();
+            row[8] = (
+                "current_function",
+                Term::Tuple(vec![atom("dreamvm_native"), atom("worker"), arity]),
+            );
+            decode_top_term("local", &map(top_reply(vec![map(row)])))
+        };
+        assert_eq!(
+            mfa(Term::Integer(-1)).unwrap().processes[0]
+                .current_function
+                .as_deref(),
+            Some("dreamvm_native:worker")
+        );
+        assert_eq!(
+            mfa(int(2)).unwrap().processes[0]
+                .current_function
+                .as_deref(),
+            Some("dreamvm_native:worker/2")
+        );
+        assert!(mfa(Term::Integer(-2)).is_err());
+    }
+
+    #[test]
+    fn offline_totals_saturate_at_the_u64_boundary() {
+        use dreamvm_host_runtime::logging::crashdump::{
+            CrashDump, ModuleInfo, NativeActorEntry, SchedulerInfo, write_crashdump,
+        };
+        let mut dump = CrashDump::new("top", "2026-12-07T00:00:00Z", "DREAM test");
+        dump.schedulers = (1..=2)
+            .map(|id| SchedulerInfo {
+                id,
+                current_process: None,
+                run_queue_len: Some(u64::MAX),
+                reductions: Some(u64::MAX),
+                turns: None,
+            })
+            .collect();
+        dump.modules = ["a", "b"]
+            .into_iter()
+            .map(|name| ModuleInfo {
+                name: name.to_owned(),
+                current_size_bytes: Some(u64::MAX),
+                old_size_bytes: Some(u64::MAX),
+            })
+            .collect();
+        dump.native_actors = ["<0.2.0>", "<0.3.0>"]
+            .into_iter()
+            .map(|pid| NativeActorEntry {
+                pid: pid.into(),
+                type_name: "svc".into(),
+                home: "async".into(),
+                vm_heap_bytes: u64::MAX,
+                rust_heap_bytes: u64::MAX,
+                suspend_point: "none".into(),
+                held_resources: Vec::new(),
+                inspected_state: None,
+                panic_backtrace: None,
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("top.dump");
+        let mut bytes = Vec::new();
+        write_crashdump(&dump, &mut bytes).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+
+        let args = parse(&["--dump", path.to_str().unwrap()]).unwrap();
+        let report = report_from_dump(&path, &args).expect("sums saturate rather than panic");
+        assert_eq!(report.total_reductions, u64::MAX);
+        assert_eq!(report.run_queue, u64::MAX);
+        assert_eq!(report.memory.native_rust_bytes, u64::MAX);
+        assert_eq!(report.memory.code_bytes, u64::MAX);
+        assert_eq!(report.memory.total_vm_bytes, u64::MAX);
     }
 }

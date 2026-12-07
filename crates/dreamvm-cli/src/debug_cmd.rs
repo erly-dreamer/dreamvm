@@ -2750,14 +2750,19 @@ enum LineageTarget<'a> {
     Live(&'a str),
 }
 
-/// A target that exists as a file is an artifact. One that does not exist is a live process or
-/// registered name unless it is spelled like a path (a separator or a `.dump` / `.cbor`
-/// extension), in which case the missing or unreadable file is reported instead of being
-/// mistaken for a live target.
+/// Explicit pid syntax (`<0.42.0>`) is a live process whatever the filesystem holds. Otherwise an
+/// existing file is an artifact. A bare name that is not a file, even one that collides with a
+/// directory, is a registered name; only a target spelled like a path (a separator, `.`, `..`, or
+/// a `.dump` / `.cbor` extension) reports its missing, unreadable or non-file target instead of
+/// being mistaken for a live one.
 fn classify_lineage_target(target: &str) -> Result<LineageTarget<'_>, String> {
+    if target.starts_with('<') && target.ends_with('>') {
+        return Ok(LineageTarget::Live(target));
+    }
     let path = Path::new(target);
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => Ok(LineageTarget::Artifact(path)),
+        Ok(_) if !looks_like_path(target) => Ok(LineageTarget::Live(target)),
         Ok(_) => Err(format!(
             "{target} exists but is not a file; pass a snapshot or crashdump file, or a process"
         )),
@@ -2773,6 +2778,7 @@ fn classify_lineage_target(target: &str) -> Result<LineageTarget<'_>, String> {
 
 fn looks_like_path(target: &str) -> bool {
     target.contains(['/', '\\'])
+        || matches!(target, "." | "..")
         || Path::new(target)
             .extension()
             .is_some_and(|ext| ext == "dump" || ext == "cbor")
@@ -3557,6 +3563,27 @@ waiter() -> receive stop -> ok end.
         assert!(classify_lineage_target("gone.cbor").is_err());
         let err = classify_lineage_target(tmp.path().to_str().unwrap()).unwrap_err();
         assert!(err.contains("not a file"), "{err}");
+    }
+
+    #[test]
+    fn lineage_registered_name_may_collide_with_a_directory() {
+        // Tests run from the package root, which has a `src` directory.
+        assert!(Path::new("src").is_dir());
+        assert_eq!(
+            classify_lineage_target("src"),
+            Ok(LineageTarget::Live("src"))
+        );
+        // Spelled like a path, the same directory is an error rather than a live target.
+        for pathy in ["./src", "src/", ".", ".."] {
+            let err = classify_lineage_target(pathy).unwrap_err();
+            assert!(err.contains("not a file"), "{pathy}: {err}");
+        }
+        assert!(classify_lineage_target("nowhere/src").is_err());
+        // Explicit pid syntax is live even when such a path exists.
+        assert_eq!(
+            classify_lineage_target("<0.1.0>"),
+            Ok(LineageTarget::Live("<0.1.0>"))
+        );
     }
 
     #[test]

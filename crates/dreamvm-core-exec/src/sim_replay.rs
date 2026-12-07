@@ -945,6 +945,14 @@ impl SimReplayEngine {
         })
     }
 
+    /// Whether the scenario's root process has exited and left its record. `false` when the
+    /// scenario has no root entrypoint.
+    #[must_use]
+    pub fn root_completed(&self) -> bool {
+        self.root_pid
+            .is_some_and(|pid| self.cluster.nodes[0].has_completed_record(pid))
+    }
+
     /// Evaluates whether the replay cluster currently exhibits an uncaught exception, recorded
     /// abnormal incident, or `{error, ...}` return from the root entrypoint.
     #[must_use]

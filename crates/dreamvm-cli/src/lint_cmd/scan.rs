@@ -9,7 +9,7 @@
 //! Rules that would need type information to stay quiet are NOT here; they are
 //! cataloged as `Tier::B` (see `catalog.rs`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Span, TokenTree};
@@ -37,16 +37,25 @@ pub struct Finding {
 /// A parse failure is surfaced to the caller (the scanner is only as good as
 /// `syn`'s parse; a file it cannot parse is reported, not silently dropped).
 pub fn scan_file(path: &Path, src: &str) -> Result<Vec<Finding>, syn::Error> {
+    scan_source(path, src, file_module_path(path))
+}
+
+/// [`scan_file`] for a file whose module path within its crate is `file_module`.
+fn scan_source(
+    path: &Path,
+    src: &str,
+    file_module: Vec<String>,
+) -> Result<Vec<Finding>, syn::Error> {
     let file = syn::parse_file(src)?;
 
     // Pass 1: within-file name sets the rules key off (thread-local statics,
     // eval-backed `#[import]` fns). Resolving these across files is a Tier-B
     // concern; within one file a syntactic collect is exact.
-    let mut names = NameCollector::default();
+    let mut names = NameCollector::new(file_module.clone());
     names.visit_file(&file);
 
     // Pass 2: the findings walk.
-    let mut scanner = Scanner::new(path, names);
+    let mut scanner = Scanner::new(path, names, file_module);
     scanner.visit_file(&file);
     scanner
         .findings
@@ -54,30 +63,78 @@ pub fn scan_file(path: &Path, src: &str) -> Result<Vec<Finding>, syn::Error> {
     Ok(scanner.findings)
 }
 
+/// The module path a source file has inside its crate (`crate/src/worker.rs` is `worker`,
+/// `src/a/mod.rs` is `a`, `src/lib.rs` and `src/bin/tool.rs` are the crate root). Only a file
+/// under the `src` directory of a crate with a `Cargo.toml` has a known place; any other file
+/// is its own root.
+fn file_module_path(path: &Path) -> Vec<String> {
+    let components: Vec<_> = path.components().collect();
+    let Some(src) = components.iter().rposition(|c| c.as_os_str() == "src") else {
+        return Vec::new();
+    };
+    let crate_dir: PathBuf = components[..src].iter().collect();
+    if !crate_dir.join("Cargo.toml").is_file() {
+        return Vec::new();
+    }
+    let parts: Vec<String> = components[src + 1..]
+        .iter()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    source_module_path(&parts)
+}
+
+/// The module path of the file at `parts` (path components below a crate's `src`).
+fn source_module_path(parts: &[String]) -> Vec<String> {
+    // `src/bin/NAME.rs` and `src/bin/NAME/main.rs` are crate roots of their own.
+    let parts = match parts {
+        [bin, rest @ ..] if bin == "bin" => rest.get(1..).unwrap_or_default(),
+        _ => parts,
+    };
+    let mut module: Vec<String> = parts
+        .iter()
+        .map(|part| part.strip_suffix(".rs").unwrap_or(part).to_owned())
+        .collect();
+    match module.last().map(String::as_str) {
+        Some("mod") => {
+            module.pop();
+        }
+        Some("lib" | "main") if module.len() == 1 => {
+            module.pop();
+        }
+        _ => {}
+    }
+    module
+}
+
 // ---------------------------------------------------------------------------
 // Pass 1: within-file name collection
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
 struct NameCollector {
     /// Static names declared in a `thread_local! { .. }` block (L002).
     thread_locals: HashSet<String>,
-    /// `(module path, fn name)` of each eval-backed `#[import]` (no `inline`) declaration
-    /// (L032). The module path is the chain of inline `mod`s from the file root, so a call
-    /// resolves to the declaration it names rather than to any function of the same name.
-    imports: HashSet<(Vec<String>, String)>,
-    /// Every module name declared in this file, inline or `mod x;`. A bare `process::exit`
-    /// or `libc::exit` is the library's only when no such local module can own the prefix.
-    local_mods: HashSet<String>,
-    /// Every trait name declared in this file, so a local `trait Drop` is not the destructor.
-    local_traits: HashSet<String>,
-    /// Enclosing inline-module names while collecting.
+    /// The absolute module path and name of each eval-backed `#[import]` (no `inline`)
+    /// declaration (L032), so a call resolves to the declaration it names rather than to any
+    /// function of the same name.
+    imports: HashSet<Vec<String>>,
+    /// The module path of the declaration being collected: the file's own module, then the
+    /// enclosing inline `mod`s.
     mods: Vec<String>,
 }
 
 impl NameCollector {
+    fn new(file_module: Vec<String>) -> Self {
+        Self {
+            thread_locals: HashSet::new(),
+            imports: HashSet::new(),
+            mods: file_module,
+        }
+    }
+
     fn add_import(&mut self, name: String) {
-        self.imports.insert((self.mods.clone(), name));
+        let mut path = self.mods.clone();
+        path.push(name);
+        self.imports.insert(path);
     }
 }
 
@@ -108,15 +165,9 @@ impl<'ast> Visit<'ast> for NameCollector {
     }
 
     fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
-        self.local_mods.insert(i.ident.to_string());
         self.mods.push(i.ident.to_string());
         visit::visit_item_mod(self, i);
         self.mods.pop();
-    }
-
-    fn visit_item_trait(&mut self, i: &'ast syn::ItemTrait) {
-        self.local_traits.insert(i.ident.to_string());
-        visit::visit_item_trait(self, i);
     }
 
     /// `#[beam_module]` declarations are body-less (`fn f(..) -> T;`), which
@@ -164,6 +215,88 @@ fn attr_tokens_contain_ident(attr: &syn::Attribute, want: &str) -> bool {
 // Pass 2: the findings scanner
 // ---------------------------------------------------------------------------
 
+/// What a name declared in a module or block stands for, as far as the lints look.
+enum Binding {
+    /// A `mod` or `trait` declared here: the name is a local item, not a library one.
+    Item,
+    /// A `use` import, with the path it names as written (without a leading `::`).
+    Use(Vec<String>),
+}
+
+/// The names one module or block declares directly, for resolving the paths used inside it.
+struct Scope {
+    /// The module the scope's items live in (a block belongs to its enclosing module).
+    module: Vec<String>,
+    is_module: bool,
+    /// The module has `use super::*`, so its parent's names are visible in it.
+    glob_super: bool,
+    names: HashMap<String, Binding>,
+}
+
+impl Scope {
+    fn new<'a>(
+        module: Vec<String>,
+        is_module: bool,
+        items: impl IntoIterator<Item = &'a syn::Item>,
+    ) -> Self {
+        let mut scope = Scope {
+            module,
+            is_module,
+            glob_super: false,
+            names: HashMap::new(),
+        };
+        for item in items {
+            match item {
+                syn::Item::Mod(m) => {
+                    scope.names.insert(m.ident.to_string(), Binding::Item);
+                }
+                syn::Item::Trait(t) => {
+                    scope.names.insert(t.ident.to_string(), Binding::Item);
+                }
+                syn::Item::Use(u) => scope.bind_use(&u.tree, &mut Vec::new()),
+                _ => {}
+            }
+        }
+        scope
+    }
+
+    fn bind_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                self.bind_use(&p.tree, prefix);
+                prefix.pop();
+            }
+            syn::UseTree::Name(n) if n.ident == "self" => {
+                if let Some(name) = prefix.last() {
+                    self.names
+                        .insert(name.clone(), Binding::Use(prefix.clone()));
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let mut target = prefix.clone();
+                target.push(n.ident.to_string());
+                self.names.insert(n.ident.to_string(), Binding::Use(target));
+            }
+            syn::UseTree::Rename(r) if r.rename != "_" => {
+                let mut target = prefix.clone();
+                if r.ident != "self" {
+                    target.push(r.ident.to_string());
+                }
+                self.names
+                    .insert(r.rename.to_string(), Binding::Use(target));
+            }
+            syn::UseTree::Rename(_) => {}
+            syn::UseTree::Glob(_) => self.glob_super |= prefix.as_slice() == ["super"],
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.bind_use(item, prefix);
+                }
+            }
+        }
+    }
+}
+
 struct Scanner {
     path: PathBuf,
     findings: Vec<Finding>,
@@ -175,15 +308,18 @@ struct Scanner {
     in_loop: u32,
     in_async_fn: u32,
     in_bif_fn: u32,
-    /// Enclosing inline-module names, to resolve call paths against declarations.
-    mods: Vec<String>,
+    /// The module (then blocks) enclosing the node being visited, innermost last. A name
+    /// resolves through the innermost scope that declares it, and a module is a boundary.
+    scopes: Vec<Scope>,
+    /// The module path of the file itself, the root of `scopes`.
+    file_module: Vec<String>,
     // Stack of suppression frames: each item that carries `#[allow(dreamvm::..)]`
     // pushes the lowercase tokens (`"l010"`, or `"all"`) for its whole subtree.
     suppressed: Vec<HashSet<String>>,
 }
 
 impl Scanner {
-    fn new(path: &Path, names: NameCollector) -> Self {
+    fn new(path: &Path, names: NameCollector, file_module: Vec<String>) -> Self {
         Scanner {
             path: path.to_path_buf(),
             findings: Vec::new(),
@@ -194,9 +330,79 @@ impl Scanner {
             in_loop: 0,
             in_async_fn: 0,
             in_bif_fn: 0,
-            mods: Vec::new(),
+            scopes: Vec::new(),
+            file_module,
             suppressed: Vec::new(),
         }
+    }
+
+    /// The module the visited node is in.
+    fn module(&self) -> &[String] {
+        self.scopes
+            .last()
+            .map_or(self.file_module.as_slice(), |scope| scope.module.as_slice())
+    }
+
+    /// The visible declaration of `name`, with the module that declares it.
+    fn binding(&self, name: &str) -> Option<(&Binding, &[String])> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.names.get(name) {
+                return Some((binding, &scope.module));
+            }
+            if scope.is_module && !scope.glob_super {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// `path` rewritten to the library path it names, or `None` when a visible local item or a
+    /// non-library import owns its first segment (`crate::`, `self::` and `super::` paths are
+    /// local too). A leading `::` names a crate. An unimported `process`, `ops` or `Drop` is
+    /// taken as the standard library's.
+    fn library_path(&self, path: &syn::Path) -> Option<Vec<String>> {
+        let segs = path_segments(path);
+        if path.leading_colon.is_some() {
+            return Some(segs);
+        }
+        let first = segs.first()?.as_str();
+        if matches!(first, "crate" | "self" | "super") {
+            return None;
+        }
+        // A `use` import stands for the first segment; otherwise a prefix may precede it.
+        let (mut full, skip) = match (self.binding(first), first) {
+            (Some((Binding::Item, _)), _) => return None,
+            (Some((Binding::Use(target), _)), _) => {
+                if matches!(
+                    target.first().map(String::as_str),
+                    Some("crate" | "self" | "super")
+                ) {
+                    return None;
+                }
+                (target.clone(), 1)
+            }
+            (None, "Drop") if segs.len() == 1 => (vec!["std".to_owned(), "ops".to_owned()], 0),
+            (None, "process" | "ops") => (vec!["std".to_owned()], 0),
+            (None, _) => (Vec::new(), 0),
+        };
+        full.extend(segs[skip..].iter().cloned());
+        Some(full)
+    }
+
+    /// The absolute module path and name an item path written here refers to, following a
+    /// visible `use` import of its first segment (`use crate::other as catalog`).
+    fn resolve_item(&self, segs: &[&str]) -> Option<Vec<String>> {
+        if let Some((Binding::Use(target), declared_in)) =
+            segs.first().and_then(|s| self.binding(s))
+        {
+            let imported: Vec<&str> = target
+                .iter()
+                .map(String::as_str)
+                .chain(segs[1..].iter().copied())
+                .collect();
+            return resolve_item_path(declared_in, &imported);
+        }
+        resolve_item_path(self.module(), segs)
     }
 
     fn emit(&mut self, lint_id: &'static str, span: Span, message: impl Into<String>) {
@@ -305,10 +511,32 @@ impl<'ast> Visit<'ast> for Scanner {
 
     fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
         self.push_suppressions(&i.attrs);
-        self.mods.push(i.ident.to_string());
-        visit::visit_item_mod(self, i);
-        self.mods.pop();
+        if let Some((_, items)) = &i.content {
+            let mut module = self.module().to_vec();
+            module.push(i.ident.to_string());
+            self.scopes.push(Scope::new(module, true, items));
+            visit::visit_item_mod(self, i);
+            self.scopes.pop();
+        }
         self.pop_suppressions();
+    }
+
+    fn visit_file(&mut self, f: &'ast syn::File) {
+        self.scopes
+            .push(Scope::new(self.file_module.clone(), true, &f.items));
+        visit::visit_file(self, f);
+        self.scopes.pop();
+    }
+
+    fn visit_block(&mut self, b: &'ast syn::Block) {
+        let items = b.stmts.iter().filter_map(|stmt| match stmt {
+            syn::Stmt::Item(item) => Some(item),
+            _ => None,
+        });
+        self.scopes
+            .push(Scope::new(self.module().to_vec(), false, items));
+        visit::visit_block(self, b);
+        self.scopes.pop();
     }
 
     // -- Loops -------------------------------------------------------------
@@ -360,8 +588,7 @@ impl<'ast> Visit<'ast> for Scanner {
                 return;
             }
 
-            let segs = path_segments(&p.path);
-            self.check_call_path(&segs, p.path.span());
+            self.check_call_path(&p.path);
         }
         self.check_persistent_term_args(c.args.iter());
         visit::visit_expr_call(self, c);
@@ -457,7 +684,9 @@ impl Scanner {
 
     /// Path-call rules: blocking I/O in a fiber, process-exit, spawn, ambient
     /// clock, and eval-backed `#[import]` in a loop.
-    fn check_call_path(&mut self, segs: &[String], span: Span) {
+    fn check_call_path(&mut self, path: &syn::Path) {
+        let span = path.span();
+        let segs = path_segments(path);
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
 
         // L001: known-blocking std/tokio paths inside a fiber body.
@@ -465,7 +694,7 @@ impl Scanner {
             self.emit("DVM-L001", span, refs.join("::"));
         }
         // L011: process-exit / abort inside native process code.
-        if (self.in_process > 0 || self.in_bif_fn > 0) && self.is_process_exit_path(&refs) {
+        if (self.in_process > 0 || self.in_bif_fn > 0) && self.is_process_exit_path(path) {
             self.emit("DVM-L011", span, refs.join("::"));
         }
         // L012: bare thread::spawn / runtime creation inside process code.
@@ -496,36 +725,37 @@ impl Scanner {
             }
             _ => refs.to_vec(),
         };
-        resolve_item_path(&self.mods, &target)
+        self.resolve_item(&target)
             .is_some_and(|declaration| self.names.imports.contains(&declaration))
     }
 
     /// The standard destructor trait: `Drop`, `ops::Drop`, `std::ops::Drop` or
-    /// `core::ops::Drop`, unless this file declares a trait or module that owns the spelling.
+    /// `core::ops::Drop`, unless a trait, module or import visible here owns the spelling.
     fn is_destructor_trait(&self, path: &syn::Path) -> bool {
-        match path_segments(path)
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            ["Drop"] => !self.names.local_traits.contains("Drop"),
-            ["ops", "Drop"] => !self.names.local_mods.contains("ops"),
-            ["std" | "core", "ops", "Drop"] => true,
-            _ => false,
-        }
+        self.library_path(path).is_some_and(|full| {
+            matches!(
+                full.iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["std" | "core", "ops", "Drop"]
+            )
+        })
     }
 
     /// `std::process::exit` / `abort` and `libc::exit` / `_exit`, spelled in full or through
-    /// the imported `process` / `libc` name, unless this file declares a module that owns
-    /// that prefix. Any other qualifier (`crate::process::exit`) names someone else's item.
-    fn is_process_exit_path(&self, segs: &[&str]) -> bool {
-        match segs {
-            ["std", "process", "exit" | "abort"] => true,
-            ["process", "exit" | "abort"] => !self.names.local_mods.contains("process"),
-            ["libc", "exit" | "_exit"] => !self.names.local_mods.contains("libc"),
-            _ => false,
-        }
+    /// the imported `process` / `libc` name, unless a module or import visible here owns that
+    /// prefix. Any other qualifier (`crate::process::exit`) names someone else's item.
+    fn is_process_exit_path(&self, path: &syn::Path) -> bool {
+        self.library_path(path).is_some_and(|full| {
+            matches!(
+                full.iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["std", "process", "exit" | "abort"] | ["libc", "exit" | "_exit"]
+            )
+        })
     }
 }
 
@@ -542,10 +772,10 @@ fn is_thread_local_macro(path: &syn::Path) -> bool {
         )
 }
 
-/// The `(module path, item name)` a call path names when written in `current_module`, per
-/// Rust's path rules for `crate::`, `self::`, `super::` and module-relative spellings.
-/// `None` when `super::` climbs past the file root.
-fn resolve_item_path(current_module: &[String], segs: &[&str]) -> Option<(Vec<String>, String)> {
+/// The absolute path (module, then item name) a call path names when written in
+/// `current_module`, per Rust's path rules for `crate::`, `self::`, `super::` and
+/// module-relative spellings. `None` when `super::` climbs past the crate root.
+fn resolve_item_path(current_module: &[String], segs: &[&str]) -> Option<Vec<String>> {
     let (name, owners) = segs.split_last()?;
     let (mut module, mut rest) = match owners.first() {
         Some(&"crate") => (Vec::new(), &owners[1..]),
@@ -559,7 +789,8 @@ fn resolve_item_path(current_module: &[String], segs: &[&str]) -> Option<(Vec<St
         }
     }
     module.extend(rest.iter().map(|s| (*s).to_owned()));
-    Some((module, (*name).to_owned()))
+    module.push((*name).to_owned());
+    Some(module)
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,5 +1392,177 @@ mod tests {
         let past_root = "#[import] fn lookup(k: u32) -> u32 { 0 }
                          fn hot() { for k in 0..3u32 { let _ = super::lookup(k); } }";
         assert!(!fires(past_root, "DVM-L032"));
+    }
+
+    fn fires_in_module(module: &[&str], src: &str, id: &str) -> bool {
+        let module = module.iter().map(|m| (*m).to_owned()).collect();
+        scan_source(Path::new("t.rs"), src, module)
+            .expect("fixture parses")
+            .iter()
+            .any(|f| f.lint_id == id)
+    }
+
+    #[test]
+    fn a_local_declaration_shadows_only_where_it_is_visible() {
+        let exit = |scope: &str| {
+            format!("{scope} fn f() {{ ProcessSpec::thread(|_| {{ process::exit(1); }}); }}")
+        };
+        // A sibling module's `process` or a deeper block's does not own this prefix.
+        assert!(fires(
+            &exit("use std::process; mod other { pub mod process { pub fn exit(_: i32) {} } }"),
+            "DVM-L011"
+        ));
+        assert!(fires(
+            &exit(
+                "mod other { pub mod process {} } mod user { use std::process; pub fn f() { process::exit(1); } } fn g() { ProcessSpec::thread(|_| { process::exit(1); }); }"
+            ),
+            "DVM-L011"
+        ));
+        assert!(fires(
+            &exit("use std::process; fn unrelated() { mod process { pub fn exit(_: i32) {} } }"),
+            "DVM-L011"
+        ));
+        // The module that declares it, or a block that declares it, does own the prefix.
+        assert!(!fires(
+            &exit("mod process { pub fn exit(_: i32) {} }"),
+            "DVM-L011"
+        ));
+        assert!(!fires(
+            "fn f() { mod process { pub fn exit(_: i32) {} } ProcessSpec::thread(|_| { process::exit(1); }); }",
+            "DVM-L011"
+        ));
+        // An import that names something else owns it too, as does a crate named `process`.
+        assert!(!fires(&exit("use crate::other as process;"), "DVM-L011"));
+        assert!(!fires(&exit("use other::process;"), "DVM-L011"));
+        assert!(!fires(
+            "fn f() { ProcessSpec::thread(|_| { ::process::exit(1); }); }",
+            "DVM-L011"
+        ));
+        assert!(fires(
+            "use std as s; fn f() { ProcessSpec::thread(|_| { s::process::exit(1); }); }",
+            "DVM-L011"
+        ));
+
+        let drop_impl = |scope: &str, trait_path: &str| {
+            format!(
+                "{scope} struct R; impl {trait_path} for R {{ fn drop(&mut self) {{ panic!(); }} }}"
+            )
+        };
+        // A sibling's private `Drop` trait does not hide the standard destructor.
+        assert!(fires(
+            &drop_impl("mod other { trait Drop {} }", "Drop"),
+            "DVM-L010"
+        ));
+        assert!(!fires(&drop_impl("trait Drop {}", "Drop"), "DVM-L010"));
+        assert!(!fires(
+            &drop_impl("use crate::mine::Drop;", "Drop"),
+            "DVM-L010"
+        ));
+        assert!(fires(
+            &drop_impl("use std::ops::Drop as Destructor;", "Destructor"),
+            "DVM-L010"
+        ));
+        assert!(!fires(&drop_impl("", "::ops::Drop"), "DVM-L010"));
+        assert!(fires(&drop_impl("", "::std::ops::Drop"), "DVM-L010"));
+        // A child module sees its parent's names only through `use super::*`.
+        let nested = |glob: &str| {
+            format!(
+                "trait Drop {{}} mod inner {{ {glob} struct R; impl Drop for R {{ fn drop(&mut self) {{ panic!(); }} }} }}"
+            )
+        };
+        assert!(fires(&nested(""), "DVM-L010"));
+        assert!(!fires(&nested("use super::*;"), "DVM-L010"));
+    }
+
+    #[test]
+    fn l032_resolves_calls_from_the_containing_module_and_visible_imports() {
+        let decl = "#[beam_module(\"lists\")]
+             mod catalog { #[import] pub fn lookup(k: u32) -> u32; }";
+        let hot = |body: &str| format!("fn hot() {{ for k in 0..3u32 {{ {body} }} }}");
+        let call = |path: &str| hot(&format!("let _ = {path}(k);"));
+
+        // In `src/worker.rs` the declaration is `crate::worker::catalog::lookup`.
+        let worker = ["worker"];
+        for path in [
+            "catalog::lookup",
+            "crate::worker::catalog::lookup",
+            "self::catalog::lookup",
+        ] {
+            assert!(
+                fires_in_module(&worker, &format!("{decl} {}", call(path)), "DVM-L032"),
+                "{path}"
+            );
+        }
+        assert!(!fires_in_module(
+            &worker,
+            &format!("{decl} {}", call("crate::catalog::lookup")),
+            "DVM-L032"
+        ));
+        // A file at the crate root keeps the old reading.
+        assert!(fires_in_module(
+            &[],
+            &format!("{decl} {}", call("crate::catalog::lookup")),
+            "DVM-L032"
+        ));
+        assert!(!fires_in_module(
+            &[],
+            &format!("{decl} {}", call("crate::worker::catalog::lookup")),
+            "DVM-L032"
+        ));
+
+        // An import that rebinds the module name sends the call elsewhere.
+        let rebound = format!(
+            "{decl} {}",
+            hot("use crate::other as catalog; let _ = catalog::lookup(k);")
+        );
+        assert!(!fires_in_module(&[], &rebound, "DVM-L032"));
+        assert!(!fires_in_module(
+            &worker,
+            &format!(
+                "{decl} use crate::other as catalog; {}",
+                call("catalog::lookup")
+            ),
+            "DVM-L032"
+        ));
+        // Importing the declaration itself, under its own or another name, still names it.
+        assert!(fires_in_module(
+            &worker,
+            &format!("{decl} use self::catalog::lookup as find; {}", call("find")),
+            "DVM-L032"
+        ));
+        // A rebinding in another function does not reach this one.
+        assert!(fires_in_module(
+            &[],
+            &format!(
+                "{decl} fn elsewhere() {{ use crate::other as catalog; }} {}",
+                call("catalog::lookup")
+            ),
+            "DVM-L032"
+        ));
+    }
+
+    #[test]
+    fn a_source_file_knows_its_module_within_its_crate() {
+        let parts = |p: &str| {
+            let parts: Vec<String> = p.split('/').map(str::to_owned).collect();
+            source_module_path(&parts)
+        };
+        assert_eq!(parts("lib.rs"), Vec::<String>::new());
+        assert_eq!(parts("main.rs"), Vec::<String>::new());
+        assert_eq!(parts("worker.rs"), ["worker"]);
+        assert_eq!(parts("worker/mod.rs"), ["worker"]);
+        assert_eq!(parts("worker/pool.rs"), ["worker", "pool"]);
+        assert_eq!(parts("bin/tool.rs"), Vec::<String>::new());
+        assert_eq!(parts("bin/tool/main.rs"), Vec::<String>::new());
+        assert_eq!(parts("bin/tool/util.rs"), ["util"]);
+
+        // Only a crate's `src` tree has a module path; a stray `src` directory does not.
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        assert!(file_module_path(&src.join("worker.rs")).is_empty());
+        std::fs::write(tmp.path().join("Cargo.toml"), "").unwrap();
+        assert_eq!(file_module_path(&src.join("worker.rs")), ["worker"]);
+        assert!(file_module_path(&tmp.path().join("build.rs")).is_empty());
     }
 }

@@ -182,6 +182,11 @@ fn print_summary(report: &ScanReport, deny: bool) {
     if skipped == 0 {
         if report.findings.is_empty() {
             eprintln!("dreamvm check --lint: no findings in {}", files(scanned));
+        } else {
+            eprintln!(
+                "dreamvm check --lint: {} scanned, 0 skipped",
+                files(scanned)
+            );
         }
     } else if scanned == 0 {
         eprintln!(
@@ -264,7 +269,16 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>, skipped: &mut Vec<Skipp
         let p = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if p.is_dir() {
+        // `metadata` follows symlinks; a child it cannot stat is a skipped input, not a file
+        // that happens not to be a directory.
+        let meta = match std::fs::metadata(&p) {
+            Ok(meta) => meta,
+            Err(e) => {
+                skip(skipped, &p, format!("cannot read: {e}"));
+                continue;
+            }
+        };
+        if meta.is_dir() {
             if name == "target" || name == ".git" || name.starts_with('.') {
                 continue;
             }
@@ -373,9 +387,27 @@ mod tests {
         assert!(reason(&notes).contains("not a Rust source file"));
         assert!(reason(&missing).starts_with("cannot read"));
         assert_eq!(report.skipped.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlistable_directories_and_dangling_children_are_skipped_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        // A child that cannot be statted (here a dangling link, whatever its name) is reported
+        // rather than treated as a non-directory.
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("dangling"))
+            .unwrap();
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        collect_rs_files(dir.path(), &mut files, &mut skipped);
+        assert!(files.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].path.ends_with("dangling"));
+        assert!(skipped[0].reason.starts_with("cannot read"));
 
         // A directory that cannot be listed is a skipped input, not an empty tree.
-        use std::os::unix::fs::PermissionsExt;
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();

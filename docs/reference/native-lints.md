@@ -19,6 +19,22 @@ should fail the job:
 $ dreamvm check --lint --deny-lints native/my_app/src
 ```
 
+Every run ends with a coverage line on stderr, so a clean result says what it
+covered: `no findings in 12 files`, or `12 files scanned, 0 skipped` when there
+are findings. An input the scanner cannot cover (an unreadable file, directory
+or directory entry, or a file that does not parse) is listed as skipped, and
+the summary reports `N scanned, M skipped; coverage is incomplete`.
+
+| Exit | Meaning |
+| ---- | ------- |
+| `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it. |
+| `1` | `--deny-lints` and at least one finding. This takes precedence over `3`. |
+| `3` | The scan did not cover its input: no Rust file could be scanned, or, under `--deny-lints`, any input was skipped. |
+
+An empty but readable tree is not an incomplete scan. A named path that does
+not exist, or that is neither a directory nor a file the selected checks read,
+is rejected before scanning with exit `2`.
+
 Running bare `dreamvm check` in a project validates `dreamvm.toml`, runs these
 native Rust lints plus `cargo check`, and verifies BEAM specs together.
 `dreamvm build` also runs warning-level lint checks over native crates named in
@@ -30,7 +46,6 @@ and external SDK fixture in `just gate`.
 Every finding has a stable ID and an explanation page:
 
 ```console
-$ dreamvm check --explain-lint DVM-L020
 $ dreamvm check --explain-lint DVM-L020
 $ dreamvm check --list-lints
 ```
