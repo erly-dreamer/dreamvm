@@ -2473,18 +2473,6 @@ impl DirtyWorkerPool {
 const MAX_QUEUED_DIRTY_JOBS: usize = 1 << 16;
 
 static DIRTY_CPU_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
-/// Replaces the `DirtyCpu` pool before its first use with one whose limits a test can
-/// reach. Only a process that has not started the pool can install it.
-#[cfg(test)]
-pub(crate) fn install_small_dirty_cpu_pool(workers: usize, queue_limit: usize) {
-    let pool = DirtyWorkerPool::start(workers, queue_limit, |_, body| Ok(std::thread::spawn(body)))
-        .expect("test workers start");
-    assert!(
-        DIRTY_CPU_POOL.set(pool).is_ok(),
-        "the dirty pool already started in this process"
-    );
-}
-
 static DIRTY_IO_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
 /// Serializes pool startup, so one racing first call starts the workers and the
 /// others find them.
@@ -2498,8 +2486,36 @@ thread_local! {
     pub(crate) static FAIL_NEXT_DIRTY_POOL_START: Cell<bool> = const { Cell::new(false) };
 }
 
+// The `DirtyCpu` pool cell the calling test thread uses instead of the process-wide
+// one, so tests in one shared process neither collide nor leak a pool into each other.
+#[cfg(test)]
+thread_local! {
+    static TEST_DIRTY_CPU_POOL: Cell<Option<&'static OnceLock<DirtyWorkerPool>>> =
+        const { Cell::new(None) };
+}
+
+/// Gives the calling test thread its own `DirtyCpu` pool cell: running with
+/// `limits` as (workers, queue limit), or cold when `None`. The pool and its
+/// workers live until the process ends.
+#[cfg(test)]
+pub(crate) fn use_private_dirty_cpu_pool(limits: Option<(usize, usize)>) {
+    let cell: &'static OnceLock<DirtyWorkerPool> = Box::leak(Box::new(OnceLock::new()));
+    if let Some((workers, queue_limit)) = limits {
+        let pool =
+            DirtyWorkerPool::start(workers, queue_limit, |_, body| Ok(std::thread::spawn(body)))
+                .expect("test workers start");
+        assert!(cell.set(pool).is_ok());
+    }
+    TEST_DIRTY_CPU_POOL.set(Some(cell));
+}
+
 fn pool_cell(flags: SchedulerFlags) -> (&'static OnceLock<DirtyWorkerPool>, &'static str) {
     match flags {
+        #[cfg(test)]
+        SchedulerFlags::DirtyCpu if TEST_DIRTY_CPU_POOL.get().is_some() => (
+            TEST_DIRTY_CPU_POOL.get().expect("checked by the guard"),
+            "dream-dirty-cpu",
+        ),
         SchedulerFlags::DirtyCpu => (&DIRTY_CPU_POOL, "dream-dirty-cpu"),
         SchedulerFlags::DirtyIo => (&DIRTY_IO_POOL, "dream-dirty-io"),
         SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
@@ -2548,6 +2564,10 @@ fn start_dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static Di
 /// call cannot start its worker threads. Nothing was submitted and `complete`
 /// never runs, so the caller must unwind whatever it recorded for the job; the
 /// next call tries again.
+///
+/// A call that finds the pool cold detaches before it reserves, so a racing
+/// first call can be refused after detaching; the refusal is the same error and
+/// the caller unwinds it the same way.
 ///
 /// An argument that cannot be detached is the caller's error, known here: the
 /// call completes as [`DirtyCoreNifOutcome::BadArg`] without taking a worker,
@@ -2603,6 +2623,8 @@ where
         // Known before submission, so it needs no worker turn. The caller has
         // recorded the running call already, as it has for a worker that
         // finishes before the call returns.
+        // The reservation goes back first, so it is never held across `complete`.
+        drop(reserved);
         complete(DirtyCoreNifOutcome::BadArg);
         return Ok(());
     };

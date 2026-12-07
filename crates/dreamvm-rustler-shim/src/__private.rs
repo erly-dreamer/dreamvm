@@ -304,7 +304,7 @@ pub fn dev_reload_registry(
             host_dispatch_boxed_core_nif as *const () as usize,
             register_dev_rustler_module_init as *const () as usize,
             register_dev_rustler_resource_init as *const () as usize,
-            finish_dev_rustler_load as *const () as usize,
+            Some(finish_dev_rustler_load),
             host_current_core_resource_domain as *const () as usize,
             host_alloc_erased_resource as *const () as usize,
         );
@@ -335,12 +335,15 @@ pub fn register_dev_rustler_module_init(
 
 /// Stages a `#[rustler::resource_impl]` entry declared by the `dreamvm dev` `cdylib`
 /// load running on this thread; it publishes with the module row of the same load.
+/// The trailing generation is ignored; a leaf built against an earlier shim under
+/// the same ABI stamp still passes it.
 #[doc(hidden)]
 pub fn register_dev_rustler_resource_init(
     module: &'static str,
     native_impl: &'static str,
     name: &'static str,
     register_fn: fn(&mut CoreModuleNifLoader),
+    _dylib_gen: u32,
 ) {
     DEV_LOAD_STAGE.with_borrow_mut(|stage| {
         stage
@@ -1833,14 +1836,14 @@ mod tests {
             )
         };
 
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen1_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen1_register, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 1);
         finish_dev_rustler_load(true);
         let lease = attach_for_load(true);
         assert_eq!(load(lease.as_ref()), (true, false));
 
         // Generation 2 has staged its declarations but its load is not accepted.
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen2_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen2_register, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 2);
         assert_eq!(load(lease.as_ref()), (true, false));
 
@@ -1879,7 +1882,7 @@ mod tests {
         const MODULE: &str = "Elixir.DevOwnerChangeProbe";
         // Generations count per crate, so a library's first load can follow
         // another library's seventh.
-        register_dev_rustler_resource_init(MODULE, "owner_a", "Probe", no_register);
+        register_dev_rustler_resource_init(MODULE, "owner_a", "Probe", no_register, 0);
         register_dev_rustler_module_init(MODULE, "owner_a", None, 7);
         finish_dev_rustler_load(true);
         assert_eq!(
@@ -1887,7 +1890,7 @@ mod tests {
             (Some(("owner_a", 7)), vec![("owner_a", "Probe")])
         );
 
-        register_dev_rustler_resource_init(MODULE, "owner_b", "Other", no_register);
+        register_dev_rustler_resource_init(MODULE, "owner_b", "Other", no_register, 0);
         register_dev_rustler_module_init(MODULE, "owner_b", None, 1);
         finish_dev_rustler_load(true);
         assert_eq!(
@@ -1901,14 +1904,14 @@ mod tests {
     fn a_rejected_load_publishes_nothing_and_its_retry_starts_clean() {
         const MODULE: &str = "Elixir.DevRejectedLoadProbe";
         const IMPL: &str = "rejected_load";
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register);
-        register_dev_rustler_resource_init(MODULE, IMPL, "Extra", no_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register, 0);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Extra", no_register, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 2);
         finish_dev_rustler_load(false);
         assert_eq!(dev_rows(MODULE), (None, vec![]));
 
         // The retry reuses generation 2 and omits `Extra`.
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 2);
         finish_dev_rustler_load(true);
         assert_eq!(dev_rows(MODULE), (Some((IMPL, 2)), vec![(IMPL, "Probe")]));
@@ -1918,12 +1921,12 @@ mod tests {
     fn a_rejected_load_leaves_the_published_generation_serving() {
         const MODULE: &str = "Elixir.DevRejectedKeepsCurrentProbe";
         const IMPL: &str = "rejected_keeps_current";
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 1);
         finish_dev_rustler_load(true);
         let current = dev_rows(MODULE);
 
-        register_dev_rustler_resource_init(MODULE, IMPL, "Other", no_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Other", no_register, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 2);
         finish_dev_rustler_load(false);
         assert_eq!(dev_rows(MODULE), current);
@@ -1941,8 +1944,8 @@ mod tests {
         }
         const MODULE: &str = "Elixir.DevDuplicateNameProbe";
         const IMPL: &str = "duplicate_name";
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", first);
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", last);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", first, 0);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", last, 0);
         register_dev_rustler_module_init(MODULE, IMPL, None, 3);
         finish_dev_rustler_load(true);
         assert_eq!(dev_rows(MODULE), (Some((IMPL, 3)), vec![(IMPL, "Probe")]));
@@ -2166,6 +2169,7 @@ mod tests {
 
     #[test]
     fn a_dirty_pool_that_cannot_start_refuses_the_call_and_the_same_pid_retries() {
+        crate::core_rustler::runtime::use_private_dirty_cpu_pool(None);
         let probe = DirtyProbe::attach();
         let mut owner = RegionOwner::with_capacity(2048, 64);
         let caller = RawWord::pid(1, 0);
@@ -2194,6 +2198,7 @@ mod tests {
 
     #[test]
     fn an_undetachable_argument_is_a_bad_arg_before_a_cold_pool_starts() {
+        crate::core_rustler::runtime::use_private_dirty_cpu_pool(None);
         let probe = DirtyProbe::attach();
         let mut owner = RegionOwner::with_capacity(2048, 64);
         let caller = RawWord::pid(1, 0);
@@ -2230,7 +2235,7 @@ mod tests {
         use std::time::Duration;
 
         // One worker and one queued job fill the pool.
-        crate::core_rustler::runtime::install_small_dirty_cpu_pool(1, 1);
+        crate::core_rustler::runtime::use_private_dirty_cpu_pool(Some((1, 1)));
         let probe = DirtyProbe::attach();
         let mut owner = RegionOwner::with_capacity(2048, 64);
         let (busy, queued, refused) = (RawWord::pid(1, 0), RawWord::pid(2, 0), RawWord::pid(3, 0));

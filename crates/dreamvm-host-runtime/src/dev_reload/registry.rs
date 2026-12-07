@@ -210,20 +210,20 @@ struct RegistryInner {
     rustler_dispatch_fn: usize,
     rustler_register_module_fn: usize,
     rustler_register_resource_fn: usize,
-    rustler_finish_load_fn: usize,
+    rustler_finish_load_fn: Option<fn(bool)>,
     rustler_current_domain_fn: usize,
     rustler_alloc_erased_fn: usize,
     crates: HashMap<String, CrateHistory>,
 }
 
 /// One `cdylib` load's staged Rustler declarations: discarded when dropped
-/// unless [`Self::accept`] publishes them. A zero address means no Rustler host.
+/// unless [`Self::accept`] publishes them. No function means no Rustler host.
 #[cfg(all(
     unix,
     feature = "dev-reload",
     any(debug_assertions, feature = "force-dev-reload")
 ))]
-struct RustlerLoadScope(usize);
+struct RustlerLoadScope(Option<fn(bool)>);
 
 #[cfg(all(
     unix,
@@ -232,13 +232,7 @@ struct RustlerLoadScope(usize);
 ))]
 impl RustlerLoadScope {
     fn finish(&mut self, accepted: bool) {
-        let addr = core::mem::take(&mut self.0);
-        if addr != 0 {
-            // SAFETY: `set_rustler_host_hooks` guarantees a nonzero address is
-            // `rustler::__private::finish_dev_rustler_load`, which takes this
-            // one flag.
-            #[allow(unsafe_code)]
-            let finish: fn(bool) = unsafe { core::mem::transmute(addr) };
+        if let Some(finish) = self.0.take() {
             finish(accepted);
         }
     }
@@ -258,6 +252,14 @@ impl Drop for RustlerLoadScope {
         self.finish(false);
     }
 }
+
+/// Orders BIF and Rustler metadata publications across every registry in the process.
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+static PUBLICATION: Mutex<()> = Mutex::new(());
 
 /// Process- or VM-scoped coordinator managing `RTLD_NODELETE` `cdylib` generations.
 ///
@@ -305,7 +307,7 @@ impl DevReloadRegistry {
                 rustler_dispatch_fn: 0,
                 rustler_register_module_fn: 0,
                 rustler_register_resource_fn: 0,
-                rustler_finish_load_fn: 0,
+                rustler_finish_load_fn: None,
                 rustler_current_domain_fn: 0,
                 rustler_alloc_erased_fn: 0,
                 crates: HashMap::new(),
@@ -331,15 +333,17 @@ impl DevReloadRegistry {
     /// Each address is zero or the address of the matching `rustler::__private`
     /// host entry point of this executable: `host_dispatch_boxed_core_nif`,
     /// `register_dev_rustler_module_init`, `register_dev_rustler_resource_init`,
-    /// `finish_dev_rustler_load`, `host_current_core_resource_domain`, and `host_alloc_erased_resource`, in
-    /// that order. Those functions live for the whole process.
+    /// `host_current_core_resource_domain`, and `host_alloc_erased_resource`, in
+    /// that order. Those functions live for the whole process. `finish_load_fn`
+    /// is `rustler::__private::finish_dev_rustler_load`; it only runs in the host,
+    /// so it is a typed function rather than an address.
     #[allow(unsafe_code)]
     pub unsafe fn set_rustler_host_hooks(
         &self,
         dispatch_fn_addr: usize,
         register_module_fn_addr: usize,
         register_resource_fn_addr: usize,
-        finish_load_fn_addr: usize,
+        finish_load_fn: Option<fn(bool)>,
         current_domain_fn_addr: usize,
         alloc_erased_fn_addr: usize,
     ) {
@@ -347,7 +351,7 @@ impl DevReloadRegistry {
         guard.rustler_dispatch_fn = dispatch_fn_addr;
         guard.rustler_register_module_fn = register_module_fn_addr;
         guard.rustler_register_resource_fn = register_resource_fn_addr;
-        guard.rustler_finish_load_fn = finish_load_fn_addr;
+        guard.rustler_finish_load_fn = finish_load_fn;
         guard.rustler_current_domain_fn = current_domain_fn_addr;
         guard.rustler_alloc_erased_fn = alloc_erased_fn_addr;
     }
@@ -516,6 +520,10 @@ impl DevReloadRegistry {
                 )));
             }
 
+            // The BIF table and the Rustler metadata are process-wide, while
+            // `guard` only serializes this registry: another registry's load must
+            // not interleave between this load's two publications.
+            let publication = PUBLICATION.lock().unwrap_or_else(PoisonError::into_inner);
             let mut updated_bifs = Vec::with_capacity(staged.bifs.len());
             let mut touched_modules = Vec::new();
             #[cfg(feature = "beam-core")]
@@ -591,6 +599,7 @@ impl DevReloadRegistry {
             }
 
             rustler_load.accept();
+            drop(publication);
 
             let retirement = CoreBifRegistry::retire_dev_bifs(crate_name, next_gen);
             let owned = |rows: Vec<(&str, &str, u8)>| -> Vec<(String, String, u32)> {
