@@ -51,7 +51,7 @@ use dreamvm_core_heap::cold_resources::{
     alloc_untracked_cold_handle_in_heap, decode_cold_handle,
 };
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
-use dreamvm_core_heap::etf_wire::local_ref_wire_numbers;
+use dreamvm_core_heap::etf_wire::{collect_map_pairs_iter, local_ref_wire_numbers};
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_with_atoms_raw,
     alloc_flatmap_with_descriptor_raw, find_atom_key_fast,
@@ -64,7 +64,7 @@ use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
     TurnRead, alloc_tracked_bin_box, compute_flatmap_flags, decode_header_layout,
 };
-use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
+use dreamvm_core_heap::term_cmp::map_get_general;
 use dreamvm_core_word::erly_bridge::{
     BridgeError, EXT_ID_KIND_PID, EXT_ID_KIND_PORT, EXT_ID_KIND_REF, erly_pid_to_identity,
     erly_port_to_identity, erly_ref_to_identity, external_ref_parts, external_ref_words,
@@ -169,6 +169,9 @@ pub enum CoreDecodeError {
     InvalidUtf8,
     /// Resource handle was closed, retired, or had a mismatched Rust type.
     Resource(ResourceError),
+    /// The decoder has no resource table to look a resource handle up in, so the
+    /// handle's own state is unknown.
+    MissingResourceTable,
 }
 
 impl fmt::Display for CoreDecodeError {
@@ -182,6 +185,9 @@ impl fmt::Display for CoreDecodeError {
             Self::OutOfRange { target } => write!(f, "integer out of range for `{target}`"),
             Self::InvalidUtf8 => f.write_str("binary is not valid UTF-8"),
             Self::Resource(err) => fmt::Display::fmt(err, f),
+            Self::MissingResourceTable => {
+                f.write_str("decoding a resource requires a ColdResourceTable")
+            }
         }
     }
 }
@@ -1114,6 +1120,32 @@ fn describe_word_detailed<'a, 'turn>(
 }
 
 #[inline]
+/// Element `index_1based` of the tuple `word`, whose header already admitted its arity: a
+/// tuple whose header claims more elements than its storage holds is corrupt, not a panic.
+fn tuple_element<'turn>(
+    read: &TurnRead<'_, 'turn>,
+    word: BrandWord<'turn>,
+    index_1based: usize,
+) -> Result<BrandWord<'turn>, CoreDecodeError> {
+    read.tuple_element_1based(word, index_1based)
+        .ok_or(CoreDecodeError::WrongType {
+            expected: "tuple element",
+            actual: "truncated tuple",
+        })
+}
+
+/// The `(key, value)` pairs of a map, or the shape error for a map whose storage cannot be
+/// walked: an unreadable map is not an empty one.
+fn checked_map_pairs(
+    read: &TurnRead<'_, '_>,
+    map: RawWord,
+) -> Result<Vec<(RawWord, RawWord)>, CoreDecodeError> {
+    collect_map_pairs_iter(read, map).ok_or(CoreDecodeError::WrongType {
+        expected: "map",
+        actual: "corrupt map storage",
+    })
+}
+
 pub(crate) fn ensure_is_map<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
@@ -3774,7 +3806,7 @@ impl<'a> BeamDecode<'a> for erly_etf::Term {
                                 continue;
                             }
                             HDR_FLATMAP | HDR_HAMT_NODE => {
-                                let pairs = collect_map_pairs(dec.read, raw);
+                                let pairs = checked_map_pairs(dec.read, raw)?;
                                 if pairs.is_empty() {
                                     vals.push(erly_etf::Term::Map(Vec::new()));
                                 } else {
@@ -5085,7 +5117,8 @@ fn copy_turn_read_to_slab_remapped(
                 }
                 let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
                 if matches!(hdr & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE) {
-                    let pairs = collect_map_pairs(read, w);
+                    let pairs =
+                        collect_map_pairs_iter(read, w).ok_or(CoreEncodeError::SystemLimit)?;
                     work.push(RemapStep::FinishHamt {
                         space,
                         idx,
@@ -5580,6 +5613,11 @@ impl BeamEncode for OwnedTerm {
     }
 }
 
+/// Copies the term out of the turn into a self-contained [`OwnedTerm`].
+///
+/// A resource handle in the term is copied as an identity. The copy keeps the live resource
+/// reachable only when the decoder had a resource table to take custody from; without one,
+/// the copied handle names a resource it can no longer reach.
 impl<'a> BeamDecode<'a> for OwnedTerm {
     fn decode_beam<'turn>(
         dec: &TurnDecoder<'a, 'turn>,
@@ -5675,7 +5713,7 @@ impl<'a, T: ResourceState> BeamDecode<'a> for CoreResource<T> {
         match dec.resources {
             ColdTableRef::Borrowed(tbl) => Ok(CoreResource::<T>::from_cold_table(tbl, id)?),
             ColdTableRef::Shared(tbl) => Ok(CoreResource::<T>::from_shared_cold_table(tbl, id)?),
-            ColdTableRef::None => Err(CoreDecodeError::Resource(ResourceError::AlreadyClosed)),
+            ColdTableRef::None => Err(CoreDecodeError::MissingResourceTable),
         }
     }
 }
@@ -5734,8 +5772,8 @@ impl<'a, T: BeamDecode<'a>, E: BeamDecode<'a>> BeamDecode<'a> for Result<T, E> {
                 actual: describe_word_kind(dec.read, word),
             });
         }
-        let tag = dec.read.tuple_element_1based(word, 1).unwrap();
-        let payload = dec.read.tuple_element_1based(word, 2).unwrap();
+        let tag = tuple_element(dec.read, word, 1)?;
+        let payload = tuple_element(dec.read, word, 2)?;
         match tag.as_atom() {
             Some(ATOM_OK) => {
                 Ok(Ok(T::decode_beam(dec, payload)
@@ -5842,6 +5880,13 @@ impl<'a, T: BeamDecode<'a>, const N: usize> BeamDecode<'a> for [T; N] {
     }
 }
 
+/// Two distinct map keys decoded to the same Rust key (as the native unit's two wire forms
+/// do), so keeping either value would silently drop an association.
+const COLLIDING_KEYS: CoreDecodeError = CoreDecodeError::WrongType {
+    expected: "map keys distinct after decoding",
+    actual: "map keys that decode equal",
+};
+
 impl<K: BeamEncode, V: BeamEncode, H: BuildHasher> BeamEncode for HashMap<K, V, H> {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
         let mut pairs = Vec::with_capacity(self.len());
@@ -5863,12 +5908,14 @@ where
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
         ensure_is_map(dec.read, word)?;
-        let raw_pairs = collect_map_pairs(dec.read, word.raw());
+        let raw_pairs = checked_map_pairs(dec.read, word.raw())?;
         let mut out = HashMap::with_capacity_and_hasher(raw_pairs.len(), H::default());
         for (kr, vr) in raw_pairs {
             let k = K::decode_beam(dec, BrandWord::from_raw_unchecked_brand(kr))?;
             let v = V::decode_beam(dec, BrandWord::from_raw_unchecked_brand(vr))?;
-            out.insert(k, v);
+            if out.insert(k, v).is_some() {
+                return Err(COLLIDING_KEYS);
+            }
         }
         Ok(out)
     }
@@ -5894,12 +5941,14 @@ where
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
         ensure_is_map(dec.read, word)?;
-        let raw_pairs = collect_map_pairs(dec.read, word.raw());
+        let raw_pairs = checked_map_pairs(dec.read, word.raw())?;
         let mut out = BTreeMap::new();
         for (kr, vr) in raw_pairs {
             let k = K::decode_beam(dec, BrandWord::from_raw_unchecked_brand(kr))?;
             let v = V::decode_beam(dec, BrandWord::from_raw_unchecked_brand(vr))?;
-            out.insert(k, v);
+            if out.insert(k, v).is_some() {
+                return Err(COLLIDING_KEYS);
+            }
         }
         Ok(out)
     }
@@ -5931,7 +5980,7 @@ macro_rules! impl_tuples {
                     Ok((
                         $(
                             {
-                                let __elem = dec.read.tuple_element_1based(word, $idx + 1).unwrap();
+                                let __elem = tuple_element(dec.read, word, $idx + 1)?;
                                 $name::decode_beam(dec, __elem)
                                     .map_err(|__e| dec.record_index_err($idx, __elem, __e))?
                             },
@@ -6272,7 +6321,9 @@ pub trait Inspect {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreEncodeError`] if atom or heap limits are exceeded.
+    /// Returns [`CoreEncodeError`] if atom or heap limits are exceeded, or
+    /// [`CoreEncodeError::MapDuplicateKey`] if a map's keys render to equal terms (distinct Rust
+    /// keys may share one rendering, so such a key type needs an unambiguous `Inspect`).
     fn render_inspect<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError>;
 }
 
@@ -6283,7 +6334,7 @@ pub trait DynInspect {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreEncodeError`] if atom or heap limits are exceeded.
+    /// As [`Inspect::render_inspect`]: atom or heap limits, or map keys that render equal.
     fn render_inspect_slab(
         &self,
         atoms: Arc<AtomTable>,
@@ -6305,9 +6356,11 @@ impl<T: Inspect + ?Sized> DynInspect for T {
 /// Render an [`Inspect`] value directly into a self-contained `SPACE_DETACHED`
 /// [`DetachedTermSlab`].
 ///
+/// Identities render under the VM's own node context (the node table attached to `atoms`).
+///
 /// # Errors
 ///
-/// Returns [`CoreEncodeError`] if rendering fails.
+/// Returns [`CoreEncodeError`] if rendering fails, as [`Inspect::render_inspect`] describes.
 pub fn render_inspect_to_detached_slab<T: Inspect + ?Sized>(
     val: &T,
     atoms: Arc<AtomTable>,
