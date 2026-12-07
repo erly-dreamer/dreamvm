@@ -1587,8 +1587,11 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `name` is `"undefined"` or already bound.
+    /// Returns `Err` if `name` is longer than an atom may be (255 characters),
+    /// is `"undefined"`, or is already bound. An unrepresentable name is refused
+    /// here, before it reaches the host's atom table.
     pub fn register(&mut self, name: &str) -> Result<(), String> {
+        Atom::from_utf8(name.as_bytes()).map_err(|err| format!("invalid process name: {err}"))?;
         match self.park(FiberDesire::Register {
             name: name.to_owned(),
         }) {
@@ -2612,6 +2615,46 @@ mod tests {
                 ("exit", true),
             ]
         );
+    }
+
+    #[test]
+    fn register_refuses_names_that_cannot_be_atoms_without_parking() {
+        let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
+            for bad in ["n".repeat(256), "é".repeat(256)] {
+                let err = fiber
+                    .register(&bad)
+                    .expect_err("an unrepresentable name must be refused locally");
+                assert!(err.starts_with("invalid process name"), "{err}");
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (ctx, _owners) = make_host_ctx();
+        coro.set_host_context(ctx);
+        assert!(matches!(
+            coro.step(FiberResume::Start),
+            FiberStepOutcome::Completed(crate::coroutine::FiberTerminal::Normal)
+        ));
+    }
+
+    #[test]
+    fn register_forwards_a_valid_name_to_the_host() {
+        let mut coro = PinnedCoroutine::from_body(FiberBuild::default(), move |fiber| {
+            fiber.register("worker").expect("host accepts the name");
+            Ok(())
+        })
+        .unwrap();
+        let (ctx, _owners) = make_host_ctx();
+        coro.set_host_context(ctx);
+        assert!(matches!(
+            coro.step(FiberResume::Start),
+            FiberStepOutcome::Yielded(ref d)
+                if matches!(&**d, FiberDesire::Register { name } if name == "worker")
+        ));
+        assert!(matches!(
+            coro.step(FiberResume::Registered(Ok(()))),
+            FiberStepOutcome::Completed(crate::coroutine::FiberTerminal::Normal)
+        ));
     }
 
     #[test]

@@ -1409,3 +1409,52 @@ pub fn shake_bundle_archives(
         bytes_saved: bytes_before.saturating_sub(bytes_after),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_of(entries: &[(&str, usize)]) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut out);
+            let options = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, len) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(&vec![0_u8; *len]).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        out.into_inner()
+    }
+
+    fn refusal(result: Result<Vec<RawZipEntry>, ShakeError>) -> String {
+        match result {
+            Err(ShakeError::ArchiveRead { detail, .. }) => detail,
+            other => panic!(
+                "expected an archive read refusal, got {:?}",
+                other.map(|e| e.len())
+            ),
+        }
+    }
+
+    /// A highly compressible entry is refused on its declared size before any body is read,
+    /// and the aggregate budget stops an archive of individually admissible entries.
+    #[test]
+    fn zip_intake_applies_entry_and_aggregate_budgets_before_retaining_bodies() {
+        let bytes = zip_of(&[("a.beam", 64), ("b.beam", 200), ("c.beam", 64)]);
+
+        let detail = refusal(read_zip_entries("t.zip", &bytes, 100, 10_000));
+        assert!(
+            detail.contains("\"b.beam\"") && detail.contains("limit 100"),
+            "{detail}"
+        );
+
+        let detail = refusal(read_zip_entries("t.zip", &bytes, 1_000, 300));
+        assert!(detail.contains("total uncompressed byte limit"), "{detail}");
+
+        let entries = read_zip_entries("t.zip", &bytes, 1_000, 328).expect("exactly at budget");
+        assert_eq!(entries.len(), 3);
+    }
+}

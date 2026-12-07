@@ -570,6 +570,34 @@ fn scratch() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
 }
 
+/// Two distinct non-UTF-8 file names would collapse to one lossy ZIP entry name,
+/// so the packer refuses them instead of publishing an archive that drops a file.
+#[cfg(unix)]
+#[test]
+fn packer_refuses_file_names_that_have_no_faithful_archive_spelling() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = fixture();
+    let ebin = root.path().join("lib/other-1/ebin");
+    write(
+        &ebin.join(std::ffi::OsStr::from_bytes(b"first_\xff.beam")),
+        b"one",
+    );
+    let error = pack_tree(root.path(), &[], "otp", OtpZipPolicy::Deflated)
+        .expect_err("a non-UTF-8 ebin file name cannot be packed");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+
+    let licenses = scratch();
+    write(
+        &licenses
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"LICENSE_\xfe")),
+        b"license",
+    );
+    let error = build_support::read_licenses(licenses.path())
+        .expect_err("a non-UTF-8 license file name cannot be packed");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+}
+
 #[test]
 fn license_key_follows_names_and_bytes_not_mtimes() {
     let dir = scratch();

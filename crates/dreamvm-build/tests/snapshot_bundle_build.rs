@@ -144,3 +144,39 @@ fn snapshot_defers_on_load_nif_modules_while_pre_interning_their_atoms() {
         .join()
         .unwrap();
 }
+
+fn deflated_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        let options =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (path, bytes) in entries {
+            writer.start_file(*path, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    out.into_inner()
+}
+
+/// A cohort module whose archive member cannot be read is a build failure that names
+/// the module, not an absent optional module that warmup quietly skips.
+#[test]
+fn warmup_fails_on_an_unreadable_cohort_module_instead_of_skipping_it() {
+    use dreamvm_build::snapshot::SnapshotBuildError;
+
+    let mut zip_bytes = deflated_zip(&[("lib/stdlib-1/ebin/lists.beam", b"bytes whose crc lies")]);
+    let central_directory = zip_bytes
+        .windows(4)
+        .position(|window| window == b"PK\x01\x02")
+        .expect("central directory");
+    // Flip a byte of the member's recorded CRC-32 so the read fails its check.
+    zip_bytes[central_directory + 16] ^= 0xff;
+    let bundle = RuntimeBundle::otp(zip_bytes, ApplicationBundle::empty()).unwrap();
+    match capture_bundle_snapshot(&bundle) {
+        Err(SnapshotBuildError::BundleRead { path, .. }) => assert_eq!(path, "lists.beam"),
+        other => panic!("an unreadable cohort module must fail the capture, got {other:?}"),
+    }
+}

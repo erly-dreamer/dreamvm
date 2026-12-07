@@ -287,11 +287,8 @@ fn pack_tree_with_selector_and_extra(
                 if ebin.is_dir() {
                     for file in sorted_dir(&ebin)? {
                         if file.is_file() {
-                            let rel_str = file
-                                .strip_prefix(root)
-                                .expect("file is under root")
-                                .to_string_lossy()
-                                .replace('\\', "/");
+                            let rel_str =
+                                archive_name(file.strip_prefix(root).expect("file is under root"))?;
                             if extra_map.contains_key(rel_str.as_str()) {
                                 continue;
                             }
@@ -357,11 +354,8 @@ fn pack_tree_with_selector_and_extra(
                 .is_some_and(|name| name.to_string_lossy().starts_with("erts-"));
             let program = erts.join("bin").join(BINDIR_PROGRAM);
             if is_erts && program.is_file() {
-                let name = program
-                    .strip_prefix(root)
-                    .expect("program is under root")
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let name =
+                    archive_name(program.strip_prefix(root).expect("program is under root"))?;
                 let options = zip::write::FileOptions::default()
                     .compression_method(zip::CompressionMethod::Deflated)
                     .unix_permissions(0o755);
@@ -799,7 +793,7 @@ fn add_file_selected<W: std::io::Write + std::io::Seek>(
         .strip_prefix(root)
         .expect("file is under root")
         .to_path_buf();
-    let name = relative.to_string_lossy().replace('\\', "/");
+    let name = archive_name(&relative)?;
     let method = if should_store(&relative, &name) {
         zip::CompressionMethod::Stored
     } else {
@@ -809,6 +803,27 @@ fn add_file_selected<W: std::io::Write + std::io::Seek>(
     zip.start_file(name, options)?;
     zip.write_all(&std::fs::read(file)?)?;
     Ok(())
+}
+
+/// The ZIP entry name for `relative`: its components joined by `/`.
+///
+/// A component that is not UTF-8 has no faithful ZIP spelling, and a lossy one
+/// could merge two distinct files into one entry name, so it is refused.
+fn archive_name(relative: &Path) -> std::io::Result<String> {
+    let mut name = String::new();
+    for component in relative.components() {
+        let Some(part) = component.as_os_str().to_str() else {
+            return Err(invalid_data(format!(
+                "{} is not valid UTF-8 and cannot be named in an archive",
+                relative.display()
+            )));
+        };
+        if !name.is_empty() {
+            name.push('/');
+        }
+        name.push_str(part);
+    }
+    Ok(name)
 }
 
 fn sorted_dir(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -942,8 +957,8 @@ pub(crate) fn read_licenses(dir: &Path) -> std::io::Result<Vec<(String, Vec<u8>)
     let mut licenses = Vec::new();
     for file in sorted_dir(dir)? {
         if file.is_file() {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            licenses.push((name.into_owned(), std::fs::read(&file)?));
+            let name = archive_name(Path::new(file.file_name().unwrap_or_default()))?;
+            licenses.push((name, std::fs::read(&file)?));
         }
     }
     Ok(licenses)

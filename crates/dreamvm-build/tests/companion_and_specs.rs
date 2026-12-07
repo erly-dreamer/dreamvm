@@ -195,6 +195,52 @@ fn companion_writes_are_all_or_nothing_and_packaging_refuses_conflicts() {
     }
 }
 
+/// The writer only touches the descriptor it was asked for: several descriptors
+/// without a selected application are ambiguous, and a selected descriptor must
+/// declare that application. Neither case writes a stub or edits a descriptor.
+#[test]
+fn companion_writer_never_edits_descriptors_it_was_not_asked_to() {
+    let tmp = tempdir().expect("tempdir");
+    let ebin = tmp.path().join("ebin");
+    fs::create_dir_all(&ebin).expect("create ebin");
+    let first = b"{application, first, [{vsn, \"1\"}, {modules, []}]}.\n";
+    let second = b"{application, second, [{vsn, \"1\"}, {modules, []}]}.\n";
+    fs::write(ebin.join("first.app"), first).expect("write first.app");
+    fs::write(ebin.join("second.app"), second).expect("write second.app");
+
+    let ambiguous = write_companion_stubs_to_ebin(&ebin, None, &[companion("stub")]);
+    assert!(
+        matches!(ambiguous, Err(CompanionBuildError::AmbiguousAppResource { ref found, .. }) if found.len() == 2),
+        "two descriptors without a selected app must be refused, got {ambiguous:?}"
+    );
+
+    fs::write(ebin.join("wrong.app"), second).expect("write mismatched wrong.app");
+    let mismatch = write_companion_stubs_to_ebin(&ebin, Some("wrong"), &[companion("stub")]);
+    assert!(
+        matches!(mismatch, Err(CompanionBuildError::AppNameMismatch { ref expected, ref actual, .. }) if expected == "wrong" && actual == "second"),
+        "a descriptor declaring another application must be refused, got {mismatch:?}"
+    );
+
+    assert!(
+        !ebin.join("stub.beam").exists(),
+        "a refused request must not publish a stub"
+    );
+
+    let selected = write_companion_stubs_to_ebin(&ebin, Some("first"), &[companion("stub")])
+        .expect("the selected descriptor is updated");
+    assert_eq!(selected, [ebin.join("stub.beam")]);
+    let updated = fs::read_to_string(ebin.join("first.app")).expect("read first.app");
+    assert!(
+        updated.contains("stub"),
+        "selected descriptor lists the stub: {updated}"
+    );
+    assert_eq!(
+        fs::read(ebin.join("second.app")).expect("read second.app"),
+        second,
+        "an unselected descriptor must stay untouched"
+    );
+}
+
 #[test]
 fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
     let otp = OtpInstallation::discover().expect("pinned OTP");

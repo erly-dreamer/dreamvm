@@ -27,14 +27,16 @@
 //!
 //! ## Define a typed service
 //!
-//! Typed requests let Rust callers and BEAM code share the same protocol:
+//! Typed requests let Rust callers and BEAM code share the same protocol. The
+//! reply type states every outcome, including a sum that does not fit in an
+//! `i64`:
 //!
-//! ```no_run
+//! ```
 //! use dreamvm::prelude::*;
 //!
 //! #[derive(Encode, Decode, Request)]
 //! #[term(tuple)]
-//! #[reply(i64)]
+//! #[reply(Result<i64, String>)]
 //! struct Add {
 //!     left: i64,
 //!     right: i64,
@@ -53,8 +55,13 @@
 //!         &mut self,
 //!         request: Add,
 //!         _context: &mut ServiceContext<'_>,
-//!     ) -> TypedCallReply<i64, Self> {
-//!         TypedCallReply::Reply(request.left + request.right)
+//!     ) -> TypedCallReply<Result<i64, String>, Self> {
+//!         TypedCallReply::Reply(
+//!             request
+//!                 .left
+//!                 .checked_add(request.right)
+//!                 .ok_or_else(|| "overflow".to_owned()),
+//!         )
 //!     }
 //! }
 //!
@@ -63,12 +70,14 @@
 //!     let calculator = vm
 //!         .node()
 //!         .spawn_service_blocking(ServiceSpec::typed(|| Calculator))?;
+//!     let timeout = std::time::Duration::from_secs(2);
 //!     assert_eq!(
-//!         calculator.call_blocking(
-//!             Add { left: 20, right: 22 },
-//!             std::time::Duration::from_secs(2),
-//!         )?,
-//!         42,
+//!         calculator.call_blocking(Add { left: 20, right: 22 }, timeout)?,
+//!         Ok(42),
+//!     );
+//!     assert_eq!(
+//!         calculator.call_blocking(Add { left: i64::MAX, right: 1 }, timeout)?,
+//!         Err("overflow".to_owned()),
 //!     );
 //!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
@@ -466,7 +475,10 @@ pub mod bif {
     //!     let Ok((_label, (a, b))) = env.decode::<(String, (i64, i64))>(args[0]) else {
     //!         return BifRet::err(BifErr::BadArg);
     //!     };
-    //!     match env.encode(&(a + b)) {
+    //!     let Some(sum) = a.checked_add(b) else {
+    //!         return BifRet::err(BifErr::BadArith);
+    //!     };
+    //!     match env.encode(&sum) {
     //!         Ok(sum) => BifRet::ok(sum),
     //!         Err(_) => BifRet::err(BifErr::SystemLimit),
     //!     }

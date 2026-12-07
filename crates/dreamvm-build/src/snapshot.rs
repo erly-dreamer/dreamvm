@@ -351,8 +351,10 @@ fn capture_inner(
             }
         }
     } else if code_path_has_otp_kernel_io(&code_path)? {
-        // When OTP kernel/stdlib archives are mounted onto a minimal bundle's code path,
-        // pre-start the minimal kernel I/O stand-ins directly into `.rodata`.
+        // A minimal bundle carries no separate OTP archive, but its installed
+        // applications may supply the kernel/stdlib modules. When they do, pre-start
+        // the minimal kernel I/O stand-ins directly into `.rodata`. A sentinel module
+        // that cannot be read fails the capture instead of reading as absent.
         vm.ensure_kernel_io()?;
     }
 
