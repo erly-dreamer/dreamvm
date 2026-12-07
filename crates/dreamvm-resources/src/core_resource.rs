@@ -532,10 +532,16 @@ impl OwnerLeases {
         }
     }
 
+    /// Forgets an exit of `pid` and revokes the lease of any earlier process
+    /// under it. The new process gets its own lease, which a late
+    /// [`Self::discard`] of the old one leaves alone.
     fn mark_born(&mut self, pid: CorePid) {
         let parts = pid.parts();
         if let Some(swept) = self.exited.get_mut(&(parts.sched_home(), parts.local_id())) {
             swept.forget(parts.generation());
+        }
+        if let Some(lease) = self.live.remove(&pid.raw()) {
+            lease.revoke();
         }
     }
 
@@ -657,12 +663,13 @@ impl CoreResourceOwnerRegistry {
     }
 
     /// Declare that a new process starts under `pid`, forgetting an earlier
-    /// exit of the same pid.
+    /// exit of the same pid and revoking every capability minted for it so far.
     ///
     /// Pids repeat once a process-table slot has used all its generations. The
     /// registry notices that by itself as long as several other processes of
     /// the slot were swept in between; a VM that can release slots without a
-    /// sweep calls this when it reserves the pid, before [`Self::owner_for`].
+    /// sweep calls this when it reserves the pid, before the liveness hook
+    /// reports the process alive and before its first [`Self::owner_for`].
     pub fn mark_owner_born(&self, pid: CorePid) {
         lock_unpoisoned(&self.leases).mark_born(pid);
     }
@@ -833,10 +840,16 @@ impl CoreResourceOwnerRegistry {
     }
 
     fn unregister_hook(&self, owner_raw: RawWord, hook_id: u64) {
-        let removed = lock_unpoisoned(&self.buckets)
-            .by_owner
-            .get_mut(&owner_raw)
-            .and_then(|bucket| bucket.remove(&hook_id));
+        let mut buckets = lock_unpoisoned(&self.buckets);
+        let Some(bucket) = buckets.by_owner.get_mut(&owner_raw) else {
+            return;
+        };
+        let removed = bucket.remove(&hook_id);
+        if bucket.is_empty() {
+            buckets.by_owner.remove(&owner_raw);
+        }
+        // Dropping a hook can drop its resource, which may unregister another.
+        drop(buckets);
         drop(removed);
     }
 }
@@ -3020,6 +3033,85 @@ mod tests {
                 registry.fire_owner_down(slot(1));
                 assert!(!mints_live(&registry, slot(1)));
             }
+        }
+
+        /// The liveness hook decides its answer, runs the rest of the race,
+        /// and only then returns, so the caller acts on a stale "dead".
+        #[test]
+        fn a_stale_dead_probe_leaves_the_reused_pids_new_lease_alone() {
+            type Race = Box<dyn FnOnce() + Send>;
+            for joins_unswept_lease in [false, true] {
+                let (registry, counts) = (registry(), Counts::default());
+                let alive = Arc::new(AtomicBool::new(false));
+                let race: Arc<Mutex<Option<Race>>> = Arc::default();
+                registry.set_pid_liveness_hook(Some(Arc::new({
+                    let (alive, race) = (Arc::clone(&alive), Arc::clone(&race));
+                    move |_| {
+                        let answer = alive.load(Ordering::SeqCst);
+                        let step = race.lock().unwrap().take();
+                        if let Some(step) = step {
+                            step();
+                        }
+                        answer
+                    }
+                })));
+                for generation in 1..=5 {
+                    registry.fire_owner_down(slot(generation));
+                }
+                assert!(!lock_unpoisoned(&registry.leases).has_exited(slot(1)));
+                let unswept = joins_unswept_lease.then(|| {
+                    alive.store(true, Ordering::SeqCst);
+                    let owner = registry.owner_for(slot(1));
+                    assert!(owner.lease.alive.load(Ordering::Acquire));
+                    alive.store(false, Ordering::SeqCst);
+                    owner
+                });
+
+                let (send, newborn) = std::sync::mpsc::channel();
+                *race.lock().unwrap() = Some(Box::new({
+                    let (registry, counts) = (Arc::clone(&registry), counts.clone());
+                    move || {
+                        registry.mark_owner_born(slot(1));
+                        alive.store(true, Ordering::SeqCst);
+                        let owner = registry.owner_for(slot(1));
+                        let first = CoreResource::new_owned(Tracked::new(&counts), &owner)
+                            .expect("the new process is alive");
+                        send.send((owner, first)).unwrap();
+                    }
+                }));
+                let stale = registry.owner_for(slot(1));
+                let (owner, _first) = newborn.try_recv().expect("the race ran");
+
+                for old in unswept.iter().chain([&stale]) {
+                    assert_eq!(
+                        CoreResource::new_owned(Tracked::new(&Counts::default()), old).unwrap_err(),
+                        ResourceOwnerError::OwnerExited
+                    );
+                }
+                let _second = CoreResource::new_owned(Tracked::new(&counts), &owner)
+                    .expect("the stale probe did not revoke the new lease");
+                assert!(Arc::ptr_eq(
+                    &owner.lease,
+                    &registry.owner_for(slot(1)).lease
+                ));
+                assert_eq!(registry.fire_owner_down(slot(1)), 2);
+                assert_eq!(counts.get(), (2, 0));
+                assert_eq!(tracked(&registry), (0, 0));
+            }
+        }
+
+        #[test]
+        fn an_owner_whose_last_resource_closes_keeps_no_bucket() {
+            let (registry, counts) = (registry(), Counts::default());
+            let owner = registry.owner_for(pid(1));
+            let [first, second] =
+                [(); 2].map(|()| CoreResource::new_owned(Tracked::new(&counts), &owner).unwrap());
+            first.close();
+            assert_eq!(tracked(&registry), (1, 1));
+            second.close();
+            assert_eq!(tracked(&registry), (1, 0));
+            let _third = CoreResource::new_owned(Tracked::new(&counts), &owner).unwrap();
+            assert_eq!(tracked(&registry), (1, 1));
         }
 
         #[test]
