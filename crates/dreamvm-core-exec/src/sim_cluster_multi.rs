@@ -188,7 +188,7 @@ struct NodeEndpoint {
     atoms: Arc<AtomTable>,
     code_view: CodeServerView,
     dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
-    watch_pid: Arc<dyn Fn(RawWord) + Send + Sync>,
+    watch_pid: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
 }
 
 struct FabricState {
@@ -211,15 +211,12 @@ struct FabricState {
     monitor_all_nodes: BTreeMap<usize, Vec<(RawWord, CoreMonitorNodesOpts)>>,
     proc_monitors: Vec<RemoteProcMonitor>,
     proc_links: Vec<RemoteProcLink>,
-    /// `(node, pid)` of each process whose exit record the fabric asked for on behalf of
-    /// a monitor or link and that no host was already observing: remote-spawned children
-    /// (the fabric created them) and the targets of ordinary remote monitors and links
-    /// whose watch the fabric installed first. They are retired once no relationship
-    /// refers to the process, so a host's own watch is never dropped.
+    /// `(node, pid)` of each process whose exit watch the fabric installed on behalf of
+    /// a monitor or link: remote-spawned children (the fabric created them) and the
+    /// targets of ordinary remote monitors and links that no host was already
+    /// watching. They are retired once no relationship refers to the process, so a
+    /// host's own watch is never dropped.
     owned_exit_watches: BTreeSet<(usize, u64)>,
-    /// Exit watches requested since the last [`MultiNodeSimCluster::claim_new_exit_watches`]
-    /// ownership check; transient, never snapshotted.
-    watch_requests: Vec<(usize, u64)>,
     fs_faults: BTreeMap<(usize, String), FsFaultKind>,
     delivered_frames: u64,
     dropped_frames: u64,
@@ -251,10 +248,12 @@ pub(crate) struct FabricSnapshot {
 
 impl FabricState {
     /// Asks `node` to keep the exit record of `pid` for the monitor or link being set up.
-    /// Whether the fabric or a host held the watch first is settled after the turn.
+    /// The fabric owns the watch only when this call began it; one a host (or an
+    /// earlier request) already held stays theirs.
     fn watch_exit(&mut self, node: usize, pid: RawWord) {
-        (self.endpoints[node].watch_pid)(pid);
-        self.watch_requests.push((node, pid.0));
+        if (self.endpoints[node].watch_pid)(pid) {
+            self.owned_exit_watches.insert((node, pid.0));
+        }
     }
 
     fn node_idx_by_name(&self, name: &str) -> Option<usize> {
@@ -560,7 +559,6 @@ impl SimNetFabric {
                 proc_monitors: Vec::new(),
                 proc_links: Vec::new(),
                 owned_exit_watches: BTreeSet::new(),
-                watch_requests: Vec::new(),
                 fs_faults: BTreeMap::new(),
                 delivered_frames: 0,
                 dropped_frames: 0,
@@ -786,7 +784,6 @@ impl SimNetFabric {
         st.proc_monitors.clone_from(&snap.proc_monitors);
         st.proc_links.clone_from(&snap.proc_links);
         st.owned_exit_watches.clone_from(&snap.owned_exit_watches);
-        st.watch_requests.clear();
         // A rewind restores the monitors and links but not the host result tables, which
         // an exit watch swept after the checkpoint left without the watch: reinstall each
         // so the restored relationship still learns the real exit reason.
@@ -2660,7 +2657,8 @@ impl MultiNodeSimCluster {
                 if self.nodes[node_idx].shards[sched_idx].run_queue.is_empty() {
                     break;
                 }
-                if self.step_turn_claiming_exit_watches(node_idx, sched_idx, reduction_budget) {
+                if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None)
+                {
                     turns += 1;
                     mix_digest(&mut self.trace_digest, node_idx as u64);
                     mix_digest(&mut self.trace_digest, sched_idx as u64);
@@ -2801,59 +2799,6 @@ impl MultiNodeSimCluster {
             let _ = sim.dir.advance_bif_timers_to(next_ms);
             for shard in &mut sim.shards {
                 shard.advance_timers_to(next_ms);
-            }
-        }
-    }
-
-    /// The exit watches and exit records every node holds, as one number each: it grows
-    /// by one for each watch installed and stays put when a watched process exits and
-    /// its watch becomes a record.
-    fn exit_watch_totals(&self) -> Vec<usize> {
-        self.nodes
-            .iter()
-            .map(|sim| {
-                let (watched, completed) = sim.result_watch_and_completed_counts();
-                watched + completed
-            })
-            .collect()
-    }
-
-    /// Runs one turn of `(node_idx, sched_idx)`, then settles who owns the exit watches
-    /// that turn's monitors, links and remote spawns requested.
-    fn step_turn_claiming_exit_watches(
-        &mut self,
-        node_idx: usize,
-        sched_idx: usize,
-        reduction_budget: u32,
-    ) -> bool {
-        let before = self.exit_watch_totals();
-        let stepped =
-            self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None);
-        self.claim_new_exit_watches(&before);
-        stepped
-    }
-
-    /// Takes ownership of the exit watches requested since `before` that were new to
-    /// their node: a watch a host already held stays the host's, and so does its record.
-    /// A node counts as the fabric's only when its watch total grew by exactly the
-    /// number of distinct unowned pids requested on it; any other change leaves those
-    /// watches to their holder rather than risk dropping a host's record.
-    fn claim_new_exit_watches(&mut self, before: &[usize]) {
-        let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.watch_requests.is_empty() {
-            return;
-        }
-        let requests = core::mem::take(&mut st.watch_requests);
-        let after = self.exit_watch_totals();
-        for node in 0..self.nodes.len() {
-            let fresh: BTreeSet<u64> = requests
-                .iter()
-                .filter(|&&(n, pid)| n == node && !st.owned_exit_watches.contains(&(n, pid)))
-                .map(|&(_, pid)| pid)
-                .collect();
-            if !fresh.is_empty() && after[node] == before[node] + fresh.len() {
-                st.owned_exit_watches
-                    .extend(fresh.into_iter().map(|pid| (node, pid)));
             }
         }
     }
@@ -3153,7 +3098,8 @@ impl MultiNodeSimCluster {
                 if self.nodes[node_idx].shards[sched_idx].run_queue.is_empty() {
                     break;
                 }
-                if self.step_turn_claiming_exit_watches(node_idx, sched_idx, reduction_budget) {
+                if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None)
+                {
                     turns += 1;
                     mix_digest(&mut self.trace_digest, node_idx as u64);
                     mix_digest(&mut self.trace_digest, sched_idx as u64);
@@ -3389,7 +3335,7 @@ impl MultiNodeSimCluster {
 
         let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
         dreamvm_core_heap::clock::set_virtual_clock_ns(self.virtual_ms.saturating_mul(1_000_000));
-        if !self.step_turn_claiming_exit_watches(node_idx, sched_idx, reduction_budget) {
+        if !self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None) {
             return None;
         }
         mix_digest(&mut self.trace_digest, node_idx as u64);
@@ -4394,6 +4340,41 @@ mod tests {
 
     #[test]
     fn the_fabric_owns_only_the_exit_watches_it_installed_first() {
+        let sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
+        let reserve = |sim: &MultiNodeSimCluster| {
+            let (_, pid, _) = sim.nodes[1]
+                .dir
+                .try_reserve_pid(None, &NewProcess::default())
+                .expect("a pid");
+            pid
+        };
+        let owned =
+            |sim: &MultiNodeSimCluster| sim.fabric.inner.lock().unwrap().owned_exit_watches.clone();
+        let host_pid = reserve(&sim);
+        assert!(sim.nodes[1].watch_fn()(host_pid), "a first watch begins");
+        assert!(
+            !sim.nodes[1].watch_fn()(host_pid),
+            "a second watch of the same pid does not"
+        );
+
+        // A host watched it before the fabric asked, so the watch stays the host's.
+        sim.fabric.inner.lock().unwrap().watch_exit(1, host_pid);
+        assert!(owned(&sim).is_empty());
+
+        // Nobody watched this one: the fabric's request installs the watch and owns it.
+        let fabric_pid = reserve(&sim);
+        sim.fabric.inner.lock().unwrap().watch_exit(1, fabric_pid);
+        assert_eq!(owned(&sim), BTreeSet::from([(1, fabric_pid.0)]));
+        // Asking again does not change who holds it.
+        sim.fabric.inner.lock().unwrap().watch_exit(1, fabric_pid);
+        assert_eq!(owned(&sim), BTreeSet::from([(1, fabric_pid.0)]));
+    }
+
+    /// A host-watched pid and a fresh one requested on the same node in the same
+    /// turn: the fabric owns exactly the fresh one, and releasing it leaves the
+    /// host's watch in place.
+    #[test]
+    fn a_host_watched_and_a_fresh_pid_requested_together_are_owned_apart() {
         let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
         let reserve = |sim: &MultiNodeSimCluster| {
             let (_, pid, _) = sim.nodes[1]
@@ -4402,13 +4383,34 @@ mod tests {
                 .expect("a pid");
             pid
         };
-        let host_pid = reserve(&sim);
-        sim.nodes[1].watch_fn()(host_pid);
+        let (host_pid, fresh_pid) = (reserve(&sim), reserve(&sim));
+        assert!(sim.nodes[1].watch_fn()(host_pid));
+        {
+            let mut st = sim.fabric.inner.lock().unwrap();
+            st.watch_exit(1, host_pid);
+            st.watch_exit(1, fresh_pid);
+            for pid in [host_pid, fresh_pid] {
+                st.proc_monitors.push(RemoteProcMonitor {
+                    watcher_node: 0,
+                    watcher_pid: RawWord::NIL,
+                    mon_ref_id: pid.0,
+                    target_node: 1,
+                    target_etf: Vec::new(),
+                    target_pid: Some(pid),
+                    tag_etf: None,
+                });
+            }
+            assert_eq!(
+                st.owned_exit_watches,
+                BTreeSet::from([(1, fresh_pid.0)]),
+                "only the watch the fabric began is the fabric's"
+            );
+        }
+        assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (2, 0));
 
-        // A host watched it before the fabric asked, so the watch stays the host's.
-        let before = sim.exit_watch_totals();
-        sim.fabric.inner.lock().unwrap().watch_exit(1, host_pid);
-        sim.claim_new_exit_watches(&before);
+        // Both monitors end: the sweep retires the fabric's watch, not the host's.
+        sim.fabric.inner.lock().unwrap().proc_monitors.clear();
+        sim.release_unreferenced_exit_watches();
         assert!(
             sim.fabric
                 .inner
@@ -4417,44 +4419,16 @@ mod tests {
                 .owned_exit_watches
                 .is_empty()
         );
-
-        // Nobody watched this one: the fabric's request installs the watch and owns it.
-        let fabric_pid = reserve(&sim);
-        let before = sim.exit_watch_totals();
-        sim.fabric.inner.lock().unwrap().watch_exit(1, fabric_pid);
-        sim.claim_new_exit_watches(&before);
-        assert_eq!(
-            sim.fabric.inner.lock().unwrap().owned_exit_watches,
-            BTreeSet::from([(1, fabric_pid.0)])
-        );
-
-        // One new watch for two requests is ambiguous, settled in the host's favour.
-        let (other_host, other_new) = (reserve(&sim), reserve(&sim));
-        sim.nodes[1].watch_fn()(other_host);
-        let before = sim.exit_watch_totals();
-        {
-            let mut st = sim.fabric.inner.lock().unwrap();
-            st.watch_exit(1, other_host);
-            st.watch_exit(1, other_new);
-        }
-        sim.claim_new_exit_watches(&before);
-        assert_eq!(
-            sim.fabric.inner.lock().unwrap().owned_exit_watches.len(),
-            1,
-            "a node whose watches grew by less than the requests claims nothing"
-        );
+        assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (1, 0));
+        // Watching again tells which survived: the host's still holds, the fabric's is gone.
+        assert!(!sim.nodes[1].watch_fn()(host_pid));
+        assert!(sim.nodes[1].watch_fn()(fresh_pid));
     }
 
     #[test]
     fn a_swept_exit_watch_is_back_after_a_rewind() {
         let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
-        let pid = monitor_a_pid_on_node_1(&sim);
-        sim.fabric
-            .inner
-            .lock()
-            .unwrap()
-            .owned_exit_watches
-            .insert((1, pid.0));
+        monitor_a_pid_on_node_1(&sim);
         assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (1, 0));
         let checkpoint = sim.fabric.capture_snapshot();
 
@@ -4472,13 +4446,7 @@ mod tests {
     fn a_rewind_retires_the_exit_watches_taken_after_the_checkpoint() {
         let mut sim = MultiNodeSimCluster::new(&["a", "b"], 1, 1);
         let checkpoint = sim.fabric.capture_snapshot();
-        let pid = monitor_a_pid_on_node_1(&sim);
-        sim.fabric
-            .inner
-            .lock()
-            .unwrap()
-            .owned_exit_watches
-            .insert((1, pid.0));
+        monitor_a_pid_on_node_1(&sim);
         assert_eq!(sim.nodes[1].result_watch_and_completed_counts(), (1, 0));
 
         sim.restore_fabric_snapshot(&checkpoint);

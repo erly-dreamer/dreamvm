@@ -9159,8 +9159,10 @@ pub struct CompletedRecords {
 
 impl CompletedRecords {
     /// Records `pid`'s exit when it happens.
-    pub fn watch(&mut self, pid: RawWord) {
-        self.watched.insert(pid.0);
+    /// Returns whether this call started the watch: `false` when `pid` was already
+    /// watched or has already completed, so the earlier interest keeps its record.
+    pub fn watch(&mut self, pid: RawWord) -> bool {
+        !self.done.contains_key(&pid.0) && self.watched.insert(pid.0)
     }
 
     /// Whether the host observes `pid`'s exit.
@@ -10767,6 +10769,11 @@ impl SchedulerShard {
         let mut term_reason: Option<DetachedTerm> = None;
         let mut unfolded: Vec<SignalEnvelope, OriginAlloc<Processes>> =
             Vec::new_in(OriginAlloc::new());
+        let was_runnable = self
+            .slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|actor| actor.hot.status == ActorStatus::Runnable);
         let mut any_woke = false;
         // Trace events of collections other processes requested, each collection's reply
         // after its own events (OTP's system task replies once the collection ran), and
@@ -11016,7 +11023,16 @@ impl SchedulerShard {
             if let Some(Some(actor)) = self.slots.get(idx) {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
             }
-            if any_woke {
+            // A signal later in the batch can suspend the process the earlier one woke.
+            // Suspending keeps the status it had (`Runnable`), so its resume wakes it.
+            // Conversely, a process that started this drain already `Runnable` is already
+            // on `run_queue`, so a suspend+resume inside the batch must not queue it twice.
+            let still_runnable = self
+                .slots
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|actor| actor.hot.status == ActorStatus::Runnable);
+            if any_woke && still_runnable && !was_runnable {
                 self.finish_wake_slot(slot_idx, 0, None);
             }
         }
@@ -15694,11 +15710,11 @@ impl SimCluster {
             .watch(pid);
     }
 
-    pub(crate) fn watch_fn(&self) -> Arc<dyn Fn(RawWord) + Send + Sync> {
+    /// A function that watches a pid's exit, answering whether the call began
+    /// the watch (see [`CompletedRecords::watch`]).
+    pub(crate) fn watch_fn(&self) -> Arc<dyn Fn(RawWord) -> bool + Send + Sync> {
         let res = Arc::clone(&self.results);
-        Arc::new(move |pid: RawWord| {
-            res.lock().unwrap_or_else(|e| e.into_inner()).watch(pid);
-        })
+        Arc::new(move |pid: RawWord| res.lock().unwrap_or_else(|e| e.into_inner()).watch(pid))
     }
 
     /// Drops every recorded exit record, after releasing the lock.
@@ -20597,6 +20613,104 @@ mod core_vm_hardening_tests {
         shard.advance_timers_to(100);
         assert_eq!(status(shard), ActorStatus::Runnable);
         assert_eq!(shard.run_queue.len(), 1);
+    }
+
+    /// A message wakes a waiting process and a suspend signal behind it in the same
+    /// drain suspends it again: nothing queues the now-suspended process, and the
+    /// resume that ends the suspension queues it once.
+    #[test]
+    fn a_suspend_behind_a_waking_message_defers_the_wake_to_the_resume() {
+        let mut sim = SimCluster::new(1, 0);
+        let pid = sim.spawn_async_future(|handle| async move {
+            handle.recv().await;
+            RawWord::atom(ATOM_OK)
+        });
+        let suspender = sim.spawn_async_future(|handle| async move {
+            handle.recv().await;
+            RawWord::atom(ATOM_OK)
+        });
+        sim.run_until_quiescent(64, 100);
+        let (_, _, slot) = pid.as_pid().unwrap();
+        let dir = Arc::clone(&sim.dir);
+        let shard = &mut sim.shards[0];
+        let status =
+            |shard: &SchedulerShard| shard.slots[slot as usize].as_ref().unwrap().hot.status;
+        assert_eq!(status(shard), ActorStatus::WaitingRecv);
+        assert!(shard.run_queue.is_empty());
+
+        assert!(dir.send_signal(
+            pid,
+            SignalEnvelope::Message {
+                from: suspender,
+                payload: DetachedTerm::immediate(RawWord::small(1)),
+            },
+        ));
+        assert!(dir.send_signal(
+            pid,
+            SignalEnvelope::Suspend(SuspendSignal::Monitor { suspender }),
+        ));
+        shard.drain_signals_for_slot(slot);
+        assert_eq!(status(shard), ActorStatus::Suspended);
+        assert!(
+            shard.run_queue.is_empty(),
+            "a suspended process must not be queued by the wake"
+        );
+
+        assert!(dir.send_signal(
+            pid,
+            SignalEnvelope::Suspend(SuspendSignal::Demonitor { suspender }),
+        ));
+        shard.drain_signals_for_slot(slot);
+        assert_eq!(status(shard), ActorStatus::Runnable);
+        assert_eq!(shard.run_queue.len(), 1, "the resume queues it once");
+
+        // Suspending and resuming an already-queued runnable process in one
+        // drain must keep its single run-queue entry instead of duplicating it.
+        assert!(dir.send_signal(
+            pid,
+            SignalEnvelope::Suspend(SuspendSignal::Monitor { suspender }),
+        ));
+        assert!(dir.send_signal(
+            pid,
+            SignalEnvelope::Suspend(SuspendSignal::Demonitor { suspender }),
+        ));
+        shard.drain_signals_for_slot(slot);
+        assert_eq!(status(shard), ActorStatus::Runnable);
+        assert_eq!(
+            shard.run_queue.len(),
+            1,
+            "an already-queued process must not be queued twice on suspend+resume"
+        );
+    }
+
+    #[test]
+    fn watching_an_already_completed_pid_does_not_leak_a_watch() {
+        let pid = RawWord::local_pid(0, 42, 0);
+        let mut records = CompletedRecords::default();
+        assert!(records.watch(pid));
+        assert!(records.is_watched(pid));
+        let leftover = records.record(
+            pid,
+            CompletedActorRecord {
+                normal_return: Some(DetachedTerm::immediate(RawWord::atom(ATOM_OK))),
+                uncaught_exception: None,
+                exit_reason: DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
+                total_reds: 1,
+            },
+            true,
+        );
+        assert!(leftover.is_none());
+        assert!(!records.is_watched(pid));
+        assert!(
+            !records.watch(pid),
+            "already-completed pid must not claim a new watch"
+        );
+        assert!(
+            !records.is_watched(pid),
+            "already-completed pid must not be reinserted into watched"
+        );
+        assert!(records.take(pid).is_some());
+        assert!(!records.is_watched(pid));
     }
 
     /// `SimCluster::restore_snapshot_actors` rejects out-of-range `sched_id`,
