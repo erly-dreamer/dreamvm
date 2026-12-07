@@ -87,7 +87,7 @@ For a quick tour of every capability with runnable excerpts, start at the
   crates statically into DREAM and compare against stock OTP.
 - [Phoenix and LiveView](phoenix-liveview.md): write typed Rust LiveViews
   (`dreamvm-liveview`) with `DreamVM.LiveView.Adapter`, `heex!`, `heex_svg!`,
-  and `HostProtocol`.
+  and calls to services and PubSub.
 - [Embedding DREAM](embedding.md): embed `Vm` inside a Rust binary that owns
   `main()` and Tokio, using `VmConfig::from_project()` or `RuntimeBundle`.
 - [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md): evaluate

@@ -186,13 +186,12 @@ high-throughput views in Rust with `dreamvm-liveview` mounted through
 navigation, and wire diffing, while Rust `LiveView` callbacks decode declared
 fields from socket assigns and render escaped HTML and SVG through compile-time
 checked `heex!` and `heex_svg!` macros that catch missing fields or unsafe
-attribute interpolation during `cargo build`.
+attribute interpolation during `cargo build`. Async callbacks can await
+services, `Phoenix.PubSub`, and other BEAM functions on the LiveView's own
+process.
 
 ```rust,ignore
-use dreamvm_liveview::{
-    Assigns, LiveEvent, LiveView, NoHost, Payload, Template, ViewAction, ViewCtx, ViewError, heex,
-    register_live_view,
-};
+use dreamvm_liveview::prelude::*;
 
 #[derive(Assigns)]
 struct StatusAssigns { service: String, healthy: bool }
@@ -205,18 +204,17 @@ impl LiveView for ServiceBadge {
     type Assigns = StatusAssigns;
     type Event = StatusEvent;
     type Info = StatusEvent;
-    type Host = NoHost;
     fn template() -> &'static Template<StatusAssigns> {
         heex!(StatusAssigns, "<button phx-click=\"toggle_health\">{@service}: {@healthy}</button>")
     }
-    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, _: &ViewCtx<'_>) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(StatusAssigns { service: "edge-api".into(), healthy: true }))
+    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, ctx: &MountCtx<'_>) -> Result<ViewStep<StatusAssigns>, ViewError> {
+        Ok(ctx.ready(StatusAssigns { service: "edge-api".into(), healthy: true }))
     }
-    fn handle_event(event: Self::Event, mut a: StatusAssigns, _: &ViewCtx<'_>) -> Result<ViewAction<Self>, ViewError> {
+    async fn handle_event(event: StatusEvent, mut a: StatusAssigns, _: &mut ViewCtx<'_>) -> Result<ViewReady<StatusAssigns>, LiveViewError> {
         match event {
             StatusEvent::ToggleHealth => {
                 a.healthy = !a.healthy;
-                Ok(ViewAction::ready(a))
+                Ok(ViewReady::new(a))
             }
         }
     }

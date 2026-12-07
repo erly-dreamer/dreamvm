@@ -34,19 +34,25 @@ service running in the same VM.
   `phx-submit="refresh"` sends an event named after an enum variant, and its
   form fields become the variant's fields. Browser form values are always
   strings. Server messages that other BEAM processes send to the page, such as
-  `{:sample, %{service: "search", latency_ms: 420}}`, and host continuations
-  derive `#[derive(Field)]`.
+  `{:sample, %{service: "search", latency_ms: 420}}`, derive `#[derive(Field)]`.
 - **Keyed rows and SVG charts (`KeyedRows`, `heex_svg!`, `ViewBox`,
   `SvgNumber`):** `KeyedRows` is a list where each row has a stable key, so
   Phoenix updates, adds, or removes single rows. `heex_svg!` checks a
   template fragment as SVG; here each recent request is one `<rect>` bar, and
   `SvgNumber` refuses values such as `NaN` that would break the chart.
-- **Calling a Rust service from a LiveView (`HostProtocol`,
-  `HostEnvelope`):** A callback can return `ViewAction::host(request, next)`
-  instead of new state. The adapter then makes one ordinary `GenServer.call`
-  to a registered process, here the Rust `TelemetryCollector`, and passes the
-  typed reply to `resume_host`. A timeout or a stopped service arrives as a
-  typed `HostError`, so the page can say what went wrong.
+- **Calling other processes from a callback (`ViewCtx`, `async_step`):**
+  `handle_event` and `handle_info` are `async fn`s, and
+  `ctx.call(name, request, timeout).await` works like Elixir's
+  `GenServer.call`: it asks a registered process, here the Rust
+  `TelemetryCollector`, and returns its typed reply. A timeout or a stopped
+  service is an ordinary `Err`, so the page can say what went wrong. `mount`
+  borrows the request data, so it is not async itself; it returns
+  `ctx.async_step(...)` to do the same work.
+- **Subscribing to broadcasts (`Phoenix.PubSub`, `#[beam_module]`):** PubSub
+  delivers a message to every process subscribed to a topic.
+  `#[beam_module]` turns Phoenix's `subscribe` into a typed Rust function, and
+  `#[import(process)]` runs it on the LiveView's own process, so the page
+  receives each broadcast in `handle_info`.
 
 ## Step-by-Step Walkthrough
 
@@ -56,8 +62,9 @@ real LiveView process and sends it the same messages a browser would, without
 opening a port. Phoenix allows it only inside ExUnit, so the walkthrough is a
 single test that prints one line per step:
 
-1. **Step 1 - Mount and escaping:** `mount` asks the collector for the
-   current measurement round, and `resume_host` builds one row per service.
+1. **Step 1 - Mount and escaping:** `mount` subscribes the page to the
+   `samples` topic once its WebSocket is connected, asks the collector for the
+   current measurement round, and builds one row per service.
    The service named `<edge & auth>` reaches the browser as escaped text, and
    each row draws its last eight requests as eight SVG bars.
 2. **Step 2 - Filter with `phx-change`:** Choosing "degraded" sends a
@@ -67,10 +74,9 @@ single test that prints one line per step:
    `Refresh`. Rust asks the collector for the next round, the slow requests in
    that round turn `checkout-api` degraded, and the submit gets the reply
    `%{"round" => 2}`.
-4. **Step 4 - A server message and `push_event`:** The walkthrough sends the
-   LiveView process a `{:sample, ...}` message, as a timer or a PubSub
-   broadcast would in a real application. `handle_info` adds the sample to the
-   `search` row, which turns degraded, and pushes a `pulse-updated` event to
+4. **Step 4 - A broadcast and `push_event`:** The walkthrough broadcasts a
+   `{:sample, ...}` message on the `samples` topic, as a metrics process would
+   in a real application. `handle_info` adds the sample to the `search` row, which turns degraded, and pushes a `pulse-updated` event to
    the browser.
 
 ## File Map
@@ -81,14 +87,14 @@ Read the files in this order:
 | :--- | :--- | :--- |
 | `native/pulse_views/src/dashboard_view.rs` | **DREAM LiveView** | `PulseDashboard`: page state, events, the `heex!` template, and the callbacks for Steps 1-4 |
 | `native/pulse_views/src/components.rs` | **DREAM LiveView** | `ServiceRow` (a keyed table row) and `LatencyBar` (a `heex_svg!` bar), plus the p99 and status rules |
-| `native/pulse_views/src/telemetry_service.rs` | **DREAM (Rust)** | `TelemetryCollector`, a typed service that answers the dashboard's `HostEnvelope` calls |
+| `native/pulse_views/src/telemetry_service.rs` | **DREAM (Rust)** | `TelemetryCollector`, a typed service that answers the dashboard's `CollectorRequest` calls |
 | `native/pulse_views/src/lib.rs` | **DREAM LiveView** | Registers the dashboard under the name `pulse_dashboard` |
 | `lib/pulse_web/dashboard_live.ex` | **Host Support (Phoenix)** | Defines `PulseWeb.DashboardLive` with `use DreamVM.LiveView, view: "pulse_dashboard"` |
 | `lib/pulse_web/router.ex` | **Host Support (Phoenix)** | Mounts `PulseWeb.DashboardLive` at `/` inside a standard `live_session :default` |
 | `lib/pulse_web/application.ex` | **Host Support (Phoenix)** | Supervision tree: PubSub, the Rust collector, then the endpoint |
 | `lib/pulse_web/endpoint.ex`, `lib/pulse_web/layouts.ex` | **Host Support (Phoenix)** | Standard endpoint, the HTML page around the dashboard, and plain error pages |
 | `test/walkthrough_test.exs` | **Entrypoint** | The `dreamvm run` walkthrough for Steps 1-4 |
-| `test/pulse_live_test.exs` | **Tests** | Plain HTTP rendering, filtering both ways, a stopped collector, and ignored samples |
+| `test/pulse_live_test.exs` | **Tests** | Plain HTTP rendering, subscriptions, filtering both ways, a stopped collector, and ignored samples |
 | `native/pulse_views/tests/views.rs` | **Tests** | Rust tests that render rows and the page to HTML without a VM |
 | `dreamvm.toml` | **Config** | A Mix project with one Rust crate; `entry` selects the walkthrough |
 | `mix.exs`, `mix.lock`, `config/config.exs` | **Build Config** | Phoenix packages, their pinned versions, and endpoint settings |

@@ -1,4 +1,4 @@
-//! Structural Phoenix consumer with a genuine same-pid typed host exchange.
+//! Structural Phoenix consumer whose submit event calls a typed Rust service.
 use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
 use std::sync::Arc;
@@ -121,7 +121,7 @@ enum Event {
 enum Info {
     Tick,
 }
-#[derive(Field, Encode, Decode, Request)]
+#[derive(Encode, Decode, Request)]
 #[reply(HostReply)]
 enum RequestMessage {
     Echo { label: String, owner: String },
@@ -130,36 +130,23 @@ enum RequestMessage {
 struct HostReply {
     label: String,
 }
-#[derive(Field)]
-enum Continue {
-    Echoed,
-}
-struct Host;
-impl HostProtocol for Host {
-    type Request = RequestMessage;
-    type Reply = HostReply;
-    type Continuation = Continue;
-    const SERVICES: &'static [HostService] = &[HostService::new(
-        "tokenboard_structural_host",
-        Duration::from_millis(500),
-    )];
-}
+const HOST: &str = "tokenboard_structural_host";
 struct Service {
     prefix: Arc<str>,
 }
 impl TypedGenServer for Service {
-    type Calls = HostEnvelope<RequestMessage>;
+    type Calls = RequestMessage;
     type Cast = NoMessage;
     type Info = NoMessage;
 }
-impl HandleCall<HostEnvelope<RequestMessage>> for Service {
+impl HandleCall<RequestMessage> for Service {
     fn handle_call(
         &mut self,
-        request: HostEnvelope<RequestMessage>,
-        _: &mut ServiceContext<'_>,
+        RequestMessage::Echo { label, owner }: RequestMessage,
+        ctx: &mut ServiceContext<'_>,
     ) -> TypedCallReply<HostReply, Self> {
-        let RequestMessage::Echo { label, owner } = request.request;
-        let label = if owner == request.subscriber.to_string() && label.len() <= 256 {
+        let caller = ctx.client_pid().map(Pid::to_string);
+        let label = if caller == Some(owner) && label.len() <= 256 {
             format!("{}{}", self.prefix, label)
         } else {
             "invalid caller or label".into()
@@ -176,7 +163,7 @@ impl HandleCall<HostEnvelope<RequestMessage>> for Service {
 }
 pub(super) fn start(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
     node.spawn_named_service_once_blocking(
-        atom("tokenboard_structural_host"),
+        atom(HOST),
         Service {
             prefix: Arc::from("host: "),
         },
@@ -200,7 +187,6 @@ impl LiveView for Structural {
     type Assigns = State;
     type Event = Event;
     type Info = Info;
-    type Host = Host;
     fn template() -> &'static Template<State> {
         heex!(
             State,
@@ -211,15 +197,15 @@ impl LiveView for Structural {
         _: Payload<'_>,
         _: Payload<'_>,
         connect: Payload<'_>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let _replay = connect.get::<Option<String>>("replay")?;
         if ctx.connected()
             && let Some(observer) = super::CONNECTED.get()
         {
-            let _ = observer.try_send(ctx.pid().clone());
+            let _ = observer.try_send(ctx.pid());
         }
-        Ok(ViewAction::ready(State {
+        Ok(ViewStep::ready(State {
             owner: ctx.pid().to_string(),
             disabled: false,
             label: "<Rust & Phoenix>".into(),
@@ -252,13 +238,13 @@ impl LiveView for Structural {
             },
         }))
     }
-    fn handle_event(
+    async fn handle_event(
         event: Event,
         mut state: State,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         if state.owner != ctx.pid().to_string() {
-            return Err(ViewError::InvalidField);
+            return Err(ViewError::InvalidField.into());
         }
         match event {
             Event::Nested { draft } => {
@@ -268,7 +254,7 @@ impl LiveView for Structural {
                     .parse()
                     .map_err(|_| ViewError::InvalidField)?;
                 if draft.label.len() > 256 || !(1..=10).contains(&count) {
-                    return Err(ViewError::InvalidField);
+                    return Err(ViewError::InvalidField.into());
                 }
                 state.nested_label = draft.label;
                 state.nested_count = count;
@@ -305,55 +291,52 @@ impl LiveView for Structural {
             }
             Event::Edit { value } => {
                 if value.len() > 256 {
-                    return Err(ViewError::InvalidField);
+                    return Err(ViewError::InvalidField.into());
                 }
                 state.draft = value;
             }
             Event::Host { value } => {
                 if value.len() > 256 {
-                    return Err(ViewError::InvalidField);
+                    return Err(ViewError::InvalidField.into());
                 }
-                return Ok(ViewAction::host(
-                    RequestMessage::Echo {
-                        label: value,
-                        owner: state.owner,
-                    },
-                    Continue::Echoed,
-                ));
+                let request = RequestMessage::Echo {
+                    label: value,
+                    owner: state.owner.clone(),
+                };
+                let reply = ctx
+                    .call(atom(HOST), request, Duration::from_millis(500))
+                    .await?;
+                state.label = reply.label;
+                state.svg_rows = svg_rows(&state.rows, &state.label)?;
+                return Ok(ViewReady::new(state).reply([("accepted", true)])?);
             }
             Event::Patch => {
-                return Ok(ViewAction::Ready(ViewReady::new(state).push_patch(
-                    InternalRoute::parse("/structure?tab=details")?,
-                    false,
-                )?));
+                return Ok(ViewReady::new(state)
+                    .push_patch(InternalRoute::parse("/structure?tab=details")?, false)?);
             }
             Event::OpaquePatch { destination } => {
-                return Ok(ViewAction::Ready(
-                    ViewReady::new(state).push_patch(InternalRoute::parse(destination)?, false)?,
-                ));
+                return Ok(
+                    ViewReady::new(state).push_patch(InternalRoute::parse(destination)?, false)?
+                );
             }
             Event::OpaqueNavigate { destination } => {
-                return Ok(ViewAction::Ready(
-                    ViewReady::new(state)
-                        .push_navigate(InternalRoute::parse(destination)?, false)?,
-                ));
+                return Ok(ViewReady::new(state)
+                    .push_navigate(InternalRoute::parse(destination)?, false)?);
             }
             Event::Navigate => {
-                return Ok(ViewAction::Ready(
-                    ViewReady::new(state)
-                        .push_navigate(InternalRoute::parse("/structure-next")?, false)?,
-                ));
+                return Ok(ViewReady::new(state)
+                    .push_navigate(InternalRoute::parse("/structure-next")?, false)?);
             }
         }
         state.svg_rows = svg_rows(&state.rows, &state.label)?;
-        Ok(ViewAction::ready(state))
+        Ok(ViewReady::new(state))
     }
     fn handle_params(
         params: Payload<'_>,
         uri: InternalRoute,
         mut state: State,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         let identity = params.get::<Option<String>>("opaque\\key")?;
         state.opaque_destination = if identity.is_some() {
             uri.clone()
@@ -369,32 +352,18 @@ impl LiveView for Structural {
         state.route = params
             .get::<Option<String>>("tab")?
             .unwrap_or_else(|| "default".into());
-        Ok(ViewAction::ready(state))
+        Ok(ViewStep::ready(state))
     }
-    fn handle_info(
+    async fn handle_info(
         Info::Tick: Info,
         mut state: State,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         if state.owner != ctx.pid().to_string() {
-            return Err(ViewError::InvalidField);
+            return Err(ViewError::InvalidField.into());
         }
         state.notice += 1;
-        Ok(ViewAction::ready(state))
-    }
-    fn resume_host(
-        Continue::Echoed: Continue,
-        reply: Result<HostReply, HostError>,
-        original: Option<State>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewReady<State>, ViewError> {
-        let mut state = original.ok_or(ViewError::InvalidField)?;
-        if state.owner != ctx.pid().to_string() {
-            return Err(ViewError::InvalidField);
-        }
-        state.label = reply.map_err(|_| ViewError::HostUnavailable)?.label;
-        state.svg_rows = svg_rows(&state.rows, &state.label)?;
-        ViewReady::new(state).reply([("accepted", true)])
+        Ok(ViewReady::new(state))
     }
 }
 register_live_view!(Structural);

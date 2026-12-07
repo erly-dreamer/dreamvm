@@ -4,15 +4,13 @@
 //! The Elixir supervision tree starts it, and the dashboard calls it the same
 //! way Elixir code calls a `GenServer`.
 
-use std::time::Duration;
-
 use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
 
 use crate::components::{RECENT_REQUESTS, ServiceRow};
 
 /// The questions a dashboard can ask the collector.
-#[derive(Field, Encode, Decode, Request, Clone, Copy)]
+#[derive(Encode, Decode, Request, Clone, Copy)]
 #[reply(FleetReport)]
 pub enum CollectorRequest {
     /// The latest measurements, without changing anything.
@@ -26,19 +24,6 @@ pub enum CollectorRequest {
 pub struct FleetReport {
     pub round: i64,
     pub services: KeyedRows<ServiceRow>,
-}
-
-/// Connects a LiveView to the collector by its registered name.
-pub struct Telemetry;
-
-impl HostProtocol for Telemetry {
-    type Request = CollectorRequest;
-    type Reply = FleetReport;
-    type Continuation = crate::dashboard_view::AfterReport;
-    const SERVICES: &'static [HostService] = &[HostService::new(
-        "telemetry_collector",
-        Duration::from_millis(500),
-    )];
 }
 
 /// Recorded request latencies (ms) for three services. Each round shows the
@@ -83,20 +68,18 @@ impl TelemetryCollector {
 }
 
 impl TypedGenServer for TelemetryCollector {
-    // A LiveView call arrives wrapped in `HostEnvelope`, which also carries
-    // the calling LiveView's process id.
-    type Calls = HostEnvelope<CollectorRequest>;
+    type Calls = CollectorRequest;
     type Cast = NoMessage;
     type Info = NoMessage;
 }
 
-impl HandleCall<HostEnvelope<CollectorRequest>> for TelemetryCollector {
+impl HandleCall<CollectorRequest> for TelemetryCollector {
     fn handle_call(
         &mut self,
-        call: HostEnvelope<CollectorRequest>,
+        request: CollectorRequest,
         _context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<FleetReport, Self> {
-        if let CollectorRequest::NextRound = call.request {
+        if let CollectorRequest::NextRound = request {
             self.round += 1;
         }
         TypedCallReply::Reply(self.report())

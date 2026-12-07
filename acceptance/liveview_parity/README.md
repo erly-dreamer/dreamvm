@@ -10,12 +10,14 @@ long-poll, and headless Chromium (Playwright) transports.
   control protocol (`pid`, `tick`, `snapshot`, `retired`, `quit`).
 - `src/structural.rs`: `/structure` route exercising nested and optional
   components, keyed HTML and `heex_svg!` rows, forms, opaque internal routes,
-  patch/navigate routing, and a native `HostProtocol` service.
+  patch/navigate routing, and a call to a native Rust service.
 - `tests/liveview_wire.rs`: browser-free differential HTTPS, WebSocket,
   long-poll, and stalled TLS shutdown comparisons between DREAM and stock
   Phoenix.
-- `tests/host_contract/mod.rs`: real Phoenix host-call timeout, cancellation,
-  reconnect, and single-scheduler fairness checks (linked into `liveview_wire`).
+- `tests/host_contract/mod.rs`: callbacks that await a Rust service on the real
+  Phoenix channel: PubSub identity, timeouts, caught and uncaught exceptions,
+  cancellation, reconnect, and single-scheduler fairness (linked into
+  `liveview_wire`).
 - `tests/liveview_browser.rs` and `tests/structural_browser.cjs`: real
   LiveSocket browser qualification across WebSocket and long-poll transports via
   Playwright and Chromium.

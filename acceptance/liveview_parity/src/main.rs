@@ -37,7 +37,6 @@ impl LiveView for Counter {
     type Assigns = CounterAssigns;
     type Event = CounterEvent;
     type Info = CounterInfo;
-    type Host = NoHost;
 
     fn template() -> &'static Template<CounterAssigns> {
         heex!(
@@ -49,26 +48,26 @@ impl LiveView for Counter {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
         if ctx.connected()
             && let Some(observer) = CONNECTED.get()
         {
-            let _ = observer.try_send(ctx.pid().clone());
+            let _ = observer.try_send(ctx.pid());
         }
-        Ok(ViewAction::ready(CounterAssigns {
+        Ok(ViewStep::ready(CounterAssigns {
             count: 0,
             label: "<Rust & Phoenix>".into(),
             owner: ctx.pid().to_string(),
         }))
     }
-    fn handle_event(
+    async fn handle_event(
         event: CounterEvent,
         mut assigns: CounterAssigns,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         if assigns.owner != ctx.pid().to_string() {
-            return Err(ViewError::InvalidField);
+            return Err(ViewError::InvalidField.into());
         }
         let push = matches!(event, CounterEvent::Push);
         match event {
@@ -81,21 +80,19 @@ impl LiveView for Counter {
         if push {
             ready = ready.push_event("counter-push", [("count", count)])?;
         }
-        Ok(ViewAction::Ready(ready))
+        Ok(ready)
     }
-    fn handle_info(
+    async fn handle_info(
         CounterInfo::Tick: CounterInfo,
         mut assigns: CounterAssigns,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         if assigns.owner != ctx.pid().to_string() {
-            return Err(ViewError::InvalidField);
+            return Err(ViewError::InvalidField.into());
         }
         assigns.count += 1;
         let count = assigns.count;
-        Ok(ViewAction::Ready(
-            ViewReady::new(assigns).push_event("server-push", [("count", count)])?,
-        ))
+        Ok(ViewReady::new(assigns).push_event("server-push", [("count", count)])?)
     }
 }
 register_live_view!(Counter);

@@ -1,8 +1,10 @@
 //! Test-only real Phoenix callbacks; application facts stay in captured services.
 use super::{ClusterPki, Duration, Instant, WsClient, attribute, decode_base64, frame, tls_client};
+use dreamvm::bif::BifCallError;
 use dreamvm::embed::{BeamEnvironment, SchedulerTopology};
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
+use dreamvm::process::CallError;
 use dreamvm::process::{ProcessMonitor, Ref};
 use dreamvm_liveview::prelude::*;
 use dreamvm_liveview::{MapValueRef, RenderField};
@@ -17,7 +19,8 @@ const CALL: Duration = Duration::from_secs(3);
 const HOST_WAIT: Duration = Duration::from_millis(500);
 // These counters observe only the unique test view bodies/types below. They
 // hold no capability, view state, runtime hook or VM-wide instrumentation.
-static RESUMES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+static CANCELLED: AtomicUsize = AtomicUsize::new(0);
 static STRUCTURAL_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Assigns, Encode, Decode, Clone)]
@@ -27,7 +30,7 @@ struct State {
     count: i64,
     status: String,
 }
-#[derive(Field, Encode, Decode, Request)]
+#[derive(Encode, Decode, Request)]
 #[reply(State)]
 enum RequestMessage {
     Read {
@@ -48,24 +51,61 @@ enum Event {
 enum Info {
     Published { app: String, count: i64 },
 }
-#[derive(Field)]
-enum Continue {
-    Read,
-    Set { previous: i64 },
+/// Spans one callback's service call. Dropping it before `finish` means the
+/// callback future was cancelled while it waited.
+struct InFlight {
+    finished: bool,
+}
+impl InFlight {
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let counter = if self.finished {
+            &COMPLETED
+        } else {
+            &CANCELLED
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
-// Each compiled view binds its host name and claim. Browser params select
+#[beam_module("Elixir.Phoenix.PubSub")]
+mod pubsub {
+    #[import(process)]
+    pub(super) fn subscribe(pubsub: Atom, topic: String) -> Atom;
+    #[import]
+    pub(super) fn broadcast(pubsub: Atom, topic: String, message: Info) -> Atom;
+}
+#[beam_module("Elixir.Registry")]
+mod registry {
+    #[import]
+    pub(super) fn lookup(registry: Atom, key: String) -> Vec<(Pid, OwnedTerm)>;
+}
+fn pubsub_name() -> Atom {
+    atom("Elixir.Tokenboard.PubSub")
+}
+
+// Each compiled view binds its service name and claim. Browser params select
 // neither the native service nor the capability used by its requests.
-struct AppHost<const APP: usize>;
-impl<const APP: usize> HostProtocol for AppHost<APP> {
-    type Request = RequestMessage;
-    type Reply = State;
-    type Continuation = Continue;
-    const SERVICES: &'static [HostService] = if APP == 0 {
-        &[HostService::new("host_fixture_first_service", HOST_WAIT)]
+fn service_name(app: usize) -> Atom {
+    atom(if app == 0 {
+        "host_fixture_first_service"
     } else {
-        &[HostService::new("host_fixture_second_service", HOST_WAIT)]
-    };
+        "host_fixture_second_service"
+    })
+}
+async fn exchange(
+    app: usize,
+    ctx: &mut ViewCtx<'_>,
+    request: RequestMessage,
+) -> Result<State, BifCallError> {
+    let in_flight = InFlight { finished: false };
+    let result = ctx.call(service_name(app), request, HOST_WAIT).await;
+    in_flight.finish();
+    result
 }
 struct AppView<const APP: usize>;
 impl<const APP: usize> LiveView for AppView<APP> {
@@ -77,7 +117,6 @@ impl<const APP: usize> LiveView for AppView<APP> {
     type Assigns = State;
     type Event = Event;
     type Info = Info;
-    type Host = AppHost<APP>;
     fn template() -> &'static Template<State> {
         heex!(
             State,
@@ -88,83 +127,84 @@ impl<const APP: usize> LiveView for AppView<APP> {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::host(
-            RequestMessage::Read {
-                claim: claim(APP).into(),
-                connected: ctx.connected(),
-            },
-            Continue::Read,
-        ))
-    }
-    fn handle_event(
-        event: Event,
-        mut state: State,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        let Event::Set { mode, count } = event;
-        let previous = state.count;
-        state.count = -999;
-        // Host carries no temporary assigns; Phoenix must retain its original
-        // count through the wait and through a real failure continuation.
-        let _ = state;
-        Ok(ViewAction::host(
-            RequestMessage::Set {
-                claim: claim(APP).into(),
-                mode,
-                count: count.parse().map_err(|_| ViewError::InvalidField)?,
-            },
-            Continue::Set { previous },
-        ))
-    }
-    fn resume_host(
-        cont: Continue,
-        result: Result<State, HostError>,
-        original: Option<State>,
-        ctx: &ViewCtx<'_>,
-    ) -> Result<ViewReady<State>, ViewError> {
-        RESUMES[APP].fetch_add(1, Ordering::SeqCst);
-        if let Ok(state) = &result
-            && state.owner != ctx.pid().to_string()
-        {
-            return Err(ViewError::InvalidField);
-        }
-        match cont {
-            Continue::Read => Ok(ViewReady::new(
-                result.map_err(|_| ViewError::HostUnavailable)?,
-            )),
-            Continue::Set { previous } => {
-                let mut old = original.ok_or(ViewError::InvalidField)?;
-                if old.count != previous {
-                    return Err(ViewError::InvalidField);
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<State>, ViewError> {
+        let mounting = ctx.pid();
+        Ok(ctx.async_step(move |ctx| {
+            Box::pin(async move {
+                let beam_self: Pid = ctx.apply("erlang", "self", &[] as &[i64]).await?;
+                if beam_self != mounting || beam_self != ctx.pid() {
+                    return Err(ViewError::InvalidField.into());
                 }
-                let state = match result {
-                    Ok(state) => state,
-                    Err(error) => {
-                        old.status = match error {
-                            HostError::Timeout => "timeout",
-                            _ => "server unavailable",
-                        }
-                        .into();
-                        old
-                    }
+                let connected = ctx.connected();
+                if connected {
+                    pubsub::subscribe(ctx, pubsub_name(), app_name(APP).into()).await?;
+                }
+                let request = RequestMessage::Read {
+                    claim: claim(APP).into(),
+                    connected,
                 };
-                ViewReady::new(state).reply([("handled", true)])
+                let state = exchange(APP, ctx, request).await?;
+                if state.owner != beam_self.to_string() {
+                    return Err(ViewError::InvalidField.into());
+                }
+                Ok(ViewReady::new(state))
+            })
+        }))
+    }
+    async fn handle_event(
+        Event::Set { mode, count }: Event,
+        mut state: State,
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<State>, LiveViewError> {
+        let count = count.parse().map_err(|_| ViewError::InvalidField)?;
+        // This suspended frame holds the temporary value through the wait.
+        // Phoenix must never see it, whether the call succeeds, fails or is
+        // cancelled.
+        let previous = std::mem::replace(&mut state.count, -999);
+        let raise = [atom("for_phoenix")];
+        if mode == "uncaught-raise" {
+            ctx.apply::<_, i64>("erlang", "error", &raise).await?;
+        }
+        if mode == "caught-raise" {
+            let caught = ctx.apply_caught::<_, i64>("erlang", "error", &raise);
+            if caught.await?.is_ok() {
+                return Err(ViewError::InvalidField.into());
             }
         }
+        let propagate = mode == "hold-uncaught";
+        let request = RequestMessage::Set {
+            claim: claim(APP).into(),
+            mode,
+            count,
+        };
+        state = match exchange(APP, ctx, request).await {
+            Ok(new) if new.owner == ctx.pid().to_string() => new,
+            Ok(_) => return Err(ViewError::InvalidField.into()),
+            Err(error) if propagate => return Err(error.into()),
+            Err(error) => State {
+                count: previous,
+                status: match &error {
+                    BifCallError::Call(call) if matches!(**call, CallError::Timeout) => "timeout",
+                    _ => "server unavailable",
+                }
+                .into(),
+                ..state
+            },
+        };
+        Ok(ViewReady::new(state).reply([("handled", true)])?)
     }
-    fn handle_info(
+    async fn handle_info(
         info: Info,
         mut state: State,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
         let Info::Published { app, count } = info;
         if app != state.app {
-            return Err(ViewError::InvalidField);
+            return Err(ViewError::InvalidField.into());
         }
         state.count = count;
-        Ok(ViewAction::ready(state))
+        Ok(ViewReady::new(state))
     }
 }
 register_live_view!(AppView<0>);
@@ -205,6 +245,7 @@ struct Facts {
     subscriptions: HashMap<Pid, ProcessMonitor>,
     gates: HashMap<String, mpsc::SyncSender<()>>,
     hold_subscription: bool,
+    last_down: String,
 }
 struct Service {
     app: usize,
@@ -212,7 +253,7 @@ struct Service {
     observed: mpsc::SyncSender<Observed>,
 }
 impl TypedGenServer for Service {
-    type Calls = HostEnvelope<RequestMessage>;
+    type Calls = RequestMessage;
     type Cast = NoMessage;
     type Info = ServiceInfo;
     fn handle_info(&mut self, info: ServiceInfo, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
@@ -223,7 +264,6 @@ impl TypedGenServer for Service {
             reason,
         } = info;
         assert_eq!(object_type, atom("process"));
-        let _ = reason;
         let mut facts = self.facts.lock().unwrap();
         if facts
             .subscriptions
@@ -231,6 +271,7 @@ impl TypedGenServer for Service {
             .is_some_and(|m| m.reference() == &reference)
         {
             facts.subscriptions.remove(&subscriber);
+            facts.last_down = format!("{reason:?}");
             self.observed
                 .try_send(Observed::Down(self.app, subscriber))
                 .unwrap();
@@ -238,15 +279,15 @@ impl TypedGenServer for Service {
         TypedAction::Continue
     }
 }
-impl HandleCall<HostEnvelope<RequestMessage>> for Service {
+impl HandleCall<RequestMessage> for Service {
     fn handle_call(
         &mut self,
-        envelope: HostEnvelope<RequestMessage>,
+        request: RequestMessage,
         ctx: &mut ServiceContext<'_>,
     ) -> TypedCallReply<State, Self> {
-        let subscriber = envelope.subscriber;
+        let subscriber = ctx.client_pid().expect("a call has a caller").clone();
         let mut facts = self.facts.lock().unwrap();
-        let (request_claim, connected) = match &envelope.request {
+        let (request_claim, connected) = match &request {
             RequestMessage::Read { claim, connected } => (claim, *connected),
             RequestMessage::Set { claim, .. } => (claim, false),
         };
@@ -275,7 +316,7 @@ impl HandleCall<HostEnvelope<RequestMessage>> for Service {
             mode: requested,
             count,
             ..
-        } = envelope.request
+        } = request
         {
             facts.count = count;
             facts.accepted += 1;
@@ -389,16 +430,13 @@ impl Fixture {
             Arc::new(Mutex::new(Facts::default())),
         ];
         let (sender, observed) = mpsc::sync_channel(64);
-        for (app, name) in ["host_fixture_first_service", "host_fixture_second_service"]
-            .into_iter()
-            .enumerate()
-        {
+        for (app, facts) in facts.iter().enumerate() {
             vm.node()
                 .spawn_named_service_once_blocking(
-                    atom(name),
+                    service_name(app),
                     Service {
                         app,
-                        facts: Arc::clone(&facts[app]),
+                        facts: Arc::clone(facts),
                         observed: sender.clone(),
                     },
                 )
@@ -515,7 +553,7 @@ async fn join(fixture: &Fixture, app: usize, deadline: Instant) -> (WsClient, St
     assert_eq!(
         super::unescape(joined[4]["response"]["rendered"]["0"].as_str().unwrap()),
         pid.to_string(),
-        "envelope subscriber must be the callback PID"
+        "the service's caller must be the callback PID"
     );
     (ws, topic, pid)
 }
@@ -533,7 +571,7 @@ async fn set_reply(ws: &mut WsClient, reference: &str, deadline: Instant) -> ser
         let text = wire.text();
         assert!(
             !text.contains("-999"),
-            "temporary pre-host assigns were published: {text}"
+            "temporary assigns were published: {text}"
         );
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         if value[1] == reference && value[3] == "phx_reply" {
@@ -561,27 +599,62 @@ fn assert_count(fixture: &Fixture, pid: &Pid, count: i64, status: &str) {
     assert!(!html.contains("-999"));
 }
 
-fn resume_count(_: &Fixture) -> usize {
-    RESUMES
-        .iter()
-        .map(|value| value.load(Ordering::SeqCst))
-        .sum()
+fn completed() -> usize {
+    COMPLETED.load(Ordering::SeqCst)
+}
+
+/// Waits for `expected` cancelled callbacks in total, then checks there are no more.
+fn assert_cancelled(expected: usize) {
+    let deadline = Instant::now() + CALL;
+    while CANCELLED.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(CANCELLED.load(Ordering::SeqCst), expected);
+}
+
+fn pubsub_subscribers(fixture: &Fixture, app: usize) -> Vec<Pid> {
+    let topic = app_name(app).into();
+    registry::lookup_blocking(fixture.vm().node(), pubsub_name(), topic, CALL)
+        .unwrap()
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
 }
 
 #[test]
 fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut fixture = Fixture::start();
-    let initial_resumes = resume_count(&fixture);
+    let initial = completed();
     let deadline = Instant::now() + Duration::from_secs(25);
     runtime.block_on(async {
         let (mut first, first_topic, first_pid) = join(&fixture, 0, deadline).await;
         let (mut second, second_topic, second_pid) = join(&fixture, 1, deadline).await;
         assert_ne!(first_pid, second_pid);
         assert!(
-            resume_count(&fixture) > initial_resumes,
-            "profiling must observe actual native continuations"
+            completed() > initial,
+            "mount must complete a real service call"
         );
+        // The subscriber Phoenix.PubSub recorded is the same process, and only
+        // that process receives the topic's broadcast.
+        assert_eq!(
+            pubsub_subscribers(&fixture, 0),
+            std::slice::from_ref(&first_pid)
+        );
+        let published = Info::Published {
+            app: app_name(0).into(),
+            count: 5,
+        };
+        pubsub::broadcast_blocking(
+            fixture.vm().node(),
+            pubsub_name(),
+            app_name(0).into(),
+            published,
+            CALL,
+        )
+        .unwrap();
+        assert_count(&fixture, &first_pid, 5, "published");
+        assert_count(&fixture, &second_pid, 0, "published");
         send_set(&mut first, &first_topic, "2", "normal", 10).await;
         assert_eq!(
             fixture.next(),
@@ -605,7 +678,7 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
             Observed::Accepted(0, first_pid.clone(), "hold-timeout".into())
         );
         // A different original channel/service remains schedulable while the
-        // first channel is inside the companion's real GenServer.call.
+        // first channel's callback waits for its service.
         send_set(&mut second, &second_topic, "3", "normal", 21).await;
         assert_eq!(
             fixture.next(),
@@ -620,7 +693,7 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
             11,
             "timeout cannot erase accepted app work"
         );
-        let resumed = resume_count(&fixture);
+        let finished = completed();
         fixture.release(0, "hold-timeout");
         assert_eq!(fixture.next(), Observed::Released(0, first_pid.clone()));
         send_set(&mut second, &second_topic, "4", "normal", 22).await;
@@ -630,12 +703,13 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
         );
         set_reply(&mut second, "4", deadline).await;
         assert_eq!(
-            resume_count(&fixture),
-            resumed + 1,
-            "late timed-out host result resumed twice"
+            completed(),
+            finished + 1,
+            "a late reply completed another callback"
         );
         assert_count(&fixture, &first_pid, 10, "timeout");
 
+        let cancelled = CANCELLED.load(Ordering::SeqCst);
         send_set(&mut first, &first_topic, "4", "hold-killed", 12).await;
         assert_eq!(
             fixture.next(),
@@ -646,6 +720,7 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
                 .unwrap()
         );
         assert_eq!(fixture.next(), Observed::Down(0, first_pid.clone()));
+        assert_cancelled(cancelled + 1);
         assert!(
             !erlang::is_process_alive_blocking(fixture.vm().node(), first_pid.clone(), CALL)
                 .unwrap()
@@ -663,7 +738,7 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
             3,
             "reconnect cannot replay the prior command"
         );
-        let resumed = resume_count(&fixture);
+        let finished = completed();
         fixture.release(0, "hold-killed");
         assert_eq!(fixture.next(), Observed::Released(0, first_pid.clone()));
         send_set(&mut second, &second_topic, "5", "normal", 23).await;
@@ -672,11 +747,7 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
             Observed::Accepted(1, second_pid.clone(), "normal".into())
         );
         set_reply(&mut second, "5", deadline).await;
-        assert_eq!(
-            resume_count(&fixture),
-            resumed + 1,
-            "killed original caller resumed"
-        );
+        assert_eq!(completed(), finished + 1, "a killed callback completed");
         assert_count(&fixture, &replacement_pid, 12, "published");
 
         assert!(
@@ -700,8 +771,9 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
                 .unwrap()
         );
         assert_eq!(fixture.next(), Observed::Down(0, pending_pid.clone()));
+        assert_cancelled(cancelled + 2);
         let (mut first, first_topic, newest_pid) = join(&fixture, 0, deadline).await;
-        let resumed = resume_count(&fixture);
+        let finished = completed();
         fixture.release(0, "hold-subscription");
         assert_eq!(fixture.next(), Observed::Released(0, pending_pid));
         send_set(&mut second, &second_topic, "6", "normal", 24).await;
@@ -711,8 +783,8 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
         );
         set_reply(&mut second, "6", deadline).await;
         assert_eq!(
-            resume_count(&fixture),
-            resumed + 1,
+            completed(),
+            finished + 1,
             "stale subscription reply reached a new callback"
         );
         assert_count(&fixture, &newest_pid, 12, "published");
@@ -736,13 +808,46 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
         assert_eq!(fixture.facts[0].lock().unwrap().accepted, 4);
         assert_eq!(fixture.facts[0].lock().unwrap().count, 30);
         drop(first);
+
+        // A caught exception leaves the callback able to await again.
+        send_set(&mut second, &second_topic, "7", "caught-raise", 25).await;
+        assert_eq!(
+            fixture.next(),
+            Observed::Accepted(1, second_pid.clone(), "caught-raise".into())
+        );
+        set_reply(&mut second, "7", deadline).await;
+        assert_count(&fixture, &second_pid, 25, "published");
+
+        // An uncaught one ends the channel with its original reason.
+        send_set(&mut second, &second_topic, "8", "uncaught-raise", 26).await;
+        frame(&mut second, Some("1"), "phx_error", deadline).await;
+        assert_eq!(fixture.next(), Observed::Down(1, second_pid));
+        let reason = std::mem::take(&mut fixture.facts[1].lock().unwrap().last_down);
+        assert!(reason.contains("for_phoenix"), "{reason}");
+        assert_eq!(fixture.facts[1].lock().unwrap().count, 25);
+        drop(second);
+
+        // So does an uncaught timeout, and the service keeps the work.
+        let (mut second, second_topic, second_pid) = join(&fixture, 1, deadline).await;
+        send_set(&mut second, &second_topic, "2", "hold-uncaught", 27).await;
+        assert_eq!(
+            fixture.next(),
+            Observed::Accepted(1, second_pid.clone(), "hold-uncaught".into())
+        );
+        frame(&mut second, Some("1"), "phx_error", deadline).await;
+        assert_eq!(fixture.next(), Observed::Down(1, second_pid));
+        let reason = std::mem::take(&mut fixture.facts[1].lock().unwrap().last_down);
+        assert!(reason.contains("timeout"), "{reason}");
+        assert_eq!(fixture.facts[1].lock().unwrap().count, 27);
+        assert_cancelled(cancelled + 2);
         drop(second);
     });
     fixture.stop();
 
     // VM retirement owns this separate still-waiting original channel. The
-    // deferred host future is cancelled with its service; no artificial reply
-    // or injected HostError is used to make the test terminate.
+    // service may stop first, so the callback either sees it go down or is
+    // cancelled. It settles once either way, with no artificial reply.
+    let settled = || completed() + CANCELLED.load(Ordering::SeqCst);
     let mut fixture = Fixture::start();
     runtime.block_on(async {
         let (mut channel, topic, pid) =
@@ -752,7 +857,9 @@ fn real_host_faults_cancellation_and_reconnect_keep_original_callback_ownership(
             fixture.next(),
             Observed::Accepted(0, pid, "hold-vm-stop".into())
         );
+        let before = settled();
         fixture.stop();
+        assert_eq!(settled(), before + 1);
         assert_eq!(fixture.facts[0].lock().unwrap().accepted, 1);
         assert_eq!(fixture.facts[0].lock().unwrap().count, 40);
         drop(channel);
@@ -828,7 +935,6 @@ impl LiveView for FairView {
     type Assigns = Page;
     type Event = Noop;
     type Info = Noop;
-    type Host = NoHost;
     fn template() -> &'static Template<Page> {
         heex!(
             Page,
@@ -839,16 +945,20 @@ impl LiveView for FairView {
         _: Payload<'_>,
         _: Payload<'_>,
         _: Payload<'_>,
-        _: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(Page {
+        _: &MountCtx<'_>,
+    ) -> Result<ViewStep<Self::Assigns>, ViewError> {
+        Ok(ViewStep::ready(Page {
             marker: ObservedText("root".into()),
             detail: None,
             rows: KeyedRows::empty(),
         }))
     }
-    fn handle_event(_: Noop, state: Page, _: &ViewCtx<'_>) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(state))
+    async fn handle_event(
+        _: Noop,
+        state: Page,
+        _: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Self::Assigns>, LiveViewError> {
+        Ok(ViewReady::new(state))
     }
 }
 register_live_view!(FairView);

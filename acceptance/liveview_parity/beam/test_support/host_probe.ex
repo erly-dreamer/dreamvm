@@ -80,9 +80,9 @@ defmodule Tokenboard.HostProbe do
       {header_us, dynamic_us, output} =
         case mode do
           :native ->
-            _ = :dreamvm_liveview.template(key)
+            {_, _, _, render_gen} = :dreamvm_liveview.template_for_render(key)
             header_done = System.monotonic_time(:microsecond)
-            dynamics = :dreamvm_liveview.render_dynamics(key, assigns, false)
+            dynamics = :dreamvm_liveview.render_dynamics_paired(key, assigns, false, render_gen)
             done = System.monotonic_time(:microsecond)
             {header_done - started, done - header_done, dynamics}
 
@@ -127,8 +127,9 @@ defmodule Tokenboard.HostProbe do
 
   def equivalent(assigns) do
     key = Map.fetch!(assigns, :__dreamvm_view__)
-    {statics, fingerprint, root} = :dreamvm_liveview.template(key)
-    actual_raw = :dreamvm_liveview.render_dynamics(key, assigns, false)
+    {statics, fingerprint, root, render_gen} = :dreamvm_liveview.template_for_render(key)
+    {^statics, ^fingerprint, ^root} = :dreamvm_liveview.template(key)
+    actual_raw = :dreamvm_liveview.render_dynamics_paired(key, assigns, false, render_gen)
     rendered = DreamVM.LiveView.Adapter.render(assigns)
     true = {statics, fingerprint, root} == {rendered.static, rendered.fingerprint, rendered.root}
     actual_prepared = rendered.dynamic.(false)

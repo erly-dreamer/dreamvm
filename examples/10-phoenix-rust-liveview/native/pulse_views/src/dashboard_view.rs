@@ -3,10 +3,24 @@
 //! Phoenix runs the page: it owns the socket, keeps these assigns, and sends
 //! the browser only what changed. Rust decides what the page shows.
 
+use std::time::Duration;
+
+use dreamvm::bif::BifCallError;
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
 
 use crate::components::{ServiceRow, filter_by_status};
-use crate::telemetry_service::{CollectorRequest, FleetReport, Telemetry};
+use crate::telemetry_service::{CollectorRequest, FleetReport};
+
+/// Phoenix's message bus, callable from Rust. `process` runs each call on the
+/// LiveView's own process, so that process becomes the subscriber.
+#[beam_module("Elixir.Phoenix.PubSub")]
+mod pubsub {
+    /// `Phoenix.PubSub.subscribe(pubsub, topic)`, which returns `:ok`.
+    #[import(process)]
+    pub fn subscribe(pubsub: Atom, topic: String) -> Atom;
+}
 
 /// Everything the page shows. `heex!` checks each `{@field}` against this
 /// struct when the crate compiles.
@@ -36,11 +50,26 @@ pub enum DashboardInfo {
     Sample { service: String, latency_ms: i64 },
 }
 
-/// What to do once the collector answers.
-#[derive(Field)]
-pub enum AfterReport {
-    Mounted,
-    Refreshed,
+impl Dashboard {
+    fn new(report: FleetReport, status_filter: String) -> Result<Self, ViewError> {
+        Ok(Self {
+            round: report.round,
+            rows: filter_by_status(&report.services, &status_filter)?,
+            fleet: report.services,
+            status_filter,
+            notice: String::new(),
+        })
+    }
+}
+
+/// Like `GenServer.call(:telemetry_collector, request, 500)`.
+async fn ask_collector(
+    ctx: &mut ViewCtx<'_>,
+    request: CollectorRequest,
+) -> Result<FleetReport, BifCallError> {
+    let timeout = Duration::from_millis(500);
+    ctx.call(atom("telemetry_collector"), request, timeout)
+        .await
 }
 
 pub struct PulseDashboard;
@@ -50,7 +79,6 @@ impl LiveView for PulseDashboard {
     type Assigns = Dashboard;
     type Event = DashboardEvent;
     type Info = DashboardInfo;
-    type Host = Telemetry;
 
     fn template() -> &'static Template<Dashboard> {
         heex!(
@@ -77,59 +105,78 @@ impl LiveView for PulseDashboard {
         )
     }
 
-    // Step 1: ask the collector for the current measurements.
+    // Step 1: subscribe to samples and ask the collector for measurements.
+    // Phoenix mounts a page twice: once for the plain HTTP response, then
+    // again when the browser's WebSocket connects. Only the second one stays
+    // around to receive messages.
     fn mount(
         _params: Payload<'_>,
         _session: Payload<'_>,
         _connect: Payload<'_>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::host(
-            CollectorRequest::Current,
-            AfterReport::Mounted,
-        ))
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<Dashboard>, ViewError> {
+        Ok(ctx.async_step(|ctx| {
+            Box::pin(async move {
+                if ctx.connected() {
+                    let samples = "samples".to_owned();
+                    pubsub::subscribe(ctx, atom("Elixir.Pulse.PubSub"), samples).await?;
+                }
+                // With no collector there is no page to show: `?` fails the
+                // mount, and Phoenix shows its error page.
+                let report = ask_collector(ctx, CollectorRequest::Current).await?;
+                Ok(ViewReady::new(Dashboard::new(report, "all".to_owned())?))
+            })
+        }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         event: DashboardEvent,
         mut page: Dashboard,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Dashboard>, LiveViewError> {
         match event {
             // Step 2: filter the rows already on the page.
             DashboardEvent::Filter { status } => {
                 if !["all", "healthy", "degraded"].contains(&status.as_str()) {
-                    return Err(ViewError::InvalidField);
+                    return Err(ViewError::InvalidField.into());
                 }
                 page.rows = filter_by_status(&page.fleet, &status)?;
                 page.status_filter = status;
-                Ok(ViewAction::ready(page))
+                Ok(ViewReady::new(page))
             }
             // Step 3: ask the collector to close this round.
             DashboardEvent::Refresh => {
-                let request = CollectorRequest::NextRound;
-                Ok(ViewAction::host(request, AfterReport::Refreshed))
+                match ask_collector(ctx, CollectorRequest::NextRound).await {
+                    Ok(report) => page = Dashboard::new(report, page.status_filter)?,
+                    // A failed refresh keeps the current page and says why.
+                    Err(error) => {
+                        page.notice = format!("Telemetry collector unavailable ({error})");
+                    }
+                }
+                // Answer the browser's submit with the round it now shows.
+                let round = page.round;
+                Ok(ViewReady::new(page).reply([("round", round)])?)
             }
         }
     }
 
-    // Step 4: another process sent a new latency sample.
-    fn handle_info(
+    // Step 4: another process broadcast a new latency sample.
+    async fn handle_info(
         info: DashboardInfo,
         mut page: Dashboard,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<Dashboard>, LiveViewError> {
         let DashboardInfo::Sample {
             service,
             latency_ms,
         } = info;
         // A latency below zero is a broken measurement; leave the page as is.
         if latency_ms < 0 {
-            return Ok(ViewAction::ready(page));
+            return Ok(ViewReady::new(page));
         }
         let mut fleet = page.fleet.rows().to_vec();
         let Some((_, row)) = fleet.iter_mut().find(|(_, row)| row.id == service) else {
-            return Ok(ViewAction::ready(page)); // not a service on this page
+            return Ok(ViewReady::new(page)); // not a service on this page
         };
         *row = row.with_sample(latency_ms)?;
         let update = [
@@ -139,41 +186,6 @@ impl LiveView for PulseDashboard {
         ];
         page.fleet = KeyedRows::new(fleet)?;
         page.rows = filter_by_status(&page.fleet, &page.status_filter)?;
-        let ready = ViewReady::new(page).push_event("pulse-updated", update)?;
-        Ok(ViewAction::Ready(ready))
-    }
-
-    // Steps 1 and 3 finish here, once the collector has answered.
-    fn resume_host(
-        next: AfterReport,
-        reply: Result<FleetReport, HostError>,
-        original: Option<Dashboard>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewReady<Dashboard>, ViewError> {
-        let page = match (reply, original) {
-            (Ok(report), original) => {
-                let status_filter = original.map_or("all".into(), |page| page.status_filter);
-                Dashboard {
-                    round: report.round,
-                    rows: filter_by_status(&report.services, &status_filter)?,
-                    fleet: report.services,
-                    status_filter,
-                    notice: String::new(),
-                }
-            }
-            // A failed refresh keeps the current page and says why.
-            (Err(error), Some(mut page)) => {
-                page.notice = format!("Telemetry collector unavailable ({error})");
-                page
-            }
-            // With no page to keep, the mount fails and Phoenix shows its error page.
-            (Err(_), None) => return Err(ViewError::HostUnavailable),
-        };
-        let round = page.round;
-        match next {
-            AfterReport::Mounted => Ok(ViewReady::new(page)),
-            // Answer the browser's submit with the round it now shows.
-            AfterReport::Refreshed => ViewReady::new(page).reply([("round", round)]),
-        }
+        Ok(ViewReady::new(page).push_event("pulse-updated", update)?)
     }
 }

@@ -57,9 +57,9 @@ Phase reset rules:
   changed root slots, nested `Component<A>` / `Option<Component<A>>` subtrees,
   `KeyedRows<A>` snapshots, escaping, and prepared output together. Nested
   fields and child components never reset or bypass the enclosing phase budget.
-- When a host exchange is requested, the initial callback and `resume_host`
-  each run with bounded input/output phases while the companion retains the
-  already-bounded original socket assigns across the wait.
+- `MountCtx::budget` is the input ledger of `mount` and `handle_params`.
+  `ViewCtx::budget` is a fresh ledger for values an async callback builds; it
+  does not reset when the callback awaits.
 
 ## Contextual `heex!` and `heex_svg!` template grammar
 
@@ -206,47 +206,53 @@ integer decoder's diagnostics: an integer past `i64` reports
 `OutOfRange { target: "i64" }`, non-UTF-8 key bytes report `InvalidUtf8`, and
 any other shape reports a generic `WrongType`.
 
-## Host service protocol and callback contracts
+## Callback contracts
 
-Views that need bounded admission or published snapshots from a VM-local Rust
-service implement `HostProtocol` (otherwise use `NoHost`):
+| Callback | Context | Returns |
+| --- | --- | --- |
+| `mount`, `handle_params` | `&MountCtx<'_>`: `pid`, `connected`, `budget`, `ready`, `async_step` | `Result<ViewStep<Assigns>, ViewError>` |
+| `async handle_event`, `async handle_info`, and the closure given to `async_step` | `&mut ViewCtx<'_>` | `Result<ViewReady<Assigns>, LiveViewError>` |
 
-- **`HostService` and `SERVICES`:** `HostProtocol::SERVICES` declares at most
-  **8** compile-time `HostService::new(name, timeout)` capabilities. Each
-  `name` is a static registered process name that the adapter resolves through
-  `GenServer.call` inside the executing VM (dispatch validates the declaration
-  only); each `timeout` must be a positive whole-millisecond duration in
-  `1..=u32::MAX` (matching OTP `gen_server:call` bounds).
-  `HostProtocol::service_index(&Request) -> usize` is a pure selector; client
-  or session data cannot supply a dynamic service address.
-- **`HostEnvelope<Q>`:** The companion invokes `GenServer.call` from the
-  original Phoenix channel process with `{self(), request}`, decoded on the
-  Rust service side as `HostEnvelope<Q> { subscriber: Pid, request: Q }`.
-  `HostEnvelope<Q>` implements `Encode`, `Decode`, and `Request` for direct use
-  with `TypedGenServer`. Validate application authorization claims inside the
-  service and monitor `subscriber` for `DOWN` cleanup; disconnected mounts must
-  not subscribe.
-- **Single host exchange per callback:** `mount`, `handle_event`,
-  `handle_info`, and `handle_params` return `Result<ViewAction<Self>, ViewError>`
-  (`ViewAction::Ready(ViewReady<A>)` or `ViewAction::Host { request, continuation }`).
-  Selecting `Host` discards temporary callback assigns and queues no effects or
-  event replies. When the call completes or fails (`HostError::Timeout`,
-  `HostError::ServerDown`, or `HostError::InvalidReply`), the companion invokes
-  `resume_host(continuation, reply, original, ctx)` at most once (zero times if
-  the caller exits or the VM stops). `resume_host` returns
-  `Result<ViewReady<Self::Assigns>, ViewError>` directly, so a callback can
-  perform at most one host exchange.
+- **`MountCtx`:** `mount` and `handle_params` borrow `Payload` values from the
+  Phoenix process's heap. `ctx.ready(assigns)` finishes the callback;
+  `ViewStep::from(view_ready)` does the same with outgoing effects.
+  `ctx.async_step(|ctx| Box::pin(async move { .. }))` finishes it in a step
+  that can await. The closure must own everything it captures, so capturing a
+  `Payload` or the `MountCtx` is a compile error.
+- **`ViewCtx`:** `call`, `send`, `apply`, `apply_caught`, `apply_typed_caught`,
+  `call_fun`, `call_fun_caught`, `sleep`, `pdict_get`, and `pdict_put` run on
+  the Phoenix process, as do `#[import(process)]` functions from
+  `#[beam_module]`. `bif()` lends the underlying `BifAsyncCtx` to helpers
+  shared with `#[bif]` functions. Each operation borrows the context mutably,
+  so two cannot be pending at once, and the context cannot outlive its
+  callback.
+- **Caller identity:** a service sees the Phoenix process as its caller and
+  reads it with `ServiceContext::client_pid()`. Treat the pid as an address
+  for replies and monitors, not as proof of authorization; pass and validate
+  application claims in the request.
+- **Failures:** `LiveViewError::View` raises `badarg` or `system_limit`.
+  `LiveViewError::Beam` re-raises a BEAM exception with its class, reason, and
+  stacktrace, and raises `exit(timeout)` for a `call` timeout. No failure
+  publishes assigns or effects. After a caught exception the callback can keep
+  awaiting.
+- **Cancellation:** when the Phoenix process exits or the VM stops, a suspended
+  callback's future is dropped once and publishes nothing. Requests a service
+  already accepted are not cancelled, and late replies are discarded.
+- **Hot reload:** under `dreamvm dev`, a suspended callback finishes in the
+  code it started in, and a page keeps rendering with the code that produced
+  its template. Each view name belongs to one crate. Loading a crate that
+  reuses another crate's view name, or registers a name twice, fails and
+  leaves the running views unchanged.
 - **Single navigation action per `ViewEffects`:** `ViewEffects` carries ordered
   `push_event` calls and at most one navigation (`push_patch` or
   `push_navigate` to an `InternalRoute` with `replace: bool`). Attempting to
   queue a second navigation returns `ViewError::MultipleNavigation`.
-- **Error types:** `ViewError`, `HostError`, and `ListVisitError<E>` implement
-  human-readable `Display` and `std::error::Error` (with `source()` on
-  `ListVisitError::Visitor`).
+- **Error types:** `ViewError`, `LiveViewError`, and `ListVisitError<E>`
+  implement human-readable `Display` and `std::error::Error` (with `source()`
+  on `LiveViewError` and `ListVisitError::Visitor`).
 - **`EventOutcome::NoReply` rules:** `ViewReady::reply(payload)` accepts any
   `IntoIterator<Item = (impl AsRef<str>, impl Into<Value>)>` with eager budget
-  admission and is permitted only from `handle_event` (or its `resume_host`
-  continuation). `mount`, `handle_params`, and `handle_info` must return
+  admission and is permitted only from `handle_event`. `mount`, `handle_params`, and `handle_info` must return
   `EventOutcome::NoReply`.
 - **Disconnected SSR fast path for `KeyedRows<A>`:** `Template::render_html`
   and disconnected HTTP renders (`__dreamvm_connected__: false` with

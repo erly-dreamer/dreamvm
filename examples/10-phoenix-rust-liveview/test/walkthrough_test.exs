@@ -17,8 +17,9 @@ defmodule PulseWeb.WalkthroughTest do
   end
 
   test "walk through the Pulse dashboard" do
-    # Step 1: mount. The Rust view asks TelemetryCollector for the current
-    # round and renders one row per service, with escaped names.
+    # Step 1: mount. The Rust view subscribes to the "samples" topic, asks
+    # TelemetryCollector for the current round, and renders one row per
+    # service, with escaped names.
     {:ok, view, html} = live(build_conn(), "/")
     assert html =~ "&lt;edge &amp; auth&gt;"
     refute html =~ "<edge"
@@ -40,9 +41,10 @@ defmodule PulseWeb.WalkthroughTest do
     assert services(view) == ["checkout-api", "<edge & auth>"]
     IO.puts("Step 3: refreshed to round 2, degraded now #{inspect(services(view))}")
 
-    # Step 4: another process sends the LiveView a new latency sample. Rust
-    # updates the row and pushes a `pulse-updated` event to the browser.
-    send(view.pid, {:sample, %{service: "search", latency_ms: 420}})
+    # Step 4: another process broadcasts a new latency sample. Rust updates
+    # the row and pushes a `pulse-updated` event to the browser.
+    sample = {:sample, %{service: "search", latency_ms: 420}}
+    :ok = Phoenix.PubSub.broadcast(Pulse.PubSub, "samples", sample)
 
     assert_push_event(
       view,

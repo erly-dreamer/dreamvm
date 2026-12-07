@@ -28,6 +28,17 @@ defmodule PulseWeb.PulseLiveTest do
     assert LazyHTML.text(first_bar) == "180 ms"
   end
 
+  test "only the connected page subscribes to samples" do
+    # `get/2` renders the page inside this test process, so a subscription
+    # made by that render would deliver the broadcast here.
+    build_conn() |> get("/") |> html_response(200)
+    {:ok, view, _html} = live(build_conn(), "/")
+
+    broadcast_sample("search", 420)
+    assert_push_event(view, "pulse-updated", %{"service" => "search", "p99_ms" => 420})
+    refute_received {:sample, _}
+  end
+
   test "the filter hides and restores rows without calling the collector" do
     {:ok, view, _html} = live(build_conn(), "/")
 
@@ -48,7 +59,7 @@ defmodule PulseWeb.PulseLiveTest do
     assert_reply(view, %{"round" => 1})
 
     assert view |> element("#notice") |> render() =~
-             "Telemetry collector unavailable (host service is unavailable or exited)"
+             "Telemetry collector unavailable (process call error: server is down: noproc)"
 
     assert row_ids(view) == ["checkout", "search", "edge"]
 
@@ -61,8 +72,8 @@ defmodule PulseWeb.PulseLiveTest do
   test "a sample keeps the last eight requests and unknown services are ignored" do
     {:ok, view, _html} = live(build_conn(), "/")
 
-    send(view.pid, {:sample, %{service: "billing", latency_ms: 999}})
-    send(view.pid, {:sample, %{service: "checkout", latency_ms: 260}})
+    broadcast_sample("billing", 999)
+    broadcast_sample("checkout", 260)
     assert_push_event(view, "pulse-updated", %{"service" => "checkout", "p99_ms" => 260})
     refute_push_event(view, "pulse-updated", %{"service" => "billing"})
 
@@ -79,11 +90,16 @@ defmodule PulseWeb.PulseLiveTest do
     {:ok, view, _html} = live(build_conn(), "/")
     before = render(view)
 
-    send(view.pid, {:sample, %{service: "checkout", latency_ms: -1}})
+    broadcast_sample("checkout", -1)
     refute_push_event(view, "pulse-updated", %{"service" => "checkout"})
     after_sample = render(view)
     refute after_sample =~ ~s(height="-)
     assert after_sample == before
+  end
+
+  defp broadcast_sample(service, latency_ms) do
+    sample = {:sample, %{service: service, latency_ms: latency_ms}}
+    :ok = Phoenix.PubSub.broadcast(Pulse.PubSub, "samples", sample)
   end
 
   defp row_ids(view) do

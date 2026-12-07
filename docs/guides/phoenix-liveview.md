@@ -7,7 +7,7 @@ LiveView channel process through `use DreamVM.LiveView`.
 
 See [the Phoenix and Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md)
 for a runnable live service-health dashboard combining Phoenix with Rust views,
-`heex!`, `heex_svg!`, `KeyedRows`, and `HostProtocol`. For exact template
+`heex!`, `heex_svg!`, `KeyedRows`, and PubSub. For exact template
 allowlists, phase budgets, and `InternalRoute` rules, read the
 [Phoenix LiveView Rust SDK reference](../reference/rust-sdk/liveview.md).
 
@@ -36,7 +36,6 @@ impl LiveView for Counter {
     type Assigns = CounterAssigns;
     type Event = Event;
     type Info = NoInfo;
-    type Host = NoHost;
 
     fn template() -> &'static Template<CounterAssigns> {
         heex!(
@@ -49,18 +48,18 @@ impl LiveView for Counter {
         _params: Payload<'_>,
         _session: Payload<'_>,
         _connect_params: Payload<'_>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(CounterAssigns { count: 0 }))
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<CounterAssigns>, ViewError> {
+        Ok(ctx.ready(CounterAssigns { count: 0 }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         Event::Set { count }: Event,
         mut assigns: CounterAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<CounterAssigns>, LiveViewError> {
         assigns.count = count.parse().map_err(|_| ViewError::InvalidField)?;
-        Ok(ViewAction::ready(assigns))
+        Ok(ViewReady::new(assigns))
     }
 }
 
@@ -72,25 +71,43 @@ socket assigns support standard Rust integers (`i8` through `i64`, `isize`,
 `u8` through `u64`, `usize`), finite `f64`, `bool`, `String`, `Option<T>`, and
 bounded `Vec<T>`. Use `NoInfo` / `NoEvent` when a view handles no server
 messages or browser events, and derive `#[derive(Field)]` on server `Info`
-messages or `HostProtocol` continuations. `mount` and `handle_params` receive
+messages. `mount` and `handle_params` receive
 `Payload` values that carry the active phase budget, so `params.get::<T>("key")?`
-and `params.get_str("key")?` work directly (`ctx.connected()` distinguishes
-dead renders from live WebSocket mounts). Return
-`ViewAction::Ready(ViewReady::new(assigns).push_event("name", [("k", v)])?)`
-to push client events, `.reply([("ok", true)])?` to acknowledge an event, or
+and `params.get_str("key")?` work directly. Return
+`Ok(ViewReady::new(assigns).push_event("name", [("k", v)])?)` to push client
+events, `.reply([("ok", true)])?` to acknowledge an event, or
 `.push_patch` / `.push_navigate` with a checked `InternalRoute`.
 
-## Handle nested forms and call a Rust service (`HostProtocol`)
+## Call services and subscribe to PubSub
 
-Derive `Assigns` on a record to decode nested Phoenix form inputs such as
-`draft[label]` and `draft[note]` directly inside `LiveEvent`. When a callback
-needs data or admission from a VM-local Rust service, implement `HostProtocol`
-and return `ViewAction::host(request, continuation)`:
+`handle_event` and `handle_info` are `async fn`s. Their `ViewCtx` can call a
+Rust or Elixir service, call any BEAM function, send a message, or sleep,
+without blocking a scheduler thread. `mount` and `handle_params` borrow the
+request data, so they copy out what they need and return `ctx.async_step(...)`
+to do the same.
+
+Phoenix mounts a page twice: once for the plain HTTP response, and again when
+the browser's WebSocket connects. Only the second process stays alive to
+receive messages, so subscribe only when `ctx.connected()` is true.
+
+This view subscribes to a topic when it mounts, and saves a form through a
+Rust service. Deriving `Assigns` on `AlertDraft` decodes the nested inputs
+`draft[label]` and `draft[note]`:
 
 ```rust
 use std::time::Duration;
+
+use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
 use dreamvm_liveview::prelude::*;
+
+// `process` runs the call on the LiveView's own process, which makes that
+// process the subscriber.
+#[beam_module("Elixir.Phoenix.PubSub")]
+mod pubsub {
+    #[import(process)]
+    pub fn subscribe(pubsub: Atom, topic: String) -> Atom;
+}
 
 #[derive(Assigns, Decode, Encode)]
 struct AlertDraft {
@@ -103,26 +120,17 @@ enum DashboardEvent {
     Submit { draft: AlertDraft },
 }
 
-#[derive(Assigns, Decode, Encode, Request)]
+/// Broadcast as `{:raised, %{label: "disk full"}}`.
+#[derive(Field)]
+enum DashboardInfo {
+    Raised { label: String },
+}
+
+/// Asks the registry to save a draft. The reply says whether it was accepted.
+#[derive(Decode, Encode, Request)]
 #[reply(bool)]
 struct SaveAlert {
     draft: AlertDraft,
-}
-
-struct AlertHost;
-
-impl HostProtocol for AlertHost {
-    type Request = SaveAlert;
-    type Reply = bool;
-    type Continuation = AlertDraft;
-
-    const SERVICES: &'static [HostService] = &[
-        HostService::new("alert_registry", Duration::from_secs(2)),
-    ];
-
-    fn service_index(_req: &Self::Request) -> usize {
-        0
-    }
 }
 
 #[derive(Assigns)]
@@ -136,8 +144,7 @@ impl LiveView for DashboardView {
     const NAME: &'static str = "dashboard";
     type Assigns = DashboardAssigns;
     type Event = DashboardEvent;
-    type Info = NoInfo;
-    type Host = AlertHost;
+    type Info = DashboardInfo;
 
     fn template() -> &'static Template<DashboardAssigns> {
         heex!(
@@ -150,37 +157,44 @@ impl LiveView for DashboardView {
         _params: Payload<'_>,
         _session: Payload<'_>,
         _connect_params: Payload<'_>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
-        Ok(ViewAction::ready(DashboardAssigns {
-            status: "idle".to_owned(),
+        ctx: &MountCtx<'_>,
+    ) -> Result<ViewStep<DashboardAssigns>, ViewError> {
+        Ok(ctx.async_step(|ctx| {
+            Box::pin(async move {
+                if ctx.connected() {
+                    let topic = "alerts".to_owned();
+                    pubsub::subscribe(ctx, atom("Elixir.MyApp.PubSub"), topic).await?;
+                }
+                Ok(ViewReady::new(DashboardAssigns {
+                    status: "idle".to_owned(),
+                }))
+            })
         }))
     }
 
-    fn handle_event(
+    async fn handle_event(
         DashboardEvent::Submit { draft }: DashboardEvent,
-        _assigns: DashboardAssigns,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewAction<Self>, ViewError> {
+        mut assigns: DashboardAssigns,
+        ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<DashboardAssigns>, LiveViewError> {
         let label = draft.label.clone();
-        Ok(ViewAction::host(
-            SaveAlert { draft },
-            AlertDraft { label, note: None },
-        ))
+        let save = SaveAlert { draft };
+        let timeout = Duration::from_secs(2);
+        assigns.status = match ctx.call(atom("alert_registry"), save, timeout).await {
+            Ok(true) => format!("saved {label}"),
+            Ok(false) => format!("rejected {label}"),
+            Err(error) => format!("could not save {label}: {error}"),
+        };
+        Ok(ViewReady::new(assigns))
     }
 
-    fn resume_host(
-        continuation: AlertDraft,
-        reply: Result<bool, HostError>,
-        _original: Option<DashboardAssigns>,
-        _ctx: &ViewCtx<'_>,
-    ) -> Result<ViewReady<DashboardAssigns>, ViewError> {
-        let status = match reply {
-            Ok(true) => format!("saved {}", continuation.label),
-            Ok(false) => format!("rejected {}", continuation.label),
-            Err(_) => "service unavailable".to_owned(),
-        };
-        Ok(ViewReady::new(DashboardAssigns { status }))
+    async fn handle_info(
+        DashboardInfo::Raised { label }: DashboardInfo,
+        mut assigns: DashboardAssigns,
+        _ctx: &mut ViewCtx<'_>,
+    ) -> Result<ViewReady<DashboardAssigns>, LiveViewError> {
+        assigns.status = format!("alert: {label}");
+        Ok(ViewReady::new(assigns))
     }
 }
 
@@ -190,18 +204,18 @@ register_live_view!(DashboardView);
 struct AlertRegistry;
 
 impl TypedGenServer for AlertRegistry {
-    type Calls = HostEnvelope<SaveAlert>;
+    type Calls = SaveAlert;
     type Cast = NoMessage;
     type Info = NoMessage;
 }
 
-impl HandleCall<HostEnvelope<SaveAlert>> for AlertRegistry {
+impl HandleCall<SaveAlert> for AlertRegistry {
     fn handle_call(
         &mut self,
-        envelope: HostEnvelope<SaveAlert>,
+        request: SaveAlert,
         _ctx: &mut ServiceContext<'_>,
     ) -> TypedCallReply<bool, Self> {
-        TypedCallReply::Reply(!envelope.request.draft.label.trim().is_empty())
+        TypedCallReply::Reply(!request.draft.label.trim().is_empty())
     }
 }
 
@@ -234,14 +248,28 @@ end
 Mounting `DreamVM.LiveView.Adapter` directly with
 `session: %{"dreamvm_view" => "dashboard"}` remains available as a fallback.
 
-When a callback returns `ViewAction::host(SaveAlert { draft }, continuation)`,
-`DreamVM.LiveView.Adapter` calls the registered Rust service with
-`{self(), request}` (decoded on the service side as `HostEnvelope<SaveAlert>`),
-and invokes `resume_host(continuation, reply, original_assigns, ctx)` with
-either the typed reply or `HostError` (`Timeout`, `ServerDown`, or
-`InvalidReply`, each implementing `Display` and `std::error::Error`). Validate
-authorization claims inside the service and monitor `envelope.subscriber` for
-`DOWN` cleanup rather than subscribing on a disconnected mount.
+### What Phoenix sees
+
+Phoenix still owns the socket, and every Rust callback runs on the LiveView
+process, just as an Elixir callback would:
+
+- **`self()` is the LiveView.** `ctx.pid()`, `self()` in any BEAM function the
+  callback calls, and the caller a `GenServer` sees are the same process. A
+  Rust service reads it with `ctx.client_pid()`, and can monitor it to clean up
+  when the page closes.
+- **One callback at a time.** While a callback waits, the LiveView handles no
+  other event or message. Other processes keep running.
+- **Assigns change at the end.** Phoenix sees new assigns, pushed events, and
+  replies only when the callback returns `Ok`.
+- **Errors crash the LiveView unless you handle them.** `?` on a failed call
+  re-raises the original exception, or exits with `timeout` when `ctx.call`
+  ran out of time. Phoenix logs it and the browser rejoins. Match on the
+  result instead, as `handle_event` does above, to keep the page open.
+- **A timeout does not undo work.** The service may still finish the request.
+  Its late reply is dropped and never reaches `handle_info`.
+- **Closing the page cancels the callback.** If the LiveView process exits
+  during a call, Rust drops the callback's future, runs its destructors, and
+  publishes nothing. Work a service already accepted continues.
 
 ## Compose typed HTML and SVG components
 
