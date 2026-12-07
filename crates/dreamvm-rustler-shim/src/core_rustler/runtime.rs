@@ -433,6 +433,10 @@ pub(crate) struct VmTermCodec {
 
 /// Per-VM cold-resource, process-liveness, and callback-drain domain backed by
 /// [`SharedColdResourceTable`].
+///
+/// A hot-reloaded leaf reads the host's instance directly, so any change to these
+/// fields, or to those of a shim type they hold, bumps
+/// [`RUSTLER_DOMAIN_LAYOUT_REVISION`](dreamvm_host_runtime::dev_reload::RUSTLER_DOMAIN_LAYOUT_REVISION).
 pub struct CoreResourceDomain {
     domain_id: u64,
     /// Canonical `AtomTable` for this VM domain.
@@ -3478,6 +3482,25 @@ mod dirty_pool_start_tests {
         assert!(
             pool.reserve().is_ok(),
             "a used place leaves the queue once its job has run"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod domain_layout_tests {
+    use super::CoreResourceDomain;
+    use dreamvm_host_runtime::dev_reload::RUSTLER_DOMAIN_LAYOUT_REVISION;
+
+    #[test]
+    fn a_resized_domain_needs_a_new_layout_revision() {
+        assert_eq!(
+            (
+                RUSTLER_DOMAIN_LAYOUT_REVISION,
+                size_of::<CoreResourceDomain>(),
+                align_of::<CoreResourceDomain>(),
+            ),
+            (2, 656, 8),
+            "bump RUSTLER_DOMAIN_LAYOUT_REVISION with the domain's layout, then update this row"
         );
     }
 }

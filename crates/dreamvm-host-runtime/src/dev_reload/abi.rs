@@ -52,6 +52,12 @@ const _: () = assert!(
 /// Current `DreamDevHostVtable` wire revision.
 pub const DEV_HOST_VTABLE_VERSION: u32 = 5;
 
+/// Layout revision of the Rustler shim's `CoreResourceDomain`, which a leaf
+/// reads in the host's own allocation. The shim depends on this crate, so the
+/// stamp cannot measure the type itself. Bump this whenever the fields of
+/// `CoreResourceDomain`, or of a shim type it holds, change.
+pub const RUSTLER_DOMAIN_LAYOUT_REVISION: u64 = 2;
+
 /// Symbol name exported by every `dreamvm_dev_reload` leaf `cdylib` carrying its `64 B` [`AbiStamp`].
 pub const ABI_STAMP_SYMBOL: &str = "__DREAMVM_ABI_STAMP";
 
@@ -237,7 +243,8 @@ const DEV_ABI_LAYOUT_BYTES: usize = DEV_ABI_LAYOUT_WORD_COUNT * 8;
 const DEV_ABI_CONSTANTS_BYTES: usize = DEV_ABI_CONSTANTS_WORD_COUNT * 8;
 const REBORROWED_RUST_LAYOUT_WORDS: usize = 16;
 const REBORROWED_RUST_LAYOUT_BYTES: usize = REBORROWED_RUST_LAYOUT_WORDS * 8;
-const CORE_WORD_DIGEST_INPUT_BYTES: usize = 40 + 16 + 16 + REBORROWED_RUST_LAYOUT_BYTES;
+const RUSTLER_DOMAIN_REVISION_OFFSET: usize = 40 + 16 + 16 + REBORROWED_RUST_LAYOUT_BYTES;
+const CORE_WORD_DIGEST_INPUT_BYTES: usize = RUSTLER_DOMAIN_REVISION_OFFSET + 8;
 
 const _: () = assert!(
     DEV_ABI_LAYOUT_BYTES <= 1024,
@@ -310,11 +317,15 @@ const fn u64_words_to_le_bytes<const N: usize, const B: usize>(words: [u64; N]) 
 /// Computes a `16`-byte BLAKE3 digest over the recorded `dreamvm-core-word`
 /// layout dimensions (`RawWord` size and alignment, `HeaderWord` size,
 /// `TAG_MASK`, `CoreBifRegistration`'s size), the `dreamvm_core_bif::dev_abi`
-/// reentrant C-ABI layout and discriminant snapshots, and reborrowed Rust
-/// handle layouts. Type revisions that these dimensions cannot see are covered
-/// by the stamp's format versions.
+/// reentrant C-ABI layout and discriminant snapshots, reborrowed Rust handle
+/// layouts, and [`RUSTLER_DOMAIN_LAYOUT_REVISION`]. Other type revisions that
+/// these dimensions cannot see are covered by the stamp's format versions.
 #[must_use]
 pub const fn core_word_abi_digest() -> [u8; 16] {
+    blake3_16(&core_word_digest_input())
+}
+
+const fn core_word_digest_input() -> [u8; CORE_WORD_DIGEST_INPUT_BYTES] {
     let layout_bytes: [u8; DEV_ABI_LAYOUT_BYTES] = u64_words_to_le_bytes(dev_abi_layout_words());
     let const_bytes: [u8; DEV_ABI_CONSTANTS_BYTES] =
         u64_words_to_le_bytes(dev_abi_constants_words());
@@ -349,7 +360,13 @@ pub const fn core_word_abi_digest() -> [u8; 16] {
         buf[72 + r] = rust_layout_bytes[r];
         r += 1;
     }
-    blake3_16(&buf)
+    let domain_revision = RUSTLER_DOMAIN_LAYOUT_REVISION.to_le_bytes();
+    let mut d = 0;
+    while d < 8 {
+        buf[RUSTLER_DOMAIN_REVISION_OFFSET + d] = domain_revision[d];
+        d += 1;
+    }
+    buf
 }
 
 /// Exact `64`-byte `.dreamvm_abi_stamp` verified before invoking `__dreamvm_dev_register` (`ADR 0066`).
@@ -367,8 +384,7 @@ pub struct AbiStamp {
     /// Truncated 128-bit BLAKE3 digest of `TARGET` + `PROFILE` + `OPT_LEVEL`,
     /// the SDK version, and the layout-relevant runtime features.
     pub target_profile_digest: [u8; 16],
-    /// Truncated 128-bit BLAKE3 digest over `RawWord` size and alignment,
-    /// `HeaderWord` size, `TAG_MASK`, and `CoreBifRegistration` size
+    /// Truncated 128-bit BLAKE3 digest of the layouts host and leaf share
     /// ([`core_word_abi_digest`]).
     pub core_word_digest: [u8; 16],
 }
@@ -395,7 +411,7 @@ pub enum AbiStampMismatch {
     /// Leaf `cdylib` was compiled for a different target triple, profile, SDK
     /// version, or runtime feature set.
     BuildMismatch,
-    /// `dreamvm-core-word` or `CoreBifRegistration` layout constants diverged.
+    /// A layout covered by [`core_word_abi_digest`] diverged.
     CoreWordAbiMismatch,
 }
 
@@ -429,7 +445,9 @@ impl fmt::Display for AbiStampMismatch {
             Self::CoreWordAbiMismatch => {
                 write!(
                     f,
-                    "dreamvm-core-word / CoreBifRegistration ABI layout digest mismatch"
+                    "leaf cdylib was built from DREAM sources whose shared type layouts differ \
+                     from the running host's (ABI layout digest mismatch); rebuild both from \
+                     the same sources"
                 )
             }
         }
@@ -1315,6 +1333,36 @@ mod tests {
         assert!(rust_layouts.iter().all(|&w| w > 0));
         #[cfg(not(feature = "beam-core"))]
         assert_eq!(rust_layouts, [0u64; REBORROWED_RUST_LAYOUT_WORDS]);
+    }
+
+    #[test]
+    fn a_stamp_with_another_rustler_domain_layout_is_rejected_both_ways() {
+        let current = AbiStamp::HOST;
+        let input = core_word_digest_input();
+        let (unrevised, revision) = input.split_at(RUSTLER_DOMAIN_REVISION_OFFSET);
+        assert_eq!(revision, RUSTLER_DOMAIN_LAYOUT_REVISION.to_le_bytes());
+        let older = [
+            unrevised,
+            &(RUSTLER_DOMAIN_LAYOUT_REVISION - 1).to_le_bytes(),
+        ]
+        .concat();
+
+        // Stamps made before the digest covered the domain end at `unrevised`.
+        for old_input in [unrevised, &older] {
+            let old = AbiStamp {
+                core_word_digest: blake3_16(old_input),
+                ..current
+            };
+            for (host, leaf) in [(current, old), (old, current)] {
+                let image = build_minimal_elf64_with_stamp(leaf.to_bytes(), &[]);
+                assert!(matches!(
+                    host.verify_cdylib_bytes_before_dlopen(&image),
+                    Err(PinnedDlopenError::AbiMismatch(
+                        AbiStampMismatch::CoreWordAbiMismatch
+                    ))
+                ));
+            }
+        }
     }
 
     #[test]

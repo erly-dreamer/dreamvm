@@ -191,8 +191,10 @@ reload across `dylib_gen` generations under the same development-only rules:
    `format_version = 4` and `vtable_version = 5`, `rustc -vV` BLAKE3 digest, a
    build digest covering the target, profile, `dreamvm` SDK version, and the
    runtime's layout-relevant Cargo features, and a word/ABI layout BLAKE3
-   digest covering core word types and the reentrant BIF ABI layout). Any
-   single-byte mismatch is rejected before loading or running `__dreamvm_dev_register`.
+   digest covering core word types, the reentrant BIF ABI layout, and the
+   layout revision of the per-VM state that Rustler NIFs share with the host).
+   Any single-byte mismatch is rejected before loading or running
+   `__dreamvm_dev_register`.
 2. **Leaves match the host feature set:** `dreamvm dev` builds each leaf
    against exactly the host executable's runtime features. A leaf that enables
    fewer features is built with the host's set; a leaf that needs a feature the
