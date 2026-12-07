@@ -6616,14 +6616,19 @@ run() ->
 const COMMIT_PROBE_ERL: &str = r#"
 -module(commit_probe).
 -behaviour(dreamvm_grain).
--export([activate/2, handle_call/3, handle_reminder/2, merge/3, upcast/2, upcast_entry/2]).
+-export([activate/2, handle_call/3, handle_cast/2, handle_reminder/2, merge/3, upcast/2, upcast_entry/2]).
 -export([compacting/0, journal/0, call_chain/0, snapshot/0, none/0, available/0, cents/0]).
 -export([add/0, get/0, persist/0, noreply/0, unencodable/0, bad_options/0, rewrite/0]).
 -export([total/1, add_forever/0, persist_once/0, draw_inside/0, reregister/0, cents3/0]).
 -export([hold_inside/0, nest/0, cancel_once/0, schedule_once/0, between_pages/0]).
+-export([start_persist/0, mail_while_persisting/0, persisted/0, kill_while_persisting/0]).
+-export([deep/1, persist_deep/0, persist_often/0, persist_often/2, refused_deep/0, nested_deep/0]).
+-export([start_add/0, kill_while_storing/0, no_late_answer/0, sandboxed/0]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_cast({add, N}, S) -> {noreply, S + N}.
 
 handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
 handle_call(get, _From, S) -> {reply, S};
@@ -6660,6 +6665,23 @@ handle_call(schedule, _From, S) ->
 handle_call(draw, _From, _S) ->
     Drawn = dreamvm_grain:effect(draw, fun() -> erlang:unique_integer([positive]) + 1000 end),
     {reply, Drawn, Drawn};
+%% Reports the mail that arrived during the storage call, still in its order.
+handle_call({persist_for, Driver}, _From, S) ->
+    Driver ! {persisting, self()},
+    ok = dreamvm_grain:persist(S + 1),
+    Mail = element(2, process_info(self(), messages)),
+    lists:foreach(fun(M) -> receive M -> ok end end, Mail),
+    {reply, Mail};
+handle_call(self, _From, _S) -> {reply, self()};
+%% What each kind of call does where native calls are nested as deep as they go.
+handle_call({deep, What}, _From, S) -> {reply, deep(What), S + 1};
+%% Commits although its storage call raised.
+handle_call(persist_deep, _From, S) ->
+    refused = deep({persist, S + 1}),
+    drawn = dreamvm_grain:effect(after_it, fun() -> drawn end),
+    {reply, S + 1, S + 1};
+handle_call({persist_often, N}, _From, S) ->
+    {reply, persist_often(N, S)};
 handle_call(noreply, _From, _S) -> noreply;
 handle_call({noreply, N}, _From, S) -> {noreply, S + N};
 %% The nested turn changes the state this one was given.
@@ -6710,6 +6732,140 @@ nest() ->
 cancel_once() -> once(cancel).
 schedule_once() -> once(schedule).
 unencodable() -> ask(unencodable).
+
+start_persist() ->
+    Self = self(),
+    spawn(fun() ->
+        Driver = self(),
+        Asker = spawn(fun() -> Driver ! {answer, ask({persist_for, Driver})} end),
+        Grain = receive {persisting, G} -> G end,
+        persistent_term:put({?MODULE, persisting}, {Grain, Driver}),
+        Self ! started,
+        Answer = receive {answer, A} -> A end,
+        receive {answer_to, To} -> To ! {Asker, Answer} end
+    end),
+    receive started -> ok end.
+
+mail_while_persisting() ->
+    {Grain, _} = persistent_term:get({?MODULE, persisting}),
+    [Grain ! M || M <- [one, two]],
+    %% Nothing but this mail is in the mailbox, and none of it ends the wait.
+    {messages, [one, two]} = process_info(Grain, messages),
+    {status, waiting} = process_info(Grain, status),
+    ok.
+
+persisted() ->
+    {_, Driver} = persistent_term:get({?MODULE, persisting}),
+    Driver ! {answer_to, self()},
+    receive {_Asker, [one, two]} -> ok end.
+
+%% The store still holds the write when the grain dies and its caller hears of it.
+kill_while_persisting() ->
+    {Grain, Driver} = persistent_term:get({?MODULE, persisting}),
+    Ref = monitor(process, Grain),
+    exit(Grain, kill),
+    receive {'DOWN', Ref, process, Grain, killed} -> ok end,
+    Driver ! {answer_to, self()},
+    receive {_Asker, {error, {handoff_failed, _}}} -> ok end.
+
+%% Nests native calls up to the VM's limit, where a storage call cannot suspend either.
+deep(What) ->
+    try commit_probe_nest:hop(What)
+    catch
+        error:system_limit ->
+            try at_limit(What) of
+                Done -> Done
+            catch
+                error:system_limit:Stack -> refused(Stack)
+            end
+    end.
+
+at_limit({persist, New}) -> dreamvm_grain:persist(New);
+at_limit(effect) -> dreamvm_grain:effect(side, fun() -> side_effect(), done end);
+at_limit(call) -> dreamvm_grain:call({commit_probe, <<"other">>}, {add, 1}, 10000);
+at_limit(cast) -> dreamvm_grain:cast({commit_probe, <<"other">>}, {add, 1});
+at_limit(cold_cast) -> dreamvm_grain:cast({commit_probe, <<"cold">>}, {add, 1});
+at_limit(own) -> element(1, ask({add, 1})).
+
+side_effect() -> persistent_term:put({?MODULE, side_effect}, true).
+
+%% The exception gives neither this process nor another anything that starts the refused call.
+refused([{_, Function, Args, _} | _] = Stack) ->
+    true = Function =/= '__await_io__',
+    Await = fun(Id) ->
+        try '__dreamvm_host':'__await_io__'(Id) of Started -> {started, Started}
+        catch error:_ -> refused
+        end
+    end,
+    Given = [Stack, {some, 1}] ++ [A || Args =/= [], is_list(Args), A <- Args],
+    Self = self(),
+    {Other, Ref} = spawn_monitor(fun() -> Self ! {self(), [Await(G) || G <- Given]} end),
+    receive {'DOWN', Ref, process, Other, normal} -> ok end,
+    Tried = receive {Other, T} -> T end,
+    [] = [X || X <- Tried ++ [Await(G) || G <- Given], X =/= refused],
+    refused.
+
+%% An effect whose result could not be journaled does not happen.
+refused_deep() ->
+    0 = total(<<"other">>),
+    lists:foreach(
+        fun(What) ->
+            {error, {handoff_failed, <<"the VM refused a storage call", _/binary>>}} =
+                ask({deep, What})
+        end,
+        [effect, call, cast, cold_cast]
+    ),
+    false = persistent_term:get({?MODULE, side_effect}, false),
+    [0, 0] = [total(Id) || Id <- [<<"other">>, <<"cold">>]],
+    ok.
+
+%% Neither does a nested turn that could not be stored, while the turn around it commits.
+nested_deep() ->
+    error = ask({deep, own}),
+    1 = ask(get),
+    ok.
+
+start_add() ->
+    Grain = ask(self),
+    Asker = spawn(fun() ->
+        Answer = add_forever(),
+        receive {answer_to, To} -> To ! {self(), Answer} end,
+        receive {mail_to, Late} -> Late ! {self(), process_info(self(), messages)} end
+    end),
+    persistent_term:put({?MODULE, adding}, {Grain, Asker}),
+    ok.
+
+kill_while_storing() ->
+    {Grain, Asker} = persistent_term:get({?MODULE, adding}),
+    Ref = monitor(process, Grain),
+    exit(Grain, kill),
+    receive {'DOWN', Ref, process, Grain, killed} -> ok end,
+    Asker ! {answer_to, self()},
+    receive
+        {Asker, {error, {handoff_failed, <<"the BEAM grain activation stopped", _/binary>>}}} -> ok
+    end.
+
+no_late_answer() ->
+    {_, Asker} = persistent_term:get({?MODULE, adding}),
+    Asker ! {mail_to, self()},
+    receive {Asker, {messages, []}} -> ok end.
+
+sandboxed() ->
+    undef = try commit_probe_nest:hop(persist) catch error:Denied -> Denied end,
+    false = erlang:function_exported(commit_probe_nest, hop, 1),
+    5 = ask({add, 5}),
+    {ok, 50} = ask({persist, 50}),
+    ok.
+
+persist_often() -> ask({persist_often, 5000}).
+persist_often(0, S) -> S;
+persist_often(N, S) ->
+    ok = dreamvm_grain:persist(S + 1),
+    persist_often(N - 1, dreamvm_grain:state()).
+
+persist_deep() ->
+    {error, {handoff_failed, <<"the VM refused a storage call", _/binary>>}} = ask(persist_deep),
+    ok.
 rewrite() -> dreamvm_grain:rewrite(commit_probe).
 total(Id) -> dreamvm_grain:call({commit_probe, Id}, get, 10000).
 
@@ -7327,6 +7483,211 @@ fn beam_panicking_store_answers_the_caller() {
         assert_error(probe(&mut vm, "add_forever"));
         assert_eq!(eval_int(&mut vm, "commit_probe", "get"), left);
     }
+}
+
+/// Holds each snapshot write: reports that it began, then waits for the returned sender to
+/// release it or be dropped.
+fn hold_snapshots(
+    store: &MemStore,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use dreamvm_core_actor::grain::FaultOp;
+
+    let (began_tx, began) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    store.hook(move |call| {
+        if call.is(grain_support::At::Before, FaultOp::PutSnapshot) {
+            let _ = began_tx.send(());
+            let _ = released.lock().expect("unpoisoned").recv();
+        }
+        Ok(())
+    });
+    (began, release)
+}
+
+/// A grain waiting for storage is suspended in the VM: its answer passes by the mailbox, and
+/// mail that arrives meanwhile neither ends the wait nor is lost.
+#[test]
+fn beam_storage_wait_leaves_the_mailbox_alone() {
+    let probe_grain = CommitProbe::compile("snapshot");
+    let (mut vm, _host) = probe_grain.start();
+    let (began, release) = hold_snapshots(&probe_grain.store);
+    assert_eval_ok(&mut vm, "commit_probe", "start_persist");
+    began.recv_timeout(HANG).expect("the write began");
+    assert_eval_ok(&mut vm, "commit_probe", "mail_while_persisting");
+    drop(release);
+    assert_eval_ok(&mut vm, "commit_probe", "persisted");
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 1);
+}
+
+/// A grain killed while it waits for storage exits at once, and its caller hears of it while
+/// the store still holds the write. The answer that comes later finds nobody, and the grain
+/// starts again.
+#[test]
+fn beam_grain_killed_during_a_storage_wait_exits_at_once() {
+    let probe_grain = CommitProbe::compile("snapshot");
+    let (mut vm, _host) = probe_grain.start();
+    let (began, release) = hold_snapshots(&probe_grain.store);
+    assert_eval_ok(&mut vm, "commit_probe", "start_persist");
+    began.recv_timeout(HANG).expect("the write began");
+    assert_eval_ok(&mut vm, "commit_probe", "kill_while_persisting");
+    drop(release);
+    let restarted = eval_int(&mut vm, "commit_probe", "get");
+    assert!(
+        matches!(restarted, 0 | 1),
+        "the write may have landed: {restarted}"
+    );
+}
+
+/// A worker pool that takes no more jobs, as once its Tokio runtime has stopped, fails the
+/// storage call instead of leaving the process suspended.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_refused_storage_job_answers_the_caller() {
+    let probe_grain = CommitProbe::compile("journal");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let (mut vm, _host) = {
+        let _entered = runtime.enter();
+        probe_grain.start()
+    };
+    assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 0);
+    runtime.shutdown_background();
+    assert_error(probe(&mut vm, "add_forever"));
+}
+
+#[cfg(feature = "jit")]
+struct PoolJit(dreamvm_core_jit::SharedJitEngine);
+
+#[cfg(feature = "jit")]
+impl dreamvm_host_runtime::core_vm::CoreJitBackend for PoolJit {
+    fn run_cluster_until_quiescent(
+        &mut self,
+        cluster: &mut dreamvm_core_exec::SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, String> {
+        self.0
+            .run_sim_cluster_tiered_until_quiescent(cluster, reduction_budget, max_turns)
+            .map_err(|e| e.to_string())
+    }
+
+    fn multi_pool_beam_factory(
+        &self,
+        reduction_budget: u32,
+    ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
+        Some(self.0.custom_beam_factory(reduction_budget))
+    }
+}
+
+/// Storage calls made from natively compiled code suspend and resume like interpreted ones:
+/// each entry below returns from a wait to the compiled loop that makes the calls.
+#[cfg(feature = "jit")]
+#[test]
+fn beam_storage_waits_resume_compiled_code() {
+    let probe_grain = CommitProbe::compile("snapshot");
+    let (mut vm, _host) = probe_grain.start();
+    let engine = dreamvm_core_jit::SharedJitEngine::new(false).expect("JIT engine");
+    vm.set_jit_backend(Some(Box::new(PoolJit(engine.clone()))));
+    assert_eq!(eval_int(&mut vm, "commit_probe", "persist_often"), 5000);
+    // The loop that makes the storage calls is what has to be compiled.
+    let persist_often = || {
+        let (code, atoms) = (vm.code_server(), vm.atoms());
+        let probe = code.get_active(atoms.intern("commit_probe"));
+        let probe = probe.expect("loaded");
+        let entry = probe.find_export(atoms.intern("persist_often"), 2);
+        let entry = entry.expect("exported");
+        probe.native_entry_for_call(entry, 2).is_some()
+    };
+    wait_until("the calling function compiles", persist_often);
+    let entered = engine.native_entry_count();
+    assert_eq!(eval_int(&mut vm, "commit_probe", "persist_often"), 10_000);
+    let resumed = engine.native_entry_count() - entered;
+    assert!(resumed >= 5000, "entered compiled code {resumed} times");
+}
+
+#[dreamvm_bif_macro::bif(module = "commit_probe_nest", name = "hop", typed)]
+async fn commit_probe_hop(
+    cx: &mut dreamvm_host_runtime::reentrant_bif::BifAsyncCtx<'_>,
+    what: OwnedTerm,
+) -> Result<Atom, dreamvm_host_runtime::reentrant_bif::BifCallError> {
+    cx.apply("commit_probe", "deep", &[what]).await
+}
+
+/// Where native calls are nested as deep as the VM allows, a storage call raises and writes
+/// nothing. A turn that catches the exception does not commit as if the call had worked.
+#[test]
+fn beam_turn_with_a_refused_storage_call_does_not_commit() {
+    for options in ["snapshot", "journal"] {
+        let probe_grain = CommitProbe::compile(options);
+        let (mut vm, _host) = probe_grain.start();
+        assert_eval_ok(&mut vm, "commit_probe", "persist_deep");
+        assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 0, "{options}");
+    }
+}
+
+/// At that depth an effect, a call or a cast whose result the turn could not journal is
+/// refused before it happens.
+#[test]
+fn beam_unrecordable_effects_are_refused_before_they_run() {
+    let (mut vm, _host) = CommitProbe::compile("journal").start();
+    assert_eval_ok(&mut vm, "commit_probe", "refused_deep");
+}
+
+/// A reentrant turn that starts at that depth fails before its handler runs.
+#[test]
+fn beam_nested_turn_too_deep_to_store_does_not_run() {
+    let (mut vm, _host) = CommitProbe::compile("call_chain").start();
+    assert_eval_ok(&mut vm, "commit_probe", "nested_deep");
+}
+
+/// A grain killed while storage starts or commits its turn leaves no caller waiting for the
+/// write, and the write that ends later answers nobody.
+#[test]
+fn beam_grain_killed_at_a_journal_write_answers_its_caller() {
+    use dreamvm_core_actor::grain::FaultOp;
+
+    for (boundary, nth) in [("begin", 0), ("commit", 1)] {
+        let probe_grain = CommitProbe::compile("journal");
+        let (mut vm, _host) = probe_grain.start();
+        assert_eq!(eval_int(&mut vm, "commit_probe", "get"), 0);
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        let writes = std::sync::atomic::AtomicUsize::new(0);
+        // `start_add` asks for the PID first, which is a journaled turn of two writes.
+        probe_grain.store.hook(move |call| {
+            if call.is(grain_support::At::Before, FaultOp::AppendJournal)
+                && writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 + nth
+            {
+                let _ = began_tx.send(());
+                let _ = released.lock().expect("unpoisoned").recv();
+                let _ = ended_tx.send(());
+            }
+            Ok(())
+        });
+        assert_eval_ok(&mut vm, "commit_probe", "start_add");
+        began.recv_timeout(HANG).expect(boundary);
+        assert_eval_ok(&mut vm, "commit_probe", "kill_while_storing");
+        drop(release);
+        ended.recv_timeout(HANG).expect(boundary);
+        let restarted = eval_int(&mut vm, "commit_probe", "get");
+        assert!(matches!(restarted, 0 | 5), "{boundary}: {restarted}");
+        assert_eval_ok(&mut vm, "commit_probe", "no_late_answer");
+    }
+}
+
+/// A sandbox that admits grains but no reentrant native functions still lets them wait for
+/// storage.
+#[test]
+fn beam_grain_storage_works_where_reentrant_bifs_are_denied() {
+    use dreamvm_core_bif::{SandboxPolicy, SandboxSurface};
+
+    let (mut vm, _host) = CommitProbe::compile("journal").start();
+    let policy =
+        SandboxPolicy::for_surface(SandboxSurface::TrustedNode).with_allow_reentrant_bifs(false);
+    vm.code_server().set_sandbox_policy(policy);
+    assert_eval_ok(&mut vm, "commit_probe", "sandboxed");
 }
 
 /// A store that panics while a reminder's turn commits leaves the reminder to be delivered

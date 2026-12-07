@@ -32,12 +32,16 @@ use dreamvm_core_actor::grain::{
 };
 use dreamvm_core_actor::grain::{CancelReceipt, DedupEntry, EffectStep, RewriteLoadOutcome};
 use dreamvm_core_actor::{
-    DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
-    instant_after,
+    AsyncFunOutcome, DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts,
+    SpawnTarget, instant_after,
 };
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::CoreBifEnv;
-use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_bif::yielding::trap_to;
+use dreamvm_core_bif::{
+    BifErr, BifRet, BifVal, CoreBifContinuation, CoreBifParksCaller, CoreBifRegistration,
+    PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_exec::CodeServerView;
 use dreamvm_core_heap::bigint::{from_u64, from_u128};
@@ -72,6 +76,8 @@ use crate::grain_host::{
     encode_grain_bytes, is_fence_error, is_idle, lock, mint_128_token, read_lock,
     wait_sync_reply_for, wait_sync_slot, write_lock,
 };
+use crate::oneshot::{self, OneshotReceiver, OneshotSender};
+use crate::reentrant_bif::{box_async_task, unreachable_reentrant_bif_stub};
 
 /// The first bytes of a grain ID that holds the ETF encoding of an Erlang ID: a zero tag
 /// followed by the ETF version byte. A non-binary ID is stored this way, and so is a binary
@@ -115,12 +121,13 @@ impl BeamVmAttachment {
 
 /// The grain host that a VM's process exits report to.
 ///
-/// When `live_grains == 0`, `on_process_exit` returns immediately after one relaxed atomic
-/// load without touching any lock (zero exit-path tax on non-grain workloads). Uses `RwLock`
+/// `live` counts grain processes and storage calls waiting to start. While it is 0,
+/// `on_process_exit` returns after one relaxed atomic load without touching any lock (zero
+/// exit-path tax on non-grain workloads). Uses `RwLock`
 /// so recreating a `GrainHost` on the same `AtomTable` re-attaches cleanly.
 #[derive(Default)]
 pub(crate) struct GrainExitWatch {
-    live_grains: AtomicUsize,
+    live: AtomicUsize,
     host: RwLock<Weak<GrainHost>>,
 }
 
@@ -130,21 +137,21 @@ impl GrainExitWatch {
     }
 
     pub(crate) fn inc_live(&self) {
-        self.live_grains.fetch_add(1, Ordering::Relaxed);
+        self.live.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn dec_live(&self) {
         let _ = self
-            .live_grains
+            .live
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(1))
             });
     }
 
     /// The VM's process `pid` has exited: retire the grain activation it ran, if any, so
-    /// the mail it never ran is answered now.
+    /// the mail it never ran is answered now, and free a storage call it never started.
     pub(crate) fn on_process_exit(&self, pid: RawWord) {
-        if self.live_grains.load(Ordering::Relaxed) == 0 {
+        if self.live.load(Ordering::Relaxed) == 0 {
             return;
         }
         let host_opt = self
@@ -152,10 +159,11 @@ impl GrainExitWatch {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .upgrade();
-        if let Some(host) = host_opt
-            && let Some(actor) = host.beam.actor_for_pid(pid)
-        {
-            host.retire_exited_beam_actor(&actor);
+        if let Some(host) = host_opt {
+            if let Some(actor) = host.beam.actor_for_pid(pid) {
+                host.retire_exited_beam_actor(&actor);
+            }
+            drop(host.beam.take_pending_io(pid, None));
         }
     }
 }
@@ -397,6 +405,44 @@ impl Drop for CancelTokenGuard {
     }
 }
 
+/// A BEAM caller that a worker thread answers. Dropped unanswered, as when no worker takes
+/// the job, it answers with an error.
+struct WorkerCaller {
+    host: Arc<GrainHost>,
+    caller: Option<PendingCaller>,
+}
+
+impl WorkerCaller {
+    fn resolve(&mut self, res: Result<Vec<u8>, GrainError>) {
+        if let Some(caller) = self.caller.take()
+            && let Some((atoms, dir, _, nodes)) = self.host.beam.vm_handles()
+        {
+            caller.resolve_bytes(&self.host, &atoms, &dir, &nodes, res);
+        }
+    }
+}
+
+impl Drop for WorkerCaller {
+    fn drop(&mut self) {
+        self.resolve(Err(worker_failed()));
+    }
+}
+
+/// Runs a job when dropped: on the worker that takes it, or at once where none does.
+struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            job();
+        }
+    }
+}
+
+fn worker_failed() -> GrainError {
+    GrainError::HandoffFailed("grain storage worker failed".into())
+}
+
 enum BeamInboundKind {
     Call {
         chain_id: ChainId,
@@ -636,6 +682,9 @@ struct BeamActorCell {
     /// its turns run on in `state`.
     main_aside: Option<(BranchId, Option<Arc<DetachedTermSlab>>)>,
     turn_stack: Vec<BeamTurnFrame>,
+    /// Who waits for the turn that storage is starting or committing, which `turn_stack`
+    /// does not hold. The process is suspended meanwhile, so there is at most one.
+    storing: TurnWaiters,
     replay_effects: Vec<Vec<u8>>,
     replay_idx: usize,
     in_branch_replay: bool,
@@ -724,6 +773,8 @@ pub(crate) struct BeamGrainActor {
     snapshot_requested: AtomicBool,
     journal_records_since_snapshot: AtomicUsize,
     zombie_killed: AtomicBool,
+    /// A storage call of the running turn was refused. See [`Self::take_refused_io`].
+    refused_io: AtomicBool,
     turns_completed: AtomicU64,
     last_active_mono_ms: AtomicU64,
     /// [`BeamGrainType::runs_as`] of the type this activation started from.
@@ -772,6 +823,16 @@ impl BeamGrainActor {
         }
         let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.stopped_with.is_none() && cell.forwarding.stub_reply().is_none()
+    }
+
+    /// What a turn fails with when the VM refused to suspend its process for a storage
+    /// call, as at the limit on nested native calls. The call raised and wrote nothing, so a
+    /// handler that caught the exception must not commit as if it had.
+    fn take_refused_io(&self, beam: &BeamGrainState) -> Option<GrainError> {
+        let unstarted = beam.take_pending_io(self.pid, None).is_some();
+        let refused = self.refused_io.swap(false, Ordering::AcqRel) || unstarted;
+        refused
+            .then(|| GrainError::HandoffFailed("the VM refused a storage call of the turn".into()))
     }
 
     /// Whether a handoff has asked the activation to freeze.
@@ -889,6 +950,8 @@ pub(crate) struct BeamGrainState {
     live_beam_grain_pids: AtomicUsize,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     pending_call_cancels: Mutex<HashMap<u64, PendingCallCancel>>,
+    /// Storage calls whose process has yet to suspend, by its PID. See [`suspend_for_io`].
+    pending_io: Mutex<HashMap<u64, PendingIo>>,
 }
 
 impl BeamGrainState {
@@ -913,7 +976,45 @@ impl BeamGrainState {
             live_beam_grain_pids: AtomicUsize::new(0),
             actors_by_token: Mutex::new(HashMap::new()),
             pending_call_cancels: Mutex::new(HashMap::new()),
+            pending_io: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn with_exit_watch(&self, note: impl FnOnce(&GrainExitWatch)) {
+        if let Some(watch) = lock(&self.exit_watch).as_ref() {
+            note(watch);
+        }
+    }
+
+    /// Keep `io` until process `pid` starts it, and return one it left unstarted.
+    fn put_pending_io(&self, pid: RawWord, io: PendingIo) -> Option<PendingIo> {
+        let unstarted = lock(&self.pending_io).insert(pid.0, io);
+        if unstarted.is_none() {
+            self.with_exit_watch(GrainExitWatch::inc_live);
+        }
+        unstarted
+    }
+
+    fn has_pending_io(&self, pid: RawWord, id: u64) -> bool {
+        lock(&self.pending_io)
+            .get(&pid.0)
+            .is_some_and(|io| io.id == id)
+    }
+
+    /// Take the storage call process `pid` has not started: the one with `id`, or any. The
+    /// caller drops it unlocked, as that may answer a grain's callers.
+    fn take_pending_io(&self, pid: RawWord, id: Option<u64>) -> Option<PendingIo> {
+        let taken = {
+            let mut pending = lock(&self.pending_io);
+            if id.is_some_and(|id| pending.get(&pid.0).is_none_or(|io| io.id != id)) {
+                return None;
+            }
+            pending.remove(&pid.0)
+        };
+        if taken.is_some() {
+            self.with_exit_watch(GrainExitWatch::dec_live);
+        }
+        taken
     }
 
     pub(crate) fn bind_atoms(&self, atoms: &Arc<AtomTable>) {
@@ -948,14 +1049,7 @@ impl BeamGrainState {
             .is_none();
         if was_absent {
             self.live_beam_grain_pids.fetch_add(1, Ordering::Relaxed);
-            if let Some(watch) = self
-                .exit_watch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                watch.inc_live();
-            }
+            self.with_exit_watch(GrainExitWatch::inc_live);
         }
     }
 
@@ -971,14 +1065,7 @@ impl BeamGrainState {
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
                         Some(c.saturating_sub(1))
                     });
-            if let Some(watch) = self
-                .exit_watch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                watch.dec_live();
-            }
+            self.with_exit_watch(GrainExitWatch::dec_live);
         }
         removed
     }
@@ -1128,6 +1215,11 @@ impl BeamGrainState {
         self.stop_all_actors(host);
         let types = core::mem::take(&mut *write_lock(&self.types));
         drop(types);
+        // Each holds the host.
+        let unstarted: Vec<u64> = lock(&self.pending_io).keys().copied().collect();
+        for pid in unstarted {
+            drop(self.take_pending_io(RawWord(pid), None));
+        }
         self.filesystem_stores
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1698,33 +1790,192 @@ fn build_on_owner(
     root
 }
 
-/// The answer a BEAM process waits for after a BIF returned `{wait_io, OpId}`, delivered by
-/// the storage worker as `{'$dreamvm_grain_io', OpId, Result}`.
+/// Storage work that a process starts once the VM has suspended it.
+struct PendingIo {
+    id: u64,
+    start: Box<dyn FnOnce() -> OneshotReceiver<DetachedTerm> + Send>,
+}
+
+macro_rules! suspending_bifs {
+    ($($function:literal / $arity:literal),* $(,)?) => {$(
+        inventory::submit! {
+            CoreBifParksCaller {
+                module: "__dreamvm_host",
+                function: $function,
+                arity: $arity,
+            }
+        }
+    )*};
+}
+
+// Every function that calls `suspend_for_io` or `refuse_unrecordable`: only the synchronized
+// call path knows whether the process can suspend.
+suspending_bifs! {
+    "__bif_pre_outbound_call__" / 0,
+    "__bif_dispatch_cast__" / 2,
+    "__bif_persist__" / 1,
+    "__bif_try_replay_effect__" / 1,
+    "__bif_record_effect__" / 1,
+    "__bif_schedule_reminder__" / 3,
+    "__bif_cancel_reminder__" / 1,
+    "__bif_rewrite_page__" / 2,
+    "__bif_rewrite_commit_item__" / 3,
+    "__actor_finish_merge__" / 2,
+    "__actor_finish_replay_turn__" / 4,
+    "__actor_begin_turn__" / 2,
+    "__actor_commit_turn__" / 5,
+    "__actor_finalize_passivate__" / 4,
+}
+
+/// Suspend the calling process until `job`, run off the scheduler, answers its [`IoReply`].
+/// The BIF's caller gets the answer as the BIF's result.
 ///
-/// Dropping it unanswered means the worker failed, so the outcome of its write is unknown: a
-/// grain activation stops, and any other process gets an error. Nothing reads an answer sent
-/// after the process exited.
+/// A process nested too deep to suspend gets `system_limit`, and the job is dropped. Otherwise
+/// the host keeps the job for that process alone. Should the VM still refuse the suspension,
+/// the job is dropped with the process, at its next storage call, or when its turn ends.
+fn suspend_for_io<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &Arc<GrainHost>,
+    job: impl FnOnce(IoReply) + Send + 'static,
+) -> BifRet<'call> {
+    suspend_for_io_on(env, host, job, |host, job| host.spawn_blocking_io(job))
+}
+
+/// [`suspend_for_io`] with the job started by `spawn`.
+fn suspend_for_io_on<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &Arc<GrainHost>,
+    job: impl FnOnce(IoReply) + Send + 'static,
+    spawn: fn(&GrainHost, Box<dyn FnOnce() + Send>),
+) -> BifRet<'call> {
+    let caller_pid = env.self_pid;
+    let note_refused = || {
+        if let Some(actor) = host.beam.actor_for_pid(caller_pid) {
+            actor.refused_io.store(true, Ordering::Release);
+        }
+    };
+    if !env.can_suspend_reentrant() {
+        note_refused();
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    let id = host.next_seq();
+    let host_start = Arc::clone(host);
+    let start = Box::new(move || {
+        let (answer, answered) = oneshot::channel();
+        let io = IoReply {
+            host: Arc::clone(&host_start),
+            caller_pid,
+            answer: Some(answer),
+        };
+        spawn(&host_start, Box::new(move || job(io)));
+        answered
+    });
+    // The exit of this process frees the job even if no grain process ever started here.
+    host.beam.attach_exit_watch(host, env.atoms);
+    let unstarted = host
+        .beam
+        .put_pending_io(caller_pid, PendingIo { id, start });
+    if unstarted.is_some() {
+        note_refused();
+    }
+    drop(unstarted);
+    let id = env.alloc_u64(id);
+    trap_to("__dreamvm_host", "__await_io__", &[id])
+}
+
+/// Refuse to run a live effect of `actor`'s turn whose result its process, nested too deep to
+/// suspend, could not journal afterwards.
+fn refuse_unrecordable<'call>(
+    env: &CoreBifEnv<'_, 'call, '_>,
+    actor: &BeamGrainActor,
+) -> Option<BifRet<'call>> {
+    if env.can_suspend_reentrant() || !record_live_effect_needs_io(actor) {
+        return None;
+    }
+    actor.refused_io.store(true, Ordering::Release);
+    Some(BifRet::err(BifErr::SystemLimit))
+}
+
+/// `'__dreamvm_host':'__await_io__'(Id)`: start the storage call `Id` that [`suspend_for_io`]
+/// left for this process, and return its answer. Any other ID or process gets `badarg`.
+///
+/// stability: internal
+fn start_await_io<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+    caller: RawWord,
+    _dylib_gen: u32,
+    _dev_entry_id: u64,
+) -> Result<PreparedReentrantBox, ReentrantStartErr> {
+    let host = GrainHost::for_atoms(env.atoms);
+    let pending = args
+        .first()
+        .and_then(|id| env.as_u64(id.raw()))
+        .zip(host)
+        .filter(|(id, host)| host.beam.has_pending_io(caller, *id));
+    let (id, host) = pending.ok_or(ReentrantStartErr::Fast(BifErr::BadArg))?;
+    // The VM can still refuse the suspension, so the job stays with the host until it runs.
+    Ok(box_async_task(move |_| {
+        let answered = host
+            .beam
+            .take_pending_io(caller, Some(id))
+            .map(|io| (io.start)());
+        Box::pin(async move {
+            if let Some(answered) = answered
+                && let Ok(answer) = answered.await
+            {
+                return AsyncFunOutcome::Returned(answer);
+            }
+            // Unanswered only once the host or the VM has stopped, and this process with it.
+            core::future::pending().await
+        })
+    }))
+}
+
+inventory::submit! {
+    CoreBifContinuation {
+        module: "__dreamvm_host",
+        function: "__await_io__",
+        arity: 1,
+    }
+}
+
+inventory::submit! {
+    CoreBifRegistration {
+        module: "__dreamvm_host",
+        function: "__await_io__",
+        arity: 1,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: true,
+        func: unreachable_reentrant_bif_stub,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+        reentrant: Some(ReentrantBifEntry {
+            schedule: ReentrantBifSchedule::Async,
+            start: start_await_io,
+            error_info_module: None,
+            dev_entry_id: 0,
+        }),
+    }
+}
+
+/// The answer a process suspended by [`suspend_for_io`] waits for.
+///
+/// Dropping it unanswered means the worker failed or refused the job, so the outcome of its
+/// write is unknown: a grain activation stops, and any other process gets an error. An
+/// answer to a process that has exited is discarded.
 struct IoReply {
     host: Arc<GrainHost>,
     caller_pid: RawWord,
-    op_id: u64,
-    answered: bool,
+    answer: Option<OneshotSender<DetachedTerm>>,
 }
 
 impl IoReply {
-    fn new(host: &Arc<GrainHost>, caller_pid: RawWord) -> Self {
-        Self {
-            host: Arc::clone(host),
-            caller_pid,
-            op_id: host.next_seq(),
-            answered: false,
-        }
-    }
-
-    /// Send the result `build` makes, or its error as `{error, Reason}`.
+    /// Answer with the result `build` makes, or its error as `{error, Reason}`.
     fn deliver(
         self,
-        dir: &PidSlotDirectory,
         atoms: &AtomTable,
         build: impl FnOnce(&mut HeapMut<'_>) -> Result<RawWord, GrainError>,
     ) {
@@ -1732,36 +1983,23 @@ impl IoReply {
         let result = build_on_owner(&mut owner, |heap| {
             build(heap).unwrap_or_else(|err| alloc_error_on_heap_mut(heap, atoms, &err))
         });
-        self.deliver_owned(dir, atoms, owner, result);
+        self.deliver_owned(owner, result);
     }
 
-    /// Send `result`, which `owner` holds.
-    fn deliver_owned(
-        mut self,
-        dir: &PidSlotDirectory,
-        atoms: &AtomTable,
-        mut owner: RegionOwner,
-        result: RawWord,
-    ) {
-        let msg = build_on_owner(&mut owner, |heap| {
-            let tag = RawWord::atom(atoms.intern("$dreamvm_grain_io"));
-            let op_w = from_u64(heap, self.op_id);
-            heap.alloc_tuple(&[tag, op_w, result])
-        });
-        self.answered = true;
-        deliver_detached_to_pid(
-            dir,
-            self.caller_pid,
-            DetachedTerm::from_owner(&mut owner, msg),
-        );
+    /// Answer with `result`, which `owner` holds.
+    fn deliver_owned(mut self, mut owner: RegionOwner, result: RawWord) {
+        let result = DetachedTerm::from_owner(&mut owner, result);
+        if let Some(answer) = self.answer.take() {
+            let _ = answer.send(result);
+        }
     }
 
-    fn deliver_atom(self, dir: &PidSlotDirectory, atoms: &AtomTable, result: &str) {
-        self.deliver(dir, atoms, |_| Ok(RawWord::atom(atoms.intern(result))));
+    fn deliver_atom(self, atoms: &AtomTable, result: &str) {
+        self.deliver(atoms, |_| Ok(RawWord::atom(atoms.intern(result))));
     }
 
-    fn deliver_zombie_killed(self, dir: &PidSlotDirectory, atoms: &AtomTable, err: &GrainError) {
-        self.deliver(dir, atoms, |heap| {
+    fn deliver_zombie_killed(self, atoms: &AtomTable, err: &GrainError) {
+        self.deliver(atoms, |heap| {
             let z = RawWord::atom(atoms.intern("zombie_killed"));
             let e = alloc_error_on_heap_mut(heap, atoms, err);
             Ok(heap.alloc_tuple(&[z, e]))
@@ -1771,39 +2009,25 @@ impl IoReply {
 
 impl Drop for IoReply {
     fn drop(&mut self) {
-        if self.answered {
-            return;
-        }
-        let host = Arc::clone(&self.host);
-        let Some((atoms, dir, _, nodes)) = host.beam.vm_handles() else {
+        let Some(answer) = self.answer.take() else {
             return;
         };
-        let retry = Self {
-            host: Arc::clone(&host),
+        let Some((atoms, dir, _, nodes)) = self.host.beam.vm_handles() else {
+            return;
+        };
+        let reply = Self {
+            host: Arc::clone(&self.host),
             caller_pid: self.caller_pid,
-            op_id: self.op_id,
-            answered: true,
+            answer: Some(answer),
         };
-        let err = GrainError::HandoffFailed("grain storage worker failed".into());
-        match host.beam.actor_for_pid(self.caller_pid) {
+        let err = worker_failed();
+        match self.host.beam.actor_for_pid(self.caller_pid) {
             Some(actor) => {
-                abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-                retry.deliver_zombie_killed(&dir, &atoms, &err);
+                abort_beam_actor_as_zombie(&self.host, &actor, &atoms, &dir, &nodes, &err);
+                reply.deliver_zombie_killed(&atoms, &err);
             }
-            None => retry.deliver(&dir, &atoms, |_| Err(err)),
+            None => reply.deliver(&atoms, |_| Err(err)),
         }
-    }
-}
-
-fn ret_wait_io<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, op_id: u64) -> BifRet<'call> {
-    let wait_io = (|| -> Result<RawWord, BifErr> {
-        let tag = env.intern_atom("wait_io")?;
-        let id_w = env.alloc_u64(op_id);
-        env.alloc_tuple(&[tag, id_w])
-    })();
-    match wait_io {
-        Ok(w) => env.ret_raw(w),
-        Err(e) => BifRet::err(e),
     }
 }
 
@@ -2142,6 +2366,7 @@ fn prepare_beam_actor<'a>(
             state_rev: 0,
             main_aside: None,
             turn_stack: Vec::new(),
+            storing: TurnWaiters::default(),
             replay_effects: Vec::new(),
             replay_idx: 0,
             in_branch_replay: false,
@@ -2172,6 +2397,7 @@ fn prepare_beam_actor<'a>(
         snapshot_requested: AtomicBool::new(false),
         journal_records_since_snapshot: AtomicUsize::new(initial_journal_len),
         zombie_killed: AtomicBool::new(false),
+        refused_io: AtomicBool::new(false),
         turns_completed: AtomicU64::new(0),
         last_active_mono_ms: AtomicU64::new(current_monotonic_ms()),
         runs_as: beam_type.runs_as,
@@ -3197,7 +3423,8 @@ fn abort_beam_actor_as_zombie(
 }
 
 /// Unregister the stopped activation `actor` and answer its work: the turns it started, and
-/// the callers coalesced on them, fail with `turn_err`; the mail it never ran, its merge, and
+/// the callers coalesced on them, fail with `turn_err`; the caller of a turn that storage is
+/// still writing learns that its outcome is unknown; the mail it never ran, its merge, and
 /// later mail that reaches it fail with `queued_err`.
 fn settle_stopped_beam_actor(
     host: &GrainHost,
@@ -3211,20 +3438,30 @@ fn settle_stopped_beam_actor(
     actor.end_boot(&Err(queued_err.clone()));
     host.beam.unregister_actor(host, actor);
 
-    let (drained_frames, drained_envs, drained_forwarding, live_merge, passivations) = {
+    let (storing, drained_frames, drained_envs, drained_forwarding, live_merge, passivations) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.state = None;
         if cell.stopped_with.is_none() {
             cell.stopped_with = Some(queued_err.clone());
         }
+        let storing = core::mem::take(&mut cell.storing);
         let frames = core::mem::take(&mut cell.turn_stack);
         let envs: Vec<BeamInboundKind> =
             core::mem::take(&mut cell.envelopes).into_values().collect();
         cell.forwarding.begin_freeze();
         let fwd = cell.forwarding.drain_stub_queue();
         let passivations = cell.take_all_passivation_waiters();
-        (frames, envs, fwd, cell.live_merge.take(), passivations)
+        (
+            storing,
+            frames,
+            envs,
+            fwd,
+            cell.live_merge.take(),
+            passivations,
+        )
     };
+    // Answered here, not on a worker: the write may hold up every one.
+    storing.fail_unknown(host, atoms, dir, nodes);
     resolve_all(passivations, &Err(queued_err.clone()));
     if let Some(merge) = live_merge {
         merge.done.resolve(Err(queued_err.clone()));
@@ -3251,7 +3488,7 @@ fn settle_stopped_beam_actor(
         let turn_err = turn_err.clone();
         let queued_err = queued_err.clone();
         let host_bg = Arc::clone(&host_arc);
-        host_arc.spawn_blocking_io(move || {
+        let answer_all = OnDrop(Some(Box::new(move || {
             for frame in drained_frames {
                 if let Some(caller) = frame.caller {
                     caller.resolve_bytes(
@@ -3288,7 +3525,8 @@ fn settle_stopped_beam_actor(
             for fenv in drained_forwarding {
                 abort_envelope(fenv, &queued_err);
             }
-        });
+        })));
+        host_arc.spawn_blocking_io(move || drop(answer_all));
         return;
     }
 
@@ -3727,7 +3965,10 @@ fn impl_bif_pre_outbound_call<'call>(
         .replay_step();
     let bytes = match step {
         ReplayStep::Recorded(bytes) => bytes,
-        ReplayStep::Live => return env.ret_atom_str("not_replaying"),
+        ReplayStep::Live => {
+            return refuse_unrecordable(env, &actor)
+                .unwrap_or_else(|| env.ret_atom_str("not_replaying"));
+        }
         ReplayStep::Diverged => return ret_replayed_divergence(env),
     };
 
@@ -3976,6 +4217,10 @@ fn impl_bif_dispatch_call<'call>(
         );
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
+        let mut caller = WorkerCaller {
+            host: Arc::clone(&host),
+            caller: Some(caller),
+        };
         host.spawn_blocking_io(move || {
             let _guard = CancelTokenGuard {
                 host: Arc::clone(&host_spawn),
@@ -3989,9 +4234,7 @@ fn impl_bif_dispatch_call<'call>(
             let res = host_spawn
                 .send_sync_call(&key_spawn, Some(cid), request_id, req_etf, reply)
                 .and_then(|()| wait_sync_reply_for(&slot, timeout));
-            if let Some((at, d, _, n)) = host_spawn.beam.vm_handles() {
-                caller.resolve_bytes(&host_spawn, &at, &d, &n, res);
-            }
+            caller.resolve(res);
         });
         let wait_res = (|| -> Result<RawWord, BifErr> {
             let wait_a = env.intern_atom("wait")?;
@@ -4081,17 +4324,18 @@ fn impl_bif_dispatch_call<'call>(
     if needs_offload {
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
+        let mut caller = WorkerCaller {
+            host: Arc::clone(&host),
+            caller: Some(caller),
+        };
         host.spawn_blocking_io(move || {
             let target_actor = match host_spawn.resolve_or_activate_beam(&key_spawn) {
                 Ok(a) => a,
-                Err(err) => {
-                    if let Some((at, d, _, n)) = host_spawn.beam.vm_handles() {
-                        caller.resolve_bytes(&host_spawn, &at, &d, &n, Err(err));
-                    }
-                    return;
-                }
+                Err(err) => return caller.resolve(Err(err)),
             };
-            if let Some((at, d, _, n)) = host_spawn.beam.vm_handles() {
+            if let Some((at, d, _, n)) = host_spawn.beam.vm_handles()
+                && let Some(caller) = caller.caller.take()
+            {
                 enqueue_beam_call_to_actor(
                     &host_spawn,
                     &at,
@@ -4290,17 +4534,20 @@ fn impl_bif_dispatch_cast<'call>(
         && sender
             .as_ref()
             .is_some_and(|a| record_live_effect_needs_io(a));
+    if let Some(actor) = &sender
+        && let Some(refused) = refuse_unrecordable(env, actor)
+    {
+        return refused;
+    }
     if offload_sync || offload_beam_io {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             let res = send_grain_cast(&host_spawn, &at, &d, &key_spawn, inherited_chain, msg_etf);
-            io.deliver(&d, &at, |heap| {
+            io.deliver(&at, |heap| {
                 let outcome_w = match &res {
                     Ok(()) => RawWord::atom(at.intern("ok")),
                     Err(err) => alloc_error_on_heap_mut(heap, &at, err),
@@ -4313,7 +4560,6 @@ fn impl_bif_dispatch_cast<'call>(
                 }
             });
         });
-        return ret_wait_io(env, op_id);
     }
 
     let outcome = match send_grain_cast(&host, &atoms, &dir, &key, inherited_chain, msg_etf) {
@@ -4728,24 +4974,21 @@ fn impl_bif_persist<'call>(
         PersistWrite::Snapshot(..) | PersistWrite::Branch { .. } => actor.store.is_blocking_io(),
     };
     if offload {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             match run_persist(&host_spawn, &actor_spawn, &at, &n, write, new_state) {
-                Ok(()) => io.deliver_atom(&d, &at, "ok"),
+                Ok(()) => io.deliver_atom(&at, "ok"),
                 Err(PersistFailure { err, stop: true }) => {
                     abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                    io.deliver_zombie_killed(&d, &at, &err);
+                    io.deliver_zombie_killed(&at, &err);
                 }
-                Err(PersistFailure { err, stop: false }) => io.deliver(&d, &at, |_| Err(err)),
+                Err(PersistFailure { err, stop: false }) => io.deliver(&at, |_| Err(err)),
             }
         });
-        return ret_wait_io(env, op_id);
     }
     match run_persist(&host, &actor, &atoms, &nodes, write, new_state) {
         Ok(()) => env.ret_atom_str("ok"),
@@ -5044,14 +5287,7 @@ fn impl_bif_try_replay_effect<'call>(
         if cell.turn_stack.is_empty() && !cell.in_branch_replay {
             return env.ret_atom_str("bad_context");
         }
-        let step = cell.replay_step();
-        if matches!(step, ReplayStep::Live)
-            && let Some(top) = cell.turn_stack.last_mut()
-        {
-            // The fun runs now; `__bif_leave_effect__/0` closes it.
-            top.effect_depth += 1;
-        }
-        step
+        cell.replay_step()
     };
 
     match step {
@@ -5068,7 +5304,16 @@ fn impl_bif_try_replay_effect<'call>(
                 Err(e) => BifRet::err(e),
             }
         }
-        ReplayStep::Live => env.ret_atom_str("live"),
+        ReplayStep::Live => {
+            if let Some(refused) = refuse_unrecordable(env, &actor) {
+                return refused;
+            }
+            // The fun runs now; `__bif_leave_effect__/0` closes it.
+            if let Some(top) = lock(&actor.cell).turn_stack.last_mut() {
+                top.effect_depth += 1;
+            }
+            env.ret_atom_str("live")
+        }
     }
 }
 
@@ -5120,26 +5365,23 @@ fn impl_bif_record_effect<'call>(
         Err(e) => return BifRet::err(e),
     };
     if record_live_effect_needs_io(&actor) {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let res = record_live_effect_bytes(&actor_spawn, bytes, false);
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             match res {
                 Ok(()) => {
-                    io.deliver_atom(&d, &at, "ok");
+                    io.deliver_atom(&at, "ok");
                 }
                 Err(err) => {
                     abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                    io.deliver_zombie_killed(&d, &at, &err);
+                    io.deliver_zombie_killed(&at, &err);
                 }
             }
         });
-        return ret_wait_io(env, op_id);
     }
     match record_live_effect_bytes(&actor, bytes, false) {
         Ok(()) => env.ret_atom_str("ok"),
@@ -5260,11 +5502,9 @@ fn impl_bif_schedule_reminder<'call>(
         payload: payload_etf,
     };
     if actor.store.is_blocking_io() {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let reg_res = host_spawn.register_reminder(
                 actor_spawn.store.as_ref(),
                 actor_spawn.key.clone(),
@@ -5277,7 +5517,7 @@ fn impl_bif_schedule_reminder<'call>(
             };
             if let Err(err @ GrainError::StaleEpoch(_)) = reg_res {
                 abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                io.deliver_zombie_killed(&d, &at, &err);
+                io.deliver_zombie_killed(&at, &err);
                 return;
             }
             let mut owner = RegionOwner::with_capacity(64, 0);
@@ -5300,12 +5540,11 @@ fn impl_bif_schedule_reminder<'call>(
             .and_then(|bytes| record_live_effect_bytes(&actor_spawn, bytes, false));
             if let Err(err) = recorded {
                 abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                io.deliver_zombie_killed(&d, &at, &err);
+                io.deliver_zombie_killed(&at, &err);
                 return;
             }
-            io.deliver_owned(&d, &at, owner, outcome_w);
+            io.deliver_owned(owner, outcome_w);
         });
-        return ret_wait_io(env, op_id);
     }
     let reg_res = host.register_reminder(
         actor.store.as_ref(),
@@ -5449,11 +5688,9 @@ fn impl_bif_cancel_reminder<'call>(
         return refused;
     }
     if actor.store.is_blocking_io() {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let cancelled = cancel_turn_reminder(&host_spawn, &actor_spawn, ReminderId(id_u128));
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
@@ -5461,7 +5698,7 @@ fn impl_bif_cancel_reminder<'call>(
             let (cancel_res, journaled) = match cancelled {
                 Err(err) | Ok((Err(err @ GrainError::StaleEpoch(_)), _)) => {
                     abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                    io.deliver_zombie_killed(&d, &at, &err);
+                    io.deliver_zombie_killed(&at, &err);
                     return;
                 }
                 Ok(cancelled) => cancelled,
@@ -5490,12 +5727,11 @@ fn impl_bif_cancel_reminder<'call>(
             };
             if let Err(err) = recorded {
                 abort_beam_actor_as_zombie(&host_spawn, &actor_spawn, &at, &d, &n, &err);
-                io.deliver_zombie_killed(&d, &at, &err);
+                io.deliver_zombie_killed(&at, &err);
                 return;
             }
-            io.deliver_owned(&d, &at, owner, outcome_w);
+            io.deliver_owned(owner, outcome_w);
         });
-        return ret_wait_io(env, op_id);
     }
     let (cancel_res, journaled) = match cancel_turn_reminder(&host, &actor, ReminderId(id_u128)) {
         Err(err) | Ok((Err(err @ GrainError::StaleEpoch(_)), _)) => {
@@ -5803,7 +6039,7 @@ fn alloc_rust_rewrite_page(
 
 /// Run a rewrite item's commit on a thread of its own. Wakes of the grain it holds may
 /// occupy every storage worker until it finishes.
-fn spawn_rewrite_commit(host: &GrainHost, job: impl FnOnce() + Send + 'static) {
+fn spawn_rewrite_commit(host: &GrainHost, job: Box<dyn FnOnce() + Send>) {
     let job = Arc::new(Mutex::new(Some(job)));
     let run = {
         let job = Arc::clone(&job);
@@ -5902,19 +6138,16 @@ fn impl_bif_rewrite_page<'call>(
             .lookup_type_and_store(&gt_atom)
             .is_some_and(|(_, store)| store.is_blocking_io());
         if is_blocking {
-            let io = IoReply::new(&host, env.self_pid);
-            let op_id = io.op_id;
             let host_spawn = Arc::clone(&host);
-            host.spawn_blocking_io(move || {
+            return suspend_for_io(env, &host, move |io| {
                 let page = host_spawn.rewrite_rust_grain_type_page(&gt_atom, cursor, 64);
-                let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
+                let Some((at, _, _, _)) = host_spawn.beam.vm_handles() else {
                     return;
                 };
-                io.deliver(&d, &at, |heap| {
+                io.deliver(&at, |heap| {
                     page.map(|page| alloc_rust_rewrite_page(heap, &at, page))
                 });
             });
-            return ret_wait_io(env, op_id);
         }
         return match host.rewrite_rust_grain_type_page(&gt_atom, cursor, 64) {
             Ok(page) => {
@@ -5932,11 +6165,9 @@ fn impl_bif_rewrite_page<'call>(
         beam_type.options.schema,
     );
     if beam_type.store.is_blocking_io() {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
-        host.spawn_blocking_io(move || {
-            let Some((at, d, cs, n)) = host_spawn.beam.vm_handles() else {
+        return suspend_for_io(env, &host, move |io| {
+            let Some((at, _, cs, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             let page = load_rewrite_page(
@@ -5948,11 +6179,10 @@ fn impl_bif_rewrite_page<'call>(
                 &at,
                 &n,
             );
-            io.deliver(&d, &at, |heap| {
+            io.deliver(&at, |heap| {
                 alloc_rewrite_page(heap, &at, &cs.current(), &beam_type, page?)
             });
         });
-        return ret_wait_io(env, op_id);
     }
     let page = load_rewrite_page(
         &host, &beam_type, &gt_atom, cursor, code_hash, &atoms, &nodes,
@@ -6114,10 +6344,8 @@ fn impl_bif_rewrite_commit_item<'call>(
         }
     };
     if beam_type.store.is_blocking_io() {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
-        spawn_rewrite_commit(&host, move || {
+        let job = move |io: IoReply| {
             let res = commit_rewrite(
                 &host_spawn,
                 &beam_type,
@@ -6127,12 +6355,12 @@ fn impl_bif_rewrite_commit_item<'call>(
                 &journal,
             );
             drop(held);
-            let Some((at, d, _, _)) = host_spawn.beam.vm_handles() else {
+            let Some((at, _, _, _)) = host_spawn.beam.vm_handles() else {
                 return;
             };
-            io.deliver(&d, &at, |_| res.map(|()| RawWord::atom(at.intern("ok"))));
-        });
-        return ret_wait_io(env, op_id);
+            io.deliver(&at, |_| res.map(|()| RawWord::atom(at.intern("ok"))));
+        };
+        return suspend_for_io_on(env, &host, job, spawn_rewrite_commit);
     }
     let written = commit_rewrite(&host, &beam_type, &key, epoch, snapshot.as_ref(), &journal);
     drop(held);
@@ -7098,16 +7326,14 @@ fn impl_actor_finish_merge<'call>(
         } else {
             None
         };
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let Some((at, d, cs, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             let outcome = finish_merge(&host_spawn, &actor_spawn, &at, &d, &n, &cs, folded);
-            io.deliver(&d, &at, |heap| match outcome {
+            io.deliver(&at, |heap| match outcome {
                 MergeFinish::Continue => Ok(RawWord::atom(at.intern("ok"))),
                 MergeFinish::Retry => Ok(RawWord::atom(at.intern("retry"))),
                 MergeFinish::Stop => Ok(RawWord::atom(at.intern("stop_zombie"))),
@@ -7120,7 +7346,6 @@ fn impl_actor_finish_merge<'call>(
                 MergeFinish::BootFailed(Some(err)) => Err(err),
             });
         });
-        return ret_wait_io(env, op_id);
     }
     match finish_merge(&host, &actor, &atoms, &dir, &nodes, &cs_view, folded) {
         MergeFinish::Continue => env.ret_atom_str("ok"),
@@ -7532,6 +7757,10 @@ fn impl_actor_finish_replay_turn<'call>(
         })
         .transpose()
     });
+    let reply = match actor.take_refused_io(&host.beam) {
+        Some(_) => Err(BifErr::SystemLimit),
+        None => reply,
+    };
 
     let (frame, diverged, reply, failed) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -7548,8 +7777,8 @@ fn impl_actor_finish_replay_turn<'call>(
         let diverged = cell.replay_diverged;
         cell.replay_effects.clear();
         cell.replay_idx = 0;
-        // A reply that cannot be encoded fails an interrupted turn, as it fails a live one. A
-        // committed turn's reply is already stored.
+        // A refused storage call, or a reply that cannot be encoded, fails an interrupted
+        // turn, as it fails a live one. A committed turn's reply is already stored.
         let (reply, failed) = match reply {
             Ok(Some(bytes)) => (Some(bytes), failed),
             Ok(None) if frame.kind == JournalTurnKind::Call => {
@@ -7584,20 +7813,15 @@ fn impl_actor_finish_replay_turn<'call>(
         },
     };
     if actor.store.is_blocking_io() && finish.writes_storage(&actor) {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             let finished = finish.run(&host_spawn, &actor_spawn, &at, &d, &n);
-            io.deliver(&d, &at, |_| {
-                finished.map(|()| RawWord::atom(at.intern("ok")))
-            });
+            io.deliver(&at, |_| finished.map(|()| RawWord::atom(at.intern("ok"))));
         });
-        return ret_wait_io(env, op_id);
     }
     match finish.run(&host, &actor, &atoms, &dir, &nodes) {
         Ok(()) => env.ret_atom_str("ok"),
@@ -8074,27 +8298,24 @@ fn impl_actor_begin_turn<'call>(
                 .lookup(DedupKey::Reminder(occurrence))
                 .is_some();
             if already_ran {
+                lock(&actor.cell).storing = TurnWaiters { caller: None, ack };
                 let mut answer = TurnAnswer {
                     host: Arc::clone(&host),
                     actor: Arc::clone(&actor),
                     dedup_key: None,
-                    caller: None,
-                    reminder: Some((delivery.dispatch(), ack)),
+                    reminder: Some(delivery.dispatch()),
                     settled: false,
                 };
                 if actor.store.is_blocking_io() {
-                    let io = IoReply::new(&host, env.self_pid);
-                    let op_id = io.op_id;
                     let host_spawn = Arc::clone(&host);
-                    host.spawn_blocking_io(move || {
+                    return suspend_for_io(env, &host, move |io| {
                         let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                             return;
                         };
                         let serving = answer.acknowledge_reminder(&at, &d, &n);
                         answer.resolve(&at, &d, &n, Ok(Vec::new()));
-                        io.deliver_atom(&d, &at, if serving { "skip" } else { "stop_zombie" });
+                        io.deliver_atom(&at, if serving { "skip" } else { "stop_zombie" });
                     });
-                    return ret_wait_io(env, op_id);
                 }
                 let serving = answer.acknowledge_reminder(&atoms, &dir, &nodes);
                 answer.resolve(&atoms, &dir, &nodes, Ok(Vec::new()));
@@ -8140,6 +8361,17 @@ fn impl_actor_begin_turn<'call>(
             Err(err),
         );
     };
+
+    // A turn nested in one whose native calls are as deep as they go could not be stored.
+    let in_branch = matches!(turn_mode, LocalTurnMode::MinorityBranch(_));
+    if (should_journal || in_branch || rem_ack.is_some())
+        && actor.store.is_blocking_io()
+        && !env.can_suspend_reentrant()
+    {
+        let err = "native calls are nested too deep to store the grain turn";
+        fail_unstarted(caller_opt, GrainError::HandoffFailed(err.into()));
+        return env.ret_atom_str("skip");
+    }
 
     let journal_payload = match (&rem_ack, &rem_meta) {
         (Some(((rem_id, _), _)), Some((name, due))) if should_journal => match (JournaledReminder {
@@ -8251,19 +8483,28 @@ fn impl_actor_begin_turn<'call>(
                             return env.ret_atom_str("skip");
                         }
                     };
-                    let io = IoReply::new(&host, env.self_pid);
-                    let op_id = io.op_id;
+                    {
+                        let mut cell = lock(&actor.cell);
+                        if let Some(err) = cell.stopped_with.clone() {
+                            drop(cell);
+                            fail_unstarted(caller_opt, err);
+                            return env.ret_atom_str("stop_zombie");
+                        }
+                        cell.storing = TurnWaiters {
+                            caller: caller_opt,
+                            ack: rem_ack.as_ref().and_then(|(_, ack)| ack.clone()),
+                        };
+                    }
                     let host_spawn = Arc::clone(&host);
                     let actor_spawn = Arc::clone(&actor);
                     let mut answer = TurnAnswer {
                         host: Arc::clone(&host),
                         actor: Arc::clone(&actor),
                         dedup_key,
-                        caller: caller_opt,
-                        reminder: rem_ack,
+                        reminder: rem_ack.as_ref().map(|(dispatch, _)| *dispatch),
                         settled: false,
                     };
-                    host.spawn_blocking_io(move || {
+                    return suspend_for_io(env, &host, move |io| {
                         let mut cur = actor_spawn
                             .cursor
                             .lock()
@@ -8290,7 +8531,7 @@ fn impl_actor_begin_turn<'call>(
                             Ok(turn_seq) => turn_seq,
                             Err(gerr) => {
                                 answer.stop(&at, &d, &n, gerr);
-                                io.deliver_atom(&d, &at, "stop_zombie");
+                                io.deliver_atom(&at, "stop_zombie");
                                 return;
                             }
                         };
@@ -8304,10 +8545,11 @@ fn impl_actor_begin_turn<'call>(
                             if let Some(err) = cell.stopped_with.clone() {
                                 drop(cell);
                                 answer.fail(&at, &d, &n, err);
-                                io.deliver_atom(&d, &at, "stop_zombie");
+                                io.deliver_atom(&at, "stop_zombie");
                                 return;
                             }
                             answer.settled = true;
+                            let TurnWaiters { caller, ack } = core::mem::take(&mut cell.storing);
                             let cur_rev = cell.state_rev;
                             let undo_state = cell.state.clone();
                             cell.turn_stack.push(BeamTurnFrame {
@@ -8318,8 +8560,8 @@ fn impl_actor_begin_turn<'call>(
                                 journal_req_id,
                                 reminder_ids: ReminderIds::for_turn(journal_req_id, Some(turn_seq)),
                                 dedup_key,
-                                caller: answer.caller.take(),
-                                reminder_ack: answer.reminder.take(),
+                                caller,
+                                reminder_ack: answer.reminder.map(|dispatch| (dispatch, ack)),
                                 journal_mode: BeamTurnJournalMode::Cursor,
                                 observed_rev: cur_rev,
                                 snapshot_on_commit: false,
@@ -8330,13 +8572,12 @@ fn impl_actor_begin_turn<'call>(
                                 effect_depth: 0,
                             });
                         }
-                        io.deliver(&d, &at, |heap| {
+                        io.deliver(&at, |heap| {
                             run_slab.copy_into_heap(heap).map_err(|_| {
                                 GrainError::HandoffFailed("grain turn copy failed".into())
                             })
                         });
                     });
-                    return ret_wait_io(env, op_id);
                 }
                 let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
                 let started = cur.begin_live_turn(true).and_then(|turn_seq| {
@@ -8517,8 +8758,39 @@ fn fail_reminder_ack(
     }
 }
 
-/// Who waits for a turn that its activation's turn stack does not hold: one a storage worker
-/// is starting or committing, or one whose reminder it acknowledges.
+/// Who waits for a turn: its caller, or the delivery of its reminder.
+#[derive(Default)]
+struct TurnWaiters {
+    caller: Option<PendingCaller>,
+    ack: Option<ReplyResponder>,
+}
+
+impl TurnWaiters {
+    /// Tell them that the activation stopped before storage said whether it wrote the turn.
+    /// The call is not sent again: the turn may have committed.
+    fn fail_unknown(
+        self,
+        host: &GrainHost,
+        atoms: &AtomTable,
+        dir: &PidSlotDirectory,
+        nodes: &NodeIdentityTable,
+    ) {
+        let unknown = GrainError::HandoffFailed(
+            "the BEAM grain activation stopped while storing the turn".into(),
+        );
+        if let Some(ack) = self.ack {
+            ack.resolve(Err(unknown.clone()));
+        }
+        if let Some(caller) = self.caller {
+            caller.resolve_bytes(host, atoms, dir, nodes, Err(unknown));
+        }
+    }
+}
+
+/// Answers a turn that its activation's turn stack does not hold: one that storage is
+/// starting or committing, or one whose reminder it acknowledges. Those who wait for it are in
+/// [`BeamActorCell::storing`], where the activation finds them if it stops first. Whoever
+/// takes them out answers them.
 ///
 /// Dropping it unsettled means the worker failed, so the outcome of its write is unknown: the
 /// activation stops, and then everyone gets an error.
@@ -8526,18 +8798,40 @@ struct TurnAnswer {
     host: Arc<GrainHost>,
     actor: Arc<BeamGrainActor>,
     dedup_key: Option<DedupKey>,
-    caller: Option<PendingCaller>,
-    reminder: Option<(ReminderDispatch, Option<ReplyResponder>)>,
+    reminder: Option<ReminderDispatch>,
     settled: bool,
 }
 
 impl TurnAnswer {
+    fn take_waiters(&self) -> TurnWaiters {
+        core::mem::take(&mut lock(&self.actor.cell).storing)
+    }
+
+    fn fail_reminder(&self, err: &GrainError) {
+        let ack = lock(&self.actor.cell).storing.ack.take();
+        if let Some(ack) = ack {
+            ack.resolve(Err(err.clone()));
+        }
+    }
+
     /// Give the turn's callers `outcome`.
     fn resolve(
         &mut self,
         atoms: &AtomTable,
         dir: &PidSlotDirectory,
         nodes: &NodeIdentityTable,
+        outcome: Result<Vec<u8>, GrainError>,
+    ) {
+        let caller = self.take_waiters().caller;
+        self.resolve_caller(atoms, dir, nodes, caller, outcome);
+    }
+
+    fn resolve_caller(
+        &mut self,
+        atoms: &AtomTable,
+        dir: &PidSlotDirectory,
+        nodes: &NodeIdentityTable,
+        caller: Option<PendingCaller>,
         outcome: Result<Vec<u8>, GrainError>,
     ) {
         self.settled = true;
@@ -8548,7 +8842,7 @@ impl TurnAnswer {
             dir,
             nodes,
             self.dedup_key,
-            self.caller.take(),
+            caller,
             outcome,
         );
     }
@@ -8562,9 +8856,9 @@ impl TurnAnswer {
         dir: &PidSlotDirectory,
         nodes: &NodeIdentityTable,
     ) -> bool {
-        // The responder stays here during the write: if that panics, dropping this stops the
+        // The delivery keeps waiting during the write: if that panics, dropping this stops the
         // activation before the delivery hears.
-        let Some((dispatch, _)) = self.reminder else {
+        let Some(dispatch) = self.reminder else {
             return true;
         };
         let (host, actor) = (&self.host, &self.actor);
@@ -8576,11 +8870,12 @@ impl TurnAnswer {
             dispatch,
         );
         let fence = acked.as_ref().err().filter(|err| is_fence_error(err));
+        let ack = self.take_waiters().ack;
         if let Some(err) = fence {
             abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, err);
         }
         let serving = fence.is_none();
-        if let Some((_, Some(ack))) = self.reminder.take() {
+        if let Some(ack) = ack {
             ack.resolve(acked.map(|()| Vec::new()));
         }
         serving
@@ -8593,7 +8888,7 @@ impl TurnAnswer {
         nodes: &NodeIdentityTable,
         err: GrainError,
     ) {
-        fail_reminder_ack(self.reminder.take(), &err);
+        self.fail_reminder(&err);
         self.resolve(atoms, dir, nodes, Err(err));
     }
 
@@ -8606,19 +8901,25 @@ impl TurnAnswer {
         nodes: &NodeIdentityTable,
         err: GrainError,
     ) {
+        let TurnWaiters { caller, ack } = self.take_waiters();
         abort_beam_actor_as_zombie(&self.host, &self.actor, atoms, dir, nodes, &err);
-        self.fail(atoms, dir, nodes, err);
+        if let Some(ack) = ack {
+            ack.resolve(Err(err.clone()));
+        }
+        self.resolve_caller(atoms, dir, nodes, caller, Err(err));
     }
 }
 
 impl Drop for TurnAnswer {
     fn drop(&mut self) {
-        // Without its VM no process waits, and a host caller's responder answers as it drops.
-        if !self.settled
-            && let Some((atoms, dir, _, nodes)) = self.host.beam.vm_handles()
-        {
-            let err = GrainError::HandoffFailed("grain storage worker failed".into());
-            self.stop(&atoms, &dir, &nodes, err);
+        if self.settled {
+            return;
+        }
+        match self.host.beam.vm_handles() {
+            Some((atoms, dir, _, nodes)) => self.stop(&atoms, &dir, &nodes, worker_failed()),
+            // Without its VM no process waits, and a host caller's responder answers as it
+            // drops.
+            None => drop(self.take_waiters()),
         }
     }
 }
@@ -8791,9 +9092,10 @@ fn impl_actor_commit_turn<'call>(
     };
     let node_name = host.node_name_str();
     let creation = host.local_creation();
-    let prepared = match conflict {
-        Some(conflict) => Ok((TurnEnd::Failed(conflict), None)),
-        None => (|| {
+    let prepared = match (actor.take_refused_io(&host.beam), conflict) {
+        (Some(refused), _) => Ok((TurnEnd::Fatal(refused), None)),
+        (None, Some(conflict)) => Ok((TurnEnd::Failed(conflict), None)),
+        (None, None) => (|| {
             let new_state = with_state
                 .then(|| DetachedTermSlab::from_heap(&env.ctx.heap, state_raw).map(Arc::new))
                 .transpose()
@@ -8820,7 +9122,7 @@ fn impl_actor_commit_turn<'call>(
         (TurnEnd::Fatal(err), None)
     });
 
-    let (mut frame, remaining_depth) = {
+    let (frame, reminder, remaining_depth) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(pos) = cell.turn_stack.iter().rposition(|f| f.env_id == env_id) else {
             return env.ret_atom_str("stop_zombie");
@@ -8836,14 +9138,18 @@ fn impl_actor_commit_turn<'call>(
         {
             end = TurnEnd::Fatal(err);
         }
-        (frame, cell.turn_stack.len())
+        let (reminder, ack) = frame.reminder_ack.take().unzip();
+        cell.storing = TurnWaiters {
+            caller: frame.caller.take(),
+            ack: ack.flatten(),
+        };
+        (frame, reminder, cell.turn_stack.len())
     };
     let answer = TurnAnswer {
         host: Arc::clone(&host),
         actor: Arc::clone(&actor),
         dedup_key: frame.dedup_key,
-        caller: frame.caller.take(),
-        reminder: frame.reminder_ack.take(),
+        reminder,
         settled: false,
     };
     let commit = TurnCommit {
@@ -8859,18 +9165,15 @@ fn impl_actor_commit_turn<'call>(
     };
 
     if commit.writes_storage(&actor) && actor.store.is_blocking_io() {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
             let next = commit.finish(&host_spawn, &actor_spawn, &at, &d, &n);
-            io.deliver_atom(&d, &at, next);
+            io.deliver_atom(&at, next);
         });
-        return ret_wait_io(env, op_id);
     }
     let next = commit.finish(&host, &actor, &atoms, &dir, &nodes);
     env.ret_atom_str(next)
@@ -9080,7 +9383,7 @@ impl TurnCommit {
                 outcome.as_ref().err().cloned().unwrap_or_else(|| {
                     GrainError::HandoffFailed("reminder callback failed".into())
                 });
-            fail_reminder_ack(self.answer.reminder.take(), &err);
+            self.answer.fail_reminder(&err);
         }
         self.answer.resolve(atoms, dir, nodes, outcome);
         if serving {
@@ -9613,11 +9916,9 @@ fn impl_actor_finalize_passivate<'call>(
         });
 
     if actor.store.is_blocking_io() && prepared.as_ref().is_ok_and(Option::is_some) {
-        let io = IoReply::new(&host, env.self_pid);
-        let op_id = io.op_id;
         let host_spawn = Arc::clone(&host);
         let actor_spawn = Arc::clone(&actor);
-        host.spawn_blocking_io(move || {
+        return suspend_for_io(env, &host, move |io| {
             let Some((at, d, _, n)) = host_spawn.beam.vm_handles() else {
                 return;
             };
@@ -9632,9 +9933,8 @@ fn impl_actor_finalize_passivate<'call>(
                 done_token,
                 true,
             );
-            io.deliver_atom(&d, &at, outcome);
+            io.deliver_atom(&at, outcome);
         });
-        return ret_wait_io(env, op_id);
     }
 
     let outcome = finish_beam_passivation_io(
@@ -10968,7 +11268,7 @@ run() ->
         use std::sync::atomic::Ordering;
 
         let watch = super::GrainExitWatch::default();
-        assert_eq!(watch.live_grains.load(Ordering::Relaxed), 0);
+        assert_eq!(watch.live.load(Ordering::Relaxed), 0);
         // Zero-live fast path returns immediately without touching `host`.
         watch.on_process_exit(RawWord::pid(1, 0));
 
@@ -10987,9 +11287,74 @@ run() ->
             &host2
         ));
         watch.inc_live();
-        assert_eq!(watch.live_grains.load(Ordering::Relaxed), 1);
+        assert_eq!(watch.live.load(Ordering::Relaxed), 1);
         watch.dec_live();
-        assert_eq!(watch.live_grains.load(Ordering::Relaxed), 0);
+        assert_eq!(watch.live.load(Ordering::Relaxed), 0);
+    }
+
+    /// A storage call waits for the process that made it: no other process and no other ID
+    /// can start it, and the exit of its process frees it.
+    #[test]
+    fn a_pending_storage_call_belongs_to_its_process() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let atoms = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let watch = Arc::new(super::GrainExitWatch::default());
+        watch.attach_host(&host);
+        *host.beam.exit_watch.lock().expect("watch") = Some(Arc::clone(&watch));
+        let (owner, other) = (RawWord::pid(1, 0), RawWord::pid(2, 0));
+        let held = Arc::new(());
+        let job = Arc::clone(&held);
+        let start = Box::new(move || {
+            drop(job);
+            crate::oneshot::channel().1
+        });
+        let io = super::PendingIo { id: 7, start };
+        assert!(host.beam.put_pending_io(owner, io).is_none());
+
+        assert!(host.beam.has_pending_io(owner, 7));
+        for (pid, id) in [(other, 7), (owner, 8)] {
+            assert!(!host.beam.has_pending_io(pid, id));
+            assert!(host.beam.take_pending_io(pid, Some(id)).is_none());
+        }
+        watch.on_process_exit(other);
+        assert_eq!(Arc::strong_count(&held), 2);
+        watch.on_process_exit(owner);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(watch.live.load(Ordering::Relaxed), 0);
+    }
+
+    /// The exit of an ordinary process frees the storage call it never started, though no
+    /// grain process has ever started in its VM.
+    #[test]
+    fn a_process_exit_frees_its_storage_call_before_any_grain_starts() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_bif::registry::{CoreBifEnv, fallback_ets_registry};
+
+        let vm = crate::core_vm::VmIsolate::new();
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let caller = RawWord::pid(1, 0);
+        let held = Arc::new(());
+        let job = Arc::clone(&held);
+        dreamvm_core_heap::RegionOwner::with_capacity(64, 0)
+            .with_bif_ctx(|ctx| {
+                ctx.can_suspend_reentrant = true;
+                let ets = fallback_ets_registry();
+                let mut env = CoreBifEnv::with_defaults(ctx, caller, vm.atoms(), ets);
+                let _ = super::suspend_for_io(&mut env, &host, move |_| drop(job));
+            })
+            .expect("context");
+        assert_eq!(Arc::strong_count(&held), 2, "the call waits to start");
+
+        let watch = super::exit_watch_for_atoms(vm.atoms()).expect("the VM's watch");
+        watch.on_process_exit(caller);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(watch.live.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -11373,12 +11738,12 @@ start() ->
         let delivery = ReplyResponder::from_callback(move |result| {
             let _ = heard_tx.send((result.is_err(), owner.owns_grain()));
         });
+        lock(&actor.cell).storing.ack = Some(delivery);
         let mut answer = TurnAnswer {
             host: Arc::clone(&host),
             actor,
             dedup_key: None,
-            caller: None,
-            reminder: Some(((ReminderId(1), due[0].lease), Some(delivery))),
+            reminder: Some((ReminderId(1), due[0].lease)),
             settled: false,
         };
         let (atoms, dir, _, nodes) = host.beam.vm_handles().expect("VM handles");

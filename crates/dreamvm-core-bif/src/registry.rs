@@ -120,6 +120,15 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         self.ctx.can_park
     }
 
+    /// Whether this call may trap to a reentrant function: the caller's nested native calls
+    /// leave room for one more. Only the synchronized call path knows, so it is `false`
+    /// everywhere else, and a function that asks needs a [`CoreBifParksCaller`] mark.
+    #[inline(always)]
+    #[must_use]
+    pub fn can_suspend_reentrant(&self) -> bool {
+        self.ctx.can_suspend_reentrant
+    }
+
     /// Downcasts the active per-VM filesystem subsystem handle attached to `self.ctx`.
     #[inline(always)]
     #[must_use]
@@ -275,6 +284,22 @@ pub struct CoreBifParksCaller {
 }
 
 inventory::collect!(CoreBifParksCaller);
+
+/// Marks a reentrant function that only finishes a call the sandbox already admitted: a native
+/// function traps to it, and it refuses a caller without such a call. It runs where
+/// [`SandboxPolicy::allow_reentrant_bifs`](crate::SandboxPolicy::allow_reentrant_bifs) is off,
+/// so never mark one that does anything for other callers.
+#[derive(Clone, Copy)]
+pub struct CoreBifContinuation {
+    /// BEAM module name.
+    pub module: &'static str,
+    /// BEAM function name.
+    pub function: &'static str,
+    /// BEAM arity.
+    pub arity: u8,
+}
+
+inventory::collect!(CoreBifContinuation);
 
 const PARKING_BITSET_WORDS: usize = 16;
 const PARKING_BITSET_SLOTS: usize = PARKING_BITSET_WORDS * 64;
@@ -667,6 +692,20 @@ pub struct CoreBifRowSnapshot {
     pub func: CoreBifFn,
     pub reentrant: Option<ReentrantBifEntry>,
     pub adaptive: Option<Arc<AdaptiveBifSlot>>,
+}
+
+impl CoreBifRowSnapshot {
+    /// Whether this statically linked row carries a [`CoreBifContinuation`] mark.
+    #[must_use]
+    pub fn inherits_caller_admission(&self) -> bool {
+        self.dylib_gen == 0
+            && inventory::iter::<CoreBifContinuation>
+                .into_iter()
+                .any(|mark| {
+                    (mark.module, mark.function, mark.arity)
+                        == (self.module, self.function, self.arity)
+                })
+    }
 }
 
 #[derive(Default)]

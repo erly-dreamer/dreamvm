@@ -7,54 +7,90 @@
 //! Tokio blocking pool (`tokio::task::spawn_blocking`) or a lazy bounded std thread pool
 //! when compiled Tokio-free (`--no-default-features --features beam-core,grains`).
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(feature = "tokio")]
+use std::sync::Arc;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 #[cfg(feature = "tokio")]
 use dreamvm_core_actor::grain::{GrainError, GrainStorageAdapter};
 
 type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
 
-const FALLBACK_IO_WORKERS: usize = 4;
+static FALLBACK_IO_POOL: FallbackIoPool = FallbackIoPool::new(4);
 
+/// Runs jobs on up to `max_workers` threads, started with the first job. They never exit.
 struct FallbackIoPool {
-    queue: Arc<(Mutex<std::collections::VecDeque<BlockingJob>>, Condvar)>,
+    state: Mutex<FallbackIoState>,
+    job_ready: Condvar,
+    max_workers: usize,
+}
+
+struct FallbackIoState {
+    jobs: VecDeque<BlockingJob>,
+    workers: usize,
 }
 
 impl FallbackIoPool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<FallbackIoPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let queue: Arc<(Mutex<std::collections::VecDeque<BlockingJob>>, Condvar)> = Arc::new((
-                Mutex::new(std::collections::VecDeque::new()),
-                Condvar::new(),
-            ));
-            for idx in 0..FALLBACK_IO_WORKERS {
-                let q = Arc::clone(&queue);
-                let _ = std::thread::Builder::new()
-                    .name(format!("dreamvm-grain-io-{idx}"))
-                    .spawn(move || {
-                        loop {
-                            let job = {
-                                let mut guard = q.0.lock().unwrap_or_else(PoisonError::into_inner);
-                                while guard.is_empty() {
-                                    guard = q.1.wait(guard).unwrap_or_else(PoisonError::into_inner);
-                                }
-                                guard.pop_front()
-                            };
-                            if let Some(run) = job {
-                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-                            }
-                        }
-                    });
-            }
-            Self { queue }
-        })
+    const fn new(max_workers: usize) -> Self {
+        Self {
+            state: Mutex::new(FallbackIoState {
+                jobs: VecDeque::new(),
+                workers: 0,
+            }),
+            job_ready: Condvar::new(),
+            max_workers,
+        }
     }
 
-    fn spawn(&self, job: BlockingJob) {
-        let mut guard = self.queue.0.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.push_back(job);
-        self.queue.1.notify_one();
+    fn lock(&self) -> MutexGuard<'_, FallbackIoState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue `job`, or drop it if the pool has no thread and none can start. Dropping a job
+    /// tells whoever waits for it; the next one tries to start the threads again.
+    fn spawn(&'static self, job: BlockingJob) {
+        let mut state = self.lock();
+        if state.workers == 0 {
+            state.workers = (0..self.max_workers)
+                .filter(|idx| {
+                    std::thread::Builder::new()
+                        .name(format!("dreamvm-grain-io-{idx}"))
+                        .spawn(|| self.work())
+                        .is_ok()
+                })
+                .count();
+        }
+        if state.workers == 0 {
+            // Unlocked: what the job drops may submit another.
+            drop(state);
+            drop(job);
+            return;
+        }
+        state.jobs.push_back(job);
+        drop(state);
+        self.job_ready.notify_one();
+    }
+
+    fn work(&self) -> ! {
+        loop {
+            let job = {
+                let state = self
+                    .job_ready
+                    .wait_while(self.lock(), |state| state.jobs.is_empty());
+                state
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .jobs
+                    .pop_front()
+            };
+            let Some(job) = job else { continue };
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(job))
+                && let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+            {
+                core::mem::forget(nested);
+            }
+        }
     }
 }
 
@@ -105,6 +141,34 @@ impl StorageExecutor {
             th.spawn_blocking(job);
             return;
         }
-        FallbackIoPool::global().spawn(Box::new(job));
+        FALLBACK_IO_POOL.spawn(Box::new(job));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::FallbackIoPool;
+
+    /// A pool that cannot start a thread drops its job, so whoever waits for it hears at once.
+    #[test]
+    fn a_pool_without_threads_refuses_its_jobs() {
+        static POOL: FallbackIoPool = FallbackIoPool::new(0);
+        let (done, waits) = mpsc::channel::<()>();
+        POOL.spawn(Box::new(move || done.send(()).expect("waiting")));
+        assert_eq!(waits.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(POOL.lock().jobs.is_empty());
+    }
+
+    /// A job that panics takes no thread with it.
+    #[test]
+    fn a_panicking_job_leaves_its_thread_working() {
+        static POOL: FallbackIoPool = FallbackIoPool::new(1);
+        POOL.spawn(Box::new(|| panic!("a job that fails")));
+        let (done, waits) = mpsc::channel();
+        POOL.spawn(Box::new(move || done.send(()).expect("waiting")));
+        assert_eq!(waits.recv_timeout(Duration::from_secs(10)), Ok(()));
     }
 }

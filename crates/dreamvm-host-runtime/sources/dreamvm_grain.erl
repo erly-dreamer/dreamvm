@@ -179,13 +179,6 @@ ensure_module_load_attempted(Module) ->
             end
     end.
 
-await_io({wait_io, OpId}) ->
-    receive
-        {'$dreamvm_grain_io', OpId, Result} -> Result
-    end;
-await_io(Immediate) ->
-    Immediate.
-
 call(Target, Req) ->
     call(Target, Req, #{}).
 
@@ -210,7 +203,7 @@ call(_Target, _Req, _TimeoutOrOpts) ->
 maybe_record_outbound_effect(false, Outcome) ->
     Outcome;
 maybe_record_outbound_effect(true, Outcome) ->
-    case await_io('__dreamvm_host':'__bif_record_effect__'(Outcome)) of
+    case '__dreamvm_host':'__bif_record_effect__'(Outcome) of
         ok ->
             Outcome;
         {zombie_killed, ErrTuple} ->
@@ -328,7 +321,7 @@ remaining_timeout(TimeoutMs, StartMs) when is_integer(TimeoutMs) ->
 
 cast({GrainType, _Id} = Target, Msg) when is_atom(GrainType) ->
     ensure_grain_host_loaded(),
-    case await_io('__dreamvm_host':'__bif_dispatch_cast__'(Target, Msg)) of
+    case '__dreamvm_host':'__bif_dispatch_cast__'(Target, Msg) of
         {record_effect, Outcome} ->
             maybe_record_outbound_effect(true, Outcome);
         {zombie_killed, ErrTuple} ->
@@ -359,7 +352,7 @@ persist(NewState) ->
     do_persist({some, NewState}).
 
 do_persist(Arg) ->
-    case await_io('__dreamvm_host':'__bif_persist__'(Arg)) of
+    case '__dreamvm_host':'__bif_persist__'(Arg) of
         ok ->
             ok;
         {error, _} = Err ->
@@ -382,7 +375,7 @@ effect(Label, Fun) when is_function(Fun, 0) ->
                 after
                     '__dreamvm_host':'__bif_leave_effect__'()
                 end,
-            case await_io('__dreamvm_host':'__bif_record_effect__'(Value)) of
+            case '__dreamvm_host':'__bif_record_effect__'(Value) of
                 ok ->
                     Value;
                 {zombie_killed, ErrTuple} ->
@@ -397,7 +390,7 @@ effect(_Label, _Fun) ->
     erlang:error(badarg).
 
 schedule_reminder(Name, Schedule, Payload) ->
-    case await_io('__dreamvm_host':'__bif_schedule_reminder__'(Name, Schedule, Payload)) of
+    case '__dreamvm_host':'__bif_schedule_reminder__'(Name, Schedule, Payload) of
         {ok, _Id} = Ok ->
             Ok;
         {error, _} = Err ->
@@ -409,7 +402,7 @@ schedule_reminder(Name, Schedule, Payload) ->
     end.
 
 cancel_reminder(ReminderId) ->
-    case await_io('__dreamvm_host':'__bif_cancel_reminder__'(ReminderId)) of
+    case '__dreamvm_host':'__bif_cancel_reminder__'(ReminderId) of
         {ok, _Removed} = Ok ->
             Ok;
         {error, _} = Err ->
@@ -448,7 +441,7 @@ rewrite(_GrainType) ->
     erlang:error(badarg).
 
 rewrite_loop(GrainType, Cursor, AccCount) ->
-    case await_io('__dreamvm_host':'__bif_rewrite_page__'(GrainType, Cursor)) of
+    case '__dreamvm_host':'__bif_rewrite_page__'(GrainType, Cursor) of
         {done, AddedRustCount} ->
             {ok, AccCount + AddedRustCount};
         {rust_page, AddedRustCount, NextCursor} ->
@@ -481,10 +474,8 @@ rewrite_beam_batch(Module, TargetSchema, [{Capture, SnapOpt, JournalItems} | Res
     Committed =
         case upcast_rewrite_item(Module, TargetSchema, SnapOpt, JournalItems) of
             {ok, UpSnapOpt, UpJournal} ->
-                await_io(
-                    '__dreamvm_host':'__bif_rewrite_commit_item__'(
-                        Capture, UpSnapOpt, UpJournal
-                    )
+                '__dreamvm_host':'__bif_rewrite_commit_item__'(
+                    Capture, UpSnapOpt, UpJournal
                 );
             {error, _} = UpErr ->
                 UpErr

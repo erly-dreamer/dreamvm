@@ -12,8 +12,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR];elixir=1.20.5-otp-29;elixirc-scrub-env=[ELIXIR_ERL_OPTIONS,ERL_COMPILER_OPTIONS]"
-generated_at     = "2026-12-07T15:25:18Z"
-git_commit       = "f5a9f612fef5cdc020bb2e77eda6fc9b176fdba3"
+generated_at     = "2026-12-07T20:35:11Z"
+git_commit       = "be9cf2b72abba688247029d1964a5f3a7422eba6"
 
 [sources]
 "Elixir.DreamVM" = "1be6d58106c9099554448cb221e393ca1bf25a7f47b0e9c8fea4843a320a3569"
@@ -22,7 +22,7 @@ git_commit       = "f5a9f612fef5cdc020bb2e77eda6fc9b176fdba3"
 "Elixir.DreamVM.Native" = "1be6d58106c9099554448cb221e393ca1bf25a7f47b0e9c8fea4843a320a3569"
 "Elixir.DreamVM.Sim" = "1be6d58106c9099554448cb221e393ca1bf25a7f47b0e9c8fea4843a320a3569"
 __dreamvm_dirty_typed_park = "d200f2286a0b970625f3c37de9f3103cd13234648ad1cc11f0517773846b67aa"
-__dreamvm_grain_host = "a53ed01c387c7e1f658f56ffcb0a7ba19ea730a23ec8a0635bf45547eee6b2a6"
+__dreamvm_grain_host = "9cd7a2f29b8c8352bc5e065e313eb9c96c3168ddae024c1a68cbc242c99332d2"
 __dreamvm_host = "f19d13248e8e9c5d83cca3587c3a4c71481504298c23e8b16f263454ec16db34"
 boot_refusing_app = "3b4cd5532f180d247981953dfb5effee65a453eacf5431832131ecf240106189"
 dreamvm = "ee97448bd9c7d11425988477feef1c5f383184190d262d166c4a3f96b48bb40a"
@@ -30,7 +30,7 @@ dreamvm_boot = "2721acb46bdd66802b6e8b18aa19074b37636bd1c804046ca004c07796feb78f
 dreamvm_boot_driver = "22135956c8efc4b4f76b5252a9cf95e0a8706bc687f9711c0ac8d1e4d2671151"
 dreamvm_debug = "46fe566d5e44d971983c33f037b0b8df3652bbaf0543110770d12f1d87e56738"
 dreamvm_dist_ac = "9a6e809ea5f71ebeef096a6ad348683a6ab91bac2c1eff6118ab7ec8f41217a1"
-dreamvm_grain = "1fae17e629a4cf433737412a704be52edc349af944bbef578aad141359dd64c8"
+dreamvm_grain = "1a2be675aca9e6d7a83fd962aca8681ede3ca1831344dcb0df5b6d62b1f1425e"
 dreamvm_host_init = "50a5d2b5e6298aea6416727cca31cc86ca766cef36f8818e4fef4f32e77a33fa"
 dreamvm_info_contract = "dac4902fba8028ac6306be82a38e57ffe8a1a70e47c9502ffd1005b71417e13a"
 dreamvm_log_handler = "324f586e667b34416202dd5eff4a98e6f2cf056a0035d391cee9dd519091c59b"

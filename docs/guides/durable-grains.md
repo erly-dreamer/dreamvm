@@ -587,6 +587,18 @@ handle_cast(passivate_now, Count) ->
   has spent executing; `reductions` is `undefined`, as they are not counted per
   grain.
 
+A process that waits for storage in one of these functions is suspended: it
+blocks no scheduler, its mail stays queued, and `exit(Pid, kill)` ends it at once.
+Suspending needs one level of nested native calls. Where async Rust functions and
+BEAM callbacks already call each other 64 levels deep, such a storage call raises
+`error:system_limit` and writes nothing. So does an `effect/2`, `call/2,3` or
+`cast/2` whose result the turn would have to journal, before its function runs or
+its message is sent. A grain turn that catches the error still fails.
+
+A grain that is killed while its turn is being stored answers the turn's caller at
+once with `{error, {handoff_failed, Reason}}`. The turn may or may not have been
+stored, so retry such a call with its `request_id`.
+
 With `partition => consistency` or `{consistency, TtlMs}`, a `lease_ttl` option
 sets the lease and wins over `TtlMs`. A lease shorter than 30 ms lasts 30 ms.
 A node renews its lease in rounds, one at a time. The next round is due a third

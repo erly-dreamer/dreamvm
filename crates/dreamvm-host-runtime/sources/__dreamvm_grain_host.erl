@@ -61,13 +61,6 @@ ensure_module_load_attempted(Module) ->
             end
     end.
 
-await_io({wait_io, OpId}) ->
-    receive
-        {'$dreamvm_grain_io', OpId, Result} -> Result
-    end;
-await_io(Immediate) ->
-    Immediate.
-
 boot_activate_and_replay(
     InitToken, Module, IdTerm, TargetSchema, RestoredSpec, BranchesSpec, ReplayTurns
 ) ->
@@ -91,7 +84,7 @@ boot_activate_and_replay(
                         BranchesSpec,
                         []
                     ),
-                    await_io('__dreamvm_host':'__actor_finish_merge__'(InitToken, Folded));
+                    '__dreamvm_host':'__actor_finish_merge__'(InitToken, Folded);
                 {error, _} = RErr ->
                     RErr
             end
@@ -269,10 +262,8 @@ replay_committed_turns(
                     {turn_error, Reason} -> {turn_error, none, Reason}
                 end,
             case
-                await_io(
-                    '__dreamvm_host':'__actor_finish_replay_turn__'(
-                        InitToken, Tag, NewState, Reply
-                    )
+                '__dreamvm_host':'__actor_finish_replay_turn__'(
+                    InitToken, Tag, NewState, Reply
                 )
             of
                 ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
@@ -352,7 +343,7 @@ run_live_merge(InitToken, Module, EnvId) ->
             Folded = fold_branches(
                 InitToken, Module, IdTerm, TargetSchema, MainState, BranchesSpec, []
             ),
-            case await_io('__dreamvm_host':'__actor_finish_merge__'(InitToken, Folded)) of
+            case '__dreamvm_host':'__actor_finish_merge__'(InitToken, Folded) of
                 retry -> run_live_merge(InitToken, Module, EnvId);
                 stop_zombie -> stop;
                 _ -> continue
@@ -364,7 +355,7 @@ run_live_merge(InitToken, Module, EnvId) ->
     end.
 
 execute_envelope(InitToken, Module, ReentrancyMode, ChainId, EnvId) ->
-    case await_io('__dreamvm_host':'__actor_begin_turn__'(InitToken, EnvId)) of
+    case '__dreamvm_host':'__actor_begin_turn__'(InitToken, EnvId) of
         skip ->
             continue;
         stop_zombie ->
@@ -381,43 +372,31 @@ execute_envelope(InitToken, Module, ReentrancyMode, ChainId, EnvId) ->
         {run, KindAtom, PayloadTerm, FromTerm, CurStateTerm, _ActiveChains} ->
             try invoke_turn_callback(Module, KindAtom, PayloadTerm, FromTerm, CurStateTerm) of
                 {reply_with_state, Reply, NewState} ->
-                    await_io(
-                        '__dreamvm_host':'__actor_commit_turn__'(
-                            InitToken, EnvId, reply_with_state, Reply, NewState
-                        )
+                    '__dreamvm_host':'__actor_commit_turn__'(
+                        InitToken, EnvId, reply_with_state, Reply, NewState
                     );
                 {reply_keep_state, Reply} ->
-                    await_io(
-                        '__dreamvm_host':'__actor_commit_turn__'(
-                            InitToken, EnvId, reply_keep_state, Reply, none
-                        )
+                    '__dreamvm_host':'__actor_commit_turn__'(
+                        InitToken, EnvId, reply_keep_state, Reply, none
                     );
                 {noreply_with_state, NewState} ->
-                    await_io(
-                        '__dreamvm_host':'__actor_commit_turn__'(
-                            InitToken, EnvId, noreply_with_state, ok, NewState
-                        )
+                    '__dreamvm_host':'__actor_commit_turn__'(
+                        InitToken, EnvId, noreply_with_state, ok, NewState
                     );
                 noreply_keep_state ->
-                    await_io(
-                        '__dreamvm_host':'__actor_commit_turn__'(
-                            InitToken, EnvId, noreply_keep_state, ok, none
-                        )
+                    '__dreamvm_host':'__actor_commit_turn__'(
+                        InitToken, EnvId, noreply_keep_state, ok, none
                     );
                 {turn_error, Reason} ->
-                    await_io(
-                        '__dreamvm_host':'__actor_commit_turn__'(
-                            InitToken, EnvId, turn_error, Reason, none
-                        )
+                    '__dreamvm_host':'__actor_commit_turn__'(
+                        InitToken, EnvId, turn_error, Reason, none
                     )
             catch
                 exit:{grain_zombie_killed, _} ->
                     stop;
                 Class:Reason:_Stack ->
-                    await_io(
-                        '__dreamvm_host':'__actor_commit_turn__'(
-                            InitToken, EnvId, turn_error, {callback_exception, Class, Reason}, none
-                        )
+                    '__dreamvm_host':'__actor_commit_turn__'(
+                        InitToken, EnvId, turn_error, {callback_exception, Class, Reason}, none
                     )
             end
     end.
@@ -487,10 +466,8 @@ try_run_passivate(InitToken, Module, Force, NowMonoMs, DoneToken) ->
                 end,
             DrainedEnvIds = drain_mailbox_envs([]),
             case
-                await_io(
-                    '__dreamvm_host':'__actor_finalize_passivate__'(
-                        InitToken, Outcome, DrainedEnvIds, DoneToken
-                    )
+                '__dreamvm_host':'__actor_finalize_passivate__'(
+                    InitToken, Outcome, DrainedEnvIds, DoneToken
                 )
             of
                 %% passivate/1 failed or the snapshot write did: the grain keeps serving its

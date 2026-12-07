@@ -28,11 +28,11 @@ pub mod turn_signals;
 pub mod yielding;
 pub use declaration::BifDeclaration;
 pub use registry::{
-    AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifParksCaller,
-    CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot, CoreBifTableContribution,
-    CoreYieldingHooks, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, PreparedReentrantBox,
-    ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr, ReentrantStartFn,
-    SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED, WARMUP_STAGE_WARMED,
+    AdaptiveBifStats, CORE_BIF_TABLE, CoreBifContinuation, CoreBifEntry, CoreBifEnv, CoreBifFn,
+    CoreBifParksCaller, CoreBifRegistration, CoreBifRegistry, CoreBifRowSnapshot,
+    CoreBifTableContribution, CoreYieldingHooks, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS,
+    PreparedReentrantBox, ReentrantBifEntry, ReentrantBifSchedule, ReentrantStartErr,
+    ReentrantStartFn, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED, WARMUP_STAGE_WARMED,
     register_core_yielding_hooks,
 };
 pub use sandbox::{
@@ -315,6 +315,8 @@ pub struct BifCtx<'call> {
     /// Whether this dispatch site can park the caller on a trap / dirty job (`false`
     /// inside unsynchronized JIT fast-BIF probes, where parking BIFs decline cleanly).
     pub can_park: bool,
+    /// See [`CoreBifEnv::can_suspend_reentrant`].
+    pub can_suspend_reentrant: bool,
     /// Reusable per-actor dirty-BIF slot handle moved in/out of `ColdSuspendedState`
     /// across synchronized BIF calls.
     pub dirty_slot: Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
@@ -366,6 +368,7 @@ impl RegionOwnerBifExt for RegionOwner {
             file_subsystem: None,
             socket_subsystem: None,
             can_park: true,
+            can_suspend_reentrant: false,
             dirty_slot: None,
             _brand: PhantomData,
         };

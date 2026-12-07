@@ -98,8 +98,24 @@ fn slot_reentrant_allowed(cs: &CodeServer, slot: usize, include_dev: bool) -> bo
     }
     CoreBifRegistry::snapshot_slot(slot, include_dev).is_none_or(|snap| {
         snap.reentrant
-            .is_none_or(|r| cs.allows_reentrant_schedule(r.schedule))
+            .is_none_or(|r| reentrant_row_allowed(cs, &snap, r))
     })
+}
+
+fn reentrant_row_allowed(
+    cs: &CodeServer,
+    snap: &CoreBifRowSnapshot,
+    reent: ReentrantBifEntry,
+) -> bool {
+    cs.allows_reentrant_schedule(reent.schedule) || snap.inherits_caller_admission()
+}
+
+/// Whether the process can nest another native call, below
+/// [`MAX_ACTIVATION_DEPTH`](dreamvm_core_actor::MAX_ACTIVATION_DEPTH).
+fn can_nest_native_call(env: &InterpTurnEnv<'_, '_>) -> bool {
+    env.cold_suspended
+        .as_deref()
+        .is_none_or(|cold| cold.caller_frames.len() < dreamvm_core_actor::MAX_ACTIVATION_DEPTH)
 }
 
 #[inline(always)]
@@ -1634,6 +1650,7 @@ fn eval_core_bif_inner(
         };
         let self_pid = env.self_pid;
         let reductions_remaining = *env.reductions_left;
+        let can_suspend_reentrant = site == CoreBifSite::Call && can_nest_native_call(env);
         let schedulers = env.code_server.map_or(1, |cs| {
             cs.schedulers.load(core::sync::atomic::Ordering::Acquire)
         });
@@ -1669,6 +1686,7 @@ fn eval_core_bif_inner(
                 };
                 ctx.reductions_remaining = reductions_remaining;
                 ctx.can_park = site == CoreBifSite::Call;
+                ctx.can_suspend_reentrant = can_suspend_reentrant;
                 ctx.dirty_slot = dirty_slot.take();
                 let mut cenv = CoreBifEnv {
                     ctx,
@@ -5578,11 +5596,7 @@ fn exec_call_fun_impl<'code>(
                     let reason = RawWord::atom(atoms.intern("callback_closed"));
                     return raise_call_fun_error(env, pc, *reds, returns, reason);
                 };
-                let cur_depth = env
-                    .cold_suspended
-                    .as_deref()
-                    .map_or(0, |c| c.caller_frames.len());
-                if cur_depth >= dreamvm_core_actor::MAX_ACTIVATION_DEPTH {
+                if !can_nest_native_call(env) {
                     let reason = RawWord::atom(atoms.intern("system_limit"));
                     return raise_call_fun_error(env, pc, *reds, returns, reason);
                 }
@@ -7163,7 +7177,7 @@ fn stage_reentrant_bif_call(
     // 1. SandboxPolicy schedule gate (before any decode or admission mutation).
     if env
         .code_server
-        .is_some_and(|cs| !cs.allows_reentrant_schedule(reent.schedule))
+        .is_some_and(|cs| !reentrant_row_allowed(cs, snap, reent))
     {
         notify_sandbox_mfa_denied(atoms, mod_atom, fun_atom, arity);
         let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
@@ -7203,11 +7217,7 @@ fn stage_reentrant_bif_call(
     };
 
     // 3. Cross-language activation nesting ceiling (`MAX_ACTIVATION_DEPTH = 64`).
-    let cur_depth = env
-        .cold_suspended
-        .as_deref()
-        .map_or(0, |c| c.caller_frames.len());
-    if cur_depth >= dreamvm_core_actor::MAX_ACTIVATION_DEPTH {
+    if !can_nest_native_call(env) {
         let args_copy = ArgRegs::copy_of(&env.regs[..arity_u]);
         *reds = reds.saturating_sub(1);
         let reason = RawWord::atom(system_limit_atom(env));
