@@ -62,27 +62,28 @@ pub fn scan_file(path: &Path, src: &str) -> Result<Vec<Finding>, syn::Error> {
 struct NameCollector {
     /// Static names declared in a `thread_local! { .. }` block (L002).
     thread_locals: HashSet<String>,
-    /// Fn names carrying an eval-backed `#[import]` (no `inline`) attribute (L032).
-    import_fns: HashSet<String>,
-    /// `(module, fn)` for imports declared inside an inline `mod`, so the
-    /// qualified call form `module::fn(..)` is recognized (L032).
-    import_quals: HashSet<(String, String)>,
+    /// `(module path, fn name)` of each eval-backed `#[import]` (no `inline`) declaration
+    /// (L032). The module path is the chain of inline `mod`s from the file root, so a call
+    /// resolves to the declaration it names rather than to any function of the same name.
+    imports: HashSet<(Vec<String>, String)>,
+    /// Every module name declared in this file, inline or `mod x;`. A bare `process::exit`
+    /// or `libc::exit` is the library's only when no such local module can own the prefix.
+    local_mods: HashSet<String>,
+    /// Every trait name declared in this file, so a local `trait Drop` is not the destructor.
+    local_traits: HashSet<String>,
     /// Enclosing inline-module names while collecting.
     mods: Vec<String>,
 }
 
 impl NameCollector {
     fn add_import(&mut self, name: String) {
-        if let Some(owner) = self.mods.last() {
-            self.import_quals.insert((owner.clone(), name.clone()));
-        }
-        self.import_fns.insert(name);
+        self.imports.insert((self.mods.clone(), name));
     }
 }
 
 impl<'ast> Visit<'ast> for NameCollector {
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
-        if m.path.is_ident("thread_local") {
+        if is_thread_local_macro(&m.path) {
             // `static NAME: T = ..;` -- grab the ident after each `static`.
             let mut want_name = false;
             for tt in m.tokens.clone() {
@@ -107,9 +108,15 @@ impl<'ast> Visit<'ast> for NameCollector {
     }
 
     fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        self.local_mods.insert(i.ident.to_string());
         self.mods.push(i.ident.to_string());
         visit::visit_item_mod(self, i);
         self.mods.pop();
+    }
+
+    fn visit_item_trait(&mut self, i: &'ast syn::ItemTrait) {
+        self.local_traits.insert(i.ident.to_string());
+        visit::visit_item_trait(self, i);
     }
 
     /// `#[beam_module]` declarations are body-less (`fn f(..) -> T;`), which
@@ -168,6 +175,8 @@ struct Scanner {
     in_loop: u32,
     in_async_fn: u32,
     in_bif_fn: u32,
+    /// Enclosing inline-module names, to resolve call paths against declarations.
+    mods: Vec<String>,
     // Stack of suppression frames: each item that carries `#[allow(dreamvm::..)]`
     // pushes the lowercase tokens (`"l010"`, or `"all"`) for its whole subtree.
     suppressed: Vec<HashSet<String>>,
@@ -185,6 +194,7 @@ impl Scanner {
             in_loop: 0,
             in_async_fn: 0,
             in_bif_fn: 0,
+            mods: Vec::new(),
             suppressed: Vec::new(),
         }
     }
@@ -230,8 +240,7 @@ impl<'ast> Visit<'ast> for Scanner {
         let is_drop = i
             .trait_
             .as_ref()
-            .and_then(|(_, path, _)| path.segments.last())
-            .is_some_and(|s| s.ident == "Drop");
+            .is_some_and(|(_, path, _)| self.is_destructor_trait(path));
         if is_drop {
             self.in_drop_impl += 1;
         }
@@ -296,7 +305,9 @@ impl<'ast> Visit<'ast> for Scanner {
 
     fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
         self.push_suppressions(&i.attrs);
+        self.mods.push(i.ident.to_string());
         visit::visit_item_mod(self, i);
+        self.mods.pop();
         self.pop_suppressions();
     }
 
@@ -454,7 +465,7 @@ impl Scanner {
             self.emit("DVM-L001", span, refs.join("::"));
         }
         // L011: process-exit / abort inside native process code.
-        if (self.in_process > 0 || self.in_bif_fn > 0) && is_process_exit_path(&refs) {
+        if (self.in_process > 0 || self.in_bif_fn > 0) && self.is_process_exit_path(&refs) {
             self.emit("DVM-L011", span, refs.join("::"));
         }
         // L012: bare thread::spawn / runtime creation inside process code.
@@ -465,28 +476,90 @@ impl Scanner {
         if (self.in_fiber > 0 || self.in_bif_fn > 0) && is_ambient_clock_path(&refs) {
             self.emit("DVM-L021", span, refs.join("::"));
         }
-        // L032 (advisory): a call to a same-file eval-backed `#[import]` fn in a loop.
-        // Bare `f(..)` or the qualified `module::f(..)` of a declared import.
+        // L032 (advisory): a call, in a loop, to an eval-backed `#[import]` declared in this
+        // file. The path is resolved from the call site's module (`f`, `module::f`,
+        // `crate::module::f`, `super::f`); `module::eval::f` is the isolated route of a
+        // declared import, while `module::apply::f` and `module::fiber::f` run under the
+        // caller's pid and resolve to no declaration.
         if self.in_loop > 0
-            && let [.., last] = refs.as_slice()
-            && match refs.as_slice() {
-                [only] => self.names.import_fns.contains(*only),
-                // `module::eval::f(..)`: the isolated route of a declared import.
-                // `module::apply::f` and `module::fiber::f` run under the caller's pid.
-                [.., module, "eval", name] => self
-                    .names
-                    .import_quals
-                    .contains(&((*module).to_string(), (*name).to_string())),
-                [.., owner, name] => self
-                    .names
-                    .import_quals
-                    .contains(&((*owner).to_string(), (*name).to_string())),
-                [] => false,
-            }
+            && let Some(last) = refs.last()
+            && self.names_an_eval_import(&refs)
         {
             self.emit("DVM-L032", span, format!("{last}()"));
         }
     }
+
+    fn names_an_eval_import(&self, refs: &[&str]) -> bool {
+        let target: Vec<&str> = match refs {
+            [owners @ .., "eval", name] if !owners.is_empty() => {
+                owners.iter().copied().chain([*name]).collect()
+            }
+            _ => refs.to_vec(),
+        };
+        resolve_item_path(&self.mods, &target)
+            .is_some_and(|declaration| self.names.imports.contains(&declaration))
+    }
+
+    /// The standard destructor trait: `Drop`, `ops::Drop`, `std::ops::Drop` or
+    /// `core::ops::Drop`, unless this file declares a trait or module that owns the spelling.
+    fn is_destructor_trait(&self, path: &syn::Path) -> bool {
+        match path_segments(path)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["Drop"] => !self.names.local_traits.contains("Drop"),
+            ["ops", "Drop"] => !self.names.local_mods.contains("ops"),
+            ["std" | "core", "ops", "Drop"] => true,
+            _ => false,
+        }
+    }
+
+    /// `std::process::exit` / `abort` and `libc::exit` / `_exit`, spelled in full or through
+    /// the imported `process` / `libc` name, unless this file declares a module that owns
+    /// that prefix. Any other qualifier (`crate::process::exit`) names someone else's item.
+    fn is_process_exit_path(&self, segs: &[&str]) -> bool {
+        match segs {
+            ["std", "process", "exit" | "abort"] => true,
+            ["process", "exit" | "abort"] => !self.names.local_mods.contains("process"),
+            ["libc", "exit" | "_exit"] => !self.names.local_mods.contains("libc"),
+            _ => false,
+        }
+    }
+}
+
+/// `thread_local!` or `std::thread_local!`.
+fn is_thread_local_macro(path: &syn::Path) -> bool {
+    path.is_ident("thread_local")
+        || matches!(
+            path_segments(path)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["std", "thread_local"]
+        )
+}
+
+/// The `(module path, item name)` a call path names when written in `current_module`, per
+/// Rust's path rules for `crate::`, `self::`, `super::` and module-relative spellings.
+/// `None` when `super::` climbs past the file root.
+fn resolve_item_path(current_module: &[String], segs: &[&str]) -> Option<(Vec<String>, String)> {
+    let (name, owners) = segs.split_last()?;
+    let (mut module, mut rest) = match owners.first() {
+        Some(&"crate") => (Vec::new(), &owners[1..]),
+        Some(&"self") => (current_module.to_vec(), &owners[1..]),
+        _ => (current_module.to_vec(), owners),
+    };
+    if owners.first() == Some(&"super") {
+        while rest.first() == Some(&"super") {
+            module.pop()?;
+            rest = &rest[1..];
+        }
+    }
+    module.extend(rest.iter().map(|s| (*s).to_owned()));
+    Some((module, (*name).to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -570,16 +643,6 @@ fn is_blocking_path(segs: &[&str]) -> bool {
         || has_run(segs, &["std", "thread", "sleep"])
         || has_run(segs, &["reqwest", "blocking"])
         || last_two(segs) == Some(("Handle", "block_on"))
-}
-
-fn is_process_exit_path(segs: &[&str]) -> bool {
-    matches!(
-        last_two(segs),
-        Some(("process", "exit")) | Some(("process", "abort"))
-    ) || matches!(
-        last_two(segs),
-        Some(("libc", "exit")) | Some(("libc", "_exit"))
-    )
 }
 
 fn is_spawn_path(segs: &[&str]) -> bool {
@@ -975,5 +1038,128 @@ mod tests {
             let src = format!("async fn f(n: N) {{ n.{twin}(a, b); }}");
             assert!(fires(&src, "DVM-L020"), "{twin} in async must fire");
         }
+    }
+
+    #[test]
+    fn l011_needs_the_standard_exit_not_just_a_matching_suffix() {
+        let call = |path: &str, prelude: &str| {
+            format!("{prelude} fn f() {{ ProcessSpec::thread(|_| {{ {path}(1); }}); }}")
+        };
+        for (path, prelude) in [
+            ("std::process::exit", ""),
+            ("::std::process::abort", ""),
+            ("process::exit", "use std::process;"),
+            ("libc::_exit", ""),
+        ] {
+            assert!(fires(&call(path, prelude), "DVM-L011"), "{path} must fire");
+        }
+        for (path, prelude) in [
+            ("crate::process::exit", ""),
+            ("myapp::process::exit", ""),
+            ("super::process::abort", ""),
+            ("vendor::libc::exit", ""),
+            // A module declared in this file owns the bare prefix.
+            ("process::exit", "mod process { pub fn exit(_: i32) {} }"),
+            ("libc::exit", "mod libc { pub fn exit(_: i32) {} }"),
+        ] {
+            assert!(
+                !fires(&call(path, prelude), "DVM-L011"),
+                "{path} must not fire"
+            );
+        }
+    }
+
+    #[test]
+    fn l002_recognizes_the_standard_macro_spellings() {
+        let src = |declaration: &str| {
+            format!(
+                "{declaration}
+                 fn go() {{ ProcessSpec::fiber(|env| {{ let _ = COUNTER; }}); }}"
+            )
+        };
+        for decl in [
+            "thread_local! { static COUNTER: u32 = 0; }",
+            "std::thread_local! { static COUNTER: u32 = 0; }",
+            "::std::thread_local! { static COUNTER: u32 = 0; }",
+        ] {
+            assert!(fires(&src(decl), "DVM-L002"), "{decl}");
+        }
+        assert!(!fires(
+            &src("other::thread_local! { static COUNTER: u32 = 0; }"),
+            "DVM-L002"
+        ));
+    }
+
+    #[test]
+    fn destructor_scope_requires_the_standard_drop_trait() {
+        let drop_body = "fn drop(&mut self) { panic!(); self.env.offload(|| {}); }";
+        let src = |trait_path: &str, prelude: &str| {
+            format!("{prelude} struct R {{ env: E }} impl {trait_path} for R {{ {drop_body} }}")
+        };
+        for trait_path in ["Drop", "ops::Drop", "std::ops::Drop", "core::ops::Drop"] {
+            let found = ids(&src(trait_path, ""));
+            assert!(
+                found.contains(&"DVM-L010") && found.contains(&"DVM-L041"),
+                "{trait_path}: {found:?}"
+            );
+        }
+        for (trait_path, prelude) in [
+            ("my_crate::Drop", ""),
+            ("crate::traits::Drop", ""),
+            ("Drop", "trait Drop { fn drop(&mut self); }"),
+            (
+                "ops::Drop",
+                "mod ops { pub trait Drop { fn drop(&mut self); } }",
+            ),
+        ] {
+            let found = ids(&src(trait_path, prelude));
+            assert!(
+                !found.contains(&"DVM-L010") && !found.contains(&"DVM-L041"),
+                "{trait_path}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn l032_resolves_a_call_to_the_declaration_it_names() {
+        let hot = |body: &str| format!("fn hot() {{ for k in 0..3u32 {{ let _ = {body}; }} }}");
+        // The import lives in `catalog`; the root's bare `lookup` is another function.
+        let decl = "mod catalog { #[import] pub fn lookup(k: u32) -> u32 { 0 } }";
+        let other = "fn lookup(k: u32) -> u32 { 0 }";
+        assert!(!fires(
+            &format!("{decl} {other} {}", hot("lookup(k)")),
+            "DVM-L032"
+        ));
+        assert!(fires(
+            &format!("{decl} {}", hot("catalog::lookup(k)")),
+            "DVM-L032"
+        ));
+        assert!(fires(
+            &format!("{decl} {}", hot("crate::catalog::lookup(k)")),
+            "DVM-L032"
+        ));
+        assert!(fires(
+            &format!("{decl} {}", hot("self::catalog::lookup(k)")),
+            "DVM-L032"
+        ));
+        // The same spelling under a different owner is not the import.
+        assert!(!fires(
+            &format!("{decl} {}", hot("vendor::catalog::lookup(k)")),
+            "DVM-L032"
+        ));
+        // A bare call resolves only inside the declaring module; `super::` climbs out.
+        let inside = "mod catalog { #[import] pub fn lookup(k: u32) -> u32 { 0 }
+                      pub fn hot() { for k in 0..3u32 { let _ = lookup(k); } } }";
+        assert!(fires(inside, "DVM-L032"));
+        let sibling = "mod catalog { #[import] pub fn lookup(k: u32) -> u32 { 0 } }
+                       mod users { pub fn hot() { for k in 0..3u32 { let _ = lookup(k); } } }";
+        assert!(!fires(sibling, "DVM-L032"));
+        let via_super = "mod catalog { #[import] pub fn lookup(k: u32) -> u32 { 0 } }
+                         mod users { pub fn hot() {
+                             for k in 0..3u32 { let _ = super::catalog::lookup(k); } } }";
+        assert!(fires(via_super, "DVM-L032"));
+        let past_root = "#[import] fn lookup(k: u32) -> u32 { 0 }
+                         fn hot() { for k in 0..3u32 { let _ = super::lookup(k); } }";
+        assert!(!fires(past_root, "DVM-L032"));
     }
 }

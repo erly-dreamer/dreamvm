@@ -22,69 +22,93 @@ use crate::EXIT_SUCCESS;
 /// clippy's deny exit; distinct from a usage error (2).
 const EXIT_LINT_DENIED: u8 = 1;
 
+/// Exit 3 (the load-error status): the scan did not cover all of its input, so a
+/// clean result cannot be trusted. It is reported when no file at all could be scanned,
+/// and, under `--deny-lints`, when any input was skipped.
+const EXIT_LINT_INCOMPLETE: u8 = crate::EXIT_LOAD_ERROR;
+
 /// The explain page for a lint ID or slug (`DVM-L001`, `l1`,
 /// `blocking-call-in-fiber`), or `None` for an unknown lint.
 pub(crate) fn explain(query: &str) -> Option<String> {
     catalog::find(query).map(catalog::render_explain)
 }
 
-/// Scan `paths`, print parse problems and findings to stderr, and return the
-/// exit status (`1` when `deny` is set and a finding survives).
+/// Scan `paths`, print skipped inputs, findings and a coverage summary to stderr, and return
+/// the exit status (see [`exit_code`]).
 pub(crate) fn lint_paths(paths: &[PathBuf], advisory: bool, deny: bool) -> u8 {
     let report = scan_paths(paths, advisory);
-    for (file, err) in &report.parse_errors {
-        // A file that does not parse is surfaced, not silently dropped, but it
-        // does not fail the run: it is the author's problem to see, not a lint verdict.
-        eprintln!(
-            "dreamvm check --lint: skipped {} (parse error: {err})",
-            file.display()
-        );
-    }
+    print_skipped(&report.skipped);
     print_findings(&report.findings, deny);
-    exit_code(&report.findings, deny)
+    print_summary(&report, deny);
+    exit_code(&report, deny)
 }
 
-/// The exit code for a finished lint run: deny + any surviving finding is a
-/// nonzero (CI) failure; otherwise success. Factored out so the decision is
-/// unit-testable without building the binary.
-fn exit_code(findings: &[Finding], deny: bool) -> u8 {
-    if deny && !findings.is_empty() {
+/// The exit code for a finished lint run, factored out so the decision is unit-testable
+/// without building the binary:
+///
+/// * `--deny-lints` with a surviving finding: [`EXIT_LINT_DENIED`];
+/// * no file could be scanned although input was named, or `--deny-lints` with any skipped
+///   input: [`EXIT_LINT_INCOMPLETE`], so an unchecked tree is never a clean pass in CI;
+/// * otherwise success. Without `--deny-lints` a partly skipped scan still succeeds; its
+///   summary says the coverage was incomplete.
+fn exit_code(report: &ScanReport, deny: bool) -> u8 {
+    if deny && !report.findings.is_empty() {
         EXIT_LINT_DENIED
+    } else if !report.skipped.is_empty() && (deny || report.scanned_files == 0) {
+        EXIT_LINT_INCOMPLETE
     } else {
         EXIT_SUCCESS
     }
 }
 
+/// An input the scan could not cover, and why.
+pub(crate) struct SkippedInput {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
 /// The result of scanning a set of paths: the surviving findings (advisory
-/// lints already filtered per the flag) and any files that would not parse.
+/// lints already filtered per the flag), how many files were fully scanned, and every
+/// input that was not.
 pub(crate) struct ScanReport {
     pub findings: Vec<Finding>,
-    pub parse_errors: Vec<(PathBuf, String)>,
+    pub scanned_files: usize,
+    pub skipped: Vec<SkippedInput>,
 }
 
 /// Scan `paths` (files or directories) and return the findings that survive
-/// the advisory filter, plus any parse errors.
+/// the advisory filter, plus the coverage of the scan.
 pub(crate) fn scan_paths(paths: &[PathBuf], advisory: bool) -> ScanReport {
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
     for p in paths {
-        collect_rs_files(p, &mut files);
+        collect_rs_files(p, &mut files, &mut skipped);
     }
     files.sort();
     files.dedup();
 
     let mut findings = Vec::new();
-    let mut parse_errors = Vec::new();
+    let mut scanned_files = 0;
     for file in &files {
         let src = match std::fs::read_to_string(file) {
             Ok(s) => s,
             Err(e) => {
-                parse_errors.push((file.clone(), e.to_string()));
+                skipped.push(SkippedInput {
+                    path: file.clone(),
+                    reason: format!("cannot read: {e}"),
+                });
                 continue;
             }
         };
         match scan::scan_file(file, &src) {
-            Ok(fs) => findings.extend(fs),
-            Err(e) => parse_errors.push((file.clone(), e.to_string())),
+            Ok(fs) => {
+                scanned_files += 1;
+                findings.extend(fs);
+            }
+            Err(e) => skipped.push(SkippedInput {
+                path: file.clone(),
+                reason: format!("parse error: {e}"),
+            }),
         }
     }
 
@@ -101,7 +125,8 @@ pub(crate) fn scan_paths(paths: &[PathBuf], advisory: bool) -> ScanReport {
     });
     ScanReport {
         findings,
-        parse_errors,
+        scanned_files,
+        skipped,
     }
 }
 
@@ -110,7 +135,7 @@ fn is_advisory(lint_id: &str) -> bool {
 }
 
 /// Print findings in `file:line:col: sev [ID] slug: detail` form, then a
-/// one-line summary. `deny` promotes the severity word to `error`.
+/// one-line count. `deny` promotes the severity word to `error`.
 fn print_findings(findings: &[Finding], deny: bool) {
     let sev = if deny { "error" } else { "warning" };
     for f in findings {
@@ -130,14 +155,48 @@ fn print_findings(findings: &[Finding], deny: bool) {
             eprintln!("    = explain: dreamvm check --explain {}", f.lint_id);
         }
     }
-    if findings.is_empty() {
-        eprintln!("dreamvm check --lint: no findings");
+    if !findings.is_empty() {
+        eprintln!(
+            "dreamvm check --lint: {} {sev}{}",
+            findings.len(),
+            if findings.len() == 1 { "" } else { "s" },
+        );
+    }
+}
+
+fn print_skipped(skipped: &[SkippedInput]) {
+    for input in skipped {
+        eprintln!(
+            "dreamvm check --lint: skipped {} ({})",
+            input.path.display(),
+            input.reason
+        );
+    }
+}
+
+/// The closing line that tells a reader what a clean (or findings-only) result covered.
+fn print_summary(report: &ScanReport, deny: bool) {
+    let scanned = report.scanned_files;
+    let skipped = report.skipped.len();
+    let files = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
+    if skipped == 0 {
+        if report.findings.is_empty() {
+            eprintln!("dreamvm check --lint: no findings in {}", files(scanned));
+        }
+    } else if scanned == 0 {
+        eprintln!(
+            "dreamvm check --lint: no Rust source was scanned; {} skipped",
+            skipped
+        );
     } else {
         eprintln!(
-            "dreamvm check --lint: {} {}{}",
-            findings.len(),
-            if deny { "error" } else { "warning" },
-            if findings.len() == 1 { "" } else { "s" },
+            "dreamvm check --lint: {} scanned, {skipped} skipped; coverage is incomplete{}",
+            files(scanned),
+            if deny {
+                " (failing under --deny-lints)"
+            } else {
+                ""
+            },
         );
     }
 }
@@ -149,6 +208,13 @@ fn print_findings(findings: &[Finding], deny: bool) {
 pub(crate) fn build_warn_scan(native_src_dirs: &[(String, PathBuf)]) {
     for (name, dir) in native_src_dirs {
         let report = scan_paths(std::slice::from_ref(dir), false);
+        if !report.skipped.is_empty() {
+            eprintln!(
+                "dreamvm build: native crate `{name}`: {} input(s) could not be linted:",
+                report.skipped.len()
+            );
+            print_skipped(&report.skipped);
+        }
         if report.findings.is_empty() {
             continue;
         }
@@ -161,19 +227,40 @@ pub(crate) fn build_warn_scan(native_src_dirs: &[(String, PathBuf)]) {
 }
 
 /// Recursively collect `.rs` files under `path` (or `path` itself if it is a
-/// `.rs` file). Skips build output, VCS, and hidden directories.
-fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
-    if path.is_file() {
+/// `.rs` file). Skips build output, VCS, and hidden directories. A named input that cannot
+/// be read or is not Rust source, and a directory that cannot be listed, goes to
+/// `skipped` instead of silently shrinking the scan.
+fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>, skipped: &mut Vec<SkippedInput>) {
+    let skip = |skipped: &mut Vec<SkippedInput>, path: &Path, reason: String| {
+        skipped.push(SkippedInput {
+            path: path.to_path_buf(),
+            reason,
+        });
+    };
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => return skip(skipped, path, format!("cannot read: {e}")),
+    };
+    if meta.is_file() {
         if path.extension().is_some_and(|e| e == "rs") {
             out.push(path.to_path_buf());
+        } else {
+            skip(skipped, path, "not a Rust source file (.rs)".to_owned());
         }
         return;
     }
     let entries = match std::fs::read_dir(path) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(e) => return skip(skipped, path, format!("cannot list directory: {e}")),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                skip(skipped, path, format!("cannot list a directory entry: {e}"));
+                continue;
+            }
+        };
         let p = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -181,7 +268,7 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
             if name == "target" || name == ".git" || name.starts_with('.') {
                 continue;
             }
-            collect_rs_files(&p, out);
+            collect_rs_files(&p, out, skipped);
         } else if p.extension().is_some_and(|e| e == "rs") {
             out.push(p);
         }
@@ -214,21 +301,93 @@ pub(crate) fn render_catalog() -> String {
 mod tests {
     use super::*;
 
+    fn report(findings: usize, scanned_files: usize, skipped: usize) -> ScanReport {
+        ScanReport {
+            findings: (0..findings)
+                .map(|_| Finding {
+                    lint_id: "DVM-L010",
+                    file: PathBuf::from("x.rs"),
+                    line: 1,
+                    col: 1,
+                    message: "panic!".into(),
+                })
+                .collect(),
+            scanned_files,
+            skipped: (0..skipped)
+                .map(|n| SkippedInput {
+                    path: PathBuf::from(format!("skip{n}.rs")),
+                    reason: "parse error".into(),
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn deny_with_findings_exits_nonzero() {
-        let f = vec![Finding {
-            lint_id: "DVM-L010",
-            file: PathBuf::from("x.rs"),
-            line: 1,
-            col: 1,
-            message: "panic!".into(),
-        }];
-        // Warn mode never fails.
-        assert_eq!(exit_code(&f, false), EXIT_SUCCESS);
-        // Deny + a finding fails.
-        assert_eq!(exit_code(&f, true), EXIT_LINT_DENIED);
-        // Deny + no findings passes.
-        assert_eq!(exit_code(&[], true), EXIT_SUCCESS);
+        // Warn mode never fails on findings.
+        assert_eq!(exit_code(&report(1, 1, 0), false), EXIT_SUCCESS);
+        // Deny + a finding fails; deny + a clean, complete scan passes.
+        assert_eq!(exit_code(&report(1, 1, 0), true), EXIT_LINT_DENIED);
+        assert_eq!(exit_code(&report(0, 1, 0), true), EXIT_SUCCESS);
+    }
+
+    #[test]
+    fn incomplete_coverage_is_never_a_clean_pass() {
+        // Nothing could be scanned: a failure in either mode.
+        assert_eq!(exit_code(&report(0, 0, 1), false), EXIT_LINT_INCOMPLETE);
+        assert_eq!(exit_code(&report(0, 0, 1), true), EXIT_LINT_INCOMPLETE);
+        // Some files scanned: warn mode passes, deny mode reports the gap distinctly.
+        assert_eq!(exit_code(&report(0, 3, 1), false), EXIT_SUCCESS);
+        assert_eq!(exit_code(&report(0, 3, 1), true), EXIT_LINT_INCOMPLETE);
+        // A denied finding keeps its own status.
+        assert_eq!(exit_code(&report(1, 3, 1), true), EXIT_LINT_DENIED);
+        assert_ne!(EXIT_LINT_INCOMPLETE, EXIT_LINT_DENIED);
+        // An empty but readable tree is not a skipped input.
+        assert_eq!(exit_code(&report(0, 0, 0), true), EXIT_SUCCESS);
+    }
+
+    #[test]
+    fn traversal_reports_unreadable_and_unsupported_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ok.rs"), "fn ok() {}").unwrap();
+        std::fs::write(dir.path().join("bad.rs"), "fn (").unwrap();
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&notes, "x").unwrap();
+        let missing = dir.path().join("missing");
+
+        let report = scan_paths(
+            &[dir.path().to_path_buf(), notes.clone(), missing.clone()],
+            false,
+        );
+        assert_eq!(report.scanned_files, 1);
+        let reason = |path: &Path| {
+            report
+                .skipped
+                .iter()
+                .find(|s| s.path == path)
+                .unwrap_or_else(|| panic!("{} not reported", path.display()))
+                .reason
+                .as_str()
+        };
+        assert!(reason(&dir.path().join("bad.rs")).starts_with("parse error"));
+        assert!(reason(&notes).contains("not a Rust source file"));
+        assert!(reason(&missing).starts_with("cannot read"));
+        assert_eq!(report.skipped.len(), 3);
+
+        // A directory that cannot be listed is a skipped input, not an empty tree.
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        let mut files = Vec::new();
+        let mut skipped = Vec::new();
+        collect_rs_files(&locked, &mut files, &mut skipped);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if unreadable {
+            assert_eq!(skipped.len(), 1);
+            assert!(skipped[0].reason.starts_with("cannot list directory"));
+        }
     }
 
     #[test]
@@ -267,7 +426,9 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("keep.rs"), "fn ok() {}").unwrap();
         let mut files = Vec::new();
-        collect_rs_files(dir.path(), &mut files);
+        let mut skipped = Vec::new();
+        collect_rs_files(dir.path(), &mut files, &mut skipped);
+        assert!(skipped.is_empty());
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("keep.rs"));
     }

@@ -190,3 +190,43 @@ fn bare_check_type_checks_a_virtual_workspace_without_root_sources() {
         .code(1)
         .stderr(predicate::str::contains("mismatched types"));
 }
+
+#[test]
+fn a_file_that_cannot_be_parsed_is_incomplete_coverage_not_a_clean_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ok.rs"), "pub fn add(a: u8) -> u8 { a }\n").unwrap();
+    std::fs::write(dir.path().join("broken.rs"), "fn (\n").unwrap();
+
+    // Warn mode keeps the run green but states what the result covers.
+    dreamvm()
+        .args(["check", "--lint"])
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("broken.rs"))
+        .stderr(predicate::str::contains(
+            "1 file scanned, 1 skipped; coverage is incomplete",
+        ))
+        .stderr(predicate::str::contains("no findings").not());
+
+    // Under deny the gap is its own failure (the load-error status, distinct from findings = 1).
+    dreamvm()
+        .args(["check", "--lint", "--deny-lints"])
+        .arg(dir.path())
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("failing under --deny-lints"));
+}
+
+#[test]
+fn a_scan_that_covered_no_file_fails_instead_of_reporting_no_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("broken.rs"), "fn (\n").unwrap();
+    dreamvm()
+        .args(["check", "--lint"])
+        .arg(dir.path())
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("no Rust source was scanned"))
+        .stderr(predicate::str::contains("no findings").not());
+}

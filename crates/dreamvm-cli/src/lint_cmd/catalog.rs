@@ -104,8 +104,8 @@ different carrier, and even a pinned one shares its carrier with peers. A\n\
 `thread_local!` read/written from a fiber body therefore reaches state that\n\
 belongs to the CARRIER, not the process -- the value another fiber left behind.\n\
 \n\
-Flagged: an unqualified reference by name to a `thread_local!` static\n\
-(declared in the same file) from inside a fiber closure. A local variable with\n\
+Flagged: an unqualified reference by name to a `thread_local!` (or\n\
+`std::thread_local!`) static declared in the same file, from inside a fiber closure. A local variable with\n\
 the same name is not told apart.\n\
 \n\
 Blessed: hold per-process state in locals and the `Env`. Pinning makes this\n\
@@ -147,7 +147,8 @@ On the fiber kill path, a process's destructors run while the runtime is\n\
 already unwinding an exit. A panic in a `Drop` impl there is a double panic --\n\
 which aborts the whole VM, taking every unrelated process on the node with it.\n\
 \n\
-Flagged inside a `Drop` impl: `panic!`, `unreachable!`, `todo!`,\n\
+Flagged inside an `impl Drop` / `impl std::ops::Drop` (a trait of another path, or a\n\
+`Drop` trait declared in the same file, is not the destructor): `panic!`, `unreachable!`, `todo!`,\n\
 `unimplemented!`, the `assert*!` family, and `.unwrap()`/`.expect()`\n\
 (`_err` variants included).\n\
 \n\
@@ -168,7 +169,9 @@ which is the whole DREAM node. That is not let-it-crash; it is node murder: a\n\
 single native process reaches out and kills every other process, scheduler,\n\
 and distribution link on the machine.\n\
 \n\
-Flagged: a call to process::exit / process::abort / libc::exit lexically inside\n\
+Flagged: a call to std::process::exit / abort (also `process::exit` through\n\
+`use std::process`) or `libc::exit` / `_exit`, but not the same name under another\n\
+path such as `crate::process::exit`, lexically inside\n\
 a `ProcessSpec::fiber` / `ProcessSpec::thread` closure or a `#[bif]` fn. The\n\
 same call in ordinary host code is not flagged, and Tier A does not follow calls\n\
 into other functions, so an exit reached through a helper needs review.\n\
@@ -300,7 +303,8 @@ per iteration.\n\
 \n\
 Flagged (advisory, opt in with --advisory): a call inside a loop to a function\n\
 declared plain `#[import]` (not `#[import(process)]`) in the same file, as\n\
-`name(..)`, `module::name(..)` or `module::eval::name(..)`. The\n\
+`name(..)`, `module::name(..)` or `module::eval::name(..)`, where the path\n\
+(`crate::`, `self::`, `super::` or module-relative) names that declaration. The\n\
 `module::apply::` and `module::fiber::` routes run as the caller and are not\n\
 flagged.\n\
 \n\
