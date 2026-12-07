@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use dreamvm_core_bif::nif_rustler_bridge::{
-    ActiveExportFn, CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease,
-    DetachedTermSlab, MakeExportStubFn,
+    CoreRustlerRuntimeAdapter, CoreVmRustlerCallbacks, CoreVmRustlerLease, DetachedTermSlab,
 };
 use dreamvm_core_bif::yielding::{ExcClass, await_dirty_bif_ret, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt as _};
@@ -18,8 +17,9 @@ use dreamvm_core_word::{ATOM_ERROR, RawWord};
 
 use crate::core_rustler::runtime::{
     CoreHostOps, CoreModuleNifLoader, CoreProcessHost, CoreResourceDomain, DirtyCallOpts,
-    DirtyCoreNifOutcome, DirtyResumeStatus, NifCallCtx, resume_dirty_core_nif_on_caller,
-    run_core_nif_on_ctx_with_host_ops, run_dirty_core_nif, spawn_dirty_core_nif,
+    DirtyCoreNifOutcome, DirtyResumeStatus, NifCallCtx, VmTermCodec,
+    resume_dirty_core_nif_on_caller, run_core_nif_on_ctx_with_host_ops, run_dirty_core_nif,
+    spawn_dirty_core_nif,
 };
 use crate::{Encoder, Env, Error, NifResult, OwnedBinary, Resource, Return, SchedulerFlags, Term};
 
@@ -636,58 +636,6 @@ fn lookup_attached_vm_for_call_slow(
     CallVmAdmission::Admitted(state)
 }
 
-fn lookup_attached_vm_state(resources_key: usize) -> Option<Arc<AttachedCoreVmState>> {
-    let cur_attach_gen = ATTACH_GENERATION.load(Ordering::Acquire);
-    let cached = NIF_CALL_CACHE.with(|cell| {
-        let cache = cell.borrow();
-        if cache.attach_gen == cur_attach_gen && cache.resources_key == resources_key {
-            cache.weak_state.upgrade()
-        } else {
-            None
-        }
-    });
-    if cached.is_some() {
-        return cached;
-    }
-    ATTACHED_VM_HOSTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&resources_key)
-        .and_then(Weak::upgrade)
-}
-
-/// The export-table callbacks of the VM `domain` serves, when it serves one: its
-/// active-entry check and its stub maker.
-pub(crate) fn vm_export_entries(
-    domain: &CoreResourceDomain,
-) -> Option<(ActiveExportFn, MakeExportStubFn)> {
-    lookup_attached_vm_state(domain.table.table_id()).map(|state| {
-        (
-            Arc::clone(&state.callbacks.active_export),
-            Arc::clone(&state.callbacks.make_export_stub),
-        )
-    })
-}
-
-/// The node table of the VM `domain` serves, when it serves one; it records that
-/// node's own name and creation beside the remote nodes its terms name.
-pub(crate) fn vm_node_table(
-    domain: &CoreResourceDomain,
-) -> Option<Arc<dreamvm_core_word::NodeIdentityTable>> {
-    lookup_attached_vm_state(domain.table.table_id())
-        .map(|state| Arc::clone(&state.callbacks.nodes))
-}
-
-/// The local-fun resolver of the VM `domain` serves, when it serves one.
-pub(crate) fn vm_local_funs(
-    domain: &CoreResourceDomain,
-) -> Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver> {
-    lookup_attached_vm_state(domain.table.table_id())?
-        .callbacks
-        .local_funs
-        .clone()
-}
-
 struct VmProcessHost<'a> {
     state: &'a AttachedCoreVmState,
     caller_pid: Option<RawWord>,
@@ -1166,6 +1114,12 @@ fn attach_core_rustler_vm_impl(
         Some(Arc::clone(&callbacks.whereis)),
     );
     domain.set_callback_send_hook(Some(Arc::clone(&callbacks.send_slab)));
+    domain.vm_codec.get_or_init(|| VmTermCodec {
+        nodes: Arc::clone(&callbacks.nodes),
+        local_funs: callbacks.local_funs.clone(),
+        active_export: Arc::clone(&callbacks.active_export),
+        make_export_stub: Arc::clone(&callbacks.make_export_stub),
+    });
 
     let state = Arc::new(AttachedCoreVmState {
         domain,
@@ -1208,6 +1162,14 @@ mod tests {
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_word::{AtomTable, NodeIdentityTable};
     use std::sync::atomic::AtomicBool;
+
+    fn lookup_attached_vm_state(resources_key: usize) -> Option<Arc<AttachedCoreVmState>> {
+        ATTACHED_VM_HOSTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resources_key)
+            .and_then(Weak::upgrade)
+    }
 
     fn test_callbacks(
         atoms: Arc<AtomTable>,

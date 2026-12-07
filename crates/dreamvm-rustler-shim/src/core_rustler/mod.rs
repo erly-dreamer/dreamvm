@@ -29,8 +29,8 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
 use dreamvm_core_heap::etf_wire::{
-    EtfContext, EtfEncodeErr, EtfEncodeOpts, ExportEntries, ResolveLocalFunFn, VmIdentity,
-    encode_etf_v131_bounded,
+    EtfContext, EtfEncodeErr, EtfEncodeOpts, ExportEntries, LocalFunEncoder, LocalFunWireMeta,
+    ResolveLocalFunFn, VmIdentity, encode_etf_v131_bounded,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
 use dreamvm_core_heap::region::{BinBacking, OffHeapBinTable, TurnRead};
@@ -111,6 +111,23 @@ fn map_etf_encode_err(err: EtfEncodeErr) -> Error {
     match err {
         EtfEncodeErr::SystemLimit => Error::RaiseAtom("system_limit"),
         _ => Error::BadArg,
+    }
+}
+
+/// A VM's local funs as `term_to_binary/1` writes them for `caller`, which is
+/// their creator in a VM without an `init` process.
+struct CallerLocalFuns<'a> {
+    vm: ResolveLocalFunFn<'a>,
+    caller: RawWord,
+}
+
+impl LocalFunEncoder for CallerLocalFuns<'_> {
+    fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
+        self.vm.lambda(flags, packed)
+    }
+
+    fn creator(&self) -> Option<RawWord> {
+        self.vm.creator().or(Some(self.caller))
     }
 }
 
@@ -1624,15 +1641,18 @@ impl<'a> Env<'a> {
         self.decode_etf_impl(data, false)
     }
 
+    /// The term codec of the VM this env belongs to, when it belongs to one.
+    fn vm_codec(self) -> Option<&'a runtime::VmTermCodec> {
+        self.0.ctx.domain?.vm_codec.get()
+    }
+
     /// The node table and identity this env's VM names pids, ports and references
     /// with, as its BIFs do. An env outside a VM gets an unnamed node of its own.
     fn etf_identity(self) -> (Arc<NodeIdentityTable>, VmIdentity) {
-        let nodes = self
-            .0
-            .ctx
-            .domain
-            .and_then(crate::__private::vm_node_table)
-            .unwrap_or_else(|| Arc::new(NodeIdentityTable::new()));
+        let nodes = self.vm_codec().map_or_else(
+            || Arc::new(NodeIdentityTable::new()),
+            |codec| Arc::clone(&codec.nodes),
+        );
         let (name, creation) = nodes
             .local()
             .unwrap_or_else(|| ("nonode@nohost".to_owned(), 0));
@@ -1662,16 +1682,15 @@ impl<'a> Env<'a> {
         };
         // A safe decode names only active export entries of the VM this env belongs to;
         // a trusted one makes a stub entry there for any other export.
-        let vm_exports = domain.and_then(crate::__private::vm_export_entries);
         let (etf_slab, consumed) = binary_to_term_to_detached_with_exports(
             data,
             ctx,
             opts,
-            vm_exports.as_ref().map(|(active, make_stub)| {
+            self.vm_codec().map(|codec| {
                 if safe {
-                    ExportEntries::Active(active.as_ref())
+                    ExportEntries::Active(codec.active_export.as_ref())
                 } else {
-                    ExportEntries::MakeStub(make_stub.as_ref())
+                    ExportEntries::MakeStub(codec.make_export_stub.as_ref())
                 }
             }),
         )
@@ -2050,13 +2069,29 @@ impl<'a> Term<'a> {
     /// # Panics
     ///
     /// Panics, as Rustler does, if ETF serialization or buffer allocation fails:
-    /// when the encoding would exceed the NIF binary ceiling (refused before it
-    /// is built), or when the term holds a local fun whose defining module the
-    /// VM no longer knows.
+    ///
+    /// - the encoding would exceed the NIF binary ceiling, which is refused
+    ///   before the encoding is built; or
+    /// - the term holds a local closure, and this env has no VM with a code
+    ///   server to resolve it, or that VM has no lambda entry for it. Purged code
+    ///   keeps its lambda entries.
+    ///
+    /// # Round trips
+    ///
+    /// `binary_to_term/1` accepts less than this function writes (64 MiB by
+    /// default), so a larger encoding does not decode there.
     pub fn to_binary(self) -> OwnedBinary {
         let frame = self.env.0;
         let (nodes, vm_id) = self.env.etf_identity();
-        let funs = frame.ctx.domain.and_then(crate::__private::vm_local_funs);
+        let funs = self
+            .env
+            .vm_codec()
+            .and_then(|codec| codec.local_funs.as_deref())
+            .map(|vm| CallerLocalFuns {
+                vm,
+                // A resource callback has no calling process.
+                caller: frame.ctx.caller_pid.unwrap_or(RawWord::pid(0, 0)),
+            });
         let bytes = frame
             .bridge
             .to_etf_bytes(
@@ -2064,7 +2099,7 @@ impl<'a> Term<'a> {
                 frame.atoms,
                 &nodes,
                 &vm_id,
-                funs.as_deref().map(|funs| funs as _),
+                funs.as_ref().map(|funs| funs as _),
                 MAX_NIF_BINARY_BYTES,
             )
             .expect("Term::to_binary ETF v131 encode succeeded");
@@ -5051,5 +5086,81 @@ mod resource_binary_tests {
         let (outcome, len) = make_binary_call(vec![0; MAX_NIF_BINARY_BYTES + 1]);
         assert_eq!(outcome, Err(BifErr::SystemLimit));
         assert_eq!(len, 0, "an empty binary stands in for the refused copy");
+    }
+}
+
+#[cfg(test)]
+mod closure_etf_budget_tests {
+    use super::*;
+    use crate::core_rustler::runtime::CoreResourceDomain;
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+    use dreamvm_core_heap::RegionOwner;
+
+    /// Module `m`'s only lambda, in a VM without an `init` process.
+    struct OneLambda(u32);
+
+    impl LocalFunEncoder for OneLambda {
+        fn lambda(&self, _flags: u8, _packed: u64) -> Option<LocalFunWireMeta> {
+            Some(LocalFunWireMeta {
+                mod_atom: self.0,
+                arity: 0,
+                uniq: [7; 16],
+                index: 0,
+                old_index: 0,
+                old_uniq: 0,
+            })
+        }
+
+        fn creator(&self) -> Option<RawWord> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_closure_with_a_captured_binary_is_refused_one_byte_below_its_size() {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let atoms = &domain.atoms;
+        let nodes = NodeIdentityTable::new();
+        let vm_id = VmIdentity::new(atoms, "nonode@nohost", 0);
+        let funs = CallerLocalFuns {
+            vm: &OneLambda(atoms.intern("m")),
+            caller: RawWord::pid(1, 0),
+        };
+        let check = |bridge: &dyn ErasedBridge, closure| {
+            let encode =
+                |max| bridge.to_etf_bytes(closure, atoms, &nodes, &vm_id, Some(&funs), max);
+            let whole = encode(MAX_NIF_BINARY_BYTES).expect("the closure encodes");
+            assert!(whole.ends_with(&[9; 1000]), "the captured binary is last");
+            assert_eq!(encode(whole.len()).expect("the exact size fits"), whole);
+            let refused = encode(whole.len() - 1);
+            assert!(
+                matches!(refused, Err(Error::RaiseAtom("system_limit"))),
+                "{refused:?}"
+            );
+            whole
+        };
+
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        owner
+            .with_bif_ctx(|ctx| {
+                let captured =
+                    dreamvm_core_bif::term_ops::alloc_binary_in_heap(&mut ctx.heap, &[9; 1000]);
+                let closure = ctx.heap.alloc_closure(0, 0, &[captured]);
+                let call_ctx = NifCallCtx::new(ctx, atoms, &domain.table, None, None);
+                let direct = DirectNifCallBridge::new(call_ctx);
+                let normal = check(&direct, closure);
+
+                // A dirty worker holds the closure in an arena of its own.
+                let slab = direct
+                    .detach_to_slab(closure, atoms)
+                    .expect("the closure detaches");
+                let mut arena = DetachedArena::with_atoms(Arc::clone(atoms));
+                let dirty = arena.run(|bridge| {
+                    let closure = slab.copy_into_env(bridge).expect("the closure copies");
+                    check(&BridgeHolder { bridge }, closure.raw())
+                });
+                assert_eq!(dirty, normal);
+            })
+            .expect("with_bif_ctx");
     }
 }

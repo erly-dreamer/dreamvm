@@ -4563,10 +4563,27 @@ fn register_core_vm_dirty_waker(
 pub fn local_fun_resolver(
     code: dreamvm_core_exec::CodeServerView,
 ) -> dreamvm_core_heap::etf_wire::SharedLocalFunResolver {
-    Arc::new(VmLocalFuns(code))
+    Arc::new(VmLocalFuns {
+        code,
+        creator_without_init: Some(RawWord::pid(0, 0)),
+    })
 }
 
-struct VmLocalFuns(dreamvm_core_exec::CodeServerView);
+/// [`local_fun_resolver`] for NIFs, which names no creator in a VM without an
+/// `init` process: there the fun's creator is the process calling the NIF.
+pub(crate) fn rustler_local_fun_resolver(
+    code: dreamvm_core_exec::CodeServerView,
+) -> dreamvm_core_heap::etf_wire::SharedLocalFunResolver {
+    Arc::new(VmLocalFuns {
+        code,
+        creator_without_init: None,
+    })
+}
+
+struct VmLocalFuns {
+    code: dreamvm_core_exec::CodeServerView,
+    creator_without_init: Option<RawWord>,
+}
 
 impl dreamvm_core_heap::etf_wire::LocalFunEncoder for VmLocalFuns {
     fn lambda(
@@ -4576,7 +4593,7 @@ impl dreamvm_core_heap::etf_wire::LocalFunEncoder for VmLocalFuns {
     ) -> Option<dreamvm_core_heap::etf_wire::LocalFunWireMeta> {
         use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, FunCode};
 
-        let code_server = self.0.current();
+        let code_server = self.code.current();
         let lam_idx = (packed >> 32) as usize;
         let code = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
             code_server.fun_code(packed as u32)?
@@ -4595,12 +4612,12 @@ impl dreamvm_core_heap::etf_wire::LocalFunEncoder for VmLocalFuns {
     }
 
     fn creator(&self) -> Option<RawWord> {
-        self.0
+        self.code
             .current()
             .boot_init
             .get()
             .copied()
-            .or_else(|| Some(RawWord::pid(0, 0)))
+            .or(self.creator_without_init)
     }
 }
 
@@ -4678,7 +4695,7 @@ fn attach_rustler_lease_to_core_vm(
     let atoms_node = Arc::clone(atoms);
     let dir_dirty = Arc::clone(dir);
     let nodes = Arc::clone(&code_view.current().nodes);
-    let local_funs = Some(local_fun_resolver(code_view.clone()));
+    let local_funs = Some(rustler_local_fun_resolver(code_view.clone()));
     let (active_export, make_export_stub) = rustler_export_policy(code_view, atoms);
 
     let callbacks = CoreVmRustlerCallbacks {

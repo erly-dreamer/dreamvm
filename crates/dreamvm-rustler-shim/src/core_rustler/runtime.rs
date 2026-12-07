@@ -9,14 +9,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use dreamvm_core_bif::nif_rustler_bridge::{
-    DetachedArena, DetachedTermSlab, NifError, ResourceTableRef, with_nif_env,
+    ActiveExportFn, DetachedArena, DetachedTermSlab, MakeExportStubFn, NifError, ResourceTableRef,
+    with_nif_env,
 };
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::cold_resources::{
     ResourceArc as ColdResourceArc, ResourceLayoutMeta, ResourceMonitor, SharedColdResourceTable,
 };
+use dreamvm_core_heap::etf_wire::SharedLocalFunResolver;
 use dreamvm_core_heap::ets::EtsRegistry;
-use dreamvm_core_word::{ATOM_BADARG, ATOM_ERROR, AtomTable, RawWord, SMALL_MAX};
+use dreamvm_core_word::{
+    ATOM_BADARG, ATOM_ERROR, AtomTable, NodeIdentityTable, RawWord, SMALL_MAX,
+};
 use dreamvm_resources::CaughtDispatch;
 
 use super::{
@@ -417,6 +421,16 @@ type CallbackSendHook = Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + S
 type VmIsAliveHook = Arc<dyn Fn(RawWord) -> bool + Send + Sync>;
 type VmWhereisHook = Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>;
 
+/// What a VM's own term codec uses beyond its atom table.
+pub(crate) struct VmTermCodec {
+    /// Records the VM's own node name and creation beside the remote nodes its terms name.
+    pub(crate) nodes: Arc<NodeIdentityTable>,
+    /// `None` without a code server.
+    pub(crate) local_funs: Option<SharedLocalFunResolver>,
+    pub(crate) active_export: ActiveExportFn,
+    pub(crate) make_export_stub: MakeExportStubFn,
+}
+
 /// Per-VM cold-resource, process-liveness, and callback-drain domain backed by
 /// [`SharedColdResourceTable`].
 pub struct CoreResourceDomain {
@@ -445,6 +459,9 @@ pub struct CoreResourceDomain {
     callback_send_hook: Mutex<Option<CallbackSendHook>>,
     vm_is_alive_hook: RwLock<Option<VmIsAliveHook>>,
     vm_whereis_hook: RwLock<Option<VmWhereisHook>>,
+    /// Unset outside a VM. It lives here because a hot-reloaded leaf gets its
+    /// VM's domain with each call, while the shim's statics there are its own.
+    pub(crate) vm_codec: OnceLock<VmTermCodec>,
 }
 
 impl CoreResourceDomain {
@@ -469,6 +486,7 @@ impl CoreResourceDomain {
             callback_send_hook: Mutex::new(None),
             vm_is_alive_hook: RwLock::new(None),
             vm_whereis_hook: RwLock::new(None),
+            vm_codec: OnceLock::new(),
         })
     }
 

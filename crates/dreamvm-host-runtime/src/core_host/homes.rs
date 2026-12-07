@@ -9277,7 +9277,9 @@ impl CoreVm {
                     }),
                     active_export,
                     make_export_stub,
-                    local_funs: Some(crate::core_vm::local_fun_resolver(pool.code_server_view())),
+                    local_funs: Some(crate::core_vm::rustler_local_fun_resolver(
+                        pool.code_server_view(),
+                    )),
                     dirty_done: Arc::new(move |pid| {
                         dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
                     }),
@@ -9500,7 +9502,20 @@ impl CoreVm {
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
         });
-        inner.check_memory_limit()?;
+        Self::finish_boot(
+            inner,
+            config.drain_timeout,
+            #[cfg(feature = "tokio")]
+            tokio_runtime,
+        )
+    }
+
+    /// Wraps a started node as its VM, or refuses one already over `max_memory`.
+    fn finish_boot(
+        inner: Arc<CoreNodeInner>,
+        drain_timeout: Duration,
+        #[cfg(feature = "tokio")] tokio_runtime: Option<tokio::runtime::Runtime>,
+    ) -> Result<Self, CoreBootError> {
         #[cfg(feature = "beam-core")]
         if let Some(ref sub) = inner.subsystems {
             let weak_inner = Arc::downgrade(&inner);
@@ -9510,12 +9525,16 @@ impl CoreVm {
                 }
             }));
         }
-        Ok(Self {
+        let vm = Self {
             node: CoreNode { inner },
-            drain_timeout: config.drain_timeout,
+            drain_timeout,
             #[cfg(feature = "tokio")]
             tokio_runtime,
-        })
+        };
+        // The directory and the subsystems hold each other until a stop, so a
+        // refused VM is dropped as a whole VM, which stops it.
+        vm.node.inner.check_memory_limit()?;
+        Ok(vm)
     }
 
     /// Boots a pure-Rust [`NativeActorPool`]-backed [`CoreVm`] (usable even when
@@ -9636,22 +9655,12 @@ impl CoreVm {
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
         });
-        inner.check_memory_limit()?;
-        #[cfg(feature = "beam-core")]
-        if let Some(ref sub) = inner.subsystems {
-            let weak_inner = Arc::downgrade(&inner);
-            sub.vm_context.set_halt_callback(Arc::new(move |status| {
-                if let Some(inner) = weak_inner.upgrade() {
-                    inner.halt(status);
-                }
-            }));
-        }
-        Ok(Self {
-            node: CoreNode { inner },
-            drain_timeout: config.drain_timeout,
+        Self::finish_boot(
+            inner,
+            config.drain_timeout,
             #[cfg(feature = "tokio")]
             tokio_runtime,
-        })
+        )
     }
 
     /// Hosts Rust processes on a BEAM VM whose schedulers another runtime owns.
@@ -9729,22 +9738,12 @@ impl CoreVm {
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
         });
-        inner.check_memory_limit()?;
-        #[cfg(feature = "beam-core")]
-        if let Some(ref sub) = inner.subsystems {
-            let weak_inner = Arc::downgrade(&inner);
-            sub.vm_context.set_halt_callback(Arc::new(move |status| {
-                if let Some(inner) = weak_inner.upgrade() {
-                    inner.halt(status);
-                }
-            }));
-        }
-        Ok(Self {
-            node: CoreNode { inner },
-            drain_timeout: config.drain_timeout,
+        Self::finish_boot(
+            inner,
+            config.drain_timeout,
             #[cfg(feature = "tokio")]
             tokio_runtime,
-        })
+        )
     }
 
     /// Borrows the cloneable [`CoreNode`] handle for this VM.
@@ -12671,6 +12670,34 @@ mod custody_unit_tests {
         assert_eq!(sent, TtySelectDelivery::VmOrTargetGone);
 
         let _ = vm_a.stop_blocking();
+    }
+
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn a_vm_refused_at_boot_leaves_no_tty_select_target() {
+        const NODE: &str = "refused_tty_boot@nohost";
+        // Other tests' VMs register too, so only this test's node name counts.
+        let registered = || {
+            tty_select_targets().iter().any(|entry| {
+                entry
+                    .atoms
+                    .upgrade()
+                    .is_some_and(|atoms| lookup_atom_existing(&atoms, NODE).is_some())
+            })
+        };
+        let config = || CoreVmConfig::new().node_name(NODE).schedulers(1);
+
+        let vm = CoreVm::start(config()).expect("VM boots");
+        assert!(registered(), "a booted VM registers under its node name");
+        drop(vm);
+        assert!(!registered());
+
+        let refused = CoreVm::start(config().max_memory(1)).map(drop);
+        assert!(
+            matches!(refused, Err(CoreBootError::MemoryLimitExceeded { .. })),
+            "{refused:?}"
+        );
+        assert!(!registered(), "the refused VM took its registration back");
     }
 
     /// Runs `prim_tty:tty_select/2` as a process of the VM that owns `resources`.

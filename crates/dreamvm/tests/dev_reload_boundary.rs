@@ -159,6 +159,70 @@ fn rustler_precompiled_binary_diagnostic_prints_exact_force_build_line() {
     assert!(rendered.contains("[f]"));
 }
 
+/// A leaf has its own statics, so its NIFs reach the VM's term codec only through
+/// what the host passes them.
+#[cfg(all(unix, debug_assertions, feature = "beam-std"))]
+fn check_leaf_term_codec_in_a_vm() {
+    use dreamvm_host_runtime::{Vm, VmConfig};
+    use dreamvm_test::toolchain::{OtpInstallation, OtpOraclePool};
+    use std::time::Duration;
+
+    const PROBE: &str = r#"
+-module('Elixir.DevProbeRustlerNif').
+-on_load(init/0).
+-export([check/0, rl_make_counter/1, rl_bump_counter/1]).
+-export([rl_serialize/1, rl_serialize_dirty/1, rl_deserialize/1]).
+
+init() -> erlang:load_nif("priv/dev_probe_leaf", 0).
+
+rl_make_counter(_) -> erlang:nif_error(nif_not_loaded).
+rl_bump_counter(_) -> erlang:nif_error(nif_not_loaded).
+rl_serialize(_) -> erlang:nif_error(nif_not_loaded).
+rl_serialize_dirty(_) -> erlang:nif_error(nif_not_loaded).
+rl_deserialize(_) -> erlang:nif_error(nif_not_loaded).
+
+check() ->
+    Bin = binary:copy(<<"captured">>, 64),
+    Fun = fun(X) -> {X, self(), Bin} end,
+    Term = [Fun, self(), make_ref()],
+    Etf = term_to_binary(Term),
+    Etf = rl_serialize(Term),
+    Etf = rl_serialize_dirty(Term),
+    [Back | _] = binary_to_term(Etf),
+    {1, _, Bin} = Back(1),
+    %% A safe decode names only this VM's exports and this node's pids.
+    Plain = [fun lists:reverse/1, self()],
+    Plain = rl_deserialize(term_to_binary(Plain)),
+    ok.
+"#;
+
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let probe = OtpOraclePool::global()
+        .expect("pinned OTP toolchain")
+        .compile_erl(PROBE, Duration::from_secs(15))
+        .expect("the probe compiles")
+        .bytes;
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .start_application("kernel"),
+    )
+    .expect("VM boots");
+    vm.node().load_beam_bytes(&probe).expect("probe loads");
+    let answer: erly_symbols::Atom = vm
+        .node()
+        .eval_blocking(
+            "Elixir.DevProbeRustlerNif",
+            "check",
+            [0_i64; 0],
+            Duration::from_secs(10),
+        )
+        .expect("the leaf's NIFs use the VM's term codec");
+    assert_eq!(answer.as_str(), "ok");
+    let _ = vm.stop_blocking();
+}
+
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn live_leaf_cdylib_reloads_across_three_generations_with_safe_allocator_and_layout_gating() {
@@ -240,6 +304,21 @@ fn rl_make_counter(init: i64) -> rustler::ResourceArc<RustlerProbeCounter> {{
 #[rustler::nif]
 fn rl_bump_counter(res: rustler::ResourceArc<RustlerProbeCounter>) -> i64 {{
     res.count.fetch_add({delta}, Ordering::SeqCst) + {delta}
+}}
+
+#[rustler::nif]
+fn rl_serialize<'a>(env: rustler::Env<'a>, term: rustler::Term<'a>) -> rustler::Binary<'a> {{
+    term.to_binary().release(env)
+}}
+
+#[rustler::nif(schedule = "DirtyCpu")]
+fn rl_serialize_dirty<'a>(env: rustler::Env<'a>, term: rustler::Term<'a>) -> rustler::Binary<'a> {{
+    term.to_binary().release(env)
+}}
+
+#[rustler::nif]
+fn rl_deserialize<'a>(env: rustler::Env<'a>, etf: rustler::Binary<'a>) -> Option<rustler::Term<'a>> {{
+    env.binary_to_term(etf.as_slice()).map(|(term, _)| term)
 }}
 
 rustler::init!("Elixir.DevProbeRustlerNif");
@@ -493,6 +572,9 @@ fn compute<'ctx, 'call, 'vm>(
         ),
         Some(Ok(()))
     );
+
+    #[cfg(feature = "beam-std")]
+    check_leaf_term_codec_in_a_vm();
 
     // Sound cross-`cdylib` quarantine: Gen 2 safely quarantines Gen 1 opaque handles (`TypeId`
     // differs across distinct `dlopen` images) with structured `StaleDevResource` instead of

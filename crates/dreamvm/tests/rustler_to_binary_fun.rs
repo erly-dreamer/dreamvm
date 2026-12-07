@@ -25,28 +25,35 @@ fn serialize_dirty<'a>(env: rustler::Env<'a>, term: rustler::Term<'a>) -> rustle
 
 rustler::init!("to_binary_fun_probe");
 
-/// The closures capture an atom only this module names, a binary, and a closure.
+/// The closures capture an atom made while the VM runs, a binary, and a closure.
 const PROBE: &str = r#"
 -module(to_binary_fun_probe).
 -on_load(init/0).
--export([check/0, serialize/1, serialize_dirty/1]).
+-export([check/0, check_without_init/0, serialize/1, serialize_dirty/1]).
 
 init() -> erlang:load_nif("priv/to_binary_fun_probe", 0).
 
 serialize(_) -> erlang:nif_error(nif_not_loaded).
 serialize_dirty(_) -> erlang:nif_error(nif_not_loaded).
 
+%% Without an `init` process, a local fun names its serializing caller as creator.
+check_without_init() ->
+    {pid, Creator} = erlang:fun_info(fun() -> ok end, pid),
+    Creator = self(),
+    check().
+
 check() ->
+    Tag = binary_to_atom(<<"captured_", (integer_to_binary(erlang:unique_integer([positive])))/binary>>),
     Bin = binary:copy(<<"captured">>, 64),
     N = byte_size(Bin),
-    Inner = fun(X) -> {captured_only_here, X + N} end,
+    Inner = fun(X) -> {Tag, X + N} end,
     Outer = fun(X, Y) -> {Inner(X), Y, Bin} end,
     Term = [Outer, #{inner => Inner}],
     [begin
         Etf = Serialize(Term),
         Etf = term_to_binary(Term),
         Term = [Back | _] = binary_to_term(Etf),
-        {{captured_only_here, 42}, y, Bin} = Back(42 - N, y)
+        {{Tag, 42}, y, Bin} = Back(42 - N, y)
      end || Serialize <- [fun to_binary_fun_probe:serialize/1, fun to_binary_fun_probe:serialize_dirty/1]],
     ok.
 "#;
@@ -90,14 +97,18 @@ fn a_closure_serialized_in_an_isolate_round_trips() {
         otp.ebin_dirs().expect("OTP ebin dirs"),
     ));
     vm.enable_real_time_clock();
-    vm.ensure_kernel_io().expect("kernel I/O starts");
     vm.load_bytes(&probe(), "to_binary_fun_probe.beam")
         .expect("probe loads");
     let ok = EtfTerm::Atom(erly_symbols::Atom::known("ok"));
-    let answer = vm.run_scheduled_etf("to_binary_fun_probe", "check", &[]);
-    assert!(
-        matches!(&answer, Ok(ExecOutcome::Value(value)) if *value == ok),
-        "{answer:?}"
-    );
+    for function in ["check_without_init", "check"] {
+        if function == "check" {
+            vm.ensure_kernel_io().expect("kernel I/O starts");
+        }
+        let answer = vm.run_scheduled_etf("to_binary_fun_probe", function, &[]);
+        assert!(
+            matches!(&answer, Ok(ExecOutcome::Value(value)) if *value == ok),
+            "{function}: {answer:?}"
+        );
+    }
     let _ = vm.stop();
 }
