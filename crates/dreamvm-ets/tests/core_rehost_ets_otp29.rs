@@ -5490,3 +5490,366 @@ fn update_element_and_update_counter_quota_audit_hook_does_not_deadlock() {
         "all four quota refusal paths must invoke the reentrant audit hook cleanly"
     );
 }
+
+#[test]
+fn explicit_lock_count_is_reduced_once_for_report_storage_and_restore() {
+    use dreamvm_ets::WriteConcurrency;
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let owner = pid(60);
+
+    // Typed requests bypass the BEAM option parser, so creation reduces them:
+    // rounded down to a power of two, floored at 64, capped at 32,768.
+    for (requested, reduced) in [
+        (0, 64),
+        (1, 64),
+        (64, 64),
+        (100, 64),
+        (200, 128),
+        (4_096, 4_096),
+        (40_000, 32_768),
+        (u32::MAX, 32_768),
+    ] {
+        let (table, _) = region
+            .with_heap_mut(|h| {
+                reg.create_table(
+                    h,
+                    &atoms,
+                    owner,
+                    atoms.intern("locks"),
+                    dreamvm_ets::CoreEtsCreateOptions {
+                        access: AccessMode::Public,
+                        write_concurrency: WriteConcurrency::ExplicitLocks(requested),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap()
+            })
+            .unwrap()
+            .0;
+        assert_eq!(
+            table.write_concurrency(),
+            WriteConcurrency::ExplicitLocks(reduced),
+            "reported count for request {requested}"
+        );
+        assert_eq!(
+            table.inner().lock_count(),
+            reduced as usize,
+            "allocated count for request {requested}"
+        );
+    }
+
+    // A decoded boot image may carry an unreduced count; restore reduces it too.
+    let (next_id, mut snaps) = reg.export_boot_snapshot();
+    let snap = snaps.last_mut().expect("snapshot of the last table");
+    snap.write_concurrency = WriteConcurrency::ExplicitLocks(200);
+    let restored = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    restored.restore_boot_snapshot(next_id, snaps).unwrap();
+    let rtbl = restored.tables().pop().expect("restored table");
+    assert_eq!(
+        rtbl.write_concurrency(),
+        WriteConcurrency::ExplicitLocks(128)
+    );
+    assert_eq!(rtbl.inner().lock_count(), 128);
+}
+
+#[test]
+fn select_replace_key_proof_treats_wide_match_variables_as_variables() {
+    let mut vm = TestVm::new();
+    let owner = pid(61);
+    let tab = vm
+        .call(owner, "new", 2, |h, a| {
+            vec![
+                atom(a, "wide_vars"),
+                list(h, &[atom(a, "set"), atom(a, "public")]),
+            ]
+        })
+        .unwrap();
+    vm.call(owner, "insert", 2, |h, a| {
+        vec![tab, h.alloc_tuple2(atom(a, "foo"), RawWord::small(1))]
+    })
+    .unwrap();
+
+    // `'$N'` is a variable for every N: a `{const, '$N'}` key cannot be proved to
+    // keep the matched key, exactly as pinned OTP refuses it (`badarg`).
+    for var in ["$255", "$256", "$300", "$12345678"] {
+        let res = vm.call(owner, "select_replace", 2, |h, a| {
+            let head = h.alloc_tuple2(atom(a, var), atom(a, "$1"));
+            let key = h.alloc_tuple2(atom(a, "const"), atom(a, var));
+            let new_row = h.alloc_tuple2(key, atom(a, "$1"));
+            let wrapped = h.alloc_tuple(&[new_row]);
+            let body = list(h, &[wrapped]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+            vec![tab, list(h, &[clause])]
+        });
+        assert_eq!(res, Err(BifErr::BadArg), "{{const, '{var}'}} key");
+    }
+    let rows = vm.call(owner, "tab2list", 1, |_, _| vec![tab]).unwrap();
+    assert_eq!(vm.decode(rows), "[{foo,1}]");
+
+    // The same variable on both sides is a preserved key and is admitted.
+    let res = vm
+        .call(owner, "select_replace", 2, |h, a| {
+            let head = h.alloc_tuple2(atom(a, "$300"), atom(a, "$1"));
+            let new_row = h.alloc_tuple2(atom(a, "$300"), atom(a, "$1"));
+            let wrapped = h.alloc_tuple(&[new_row]);
+            let body = list(h, &[wrapped]);
+            let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+            vec![tab, list(h, &[clause])]
+        })
+        .unwrap();
+    assert_eq!(res, RawWord::small(1));
+}
+
+#[test]
+fn select_continuations_refuse_a_count_that_disagrees_with_their_rows() {
+    let mut vm = TestVm::new();
+    let owner = pid(62);
+
+    for ty in ["set", "ordered_set"] {
+        let tab = vm
+            .call(owner, "new", 2, |h, a| {
+                vec![
+                    atom(a, "cont_tab"),
+                    list(h, &[atom(a, ty), atom(a, "public"), atom(a, "named_table")]),
+                ]
+            })
+            .unwrap();
+        for k in 1..=40_i64 {
+            vm.call(owner, "insert", 2, |h, _| {
+                vec![tab, h.alloc_tuple2(RawWord::small(k), RawWord::small(k))]
+            })
+            .unwrap();
+        }
+        let page = vm
+            .call(owner, "select", 3, |h, a| {
+                let head = h.alloc_tuple2(atom(a, "$1"), atom(a, "_"));
+                let body = list(h, &[atom(a, "$1")]);
+                let clause = h.alloc_tuple(&[head, RawWord::nil(), body]);
+                vec![tab, list(h, &[clause]), RawWord::small(3)]
+            })
+            .unwrap();
+        let cont = vm.inspect(|h, _| tuple_elems(h, page)[1]);
+        let fields = vm.inspect(|h, _| tuple_elems(h, cont));
+        let (count_ix, rows_ix) = if ty == "set" { (5, 4) } else { (7, 5) };
+
+        // The untouched continuation resumes.
+        vm.call(owner, "select", 1, |_, _| vec![cont]).unwrap();
+
+        // A count above the retained rows, or retained rows without a count, is refused.
+        for (count, rows) in [(1_i64, None), (0, Some(RawWord::small(1)))] {
+            let forged = vm.inspect(|h, _| {
+                let mut f = fields.clone();
+                f[count_ix] = RawWord::small(count);
+                if let Some(extra) = rows {
+                    f[rows_ix] = h.alloc_cons(extra, RawWord::nil());
+                }
+                h.alloc_tuple(&f)
+            });
+            assert_eq!(
+                vm.call(owner, "select", 1, |_, _| vec![forged]),
+                Err(BifErr::BadArg),
+                "{ty} continuation with count {count} and rows {rows:?}"
+            );
+        }
+        vm.call(owner, "delete", 1, |_, a| vec![atom(a, "cont_tab")])
+            .unwrap();
+    }
+}
+
+#[test]
+fn name_addressed_operations_refuse_a_retired_alias_under_the_table_lock() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    let owner = pid(63);
+    let old = atoms.intern("alias_old");
+    let new = atoms.intern("alias_new");
+    let key = RawWord::small(1);
+
+    let ((table, handle), _) = region
+        .with_heap_mut(|h| {
+            reg.create_table(
+                h,
+                &atoms,
+                owner,
+                old,
+                dreamvm_ets::CoreEtsCreateOptions {
+                    named_table: true,
+                    access: AccessMode::Public,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    region
+        .with_heap_mut(|h| {
+            let row = h.alloc_tuple2(key, RawWord::small(7));
+            table.insert_in_heap_via_name(h, owner, Some(old), row)
+        })
+        .unwrap()
+        .0
+        .unwrap();
+    region
+        .with_heap_mut(|h| reg.rename_table(h, owner, handle, new))
+        .unwrap()
+        .0
+        .unwrap();
+
+    let (outcomes, _) = region
+        .with_heap_mut(|h| {
+            let row = h.alloc_tuple2(key, RawWord::small(8));
+            let counter_op = RawWord::small(1);
+            [
+                table
+                    .lookup_in_heap_via_name(h, owner, Some(old), key)
+                    .is_err(),
+                table
+                    .lookup_element_in_heap_via_name(h, owner, Some(old), key, 2)
+                    .is_err(),
+                table
+                    .lookup_element_default_in_heap_via_name(
+                        h,
+                        owner,
+                        Some(old),
+                        key,
+                        2,
+                        RawWord::nil(),
+                    )
+                    .is_err(),
+                table
+                    .lookup_immediate_element_via_name(owner, Some(old), key, 2)
+                    .is_none(),
+                table
+                    .member_in_heap_via_name(h, owner, Some(old), key)
+                    .is_err(),
+                table
+                    .insert_in_heap_via_name(h, owner, Some(old), row)
+                    .is_err(),
+                table
+                    .update_counter_in_heap_via_name(h, owner, Some(old), key, counter_op, None)
+                    .is_err(),
+            ]
+        })
+        .unwrap();
+    assert_eq!(outcomes, [true; 7], "every retired-alias call is refused");
+
+    // Neither the new name nor a table-id call is refused, and no refused call wrote.
+    let (rows, _) = region
+        .with_heap_mut(|h| {
+            let by_new = table
+                .lookup_in_heap_via_name(h, owner, Some(new), key)
+                .unwrap();
+            let by_id = table.lookup_in_heap(h, owner, key).unwrap();
+            (collect_list(h, by_new).len(), collect_list(h, by_id).len())
+        })
+        .unwrap();
+    assert_eq!(rows, (1, 1));
+    let (value, _) = region
+        .with_heap_mut(|h| {
+            table
+                .lookup_element_in_heap_via_name(h, owner, Some(new), key, 2)
+                .unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        value,
+        RawWord::small(7),
+        "refused insert/counter must not write"
+    );
+}
+
+#[test]
+fn restore_boot_snapshot_quota_audit_runs_outside_the_directory_guard() {
+    use dreamvm_core_heap::quota::{
+        IsolateMemoryQuota, IsolateQuotaAccount, IsolateQuotaAuditEvent, IsolateQuotaKind,
+        with_isolate_quota,
+    };
+
+    let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let source = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+    let mut region = RegionOwner::with_capacity(4096, 1024);
+    for name in ["img_a", "img_b"] {
+        region
+            .with_heap_mut(|h| {
+                source
+                    .create_table(
+                        h,
+                        &atoms,
+                        pid(1),
+                        atoms.intern(name),
+                        dreamvm_ets::CoreEtsCreateOptions {
+                            named_table: true,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    let (next_id, snaps) = source.export_boot_snapshot();
+    assert_eq!(snaps.len(), 2);
+
+    let dest = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
+    region
+        .with_heap_mut(|h| {
+            dest.create_table(
+                h,
+                &atoms,
+                pid(1),
+                atoms.intern("resident"),
+                Default::default(),
+                None,
+            )
+            .unwrap();
+        })
+        .unwrap();
+
+    let acct = IsolateQuotaAccount::new(IsolateMemoryQuota {
+        max_ets_tables: 1,
+        ..IsolateMemoryQuota::default()
+    });
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let (dest_hook, observed_hook) = (Arc::clone(&dest), Arc::clone(&observed));
+    acct.set_audit_hook(Some(Arc::new(move |ev| {
+        if matches!(
+            ev,
+            IsolateQuotaAuditEvent::MemoryHardRefusal {
+                kind: IsolateQuotaKind::EtsTables,
+                ..
+            }
+        ) {
+            // Would deadlock if admission ran under `dest.inner.write()`, and would
+            // observe an already-cleared directory if it ran after the clear.
+            observed_hook.store(dest_hook.table_count(), std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dest_worker = Arc::clone(&dest);
+    let handle = thread::spawn(move || {
+        let res = with_isolate_quota(Some(&acct), || {
+            dest_worker.restore_boot_snapshot(next_id, snaps)
+        });
+        let _ = tx.send(res);
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("restore quota audit hook deadlocked on the directory guard");
+    handle.join().expect("restore worker thread panicked");
+    assert_eq!(res, Err(dreamvm_core_heap::region::HeapErr::SystemLimit));
+    assert_eq!(
+        observed.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refusal is audited against the intact directory"
+    );
+    assert_eq!(dest.table_count(), 1);
+}

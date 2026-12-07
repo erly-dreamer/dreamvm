@@ -62,6 +62,24 @@ pub enum AccessMode {
 // WriteConcurrency
 // ---------------------------------------------------------------------------
 
+/// Largest lock count the hash backend allocates; larger requests clamp to it.
+pub(crate) const MAX_EXPLICIT_LOCKS: u32 = 32_768;
+
+/// Reduces a requested explicit lock count to the hash backend's actual lock
+/// count: rounded down to a power of two, floored at `64` and capped at
+/// [`MAX_EXPLICIT_LOCKS`].
+pub(crate) const fn reduce_explicit_locks(requested: u32) -> u32 {
+    if requested <= 64 {
+        return 64;
+    }
+    let capped = if requested > MAX_EXPLICIT_LOCKS {
+        MAX_EXPLICIT_LOCKS
+    } else {
+        requested
+    };
+    1_u32 << (31 - capped.leading_zeros())
+}
+
 /// The `write_concurrency` table option in the tri-state (plus lock count)
 /// shape needed to reproduce `ets:info(T, write_concurrency)`.
 ///
@@ -102,9 +120,11 @@ pub enum WriteConcurrency {
 /// across subsequent protection changes via `ets:setopts/2`.
 ///
 /// A `private` table always reports `false` regardless of the requested option.
-/// Otherwise the requested form is reflected verbatim. The `ExplicitLocks`
-/// tuple is hash-only: an `ordered_set` request raises `badarg` at creation, so
-/// that combination never reaches here.
+/// Otherwise the requested form is reflected, with an `ExplicitLocks` count
+/// reduced to the backend's actual lock count so the reported and allocated
+/// counts agree for every typed request. The `ExplicitLocks` tuple is
+/// hash-only: an `ordered_set` request raises `badarg` at creation, so that
+/// combination never reaches here.
 pub fn effective_write_concurrency(
     table_type: TableType,
     access: AccessMode,
@@ -118,6 +138,9 @@ pub fn effective_write_concurrency(
         // creation, so it is never stored. Mapped to plain fine-locking purely
         // for totality.
         (TableType::OrderedSet, WriteConcurrency::ExplicitLocks(_)) => WriteConcurrency::On,
+        (_, WriteConcurrency::ExplicitLocks(n)) => {
+            WriteConcurrency::ExplicitLocks(reduce_explicit_locks(n))
+        }
         (_, other) => other,
     }
 }

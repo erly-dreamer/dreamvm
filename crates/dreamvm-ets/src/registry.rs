@@ -35,6 +35,7 @@ use dreamvm_core_word::{
 pub use crate::types::{
     AccessMode, TableId, TableType, WriteConcurrency, effective_write_concurrency,
 };
+use crate::types::{MAX_EXPLICIT_LOCKS, reduce_explicit_locks};
 
 /// Reserved `HDR_LOCAL_REF` bit marking an `ets:internal_request_all/0` reply tag reference.
 pub const ETS_REQ_REF_FLAG: u64 = 1_u64 << 59;
@@ -49,9 +50,6 @@ const ETS_REF_ID_MASK: u64 = (1_u64 << 59) - 1;
 /// [`CoreEtsRegistry::set_max_tables`].
 pub const DEFAULT_MAX_TABLES: u32 = 8_192;
 
-/// Maximum explicit lock count accepted by `{write_concurrency, {debug_hash_fixed_number_of_locks, N}}`.
-const MAX_EXPLICIT_LOCKS: i64 = 32_768;
-
 // ============================================================================
 // Options & Type Conversions
 // ============================================================================
@@ -64,16 +62,6 @@ const fn to_heap_table_type(t: TableType) -> EtsTableType {
         TableType::Bag => EtsTableType::Bag,
         TableType::DuplicateBag => EtsTableType::DuplicateBag,
     }
-}
-
-#[inline(always)]
-const fn reduce_explicit_locks(requested: i64) -> u32 {
-    if requested <= 64 {
-        return 64;
-    }
-    let capped = requested as u32;
-    let pow2 = 1_u32 << (31 - capped.leading_zeros());
-    if pow2 < 64 { 64 } else { pow2 }
 }
 
 /// Options accepted by [`CoreEtsRegistry::create_table`].
@@ -310,6 +298,23 @@ impl Drop for EtsTableQuotaReservation {
     }
 }
 
+/// The words a table's own base structures account for in `ets:info(T, memory)`,
+/// derived from its configuration. The `OriginAlloc<Ets>` live-byte counter is
+/// category-wide, so a before/after delta around creation would also absorb
+/// concurrent tables' allocations and frees.
+fn base_table_words(
+    table_type: TableType,
+    access: AccessMode,
+    effective_rc: bool,
+    effective_wc: WriteConcurrency,
+    effective_dc: bool,
+) -> u64 {
+    let bytes =
+        estimate_new_table_bytes(table_type, access, effective_rc, effective_wc, effective_dc)
+            .max(256);
+    (bytes / core::mem::size_of::<RawWord>()) as u64
+}
+
 fn estimate_new_table_bytes(
     table_type: TableType,
     access: AccessMode,
@@ -439,6 +444,48 @@ impl CoreEtsTable {
         self.mutation_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// [`Self::mutation_read`] for a call addressed through `via_name`, refusing
+    /// (`badarg`, cause `id`) once a rename has retired that name.
+    #[inline(always)]
+    fn mutation_read_via(
+        &self,
+        via_name: Option<u32>,
+    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, HeapErr> {
+        let guard = self.mutation_read();
+        if self.name_is_current(via_name) {
+            Ok(guard)
+        } else {
+            set_ets_cause("id");
+            Err(HeapErr::BadArg)
+        }
+    }
+
+    /// Exclusive counterpart of [`Self::mutation_read_via`].
+    #[inline(always)]
+    fn mutation_write_via(
+        &self,
+        via_name: Option<u32>,
+    ) -> Result<std::sync::RwLockWriteGuard<'_, ()>, HeapErr> {
+        let guard = self.mutation_write();
+        if self.name_is_current(via_name) {
+            Ok(guard)
+        } else {
+            set_ets_cause("id");
+            Err(HeapErr::BadArg)
+        }
+    }
+
+    /// Whether a call addressed through `via_name` still names this table.
+    ///
+    /// Checked while holding the table lock; `rename_table` publishes the new
+    /// name under the exclusive lock, so a call either completes under the name
+    /// it was admitted with or sees the new one. Calls addressed by table id
+    /// pass `None`.
+    #[inline(always)]
+    fn name_is_current(&self, via_name: Option<u32>) -> bool {
+        via_name.is_none_or(|n| self.registered_name_atom.load(AtomicOrdering::Acquire) == n)
     }
 
     /// The calling process, for the `{self}` and `node()` of a match spec.
@@ -757,10 +804,28 @@ impl CoreEtsTable {
         key: RawWord,
         pos_1based: usize,
     ) -> Option<RawWord> {
+        self.lookup_immediate_element_via_name(caller, None, key, pos_1based)
+    }
+
+    /// [`Self::lookup_immediate_element`] for an operation addressed through the
+    /// table's name: `None` (so the caller takes the checked path, which reports
+    /// the error) once a rename has retired `via_name`.
+    #[inline(always)]
+    #[must_use]
+    pub fn lookup_immediate_element_via_name(
+        &self,
+        caller: RawWord,
+        via_name: Option<u32>,
+        key: RawWord,
+        pos_1based: usize,
+    ) -> Option<RawWord> {
         if !self.can_read(caller) {
             return None;
         }
         let _lock = self.mutation_read();
+        if !self.name_is_current(via_name) {
+            return None;
+        }
         self.table.lookup_small_or_atom_probe(key, pos_1based)
     }
 
@@ -776,6 +841,23 @@ impl CoreEtsTable {
         caller: RawWord,
         obj_or_list: RawWord,
     ) -> Result<(), HeapErr> {
+        self.insert_in_heap_via_name(heap, caller, None, obj_or_list)
+    }
+
+    /// [`Self::insert_in_heap`] for an operation addressed through the table's name:
+    /// fails with `badarg` if a rename has retired `via_name` by the time the
+    /// operation holds the table lock, as OTP validates the name under the lock.
+    ///
+    /// # Errors
+    /// The errors of the unqualified call, plus `HeapErr::BadArg` for a retired name.
+    #[inline]
+    pub fn insert_in_heap_via_name(
+        &self,
+        heap: &mut HeapMut<'_>,
+        caller: RawWord,
+        via_name: Option<u32>,
+        obj_or_list: RawWord,
+    ) -> Result<(), HeapErr> {
         if !self.can_write(caller) {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
@@ -785,7 +867,7 @@ impl CoreEtsTable {
             let _quota_res = reserve_ets_quota_bytes(
                 dreamvm_core_heap::ets_full::estimate_ets_term_bytes(heap, obj_or_list),
             )?;
-            let _lock = self.mutation_read();
+            let _lock = self.mutation_read_via(via_name)?;
             return self.table.insert_in_heap(heap, obj_or_list);
         }
         if obj_or_list.is_nil() {
@@ -803,7 +885,7 @@ impl CoreEtsTable {
             } else {
                 None
             };
-            let _lock = self.mutation_write();
+            let _lock = self.mutation_write_via(via_name)?;
             return self.table.insert_many_in_heap(heap, &rows);
         }
         Err(HeapErr::BadArg)
@@ -864,11 +946,28 @@ impl CoreEtsTable {
         caller: RawWord,
         key: RawWord,
     ) -> Result<RawWord, HeapErr> {
+        self.lookup_in_heap_via_name(heap, caller, None, key)
+    }
+
+    /// [`Self::lookup_in_heap`] for an operation addressed through the table's name:
+    /// fails with `badarg` if a rename has retired `via_name` by the time the
+    /// operation holds the table lock, as OTP validates the name under the lock.
+    ///
+    /// # Errors
+    /// The errors of the unqualified call, plus `HeapErr::BadArg` for a retired name.
+    #[inline]
+    pub fn lookup_in_heap_via_name(
+        &self,
+        heap: &mut HeapMut<'_>,
+        caller: RawWord,
+        via_name: Option<u32>,
+        key: RawWord,
+    ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let _lock = self.mutation_read();
+        let _lock = self.mutation_read_via(via_name)?;
         Ok(self.table.lookup_in_heap(heap, key))
     }
 
@@ -884,6 +983,24 @@ impl CoreEtsTable {
         key: RawWord,
         pos_1based: usize,
     ) -> Result<RawWord, HeapErr> {
+        self.lookup_element_in_heap_via_name(heap, caller, None, key, pos_1based)
+    }
+
+    /// [`Self::lookup_element_in_heap`] for an operation addressed through the table's name:
+    /// fails with `badarg` if a rename has retired `via_name` by the time the
+    /// operation holds the table lock, as OTP validates the name under the lock.
+    ///
+    /// # Errors
+    /// The errors of the unqualified call, plus `HeapErr::BadArg` for a retired name.
+    #[inline]
+    pub fn lookup_element_in_heap_via_name(
+        &self,
+        heap: &mut HeapMut<'_>,
+        caller: RawWord,
+        via_name: Option<u32>,
+        key: RawWord,
+        pos_1based: usize,
+    ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
@@ -891,7 +1008,7 @@ impl CoreEtsTable {
         if pos_1based == 0 {
             return Err(HeapErr::BadArg);
         }
-        let _lock = self.mutation_read();
+        let _lock = self.mutation_read_via(via_name)?;
         let val =
             self.table
                 .lookup_element_default_in_heap(heap, key, pos_1based, RawWord::NON_VALUE)?;
@@ -916,11 +1033,37 @@ impl CoreEtsTable {
         pos_1based: usize,
         default_val: RawWord,
     ) -> Result<RawWord, HeapErr> {
+        self.lookup_element_default_in_heap_via_name(
+            heap,
+            caller,
+            None,
+            key,
+            pos_1based,
+            default_val,
+        )
+    }
+
+    /// [`Self::lookup_element_default_in_heap`] for an operation addressed through the table's name:
+    /// fails with `badarg` if a rename has retired `via_name` by the time the
+    /// operation holds the table lock, as OTP validates the name under the lock.
+    ///
+    /// # Errors
+    /// The errors of the unqualified call, plus `HeapErr::BadArg` for a retired name.
+    #[inline]
+    pub fn lookup_element_default_in_heap_via_name(
+        &self,
+        heap: &mut HeapMut<'_>,
+        caller: RawWord,
+        via_name: Option<u32>,
+        key: RawWord,
+        pos_1based: usize,
+        default_val: RawWord,
+    ) -> Result<RawWord, HeapErr> {
         if !self.can_read(caller) {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let _lock = self.mutation_read();
+        let _lock = self.mutation_read_via(via_name)?;
         self.table
             .lookup_element_default_in_heap(heap, key, pos_1based, default_val)
     }
@@ -936,11 +1079,28 @@ impl CoreEtsTable {
         caller: RawWord,
         key: RawWord,
     ) -> Result<bool, HeapErr> {
+        self.member_in_heap_via_name(heap, caller, None, key)
+    }
+
+    /// [`Self::member_in_heap`] for an operation addressed through the table's name:
+    /// fails with `badarg` if a rename has retired `via_name` by the time the
+    /// operation holds the table lock, as OTP validates the name under the lock.
+    ///
+    /// # Errors
+    /// The errors of the unqualified call, plus `HeapErr::BadArg` for a retired name.
+    #[inline]
+    pub fn member_in_heap_via_name(
+        &self,
+        heap: &HeapMut<'_>,
+        caller: RawWord,
+        via_name: Option<u32>,
+        key: RawWord,
+    ) -> Result<bool, HeapErr> {
         if !self.can_read(caller) {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
         }
-        let _lock = self.mutation_read();
+        let _lock = self.mutation_read_via(via_name)?;
         Ok(self.table.member_in_heap(heap, key))
     }
 
@@ -1215,6 +1375,25 @@ impl CoreEtsTable {
         op_arg: RawWord,
         default_tuple: Option<RawWord>,
     ) -> Result<RawWord, HeapErr> {
+        self.update_counter_in_heap_via_name(heap, caller, None, key, op_arg, default_tuple)
+    }
+
+    /// [`Self::update_counter_in_heap`] for an operation addressed through the table's name:
+    /// fails with `badarg` if a rename has retired `via_name` by the time the
+    /// operation holds the table lock, as OTP validates the name under the lock.
+    ///
+    /// # Errors
+    /// The errors of the unqualified call, plus `HeapErr::BadArg` for a retired name.
+    #[inline]
+    pub fn update_counter_in_heap_via_name(
+        &self,
+        heap: &mut HeapMut<'_>,
+        caller: RawWord,
+        via_name: Option<u32>,
+        key: RawWord,
+        op_arg: RawWord,
+        default_tuple: Option<RawWord>,
+    ) -> Result<RawWord, HeapErr> {
         if !self.can_write(caller) {
             set_ets_cause("access");
             return Err(HeapErr::BadArg);
@@ -1236,7 +1415,7 @@ impl CoreEtsTable {
             && let Some(op) =
                 try_parse_fast_counter_op(heap, op_arg, self.keypos_1based, default_pos)
         {
-            let _lock = self.mutation_read();
+            let _lock = self.mutation_read_via(via_name)?;
             return match self.table.update_counter_in_heap(heap, key, op) {
                 Ok(val) => Ok(val),
                 Err(HeapErr::BadArg) => {
@@ -1255,7 +1434,7 @@ impl CoreEtsTable {
             // audit hooks may inspect or mutate ETS tables without deadlocking.
             let _quota_res = if dreamvm_core_heap::quota::has_active_isolate_quota() {
                 let exists = {
-                    let _lock = self.mutation_read();
+                    let _lock = self.mutation_read_via(via_name)?;
                     self.table.member_in_heap(heap, key)
                 };
                 if !exists {
@@ -1273,7 +1452,7 @@ impl CoreEtsTable {
             } else {
                 None
             };
-            let _lock = self.mutation_read();
+            let _lock = self.mutation_read_via(via_name)?;
             let vals = match self
                 .table
                 .update_counter_with_default_in_heap(heap, key, &ops, patched)
@@ -1304,7 +1483,7 @@ impl CoreEtsTable {
             };
         }
 
-        let _lock = self.mutation_read();
+        let _lock = self.mutation_read_via(via_name)?;
         let Some(existing_row) = lookup_first_row_in_heap(&self.table, heap, key) else {
             set_ets_cause("badkey");
             return Err(HeapErr::BadArg);
@@ -2340,6 +2519,12 @@ impl CoreEtsRegistry {
 
     /// Synchronizes any newly interned atoms from an external `AtomTable` into
     /// this registry's shared table without holding nested `AtomTable` locks.
+    ///
+    /// Atom tables are append-only and the registry only grows its table from
+    /// here, so every caller must pass the same table or a later state of it:
+    /// the registry's table is then always a prefix of `external` and only the
+    /// suffix is copied. Syncing from an unrelated table would misalign atom
+    /// indexes; debug builds check the boundary entry for that.
     #[inline]
     pub fn sync_atoms(&self, external: &AtomTable) {
         if core::ptr::eq(Arc::as_ptr(&self.atoms), external) {
@@ -2351,13 +2536,13 @@ impl CoreEtsRegistry {
     #[cold]
     #[inline(never)]
     fn sync_atoms_slow(&self, external: &AtomTable) {
-        let cur_len = self.atoms.with_read_slice(|s| s.len());
+        let (cur_len, local_last) = self.atoms.with_read_slice(|s| (s.len(), s.last().cloned()));
         let missing: Vec<String> = external.with_read_slice(|slice| {
-            if slice.len() > cur_len {
-                slice.iter().skip(cur_len).cloned().collect()
-            } else {
-                Vec::new()
-            }
+            debug_assert!(
+                cur_len == 0 || slice.get(cur_len - 1) == local_last.as_ref(),
+                "ETS registry synced from an atom table that does not extend its own"
+            );
+            slice.iter().skip(cur_len).cloned().collect()
         });
         for name in missing {
             let _ = self.atoms.intern(&name);
@@ -2509,15 +2694,19 @@ impl CoreEtsRegistry {
         // synchronous quota audit hook never executes under the ETS directory guard.
         // On a subsequent race failure below, `Drop` releases the reservation automatically.
         let quota_reservation = EtsTableQuotaReservation::try_acquire()?;
-        let b_before = Ets::live_bytes();
         let inner_table = Arc::new(EtsTable::with_options(
             to_heap_table_type(opts.table_type),
             opts.keypos_1based,
             Some(Arc::clone(&self.atoms)),
             heap_opts,
         )?);
-        let base_ets_bytes = Ets::live_bytes().saturating_sub(b_before).max(256);
-        let base_ets_words = (base_ets_bytes / core::mem::size_of::<RawWord>()) as u64;
+        let base_ets_words = base_table_words(
+            opts.table_type,
+            opts.access,
+            effective_rc,
+            effective_wc,
+            effective_dc,
+        );
         let atoms_ptr = Arc::as_ptr(&self.atoms) as usize;
 
         let mut guard = self
@@ -2634,15 +2823,22 @@ impl CoreEtsRegistry {
     }
 
     /// Mints a unique `HDR_LOCAL_REF` payload ID for `ets:internal_request_all/0`.
-    #[must_use]
-    pub fn mint_request_ref_id(&self) -> u64 {
+    ///
+    /// # Errors
+    /// Returns `HeapErr::SystemLimit` once the reference payload space is
+    /// exhausted; an ID is never reused, so no later request can be confused with
+    /// an earlier one.
+    pub fn mint_request_ref_id(&self) -> Result<u64, HeapErr> {
         let mut guard = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rid = guard.next_req_id;
-        guard.next_req_id = rid.wrapping_add(1).max(1);
-        ETS_REQ_REF_FLAG | (rid & ETS_REF_ID_MASK)
+        if rid > ETS_REF_ID_MASK {
+            return Err(HeapErr::SystemLimit);
+        }
+        guard.next_req_id = rid + 1;
+        Ok(ETS_REQ_REF_FLAG | rid)
     }
 
     /// The live tables in creation order, for readers outside a process.
@@ -2772,6 +2968,9 @@ impl CoreEtsRegistry {
             }
             guard.named.remove(&old_name);
             guard.named.insert(new_name_atom, id);
+            // Operations admitted under the old name finish before the new one
+            // is published; later ones see it and refuse the retired name.
+            let _in_flight = table.mutation_write();
             table
                 .registered_name_atom
                 .store(new_name_atom, AtomicOrdering::Release);
@@ -3692,6 +3891,10 @@ impl CoreEtsRegistry {
             };
             let got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
             let accum = collect_proper_list(heap, accum_w)?;
+            // The count and the retained results describe one set of rows.
+            if accum.len() != got {
+                return Err(HeapErr::BadArg);
+            }
             let ms = Self::select_spec(heap, cold, ms_w).ok_or(HeapErr::BadArg)?;
             return self.ordered_resume(
                 heap,
@@ -3718,6 +3921,10 @@ impl CoreEtsRegistry {
         let ms = Self::select_spec(heap, cold, ms_w).ok_or(HeapErr::BadArg)?;
         let mut matches: VecDeque<RawWord> = collect_proper_list(heap, rest_w)?.into();
         let mut got = usize::try_from(small(got_w)?).map_err(|_| HeapErr::BadArg)?;
+        // The count and the retained results describe one set of rows.
+        if matches.len() != got {
+            return Err(HeapErr::BadArg);
+        }
         let mut next = usize::try_from(slot).ok();
         if let Some(from) = next
             && (chunk == 0 || got < chunk)
@@ -3832,9 +4039,20 @@ impl CoreEtsRegistry {
     pub fn restore_boot_snapshot(
         &self,
         next_id: u64,
-        snapshots: Vec<EtsTableSnapshot>,
+        mut snapshots: Vec<EtsTableSnapshot>,
     ) -> Result<(), HeapErr> {
         const MAX_SNAPSHOT_FIXATION_COUNT: usize = 65_536;
+
+        // A decoded image may carry an unreduced lock count; the table reports
+        // and allocates the reduced one, as at creation. An `ordered_set` with a
+        // lock count stays as is for the inventory check below to refuse.
+        for snap in &mut snapshots {
+            if let WriteConcurrency::ExplicitLocks(n) = snap.write_concurrency
+                && snap.table_type != TableType::OrderedSet
+            {
+                snap.write_concurrency = WriteConcurrency::ExplicitLocks(reduce_explicit_locks(n));
+            }
+        }
 
         let effective_next_id = if snapshots.is_empty() {
             next_id.max(1)
@@ -3925,15 +4143,23 @@ impl CoreEtsRegistry {
                 decentralized_counters: snap.decentralized_counters,
                 debug_random_split_join: false,
             };
-            let b_before = Ets::live_bytes();
             let inner_table = Arc::new(EtsTable::with_options(
                 to_heap_table_type(snap.table_type),
                 snap.keypos_1based,
                 Some(Arc::clone(&self.atoms)),
                 heap_opts,
             )?);
-            let base_ets_bytes = Ets::live_bytes().saturating_sub(b_before).max(256);
-            let base_ets_words = (base_ets_bytes / core::mem::size_of::<RawWord>()) as u64;
+            let base_ets_words = base_table_words(
+                snap.table_type,
+                if snap.initial_private {
+                    AccessMode::Private
+                } else {
+                    AccessMode::Public
+                },
+                snap.read_concurrency,
+                snap.write_concurrency,
+                snap.decentralized_counters,
+            );
             for row in snap.rows {
                 inner_table.insert_detached_row(row)?;
             }
@@ -4495,9 +4721,11 @@ fn parse_write_concurrency(
     let n = tail
         .get(2)
         .and_then(|x| x.as_small())
-        .filter(|&v| (1..=MAX_EXPLICIT_LOCKS).contains(&v))
+        .filter(|&v| (1..=i64::from(MAX_EXPLICIT_LOCKS)).contains(&v))
         .ok_or(HeapErr::BadArg)?;
-    Ok(WriteConcurrency::ExplicitLocks(reduce_explicit_locks(n)))
+    Ok(WriteConcurrency::ExplicitLocks(reduce_explicit_locks(
+        n as u32,
+    )))
 }
 
 fn lookup_first_row_in_heap(
@@ -4830,16 +5058,10 @@ fn compile_pattern_ms(
     CompiledMatchSpec::compile_from_heap(heap, atoms, ms_word)
 }
 
-fn parse_match_var_name(name: &str) -> Option<u8> {
-    let rest = name.strip_prefix('$')?;
-    if rest.is_empty()
-        || (rest.len() > 1 && rest.starts_with('0'))
-        || !rest.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let val: usize = rest.parse().ok()?;
-    u8::try_from(val).ok()
+/// Whether `name` is a match-spec variable `'$N'`, by the same rule as the
+/// match-spec linter, so key preservation and compilation agree on `'$300'`.
+fn is_match_var_name(name: &str) -> bool {
+    dreamvm_core_heap::match_spec::lint::variable_number(name).is_some()
 }
 
 /// Whether `w` holds no `'_'` or `'$N'` variable inside atoms, lists and tuples.
@@ -4851,7 +5073,7 @@ fn pattern_has_no_match_vars(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) 
     while let Some(cur) = stack.pop() {
         if let Some(a_id) = cur.as_atom()
             && let Some(name) = atoms.resolve(a_id)
-            && (name == "_" || parse_match_var_name(&name).is_some())
+            && (name == "_" || is_match_var_name(&name))
         {
             return false;
         }
@@ -4916,7 +5138,7 @@ fn expr_is_const_literal(heap: &HeapMut<'_>, atoms: &AtomTable, expr: RawWord) -
     }
     if let Some(a_id) = expr.as_atom() {
         let name = atoms.resolve(a_id)?;
-        if name == "$_" || name == "$$" || parse_match_var_name(&name).is_some() {
+        if name == "$_" || name == "$$" || is_match_var_name(&name) {
             return None;
         }
         return Some(expr);
@@ -4957,7 +5179,7 @@ fn head_pat_matches_body_expr_exact(
             if name == "_" {
                 return false;
             }
-            if parse_match_var_name(&name).is_some() {
+            if is_match_var_name(&name) {
                 if hp == be {
                     continue;
                 }
@@ -5763,7 +5985,10 @@ pub fn ets_bif_internal_request_all<'call>(
     if !args.is_empty() {
         return BifRet::err(BifErr::BadArg);
     }
-    let ref_id = env.ets.mint_request_ref_id();
+    let ref_id = match env.ets.mint_request_ref_id() {
+        Ok(id) => id,
+        Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+    };
     let req_ref = env.ctx.heap.alloc_local_ref(ref_id);
     if let Some(send_self) = &mut env.on_self_message {
         let scheds = env.scheduler_count.max(1);
@@ -7112,9 +7337,11 @@ fn try_fast_ets_compat<'call>(
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            Some(BifRet::from_heap_result(table.lookup_in_heap(
+            let via_name = tab_arg.raw().as_atom();
+            Some(BifRet::from_heap_result(table.lookup_in_heap_via_name(
                 &mut env.ctx.heap,
                 env.self_pid,
+                via_name,
                 key_arg.raw(),
             )))
         }
@@ -7123,8 +7350,14 @@ fn try_fast_ets_compat<'call>(
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
+            let via_name = tab_arg.raw().as_atom();
             Some(
-                match table.insert_in_heap(&mut env.ctx.heap, env.self_pid, obj_arg.raw()) {
+                match table.insert_in_heap_via_name(
+                    &mut env.ctx.heap,
+                    env.self_pid,
+                    via_name,
+                    obj_arg.raw(),
+                ) {
                     Ok(()) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
                     Err(e) => BifRet::err(BifErr::from_heap_err(e)),
                 },
@@ -7135,6 +7368,7 @@ fn try_fast_ets_compat<'call>(
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
+            let via_name = tab_arg.raw().as_atom();
             if !table.can_read(env.self_pid) {
                 set_ets_cause("access");
                 return Some(BifRet::err(BifErr::BadArg));
@@ -7143,21 +7377,27 @@ fn try_fast_ets_compat<'call>(
                 return Some(BifRet::err(BifErr::BadArg));
             };
             let pos = pos_i64 as usize;
-            if let Some(imm) = table.lookup_immediate_element(env.self_pid, key_arg.raw(), pos) {
+            if let Some(imm) =
+                table.lookup_immediate_element_via_name(env.self_pid, via_name, key_arg.raw(), pos)
+            {
                 return Some(BifRet::ok(BifVal::from_raw_unchecked_call(imm)));
             }
-            Some(BifRet::from_heap_result(table.lookup_element_in_heap(
-                &mut env.ctx.heap,
-                env.self_pid,
-                key_arg.raw(),
-                pos,
-            )))
+            Some(BifRet::from_heap_result(
+                table.lookup_element_in_heap_via_name(
+                    &mut env.ctx.heap,
+                    env.self_pid,
+                    via_name,
+                    key_arg.raw(),
+                    pos,
+                ),
+            ))
         }
         (b"lookup_element", 4) => {
             let [tab_arg, key_arg, pos_arg, def_arg] = args else {
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
+            let via_name = tab_arg.raw().as_atom();
             if !table.can_read(env.self_pid) {
                 set_ets_cause("access");
                 return Some(BifRet::err(BifErr::BadArg));
@@ -7166,9 +7406,10 @@ fn try_fast_ets_compat<'call>(
                 return Some(BifRet::err(BifErr::BadArg));
             };
             Some(BifRet::from_heap_result(
-                table.lookup_element_default_in_heap(
+                table.lookup_element_default_in_heap_via_name(
                     &mut env.ctx.heap,
                     env.self_pid,
+                    via_name,
                     key_arg.raw(),
                     pos_i64 as usize,
                     def_arg.raw(),
@@ -7180,21 +7421,31 @@ fn try_fast_ets_compat<'call>(
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
-            Some(BifRet::from_heap_result(table.update_counter_in_heap(
-                &mut env.ctx.heap,
-                env.self_pid,
-                key_arg.raw(),
-                op_arg.raw(),
-                None,
-            )))
+            let via_name = tab_arg.raw().as_atom();
+            Some(BifRet::from_heap_result(
+                table.update_counter_in_heap_via_name(
+                    &mut env.ctx.heap,
+                    env.self_pid,
+                    via_name,
+                    key_arg.raw(),
+                    op_arg.raw(),
+                    None,
+                ),
+            ))
         }
         (b"member", 2) => {
             let [tab_arg, key_arg] = args else {
                 return None;
             };
             let table = resolve_fast_table(env, tab_arg.raw())?;
+            let via_name = tab_arg.raw().as_atom();
             Some(
-                match table.member_in_heap(&env.ctx.heap, env.self_pid, key_arg.raw()) {
+                match table.member_in_heap_via_name(
+                    &env.ctx.heap,
+                    env.self_pid,
+                    via_name,
+                    key_arg.raw(),
+                ) {
                     Ok(present) => {
                         BifRet::ok(BifVal::atom(if present { ATOM_TRUE } else { ATOM_FALSE }))
                     }
@@ -7417,4 +7668,105 @@ declare_core_ets_bifs! {
     ("ets", "tab2list", 1, ets_bif_tab2list, cbif_rehost_ets_tab2list_1, cbif_rehost_ets_tab2list_1_shim),
     ("ets", "whereis", 1, ets_bif_whereis, cbif_rehost_ets_whereis_1, cbif_rehost_ets_whereis_1_shim),
     ("ets", "all", 0, ets_bif_all, cbif_rehost_ets_all_0, cbif_rehost_ets_all_0_shim),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_heap::region::RegionOwner;
+
+    fn create(
+        reg: &CoreEtsRegistry,
+        atoms: &AtomTable,
+        opts: CoreEtsCreateOptions,
+    ) -> Arc<CoreEtsTable> {
+        let mut region = RegionOwner::with_capacity(1024, 256);
+        region
+            .with_heap_mut(|h| {
+                reg.create_table(h, atoms, RawWord::pid(1, 0), atoms.intern("t"), opts, None)
+                    .expect("create table")
+                    .0
+            })
+            .expect("heap mut")
+            .0
+    }
+
+    #[test]
+    fn request_reference_ids_are_never_reused_and_exhaust_with_a_limit_error() {
+        let reg = CoreEtsRegistry::new();
+        let first = reg.mint_request_ref_id().expect("first id");
+        assert_eq!(first, ETS_REQ_REF_FLAG | 1);
+        assert_eq!(reg.mint_request_ref_id(), Ok(ETS_REQ_REF_FLAG | 2));
+
+        // The last payload is minted once; no later call masks onto an earlier id.
+        reg.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_req_id = ETS_REF_ID_MASK;
+        assert_eq!(
+            reg.mint_request_ref_id(),
+            Ok(ETS_REQ_REF_FLAG | ETS_REF_ID_MASK)
+        );
+        assert_eq!(reg.mint_request_ref_id(), Err(HeapErr::SystemLimit));
+        assert_eq!(reg.mint_request_ref_id(), Err(HeapErr::SystemLimit));
+    }
+
+    #[test]
+    fn base_table_words_derive_from_the_table_configuration() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let reg = CoreEtsRegistry::with_atoms(Arc::clone(&atoms));
+
+        // A private hash table has one lock stripe; the floor is 512 bytes.
+        let private = create(
+            &reg,
+            &atoms,
+            CoreEtsCreateOptions {
+                access: AccessMode::Private,
+                ..CoreEtsCreateOptions::default()
+            },
+        );
+        assert_eq!(private.base_ets_words, 64);
+
+        // Fine-grained hash locking reserves 64 stripes of 128 bytes each,
+        // whatever other tables allocate while this one is created.
+        let (churn_stop, churn) = {
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let scratch = EtsTable::new(EtsTableType::Set, 1).expect("scratch table");
+                while !flag.load(AtomicOrdering::Relaxed) {
+                    let _ = scratch.word_count();
+                    let _bulk = EtsTable::new(EtsTableType::Bag, 1).expect("bulk table");
+                }
+            });
+            (stop, handle)
+        };
+        for _ in 0..50 {
+            let wide = create(
+                &reg,
+                &atoms,
+                CoreEtsCreateOptions {
+                    access: AccessMode::Public,
+                    write_concurrency: WriteConcurrency::On,
+                    decentralized_counters: false,
+                    ..CoreEtsCreateOptions::default()
+                },
+            );
+            assert_eq!(wide.base_ets_words, 64 * 128 / 8);
+        }
+        churn_stop.store(true, AtomicOrdering::Relaxed);
+        churn.join().expect("churn thread");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "does not extend")]
+    fn syncing_from_an_unrelated_atom_table_is_caught() {
+        let ours = Arc::new(AtomTable::with_bootstrap());
+        let theirs = AtomTable::with_bootstrap();
+        let reg = CoreEtsRegistry::with_atoms(Arc::clone(&ours));
+        ours.intern("only_in_registry_table");
+        theirs.intern("only_in_other_table");
+        reg.sync_atoms(&theirs);
+    }
 }
