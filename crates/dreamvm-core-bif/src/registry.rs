@@ -2701,11 +2701,16 @@ fn cbif_lists_member<'call>(
     }
 }
 
-/// `lists:keyfind/3` and friends take the position only as an OTP small integer of
-/// at least one; a bignum is `badarg` like zero and negative numbers
-/// (`erl_bif_lists.c`, `keyfind`).
+/// `lists:keyfind/3` and friends take the position only as an integer from one up to
+/// OTP's largest small integer, `2^59 - 1`; any larger number is `badarg` like zero
+/// and negative ones (`erl_bif_lists.c`, `keyfind`). DREAM's own small integers reach
+/// `2^60 - 1`, so the upper bound is part of this operation's argument contract and
+/// no tuple is that long anyway.
 fn parse_key_pos(w: RawWord) -> Option<usize> {
-    w.as_small().filter(|&pos| pos >= 1).map(|pos| pos as usize)
+    const OTP_MAX_SMALL: i64 = (1 << 59) - 1;
+    w.as_small()
+        .filter(|pos| (1..=OTP_MAX_SMALL).contains(pos))
+        .map(|pos| pos as usize)
 }
 
 /// Shared by `lists:keyfind/3`, `keymember/3` and `keysearch/3`. Walks `list_w` for the first tuple whose element `pos_w` matches `key`, as OTP's
@@ -3463,6 +3468,9 @@ fn cbif_erlang_list_to_pid_1<'call>(
     let Some([node, id, ser]) = parse_identity_numbers(text, b"<", b'>') else {
         return BifRet::err(BifErr::BadArg);
     };
+    // OTP resolves a nonzero channel (the atom index of a node name) through that
+    // node's distribution entry and answers `badarg` unless the node is connected.
+    // This layer keeps no connection state, so only this node's channel 0 resolves.
     if node != 0 {
         return BifRet::err(BifErr::BadArg);
     }
@@ -4776,5 +4784,135 @@ mod binary_copy_tests {
                 assert_eq!(bad_quota.last_refusal_kind(), None);
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod otp_argument_contract_tests {
+    use super::*;
+    use crate::RegionOwnerBifExt;
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+
+    /// The bytes of the binary a successful `iolist_to_binary/1` returned.
+    fn flattened(env: &mut CoreBifEnv<'_, '_, '_>, ret: BifRet<'_>) -> Result<Vec<u8>, BifErr> {
+        let val = ret.into_result()?;
+        Ok(env
+            .as_aligned_bytes(val.raw())
+            .expect("iolist_to_binary returns a whole-byte binary")
+            .into_vec())
+    }
+
+    fn with_env(f: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>, &AtomTable)) {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(512, 512);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                f(&mut env, &atoms);
+            })
+            .unwrap();
+    }
+
+    /// OTP 29.1.2: `iolist_to_binary([1|<<2>>])` and `[[1|<<2>>]|<<3>>]` flatten, while
+    /// `[<<1>>|2]`, `[[1|2]]`, `[[]|5]`, `[1|<<1:3>>]` and a list with `<<1:3>>` as an
+    /// element are `badarg`: a tail is a binary or a list, never a byte, and an element
+    /// is a byte, a binary or a list.
+    #[test]
+    fn standalone_iolist_flattening_keeps_tails_apart_from_elements() {
+        with_env(|env, _| {
+            let flatten = |env: &mut CoreBifEnv<'_, '_, '_>, term| {
+                let ret =
+                    cbif_erlang_iolist_to_binary(env, &[BifVal::from_raw_unchecked_call(term)]);
+                flattened(env, ret)
+            };
+            let bin = |env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]| {
+                alloc_binary_raw(&mut env.ctx.heap, bytes)
+            };
+            let cons = |env: &mut CoreBifEnv<'_, '_, '_>, h, t| env.ctx.heap.alloc_cons(h, t);
+            let byte = |n: i64| RawWord::small(n);
+            let nil = RawWord::nil();
+
+            let b2 = bin(env, &[2]);
+            let t = cons(env, byte(1), b2);
+            assert_eq!(flatten(env, t), Ok(vec![1, 2]));
+
+            let b3 = bin(env, &[3]);
+            let inner = cons(env, byte(1), b2);
+            let t = cons(env, inner, b3);
+            assert_eq!(flatten(env, t), Ok(vec![1, 2, 3]));
+
+            let b1 = bin(env, &[1]);
+            let t = cons(env, b1, byte(2));
+            assert_eq!(flatten(env, t), Err(BifErr::BadArg));
+
+            let improper = cons(env, byte(1), byte(2));
+            let t = cons(env, improper, nil);
+            assert_eq!(flatten(env, t), Err(BifErr::BadArg));
+
+            let t = cons(env, nil, byte(5));
+            assert_eq!(flatten(env, t), Err(BifErr::BadArg));
+
+            let three_bits = bin(env, &[0b0010_0000]);
+            let three_bits = sub_bitstring_slice_raw(&mut env.ctx.heap, three_bits, 0, 3).unwrap();
+            let t = cons(env, byte(1), three_bits);
+            assert_eq!(flatten(env, t), Err(BifErr::BadArg));
+            let t = cons(env, three_bits, nil);
+            assert_eq!(flatten(env, t), Err(BifErr::BadArg));
+
+            // A byte-valued tail that is not a byte is still no tail.
+            let t = cons(env, byte(1), byte(300));
+            assert_eq!(flatten(env, t), Err(BifErr::BadArg));
+        });
+    }
+
+    /// OTP 29.1.2 (`erl_iolist.c`) takes whole-byte bitstrings at any bit offset, as the
+    /// whole iolist and as a fragment of one.
+    #[test]
+    fn standalone_iolist_flattening_reads_whole_byte_bitstrings_at_any_offset() {
+        with_env(|env, _| {
+            // 3 bits in, 16 bits long: `<<2#11010011, 2#00000110>>` out of
+            // `<<2#10111010, 2#01100000, 2#11000000>>`.
+            let src = alloc_binary_raw(&mut env.ctx.heap, &[0b1011_1010, 0b0110_0000, 0b1100_0000]);
+            let shifted = sub_bitstring_slice_raw(&mut env.ctx.heap, src, 3, 16).unwrap();
+            let expected = vec![0b1101_0011, 0b0000_0110];
+
+            // The whole argument is returned as is, without a copy.
+            let ret =
+                cbif_erlang_iolist_to_binary(env, &[BifVal::from_raw_unchecked_call(shifted)]);
+            assert_eq!(ret, BifRet::ok(BifVal::from_raw_unchecked_call(shifted)));
+
+            // As an element and as a tail of a list it is flattened bit-aligned.
+            let tail = env.ctx.heap.alloc_cons(RawWord::small(9), shifted);
+            let ret = cbif_erlang_iolist_to_binary(env, &[BifVal::from_raw_unchecked_call(tail)]);
+            let mut want = vec![9];
+            want.extend_from_slice(&expected);
+            assert_eq!(flattened(env, ret), Ok(want));
+
+            let element = env.ctx.heap.alloc_cons(shifted, RawWord::nil());
+            let ret =
+                cbif_erlang_iolist_to_binary(env, &[BifVal::from_raw_unchecked_call(element)]);
+            assert_eq!(flattened(env, ret), Ok(expected));
+        });
+    }
+
+    /// OTP 29.1.2 `lists:keyfind(a, 2^59 - 1, [])` is `false` and `lists:keyfind(a,
+    /// 2^59, [])` is `badarg`: the position is an OTP small integer from one up, and
+    /// DREAM's own smalls go one bit further.
+    #[test]
+    fn key_search_positions_stop_at_otps_largest_small_integer() {
+        with_env(|env, atoms| {
+            let key = RawWord::atom(atoms.intern("a"));
+            let search = |env: &CoreBifEnv<'_, '_, '_>, pos: i64| {
+                lists_key_search(env, key, RawWord::small(pos), RawWord::nil())
+            };
+            assert_eq!(search(env, 1), Ok(None));
+            assert_eq!(search(env, (1 << 59) - 1), Ok(None));
+            assert_eq!(search(env, 1 << 59), Err(BifErr::BadArg));
+            assert_eq!(search(env, (1 << 60) - 1), Err(BifErr::BadArg));
+            assert_eq!(search(env, 0), Err(BifErr::BadArg));
+            assert_eq!(search(env, -1), Err(BifErr::BadArg));
+        });
     }
 }

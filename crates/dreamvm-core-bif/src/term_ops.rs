@@ -37,7 +37,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP,
     HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN,
     HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord, SMALL_MAX,
-    SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    SMALL_MIN, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::CoreBifEnv;
@@ -49,8 +49,9 @@ pub const MAX_BINARY_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum container (list / map) length accepted by native builders (`16M` entries).
 pub const MAX_CONTAINER_LEN: usize = 16 * 1024 * 1024;
 
-/// Maximum tuple arity accepted by native builders (`16M` elements, matching OTP).
-pub const MAX_TUPLE_ARITY: usize = 16 * 1024 * 1024;
+/// Maximum tuple arity accepted by native builders: OTP's `MAX_ARITYVAL`, `2^24 - 1`
+/// (`erl_term.h`). [`alloc_tuple_in_heap`] trusts its caller to have checked it.
+pub const MAX_TUPLE_ARITY: usize = (1 << 24) - 1;
 
 /// Maximum `BigInt` limb count (`~128 MiB`, matching `dreamvm-core-heap::bigint`).
 pub const MAX_BIGINT_LIMBS: usize = 1 << 24;
@@ -58,9 +59,11 @@ pub const MAX_BIGINT_LIMBS: usize = 1 << 24;
 /// Maximum atom character length per OTP specification.
 pub const MAX_ATOM_CHARS: usize = 255;
 
+/// Whether `name` has more than [`MAX_ATOM_CHARS`] characters (not bytes: a name of
+/// 255 multi-byte characters is within the limit).
 #[inline(always)]
-pub const fn exceeds_atom_char_limit(name: &str) -> bool {
-    name.len() > MAX_ATOM_CHARS
+pub fn exceeds_atom_char_limit(name: &str) -> bool {
+    exceeds_char_limit(name, MAX_ATOM_CHARS)
 }
 
 #[inline(always)]
@@ -85,8 +88,17 @@ fn exceeds_char_limit(s: &str, max_chars: usize) -> bool {
     s.len() > max_chars && s.chars().nth(max_chars).is_some()
 }
 
+/// The backing binary and bit window of the sub-binary or match context `raw`, whose
+/// object is `hdr` followed by `tail`. A match context in `SPACE_OLD` reads its cursor
+/// through [`HeapMut::read_old_word`], which sees an advance still queued in this heap
+/// scope's `old_writes`; the backing words alone hold the cursor from before it.
 #[inline(always)]
-fn sub_or_match_window(hdr: u64, tail: &[RawWord]) -> Option<(RawWord, usize, u8, usize, u8)> {
+fn sub_or_match_window(
+    heap: &HeapMut<'_>,
+    raw: RawWord,
+    hdr: u64,
+    tail: &[RawWord],
+) -> Option<(RawWord, usize, u8, usize, u8)> {
     match hdr & HDR_SUBTAG_MASK {
         HDR_SUB_BIN => {
             let sub = tail.get(..4)?;
@@ -101,7 +113,11 @@ fn sub_or_match_window(hdr: u64, tail: &[RawWord]) -> Option<(RawWord, usize, u8
         }
         HDR_MATCH_CTX => {
             let mc = tail.get(..4)?;
-            let bit_off = mc[2].0;
+            let bit_off = if (raw.0 & TAG_MASK) == TAG_BOXED && raw.ptr_space() == SPACE_OLD {
+                heap.read_old_word(raw.ptr_index() + 2).unwrap_or(mc[2]).0
+            } else {
+                mc[2].0
+            };
             let bit_lim = mc[3].0;
             let bit_rem = bit_lim.checked_sub(bit_off)?;
             Some((
@@ -262,7 +278,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
 
     #[inline]
     pub fn intern_atom(&self, name: &str) -> Result<RawWord, BifErr> {
-        if exceeds_char_limit(name, MAX_ATOM_CHARS) {
+        if exceeds_atom_char_limit(name) {
             return Err(BifErr::SystemLimit);
         }
         Ok(RawWord::atom(self.atoms.intern(name)))
@@ -388,9 +404,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         let hdr = hdr_w.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_HEAP_BIN | HDR_REFC_BIN => true,
-            HDR_SUB_BIN | HDR_MATCH_CTX => {
-                sub_or_match_window(hdr, tail).is_some_and(|(_, _, _, _, rem)| rem == 0)
-            }
+            HDR_SUB_BIN | HDR_MATCH_CTX => sub_or_match_window(&self.ctx.heap, raw, hdr, tail)
+                .is_some_and(|(_, _, _, _, rem)| rem == 0),
             _ => false,
         }
     }
@@ -505,7 +520,8 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         match hdr & HDR_SUBTAG_MASK {
             HDR_HEAP_BIN | HDR_REFC_BIN => (RawWord::header_payload(hdr) as u64).checked_mul(8),
             HDR_SUB_BIN | HDR_MATCH_CTX => {
-                let (_, _, _, byte_len, bit_len_rem) = sub_or_match_window(hdr, tail)?;
+                let (_, _, _, byte_len, bit_len_rem) =
+                    sub_or_match_window(&self.ctx.heap, raw, hdr, tail)?;
                 (byte_len as u64)
                     .checked_mul(8)?
                     .checked_add(u64::from(bit_len_rem))
@@ -536,7 +552,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             }
             HDR_SUB_BIN | HDR_MATCH_CTX => {
                 let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
-                    sub_or_match_window(hdr, tail)?;
+                    sub_or_match_window(&self.ctx.heap, raw, hdr, tail)?;
                 if bit_len_rem != 0 {
                     return None;
                 }
@@ -602,7 +618,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             HDR_REFC_BIN => (raw, 0, RawWord::header_payload(hdr)),
             HDR_SUB_BIN | HDR_MATCH_CTX => {
                 let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
-                    sub_or_match_window(hdr, tail)?;
+                    sub_or_match_window(&self.ctx.heap, raw, hdr, tail)?;
                 if bit_off_rem != 0 || bit_len_rem != 0 {
                     return None;
                 }
@@ -629,7 +645,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             HDR_HEAP_BIN | HDR_REFC_BIN => (raw, 0, 0, RawWord::header_payload(hdr)),
             _ => {
                 let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
-                    sub_or_match_window(hdr, tail)?;
+                    sub_or_match_window(&self.ctx.heap, raw, hdr, tail)?;
                 if bit_len_rem != 0 {
                     return None;
                 }
@@ -1031,4 +1047,94 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
 #[inline(always)]
 pub fn alloc_binary_in_heap(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
     alloc_binary_raw(heap, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RegionOwnerBifExt;
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::bs_match::{bs_get_u8_raw, bs_start_match_raw};
+    use dreamvm_core_heap::ets::EtsRegistry;
+
+    /// A match context in `SPACE_OLD` whose cursor advance is still queued in the
+    /// scope's `old_writes`: every byte-window reader must see the advanced cursor,
+    /// not the stale one in the backing words.
+    #[test]
+    fn match_context_windows_read_the_queued_old_space_cursor() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let wire: Vec<u8> = (0..16).collect();
+        let mut owner = RegionOwner::with_capacity(256, 512);
+        let (mut mctx, overflow) = owner
+            .with_heap_mut(|heap| {
+                let bin = alloc_binary_raw(heap, &wire);
+                bs_start_match_raw(heap, bin).unwrap()
+            })
+            .unwrap();
+        owner.collect_minor(core::slice::from_mut(&mut mctx), overflow.as_ref());
+        owner.collect_minor(core::slice::from_mut(&mut mctx), None);
+        assert_eq!(mctx.ptr_space(), SPACE_OLD);
+
+        owner
+            .with_bif_ctx(|ctx| {
+                // The advance queues in `ctx.heap.old_writes`; the old words still
+                // hold the cursor at bit 0.
+                assert_eq!(
+                    bs_get_u8_raw(&mut ctx.heap, mctx).unwrap().as_small(),
+                    Some(0)
+                );
+                assert!(ctx.heap.old_writes.is_some());
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                assert!(env.is_binary(mctx));
+                assert_eq!(env.bit_size(mctx), Some(15 * 8));
+                assert_eq!(
+                    env.copy_aligned_bitstring_bytes(mctx).as_deref(),
+                    Some(&wire[1..])
+                );
+                assert_eq!(env.as_aligned_bytes(mctx).as_deref(), Some(&wire[1..]));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_native_tuple_limit_is_otps_max_arityval() {
+        // `erl_term.h`: `MAX_ARITYVAL` is `(1 << 24) - 1`; `list_to_tuple/1` of
+        // 16_777_216 elements is `badarg` on OTP 29.1.2.
+        assert_eq!(MAX_TUPLE_ARITY, 16_777_215);
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                let too_many = vec![RawWord::nil(); MAX_TUPLE_ARITY + 1];
+                assert_eq!(env.alloc_tuple(&too_many), Err(BifErr::SystemLimit));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_atom_limit_counts_characters_not_utf8_bytes() {
+        // OTP 29.1.2 accepts `list_to_atom/1` of 255 two-byte characters and raises
+        // for 256.
+        let within = "\u{e9}".repeat(MAX_ATOM_CHARS);
+        let beyond = "\u{e9}".repeat(MAX_ATOM_CHARS + 1);
+        assert!(within.len() > MAX_ATOM_CHARS);
+        assert!(!exceeds_atom_char_limit(&within));
+        assert!(exceeds_atom_char_limit(&beyond));
+        assert!(!exceeds_atom_char_limit(&"a".repeat(MAX_ATOM_CHARS)));
+        assert!(exceeds_atom_char_limit(&"a".repeat(MAX_ATOM_CHARS + 1)));
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
+                assert!(env.intern_atom(&within).is_ok());
+                assert_eq!(env.intern_atom(&beyond), Err(BifErr::SystemLimit));
+            })
+            .unwrap();
+    }
 }

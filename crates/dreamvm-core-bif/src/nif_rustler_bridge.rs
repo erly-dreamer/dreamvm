@@ -31,7 +31,7 @@ use dreamvm_core_heap::bigint::{
 };
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_resource_in_heap, extract_otp_bitstring_raw,
-    sub_bitstring_slice_raw,
+    sub_bitstring_slice_raw, unwrap_bit_window_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdCustodyTable, ColdHandleId, ColdKind, ColdRef, ColdResourceTable, ResourceArc,
@@ -66,7 +66,8 @@ use dreamvm_core_word::{
     TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
 };
 use erly_symbols::term_hash::{
-    BigInteger, BitString as HashBitString, HashError, TermSource, TermView, make_hash2,
+    BigInteger, BitString as HashBitString, HashError, RecordField, RecordValueOrder, TermSource,
+    TermView, make_hash2,
 };
 
 use crate::{BifCtx, BifErr, BifRet, BifVal};
@@ -1941,11 +1942,9 @@ impl<'a> NifBinary<'a> {
                     flat.push(b);
                     continue;
                 }
+                admit_iolist_fragment(&st.heap, cur, flat.len())?;
                 drop(st);
                 let bin = Self::from_term(NifTerm { env, raw: cur })?;
-                if flat.len().saturating_add(bin.len()) > MAX_NIF_BINARY_BYTES {
-                    return Err(NifError::RaiseAtom("system_limit"));
-                }
                 flat.extend_from_slice(bin.as_slice());
                 return finish_iolist_flatten(env, flat, stack);
             }
@@ -1982,6 +1981,21 @@ impl<'a> NifBinary<'a> {
     }
 }
 
+/// Refuses an iolist fragment that would take the flattened output past
+/// [`MAX_NIF_BINARY_BYTES`] before [`NifBinary::from_term`] pins, or for an unaligned
+/// window copies, its bytes. A bitstring that is not whole bytes has no byte length to
+/// admit; `from_term` rejects it.
+fn admit_iolist_fragment(heap: &HeapMut<'_>, raw: RawWord, flat_len: usize) -> NifResult<()> {
+    match unwrap_bit_window_in_heap(heap, raw) {
+        Some((_, _, bits))
+            if bits % 8 == 0 && flat_len.saturating_add(bits / 8) > MAX_NIF_BINARY_BYTES =>
+        {
+            Err(NifError::RaiseAtom("system_limit"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn finish_iolist_flatten<'a>(
     env: Env<'a>,
     mut flat: Vec<u8, OriginAlloc<Binary>>,
@@ -2011,10 +2025,8 @@ fn finish_iolist_flatten<'a>(
             flat.push(b);
             continue;
         }
+        admit_iolist_fragment(&env.0.state.borrow().heap, cur, flat.len())?;
         let bin = NifBinary::from_term(NifTerm { env, raw: cur })?;
-        if flat.len().saturating_add(bin.len()) > MAX_NIF_BINARY_BYTES {
-            return Err(NifError::RaiseAtom("system_limit"));
-        }
         flat.extend_from_slice(bin.as_slice());
     }
     Ok(NifBinary::from_owned(OwnedNifBinary(flat), env))
@@ -2399,7 +2411,7 @@ impl DetachedTermSlab {
         copy_dag_iterative(
             CopySrc::Slab(self),
             self.root,
-            CopyDst::Heap(dst, &mut dummy_kept),
+            CopyDst::heap(dst, &mut dummy_kept),
             None,
         )
     }
@@ -2423,7 +2435,7 @@ impl DetachedTermSlab {
         let root = copy_dag_iterative(
             CopySrc::Slab(self),
             self.root,
-            CopyDst::Heap(heap, kept_handles),
+            CopyDst::heap(heap, kept_handles),
             atom_remap,
         )?;
         Ok(NifTerm { env, raw: root })
@@ -2614,7 +2626,7 @@ impl DetachedArena {
         let root = copy_dag_iterative(
             CopySrc::State(&src_st.heap, src_st.kept_handles.as_ref()),
             term.raw,
-            CopyDst::Heap(&mut guard.4, kept_slot),
+            CopyDst::heap(&mut guard.4, kept_slot),
             atom_remap,
         )?;
         drop(guard);
@@ -2644,7 +2656,7 @@ impl DetachedArena {
         let root = copy_dag_iterative(
             CopySrc::Arena(self),
             saved.root,
-            CopyDst::Heap(heap, kept_handles),
+            CopyDst::heap(heap, kept_handles),
             atom_remap,
         )?;
         Ok(NifTerm { env, raw: root })
@@ -2820,14 +2832,71 @@ impl RawWordSource for CopySrc<'_, '_> {
 }
 
 enum CopyDst<'a, 'b> {
-    Heap(&'a mut HeapMut<'b>, &'a mut Option<KeptHandleMap>),
+    Heap {
+        heap: &'a mut HeapMut<'b>,
+        kept: &'a mut Option<KeptHandleMap>,
+        /// The keep-refs this copy added to `kept`, which a failed copy takes back.
+        kept_added: Vec<(u32, u32)>,
+    },
     Slab(&'a mut DetachedTermSlab),
 }
 
-impl CopyDst<'_, '_> {
+/// Where a heap destination stood before a copy: its allocation cursors.
+struct CopyMark {
+    young_top: usize,
+    overflow_words: Option<usize>,
+}
+
+impl<'a, 'b> CopyDst<'a, 'b> {
+    fn heap(heap: &'a mut HeapMut<'b>, kept: &'a mut Option<KeptHandleMap>) -> Self {
+        Self::Heap {
+            heap,
+            kept,
+            kept_added: Vec::new(),
+        }
+    }
+
+    fn mark(&self) -> Option<CopyMark> {
+        match self {
+            Self::Heap { heap, .. } => Some(CopyMark {
+                young_top: heap.young_top,
+                overflow_words: heap.overflow.as_ref().map(|ov| ov.words.len()),
+            }),
+            // A slab is the copy's own product; a failed copy drops it.
+            Self::Slab(_) => None,
+        }
+    }
+
+    /// Returns a heap destination to `mark` after a failed copy: the words the copy
+    /// allocated are unreachable, so they and the keep-refs it added are released now.
+    /// The off-heap binary slots and cold custody it took are unreferenced and are
+    /// reclaimed with the destination's next collection (or its `clear`), which no
+    /// custody table can undo one entry at a time.
+    fn rollback(&mut self, mark: &CopyMark) {
+        let Self::Heap {
+            heap,
+            kept,
+            kept_added,
+        } = self
+        else {
+            return;
+        };
+        heap.young_top = mark.young_top;
+        match (mark.overflow_words, heap.overflow.as_mut()) {
+            (Some(len), Some(ov)) => ov.words.truncate(len),
+            (None, _) => heap.overflow = None,
+            (Some(_), None) => {}
+        }
+        if let Some(map) = kept.as_mut() {
+            for key in kept_added.drain(..) {
+                map.remove(&key);
+            }
+        }
+    }
+
     fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
         match self {
-            Self::Heap(heap, _) => heap.alloc_cons(head, tail),
+            Self::Heap { heap, .. } => heap.alloc_cons(head, tail),
             Self::Slab(slab) => {
                 let idx = slab.words.len();
                 slab.words.push(head);
@@ -2839,7 +2908,7 @@ impl CopyDst<'_, '_> {
 
     fn alloc_refc(&mut self, byte_len: usize, shared: Arc<TrackedBinBox>) -> RawWord {
         match self {
-            Self::Heap(heap, _) => {
+            Self::Heap { heap, .. } => {
                 let bin_id = heap.bins.alloc_shared_arc(shared);
                 heap.note_refc_bin_young(byte_len);
                 heap.heap_alloc_refc_header(byte_len, bin_id)
@@ -2856,7 +2925,7 @@ impl CopyDst<'_, '_> {
 
     fn retain_cold(&mut self, cold: &ColdRef) {
         match self {
-            Self::Heap(heap, _) => heap.cold.insert_clone(cold),
+            Self::Heap { heap, .. } => heap.cold.insert_clone(cold),
             Self::Slab(slab) => {
                 if !slab.cold_refs.iter().any(|c| c.same_custody(cold)) {
                     slab.cold_refs.push(cold.clone());
@@ -2867,11 +2936,16 @@ impl CopyDst<'_, '_> {
 
     fn retain_kept(&mut self, slot_idx: u32, generation: u32, keep: Arc<dyn Any + Send + Sync>) {
         match self {
-            Self::Heap(_, kept_map) => {
-                kept_map
+            Self::Heap {
+                kept, kept_added, ..
+            } => {
+                if let std::collections::hash_map::Entry::Vacant(slot) = kept
                     .get_or_insert_with(HashMap::new)
                     .entry((slot_idx, generation))
-                    .or_insert(keep);
+                {
+                    slot.insert(keep);
+                    kept_added.push((slot_idx, generation));
+                }
             }
             Self::Slab(slab) => {
                 slab.kept_handles
@@ -2892,7 +2966,7 @@ impl CopyDst<'_, '_> {
         traced: core::ops::Range<usize>,
     ) -> RawWord {
         match self {
-            Self::Heap(heap, _) => {
+            Self::Heap { heap, .. } => {
                 let any_ov = words
                     .get(traced)
                     .is_some_and(|terms| terms.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW));
@@ -3003,10 +3077,28 @@ fn remap_packed_header_words(
     Ok(())
 }
 
+/// Copies `root` from `src` into `dst`. A failure leaves a heap destination at the
+/// allocation cursors it had (see [`CopyDst::rollback`]).
 fn copy_dag_iterative(
     src: CopySrc<'_, '_>,
     root: RawWord,
     mut dst: CopyDst<'_, '_>,
+    atom_remap: Option<(&AtomTable, &AtomTable)>,
+) -> NifResult<RawWord> {
+    let mark = dst.mark();
+    let copied = copy_dag_walk(src, root, &mut dst, atom_remap);
+    if copied.is_err()
+        && let Some(mark) = mark
+    {
+        dst.rollback(&mark);
+    }
+    copied
+}
+
+fn copy_dag_walk(
+    src: CopySrc<'_, '_>,
+    root: RawWord,
+    dst: &mut CopyDst<'_, '_>,
     atom_remap: Option<(&AtomTable, &AtomTable)>,
 ) -> NifResult<RawWord> {
     if is_immediate_word(root) {
@@ -3170,7 +3262,7 @@ fn copy_dag_iterative(
                     let Some((_, dst_atoms)) = atom_remap else {
                         return Err(NifError::BadArg);
                     };
-                    let CopyDst::Heap(ref mut heap, _) = dst else {
+                    let CopyDst::Heap { heap, .. } = dst else {
                         return Err(NifError::BadArg);
                     };
                     let out = if is_hamt || pairs.len() > MAX_FLATMAP_ARITY {
@@ -4159,6 +4251,17 @@ struct NifHashSource<'a, 'h> {
     root: RawWord,
 }
 
+impl<'a> NifHashSource<'a, '_> {
+    fn atom_bytes(&self, id: u32) -> Result<&'a [u8], HashError> {
+        self.atoms
+            .get(id as usize)
+            .map(String::as_bytes)
+            .ok_or(HashError::InvalidSource {
+                detail: "unknown atom id",
+            })
+    }
+}
+
 impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
     type Node = RawWord;
 
@@ -4358,8 +4461,41 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
                     })
                 }
             }
+            HDR_NATIVE_REC => {
+                let packed = s
+                    .get(1)
+                    .ok_or(HashError::InvalidSource {
+                        detail: "bad native record",
+                    })?
+                    .0;
+                Ok(TermView::NativeRecord {
+                    module: self.atom_bytes((packed >> 32) as u32)?,
+                    name: self.atom_bytes(packed as u32)?,
+                    exported: RawWord::native_rec_is_exported(hdr),
+                    field_count: RawWord::header_payload(hdr),
+                    value_order: RecordValueOrder::AtomTableIndex,
+                })
+            }
             _ => Err(HashError::UnsupportedTerm { kind: "internal" }),
         }
+    }
+
+    /// Field `index` of a native record: its name from the key tuple at word 2, its
+    /// value after that, as the VM's own portable hash reads them.
+    fn record_field(
+        &'a self,
+        node: Self::Node,
+        index: usize,
+    ) -> Option<RecordField<'a, Self::Node>> {
+        let record = self.heap.object_tail(node, TAG_BOXED)?;
+        let keys = self.heap.object_tail(*record.get(2)?, TAG_TUPLE)?;
+        let value = *record.get(3 + index)?;
+        let atom_id = keys.get(1 + index)?.as_atom()?;
+        Some(RecordField {
+            name: self.atom_bytes(atom_id).ok()?,
+            atom_table_index: Some(atom_id),
+            value,
+        })
     }
 
     fn tuple_element(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
@@ -4484,4 +4620,155 @@ pub fn attach_core_rustler_vm(
         .into_iter()
         .next()
         .map(|adapter| (adapter.attach_vm)(resources_key, callbacks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_heap::RegionOwner;
+    use dreamvm_core_heap::binary::alloc_sub_bin_raw;
+    use dreamvm_core_heap::portable_hash::phash2_turn_read;
+    use dreamvm_core_word::AtomLimit;
+
+    /// An iolist whose fragment alone would overrun the output cap is refused before
+    /// the fragment is inspected: here an unaligned window whose claimed length
+    /// (`MAX_NIF_BINARY_BYTES`) is past its backing, so inspecting it would fail
+    /// `BadArg` and realigning it would allocate the full window first.
+    #[test]
+    fn an_iolist_fragment_past_the_output_cap_is_refused_before_it_is_read() {
+        let mut arena = DetachedArena::new();
+        arena.run(|env| {
+            let list = {
+                let mut st = env.0.state.borrow_mut();
+                let backing = alloc_binary_raw(&mut st.heap, &[0xA5; 16]);
+                let window =
+                    alloc_sub_bin_raw(&mut st.heap, 0, 3, backing, 0, MAX_NIF_BINARY_BYTES)
+                        .unwrap();
+                let tail = st.heap.alloc_cons(window, RawWord::nil());
+                st.heap.alloc_cons(RawWord::small(1), tail)
+            };
+            let flat = NifBinary::from_iolist(NifTerm { env, raw: list });
+            assert!(
+                matches!(flat, Err(NifError::RaiseAtom("system_limit"))),
+                "{:?}",
+                flat.map(|b| b.len())
+            );
+        });
+    }
+
+    /// A native record hashes through the bridge as it does through the VM's portable
+    /// hash, and a different field value hashes differently.
+    #[test]
+    fn a_native_record_hashes_through_the_bridge_like_the_vm_hash() {
+        let atoms = AtomTable::with_bootstrap();
+        let (module, name, f1, f2) = (
+            atoms.intern("rec_mod"),
+            atoms.intern("rec_name"),
+            atoms.intern("first"),
+            atoms.intern("second"),
+        );
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        let (records, _) = owner
+            .with_heap_mut(|heap| {
+                let mut build = |second: i64| {
+                    let keys = alloc_flatmap_keys(heap, &[RawWord::atom(f1), RawWord::atom(f2)]);
+                    let top = heap.young_top;
+                    heap.young[top..top + 5].copy_from_slice(&[
+                        RawWord::native_rec_header(2, true),
+                        RawWord((u64::from(module) << 32) | u64::from(name)),
+                        keys,
+                        RawWord::small(1),
+                        RawWord::small(second),
+                    ]);
+                    heap.young_top = top + 5;
+                    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+                };
+                [build(2), build(3)]
+            })
+            .unwrap();
+        let vm = records.map(|rec| {
+            owner
+                .with_turn_read(rec, |read, _| phash2_turn_read(read, &atoms, rec))
+                .unwrap()
+                .expect("the VM hash reads a native record")
+        });
+        let (bridge, _) = owner
+            .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+                records.map(|rec| env.brand_raw(rec).hash_phash2())
+            })
+            .unwrap();
+        assert_eq!(bridge.map(Result::ok), vm.map(Some));
+        assert_ne!(vm[0], vm[1]);
+    }
+
+    /// A copy that fails partway leaves the destination arena where it found it: the
+    /// words it allocated and the resource keep-refs it took are released, so a retry
+    /// or later save does not build on an abandoned half.
+    #[test]
+    fn a_failed_detached_save_restores_the_destination_allocation_state() {
+        let src_atoms = Arc::new(AtomTable::with_bootstrap());
+        let only_in_src = src_atoms.intern("only_in_src");
+        let resources = Arc::new(SharedColdResourceTable::new());
+        let mut src = DetachedArena::with_atoms_and_resources(src_atoms, Arc::clone(&resources));
+
+        // A destination atom table with no room for `only_in_src`.
+        let dst_atoms = Arc::new(AtomTable::with_limit(AtomLimit::from_exact_cap(
+            BOOTSTRAP_ATOMS.len() as u32 + 8,
+        )));
+        let mut filler = 0;
+        while dst_atoms.try_intern(&format!("filler_{filler}")).is_ok() {
+            filler += 1;
+        }
+        let mut dst = DetachedArena::with_atoms_and_resources(dst_atoms, resources);
+        dst.ensure_initial_capacity(64);
+        let young_top = dst.young_top;
+
+        let failed = src.run(|env| {
+            // `[Resource, <<200 bytes>>, only_in_src]`: the resource and the refc
+            // binary copy before the atom is refused.
+            let resource = env.alloc_resource(7_u32).unwrap().encode(env).raw;
+            let list = {
+                let mut st = env.0.state.borrow_mut();
+                let big = alloc_binary_raw(&mut st.heap, &[7; 200]);
+                let tail = st
+                    .heap
+                    .alloc_cons(RawWord::atom(only_in_src), RawWord::nil());
+                let tail = st.heap.alloc_cons(big, tail);
+                st.heap.alloc_cons(resource, tail)
+            };
+            dst.save(NifTerm { env, raw: list })
+        });
+        assert!(
+            matches!(failed, Err(NifError::RaiseAtom("system_limit"))),
+            "{:?}",
+            failed.map(|_| ())
+        );
+        assert_eq!(dst.young_top, young_top);
+        assert!(dst.overflow.is_none());
+        assert!(dst.kept_handles.as_ref().is_none_or(HashMap::is_empty));
+    }
+
+    /// Keys are told apart by their hash with an exact comparison only on a hash
+    /// match, so a duplicate is refused at any size and distinct keys all pass.
+    #[test]
+    fn map_construction_refuses_duplicate_keys_at_every_size() {
+        let mut arena = DetachedArena::new();
+        arena.run(|env| {
+            for n in [2_i64, 32, 33, 500] {
+                let keys: Vec<NifTerm<'_>> = (0..n).map(|k| k.encode(env)).collect();
+                let vals = keys.clone();
+                let map = NifTerm::map_from_arrays(env, &keys, &vals).unwrap();
+                assert_eq!(map.map_size().unwrap(), n as usize);
+
+                let mut dup = keys.clone();
+                let mut dup_vals = vals.clone();
+                dup.push(keys[(n / 2) as usize]);
+                dup_vals.push(vals[0]);
+                assert!(matches!(
+                    NifTerm::map_from_arrays(env, &dup, &dup_vals),
+                    Err(NifError::BadArg)
+                ));
+            }
+        });
+    }
 }

@@ -14,6 +14,7 @@
 //! to join and is delivered at once.
 
 use core::cell::{Cell, RefCell};
+use core::marker::PhantomData;
 
 /// A signal the calling process sends, delivered when the turn's events are dispatched.
 pub type DeferredSignal = Box<dyn FnOnce() + Send>;
@@ -26,14 +27,25 @@ thread_local! {
 
 /// A scheduler turn on this thread. Native sends made while it is open wait for the
 /// turn's events; dropping it closes the turn.
+///
+/// The scope owns this thread's turn state, so it is neither `Send` nor `Sync`, and
+/// at most one is open per thread.
 #[must_use = "the turn closes when the scope is dropped"]
-pub struct TurnScope(());
+pub struct TurnScope(PhantomData<*const ()>);
 
 impl TurnScope {
     /// Opens the turn.
+    ///
+    /// # Panics
+    ///
+    /// When a turn is already open on this thread: its drop would close the outer
+    /// turn early and deliver the sends that turn still has to order.
     pub fn open() -> Self {
-        TURN_OPEN.set(true);
-        Self(())
+        assert!(
+            !TURN_OPEN.replace(true),
+            "a turn is already open on this thread"
+        );
+        Self(PhantomData)
     }
 }
 
@@ -108,5 +120,45 @@ mod tests {
         drop(turn);
         assert!(send_in_order(record(3)));
         assert_eq!(*log.lock().unwrap(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_scope_is_bound_to_its_thread() {
+        // A `Send` scope would make this ambiguous (two applicable impls) and fail to
+        // compile, so it compiles only while `TurnScope` is `!Send`.
+        trait AmbiguousIfSend<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        <TurnScope as AmbiguousIfSend<_>>::check();
+    }
+
+    #[test]
+    #[should_panic(expected = "a turn is already open on this thread")]
+    fn a_second_scope_on_one_thread_is_refused() {
+        let _outer = TurnScope::open();
+        let _inner = TurnScope::open();
+    }
+
+    #[test]
+    fn a_refused_scope_leaves_the_outer_turn_open() {
+        let outer = TurnScope::open();
+        let nested = std::panic::catch_unwind(TurnScope::open);
+        assert!(nested.is_err());
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&ran);
+        assert!(send_in_order(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }));
+        // Still queued: the outer turn did not close when the inner open failed.
+        assert!(has_pending());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        for signal in take() {
+            signal();
+        }
+        drop(outer);
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
