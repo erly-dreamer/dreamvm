@@ -15,16 +15,17 @@ use dreamvm_core_code::{
     Insn, NO_FAIL_PC, NUM_F_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms, dispatch_mfa_dynamic_with_kernel,
-    dispatch_mfa_with_ic_kernel, eq_arith, eq_exact, eval_bif_site_with_kernel, eval_body_binop,
-    eval_body_unop, eval_is_function2, eval_type_test, exec_beam_bs_create_bin,
-    exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
-    exec_beam_bs_init_writable, exec_beam_bs_set_pos, exec_beam_bs_start_match,
-    exec_beam_bs_test_tail, exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements,
-    exec_has_map_fields, exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker,
-    extract_trace_class, raise_arith_op_error, raise_beam_error, raise_bif_site_error,
-    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_local_ref_parts, read_num_as_f64,
-    read_op16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
+    CoreBifFailure, alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms,
+    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
+    eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
+    exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
+    exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
+    exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
+    exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
+    exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_trace_class,
+    raise_arith_op_error, raise_beam_error, raise_bif_site_error, raise_func_info_clause,
+    raise_or_unwind, read_exact_f64, read_local_ref_parts, read_num_as_f64, read_op16,
+    tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
 use dreamvm_core_exec::cluster::{
     ERR_PORT_BUSY_PARK, KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
@@ -1145,16 +1146,31 @@ pub extern "C" fn rt_call_ext(
                     && cs.is_mfa_surface_allowed(atoms, ext.mod_atom, ext.fun_atom, ext.arity)
             })
         {
-            ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
+            let heap_start = actor.young_top as usize;
+            ctx.rust_env.exec.heap.young_top = heap_start;
             let arity_u = ext.arity as usize;
+            let mut dirty_slot = ctx
+                .rust_env
+                .exec
+                .cold_suspended
+                .as_mut()
+                .and_then(|cold| cold.dirty_slot.take());
             let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_non_parking(
                 &mut ctx.rust_env.exec.heap,
                 actor.pid,
                 atoms,
                 ctx.rust_env.code_server,
                 raw_ic as usize,
+                &mut dirty_slot,
+                actor.reds,
                 &actor.x[..arity_u],
             );
+            if dirty_slot.is_some() {
+                dreamvm_core_exec::beam_ops::ensure_cold_state(
+                    &mut ctx.rust_env.exec.cold_suspended,
+                )
+                .dirty_slot = dirty_slot;
+            }
             dreamvm_core_exec::beam_ops::take_turn_signals(
                 ctx.rust_env
                     .kernel
@@ -1272,18 +1288,32 @@ pub extern "C" fn rt_call_ext(
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(fail, ov) => {
                     actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
-                    let unwind_res = with_synced_env(actor, ctx, |env, _| {
+                    let res = with_synced_env(actor, ctx, |env, kctx| {
                         dreamvm_core_exec::beam_ops::finish_jit_core_bif_failure(
                             env,
+                            kctx,
                             pc,
-                            ext.mod_atom,
-                            ext.fun_atom,
-                            ext.arity,
+                            (ext.mod_atom, ext.fun_atom, ext.arity),
+                            is_tail,
+                            heap_start,
                             fail,
                             ov,
                         )
                     });
-                    return finish_unwind_result(actor, ctx, entry_mod_id, unwind_res);
+                    return finish_ext_call(actor, ctx, entry_mod_id, pc, is_tail, res);
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Declined => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let res = with_synced_env(actor, ctx, |env, kctx| {
+                        dreamvm_core_exec::beam_ops::finish_jit_core_bif_declined(
+                            env,
+                            kctx,
+                            pc,
+                            (ext.mod_atom, ext.fun_atom, ext.arity),
+                            is_tail,
+                        )
+                    });
+                    return finish_ext_call(actor, ctx, entry_mod_id, pc, is_tail, res);
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
             }
@@ -1426,6 +1456,18 @@ pub extern "C" fn rt_call_ext(
         },
     );
 
+    finish_ext_call(actor, ctx, entry_mod_id, pc, is_tail, res)
+}
+
+/// Turns where a settled external call continues into what native code returns.
+fn finish_ext_call(
+    actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    entry_mod_id: u32,
+    pc: usize,
+    is_tail: bool,
+    res: Result<Option<usize>, TurnOutcome>,
+) -> u64 {
     match res {
         Ok(Some(next_pc)) => {
             if actor.reds == 0
@@ -1544,6 +1586,24 @@ fn read_op16_from_jit(
     }
 }
 
+/// Shows native code the nursery again after a guard BIF's allocations were rolled back.
+#[inline]
+fn refresh_after_guard_rollback(actor: &mut ActorHot, ctx: &mut JitTurnCtx<'_, '_>) {
+    let heap = &ctx.rust_env.exec.heap;
+    actor.young_top = heap.young_top as u32;
+    actor.young_limit = if heap.needs_gc {
+        0
+    } else {
+        heap.young_alloc_limit() as u32
+    };
+    ctx.refresh_space_ptrs();
+    ctx.cached_refc_bin_id = u64::MAX;
+    ctx.cached_refc_ptr = core::ptr::null();
+    ctx.cached_refc_len = 0;
+    ctx.cached_bin_word = u64::MAX;
+    ctx.cached_bin_ptr = core::ptr::null();
+}
+
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn rt_call_bif_site(
     actor: &mut ActorHot,
@@ -1587,14 +1647,16 @@ pub extern "C" fn rt_call_bif_site(
             for (i, slot) in args_buf.iter_mut().enumerate().take(arity_u) {
                 *slot = read_op16_from_jit(actor, ctx, site.args[i]);
             }
+            let is_guard = site.fail_pc != NO_FAIL_PC;
             let heap_start = actor.young_top as usize;
             ctx.rust_env.exec.heap.young_top = heap_start;
-            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_non_parking(
+            let outcome = dreamvm_core_exec::beam_ops::try_eval_jit_core_bif_site_fast(
                 &mut ctx.rust_env.exec.heap,
                 actor.pid,
                 atoms,
                 ctx.rust_env.code_server,
                 raw_ic as usize,
+                is_guard,
                 &args_buf[..arity_u],
             );
             dreamvm_core_exec::beam_ops::take_turn_signals(
@@ -1656,32 +1718,78 @@ pub extern "C" fn rt_call_bif_site(
                     });
                     return relocated.0;
                 }
-                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(_, ov) => {
-                    // A failed guard BIF bills nothing and leaves no error_info; the general path reruns it.
-                    dreamvm_core_exec::beam_ops::clear_failed_guard_bif_meta();
-                    if site.fail_pc != NO_FAIL_PC
-                        && ov.is_none()
-                        && !ctx.rust_env.exec.heap.needs_gc
-                    {
-                        ctx.rust_env.exec.heap.young_top = heap_start;
-                        actor.young_top = heap_start as u32;
-                        actor.young_limit = ctx.rust_env.exec.heap.young_alloc_limit() as u32;
-                        ctx.refresh_space_ptrs();
-                        ctx.cached_refc_bin_id = u64::MAX;
-                        ctx.cached_refc_ptr = core::ptr::null();
-                        ctx.cached_refc_len = 0;
-                        ctx.cached_bin_word = u64::MAX;
-                        ctx.cached_bin_ptr = core::ptr::null();
-                        return SENTINEL_GUARD_FAIL;
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(
+                    fail @ CoreBifFailure::Yield(_),
+                    ov,
+                ) if is_guard => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let settled = with_synced_env(actor, ctx, |env, _| {
+                        let done = dreamvm_core_exec::beam_ops::finish_jit_guard_yield_inline(
+                            env, heap_start, fail, ov,
+                        );
+                        if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return Err(TurnOutcome::YIELD);
+                        }
+                        Ok(done.ok())
+                    });
+                    return match settled {
+                        Ok(Some(val)) => val.0,
+                        Ok(None) => SENTINEL_GUARD_FAIL,
+                        Err(out) => ctx.set_exit_outcome(out),
+                    };
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(fail, _) if is_guard => {
+                    refresh_after_guard_rollback(actor, ctx);
+                    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+                        actor.pc = pc as u32;
+                        actor.reds = 0;
+                        return ctx.set_exit_outcome(TurnOutcome::YIELD);
                     }
-                    ctx.rust_env.exec.heap.young_top = heap_start;
-                    actor.young_top = heap_start as u32;
-                    ctx.refresh_space_ptrs();
-                    ctx.cached_refc_bin_id = u64::MAX;
-                    ctx.cached_refc_ptr = core::ptr::null();
-                    ctx.cached_refc_len = 0;
-                    ctx.cached_bin_word = u64::MAX;
-                    ctx.cached_bin_ptr = core::ptr::null();
+                    // A guard can neither call Erlang code nor wait; failing it would
+                    // silently pick another clause.
+                    return match fail {
+                        CoreBifFailure::Fast(..) | CoreBifFailure::Cold { .. } => {
+                            SENTINEL_GUARD_FAIL
+                        }
+                        _ => ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_INSN)),
+                    };
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Declined if is_guard => {
+                    refresh_after_guard_rollback(actor, ctx);
+                    return ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_INSN));
+                }
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Failed(fail, ov) => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let settled = with_synced_env(actor, ctx, |env, _| {
+                        dreamvm_core_exec::beam_ops::finish_jit_core_bif_site_failure(
+                            env,
+                            pc,
+                            &site,
+                            &mut args_buf[..arity_u],
+                            heap_start,
+                            fail,
+                            ov,
+                        )
+                    });
+                    return match settled {
+                        Ok(val) => val.0,
+                        Err(unwind_res) => {
+                            finish_unwind_result(actor, ctx, entry_mod_id, unwind_res)
+                        }
+                    };
+                }
+                // A `bif` instruction keeps the x registers, so the Erlang definition
+                // cannot run in its place. The interpreter raises `undef` here too.
+                dreamvm_core_exec::beam_ops::FastJitBifOutcome::Declined => {
+                    actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
+                    let unwind_res = with_synced_env(actor, ctx, |env, _| {
+                        let reds = *env.reductions_left;
+                        let undef = RawWord::atom(dreamvm_core_word::ATOM_UNDEF);
+                        raise_bif_site_error(env, pc, reds, &site, undef)
+                    });
+                    return finish_unwind_result(actor, ctx, entry_mod_id, unwind_res);
                 }
                 dreamvm_core_exec::beam_ops::FastJitBifOutcome::Skip => {}
             }
@@ -2093,7 +2201,7 @@ pub extern "C" fn rt_exec_complex(
             }
             x if x == Opcode::BGetMapElements as u8 => {
                 let Some(desc) = env.module.map_ops.get(insn.imm_u32() as usize) else {
-                    return Err(TurnOutcome::fault(FAULT_BAD_MAP_GET));
+                    return Err(TurnOutcome::fault(FAULT_BAD_INSN));
                 };
                 match exec_get_map_elements(env, insn.op_a16(), desc) {
                     Some(usize::MAX) => Ok(pc + 1),

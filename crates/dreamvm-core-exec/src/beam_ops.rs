@@ -1912,14 +1912,6 @@ pub fn take_bif_extra_reductions() -> u32 {
     })
 }
 
-/// Clears any pending extra reductions and `BIF_ERROR_CAUSE` recorded during a
-/// failed JIT guard BIF before returning `SENTINEL_GUARD_FAIL` or rerunning.
-#[inline]
-pub fn clear_failed_guard_bif_meta() {
-    let _ = take_bif_extra_reductions();
-    dreamvm_core_bif::registry::clear_bif_call_meta();
-}
-
 /// Charges only the reductions beyond the call's base one, for call sites whose base
 /// reduction is free (a guard BIF). Past the slice the rest is overdraft on `cold`.
 #[inline(always)]
@@ -1960,47 +1952,56 @@ pub fn charge_bif_call(
     }
 }
 
+/// How a core BIF called without the full interpreter frame ended.
+///
+/// Every outcome but [`Self::Skip`] means the BIF ran: the caller settles that
+/// outcome and never calls the BIF again, since its side effects already happened.
 pub enum FastJitBifOutcome {
     Ok(RawWord),
     /// The call spilled into `OverflowScratch` or set `needs_gc`, so the caller
     /// runs a collection (or absorbs when `gc_delayed`) with the result rooted.
     Collect(RawWord, usize, Option<dreamvm_core_heap::OverflowScratch>),
+    /// The call raised, yielded or trapped. A guard's failure arrives with its
+    /// allocations already rolled back.
     Failed(CoreBifFailure, Option<dreamvm_core_heap::OverflowScratch>),
+    /// The BIF declined its arguments to its module's Erlang definition. Its
+    /// allocations are rolled back.
+    Declined,
+    /// The BIF did not run; the general call path takes the call.
     Skip,
 }
 
-/// Runs a core BIF directly on `heap` without syncing the full interpreter frame.
-#[inline]
-pub fn try_eval_jit_core_bif_fast(
-    heap: &mut RegionOwner,
-    self_pid: RawWord,
-    atoms: &AtomTable,
-    code_server: Option<&CodeServer>,
-    slot: usize,
-    args_raw: &[RawWord],
-) -> FastJitBifOutcome {
-    try_eval_core_bif_fast_inner(
-        heap,
-        self_pid,
-        atoms,
-        code_server,
-        slot,
-        None,
-        false,
-        args_raw,
-    )
+/// What a fast call may do besides returning a value.
+enum FastBifSite<'a> {
+    /// An external call, which can park its caller: carries the caller's cached
+    /// dirty-job slot in and out, and its remaining reductions.
+    Call {
+        dirty_slot: &'a mut Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+        reductions_left: u32,
+    },
+    /// A `bif` instruction in a function body, or a tracer callback.
+    Inline,
+    /// A `bif` instruction in a guard.
+    Guard,
 }
 
-/// Variant of [`try_eval_jit_core_bif_fast`] for callers that have already verified
-/// `!bif_slot_parks_caller(slot)` (avoids repeating the atomic parking-bitset load
-/// on the hot JIT probe path).
+/// Runs the external call of a core BIF directly on `heap`. The caller has checked
+/// `!bif_slot_parks_caller(slot)`.
+///
+/// The BIF may start a dirty job and trap or park on it, as on the general call
+/// path; [`finish_jit_core_bif_failure`] then parks the caller. `dirty_slot` is the
+/// process's cached job slot (`ColdSuspendedState::dirty_slot`), which the caller
+/// takes out for the call and puts back.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn try_eval_jit_core_bif_non_parking(
     heap: &mut RegionOwner,
     self_pid: RawWord,
     atoms: &AtomTable,
     code_server: Option<&CodeServer>,
     slot: usize,
+    dirty_slot: &mut Option<std::sync::Arc<dyn core::any::Any + Send + Sync>>,
+    reductions_left: u32,
     args_raw: &[RawWord],
 ) -> FastJitBifOutcome {
     debug_assert!(!CoreBifRegistry::parks_caller(slot));
@@ -2012,6 +2013,58 @@ pub fn try_eval_jit_core_bif_non_parking(
         slot,
         None,
         true,
+        FastBifSite::Call {
+            dirty_slot,
+            reductions_left,
+        },
+        args_raw,
+    )
+}
+
+/// Runs the core BIF of a `bif` instruction directly on `heap`, whose `young_top` the
+/// caller has synchronized. The caller has checked `!bif_slot_parks_caller(slot)`.
+///
+/// In a guard the BIF runs outside the turn's BIF sampling, and a failure rolls back
+/// what it allocated. The BIF cannot park its caller from here.
+#[inline]
+pub fn try_eval_jit_core_bif_site_fast(
+    heap: &mut RegionOwner,
+    self_pid: RawWord,
+    atoms: &AtomTable,
+    code_server: Option<&CodeServer>,
+    slot: usize,
+    is_guard: bool,
+    args_raw: &[RawWord],
+) -> FastJitBifOutcome {
+    debug_assert!(!CoreBifRegistry::parks_caller(slot));
+    if !is_guard {
+        return try_eval_core_bif_fast_inner(
+            heap,
+            self_pid,
+            atoms,
+            code_server,
+            slot,
+            None,
+            true,
+            FastBifSite::Inline,
+            args_raw,
+        );
+    }
+    if CoreBifRegistry::slot_mfa(slot)
+        .is_some_and(|(m, f, a)| CoreBifRegistry::declines_to_erlang(m, f, a))
+    {
+        return FastJitBifOutcome::Skip;
+    }
+    let _guard_scope = GuardBifScope::enter();
+    try_eval_core_bif_fast_inner(
+        heap,
+        self_pid,
+        atoms,
+        code_server,
+        slot,
+        None,
+        true,
+        FastBifSite::Guard,
         args_raw,
     )
 }
@@ -2039,6 +2092,7 @@ pub(crate) fn try_eval_core_bif_snapshot_fast(
         slot,
         Some(snap),
         false,
+        FastBifSite::Inline,
         args_raw,
     )
 }
@@ -2053,6 +2107,7 @@ fn try_eval_core_bif_fast_inner(
     slot: usize,
     snap: Option<&CoreBifRowSnapshot>,
     known_non_parking: bool,
+    mut site: FastBifSite<'_>,
     args_raw: &[RawWord],
 ) -> FastJitBifOutcome {
     use dreamvm_core_bif::registry::{fallback_ets_registry, fallback_resource_table};
@@ -2061,9 +2116,9 @@ fn try_eval_core_bif_fast_inner(
     if dreamvm_core_heap::quota::has_active_isolate_quota() {
         return FastJitBifOutcome::Skip;
     }
-    // A function that parks its caller changes state before its trap, which
-    // a probe would discard and run again. Snapshot calls allow non-reentrant
-    // dynamic dev rows (already snapshotted) while still rejecting static parking slots.
+    // Parking, reentrant and dynamic dev slots need a row snapshot, which the general
+    // call path takes. Snapshot calls allow non-reentrant dynamic dev rows (already
+    // snapshotted) while still rejecting static parking slots.
     let skip_for_parking = if known_non_parking {
         false
     } else {
@@ -2089,6 +2144,7 @@ fn try_eval_core_bif_fast_inner(
     {
         return FastJitBifOutcome::Skip;
     }
+    let mark = heap.young_mark();
     let heap_start = heap.young_top;
     let non_trusted_mask;
     let (sandbox_surface, bif_visibility) = match code_server {
@@ -2108,7 +2164,16 @@ fn try_eval_core_bif_fast_inner(
             for i in 0..n {
                 small_args[i] = ctx.brand_raw(args_raw[i]);
             }
-            ctx.can_park = false;
+            match &mut site {
+                FastBifSite::Call {
+                    dirty_slot,
+                    reductions_left,
+                } => {
+                    ctx.reductions_remaining = *reductions_left;
+                    ctx.dirty_slot = dirty_slot.take();
+                }
+                FastBifSite::Inline | FastBifSite::Guard => ctx.can_park = false,
+            }
             let mut cenv = CoreBifEnv {
                 ctx,
                 self_pid,
@@ -2139,6 +2204,9 @@ fn try_eval_core_bif_fast_inner(
                     CoreBifRegistry::call_adaptive(slot, &mut cenv, &small_args[..n], sample_args)
                 }
             };
+            if let FastBifSite::Call { dirty_slot, .. } = &mut site {
+                **dirty_slot = cenv.ctx.dirty_slot.take();
+            }
             if counted_overrun {
                 note_real_turn_sampled_overrun();
             }
@@ -2152,31 +2220,35 @@ fn try_eval_core_bif_fast_inner(
                         total_reds,
                     );
                 };
-                match *cold {
+                let failure = match *cold {
                     BifColdOutcome::NotHandled => return (None, 1),
-                    BifColdOutcome::AwaitDirty => {
-                        if snap.is_some() {
-                            return (None, 1);
-                        }
-                        unreachable!("a dirty NIF is reached only through its NIF stub")
-                    }
+                    BifColdOutcome::AwaitDirty => CoreBifFailure::AwaitDirty,
                     BifColdOutcome::Exception {
                         class,
                         reason_raw,
                         is_nif_error,
-                    } => {
-                        return (
-                            Some(Err(cold_failure(class, reason_raw, is_nif_error))),
-                            total_reds,
+                    } => cold_failure(class, reason_raw, is_nif_error),
+                    BifColdOutcome::Yield { work, roots } => {
+                        let mut args = dreamvm_core_heap::ProcWordVec::with_capacity_in(
+                            args_raw.len(),
+                            dreamvm_core_heap::OriginAlloc::new(),
                         );
+                        args.extend_from_slice(args_raw);
+                        CoreBifFailure::Yield(Box::new(YieldingBif { work, args, roots }))
                     }
-                    // The general call path reruns it and can park or trap
-                    // it; such a BIF starts its work without side effects,
-                    // and one that parks its caller is never probed.
-                    BifColdOutcome::Yield { .. } | BifColdOutcome::Trap { .. } => {
-                        return (None, 1);
+                    BifColdOutcome::Trap {
+                        module,
+                        function,
+                        args,
+                    } => {
+                        let arity = u8::try_from(args.len()).unwrap_or(u8::MAX);
+                        CoreBifFailure::Trap(Box::new(BifTrap {
+                            mfa: (atoms.intern(module), atoms.intern(function), arity),
+                            args,
+                        }))
                     }
-                }
+                };
+                return (Some(Err(failure)), total_reds);
             }
             let mapped = match ret.into_result() {
                 Ok(v) => Some(Ok(v.raw())),
@@ -2189,7 +2261,21 @@ fn try_eval_core_bif_fast_inner(
     };
     let Some(outcome) = res else {
         clear_bif_call_meta();
-        return FastJitBifOutcome::Skip;
+        heap.rewind_young(mark);
+        return FastJitBifOutcome::Declined;
+    };
+    // A failed guard BIF bills nothing, leaves no `error_info` and keeps no allocation.
+    // Yielded work still runs, so it keeps its words.
+    let outcome = match outcome {
+        Err(failure)
+            if matches!(site, FastBifSite::Guard)
+                && !matches!(failure, CoreBifFailure::Yield(_)) =>
+        {
+            clear_bif_call_meta();
+            heap.rewind_young(mark);
+            return FastJitBifOutcome::Failed(failure, None);
+        }
+        other => other,
     };
     if total_reds > 1 {
         set_pending_bif_extra_reductions(total_reds - 1);
@@ -2202,59 +2288,239 @@ fn try_eval_core_bif_fast_inner(
     }
 }
 
-/// Raises a failure the fast evaluator returned. `env` must be synchronized with the
-/// calling actor (its argument registers hold the call's `arity <= 6` arguments).
-pub fn finish_jit_core_bif_failure(
+/// Moves the words a call that did not return left in overflow scratch into the heap,
+/// updating the call's arguments and the words `failure` holds. `heap_start` is
+/// `young_top` from before the call.
+fn settle_failed_bif_overflow(
     env: &mut InterpTurnEnv<'_, '_>,
-    pc: usize,
-    mod_atom: u32,
-    fun_atom: u32,
-    arity: u8,
-    mut failure: CoreBifFailure,
+    heap_start: usize,
     overflow: Option<dreamvm_core_heap::OverflowScratch>,
-) -> Result<usize, TurnOutcome> {
-    if let Some(ov) = overflow {
-        match &mut failure {
-            CoreBifFailure::Fast(_, culprit) => {
-                env.saved_words.push(*culprit);
-                gc_turn_roots(env, Some(&ov), 0);
-                *culprit = env.saved_words.pop().unwrap_or(*culprit);
+    args: &mut [RawWord],
+    failure: &mut CoreBifFailure,
+) {
+    fn visit_words(failure: &mut CoreBifFailure, visit: &mut dyn FnMut(&mut RawWord)) {
+        match failure {
+            CoreBifFailure::Fast(_, word) | CoreBifFailure::Cold { reason: word, .. } => {
+                visit(word);
             }
-            CoreBifFailure::Cold { reason, .. } => {
-                env.saved_words.push(*reason);
-                gc_turn_roots(env, Some(&ov), 0);
-                *reason = env.saved_words.pop().unwrap_or(*reason);
-            }
-            CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_) => {
-                unreachable!(
-                    "the fast path leaves a yielding or trapping BIF to the general call path"
-                )
-            }
+            CoreBifFailure::Yield(bif) => bif.visit_roots(visit),
+            CoreBifFailure::Trap(trap) => trap.args.iter_mut().for_each(visit),
             CoreBifFailure::AwaitDirty => {}
         }
     }
-    charge_bif_call(env.reductions_left, env.cold_suspended);
+    let Some(ov) = overflow else {
+        return;
+    };
+    let base = env.saved_words.len();
+    env.saved_words.extend_from_slice(args);
+    visit_words(failure, &mut |word| env.saved_words.push(*word));
+    if env
+        .cold_suspended
+        .as_ref()
+        .is_some_and(|cold| cold.gc_delayed)
+    {
+        env.heap
+            .absorb_overflow(ov, heap_start, &mut env.saved_words[base..]);
+    } else {
+        gc_turn_roots(env, Some(&ov), 0);
+    }
+    let words = base + args.len();
+    args.copy_from_slice(&env.saved_words[base..words]);
+    let mut moved = env.saved_words[words..].iter();
+    visit_words(failure, &mut |word| {
+        if let Some(&to) = moved.next() {
+            *word = to;
+        }
+    });
+    env.saved_words.truncate(base);
+    let _ = crate::interp::take_isolate_quota_refusal(env);
+}
+
+/// Settles an external call the fast evaluator ended without a value: raises its
+/// exception, or parks or continues a call that yielded, trapped or waits on a dirty
+/// job. `env` must be synchronized with the calling actor, whose argument registers
+/// still hold the call's `arity <= 6` arguments; `heap_start` is `young_top` from
+/// before the call.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_jit_core_bif_failure(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    heap_start: usize,
+    mut failure: CoreBifFailure,
+    overflow: Option<dreamvm_core_heap::OverflowScratch>,
+) -> Result<Option<usize>, TurnOutcome> {
+    let (module, function, arity) = mfa;
     debug_assert!(
         arity <= 6,
         "the fast JIT path declines calls wider than six"
     );
     let arity_u = usize::from(arity).min(6);
-    let mut args_copy = [RawWord::nil(); 6];
-    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
-    match raise_core_bif_failure(
+    let mut args = [RawWord::nil(); 6];
+    args[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+    let args = &mut args[..arity_u];
+    settle_failed_bif_overflow(env, heap_start, overflow, args, &mut failure);
+    save_call(
+        env,
+        dreamvm_core_actor::SavedCall::Export {
+            module,
+            function,
+            arity,
+        },
+    );
+    let mut reds = *env.reductions_left;
+    let res = finish_dispatched_core_bif_result(
         env,
         pc,
-        *env.reductions_left,
-        failure,
-        mod_atom,
-        fun_atom,
-        &mut args_copy[..arity_u],
+        &mut reds,
+        mfa,
+        is_tail,
+        args,
         arity_u,
-    ) {
-        Ok(Some(handler_pc)) => Ok(handler_pc),
-        Ok(None) => Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)),
-        Err(out) => Err(out),
+        Err(failure),
+        None,
+        kctx,
+    );
+    if res.is_ok() {
+        *env.reductions_left = reds;
     }
+    res
+}
+
+/// Continues an external call whose BIF declined it ([`FastJitBifOutcome::Declined`])
+/// in its module's Erlang definition. While that module is not loaded, the general
+/// call path loads it or raises `undef`.
+pub fn finish_jit_core_bif_declined(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+    pc: usize,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+) -> Result<Option<usize>, TurnOutcome> {
+    let (module, function, arity) = mfa;
+    let mut reds = *env.reductions_left;
+    let entered = enter_erlang_definition(env, pc, &mut reds, mfa, is_tail, kctx.as_deref_mut());
+    let res = if let Some(entered) = entered {
+        save_call(
+            env,
+            dreamvm_core_actor::SavedCall::Export {
+                module,
+                function,
+                arity,
+            },
+        );
+        entered
+    } else {
+        // A negative cache entry keeps the BIF that just declined from running again.
+        let declined = BifIC::new(0);
+        declined.populate_slot(None);
+        dispatch_mfa_with_ic_kernel(
+            env,
+            pc,
+            &mut reds,
+            module,
+            function,
+            arity,
+            is_tail,
+            Some(&declined),
+            kctx,
+        )
+    };
+    if res.is_ok() {
+        *env.reductions_left = reds;
+    }
+    res
+}
+
+/// Finishes the work of a guard BIF that yielded: a guard cannot give up the turn.
+/// `Err` is the guard's failure, which bills nothing and leaves no `error_info`.
+pub fn finish_jit_guard_yield_inline(
+    env: &mut InterpTurnEnv<'_, '_>,
+    heap_start: usize,
+    mut failure: CoreBifFailure,
+    overflow: Option<dreamvm_core_heap::OverflowScratch>,
+) -> Result<RawWord, CoreBifFailure> {
+    settle_failed_bif_overflow(env, heap_start, overflow, &mut [], &mut failure);
+    let done = {
+        let _guard_scope = GuardBifScope::enter();
+        finish_yielding_inline(env, Err(failure))
+    };
+    match done {
+        Ok(_) => charge_bif_extra_reductions(env.reductions_left, env.cold_suspended),
+        Err(_) => clear_bif_call_meta(),
+    }
+    done
+}
+
+/// Settles a `bif` instruction in a function body that the fast evaluator ended
+/// without a value. `Ok` is the result of a BIF that yielded and was finished here;
+/// `Err` is the handler's pc or the turn's outcome, as [`raise_bif_site_error`]
+/// returns it.
+///
+/// `args` are the call's arguments, read from `site` before the call; they may come
+/// from any register or literal, so the x registers are left alone. `heap_start` is
+/// `young_top` from before the call.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_jit_core_bif_site_failure(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    site: &BifSiteDesc,
+    args: &mut [RawWord],
+    heap_start: usize,
+    mut failure: CoreBifFailure,
+    overflow: Option<dreamvm_core_heap::OverflowScratch>,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    settle_failed_bif_overflow(env, heap_start, overflow, args, &mut failure);
+    if matches!(failure, CoreBifFailure::Yield(_)) {
+        // The slices can collect, so the arguments stay rooted below them.
+        let base = env.saved_words.len();
+        env.saved_words.extend_from_slice(args);
+        let done = finish_yielding_inline(env, Err(failure));
+        args.copy_from_slice(&env.saved_words[base..base + args.len()]);
+        env.saved_words.truncate(base);
+        failure = match done {
+            Ok(val) => {
+                charge_bif_extra_reductions(env.reductions_left, env.cold_suspended);
+                return Ok(val);
+            }
+            Err(failure) => failure,
+        };
+    }
+    let _ = take_bif_extra_reductions();
+    if dreamvm_core_heap::quota::is_current_isolate_terminated() {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(Err(TurnOutcome::YIELD));
+    }
+    // A `bif` instruction keeps the x registers and has no return address, so it
+    // cannot continue as a call.
+    if matches!(
+        failure,
+        CoreBifFailure::Trap(_) | CoreBifFailure::AwaitDirty | CoreBifFailure::Yield(_)
+    ) {
+        clear_bif_call_meta();
+        return Err(Err(TurnOutcome::fault(dreamvm_core_code::FAULT_BAD_INSN)));
+    }
+    let reds = *env.reductions_left;
+    let arity_u = args.len();
+    Err(
+        match raise_core_bif_failure(
+            env,
+            pc,
+            reds,
+            failure,
+            site.mod_atom,
+            site.fun_atom,
+            args,
+            arity_u,
+        ) {
+            Ok(Some(handler_pc)) => Ok(handler_pc),
+            Ok(None) => Err(TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)),
+            Err(out) => Err(out),
+        },
+    )
 }
 
 fn resolve_public_bif_slot_ic(
