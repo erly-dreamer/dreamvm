@@ -8,11 +8,13 @@
 //! taken for still owns the descriptor here.
 //!
 //! Lock order: a socket's `control` lock or an inet port's descriptor lock,
-//! then the table. Under the table's lock only a [`ReactorWaker`] is touched.
+//! then the table, which is a leaf: the reactors a change concerns are woken
+//! once its lock is released ([`CustodyGuard`]).
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dreamvm_core_heap::cold_resources::ColdHandleId;
@@ -91,6 +93,13 @@ struct FdLifetime {
     nif_watch: Option<WatchId>,
 }
 
+/// Whose selects a change of the table ended.
+#[derive(Clone, Copy, Debug, Default)]
+struct Evicted {
+    nif: bool,
+    classic: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct FdCustodyInner {
     lifetimes: HashMap<i32, FdLifetime>,
@@ -107,6 +116,8 @@ pub(crate) struct FdCustodyInner {
     nif_waker: std::sync::Weak<ReactorWaker>,
     #[cfg(all(unix, feature = "ports"))]
     classic_waker: std::sync::Weak<ReactorWaker>,
+    /// The reactors that lost a descriptor under the current lock.
+    evicted: Evicted,
     /// Reports every identity as `(0, 0)`, as FreeBSD does for some sockets.
     #[cfg(test)]
     pub(crate) ambiguous_identity: bool,
@@ -215,13 +226,25 @@ impl FdCustodyInner {
             .collect()
     }
 
-    /// The handle a sample taken for `sampled` goes to. OTP resolves a polled
-    /// event against the descriptor's current select, so another handle that
-    /// has the descriptor by then receives it. A sample from before a classic
-    /// port selected the descriptor reaches nobody.
-    pub(crate) fn delivery_owner(&self, key: FdKey, sampled: WatchId) -> Option<ColdHandleId> {
+    /// Whether `key` is what its descriptor number refers to now.
+    pub(crate) fn is_current(&self, key: FdKey) -> bool {
+        self.lifetime_generation(key.fd) == Some(key.generation)
+    }
+
+    /// The handle that selects `key` under `watch`.
+    pub(crate) fn watch_owner(&self, key: FdKey, watch: WatchId) -> Option<ColdHandleId> {
         self.nif_owner(key)
-            .and_then(|(sock, watch)| (watch == sampled).then_some(sock))
+            .and_then(|(sock, current)| (current == watch).then_some(sock))
+    }
+
+    /// The handle readiness sampled for `sampled` goes to. OTP resolves a
+    /// polled event against the descriptor's current select, so another handle
+    /// that has the descriptor by then receives it. A sample from before a
+    /// classic port selected the descriptor, or from before its number came to
+    /// refer to another socket, reaches nobody.
+    pub(crate) fn delivery_owner(&self, key: FdKey, sampled: WatchId) -> Option<ColdHandleId> {
+        self.watch_owner(key, sampled)
+            .filter(|_| self.is_current(key))
     }
 
     /// Makes NIF handle `sock` the owner of `key` when it selects, evicting any
@@ -237,15 +260,11 @@ impl FdCustodyInner {
         if let Some(life) = self.current_life(key) {
             life.nif_watch = Some(watch);
         }
-        let _evicted = self
+        let previous = self
             .owners
             .insert(key, FdSelectionOwner::Nif { sock, watch });
-        #[cfg(all(unix, feature = "ports"))]
-        if matches!(_evicted, Some(FdSelectionOwner::Classic { .. }))
-            && let Some(waker) = self.classic_waker.upgrade()
-        {
-            waker.wake();
-        }
+        self.evicted.classic |=
+            previous.is_some_and(|owner| !matches!(owner, FdSelectionOwner::Nif { .. }));
         before.is_none_or(|(owner, _)| owner != sock)
     }
 
@@ -286,11 +305,6 @@ impl FdCustodyInner {
     #[cfg(unix)]
     pub(crate) fn set_classic_waker(&mut self, waker: &std::sync::Arc<ReactorWaker>) {
         self.classic_waker = std::sync::Arc::downgrade(waker);
-    }
-
-    /// Whether `key` is what its descriptor number refers to now.
-    pub(crate) fn is_current(&self, key: FdKey) -> bool {
-        self.lifetime_generation(key.fd) == Some(key.generation)
     }
 
     fn classic(&self, key: FdKey) -> (Option<ClassicWatchOwner>, Option<ClassicWatchOwner>) {
@@ -335,10 +349,7 @@ impl FdCustodyInner {
         if self.nif_owner(key).is_some() {
             self.owners.remove(&key);
             self.nif_dirty.insert(key);
-            #[cfg(unix)]
-            if let Some(waker) = self.nif_waker.upgrade() {
-                waker.wake();
-            }
+            self.evicted.nif = true;
         }
         let (mut reader, mut writer) = self.classic(key);
         for (wanted, slot) in [(read, &mut reader), (write, &mut writer)] {
@@ -417,6 +428,9 @@ impl FdCustodyInner {
 #[derive(Default)]
 pub struct FdCustodyTable {
     inner: Mutex<FdCustodyInner>,
+    /// Runs once in the next `FDOPEN`, right after it duplicated the donor.
+    #[cfg(all(test, feature = "ports"))]
+    pub(crate) after_donor_dup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FdCustodyTable {
@@ -426,8 +440,63 @@ impl FdCustodyTable {
         Self::default()
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, FdCustodyInner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn lock(&self) -> CustodyGuard<'_> {
+        CustodyGuard {
+            inner: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            #[cfg(unix)]
+            wakes: Wakes::default(),
+        }
+    }
+}
+
+/// The locked table. Dropping it releases the lock and then wakes the reactors
+/// whose descriptors were taken meanwhile, so no wake byte is written under it.
+pub(crate) struct CustodyGuard<'a> {
+    // Fields drop in this order.
+    inner: MutexGuard<'a, FdCustodyInner>,
+    #[cfg(unix)]
+    wakes: Wakes,
+}
+
+impl Deref for CustodyGuard<'_> {
+    type Target = FdCustodyInner;
+
+    fn deref(&self) -> &FdCustodyInner {
+        &self.inner
+    }
+}
+
+impl DerefMut for CustodyGuard<'_> {
+    fn deref_mut(&mut self) -> &mut FdCustodyInner {
+        &mut self.inner
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CustodyGuard<'_> {
+    fn drop(&mut self) {
+        let evicted = std::mem::take(&mut self.inner.evicted);
+        if evicted.nif {
+            self.wakes.0[0] = self.inner.nif_waker.upgrade();
+        }
+        #[cfg(feature = "ports")]
+        if evicted.classic {
+            self.wakes.0[1] = self.inner.classic_waker.upgrade();
+        }
+    }
+}
+
+/// Wakes its reactors when dropped.
+#[cfg(unix)]
+#[derive(Default)]
+struct Wakes([Option<std::sync::Arc<ReactorWaker>>; 2]);
+
+#[cfg(unix)]
+impl Drop for Wakes {
+    fn drop(&mut self) {
+        for waker in self.0.iter().flatten() {
+            waker.wake();
+        }
     }
 }
 
@@ -438,17 +507,48 @@ pub(crate) struct FdHandle {
     key: FdKey,
 }
 
+/// Why a donor was not registered.
+#[cfg(feature = "ports")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DonorRefused {
+    /// Its number changed lifetimes since it was examined.
+    Changed,
+    /// It cannot be told from another holder of the number.
+    Ambiguous,
+}
+
 #[cfg(feature = "ports")]
 impl FdHandle {
-    /// [`FdCustodyInner::open_fd`].
-    pub(crate) fn open(
+    /// Registers `fd`, a descriptor the port just created.
+    pub(crate) fn open_fresh(
         custody: &std::sync::Arc<FdCustodyTable>,
         fd: i32,
-        fresh: bool,
         identity: Option<FdIdentity>,
     ) -> Option<Self> {
-        let key = custody.lock().open_fd(fd, fresh, identity)?;
+        let key = custody.lock().open_fd(fd, true, identity)?;
         Some(Self {
+            custody: std::sync::Arc::clone(custody),
+            key,
+        })
+    }
+
+    /// Registers the donor number `fd`, whose socket was identified after its
+    /// lifetime was seen to be `seen`. If the number changed lifetimes since,
+    /// it may name another socket, whose registration must stay.
+    pub(crate) fn open_donor(
+        custody: &std::sync::Arc<FdCustodyTable>,
+        fd: i32,
+        seen: Option<u64>,
+        identity: Option<FdIdentity>,
+    ) -> Result<Self, DonorRefused> {
+        let mut table = custody.lock();
+        if table.lifetime_generation(fd) != seen {
+            return Err(DonorRefused::Changed);
+        }
+        let key = table
+            .open_fd(fd, false, identity)
+            .ok_or(DonorRefused::Ambiguous)?;
+        Ok(Self {
             custody: std::sync::Arc::clone(custody),
             key,
         })
@@ -458,7 +558,7 @@ impl FdHandle {
         self.key
     }
 
-    pub(crate) fn custody(&self) -> MutexGuard<'_, FdCustodyInner> {
+    pub(crate) fn custody(&self) -> CustodyGuard<'_> {
         self.custody.lock()
     }
 }
@@ -477,6 +577,7 @@ pub(crate) use unix::*;
 mod unix {
     use std::io;
     use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -522,6 +623,31 @@ mod unix {
         }
     }
 
+    /// Why `epoll` does not watch a target.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum WatchRefused {
+        /// The donor is closed or names another socket, or the descriptor
+        /// cannot be polled.
+        Invalid,
+        /// The host had no memory or watch left, or an earlier registration is
+        /// still in the way. The target is good, so the watch is tried again.
+        Retry,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl WatchRefused {
+        /// Why `epoll_ctl` refused `target` with `err`.
+        pub(crate) fn of(target: &PollTargetFd, err: &io::Error) -> Self {
+            let passing = [libc::ENOMEM, libc::ENOSPC, libc::EEXIST];
+            if err.raw_os_error().is_some_and(|e| passing.contains(&e)) && target.is_valid() {
+                Self::Retry
+            } else {
+                Self::Invalid
+            }
+        }
+    }
+
     /// Adds `target` to `poller`, unless it is a donor that no longer refers to
     /// its socket. Sets `need_rebuild` when a wrong registration may remain.
     #[cfg(target_os = "linux")]
@@ -531,16 +657,20 @@ mod unix {
         events: u32,
         token: u64,
         need_rebuild: &mut bool,
-    ) -> bool {
-        if !target.is_valid() || poller.add(target.raw_fd(), events, token).is_err() {
-            return false;
+    ) -> Result<(), WatchRefused> {
+        if !target.is_valid() {
+            return Err(WatchRefused::Invalid);
+        }
+        if let Err(err) = poller.add(target.raw_fd(), events, token) {
+            *need_rebuild |= err.raw_os_error() == Some(libc::EEXIST);
+            return Err(WatchRefused::of(target, &err));
         }
         // A donor closed and reused during the add is evicted at once.
         if !target.is_valid() {
             delete_epoll_watch(poller, target, need_rebuild);
-            return false;
+            return Err(WatchRefused::Invalid);
         }
-        true
+        Ok(())
     }
 
     /// Removes `target` from `poller`. Sets `need_rebuild` when the kernel
@@ -565,18 +695,18 @@ mod unix {
         }
     }
 
-    /// The wake pipe of a reactor thread, and the flag that ends the thread.
+    /// The wake channel of a reactor thread, and the flag that ends the thread.
     #[derive(Debug, Default)]
     pub(crate) struct ReactorWaker {
         started: AtomicBool,
         stopped: AtomicBool,
-        /// A wake byte is in the pipe, so further wakes need not write one.
+        /// A wake byte is in the channel, so further wakes need not write one.
         pending: AtomicBool,
-        tx: Mutex<Option<OwnedFd>>,
+        tx: Mutex<Option<UnixStream>>,
     }
 
     impl ReactorWaker {
-        fn tx(&self) -> MutexGuard<'_, Option<OwnedFd>> {
+        fn tx(&self) -> MutexGuard<'_, Option<UnixStream>> {
             self.tx.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
@@ -589,7 +719,7 @@ mod unix {
             self.stopped.load(Ordering::SeqCst)
         }
 
-        /// Creates the pipe and has `spawn` start the thread on its read end,
+        /// Creates the channel and has `spawn` start the thread on its read end,
         /// unless it runs already. A failure leaves the reactor unstarted and
         /// the next call tries again; a stopped reactor never restarts.
         pub(crate) fn start(
@@ -609,10 +739,11 @@ mod unix {
             if self.started.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let (read, write) = rustix::pipe::pipe_with(
-                rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-            )?;
-            spawn(read)?;
+            // A close-on-exec pair on every Unix host; `pipe2` is not.
+            let (read, write) = UnixStream::pair()?;
+            read.set_nonblocking(true)?;
+            write.set_nonblocking(true)?;
+            spawn(read.into())?;
             *tx = Some(write);
             self.started.store(true, Ordering::Release);
             Ok(())
@@ -627,8 +758,8 @@ mod unix {
             let Some(tx) = guard.as_ref() else {
                 return;
             };
-            // A wake stays pending only once a byte is in the pipe: written
-            // now, or already there when the nonblocking pipe is full.
+            // A wake stays pending only once a byte is in the channel: written
+            // now, or already there when the nonblocking channel is full.
             loop {
                 match rustix::io::write(tx, &[1]) {
                     Ok(_) | Err(rustix::io::Errno::AGAIN) => return,
@@ -650,7 +781,7 @@ mod unix {
             self.pending.store(false, Ordering::SeqCst);
         }
 
-        /// Tells the thread to end. Closing the pipe wakes it.
+        /// Tells the thread to end. Closing the channel wakes it.
         pub(crate) fn stop(&self) {
             self.stopped.store(true, Ordering::SeqCst);
             *self.tx() = None;

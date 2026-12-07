@@ -1168,6 +1168,9 @@ pub(crate) struct EpollReadyEvent {
 pub(crate) struct EpollPoller {
     epfd: std::os::fd::OwnedFd,
     buf: Vec<libc::epoll_event>,
+    /// The errno the next `add` or `modify` fails with, if not 0.
+    #[cfg(test)]
+    pub(crate) fail_next_ctl: std::cell::Cell<i32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1184,10 +1187,22 @@ impl EpollPoller {
             // SAFETY: `fd >= 0` was just created exclusively for this caller.
             epfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             buf: vec![libc::epoll_event { events: 0, u64: 0 }; 64],
+            #[cfg(test)]
+            fail_next_ctl: std::cell::Cell::new(0),
         })
     }
 
+    #[cfg(test)]
+    fn injected_failure(&self) -> io::Result<()> {
+        match self.fail_next_ctl.take() {
+            0 => Ok(()),
+            errno => Err(io::Error::from_raw_os_error(errno)),
+        }
+    }
+
     pub(crate) fn add(&self, fd: i32, events: u32, token: u64) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
         if fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
@@ -1204,6 +1219,8 @@ impl EpollPoller {
     }
 
     pub(crate) fn modify(&self, fd: i32, events: u32, token: u64) -> io::Result<()> {
+        #[cfg(test)]
+        self.injected_failure()?;
         if fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }

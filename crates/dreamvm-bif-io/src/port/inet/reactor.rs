@@ -24,7 +24,7 @@ use crate::net::fd_custody::{
     ClassicWatches, FdCustodyTable, FdKey, PollTargetFd, ReactorWaker, WatchId,
 };
 #[cfg(target_os = "linux")]
-use crate::net::fd_custody::{add_epoll_watch_checked, delete_epoll_watch};
+use crate::net::fd_custody::{WatchRefused, add_epoll_watch_checked, delete_epoll_watch};
 #[cfg(target_os = "linux")]
 use crate::net::raw_sockopt::{EpollPoller, EpollReadyEvent};
 
@@ -176,6 +176,46 @@ fn retain_owned(custody: &FdCustodyTable, fired: &mut Vec<(usize, Fired)>) -> bo
     fired.len() < before
 }
 
+/// The pause before polling again after the poll call failed.
+const WAIT_FAILURE_BACKOFF: Duration = Duration::from_millis(1);
+
+/// How many waits in a row may fail before the ports' waiting operations fail
+/// with them.
+const MAX_WAIT_FAILURES: u32 = 100;
+
+/// Faults a test injects into the reactor.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReactorFaults {
+    /// How many of the next waits fail with `EINVAL`.
+    pub(crate) waits: std::sync::atomic::AtomicU32,
+    /// The next start of the thread fails with `EAGAIN`.
+    pub(crate) spawn: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl ReactorFaults {
+    /// A wait that is to fail does not block.
+    fn before_wait(&self, timeout_ms: libc::c_int) -> libc::c_int {
+        match self.waits.load(Ordering::SeqCst) {
+            0 => timeout_ms,
+            _ => 0,
+        }
+    }
+
+    /// What a wait that returned `waited` reports.
+    fn after_wait(&self, waited: std::io::Result<usize>) -> std::io::Result<usize> {
+        let take = |left: u32| left.checked_sub(1);
+        match self
+            .waits
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, take)
+        {
+            Ok(_) => Err(std::io::Error::from_raw_os_error(libc::EINVAL)),
+            Err(_) => waited,
+        }
+    }
+}
+
 pub(crate) struct Reactor {
     custody: Arc<FdCustodyTable>,
     ports: Mutex<HashMap<u64, Weak<InetPort>>>,
@@ -184,6 +224,8 @@ pub(crate) struct Reactor {
     /// Counts non-timeout `epoll_wait` / `poll` returns for idle-spin assertions in tests.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) poll_wakeups: AtomicU64,
+    #[cfg(test)]
+    pub(crate) faults: Arc<ReactorFaults>,
     waker: Arc<ReactorWaker>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -198,6 +240,8 @@ impl Reactor {
             reg_gen: AtomicU64::new(0),
             #[cfg(all(test, target_os = "linux"))]
             poll_wakeups: AtomicU64::new(0),
+            #[cfg(test)]
+            faults: Arc::default(),
             waker,
             thread: Mutex::default(),
         }
@@ -210,6 +254,10 @@ impl Reactor {
             .start(|rx| {
                 #[cfg(target_os = "linux")]
                 let watches = EpollWatches::new(&rx)?;
+                #[cfg(test)]
+                if self.faults.spawn.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+                }
                 let reactor = Arc::downgrade(self);
                 let waker = Arc::clone(&self.waker);
                 let handle = std::thread::Builder::new()
@@ -315,6 +363,8 @@ struct Ports {
     selected: Vec<WatchSlot>,
     min_deadline: Option<Instant>,
     scratch: Vec<Fired>,
+    /// How many waits in a row failed.
+    wait_failures: u32,
 }
 
 impl Ports {
@@ -385,6 +435,25 @@ impl Ports {
         }
         changed
     }
+
+    /// The poll call failed with `err`. Deadlines still run, and once polling
+    /// has kept failing, what waits for readiness fails with `err` instead of
+    /// waiting on. Pauses before the next try.
+    fn wait_failed(&mut self, err: &std::io::Error) {
+        let now = Instant::now();
+        self.dispatch(&mut [], now);
+        self.wait_failures = self.wait_failures.saturating_add(1);
+        if self.wait_failures >= MAX_WAIT_FAILURES {
+            if self.wait_failures == MAX_WAIT_FAILURES {
+                tracing::warn!(%err, "inet polling keeps failing; failing the waiting operations");
+            }
+            let errno = rustix::io::Errno::from_io_error(err).unwrap_or(rustix::io::Errno::IO);
+            for port in self.ports.iter().filter_map(Weak::upgrade) {
+                port.poll_failed(errno);
+            }
+        }
+        std::thread::sleep(WAIT_FAILURE_BACKOFF);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -410,7 +479,7 @@ struct EpollWatches {
     stale: Vec<i32>,
     /// A registration may be wrong: rebuild the instance.
     need_rebuild: bool,
-    /// A socket could not be registered: apply again soon.
+    /// The host had no room for a registration: apply again soon.
     retry: bool,
 }
 
@@ -496,8 +565,14 @@ impl EpollWatches {
             let watched = if old.is_some() {
                 // A donor closed or recycled meanwhile fails here; it is not
                 // added again.
-                let modified = target.is_valid() && self.poller.modify(fd, events, token).is_ok();
-                self.need_rebuild |= !modified;
+                let modified = if target.is_valid() {
+                    self.poller
+                        .modify(fd, events, token)
+                        .map_err(|err| WatchRefused::of(&target, &err))
+                } else {
+                    Err(WatchRefused::Invalid)
+                };
+                self.need_rebuild |= modified.is_err();
                 modified
             } else {
                 add_epoll_watch_checked(
@@ -508,26 +583,28 @@ impl EpollWatches {
                     &mut self.need_rebuild,
                 )
             };
-            if watched {
-                self.token_to_fd.insert(token, fd);
-                self.registered.insert(
-                    fd,
-                    EpollSlot {
-                        slot,
-                        events,
-                        token,
-                    },
-                );
-            } else {
-                self.refused(&slot, fired);
+            match watched {
+                Ok(()) => {
+                    self.token_to_fd.insert(token, fd);
+                    self.registered.insert(
+                        fd,
+                        EpollSlot {
+                            slot,
+                            events,
+                            token,
+                        },
+                    );
+                }
+                Err(refused) => self.refused(&slot, refused, fired),
             }
         }
     }
 
-    /// `epoll` did not take `slot`: a donor is gone, while a socket the port
-    /// holds open can only have met a host limit and is tried again.
-    fn refused(&mut self, slot: &FdSlot, fired: &mut Vec<(usize, Fired)>) {
-        if slot.target().is_some_and(PollTargetFd::is_owned) {
+    /// `epoll` did not take `slot`. An invalid donor is reported to its ports;
+    /// what the host only had no room for, and any socket the port holds open,
+    /// is tried again.
+    fn refused(&mut self, slot: &FdSlot, why: WatchRefused, fired: &mut Vec<(usize, Fired)>) {
+        if why == WatchRefused::Retry || slot.target().is_some_and(PollTargetFd::is_owned) {
             self.retry = true;
         } else {
             slot.fire(true, true, true, fired);
@@ -547,25 +624,30 @@ impl EpollWatches {
                 return;
             };
             self.need_rebuild = false;
+            let mut lost = Vec::new();
             for (&fd, old) in &self.registered {
-                let added = old.slot.target().is_some_and(|target| {
-                    add_epoll_watch_checked(
-                        &poller,
-                        target,
-                        old.events,
-                        old.token,
-                        &mut self.need_rebuild,
-                    )
-                });
-                if !added {
-                    self.stale.push(fd);
+                let added = old
+                    .slot
+                    .target()
+                    .ok_or(WatchRefused::Invalid)
+                    .and_then(|target| {
+                        add_epoll_watch_checked(
+                            &poller,
+                            target,
+                            old.events,
+                            old.token,
+                            &mut self.need_rebuild,
+                        )
+                    });
+                if let Err(refused) = added {
+                    lost.push((fd, refused));
                 }
             }
             self.poller = poller;
-            for fd in std::mem::take(&mut self.stale) {
+            for (fd, refused) in lost {
                 if let Some(old) = self.registered.remove(&fd) {
                     self.token_to_fd.remove(&old.token);
-                    self.refused(&old.slot, fired);
+                    self.refused(&old.slot, refused, fired);
                 }
             }
         }
@@ -601,6 +683,10 @@ fn run(
     let Some(custody) = reactor.upgrade().map(|this| Arc::clone(&this.custody)) else {
         return;
     };
+    #[cfg(test)]
+    let Some(faults) = reactor.upgrade().map(|this| Arc::clone(&this.faults)) else {
+        return;
+    };
     let mut ports = Ports::default();
     let mut desired: HashMap<i32, FdSlot> = HashMap::new();
     let mut ready_events: Vec<EpollReadyEvent> = Vec::new();
@@ -634,13 +720,18 @@ fn run(
             if (watches.need_rebuild || watches.retry) && !(0..=10).contains(&timeout_ms) {
                 timeout_ms = 10;
             }
-            match watches.poller.wait(&mut ready_events, timeout_ms) {
-                Ok(_) => {}
+            #[cfg(test)]
+            let timeout_ms = faults.before_wait(timeout_ms);
+            let waited = watches.poller.wait(&mut ready_events, timeout_ms);
+            #[cfg(test)]
+            let waited = faults.after_wait(waited);
+            match waited {
+                Ok(_) => ports.wait_failures = 0,
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(_) => {
-                    // Never exit the thread on a poll error: back off and rebuild.
+                Err(e) => {
+                    // Never exit the thread on a poll error: rebuild.
                     watches.need_rebuild = true;
-                    std::thread::sleep(Duration::from_millis(1));
+                    ports.wait_failed(&e);
                     break;
                 }
             }
@@ -677,6 +768,10 @@ fn run(
 #[cfg(not(target_os = "linux"))]
 fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd, waker: &ReactorWaker) {
     let Some(custody) = reactor.upgrade().map(|this| Arc::clone(&this.custody)) else {
+        return;
+    };
+    #[cfg(test)]
+    let Some(faults) = reactor.upgrade().map(|this| Arc::clone(&this.faults)) else {
         return;
     };
     let mut ports = Ports::default();
@@ -729,11 +824,16 @@ fn run(reactor: &Weak<Reactor>, wake_rx: &OwnedFd, waker: &ReactorWaker) {
                 pfd.revents = 0;
             }
             let timeout_ms = deadline_timeout_ms(ports.min_deadline);
-            match crate::net::raw_sockopt::poll_ordinals(&mut fds, timeout_ms) {
-                Ok(_) => {}
+            #[cfg(test)]
+            let timeout_ms = faults.before_wait(timeout_ms);
+            let waited = crate::net::raw_sockopt::poll_ordinals(&mut fds, timeout_ms);
+            #[cfg(test)]
+            let waited = faults.after_wait(waited);
+            match waited {
+                Ok(_) => ports.wait_failures = 0,
                 Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(1));
+                Err(e) => {
+                    ports.wait_failed(&e);
                     break;
                 }
             }
@@ -793,7 +893,8 @@ mod tests {
         fn donor(fd: i32) -> Self {
             let custody = Arc::new(FdCustodyTable::new());
             let identity = fd_inode_identity(fd).ok();
-            let handle = FdHandle::open(&custody, fd, false, identity).expect("a free number");
+            let handle = FdHandle::open_donor(&custody, fd, None, identity)
+                .unwrap_or_else(|_| panic!("a free number"));
             let (wake_rx, wake_tx) = rustix::pipe::pipe().expect("pipe");
             Self {
                 custody,
@@ -953,6 +1054,28 @@ mod tests {
             rig.selects[0] = ClassicWatches::default();
             assert!(rig.pass().is_empty());
             assert!(!rig.epoll.need_rebuild && rig.poll().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_watch_the_kernel_has_no_room_for_is_tried_again() {
+        for errno in [libc::ENOSPC, libc::ENOMEM] {
+            let (sock, mut peer) = UnixStream::pair().expect("pair");
+            let mut rig = Rig::donor(sock.as_raw_fd());
+            peer.write_all(b"x").expect("write");
+            rig.select(0, true, false);
+            rig.epoll.poller.fail_next_ctl.set(errno);
+            assert!(rig.pass().is_empty() && rig.epoll.retry);
+            assert_eq!(rig.poll_and_fire(), []);
+            assert!(rig.pass().is_empty());
+            assert_eq!(rig.poll_and_fire(), [A_READS]);
+
+            // So is a changed interest.
+            rig.select(1, false, true);
+            rig.epoll.poller.fail_next_ctl.set(errno);
+            assert!(rig.pass().is_empty() && rig.epoll.retry);
+            assert!(rig.pass().is_empty());
+            assert_eq!(rig.poll_and_fire(), [A_READS, B_WRITES]);
         }
     }
 }

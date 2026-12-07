@@ -3,9 +3,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-#[cfg(unix)]
-use rustix::net::SocketAddrUnix;
-use rustix::net::{AddressFamily, SocketAddrAny};
+use rustix::net::{AddressFamily, SocketAddrAny, SocketAddrUnix};
 
 use super::term::Term;
 
@@ -63,29 +61,21 @@ pub(crate) enum Addr {
 impl Addr {
     /// The address for `bind`, `connect` or `sendto`; `None` for a local path
     /// that the current target cannot represent (for example an embedded NUL,
-    /// an abstract name outside Linux/Android, or any local address on
-    /// non-Unix targets).
+    /// or an abstract name outside Linux/Android).
     pub(crate) fn os(&self) -> Option<SocketAddrAny> {
         match self {
             Self::Ip(addr) => Some((*addr).into()),
             Self::Local(path) => {
-                #[cfg(unix)]
-                {
-                    let unix = match path.split_first() {
-                        None => SocketAddrUnix::new_unnamed(),
-                        #[cfg(any(target_os = "linux", target_os = "android"))]
-                        Some((0, name)) => SocketAddrUnix::new_abstract_name(name).ok()?,
-                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                        Some((0, _)) => return None,
-                        Some(_) => SocketAddrUnix::new(path.as_slice()).ok()?,
-                    };
-                    Some(unix.into())
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = path;
-                    None
-                }
+                let unix = match path.split_first() {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    None => SocketAddrUnix::new_unnamed(),
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    Some((0, name)) => SocketAddrUnix::new_abstract_name(name).ok()?,
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    Some((0, _)) => return None,
+                    _ => SocketAddrUnix::new(path.as_slice()).ok()?,
+                };
+                Some(unix.into())
             }
         }
     }
@@ -220,7 +210,6 @@ pub(crate) fn from_sockaddr(bytes: &[u8]) -> Option<Addr> {
             let addr = SocketAddrV6::new(Ipv6Addr::from(ip), port()?, flow, scope);
             Some(Addr::Ip(addr.into()))
         }
-        #[cfg(unix)]
         libc::AF_UNIX => {
             // `inet_get_address`: the path runs to its first NUL within the
             // reported length, so a path that fills `sun_path` keeps all of
@@ -289,7 +278,6 @@ mod tests {
         out
     }
 
-    #[cfg(unix)]
     #[test]
     fn local_paths_abstract_names_and_the_unnamed_address_round_trip() {
         for request in [&b"\x05\x04/tmp"[..], b"\x05\x00"] {
@@ -315,7 +303,6 @@ mod tests {
         assert_eq!(decode(None, b"\x05\x03a\x00b").unwrap_err(), "einval");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_local_path_must_leave_room_for_its_nul() {
         let request = |path: &[u8]| [&[5, path.len() as u8][..], path].concat();
@@ -401,7 +388,6 @@ mod tests {
         assert_eq!((v6.port(), v6.flowinfo(), v6.scope_id()), (8080, 5, 3));
 
         // A path ends at its first NUL; an abstract name keeps every byte.
-        #[cfg(unix)]
         {
             let path = from_sockaddr(&sockaddr(libc::AF_UNIX, b"/s\0\0")).unwrap();
             assert_eq!(encoded(&path), b"\x05\x02/s");

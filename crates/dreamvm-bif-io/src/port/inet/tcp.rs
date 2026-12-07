@@ -10,16 +10,27 @@ use std::time::Instant;
 use dreamvm_core_word::RawWord;
 use erly_etf::packet::{Options, PacketType, PacketValue, parse_packet};
 use rustix::io::Errno;
-use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, Shutdown, SocketFlags};
+use rustix::net::{RecvFlags, SendAncillaryBuffer, Shutdown};
 
 use super::opts::{Opts, SetTail, pb};
 use super::{
     AsyncOp, Caller, Ctx, Desc, F_ACC, F_BUSY, F_CON, F_MULTI_CLIENT, PendingAccepted, SEL_READ,
     SEL_WRITE, STATE_ACCEPTING, STATE_CLOSED, STATE_CONNECTED, STATE_CONNECTING, STATE_LISTENING,
     STATE_MULTI_ACCEPTING, STATE_OPEN, Term, addr, be32, deadline_after, errno_reply, error, ok,
-    req,
+    req, sys,
 };
+use crate::net::current_core_socket_registry;
 use crate::port::inet::reactor::Ready;
+
+/// How many waiting connections one readiness event takes off a listener. Each
+/// is an open descriptor without a port until the listener is unlocked; the
+/// rest are reported again.
+const ACCEPTS_PER_EVENT: usize = 16;
+
+/// How long a packet header of unknown length may get with
+/// `{read_ahead, false}`, whatever the receive buffer holds. It arrives one
+/// byte at a time.
+const MAX_HEADER: usize = 256;
 
 /// `TCP_MAX_PACKET_SIZE`.
 const MAX_PACKET: usize = 64 * 1024 * 1024;
@@ -196,31 +207,24 @@ enum Sent {
 }
 
 impl Desc {
-    #[cfg(test)]
+    /// `sendfile_source` is what the immutable handle of a `TCP_SENDFILE`
+    /// request resolved to, if it names one. One that is not used stays with
+    /// the caller, which drops it without the port's lock.
     pub(super) fn tcp_ctl(
         &mut self,
         cx: &mut Ctx<'_>,
         cmd: u32,
         data: &[u8],
-    ) -> Result<Vec<u8>, u32> {
-        self.tcp_ctl_with_sendfile(cx, cmd, data, None)
-    }
-
-    pub(super) fn tcp_ctl_with_sendfile(
-        &mut self,
-        cx: &mut Ctx<'_>,
-        cmd: u32,
-        data: &[u8],
-        pre_resolved_sendfile: Option<Option<dreamvm_resources::SendfileSource>>,
+        sendfile_source: &mut Option<Option<dreamvm_resources::SendfileSource>>,
     ) -> Result<Vec<u8>, u32> {
         let out = match cmd {
-            req::OPEN => self.open(data),
+            req::OPEN => self.open(cx, data),
             req::CLOSE => {
                 self.tcp_close_check(cx);
                 self.tcp_desc_close();
                 ok(&[])
             }
-            req::LISTEN => self.listen(data),
+            req::LISTEN => self.listen(cx, data),
             req::CONNECT => self.connect(cx, data),
             req::ACCEPT => self.accept(cx, data),
             req::TCP_RECV => self.recv_request(cx, data),
@@ -235,13 +239,13 @@ impl Desc {
                 ok(&[])
             }
             req::TCP_SHUTDOWN => self.shutdown(data),
-            req::TCP_SENDFILE => self.sendfile_request(cx, data, pre_resolved_sendfile),
+            req::TCP_SENDFILE => self.sendfile_request(cx, data, sendfile_source),
             _ => return self.inet_ctl(cx, cmd, data),
         };
         Ok(out)
     }
 
-    fn listen(&mut self, data: &[u8]) -> Vec<u8> {
+    fn listen(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
         if self.state == STATE_CLOSED || !self.is_open() {
             return error("exbadport");
         }
@@ -251,7 +255,8 @@ impl Desc {
         let Some(fd) = &self.socket else {
             return error("exbadport");
         };
-        if !crate::net::is_current_net_unrestricted() {
+        let registry = current_core_socket_registry();
+        if !registry.is_net_unrestricted() {
             let bound_sa = super::socket_name(fd.as_ref())
                 .ok()
                 .and_then(|name| addr::from_sockaddr(&name))
@@ -259,7 +264,7 @@ impl Desc {
                     addr::Addr::Ip(sa) => Some(sa),
                     addr::Addr::Local(_) => None,
                 });
-            if !crate::net::check_current_net_listen(bound_sa) {
+            if !cx.permit(registry.net_listen_verdict(bound_sa)) {
                 return error("eacces");
             }
         }
@@ -272,7 +277,7 @@ impl Desc {
         }
     }
 
-    fn connect(&mut self, cx: &Ctx<'_>, data: &[u8]) -> Vec<u8> {
+    fn connect(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
         if !self.is_open() {
             return error("exbadport");
         }
@@ -293,7 +298,7 @@ impl Desc {
             addr::Addr::Ip(sa) => Some(*sa),
             addr::Addr::Local(_) => None,
         };
-        if !crate::net::check_current_net_egress("connect", ip_sock) {
+        if !cx.permit(current_core_socket_registry().net_egress_verdict("connect", ip_sock)) {
             return error("eacces");
         }
         let Some(target) = decoded.os() else {
@@ -344,10 +349,7 @@ impl Desc {
             let Some(fd) = self.socket.clone() else {
                 return error("einval");
             };
-            match rustix::net::accept_with(
-                fd.as_ref(),
-                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-            ) {
+            match sys::accept(&fd) {
                 Ok(conn) => {
                     let id = self.next_id();
                     let op = AsyncOp {
@@ -356,7 +358,7 @@ impl Desc {
                         deadline: None,
                         len: 0,
                     };
-                    self.accepted(cx, conn, op);
+                    self.accepted(cx, conn, op, true);
                     ok(&id.to_be_bytes())
                 }
                 Err(Errno::AGAIN) => {
@@ -399,9 +401,10 @@ impl Desc {
     }
 
     /// Queues the opening of `conn`'s port for `op`'s caller.
-    fn accepted(&self, cx: &mut Ctx<'_>, conn: OwnedFd, op: AsyncOp) {
+    fn accepted(&self, cx: &mut Ctx<'_>, conn: OwnedFd, op: AsyncOp, immediate: bool) {
         cx.pending_accepts.push(PendingAccepted {
             at: cx.sends.len(),
+            immediate,
             op,
             conn,
             family: self.family,
@@ -507,7 +510,7 @@ impl Desc {
         &mut self,
         cx: &mut Ctx<'_>,
         data: &[u8],
-        pre_resolved_sendfile: Option<Option<dreamvm_resources::SendfileSource>>,
+        sendfile_source: &mut Option<Option<dreamvm_resources::SendfileSource>>,
     ) -> Vec<u8> {
         let Some(handle_len) = data.len().checked_sub(16) else {
             return error("einval");
@@ -533,13 +536,8 @@ impl Desc {
                 Ok(file) => dreamvm_resources::SendfileSource::OsFd(file),
                 Err(e) => return errno_reply(e),
             }
-        } else if let Some(resolved) = pre_resolved_sendfile {
+        } else if let Some(resolved) = sendfile_source.take() {
             match resolved {
-                Some(src) => src,
-                None => return error("ebadf"),
-            }
-        } else if let Some(id) = dreamvm_resources::decode_immutable_sendfile_handle(handle_bytes) {
-            match cx.host.dup_sendfile_handle(id) {
                 Some(src) => src,
                 None => return error("ebadf"),
             }
@@ -729,6 +727,49 @@ impl Desc {
         }
     }
 
+    /// The reactor cannot poll ([`Desc::poll_failed`]).
+    pub(super) fn tcp_poll_failed(&mut self, cx: &mut Ctx<'_>, err: Errno) {
+        let reason = cx.errno_atom(err);
+        let waits = |mask: u8, desc: &Self| desc.event_mask & mask != 0;
+        if self.state == STATE_CONNECTING {
+            self.sock_select(SEL_WRITE, false);
+            self.timer = None;
+            self.state = STATE_OPEN;
+            if let Some(op) = self.op.take() {
+                cx.async_error(op, reason);
+            }
+        } else if self.state & F_ACC != 0 {
+            self.sock_select(SEL_READ, false);
+            self.timer = None;
+            self.state = STATE_LISTENING;
+            let waiting = self.op.take().into_iter();
+            for op in waiting.chain(std::mem::take(&mut self.accepts)) {
+                cx.demonitor(op.caller);
+                cx.async_error(op, reason);
+            }
+        } else if self.is_connected() {
+            if self.sendfile.is_some() && waits(SEL_WRITE, self) {
+                sendfile_aborted(cx, err);
+                self.send_error(cx, err);
+                return;
+            }
+            if self.busy && waits(SEL_WRITE, self) {
+                // As for a send timeout, what is queued stays queued.
+                self.unbusy(cx);
+                if let Some(caller) = self.caller.take() {
+                    cx.inet_reply_error(caller, reason);
+                }
+            }
+            if !self.opts.is_active()
+                && waits(SEL_READ, self)
+                && let Some(op) = self.op.take()
+            {
+                self.sock_select(SEL_READ, false);
+                cx.async_error(op, reason);
+            }
+        }
+    }
+
     /// `tcp_inet_process_exit`: the accepts a process waited in are dropped
     /// unanswered, and a listener nobody waits on any more stops selecting.
     pub(super) fn process_exit(&mut self, pid: RawWord) {
@@ -748,9 +789,10 @@ impl Desc {
 
     fn accept_event(&mut self, cx: &mut Ctx<'_>) {
         if let Some(fd) = self.socket.clone() {
-            while let Some(op) = self.op.or_else(|| self.accepts.front().copied()) {
-                let flags = SocketFlags::NONBLOCK | SocketFlags::CLOEXEC;
-                let result = match rustix::net::accept_with(fd.as_ref(), flags) {
+            while cx.pending_accepts.len() < ACCEPTS_PER_EVENT
+                && let Some(op) = self.op.or_else(|| self.accepts.front().copied())
+            {
+                let result = match sys::accept(&fd) {
                     Err(Errno::AGAIN | Errno::INTR) => break,
                     result => result,
                 };
@@ -761,7 +803,7 @@ impl Desc {
                 }
                 cx.demonitor(op.caller);
                 match result {
-                    Ok(conn) => self.accepted(cx, conn, op),
+                    Ok(conn) => self.accepted(cx, conn, op, false),
                     Err(e) => {
                         let reason = cx.errno_atom(e);
                         cx.async_error(op, reason);
@@ -900,10 +942,11 @@ impl Desc {
                     }
                     break;
                 }
+                // `packet_header_length`: without read-ahead a header that does
+                // not tell the length yet gets another byte.
                 Framed::Unknown
                     if self.input.len() < self.input_cap
-                        || (!self.opts.read_ahead
-                            && self.input.len() < header_len(self.opts.htype)) =>
+                        || (!self.opts.read_ahead && self.input.len() < MAX_HEADER) =>
                 {
                     break;
                 }
@@ -1084,7 +1127,7 @@ impl Desc {
             fd.as_ref(),
             &[IoSlice::new(header), IoSlice::new(payload)],
             &mut SendAncillaryBuffer::default(),
-            SendFlags::NOSIGNAL,
+            sys::SEND_FLAGS,
         );
         match sent {
             Ok(n) if n == header.len() + len => Sent::Ok,
@@ -1117,11 +1160,8 @@ impl Desc {
         };
         while let Some(front) = self.output.front() {
             let chunk_len = front.len() - self.output_offset;
-            let sent = rustix::net::send(
-                fd.as_ref(),
-                &front[self.output_offset..],
-                SendFlags::NOSIGNAL,
-            );
+            let sent =
+                rustix::net::send(fd.as_ref(), &front[self.output_offset..], sys::SEND_FLAGS);
             match sent {
                 Ok(n) => {
                     self.dequeue(n);
@@ -1185,6 +1225,7 @@ impl Desc {
         match self.write_sendfile(&fd, &mut transfer) {
             Ok(()) if transfer.length == 0 => {
                 self.sendfile_completed(cx, &fd, transfer.sent);
+                cx.released = Some(transfer);
                 true
             }
             Ok(()) => {
@@ -1211,7 +1252,7 @@ impl Desc {
             let len = transfer.ioq_skip.min(chunk.len());
             // A stream socket takes at least one byte of a non-empty write or
             // fails; an empty chunk sends `0` and `dequeue(0)` pops it.
-            match rustix::net::send(fd, &chunk[..len], SendFlags::NOSIGNAL) {
+            match rustix::net::send(fd, &chunk[..len], sys::SEND_FLAGS) {
                 Ok(n) => {
                     transfer.ioq_skip -= n;
                     self.dequeue(n);
@@ -1225,8 +1266,7 @@ impl Desc {
             dreamvm_resources::SendfileSource::OsFd(file) => {
                 while transfer.length > 0 {
                     let count = transfer.length.min(SENDFILE_CHUNK) as usize;
-                    let mut offset = transfer.offset;
-                    match rustix::fs::sendfile(fd, file, Some(&mut offset), count) {
+                    match sys::sendfile(fd, file, transfer.offset, count) {
                         // The end of the file.
                         Ok(0) => transfer.length = 0,
                         Ok(n) => {
@@ -1266,7 +1306,7 @@ impl Desc {
                         break;
                     }
                     let step = want.min(IMMUTABLE_QUANTUM - turn_sent);
-                    match rustix::net::send(fd, &avail[..step], SendFlags::NOSIGNAL) {
+                    match rustix::net::send(fd, &avail[..step], sys::SEND_FLAGS) {
                         Ok(0) => {
                             transfer.length = 0;
                             break;
@@ -2267,7 +2307,8 @@ mod tests {
         let peer = bound_local(SocketType::STREAM, &peer_path);
         let listen_addr = SocketAddrUnix::new(listen_path.as_slice()).expect("listen address");
         rustix::net::connect(&peer, &listen_addr).expect("connect");
-        let conn = rustix::net::accept_with(&listener, SocketFlags::NONBLOCK).expect("accept");
+        let conn = rustix::net::accept_with(&listener, rustix::net::SocketFlags::NONBLOCK)
+            .expect("accept");
 
         let mut desc = Desc::new(InetProto::Tcp);
         desc.install_socket(conn);
@@ -2275,10 +2316,16 @@ mod tests {
         desc.state = STATE_CONNECTED;
         // `inet_get_address`: no NUL ends the path, so all 108 bytes are it.
         let reply = [&[REP_OK, 5, 108][..], &peer_path].concat();
-        assert_eq!(desc.tcp_ctl(&mut cx, req::PEER, &[]), Ok(reply.clone()));
-        assert_eq!(desc.tcp_ctl(&mut cx, req::GETPADDRS, &[0; 4]), Ok(reply));
+        assert_eq!(
+            desc.tcp_ctl(&mut cx, req::PEER, &[], &mut None),
+            Ok(reply.clone())
+        );
+        assert_eq!(
+            desc.tcp_ctl(&mut cx, req::GETPADDRS, &[0; 4], &mut None),
+            Ok(reply)
+        );
         let name = [&[REP_OK, 5, listen_path.len() as u8][..], &listen_path].concat();
-        assert_eq!(desc.tcp_ctl(&mut cx, req::NAME, &[]), Ok(name));
+        assert_eq!(desc.tcp_ctl(&mut cx, req::NAME, &[], &mut None), Ok(name));
         assert!(harness.take_messages(&mut cx).is_empty());
     }
 
@@ -2434,6 +2481,9 @@ mod tests {
             (pb::ONE, b"\x03abc", b"abc"),
             (PB_TPKT, b"\x03\0\0\x07abc", b"\x03\0\0\x07abc"),
             (PB_LINE, b"abc\n", b"abc\n"),
+            // A length or tag of several bytes: the header names its own size.
+            (PB_ASN1, b"\x30\x82\0\x03abc", b"\x30\x82\0\x03abc"),
+            (PB_ASN1, b"\x3f\x81\x01\x03abc", b"\x3f\x81\x01\x03abc"),
         ] {
             let mut cx = harness.ctx();
             let (mut desc, peer) = connected();
@@ -2461,7 +2511,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
         let port = listener.local_addr().expect("addr").port();
         let mut desc = Desc::new(InetProto::Tcp);
-        assert_eq!(desc.open(&[1, 1, 1]), ok(&[]));
+        assert_eq!(desc.open(&mut cx, &[1, 1, 1]), ok(&[]));
         // What an accept leaves behind when `FDOPEN` replaces its listener.
         let queued = RawWord::pid(11, 0);
         desc.op = Some(AsyncOp {
@@ -2474,7 +2524,7 @@ mod tests {
         desc.timer = timer;
         let [hi, lo] = port.to_be_bytes();
         let request = [&u32::MAX.to_be_bytes()[..], &[1, hi, lo, 127, 0, 0, 1]].concat();
-        assert_eq!(desc.connect(&cx, &request).len(), 3);
+        assert_eq!(desc.connect(&mut cx, &request).len(), 3);
         assert_eq!(desc.state, STATE_CONNECTING);
         // An infinite connect sets no timer, and stops none.
         assert_eq!(desc.timer, timer);

@@ -241,7 +241,18 @@ const fn so(level: i32, name: i32, propagate: bool) -> SockOpt {
     }
 }
 
+/// Options of other hosts that this one has not got: the driver ignores a set
+/// and reads them as 0.
+fn is_ignored(code: u8) -> bool {
+    match code {
+        PRIORITY => !cfg!(any(target_os = "linux", target_os = "android")),
+        NOPUSH | REUSEPORT_LB => cfg!(target_vendor = "apple"),
+        _ => false,
+    }
+}
+
 /// The `setsockopt` level and name of a plain integer socket option, by family.
+/// `None` for one this host has not got.
 fn int_sockopt(code: u8, inet6: bool) -> Option<SockOpt> {
     use libc::*;
     Some(match code {
@@ -252,6 +263,7 @@ fn int_sockopt(code: u8, inet6: bool) -> Option<SockOpt> {
         OOBINLINE => so(SOL_SOCKET, SO_OOBINLINE, false),
         SNDBUF => so(SOL_SOCKET, SO_SNDBUF, false),
         RCVBUF => so(SOL_SOCKET, SO_RCVBUF, false),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         PRIORITY => so(SOL_SOCKET, SO_PRIORITY, true),
         TOS => so(IPPROTO_IP, IP_TOS, true),
         TCLASS => so(IPPROTO_IPV6, IPV6_TCLASS, true),
@@ -260,17 +272,27 @@ fn int_sockopt(code: u8, inet6: bool) -> Option<SockOpt> {
         RECVTCLASS => so(IPPROTO_IPV6, IPV6_RECVTCLASS, true),
         RECVTTL => so(IPPROTO_IP, IP_RECVTTL, true),
         NODELAY => so(IPPROTO_TCP, TCP_NODELAY, false),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         NOPUSH => so(IPPROTO_TCP, TCP_CORK, false),
+        #[cfg(target_os = "freebsd")]
+        NOPUSH => so(IPPROTO_TCP, TCP_NOPUSH, false),
         KEEPCNT => so(IPPROTO_TCP, TCP_KEEPCNT, false),
+        #[cfg(not(target_vendor = "apple"))]
         KEEPIDLE => so(IPPROTO_TCP, TCP_KEEPIDLE, false),
         KEEPINTVL => so(IPPROTO_TCP, TCP_KEEPINTVL, false),
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         USER_TIMEOUT => so(IPPROTO_TCP, TCP_USER_TIMEOUT, false),
         MULTICAST_TTL if inet6 => so(IPPROTO_IPV6, IPV6_MULTICAST_HOPS, false),
         MULTICAST_TTL => so(IPPROTO_IP, IP_MULTICAST_TTL, false),
         MULTICAST_LOOP if inet6 => so(IPPROTO_IPV6, IPV6_MULTICAST_LOOP, false),
         MULTICAST_LOOP => so(IPPROTO_IP, IP_MULTICAST_LOOP, false),
         V6ONLY => so(IPPROTO_IPV6, IPV6_V6ONLY, true),
-        REUSEPORT | REUSEPORT_LB => so(SOL_SOCKET, SO_REUSEPORT, false),
+        REUSEPORT => so(SOL_SOCKET, SO_REUSEPORT, false),
+        // `SO_REUSEPORT` balances load on Linux.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        REUSEPORT_LB => so(SOL_SOCKET, SO_REUSEPORT, false),
+        #[cfg(target_os = "freebsd")]
+        REUSEPORT_LB => so(SOL_SOCKET, SO_REUSEPORT_LB, false),
         _ => return None,
     })
 }
@@ -309,6 +331,7 @@ fn getsockopt_int(fd: Option<&OwnedFd>, level: i32, name: i32) -> Option<i32> {
 
 /// `setopt_prio_tos_trick`: Linux resets `SO_PRIORITY` when `IP_TOS` changes, and
 /// some options reset both, so the driver restores them around every set.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn set_with_prio_tos(fd: Option<&OwnedFd>, opt: &SockOpt, value: &[u8]) -> bool {
     use libc::{IP_TOS, IPPROTO_IP, SO_PRIORITY, SOL_SOCKET};
     let prio = getsockopt_int(fd, SOL_SOCKET, SO_PRIORITY);
@@ -334,12 +357,26 @@ fn set_with_prio_tos(fd: Option<&OwnedFd>, opt: &SockOpt, value: &[u8]) -> bool 
     !opt.propagate || restored
 }
 
+/// Hosts without `SO_PRIORITY` have nothing to restore.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn set_with_prio_tos(fd: Option<&OwnedFd>, opt: &SockOpt, value: &[u8]) -> bool {
+    setsockopt(fd, opt.level, opt.name, value).is_ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const IPV6_MEMBERSHIP: (i32, i32) = (libc::IPV6_ADD_MEMBERSHIP, libc::IPV6_DROP_MEMBERSHIP);
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const IPV6_MEMBERSHIP: (i32, i32) = (libc::IPV6_JOIN_GROUP, libc::IPV6_LEAVE_GROUP);
+
 /// Applies a SETOPTS buffer. `None` answers `einval`; options applied before the
 /// failing one stay applied, as in the driver.
 pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetTail> {
     let old_htype = desc.opts.htype;
     let old_active = desc.opts.active;
     let stream = desc.proto == InetProto::Tcp;
+    // The driver learns its socket type (`stype`) when a socket is opened;
+    // until then the options that depend on it are ignored.
+    let typed = desc.family.is_some();
     let inet6 = desc.family == Some(super::Family::Inet6);
     let fd = desc.socket.clone();
     let fd = fd.as_deref();
@@ -360,15 +397,16 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
             PACKET => o.htype = ival,
             PACKET_SIZE => o.psize = ival as u32,
             EXITONCLOSE => o.exit_on_close = ival != 0,
-            HIWTRMRK if stream => {
+            HIWTRMRK | LOWTRMRK | SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND
+                if !(stream && typed) => {}
+            HIWTRMRK => {
                 o.high = usize::try_from(ival).unwrap_or(0);
                 o.low = o.low.min(o.high);
             }
-            LOWTRMRK if stream => {
+            LOWTRMRK => {
                 o.low = usize::try_from(ival).unwrap_or(0);
                 o.high = o.high.max(o.low);
             }
-            HIWTRMRK | LOWTRMRK => {}
             MSGQ_HIWTRMRK | MSGQ_LOWTRMRK => {
                 let v = usize::try_from(ival).ok().filter(|&v| v > 0)?;
                 if code == MSGQ_HIWTRMRK {
@@ -385,15 +423,14 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                 let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
                 o.netns = Some(path[..end].to_vec());
             }
-            SEND_TIMEOUT if stream => o.send_timeout = ival,
-            SEND_TIMEOUT_CLOSE if stream => o.send_timeout_close = ival != 0,
-            DELAY_SEND if stream => o.delay_send = ival != 0,
-            SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND => {}
+            SEND_TIMEOUT => o.send_timeout = ival,
+            SEND_TIMEOUT_CLOSE => o.send_timeout_close = ival != 0,
+            DELAY_SEND => o.delay_send = ival != 0,
             SHOW_ECONNRESET if stream => o.show_econnreset = ival != 0,
             READ_AHEAD if stream => o.read_ahead = ival != 0,
             SHOW_ECONNRESET | READ_AHEAD => {}
             LINE_DELIM => o.delimiter = ival as u8,
-            READ_PACKETS if !stream => {
+            READ_PACKETS if !stream && typed => {
                 if ival <= 0 {
                     return None;
                 }
@@ -455,6 +492,8 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                 let value = r.take(len)?;
                 let _ = setsockopt(fd, level, name, value);
             }
+            // Elsewhere the option is unknown, as in OTP.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             BIND_TO_DEVICE => {
                 let len = usize::try_from(ival).ok().filter(|&n| n <= 16)?;
                 let name = r.take(len)?;
@@ -465,6 +504,7 @@ pub(super) fn set(desc: &mut Desc, cx: &mut Ctx<'_>, data: &[u8]) -> Option<SetT
                     return None;
                 }
             }
+            _ if is_ignored(code) => {}
             _ => {
                 let opt = int_sockopt(code, inet6)?;
                 let ok = set_with_prio_tos(fd, &opt, &ival.to_ne_bytes());
@@ -559,11 +599,8 @@ fn set_membership(
             let group = r.take(16)?;
             let mut mreq = group.to_vec();
             mreq.extend_from_slice(&index.to_ne_bytes());
-            let name = if add {
-                libc::IPV6_ADD_MEMBERSHIP
-            } else {
-                libc::IPV6_DROP_MEMBERSHIP
-            };
+            let (join, leave) = IPV6_MEMBERSHIP;
+            let name = if add { join } else { leave };
             set_with_prio_tos(fd, &so(libc::IPPROTO_IPV6, name, false), &mreq);
             Some(false)
         }
@@ -618,6 +655,9 @@ fn place_for(out: &[u8], n: usize) -> Option<()> {
 /// needs room for its code and value, also one that is then left out.
 pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
     let stream = desc.proto == InetProto::Tcp;
+    // The driver learns its socket type (`stype`) when a socket is opened;
+    // until then the options that depend on it are ignored.
+    let typed = desc.family.is_some();
     let inet6 = desc.family == Some(super::Family::Inet6);
     let fd = desc.socket.as_deref();
     let o = &desc.opts;
@@ -654,7 +694,9 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
             PACKET => o.htype,
             PACKET_SIZE => o.psize as i32,
             EXITONCLOSE => i32::from(o.exit_on_close),
-            HIWTRMRK | LOWTRMRK | SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND if !stream => {
+            HIWTRMRK | LOWTRMRK | SEND_TIMEOUT | SEND_TIMEOUT_CLOSE | DELAY_SEND
+                if !(stream && typed) =>
+            {
                 continue;
             }
             HIWTRMRK => o.high as i32,
@@ -675,7 +717,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
             SHOW_ECONNRESET | READ_AHEAD if !stream => continue,
             SHOW_ECONNRESET => i32::from(o.show_econnreset),
             READ_AHEAD => i32::from(o.read_ahead),
-            READ_PACKETS if stream => continue,
+            READ_PACKETS if stream || !typed => continue,
             READ_PACKETS => o.read_packets as i32,
             EXCLUSIVEADDRUSE | NON_BLOCK_SEND => 0,
             DEBUG => i32::from(o.debug),
@@ -737,6 +779,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
                 out.extend_from_slice(&buf[..n.min(len)]);
                 continue;
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             BIND_TO_DEVICE => {
                 let mut buf = [0u8; 16];
                 place_for(&out, 5 + 16)?;
@@ -753,6 +796,7 @@ pub(super) fn get(desc: &Desc, data: &[u8]) -> Option<Vec<u8>> {
                 continue;
             }
             PKTOPTIONS => continue,
+            _ if is_ignored(code) => 0,
             _ => {
                 let opt = int_sockopt(code, inet6)?;
                 if matches!(
@@ -929,6 +973,7 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let mut desc = Desc::new(InetProto::Tcp);
+        desc.family = Some(crate::port::inet::Family::Inet);
         set(&mut desc, &mut cx, &rec(HIWTRMRK, 100));
         assert_eq!((desc.opts.high, desc.opts.low), (100, 100));
         set(&mut desc, &mut cx, &rec(LOWTRMRK, 200));
@@ -989,6 +1034,7 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let mut desc = Desc::new(InetProto::Tcp);
+        desc.family = Some(crate::port::inet::Family::Inet);
         set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, 250));
         assert_eq!(desc.opts.send_timeout, 250);
         set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, -1));
@@ -1044,6 +1090,7 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let mut desc = Desc::new(InetProto::Tcp);
+        desc.family = Some(crate::port::inet::Family::Inet);
         for raw in [-2, i32::MIN] {
             set(&mut desc, &mut cx, &rec(SEND_TIMEOUT, raw));
             assert_eq!(
@@ -1089,7 +1136,7 @@ mod tests {
         assert_eq!(get(&desc, &[MODE; 13_108]), None);
 
         // Any nonzero flag announces input data, which must be there.
-        assert_eq!(desc.open(&[1, 1, 1]), [REP_OK]);
+        assert_eq!(desc.open(&mut Harness::new().ctx(), &[1, 1, 1]), [REP_OK]);
         assert_eq!(get(&desc, &raw(2, 4)), None);
         let reply = get_all(&desc, &[raw(2, 4), vec![0; 4]].concat()).expect("reply");
         assert_eq!(reply.len(), 13 + 4);
@@ -1100,17 +1147,19 @@ mod tests {
         let harness = Harness::new();
         let mut cx = harness.ctx();
         let mut desc = Desc::new(InetProto::Udp);
-        if desc.open(&[2, 2, 2]) != [REP_OK] {
+        if desc.open(&mut cx, &[2, 2, 2]) != [REP_OK] {
             return; // No IPv6 on this host.
         }
         let reply = |index: u32| {
             let gap = [&[MULTICAST_IF][..], &index.to_be_bytes()].concat();
             [gap, 2u32.to_be_bytes().to_vec(), rec(MODE, MODE_LIST)].concat()
         };
-        // `htonl(1)` is no interface, and the failure is ignored.
-        set(&mut desc, &mut cx, &rec(MULTICAST_IF, 1)).expect("ok");
+        // The value's network-order bytes are the index the kernel gets. This
+        // one is no interface, and the failure is ignored.
+        let none = i32::MAX.to_be();
+        set(&mut desc, &mut cx, &rec(MULTICAST_IF, none)).expect("ok");
         assert_eq!(get_all(&desc, &[MULTICAST_IF, MODE]), Some(reply(0)));
-        // Interface 1 is the loopback. The driver's `htonl` undoes the swap.
+        // Interface 1 is the loopback.
         set(&mut desc, &mut cx, &rec(MULTICAST_IF, 1u32.to_be() as i32)).expect("ok");
         assert_eq!(get_all(&desc, &[MULTICAST_IF, MODE]), Some(reply(1)));
     }

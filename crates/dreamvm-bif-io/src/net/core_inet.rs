@@ -14,6 +14,7 @@
 //!   per-socket [`CoreSocketCounters`],
 //! - Explicit `TAG_OVERFLOW`, `HDR_BIG_INT`, and `MAX_*` `SystemLimit` guards before `Vec` allocs.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -47,11 +48,11 @@ use dreamvm_core_word::{
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::net::fd_custody::{FdCustodyInner, FdCustodyTable, FdKey, WatchId};
+use crate::net::fd_custody::{CustodyGuard, FdCustodyInner, FdCustodyTable, FdKey, WatchId};
 #[cfg(unix)]
 use crate::net::fd_custody::{PollTargetFd, ReactorWaker};
 #[cfg(target_os = "linux")]
-use crate::net::fd_custody::{add_epoll_watch_checked, delete_epoll_watch};
+use crate::net::fd_custody::{WatchRefused, add_epoll_watch_checked, delete_epoll_watch};
 use crate::net::net_nif::{
     SelectedIfNamesHost, SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned, host_if_index2name,
     host_if_name2index, hostname_bytes, inet_drv_getservbyname, inet_drv_getservbyport,
@@ -920,7 +921,7 @@ impl ArmedSockets {
 
     /// Locks the ownership state. A socket's `control` lock, when also held,
     /// is always taken first.
-    fn lock(&self) -> std::sync::MutexGuard<'_, FdCustodyInner> {
+    fn lock(&self) -> CustodyGuard<'_> {
         self.custody.lock()
     }
 
@@ -2068,6 +2069,41 @@ pub enum CoreNetPolicy {
     },
 }
 
+/// An operation the [`CoreNetPolicy`] denied, and its audit, still to be
+/// reported. The audit callback may call back into the VM's sockets and ports,
+/// so it runs without their locks.
+pub(crate) struct NetDenied {
+    audit: Option<NetAuditCallback>,
+    op: &'static str,
+    target: Cow<'static, str>,
+}
+
+impl NetDenied {
+    fn new(
+        audit: Option<NetAuditCallback>,
+        op: &'static str,
+        target: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            audit,
+            op,
+            target: target.into(),
+        }
+    }
+
+    /// Runs the audit callback, if there is one.
+    pub(crate) fn report(self) {
+        if let Some(audit) = self.audit {
+            audit(self.op, &self.target);
+        }
+    }
+}
+
+/// Reports a denial at once and answers whether the operation may go on.
+fn permitted(verdict: Result<(), NetDenied>) -> bool {
+    verdict.map_err(NetDenied::report).is_ok()
+}
+
 impl core::fmt::Debug for CoreNetPolicy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -2140,6 +2176,9 @@ struct ReactorTestHooks {
     lookup: PausePoint,
     /// Passes begun, numbering them from 1.
     passes_started: AtomicU64,
+    /// The errno the first `epoll_ctl` add or modify of the next pass fails
+    /// with, if not 0.
+    fail_next_ctl: std::sync::atomic::AtomicI32,
     /// Makes the reactor's next wait fail with `EINVAL`.
     fail_next_wait: AtomicBool,
     /// The number of the latest pass that reached its wait for readiness.
@@ -2220,51 +2259,49 @@ impl CoreSocketRegistry {
 
     /// Checks whether opening an OS socket is allowed (`domain_is_ip = AF_INET | AF_INET6`).
     pub fn check_net_open(&self, domain_is_ip: bool, is_raw_or_fd: bool) -> bool {
+        permitted(self.net_open_verdict(domain_is_ip, is_raw_or_fd))
+    }
+
+    /// [`Self::check_net_open`], leaving the audit of a denial to the caller.
+    pub(crate) fn net_open_verdict(
+        &self,
+        domain_is_ip: bool,
+        is_raw_or_fd: bool,
+    ) -> Result<(), NetDenied> {
         match self.net_policy() {
-            CoreNetPolicy::HostUnrestricted => true,
-            CoreNetPolicy::DenyAll { audit } => {
-                if let Some(cb) = audit {
-                    cb("open", "socket");
-                }
-                false
-            }
+            CoreNetPolicy::HostUnrestricted => Ok(()),
+            CoreNetPolicy::DenyAll { audit } => Err(NetDenied::new(audit, "open", "socket")),
+            CoreNetPolicy::EgressAllowlist { .. } if domain_is_ip && !is_raw_or_fd => Ok(()),
             CoreNetPolicy::EgressAllowlist { audit, .. } => {
-                if !domain_is_ip || is_raw_or_fd {
-                    if let Some(cb) = audit {
-                        cb("open", if is_raw_or_fd { "raw_or_fd" } else { "non_ip" });
-                    }
-                    return false;
-                }
-                true
+                let what = if is_raw_or_fd { "raw_or_fd" } else { "non_ip" };
+                Err(NetDenied::new(audit, "open", what))
             }
         }
     }
 
     /// Checks whether binding an OS socket to `addr` is permitted.
     pub fn check_net_bind(&self, addr: Option<SocketAddr>) -> bool {
-        match self.net_policy() {
-            CoreNetPolicy::HostUnrestricted => true,
-            CoreNetPolicy::DenyAll { audit } => {
-                if let Some(cb) = audit {
-                    let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
-                    cb("bind", &desc);
-                }
-                false
-            }
+        permitted(self.net_bind_verdict(addr))
+    }
+
+    /// [`Self::check_net_bind`], leaving the audit of a denial to the caller.
+    pub(crate) fn net_bind_verdict(&self, addr: Option<SocketAddr>) -> Result<(), NetDenied> {
+        let audit = match self.net_policy() {
+            CoreNetPolicy::HostUnrestricted => return Ok(()),
+            CoreNetPolicy::DenyAll { audit } => audit,
             CoreNetPolicy::EgressAllowlist {
                 allow_loopback_bind,
                 audit,
                 ..
             } => {
-                let ok =
-                    allow_loopback_bind && addr.is_some_and(|sa| is_strict_loopback_ip(sa.ip()));
-                if !ok && let Some(cb) = audit {
-                    let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
-                    cb("bind", &desc);
+                if allow_loopback_bind && addr.is_some_and(|sa| is_strict_loopback_ip(sa.ip())) {
+                    return Ok(());
                 }
-                ok
+                audit
             }
-        }
+        };
+        let target = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
+        Err(NetDenied::new(audit, "bind", target))
     }
 
     /// Returns `true` when the active network policy is `HostUnrestricted`.
@@ -2283,42 +2320,50 @@ impl CoreSocketRegistry {
     /// Under `EgressAllowlist`, `allow_loopback_bind` must be true AND the socket must already
     /// be bound to a strict loopback IP (rejecting unbound `0.0.0.0:<ephemeral>` / `[::]:<ephemeral>`).
     pub fn check_net_listen(&self, bound_addr: Option<SocketAddr>) -> bool {
-        let (ok, audit_cb) = {
-            let guard = self
-                .net_policy
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &*guard {
-                CoreNetPolicy::HostUnrestricted => (true, None),
-                CoreNetPolicy::DenyAll { audit } => (false, audit.clone()),
-                CoreNetPolicy::EgressAllowlist {
-                    allow_loopback_bind,
-                    audit,
-                    ..
-                } => {
-                    let ok = *allow_loopback_bind
-                        && bound_addr.is_some_and(|sa| is_strict_loopback_ip(sa.ip()));
-                    (ok, if ok { None } else { audit.clone() })
+        permitted(self.net_listen_verdict(bound_addr))
+    }
+
+    /// [`Self::check_net_listen`], leaving the audit of a denial to the caller.
+    pub(crate) fn net_listen_verdict(
+        &self,
+        bound_addr: Option<SocketAddr>,
+    ) -> Result<(), NetDenied> {
+        let audit = match self.net_policy() {
+            CoreNetPolicy::HostUnrestricted => return Ok(()),
+            CoreNetPolicy::DenyAll { audit } => audit,
+            CoreNetPolicy::EgressAllowlist {
+                allow_loopback_bind,
+                audit,
+                ..
+            } => {
+                if allow_loopback_bind
+                    && bound_addr.is_some_and(|sa| is_strict_loopback_ip(sa.ip()))
+                {
+                    return Ok(());
                 }
+                audit
             }
         };
-        if let Some(cb) = audit_cb {
-            let desc = bound_addr.map_or_else(|| "unbound".to_owned(), |a| a.to_string());
-            cb("listen", &desc);
-        }
-        ok
+        let target = bound_addr.map_or_else(|| "unbound".to_owned(), |a| a.to_string());
+        Err(NetDenied::new(audit, "listen", target))
     }
 
     /// Checks whether connecting or sending a datagram to `addr` is permitted BEFORE the OS syscall.
-    pub fn check_net_egress(&self, op: &str, addr: Option<SocketAddr>) -> bool {
+    pub fn check_net_egress(&self, op: &'static str, addr: Option<SocketAddr>) -> bool {
+        permitted(self.net_egress_verdict(op, addr))
+    }
+
+    /// [`Self::check_net_egress`], leaving the audit of a denial to the caller.
+    pub(crate) fn net_egress_verdict(
+        &self,
+        op: &'static str,
+        addr: Option<SocketAddr>,
+    ) -> Result<(), NetDenied> {
         match self.net_policy() {
-            CoreNetPolicy::HostUnrestricted => true,
+            CoreNetPolicy::HostUnrestricted => Ok(()),
             CoreNetPolicy::DenyAll { audit } => {
-                if let Some(cb) = audit {
-                    let desc = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
-                    cb(op, &desc);
-                }
-                false
+                let target = addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
+                Err(NetDenied::new(audit, op, target))
             }
             CoreNetPolicy::EgressAllowlist {
                 cidrs,
@@ -2329,39 +2374,24 @@ impl CoreSocketRegistry {
                 ..
             } => {
                 let Some(sa) = addr else {
-                    if let Some(cb) = audit {
-                        cb(op, "non_ip");
-                    }
-                    return false;
+                    return Err(NetDenied::new(audit, op, "non_ip"));
                 };
-                if !allow_ports.is_empty() && !allow_ports.contains(&sa.port()) {
-                    if let Some(cb) = audit {
-                        cb(op, &sa.to_string());
-                    }
-                    return false;
-                }
                 let ip = sa.ip();
                 let blocked_range = is_default_blocked_egress_ip(ip);
-                let matched = cidrs
-                    .iter()
-                    .any(|cidr| cidr.contains(ip) && (!blocked_range || cidr.prefix_len() > 0));
-                if !matched {
-                    if let Some(cb) = audit {
-                        cb(op, &sa.to_string());
-                    }
-                    return false;
+                let allowed = (allow_ports.is_empty() || allow_ports.contains(&sa.port()))
+                    && cidrs
+                        .iter()
+                        .any(|cidr| cidr.contains(ip) && (!blocked_range || cidr.prefix_len() > 0));
+                if !allowed {
+                    return Err(NetDenied::new(audit, op, sa.to_string()));
                 }
-                if max_connects != u64::MAX {
-                    let prev = connect_count.fetch_add(1, Ordering::AcqRel);
-                    if prev >= max_connects {
-                        connect_count.fetch_sub(1, Ordering::AcqRel);
-                        if let Some(cb) = audit {
-                            cb(op, &sa.to_string());
-                        }
-                        return false;
-                    }
+                if max_connects != u64::MAX
+                    && connect_count.fetch_add(1, Ordering::AcqRel) >= max_connects
+                {
+                    connect_count.fetch_sub(1, Ordering::AcqRel);
+                    return Err(NetDenied::new(audit, op, sa.to_string()));
                 }
-                true
+                Ok(())
             }
         }
     }
@@ -2849,27 +2879,26 @@ impl CoreSocketRegistry {
         count
     }
 
-    /// Runs `take` on the current owner of descriptor `key` with its `control` lock
-    /// and the ownership state held, retrying if a select moved ownership
-    /// between finding the owner and locking it. OTP likewise holds the fd
+    /// Runs `take` on the owner of descriptor `key` that `find` names, with its
+    /// `control` lock and the ownership state held, retrying if a select moved
+    /// ownership between finding the owner and locking it. OTP likewise holds the fd
     /// lock from checking a descriptor's select through consuming it. Returns
     /// the owner and `take`'s result, to be acted on after both locks are
     /// released.
     #[cfg(unix)]
     fn with_owner<R>(
         &self,
-        key: FdKey,
-        sampled: WatchId,
+        find: impl Fn(&FdCustodyInner) -> Option<ColdHandleId>,
         mut take: impl FnMut(&CoreSocketResource, &mut SocketControlState, &mut FdCustodyInner) -> R,
     ) -> Option<(ColdHandleId, Arc<CoreSocketResource>, R)> {
         loop {
-            let id = self.armed.lock().delivery_owner(key, sampled)?;
+            let id = find(&self.armed.lock())?;
             #[cfg(test)]
             self.test_hooks.pause_at(&self.test_hooks.lookup);
             let Some(arc) = self.get_socket(id) else {
                 // A retired owner gave the descriptor up when it closed; another
                 // handle may have selected it since.
-                if self.armed.lock().delivery_owner(key, sampled) == Some(id) {
+                if find(&self.armed.lock()) == Some(id) {
                     return None;
                 }
                 continue;
@@ -2877,12 +2906,30 @@ impl CoreSocketRegistry {
             let taken = {
                 let mut ctrl = arc.control();
                 let mut armed = self.armed.lock();
-                if armed.delivery_owner(key, sampled) != Some(id) {
+                if find(&armed) != Some(id) {
                     continue;
                 }
                 take(&arc, &mut ctrl, &mut armed)
             };
             return Some((id, arc, taken));
+        }
+    }
+
+    /// Acts on readiness sampled for `owner`'s watch on `key`. `valid` is
+    /// whether the polled target was examined again since and still refers to
+    /// its socket: a donor closed or reused meanwhile is invalid, not ready.
+    #[cfg(unix)]
+    fn dispatch_sample(
+        &self,
+        key: FdKey,
+        owner: (ColdHandleId, WatchId),
+        valid: bool,
+        interest: CoreIoInterest,
+    ) {
+        if valid && self.armed.lock().is_current(key) {
+            self.notify_descriptor_ready(key, owner.1, interest);
+        } else {
+            self.fail_and_wake_invalid_poll(key, owner);
         }
     }
 
@@ -2897,9 +2944,10 @@ impl CoreSocketRegistry {
         sampled: WatchId,
         interest: CoreIoInterest,
     ) -> usize {
-        match self.with_owner(key, sampled, |arc, ctrl, armed| {
-            arc.take_ready_waiters(ctrl, armed, interest)
-        }) {
+        match self.with_owner(
+            |armed| armed.delivery_owner(key, sampled),
+            |arc, ctrl, armed| arc.take_ready_waiters(ctrl, armed, interest),
+        ) {
             Some((id, arc, ready)) => self.emit_ready(id, arc, ready),
             None => 0,
         }
@@ -3148,9 +3196,10 @@ impl CoreSocketRegistry {
         // select was already dropped.
         let owners = self.armed.lock().nif_owners();
         for (key, _, watch) in owners {
-            let Some((id, arc, waiters)) = self.with_owner(key, watch, |arc, ctrl, armed| {
-                arc.take_all_waiters(ctrl, armed)
-            }) else {
+            let Some((id, arc, waiters)) = self.with_owner(
+                |armed| armed.watch_owner(key, watch),
+                |arc, ctrl, armed| arc.take_all_waiters(ctrl, armed),
+            ) else {
                 continue;
             };
             drop(arc);
@@ -3164,14 +3213,14 @@ impl CoreSocketRegistry {
         self.emit_notifications(&notes);
     }
 
-    /// Wakes the waiters of handle `id`, whose watch on descriptor `key`
+    /// Wakes the waiters of handle `id`, whose `watch` on descriptor `key`
     /// could not be installed or reported the descriptor invalid, so each
     /// retries its operation and sees the error. Does nothing if another
-    /// handle's select has taken the descriptor since: the reactor checks
-    /// that owner on its next pass, and this handle's stolen selects never
-    /// fire.
+    /// handle or a classic port has selected the descriptor since, even if
+    /// this handle has it back: the reactor checks the new watch on its next
+    /// pass, and this handle's stolen selects never fire.
     #[cfg(unix)]
-    fn fail_and_wake_invalid_poll(&self, key: FdKey, id: ColdHandleId) {
+    fn fail_and_wake_invalid_poll(&self, key: FdKey, (id, watch): (ColdHandleId, WatchId)) {
         let Some(arc) = self.get_socket(id) else {
             return;
         };
@@ -3179,7 +3228,7 @@ impl CoreSocketRegistry {
             let mut ctrl = arc.control();
             let taken = {
                 let mut armed = self.armed.lock();
-                if armed.nif_owner(key).is_none_or(|(owner, _)| owner != id) {
+                if armed.watch_owner(key, watch) != Some(id) {
                     return;
                 }
                 let taken = core::mem::take(&mut ctrl.selects);
@@ -3262,22 +3311,24 @@ fn run_core_socket_reactor(
             Some(watch)
         }
 
-        /// Removes `key`'s watch from `poller`, returning its handle. A refused
+        /// Removes `key`'s watch from `poller`, returning its owner. A refused
         /// delete sets `need_rebuild`.
         fn remove(
             &mut self,
             key: FdKey,
             poller: &crate::net::raw_sockopt::EpollPoller,
             need_rebuild: &mut bool,
-        ) -> Option<ColdHandleId> {
+        ) -> Option<(ColdHandleId, WatchId)> {
             let watch = self.detach(key)?;
             delete_epoll_watch(poller, &watch.fd, need_rebuild);
-            Some(watch.id)
+            Some((watch.id, watch.watch))
         }
     }
 
-    let mut stale_keys: Vec<FdKey> = Vec::new();
-    let mut invalid_disarms: Vec<(FdKey, ColdHandleId)> = Vec::new();
+    let mut stale_keys: Vec<(FdKey, WatchRefused)> = Vec::new();
+    let mut invalid_disarms: Vec<(FdKey, (ColdHandleId, WatchId))> = Vec::new();
+    // Descriptors the host had no room to watch: tried again soon.
+    let mut retry_keys: Vec<FdKey> = Vec::new();
     let mut watches = Watches::default();
     let mut ready_events: Vec<crate::net::raw_sockopt::EpollReadyEvent> = Vec::new();
     let mut next_token: u64 = 1;
@@ -3309,7 +3360,12 @@ fn run_core_socket_reactor(
             {
                 pass_number = reg.test_hooks.passes_started.fetch_add(1, Ordering::SeqCst) + 1;
             }
-            let dirty = reg.armed.lock().take_nif_dirty();
+            #[cfg(test)]
+            poller
+                .fail_next_ctl
+                .set(reg.test_hooks.fail_next_ctl.swap(0, Ordering::SeqCst));
+            let mut dirty = reg.armed.lock().take_nif_dirty();
+            dirty.extend(retry_keys.drain(..));
             for key in dirty {
                 // Poll the descriptor for its current owner, if that owner has interest.
                 let owner = reg.armed.lock().nif_owner(key);
@@ -3341,15 +3397,19 @@ fn run_core_socket_reactor(
                 {
                     watch.watch = watch_id;
                     if watch.events != events {
-                        if poller
-                            .modify(watch.fd.raw_fd(), events, watch.token)
-                            .is_ok()
-                        {
-                            watch.events = events;
-                        } else {
-                            watches.remove(key, &poller, &mut need_rebuild_poller);
-                            need_rebuild_poller = true;
-                            invalid_disarms.push((key, id));
+                        match poller.modify(watch.fd.raw_fd(), events, watch.token) {
+                            Ok(()) => watch.events = events,
+                            Err(err) => {
+                                let refused = WatchRefused::of(&watch.fd, &err);
+                                watches.remove(key, &poller, &mut need_rebuild_poller);
+                                need_rebuild_poller = true;
+                                match refused {
+                                    WatchRefused::Invalid => {
+                                        invalid_disarms.push((key, (id, watch_id)));
+                                    }
+                                    WatchRefused::Retry => retry_keys.push(key),
+                                }
+                            }
                         }
                     }
                     continue;
@@ -3363,7 +3423,7 @@ fn run_core_socket_reactor(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let Some(fd) = poll_fd else {
-                    invalid_disarms.push((key, id));
+                    invalid_disarms.push((key, (id, watch_id)));
                     continue;
                 };
                 let epoll_fd = fd.raw_fd();
@@ -3379,13 +3439,13 @@ fn run_core_socket_reactor(
                     if !fd.is_valid()
                         || (watches.by_key[&other_key].fd.is_owned() && !fd.is_owned())
                     {
-                        invalid_disarms.push((key, id));
+                        invalid_disarms.push((key, (id, watch_id)));
                         continue;
                     }
-                    if let Some(old_id) =
+                    if let Some(old_owner) =
                         watches.remove(other_key, &poller, &mut need_rebuild_poller)
                     {
-                        invalid_disarms.push((other_key, old_id));
+                        invalid_disarms.push((other_key, old_owner));
                     }
                 }
 
@@ -3394,8 +3454,9 @@ fn run_core_socket_reactor(
                 if next_token == WAKE_TOKEN {
                     next_token = 1;
                 }
-                if add_epoll_watch_checked(&poller, &fd, events, token, &mut need_rebuild_poller) {
-                    watches.insert(
+                match add_epoll_watch_checked(&poller, &fd, events, token, &mut need_rebuild_poller)
+                {
+                    Ok(()) => watches.insert(
                         key,
                         Watch {
                             id,
@@ -3404,13 +3465,13 @@ fn run_core_socket_reactor(
                             events,
                             token,
                         },
-                    );
-                } else {
-                    invalid_disarms.push((key, id));
+                    ),
+                    Err(WatchRefused::Invalid) => invalid_disarms.push((key, (id, watch_id))),
+                    Err(WatchRefused::Retry) => retry_keys.push(key),
                 }
             }
-            for (bad_key, bad_id) in invalid_disarms.drain(..) {
-                reg.fail_and_wake_invalid_poll(bad_key, bad_id);
+            for (bad_key, bad_owner) in invalid_disarms.drain(..) {
+                reg.fail_and_wake_invalid_poll(bad_key, bad_owner);
             }
         }
 
@@ -3435,19 +3496,24 @@ fn run_core_socket_reactor(
             }
             stale_keys.clear();
             for (&key, watch) in &watches.by_key {
-                if !add_epoll_watch_checked(
+                if let Err(refused) = add_epoll_watch_checked(
                     &new_poller,
                     &watch.fd,
                     watch.events,
                     watch.token,
                     &mut need_rebuild_poller,
                 ) {
-                    stale_keys.push(key);
+                    stale_keys.push((key, refused));
                 }
             }
-            for key in stale_keys.drain(..) {
-                if let Some(removed) = watches.detach(key) {
-                    invalid_disarms.push((key, removed.id));
+            for (key, refused) in stale_keys.drain(..) {
+                let removed = watches.detach(key);
+                match (refused, removed) {
+                    (WatchRefused::Retry, _) => retry_keys.push(key),
+                    (WatchRefused::Invalid, Some(w)) => {
+                        invalid_disarms.push((key, (w.id, w.watch)))
+                    }
+                    (WatchRefused::Invalid, None) => {}
                 }
             }
             poller = new_poller;
@@ -3457,8 +3523,8 @@ fn run_core_socket_reactor(
             let Some(reg) = weak_reg.upgrade() else {
                 break;
             };
-            for (bad_key, bad_id) in invalid_disarms.drain(..) {
-                reg.fail_and_wake_invalid_poll(bad_key, bad_id);
+            for (bad_key, bad_owner) in invalid_disarms.drain(..) {
+                reg.fail_and_wake_invalid_poll(bad_key, bad_owner);
             }
             continue;
         }
@@ -3472,7 +3538,11 @@ fn run_core_socket_reactor(
         if rebuild_failed && last_wait_had_orphan {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let wait_timeout_ms = if force_rebuild_poller { 10 } else { -1 };
+        let wait_timeout_ms = if force_rebuild_poller || !retry_keys.is_empty() {
+            10
+        } else {
+            -1
+        };
         #[cfg(test)]
         let injected_failure = weak_reg
             .upgrade()
@@ -3526,7 +3596,7 @@ fn run_core_socket_reactor(
                 last_wait_had_orphan = true;
                 continue;
             };
-            let sampled = watches.by_key[&key].watch;
+            let watch = &watches.by_key[&key];
             let rev = ev.events;
             let err_or_hup = (rev & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0;
             let rd = err_or_hup || (rev & (libc::EPOLLIN as u32)) != 0;
@@ -3540,7 +3610,7 @@ fn run_core_socket_reactor(
             // The sample belongs to the descriptor, not the handle this watch polled
             // for: a select since the wait may have moved its ownership.
             if let Some(i) = interest {
-                let _ = reg.notify_descriptor_ready(key, sampled, i);
+                reg.dispatch_sample(key, (watch.id, watch.watch), watch.fd.is_valid(), i);
             }
         }
     }
@@ -3556,8 +3626,9 @@ fn run_core_socket_reactor(
     let mut watched: Vec<((ColdHandleId, WatchId), FdKey, PollTargetFd, libc::c_short)> =
         Vec::new();
     let mut poll_fds: Vec<libc::pollfd> = Vec::new();
-    // `(polled handle and watch, descriptor, revents)` for each sampled descriptor.
-    let mut ready: Vec<((ColdHandleId, WatchId), FdKey, libc::c_short)> = Vec::new();
+    // `(polled handle and watch, descriptor, donor still valid, revents)` for
+    // each sampled descriptor.
+    let mut ready: Vec<((ColdHandleId, WatchId), FdKey, bool, libc::c_short)> = Vec::new();
     loop {
         if waker.is_stopped() {
             break;
@@ -3600,11 +3671,11 @@ fn run_core_socket_reactor(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let Some(fd) = poll_fd else {
-                    reg.fail_and_wake_invalid_poll(key, id);
+                    reg.fail_and_wake_invalid_poll(key, (id, watch));
                     continue;
                 };
                 if !fd.is_valid() {
-                    reg.fail_and_wake_invalid_poll(key, id);
+                    reg.fail_and_wake_invalid_poll(key, (id, watch));
                     continue;
                 }
                 watched.push(((id, watch), key, fd, events));
@@ -3656,7 +3727,7 @@ fn run_core_socket_reactor(
                 .iter()
                 .zip(&poll_fds[1..])
                 .filter(|(_, pfd)| pfd.revents != 0)
-                .map(|(&(id, key, _, _), pfd)| (id, key, pfd.revents)),
+                .map(|((owner, key, fd, _), pfd)| (*owner, *key, fd.is_valid(), pfd.revents)),
         );
         watched.clear();
         let Some(reg) = weak_reg.upgrade() else {
@@ -3664,13 +3735,13 @@ fn run_core_socket_reactor(
         };
         // The sample belongs to the socket, not the handle it was polled for:
         // a select during the poll may have moved its ownership.
-        for &((id, watch), key, rev) in &ready {
+        for &(owner, key, valid, rev) in &ready {
             if (rev & libc::POLLNVAL) != 0
                 && (rev & (libc::POLLIN | libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0
             {
                 // A handle that selected the socket during the poll is verified
                 // by the next pass instead.
-                reg.fail_and_wake_invalid_poll(key, id);
+                reg.fail_and_wake_invalid_poll(key, owner);
                 continue;
             }
             let err_or_hup = (rev & (libc::POLLERR | libc::POLLHUP)) != 0;
@@ -3683,7 +3754,7 @@ fn run_core_socket_reactor(
                 (false, false) => None,
             };
             if let Some(i) = interest {
-                let _ = reg.notify_descriptor_ready(key, watch, i);
+                reg.dispatch_sample(key, owner, valid, i);
             }
         }
     }
@@ -4551,36 +4622,6 @@ fn is_strict_loopback_ip(ip: std::net::IpAddr) -> bool {
             v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
-}
-
-/// Returns `true` if the current thread's active socket registry uses `CoreNetPolicy::HostUnrestricted`.
-#[must_use]
-pub fn is_current_net_unrestricted() -> bool {
-    current_core_socket_registry().is_net_unrestricted()
-}
-
-/// Checks `current_core_socket_registry().check_net_open(...)` for classic `inet` port drivers.
-#[must_use]
-pub fn check_current_net_open(domain_is_ip: bool, is_raw_or_fd: bool) -> bool {
-    current_core_socket_registry().check_net_open(domain_is_ip, is_raw_or_fd)
-}
-
-/// Checks `current_core_socket_registry().check_net_bind(...)` for classic `inet` port drivers.
-#[must_use]
-pub fn check_current_net_bind(addr: Option<SocketAddr>) -> bool {
-    current_core_socket_registry().check_net_bind(addr)
-}
-
-/// Checks `current_core_socket_registry().check_net_listen(...)` for classic `inet` port drivers.
-#[must_use]
-pub fn check_current_net_listen(bound_addr: Option<SocketAddr>) -> bool {
-    current_core_socket_registry().check_net_listen(bound_addr)
-}
-
-/// Checks `current_core_socket_registry().check_net_egress(...)` for classic `inet` port drivers.
-#[must_use]
-pub fn check_current_net_egress(op: &str, addr: Option<SocketAddr>) -> bool {
-    current_core_socket_registry().check_net_egress(op, addr)
 }
 
 /// `prim_socket:nif_open/4` (`(Domain, Type, Protocol, Opts) -> {ok, SRef} |
@@ -11695,6 +11736,85 @@ mod tests {
         assert_eq!(peer.send(b"new").unwrap(), 3);
         wait_until("the new select", || !fired_selects(&notes).is_empty());
         assert_eq!(fired_selects(&notes), [(sock_ref.id(), 2)]);
+    }
+
+    /// A failure of the watch a handle had before a classic port took the
+    /// descriptor says nothing about the select it made since.
+    #[cfg(all(target_os = "linux", feature = "ports"))]
+    #[test]
+    fn a_stale_watch_failure_leaves_the_handles_new_select() {
+        let (reg, notes) = recording_registry(|_| {});
+        let (donor, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let sock_ref = publish_nodup(&reg, donor.as_raw_fd());
+        let sock = reg.get_socket(sock_ref.id()).unwrap();
+        assert!(sock.register_select(read_select(1)));
+        let [(key, id, watch)] = reg.armed.lock().nif_owners()[..] else {
+            panic!("one armed descriptor");
+        };
+        reg.armed.lock().claim_classic(key, 1, 1, true, false);
+        assert!(sock.register_select(read_select(2)));
+        reg.dispatch_sample(key, (id, watch), false, CoreIoInterest::Read);
+        assert_eq!(fired_selects(&notes), []);
+        assert_eq!(peer.send(b"new").unwrap(), 3);
+        wait_until("the new select", || !fired_selects(&notes).is_empty());
+        assert_eq!(fired_selects(&notes), [(sock_ref.id(), 2)]);
+    }
+
+    /// Readiness sampled for a number's earlier socket is not delivered as
+    /// such: it ends exactly the watch it was sampled for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readiness_of_a_replaced_descriptor_ends_only_its_own_watch() {
+        let (reg, notes) = recording_registry(|_| {});
+        let (donor, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (other, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut number = std::os::fd::OwnedFd::from(donor);
+        let (old_ref, new_ref, sample);
+        {
+            // No reactor pass may see the replaced number before the sample does.
+            let _parked = park_reactor_at(&reg.test_hooks.pass, || reg.wake_reactor());
+            old_ref = publish_nodup(&reg, number.as_raw_fd());
+            let old = reg.get_socket(old_ref.id()).unwrap();
+            assert!(old.register_select(read_select(1)));
+            let [(key, id, watch)] = reg.armed.lock().nif_owners()[..] else {
+                panic!("one armed descriptor");
+            };
+            sample = (key, (id, watch));
+            rustix::io::dup2(&other, &mut number).unwrap();
+            new_ref = publish_nodup(&reg, number.as_raw_fd());
+            let new = reg.get_socket(new_ref.id()).unwrap();
+            assert!(new.register_select(read_select(2)));
+            assert!(!reg.armed.lock().is_current(key));
+            reg.dispatch_sample(sample.0, sample.1, true, CoreIoInterest::Read);
+            assert!(old.control().selects.is_empty());
+            assert!(!new.control().selects.is_empty());
+        }
+        assert_eq!(fired_selects(&notes), [(old_ref.id(), 1)]);
+        assert_eq!(peer.send(b"new").unwrap(), 3);
+        wait_until("the new select", || fired_selects(&notes).len() > 1);
+        assert_eq!(fired_selects(&notes)[1..], [(new_ref.id(), 2)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_select_the_kernel_has_no_room_for_stays_armed() {
+        for errno in [libc::ENOSPC, libc::ENOMEM] {
+            let (reg, notes) = recording_registry(|_| {});
+            let (donor, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let sock_ref = publish_nodup(&reg, donor.as_raw_fd());
+            let sock = reg.get_socket(sock_ref.id()).unwrap();
+            {
+                let _parked = park_reactor_at(&reg.test_hooks.pass, || reg.wake_reactor());
+                reg.test_hooks.fail_next_ctl.store(errno, Ordering::SeqCst);
+                assert!(sock.register_select(read_select(1)));
+            }
+            sync_reactor(&reg);
+            assert_eq!(reg.test_hooks.fail_next_ctl.load(Ordering::SeqCst), 0);
+            assert_eq!(fired_selects(&notes), []);
+            assert_eq!(peer.send(b"pkt").unwrap(), 3);
+            wait_until("the select", || !fired_selects(&notes).is_empty());
+            assert_eq!(fired_selects(&notes), [(sock_ref.id(), 1)]);
+        }
     }
 
     #[cfg(target_os = "linux")]

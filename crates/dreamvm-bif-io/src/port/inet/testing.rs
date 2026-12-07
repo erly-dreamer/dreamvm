@@ -27,6 +27,11 @@ pub(super) struct Harness {
 
 impl Harness {
     pub(super) fn new() -> Self {
+        Self::with_code(|| {})
+    }
+
+    /// A harness that runs `asked` whenever its code server is asked for.
+    pub(super) fn with_code(asked: impl Fn() + Send + Sync + 'static) -> Self {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let dir = PidSlotDirectory::new(
             2,
@@ -43,7 +48,15 @@ impl Harness {
         ));
         let trap = Arc::new(DirectoryIoTrapHost::new(dir, port_atoms.as_port_atom_ids()));
         let code = Arc::new(CodeServer::new());
-        let host = InetHost::new(table, trap, atoms, Arc::new(move || Arc::clone(&code)));
+        let host = InetHost::new(
+            table,
+            trap,
+            atoms,
+            Arc::new(move || {
+                asked();
+                Arc::clone(&code)
+            }),
+        );
         Self {
             host: Arc::new(host),
         }
@@ -62,6 +75,9 @@ impl Harness {
             exit: None,
             unbusy: false,
             finish_close: false,
+            code: (self.host.code)(),
+            denied: Vec::new(),
+            released: None,
         }
     }
 

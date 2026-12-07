@@ -13,6 +13,7 @@ use super::{
     AsyncOp, Ctx, Desc, F_ACTIVE, INFINITY, SEL_READ, Term, addr, be32, deadline_after,
     errno_reply, error, ok, req,
 };
+use crate::net::current_core_socket_registry;
 
 impl Desc {
     pub(super) fn udp_ctl(
@@ -22,12 +23,12 @@ impl Desc {
         data: &[u8],
     ) -> Result<Vec<u8>, u32> {
         let out = match cmd {
-            req::OPEN => self.open(data),
+            req::OPEN => self.open(cx, data),
             req::CLOSE => {
                 self.close_socket();
                 ok(&[])
             }
-            req::CONNECT => self.udp_connect(data),
+            req::CONNECT => self.udp_connect(cx, data),
             req::PACKET_RECV => self.udp_recv_request(cx, data),
             _ => return self.inet_ctl(cx, cmd, data),
         };
@@ -35,7 +36,7 @@ impl Desc {
     }
 
     /// Connect is synchronous for datagrams; empty data dissolves the association.
-    fn udp_connect(&mut self, data: &[u8]) -> Vec<u8> {
+    fn udp_connect(&mut self, cx: &mut Ctx<'_>, data: &[u8]) -> Vec<u8> {
         let Some(fd) = self.socket.clone().filter(|_| self.is_open()) else {
             return error("exbadport");
         };
@@ -56,7 +57,7 @@ impl Desc {
             addr::Addr::Ip(sa) => Some(*sa),
             addr::Addr::Local(_) => None,
         };
-        if !crate::net::check_current_net_egress("connect", ip_sock) {
+        if !cx.permit(current_core_socket_registry().net_egress_verdict("connect", ip_sock)) {
             return error("eacces");
         }
         let Some(os_target) = target.os() else {
@@ -157,7 +158,7 @@ impl Desc {
                 addr::Addr::Ip(sa) => Some(*sa),
                 addr::Addr::Local(_) => None,
             };
-            if !crate::net::check_current_net_egress("sendto", ip_sock) {
+            if !cx.permit(current_core_socket_registry().net_egress_verdict("sendto", ip_sock)) {
                 cx.inet_reply_error(caller, cx.atom("eacces"));
                 return;
             }
@@ -229,14 +230,10 @@ impl Desc {
                     return count;
                 }
                 Err(e) => {
-                    let reason = cx.errno_atom(e);
                     if !self.opts.is_active() {
-                        if let Some(op) = self.op.take() {
-                            cx.async_error(op, reason);
-                        }
-                        self.timer = None;
-                        self.sock_select(SEL_READ, false);
+                        self.udp_recv_failed(cx, e);
                     } else {
+                        let reason = cx.errno_atom(e);
                         cx.tagged(cx.atoms().udp_error, vec![Term::Atom(reason)]);
                     }
                     return count;
@@ -260,6 +257,16 @@ impl Desc {
             }
         }
         count
+    }
+
+    /// A passive receive ends with `err`.
+    pub(super) fn udp_recv_failed(&mut self, cx: &mut Ctx<'_>, err: Errno) {
+        if let Some(op) = self.op.take() {
+            let reason = cx.errno_atom(err);
+            cx.async_error(op, reason);
+        }
+        self.timer = None;
+        self.sock_select(SEL_READ, false);
     }
 
     fn deliver_datagram(

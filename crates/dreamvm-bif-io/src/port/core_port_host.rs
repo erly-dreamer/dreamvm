@@ -2361,9 +2361,11 @@ impl CorePortHost {
                 _ => 0,
             }
         });
-        let result = self.in_call(traces, |host| {
-            self.table
-                .port_command(port, caller_pid, data, packet, flags, host)
+        let result = self.inet.around_command(|| {
+            self.in_call(traces, |host| {
+                self.table
+                    .port_command(port, caller_pid, data, packet, flags, host)
+            })
         })?;
         self.deliver_ram_file_replies(port);
         Ok(result)

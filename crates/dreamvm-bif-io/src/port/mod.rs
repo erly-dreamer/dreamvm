@@ -5,6 +5,10 @@
 
 pub mod core_port_host;
 pub mod errno;
+#[cfg(unix)]
+mod inet;
+#[cfg(not(unix))]
+#[path = "inet_unsupported.rs"]
 mod inet;
 pub mod ram_file;
 pub mod trace_file;

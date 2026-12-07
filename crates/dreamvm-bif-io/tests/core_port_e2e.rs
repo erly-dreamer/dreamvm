@@ -979,3 +979,233 @@ fn fd_port_opens_over_the_standard_streams_only() {
         .is_err()
     );
 }
+
+/// The `inet_drv.c` request numbers below, and what they are offset by.
+#[cfg(unix)]
+mod inet_req {
+    pub const MAGIC: u32 = 0x03f1_a300;
+    pub const OPEN: u32 = 1;
+    pub const BIND: u32 = 6;
+    pub const SETOPTS: u32 = 7;
+    pub const GETOPTS: u32 = 8;
+}
+
+/// The `port_control` replies of a fresh `driver` port in the pinned OTP, one
+/// line of space-separated bytes each. `then` runs with the port bound to `P`.
+#[cfg(unix)]
+fn otp_inet_replies(
+    otp: &OtpInstallation,
+    driver: &str,
+    requests: &[(u32, Vec<u8>)],
+    then: &str,
+) -> Vec<String> {
+    let requests: Vec<String> = requests
+        .iter()
+        .map(|(req, data)| format!("{{{},{data:?}}}", inet_req::MAGIC + req))
+        .collect();
+    let expr = format!(
+        "P = open_port({{spawn_driver, \"{driver}\"}}, [binary]), \
+         Show = fun(R) -> io:format(\"~w~n\", [binary_to_list(iolist_to_binary(R))]) end, \
+         [Show(port_control(P, C, D)) || {{C, D}} <- [{}]], {then} halt().",
+        requests.join(",")
+    );
+    let out = Command::new(otp.executable("erl").expect("erl executable"))
+        .stdin(Stdio::null())
+        .env("ERL_CRASH_DUMP", "/dev/null")
+        .args(["-noshell", "-eval", &expr])
+        .output()
+        .expect("run erl inet oracle");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "erl failed on {expr}: {stdout}");
+    stdout.lines().map(|l| l.replace(',', ", ")).collect()
+}
+
+/// DREAM's `tcp_inet` and `udp_inet` answer option requests as the pinned
+/// drivers do, where `inet`'s own calls do not reach them in the same order.
+#[cfg(unix)]
+#[test]
+fn inet_option_replies_match_the_pinned_drivers() {
+    use dreamvm_bif_io::InetProto;
+    use inet_req::{BIND, GETOPTS, MAGIC, OPEN, SETOPTS};
+
+    const MULTICAST_IF: u8 = 11;
+    const ACTIVE: u8 = 22;
+    const MODE: u8 = 24;
+    const UNKNOWN: u8 = 200;
+    let rec = |code: u8, value: i32| [&[code][..], &value.to_be_bytes()].concat();
+    let raw = |level: i32, name: i32| {
+        let header = [34];
+        let len = 4i32.to_be_bytes();
+        [
+            &header[..],
+            &level.to_be_bytes(),
+            &name.to_be_bytes(),
+            &[0],
+            &len,
+        ]
+        .concat()
+    };
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let dir = PidSlotDirectory::new(
+        2,
+        atoms.intern("kill"),
+        atoms.intern("killed"),
+        atoms.intern("noproc"),
+    );
+    let host = CorePortHost::new(Arc::clone(&dir), &atoms, fresh_code_server(), 64, 65_536);
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let mut owner = make_actor(owner_pid);
+    let mut wheel = LocalTimerWheel::new(1);
+    let control = |port: RawWord, req: u32, data: &[u8]| {
+        host.port_control(port, owner_pid, MAGIC + req, data, &mut Vec::new())
+            .expect("port_control")
+    };
+    let open = |proto: InetProto| {
+        let name = CorePortOpenName::Inet(proto, b"inet".to_vec());
+        let opts = CorePortOpenOpts {
+            binary_mode: true,
+            ..Default::default()
+        };
+        host.open_port(0, owner_pid, name, opts).expect("open port")
+    };
+    let replies = |port: RawWord, requests: &[(u32, Vec<u8>)]| -> Vec<String> {
+        requests
+            .iter()
+            .map(|(req, data)| format!("{:?}", control(port, *req, data)))
+            .collect()
+    };
+    let otp = discover_otp();
+
+    // Before OPEN the driver has no socket type, so it ignores the options of
+    // one: high_watermark, low_watermark, send_timeout, delay_send,
+    // send_timeout_close, and UDP's read_packets.
+    let stream = vec![27, 28, 30, 31, 35];
+    let stream_set: Vec<u8> = stream.iter().flat_map(|&code| rec(code, 1)).collect();
+    let tcp_requests = [
+        (SETOPTS, stream_set.clone()),
+        (GETOPTS, stream.clone()),
+        (OPEN, vec![1, 1, 1]),
+        (GETOPTS, stream.clone()),
+        (SETOPTS, stream_set),
+        (GETOPTS, stream),
+    ];
+    let udp_requests = [
+        (SETOPTS, rec(33, 0)),
+        (GETOPTS, vec![33]),
+        (OPEN, vec![1, 2, 2]),
+        (GETOPTS, vec![33]),
+        (SETOPTS, rec(33, 0)),
+    ];
+    let tcp = replies(open(InetProto::Tcp), &tcp_requests);
+    let udp = replies(open(InetProto::Udp), &udp_requests);
+    assert_eq!(tcp[1], "[1]");
+    assert_eq!(udp[1], "[1]");
+    if let Some(otp) = &otp {
+        assert_eq!(tcp, otp_inet_replies(otp, "tcp_inet", &tcp_requests, ""));
+        assert_eq!(udp, otp_inet_replies(otp, "udp_inet", &udp_requests, ""));
+    }
+
+    // The kernel gets a multicast interface in network order, as `raw` reads it
+    // back. OTP's own `multicast_if` reply has the family where the value ends
+    // and leaves the value's bytes unset; DREAM puts the interface there.
+    #[cfg(target_os = "linux")]
+    for (family, value, raw_get, interface) in [
+        (
+            1,
+            i32::from_be_bytes([127, 0, 0, 1]),
+            raw(libc::IPPROTO_IP, libc::IP_MULTICAST_IF),
+            [127, 0, 0, 1],
+        ),
+        (
+            2,
+            1i32.to_be(),
+            raw(libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_IF),
+            [0, 0, 0, 1],
+        ),
+    ] {
+        let requests = [
+            (OPEN, vec![family, 2, 2]),
+            (SETOPTS, rec(MULTICAST_IF, value)),
+            (GETOPTS, raw_get),
+            (GETOPTS, vec![MULTICAST_IF, MODE]),
+        ];
+        let port = open(InetProto::Udp);
+        if control(port, OPEN, &[family, 2, 2]) != [1] {
+            continue; // No IPv6 on this host.
+        }
+        let port = open(InetProto::Udp);
+        let ours = replies(port, &requests);
+        let reply = |value: [u8; 4]| {
+            let tail = [&[0, 0, 0, family][..], &rec(MODE, 0)].concat();
+            [&[1, MULTICAST_IF][..], &value, &tail].concat()
+        };
+        assert_eq!(ours[3], format!("{:?}", reply(interface)));
+        let Some(otp) = &otp else { continue };
+        // `inet:getopts/2` decodes those unset bytes, whatever they are.
+        let wrapper = "{ok, [{multicast_if, _}, {mode, list}]} = \
+                       inet:getopts(P, [multicast_if, mode]),";
+        let theirs = otp_inet_replies(otp, "udp_inet", &requests, wrapper);
+        assert_eq!(ours[..3], theirs[..3]);
+        let around_value = |line: &str| -> Vec<String> {
+            let bytes: Vec<String> = line
+                .trim_matches(['[', ']'])
+                .split(", ")
+                .map(str::to_owned)
+                .collect();
+            [&bytes[..2], &bytes[6..]].concat()
+        };
+        assert_eq!(around_value(&ours[3]), around_value(&theirs[3]));
+    }
+
+    // A SETOPTS that fails after `{active, true}` leaves the socket active but
+    // unread, until a later one changes the mode again.
+    let failing = [
+        (OPEN, vec![1, 2, 2]),
+        (SETOPTS, [rec(ACTIVE, 1), rec(UNKNOWN, 1)].concat()),
+        (GETOPTS, vec![ACTIVE]),
+    ];
+    let port = open(InetProto::Udp);
+    let mut ours = replies(port, &failing);
+    let [1, hi, lo] = control(port, BIND, &[1, 0, 0, 127, 0, 0, 1])[..] else {
+        panic!("bind");
+    };
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+    let to = ("127.0.0.1", u16::from_be_bytes([hi, lo]));
+    sender.send_to(b"x", to).expect("send");
+    let quiet = Duration::from_millis(200);
+    for (modes, wait) in [
+        (&[][..], quiet),
+        (&[1][..], quiet),
+        (&[0, 1][..], Duration::from_secs(5)),
+    ] {
+        for &mode in modes {
+            assert_eq!(control(port, SETOPTS, &rec(ACTIVE, mode)), [1]);
+        }
+        let count = wait_for_msgs(&mut owner, &dir, &mut wheel, 1, wait).len();
+        ours.push(format!("[{count}]"));
+    }
+    assert_eq!(
+        ours[1..],
+        [
+            "[0, 101, 105, 110, 118, 97, 108]",
+            "[1, 22, 0, 0, 0, 1]",
+            "[0]",
+            "[0]",
+            "[1]"
+        ]
+    );
+    if let Some(otp) = &otp {
+        let then = format!(
+            "<<1, To:16>> = iolist_to_binary(port_control(P, {}, [1,0,0,127,0,0,1])), \
+             {{ok, S}} = gen_udp:open(0, []), ok = gen_udp:send(S, {{127,0,0,1}}, To, \"x\"), \
+             Count = fun(Ms) -> \
+                 [port_control(P, {}, [22,0,0,0,M]) || M <- Ms], \
+                 Show([receive {{udp, P, _, _, _}} -> 1 after 500 -> 0 end]) end, \
+             Count([]), Count([1]), Count([0,1]),",
+            MAGIC + BIND,
+            MAGIC + SETOPTS
+        );
+        assert_eq!(ours, otp_inet_replies(otp, "udp_inet", &failing, &then));
+    }
+}
