@@ -33,8 +33,8 @@ dreamvm mix test test/my_app/pricing_test.exs --seed 0
 `dreamvm mix` first builds and loads the Rust crates in your project and in the
 Mix dependencies active for that environment, so tests call `#[bif]` functions
 directly. A test that runs `mix` in the same project and environment reuses
-them; one that runs `mix` in another project gets that project's crates
-instead. See the
+them while the dependencies and `dreamvm.toml` stay the same; one that runs
+`mix` in another project gets that project's crates instead. See the
 [first Rust function walkthrough](elixir-with-rust.md#call-your-first-rust-function-from-a-mix-project).
 
 To run your Mix test suite on the assembled DREAM runtime with statically

@@ -20,14 +20,14 @@ use dreamvm_host_runtime::config::unified::{
     ResolvedDreamConfig, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
     load_and_resolve_unified, rebar3_profile,
 };
+use dreamvm_host_runtime::dev_reload::builder::{build_dev_leaf_cdylib_with, manifest_inside};
 use dreamvm_host_runtime::dev_reload::{
-    DevReloadRegistry, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
-    parse_leaf_manifest,
+    DevReloadRegistry, DiscoveredLeafCrate, discover_leaf_rust_crates, parse_leaf_manifest,
 };
 use dreamvm_runner::toolchain::{self, MixOutput};
 
-use crate::companions::{self, LeafExports, StagedGeneration};
-use crate::mix_graph::{GraphLeaf, MixGraph, canonical};
+use crate::companions::{self, Generation, LeafExports, StagedGeneration};
+use crate::mix_graph::{GraphLeaf, MixGraph, MixGraphId, canonical};
 
 /// Process-list variable naming leaf `cdylib`s a child `dreamvm` loads at startup.
 pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
@@ -97,6 +97,10 @@ pub(crate) struct NativePrep {
     pub companion_ebin: Option<PathBuf>,
     /// The stubs in `companion_ebin`.
     pub companions: Vec<CompanionModuleInput>,
+    /// The Mix projects the crates were found in.
+    pub graphs: Vec<MixGraphId>,
+    /// Keeps the files of the generation from being removed.
+    pub in_use: Option<std::fs::File>,
 }
 
 /// What [`NativePrep`] is made from.
@@ -113,6 +117,9 @@ pub(crate) struct NativeInputs {
     pub rust_dir: Option<PathBuf>,
     /// Compiled BEAM directories a companion stub must not shadow.
     pub ebins: Vec<PathBuf>,
+    /// The Mix projects among the inputs, whose compiled modules and source
+    /// files a stub must not shadow either.
+    pub graphs: Vec<MixGraph>,
 }
 
 impl Project {
@@ -162,23 +169,32 @@ impl Project {
         Self::resolve(start_dir, subcommand, &cli, &env)
     }
 
-    /// [`Project::discover_in`] from the files around `start_dir` alone,
-    /// ignoring a manifest, configuration, or profile an enclosing `dreamvm`
-    /// exported for another project.
+    /// [`Project::discover_in`] with the environment `lookup` reads, or from
+    /// the files around `start_dir` alone when `ambient` is false, ignoring
+    /// what an enclosing `dreamvm` exported for another project.
     ///
     /// # Errors
     ///
     /// As [`Project::discover`].
-    pub(crate) fn discover_from_files(
+    pub(crate) fn discover_with(
         start_dir: &Path,
         subcommand: SubcommandKind,
+        ambient: bool,
+        lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Option<Self>, String> {
-        let env = UnifiedEnvOverrides::from_lookup(|name| match name {
-            "DREAMVM_MANIFEST" | "DREAMVM_CONFIG" | "DREAMVM_PROFILE" => None,
-            _ => std::env::var_os(name),
-        })
-        .map_err(|error| error.to_string())?;
-        Self::resolve(start_dir, subcommand, &UnifiedCliOverrides::default(), &env)
+        let exported = [
+            "DREAMVM_MANIFEST",
+            "DREAMVM_CONFIG",
+            "DREAMVM_PROFILE",
+            "DREAMVM_PROJECT_LOCKED",
+        ];
+        let lookup = |name: &str| lookup(name).filter(|_| ambient || !exported.contains(&name));
+        let env = UnifiedEnvOverrides::from_lookup(lookup).map_err(|error| error.to_string())?;
+        let cli = UnifiedCliOverrides {
+            locked: lookup("DREAMVM_PROJECT_LOCKED").is_some_and(|value| value == "1"),
+            ..UnifiedCliOverrides::default()
+        };
+        Self::resolve(start_dir, subcommand, &cli, &env)
     }
 
     fn resolve(
@@ -391,7 +407,12 @@ impl Project {
                 leaves.extend(discover_leaf_rust_crates(&project.dir)?);
             }
         }
-        if let Some(manifest) = self.rust_manifest() {
+        // Only `[rust] manifest` may lead out of the project through a link.
+        let manifest = match self.config().rust_manifest {
+            Some(_) => self.rust_manifest(),
+            None => manifest_inside(&self.dir, &self.dir),
+        };
+        if let Some(manifest) = manifest {
             leaves.extend(parse_leaf_manifest(&manifest)?);
         }
         let mut seen = Vec::new();
@@ -406,37 +427,46 @@ impl Project {
 
     /// Fetch Mix dependencies that were never fetched, then build the Rust
     /// crates of the project and its active Mix packages, with their companion
-    /// `.beam` stubs.
+    /// `.beam` stubs. `task` is the Mix task, with its arguments, that will run
+    /// with them.
     ///
     /// # Errors
     ///
     /// Returns the compiler diagnostics of the first crate that fails to
     /// build, or why its companions cannot be published.
-    pub(crate) fn prepare_native(&self, mix_env: &str) -> Result<NativePrep, String> {
+    pub(crate) fn prepare_native(
+        &self,
+        mix_env: &str,
+        task: &[String],
+    ) -> Result<NativePrep, String> {
         for project in self.beam_projects() {
             if project.kind == BeamProjectKind::Mix {
                 let build = MixBuild::new(mix_env).with_process_build_path();
                 fetch_mix_deps(&project, &build, &self.child_env(mix_env, None))?;
             }
         }
-        self.native_inputs(mix_env)?.prepare()
+        self.native_inputs(mix_env, task)?.prepare()
     }
 
     /// The crates [`Project::prepare_native`] builds.
     ///
     /// # Errors
     ///
-    /// As [`Project::leaf_crates`].
-    pub(crate) fn native_inputs(&self, mix_env: &str) -> Result<NativeInputs, String> {
-        let graphs: Vec<MixGraph> = self
+    /// As [`Project::leaf_crates`], and when Mix cannot read a project.
+    pub(crate) fn native_inputs(
+        &self,
+        mix_env: &str,
+        task: &[String],
+    ) -> Result<NativeInputs, String> {
+        let graphs = self
             .beam_projects()
             .iter()
             .filter(|project| {
                 project.kind == BeamProjectKind::Mix && project.dir.join("mix.exs").is_file()
             })
-            .filter_map(|project| probe_or_note(&project.dir, mix_env))
-            .collect();
-        self.native_inputs_with(mix_env, &graphs)
+            .map(|project| probe_mix(&project.dir, mix_env, task))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.native_inputs_with(mix_env, graphs)
     }
 
     /// [`Project::native_inputs`] for Mix projects already resolved to `graphs`.
@@ -447,7 +477,7 @@ impl Project {
     pub(crate) fn native_inputs_with(
         &self,
         mix_env: &str,
-        graphs: &[MixGraph],
+        graphs: Vec<MixGraph>,
     ) -> Result<NativeInputs, String> {
         let mut leaves: Vec<GraphLeaf> = self
             .leaf_crates()?
@@ -457,16 +487,14 @@ impl Project {
                 fetched: false,
             })
             .collect();
-        for graph in graphs {
+        for graph in &graphs {
             leaves.extend(graph.leaf_crates()?);
         }
         // The same crate may be spelled two ways; the first spelling wins.
         let mut seen = std::collections::BTreeSet::new();
         leaves.retain(|found| seen.insert(canonical(&found.leaf.manifest_path)));
         let mut inputs = self.inputs_for(mix_env, leaves);
-        inputs
-            .ebins
-            .extend(graphs.iter().flat_map(MixGraph::ebin_dirs));
+        inputs.graphs = graphs;
         Ok(inputs)
     }
 
@@ -483,6 +511,7 @@ impl Project {
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
             ebins: self.ebin_dirs(mix_env),
+            graphs: Vec::new(),
         }
     }
 
@@ -555,25 +584,24 @@ impl BeamProject {
     /// # Errors
     ///
     /// As [`Project::prepare_native`].
-    pub(crate) fn prepare_native(&self, mix_env: &str) -> Result<NativePrep, String> {
+    pub(crate) fn prepare_native(
+        &self,
+        mix_env: &str,
+        task: &[String],
+    ) -> Result<NativePrep, String> {
         if self.kind != BeamProjectKind::Mix {
             return Ok(NativePrep::default());
         }
         let build = MixBuild::new(mix_env).with_process_build_path();
         fetch_mix_deps(self, &build, &[])?;
-        match probe_or_note(&self.dir, mix_env) {
-            Some(graph) => NativeInputs::for_mix(&self.dir, &graph)?.prepare(),
-            None => Ok(NativePrep::default()),
-        }
+        NativeInputs::for_mix(&self.dir, probe_mix(&self.dir, mix_env, task)?)?.prepare()
     }
 }
 
-/// The Mix graph of `mix_dir` under `mix_env`, or `None` after a note when Mix
-/// cannot read the project. The Mix command that follows reports why in full.
-pub(crate) fn probe_or_note(mix_dir: &Path, mix_env: &str) -> Option<MixGraph> {
-    MixGraph::probe(mix_dir, &[], &[("MIX_ENV", mix_env)])
-        .inspect_err(|reason| note_unreadable_mix(mix_dir, reason))
-        .ok()
+/// The Mix graph of `mix_dir` for `task` under `mix_env`.
+fn probe_mix(mix_dir: &Path, mix_env: &str, task: &[String]) -> Result<MixGraph, String> {
+    MixGraph::probe(mix_dir, task, &[("MIX_ENV", mix_env)])
+        .map_err(|error| error.in_project(mix_dir))
 }
 
 /// Says that Mix cannot read `mix_dir`, so its dependencies' crates are skipped.
@@ -595,6 +623,7 @@ impl NativeInputs {
             companion_modules: None,
             rust_dir: None,
             ebins: Vec::new(),
+            graphs: Vec::new(),
         }
     }
 
@@ -603,9 +632,9 @@ impl NativeInputs {
     /// # Errors
     ///
     /// As [`MixGraph::leaf_crates`].
-    pub(crate) fn for_mix(mix_dir: &Path, graph: &MixGraph) -> Result<Self, String> {
+    pub(crate) fn for_mix(mix_dir: &Path, graph: MixGraph) -> Result<Self, String> {
         let mut inputs = Self::new(mix_dir, graph.leaf_crates()?);
-        inputs.ebins = graph.ebin_dirs();
+        inputs.graphs = vec![graph];
         Ok(inputs)
     }
 
@@ -621,11 +650,16 @@ impl NativeInputs {
     pub(crate) fn prepare(&self) -> Result<NativePrep, String> {
         if self.leaves.is_empty() {
             let modules = self.companion_modules(&[], true)?;
-            let ebin = self.publish_companions(&modules)?;
+            let generation = self.publish_companions(&modules)?;
+            let (companion_ebin, in_use) = generation
+                .map(|generation| (generation.ebin, generation.in_use))
+                .unzip();
             return Ok(NativePrep {
                 cdylibs: Vec::new(),
-                companion_ebin: ebin,
+                companion_ebin: companion_ebin.flatten(),
                 companions: modules,
+                graphs: self.graph_ids(),
+                in_use,
             });
         }
         let mut names = std::collections::BTreeMap::new();
@@ -654,14 +688,15 @@ impl NativeInputs {
                 continue;
             }
             eprintln!("dreamvm: building Rust crate `{}`", leaf.package_name);
-            let built = build_dev_leaf_cdylib(
+            let built = build_dev_leaf_cdylib_with(
                 leaf,
                 &dirs.dream_crates_dir,
                 &dirs.work_dir,
                 &dirs.cargo_target_dir,
+                |cdylib| staged.add_cdylib(cdylib),
             );
             match built {
-                Ok(cdylib) => libraries.push((leaf, staged.add_cdylib(&cdylib)?)),
+                Ok(cdylib) => libraries.push((leaf, cdylib)),
                 Err(diagnostics) => {
                     let mut message = format!("Rust crate `{}` failed to build", leaf.package_name);
                     for d in &diagnostics {
@@ -680,14 +715,31 @@ impl NativeInputs {
 
         let exports = self.read_exports(&libraries, &dirs.work_dir)?;
         let modules = self.companion_modules(&exports, true)?;
-        companions::check_collisions(&modules, &self.ebins)?;
+        self.check_collisions(&modules)?;
         self.add_beams(&mut staged, &modules)?;
         let generation = staged.publish()?;
         Ok(NativePrep {
             cdylibs: generation.cdylibs,
             companion_ebin: generation.ebin,
             companions: modules,
+            graphs: self.graph_ids(),
+            in_use: Some(generation.in_use),
         })
+    }
+
+    fn graph_ids(&self) -> Vec<MixGraphId> {
+        self.graphs.iter().map(MixGraph::id).collect()
+    }
+
+    /// Refuse a stub that would hide a module the project compiles, whether or
+    /// not it has been compiled yet, or one of the runtime's.
+    fn check_collisions(&self, modules: &[CompanionModuleInput]) -> Result<(), String> {
+        let mut ebins = self.ebins.clone();
+        ebins.extend(self.graphs.iter().flat_map(MixGraph::ebin_dirs));
+        companions::check_collisions(modules, &ebins)?;
+        self.graphs
+            .iter()
+            .try_for_each(|graph| companions::check_source_collisions(modules, graph))
     }
 
     /// What each library registers, read by loading it into this process once
@@ -697,13 +749,7 @@ impl NativeInputs {
         libraries: &[(&DiscoveredLeafCrate, PathBuf)],
         work_dir: &Path,
     ) -> Result<Vec<LeafExports>, String> {
-        let wanted = |leaf: &DiscoveredLeafCrate| match &self.companion_modules {
-            // Rustler functions belong to the Elixir module that loads them.
-            None => leaf.uses_dream_sdk,
-            Some(list) => !list.is_empty(),
-        };
-        let mut libraries = libraries.iter().filter(|(leaf, _)| wanted(leaf)).peekable();
-        if libraries.peek().is_none() {
+        if libraries.is_empty() {
             return Ok(Vec::new());
         }
         let scratch = tempfile::Builder::new()
@@ -712,10 +758,11 @@ impl NativeInputs {
             .map_err(|error| format!("cannot write {}: {error}", work_dir.display()))?;
         let registry = new_leaf_registry(scratch.path());
         libraries
+            .iter()
             .map(|(leaf, library)| {
                 registry
                     .load_crate_generation(&leaf.crate_ident, library)
-                    .map(|report| LeafExports::from_report(&leaf.package_name, &report))
+                    .map(|report| LeafExports::from_report(leaf, &report))
                     .map_err(|error| {
                         format!("cannot load Rust crate `{}`: {error}", leaf.package_name)
                     })
@@ -736,15 +783,11 @@ impl NativeInputs {
         complete: bool,
     ) -> Result<Vec<CompanionModuleInput>, String> {
         let selection = self.companion_modules.as_deref();
-        let Some(listed) = selection else {
-            return companions::companion_modules(None, exports);
+        let listed = match selection {
+            Some(listed) if !listed.is_empty() && (!complete || self.leaves.is_empty()) => listed,
+            _ => return companions::companion_modules(selection, exports),
         };
-        if listed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if complete && !self.leaves.is_empty() {
-            return companions::companion_modules(selection, exports);
-        }
+        companions::check_owners(exports)?;
         let mut roots: Vec<PathBuf> = self
             .leaves
             .iter()
@@ -755,7 +798,7 @@ impl NativeInputs {
     }
 
     /// Publish `modules`, and the LiveView adapter when a crate uses
-    /// `dreamvm-liveview`, without any libraries. Returns their directory.
+    /// `dreamvm-liveview`, without any libraries. `None` when there are none.
     ///
     /// # Errors
     ///
@@ -764,15 +807,15 @@ impl NativeInputs {
     pub(crate) fn publish_companions(
         &self,
         modules: &[CompanionModuleInput],
-    ) -> Result<Option<PathBuf>, String> {
-        companions::check_collisions(modules, &self.ebins)?;
+    ) -> Result<Option<Generation>, String> {
+        self.check_collisions(modules)?;
         if modules.is_empty() && !self.uses_liveview() {
             companions::clear(&self.dir)?;
             return Ok(None);
         }
         let mut staged = StagedGeneration::new(&self.dir)?;
         self.add_beams(&mut staged, modules)?;
-        Ok(staged.publish()?.ebin)
+        staged.publish().map(Some)
     }
 
     fn add_beams(
@@ -1054,13 +1097,11 @@ pub(crate) fn mix_command(
     let mut command =
         toolchain::mix_command(dir, build, tool).map_err(|error| error.to_string())?;
     apply_child_env(&mut command, envs);
-    let unprepared = NativePrep::default();
-    let native = native.unwrap_or(&unprepared);
-    if let Some(generated) = native.companion_aflags() {
+    if let Some(generated) = native.and_then(NativePrep::companion_aflags) {
         let aflags = join_aflags(&generated, crate::mix_cmd::user_aflags());
         command.env("ERL_AFLAGS", aflags);
     }
-    if let Some(receipt) = crate::mix_cmd::child_receipt(dir, &build.env, None, native)? {
+    if let Some(receipt) = crate::mix_cmd::child_receipt(dir, &build.env, envs, native)? {
         command.env(crate::mix_cmd::RECEIPT_ENV, receipt);
     }
     Ok(command)
@@ -1296,6 +1337,8 @@ fn resolve_dream_crates_dir(work_dir: &Path) -> Result<PathBuf, String> {
     }
     let extracted_root = work_dir.join("runtime-source");
     let crates_dir = extracted_root.join(".dreamvm/source/dreamvm/crates");
+    // Another `dreamvm` may still be unpacking them.
+    let _lock = companions::lock_file(&work_dir.join("runtime-source.lock"))?;
     if !has_shim(&crates_dir) {
         std::fs::create_dir_all(&extracted_root)
             .map_err(|error| format!("cannot create the runtime source directory: {error}"))?;
@@ -1310,7 +1353,7 @@ pub(crate) fn new_leaf_registry(generations_dir: &Path) -> DevReloadRegistry {
     dreamvm_rustler_shim::__private::dev_reload_registry(generations_dir)
 }
 
-/// The registry of the crates [`preload_cdylibs_from_env`] loads, and the
+/// The registry of the crates [`preload_cdylibs`] loads, and the
 /// directory holding their libraries.
 static PRELOADED: OnceLock<(Arc<DevReloadRegistry>, tempfile::TempDir)> = OnceLock::new();
 
@@ -1320,7 +1363,7 @@ pub(crate) fn preloaded_registry() -> Option<Arc<DevReloadRegistry>> {
     (!registry.loaded_crates().is_empty()).then(|| Arc::clone(registry))
 }
 
-/// Whether [`preload_cdylibs_from_env`] loaded a crate into this process.
+/// Whether [`preload_cdylibs`] loaded a crate into this process.
 pub(crate) fn has_preloaded_crates() -> bool {
     preloaded_registry().is_some()
 }
@@ -1332,9 +1375,22 @@ pub(crate) fn has_preloaded_crates() -> bool {
 ///
 /// Returns a message naming the library that failed to load.
 pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
-    let Some(list) = std::env::var_os(PRELOAD_CDYLIBS_ENV).filter(|list| !list.is_empty()) else {
+    match std::env::var_os(PRELOAD_CDYLIBS_ENV).filter(|list| !list.is_empty()) {
+        Some(list) => preload_cdylibs(std::env::split_paths(&list)),
+        None => Ok(()),
+    }
+}
+
+/// [`preload_cdylibs_from_env`] for the libraries `cdylibs`.
+///
+/// # Errors
+///
+/// Returns a message naming the library that failed to load.
+pub(crate) fn preload_cdylibs(cdylibs: impl Iterator<Item = PathBuf>) -> Result<(), String> {
+    let mut cdylibs = cdylibs.peekable();
+    if cdylibs.peek().is_none() {
         return Ok(());
-    };
+    }
     let (registry, _generations) = match PRELOADED.get() {
         Some(pair) => pair,
         None => {
@@ -1349,7 +1405,9 @@ pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
                 .expect("PRELOADED was just initialized or populated concurrently")
         }
     };
-    for cdylib in std::env::split_paths(&list) {
+    for cdylib in cdylibs {
+        // The generation is in use until this process exits.
+        std::mem::forget(companions::hold_library(&cdylib));
         let name = DiscoveredLeafCrate::crate_ident_of_cdylib(&cdylib).unwrap_or("leaf");
         registry
             .load_crate_generation(name, &cdylib)
@@ -1493,17 +1551,22 @@ mod tests {
         write(&tmp.path().join("mix.exs"), "");
         let native = tmp.path().join("native/pulse_views");
         write(&native.join("src/lib.rs"), "");
+        for sdk in ["dreamvm", "dreamvm-liveview"] {
+            let sdk_dir = tmp.path().join("sdk").join(sdk);
+            write(&sdk_dir.join("src/lib.rs"), "");
+            write(
+                &sdk_dir.join("Cargo.toml"),
+                &format!("[package]\nname = {sdk:?}\nversion = \"0.1.0\"\n"),
+            );
+        }
         for (deps, expected) in [
             (
-                "dreamvm = { path = \"../../../../crates/dreamvm\" }\n\
-                 dreamvm-liveview = { path = \"../../../../crates/dreamvm-liveview\" }\n",
+                "dreamvm = { path = \"../../sdk/dreamvm\" }\n\
+                 dreamvm-liveview = { path = \"../../sdk/dreamvm-liveview\" }\n",
                 true,
             ),
             ("dreamvm-liveview = \"=0.1.0-dev\"\n", true),
-            (
-                "dreamvm = { path = \"../../../../crates/dreamvm\" }\n",
-                false,
-            ),
+            ("dreamvm = { path = \"../../sdk/dreamvm\" }\n", false),
         ] {
             write(
                 &native.join("Cargo.toml"),
@@ -1513,9 +1576,10 @@ mod tests {
                 ),
             );
             let project = load(tmp.path());
-            let inputs = project.native_inputs_with("dev", &[]).unwrap();
+            let inputs = project.native_inputs_with("dev", Vec::new()).unwrap();
             assert_eq!(inputs.leaves.len(), 1, "{deps}");
-            let ebin = inputs.publish_companions(&[]).unwrap();
+            let published = inputs.publish_companions(&[]).unwrap();
+            let ebin = published.and_then(|generation| generation.ebin);
             assert_eq!(ebin.is_some(), expected, "{deps}");
             if let Some(ebin) = ebin {
                 for (beam, bytes) in [
@@ -1529,6 +1593,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `dreamvm dev` goes on when a crate does not compile.
+    #[test]
+    fn an_incomplete_build_still_refuses_two_owners_of_one_module() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("src/lib.rs"),
+            "#[bif(module = \"shared\", typed)]\nfn a() -> i64 { 1 }\n",
+        );
+        let mut inputs = NativeInputs::new(tmp.path(), Vec::new());
+        inputs.rust_dir = Some(tmp.path().to_path_buf());
+        inputs.companion_modules = Some(vec!["shared".to_owned()]);
+        let one = LeafExports::for_test("one", "shared");
+        let two = LeafExports::for_test("two", "shared");
+        let modules = inputs.companion_modules(std::slice::from_ref(&one), false);
+        assert_eq!(modules.unwrap().len(), 1);
+        let error = inputs.companion_modules(&[one, two], false).unwrap_err();
+        assert!(
+            error.contains("both define the BEAM module `shared`"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_configured_manifest_may_lead_out_of_the_project() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        for name in ["group/linked", "manifest", "configured"] {
+            write(&outside.join(name).join("src/lib.rs"), "");
+            write(
+                &outside.join(name).join("Cargo.toml"),
+                &format!(
+                    "[workspace]\n[package]\nname = {:?}\nversion = \"0.1.0\"\n[dependencies]\n\
+                     dreamvm = \"=0.1.0-dev\"\n",
+                    name.replace('/', "-")
+                ),
+            );
+        }
+        let app = tmp.path().join("app");
+        write(&app.join("src/lib.rs"), "");
+        symlink(outside.join("group"), app.join("native")).unwrap();
+        symlink(outside.join("manifest/Cargo.toml"), app.join("Cargo.toml")).unwrap();
+        let project = "[project]\nname = \"app\"\nruntime = \"elixir\"\n";
+        write(&app.join("dreamvm.toml"), project);
+        let found = || -> Vec<String> {
+            let inputs = load(&app).native_inputs_with("dev", Vec::new()).unwrap();
+            let names = inputs
+                .leaves
+                .into_iter()
+                .map(|found| found.leaf.package_name);
+            names.collect()
+        };
+        assert_eq!(found(), Vec::<String>::new());
+        write(
+            &app.join("dreamvm.toml"),
+            &format!("{project}[rust]\nmanifest = \"../outside/configured/Cargo.toml\"\n"),
+        );
+        assert_eq!(found(), ["configured"]);
     }
 
     #[test]

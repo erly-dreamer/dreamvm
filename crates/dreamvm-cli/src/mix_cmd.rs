@@ -1,11 +1,12 @@
 //! `dreamvm mix` and the linked `mix` command: prepare the project's Rust
 //! crates, then run Mix with them loaded.
 //!
-//! Preparation happens once per project and environment. The result reaches
-//! Mix, and every `mix` it starts, as a [`MixPrepReceipt`] in
-//! `DREAMVM_MIX_PREP_RECEIPT`. A nested `mix` reuses it only for the same
-//! project, environment, and target, so a test that runs `mix` in another
-//! project prepares that project's own crates.
+//! The prepared crates reach Mix, and every `mix` it starts, as a
+//! [`MixPrepReceipt`] in `DREAMVM_MIX_PREP_RECEIPT`. A nested `mix` asks Mix
+//! what its own task resolves to and reuses the crates only when that, the
+//! DREAM configuration, and the prepared files are all unchanged. Otherwise it
+//! prepares again, so a test that runs `mix` in another project gets that
+//! project's crates.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -15,95 +16,79 @@ use dreamvm_host_runtime::config::unified::SubcommandKind;
 use dreamvm_host_runtime::dev_reload::{AbiStamp, DevReloadRegistry};
 use dreamvm_runner::{RunnerCommand, RuntimeBundleProvider};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
-use crate::companions::FileStamp;
-use crate::mix_graph::{GRAPH_PROBE_ENV, MixGraph, canonical};
-use crate::project::{NativeInputs, NativePrep, PRELOAD_CDYLIBS_ENV, Project};
+use crate::companions::GenerationManifest;
+use crate::mix_graph::{GRAPH_PROBE_ENV, MixGraph, MixGraphId, canonical, task_digest};
+use crate::project::{
+    NativeInputs, NativePrep, PRELOAD_CDYLIBS_ENV, Project, companion_erl_aflags, join_aflags,
+};
 
 /// Carries a [`MixPrepReceipt`] to Mix and the programs it starts.
 pub(crate) const RECEIPT_ENV: &str = "DREAMVM_MIX_PREP_RECEIPT";
 
-/// The project a Mix invocation works on.
+/// What a set of Rust crates was prepared for, apart from what Mix resolves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct MixPrepKey {
     /// Canonical directory of the project.
-    project_root: String,
+    project_root: PathBuf,
     /// Canonical `mix.exs`, or the file `MIX_EXS` names.
-    mix_exs: String,
-    /// Canonical `MIX_DEPS_PATH`, or `<project>/deps`.
-    deps_path: String,
+    mix_exs: PathBuf,
+    mix_env: String,
 }
 
-/// What the caller asked of Mix, before `mix.exs` has a say.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct MixRequest {
-    mix_env: Option<String>,
-    mix_target: Option<String>,
-    task: Option<String>,
+/// Who may use a receipt without asking Mix what the task resolves to, when the
+/// task is the one the crates were prepared for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Issued {
+    /// The process that prepared the crates and then became Mix.
+    ToProcess(u32),
+    /// The Mix a `dreamvm` command started itself.
+    ToChildrenOf(u32),
+    /// Every Mix in the project and environment: the enclosing `dreamvm`
+    /// wants no crates loaded there, so there is nothing to go stale.
+    WithoutCrates,
 }
 
-/// A prepared set of Rust crates and the Mix invocations it is good for.
+/// A prepared set of Rust crates and what it was prepared from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MixPrepReceipt {
     key: MixPrepKey,
-    mix_env: String,
-    mix_target: String,
-    /// The request Mix resolved to `mix_env` and `mix_target`. `None` when
-    /// `dreamvm` itself chose the environment, whatever the task.
-    request: Option<MixRequest>,
-    /// [`AbiStamp::HOST`] of the `dreamvm` that prepared the crates.
+    issued: Issued,
+    /// [`config_digest`] of the project.
+    config: String,
+    /// What Mix resolved, when it was asked.
+    graph: Option<MixGraphId>,
+    /// [`AbiStamp::HOST`] of the `dreamvm` that prepared the crates, which
+    /// includes its build profile.
     abi: Vec<u8>,
-    /// Every prepared library and companion module.
-    artifacts: Vec<(PathBuf, FileStamp)>,
+    files: GenerationManifest,
     /// What preparation put in front of the user's `ERL_AFLAGS`.
     aflags: String,
 }
 
-/// Whether a receipt covers an invocation.
+/// Whether a receipt covers a Mix invocation.
 #[derive(Debug, PartialEq, Eq)]
 enum Coverage {
     Yes,
     No,
-    /// Only `mix.exs` can tell which environment the task selects.
-    AskMix,
+    /// Only if Mix still resolves the same graph.
+    SameGraph,
 }
 
-/// One Mix invocation.
-struct Invocation {
-    key: MixPrepKey,
-    request: MixRequest,
-}
-
-impl Invocation {
-    /// Mix in `mix_dir` with the environment `lookup` reads, or `None` when
-    /// there is no project there. Like Mix, this does not look in parent
-    /// directories.
+impl MixPrepKey {
+    /// The project Mix loads in `mix_dir`, or `None` when there is none. Like
+    /// Mix, this does not look in parent directories.
     fn new(
         mix_dir: &Path,
-        task: Option<String>,
+        mix_env: &str,
         lookup: impl Fn(&str) -> Option<OsString>,
     ) -> Option<Self> {
         let mix_exs = mix_dir.join(lookup("MIX_EXS").unwrap_or_else(|| "mix.exs".into()));
-        if !mix_exs.is_file() {
-            return None;
-        }
-        let deps_path = match lookup("MIX_DEPS_PATH") {
-            Some(path) => mix_dir.join(path),
-            None => mix_dir.join("deps"),
-        };
-        let text = |path: &Path| canonical(path).to_string_lossy().into_owned();
-        let value = |name| lookup(name).map(|value| value.to_string_lossy().into_owned());
-        Some(Self {
-            key: MixPrepKey {
-                project_root: text(mix_dir),
-                mix_exs: text(&mix_exs),
-                deps_path: text(&deps_path),
-            },
-            request: MixRequest {
-                mix_env: value("MIX_ENV"),
-                mix_target: value("MIX_TARGET"),
-                task,
-            },
+        mix_exs.is_file().then(|| Self {
+            project_root: canonical(mix_dir),
+            mix_exs: canonical(&mix_exs),
+            mix_env: mix_env.to_owned(),
         })
     }
 }
@@ -111,31 +96,22 @@ impl Invocation {
 impl MixPrepReceipt {
     fn new(
         key: MixPrepKey,
-        (mix_env, mix_target): (&str, &str),
-        request: Option<MixRequest>,
+        issued: Issued,
+        config: String,
         native: &NativePrep,
     ) -> Result<Self, String> {
-        let mut artifacts = native.cdylibs.clone();
-        if let Some(ebin) = &native.companion_ebin {
-            let beams = std::fs::read_dir(ebin)
-                .map_err(|error| format!("cannot read {}: {error}", ebin.display()))?;
-            artifacts.extend(beams.flatten().map(|entry| entry.path()));
-        }
-        artifacts.sort();
-        let artifacts = artifacts
-            .into_iter()
-            .map(|path| match FileStamp::of(&path) {
-                Ok(stamp) => Ok((path, stamp)),
-                Err(error) => Err(format!("cannot read {}: {error}", path.display())),
-            })
-            .collect::<Result<_, String>>()?;
+        let graph = native
+            .graphs
+            .iter()
+            .find(|graph| graph.project == key.project_root)
+            .cloned();
         Ok(Self {
             key,
-            mix_env: mix_env.to_owned(),
-            mix_target: mix_target.to_owned(),
-            request,
+            issued,
+            config,
+            graph,
             abi: AbiStamp::HOST.to_bytes().to_vec(),
-            artifacts,
+            files: GenerationManifest::read(&native.cdylibs, native.companion_ebin.as_deref())?,
             aflags: native.companion_aflags().unwrap_or_default(),
         })
     }
@@ -151,75 +127,123 @@ impl MixPrepReceipt {
             .map_err(|error| format!("cannot describe the prepared Rust crates: {error}"))
     }
 
-    fn covers(&self, key: &MixPrepKey, request: &MixRequest) -> Coverage {
-        let intact = self.abi == AbiStamp::HOST.to_bytes()
-            && self
-                .artifacts
-                .iter()
-                .all(|(path, stamp)| FileStamp::of(path).is_ok_and(|now| now == *stamp));
-        if self.key != *key || !intact {
+    /// Whether the receipt covers Mix in `mix_dir` with `args`, for the process
+    /// `pid` started by `parent`, with the environment `lookup` reads.
+    fn covers(
+        &self,
+        mix_dir: &Path,
+        args: &[String],
+        (pid, parent): (u32, u32),
+        lookup: impl Fn(&str) -> Option<OsString> + Copy,
+    ) -> Coverage {
+        if MixPrepKey::new(mix_dir, &self.key.mix_env, lookup).as_ref() != Some(&self.key) {
             return Coverage::No;
         }
-        // An unset variable leaves the choice to `mix.exs`, which answers the
-        // same for the same task.
-        let check = |asked: &Option<String>, resolved: &str, then: Option<&Option<String>>| match (
-            asked, then,
-        ) {
-            (Some(asked), _) if asked == resolved => Coverage::Yes,
-            (Some(_), _) => Coverage::No,
-            (None, Some(None)) => Coverage::Yes,
-            (None, _) => Coverage::AskMix,
-        };
-        let same_task = self
-            .request
-            .as_ref()
-            .filter(|then| then.task == request.task);
-        let env = check(
-            &request.mix_env,
-            &self.mix_env,
-            same_task.map(|then| &then.mix_env),
-        );
-        let target = match &self.request {
-            None => check(&request.mix_target, &self.mix_target, Some(&None)),
-            Some(_) => check(
-                &request.mix_target,
-                &self.mix_target,
-                same_task.map(|then| &then.mix_target),
-            ),
-        };
-        match (env, target) {
-            (Coverage::No, _) | (_, Coverage::No) => Coverage::No,
-            (Coverage::Yes, Coverage::Yes) => Coverage::Yes,
-            _ => Coverage::AskMix,
+        let asked = lookup("MIX_ENV");
+        let same_env = asked.as_deref() == Some(OsStr::new(&self.key.mix_env));
+        if self.issued == Issued::WithoutCrates {
+            return if same_env {
+                Coverage::Yes
+            } else {
+                Coverage::No
+            };
         }
+        let current = (asked.is_none() || same_env)
+            && self.abi == AbiStamp::HOST.to_bytes()
+            && config_digest(mix_dir, &self.key.mix_env, lookup).as_ref() == Ok(&self.config)
+            && self.files.intact();
+        let same_task = self
+            .graph
+            .as_ref()
+            .is_some_and(|graph| graph.task == task_digest(args));
+        match self.issued {
+            _ if !current => Coverage::No,
+            _ if !same_task => Coverage::SameGraph,
+            Issued::ToProcess(id) if id == pid => Coverage::Yes,
+            Issued::ToChildrenOf(id) if id == parent => Coverage::Yes,
+            _ => Coverage::SameGraph,
+        }
+    }
+
+    /// What Mix's environment has to say for exactly the files of this
+    /// receipt to be loaded.
+    fn env(&self) -> Result<ChildEnv, String> {
+        let cdylibs = self.files.cdylibs();
+        let preload = (!cdylibs.is_empty())
+            .then(|| std::env::join_paths(cdylibs))
+            .transpose()
+            .map_err(|error| format!("cannot list the Rust crates to load: {error}"))?;
+        let aflags = match self.files.ebin() {
+            Some(ebin) => Some(join_aflags(&companion_erl_aflags(ebin), user_aflags())),
+            None => user_aflags(),
+        };
+        Ok([
+            (PRELOAD_CDYLIBS_ENV, preload),
+            ("ERL_AFLAGS", aflags),
+            (RECEIPT_ENV, Some(self.encode()?)),
+        ])
+    }
+
+    /// Run Mix with the files of this receipt. `DREAMVM_PRELOAD_CDYLIBS` and
+    /// `ERL_AFLAGS` are separate variables that anything in between may have
+    /// changed, and Mix passes them on, so a difference needs a new process.
+    fn launch(mut self) -> Result<Launch, String> {
+        let this = std::process::id();
+        if self.issued == Issued::ToProcess(this) {
+            return Ok(Launch::Here(self.files.cdylibs()));
+        }
+        let unchanged = self
+            .env()?
+            .iter()
+            .filter(|(name, _)| *name != RECEIPT_ENV)
+            .all(|(name, value)| std::env::var_os(name) == *value);
+        if unchanged {
+            return Ok(Launch::Here(self.files.cdylibs()));
+        }
+        if self.issued != Issued::WithoutCrates {
+            self.issued = Issued::ToProcess(this);
+        }
+        self.env().map(|env| Launch::Child(env, None))
     }
 }
 
-/// The encoded receipt for a Mix child that `dreamvm` starts in `mix_dir` with
-/// `MIX_ENV` set to `mix_env`, so the child runs with `native` as it is
-/// instead of preparing the project again. `None` when `mix_dir` has no
-/// project.
+/// The encoded receipt for a Mix that `dreamvm` starts in `mix_dir` with
+/// `MIX_ENV` set to `mix_env` and `envs` added to its environment. The child
+/// runs with `native` as it is instead of preparing the project again, or with
+/// no crates when there is none. `None` when `mix_dir` has no project.
 ///
 /// # Errors
 ///
-/// Returns a message when a prepared file has disappeared.
+/// Returns a message when the configuration or a prepared file cannot be read.
 pub(crate) fn child_receipt(
     mix_dir: &Path,
     mix_env: &str,
-    deps_path: Option<&Path>,
-    native: &NativePrep,
+    envs: &[(String, OsString)],
+    native: Option<&NativePrep>,
 ) -> Result<Option<OsString>, String> {
-    let invocation = Invocation::new(mix_dir, None, |name| match (name, deps_path) {
-        ("MIX_DEPS_PATH", Some(path)) => Some(path.into()),
-        _ => std::env::var_os(name),
-    });
-    let Some(invocation) = invocation else {
+    // As `apply_child_env` leaves it.
+    let lookup = |name: &str| match envs.iter().rfind(|(key, _)| key == name) {
+        Some((_, value)) => Some(value.clone()),
+        None if name == "DREAMVM_CONFIG" => None,
+        None => std::env::var_os(name),
+    };
+    let Some(key) = MixPrepKey::new(mix_dir, mix_env, lookup) else {
         return Ok(None);
     };
-    let target = invocation.request.mix_target.as_deref().unwrap_or("host");
-    MixPrepReceipt::new(invocation.key, (mix_env, target), None, native)?
-        .encode()
-        .map(Some)
+    let receipt = match native {
+        Some(native) => {
+            let issued = Issued::ToChildrenOf(std::process::id());
+            let config = config_digest(mix_dir, mix_env, lookup)?;
+            MixPrepReceipt::new(key, issued, config, native)
+        }
+        None => MixPrepReceipt::new(
+            key,
+            Issued::WithoutCrates,
+            String::new(),
+            &NativePrep::default(),
+        ),
+    };
+    receipt?.encode().map(Some)
 }
 
 /// `ERL_AFLAGS` as the user set it, without the part an enclosing `dreamvm`
@@ -238,12 +262,13 @@ fn strip_generated_aflags(flags: &OsStr, generated: &str) -> OsString {
     }
 }
 
-/// Whether this process was started as `mix`, or as `dreamvm mix`.
-pub(crate) struct MixCommandLine {
-    /// Started through a program name of `mix`.
-    pub linked: bool,
-    /// Either spelling.
-    pub is_mix: bool,
+/// How this process was started.
+pub(crate) enum MixCommandLine {
+    /// Through a program name of `mix`.
+    Linked,
+    /// As `dreamvm mix`.
+    Subcommand,
+    Other,
 }
 
 impl MixCommandLine {
@@ -256,129 +281,153 @@ impl MixCommandLine {
         } else {
             program.file_name()
         };
-        let linked = name == Some(OsStr::new("mix"));
-        Self {
-            linked,
-            is_mix: linked || args.next().as_deref() == Some(OsStr::new("mix")),
+        if name == Some(OsStr::new("mix")) {
+            Self::Linked
+        } else if args.next().as_deref() == Some(OsStr::new("mix")) {
+            Self::Subcommand
+        } else {
+            Self::Other
         }
     }
 }
 
-/// Run Mix with `args`, preparing the project's Rust crates first when a
-/// parent has not.
+/// `dreamvm mix`: run Mix with `args` and the project's Rust crates.
 pub(crate) fn run(args: Vec<String>, provider: &mut RuntimeBundleProvider) -> ExitCode {
-    match plan(&args) {
-        Ok(Launch::Here) => {}
-        Ok(Launch::HereWithCrates) => {
-            if let Err(message) = crate::project::preload_cdylibs_from_env() {
-                eprintln!("dreamvm: {message}");
-                return ExitCode::from(crate::EXIT_INTERNAL);
-            }
-        }
-        Ok(Launch::Child(child)) => return launch(child),
+    match load_crates(&args) {
+        Ok(()) => dreamvm_runner::dispatch_runner_command(RunnerCommand::Mix { args }, provider),
+        Err(exit) => exit,
+    }
+}
+
+/// The linked `mix`: load the project's Rust crates for the runner, which
+/// dispatches every linked tool by its program name and starts Mix.
+///
+/// # Errors
+///
+/// As [`load_crates`].
+pub(crate) fn prepare_linked() -> Result<(), ExitCode> {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    load_crates(&args)
+}
+
+/// Load the Rust crates for Mix with `args` into this process, preparing them
+/// first unless a parent has.
+///
+/// # Errors
+///
+/// Returns the exit status when Mix ran in another process, or when the crates
+/// cannot be prepared or loaded.
+fn load_crates(args: &[String]) -> Result<(), ExitCode> {
+    let loaded = match plan(args) {
+        Ok(Launch::Here(cdylibs)) => crate::project::preload_cdylibs(cdylibs.into_iter()),
+        Ok(Launch::HereWithAmbientCrates) => crate::project::preload_cdylibs_from_env(),
+        Ok(Launch::Child(env, _in_use)) => return Err(launch(env)),
         Err(message) => {
             eprintln!("dreamvm mix: {message}");
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
-    }
-    // Answers for a program name of `mix`.
-    if let Some(exit) = dreamvm_runner::dispatch_cli(provider) {
-        return exit;
-    }
-    dreamvm_runner::dispatch_runner_command(RunnerCommand::Mix { args }, provider)
+    };
+    loaded.map_err(|message| {
+        eprintln!("dreamvm: {message}");
+        ExitCode::from(crate::EXIT_INTERNAL)
+    })
 }
 
 enum Launch {
-    /// In this process, with no Rust crates.
-    Here,
-    /// In this process, with the crates `DREAMVM_PRELOAD_CDYLIBS` names.
-    HereWithCrates,
-    /// In a fresh process whose environment carries the prepared crates.
-    Child(ChildEnv),
+    /// In this process, with these crate libraries.
+    Here(Vec<PathBuf>),
+    /// In this process, outside any project, with the crates
+    /// `DREAMVM_PRELOAD_CDYLIBS` names.
+    HereWithAmbientCrates,
+    /// In a fresh process with this environment, holding the generation lock
+    /// until the child exits.
+    Child(ChildEnv, Option<std::fs::File>),
 }
 
 /// Values for a child's environment; `None` removes the variable.
 type ChildEnv = [(&'static str, Option<OsString>); 3];
 
+fn process_env(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
 fn plan(args: &[String]) -> Result<Launch, String> {
-    let is_set = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+    // Mix answers these without loading the project.
     let shortcut =
         matches!(args, [only] if matches!(only.as_str(), "-h" | "--help" | "-v" | "--version"));
-    if shortcut
-        || is_set(GRAPH_PROBE_ENV)
-        || is_set(dreamvm_host_runtime::toolchain_discovery::OTP_DISCOVERY_SENTINEL_ENV)
-    {
-        return Ok(Launch::Here);
+    if shortcut || process_env(GRAPH_PROBE_ENV).is_some_and(|value| value == "1") {
+        return Ok(Launch::Here(Vec::new()));
     }
     let mix_dir = std::env::current_dir()
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
-    let invocation = Invocation::new(&mix_dir, args.first().cloned(), |name| {
-        std::env::var_os(name)
-    });
-    let Some(invocation) = invocation.filter(|_| DevReloadRegistry::is_dlopen_available()) else {
-        return Ok(Launch::HereWithCrates);
-    };
-
-    let receipt = MixPrepReceipt::inherited();
-    let coverage = receipt.as_ref().map_or(Coverage::No, |receipt| {
-        receipt.covers(&invocation.key, &invocation.request)
-    });
-    if coverage == Coverage::Yes {
-        return Ok(Launch::HereWithCrates);
+    if MixPrepKey::new(&mix_dir, "", process_env).is_none()
+        || !DevReloadRegistry::is_dlopen_available()
+    {
+        return Ok(Launch::HereWithAmbientCrates);
     }
+
     let another_projects_crates =
-        receipt.is_some() || std::env::var_os(PRELOAD_CDYLIBS_ENV).is_some();
-
-    let (native, resolved) = match MixGraph::probe(&mix_dir, args, &[]) {
-        Ok(graph) => {
-            if coverage == Coverage::AskMix
-                && receipt.is_some_and(|receipt| {
-                    receipt.mix_env == graph.mix_env && receipt.mix_target == graph.mix_target
-                })
-            {
-                return Ok(Launch::HereWithCrates);
-            }
-            let native = mix_native_inputs(&mix_dir, &graph)?.prepare()?;
-            (native, (graph.mix_env, graph.mix_target))
-        }
-        Err(reason) => {
-            // Mix reports a broken project better than this command could.
-            eprintln!(
-                "dreamvm: Rust crates are not loaded; Mix cannot read this project: {reason}"
-            );
-            let or = |value: &Option<String>, default: &str| {
-                value.clone().unwrap_or_else(|| default.to_owned())
-            };
-            let request = &invocation.request;
-            let resolved = (or(&request.mix_env, "dev"), or(&request.mix_target, "host"));
-            (NativePrep::default(), resolved)
-        }
+        [RECEIPT_ENV, PRELOAD_CDYLIBS_ENV].map(process_env) != [None, None];
+    let receipt = MixPrepReceipt::inherited().map(|receipt| {
+        // Held first, so that files found intact stay that way.
+        let in_use = receipt.files.hold();
+        let processes = (std::process::id(), parent_id());
+        let coverage = receipt.covers(&mix_dir, args, processes, process_env);
+        (coverage, receipt, in_use)
+    });
+    // Mix uses the files until this process exits.
+    let launch = |receipt: MixPrepReceipt, in_use: Option<std::fs::File>| {
+        std::mem::forget(in_use);
+        receipt.launch()
     };
-    if native.is_empty() && !another_projects_crates {
-        return Ok(Launch::Here);
+    let reusable = match receipt {
+        Some((Coverage::Yes, receipt, in_use)) => return launch(receipt, in_use),
+        Some((Coverage::SameGraph, receipt, in_use)) => Some((receipt, in_use)),
+        _ => None,
+    };
+    let graph = MixGraph::probe(&mix_dir, args, &[]).map_err(|error| error.in_project(&mix_dir))?;
+    if let Some((receipt, in_use)) = reusable
+        && let Some(prepared) = &receipt.graph
+        && prepared.digest == graph.digest()
+    {
+        return launch(receipt, in_use);
     }
-    let preload = native.preload_list()?;
-    let aflags = match native.companion_aflags() {
-        Some(generated) => Some(crate::project::join_aflags(&generated, user_aflags())),
-        None => user_aflags(),
-    };
-    let receipt = MixPrepReceipt::new(
-        invocation.key,
-        (&resolved.0, &resolved.1),
-        Some(invocation.request),
-        &native,
-    )?;
-    Ok(Launch::Child([
-        (PRELOAD_CDYLIBS_ENV, preload),
-        ("ERL_AFLAGS", aflags),
-        (RECEIPT_ENV, Some(receipt.encode()?)),
-    ]))
+
+    let mix_env = graph.mix_env.clone();
+    let mut native = mix_native_inputs(&mix_dir, graph)?.prepare()?;
+    if native.is_empty() && !another_projects_crates {
+        return Ok(Launch::Here(Vec::new()));
+    }
+    let key = MixPrepKey::new(&mix_dir, &mix_env, process_env)
+        .ok_or_else(|| format!("{} no longer has a mix.exs", mix_dir.display()))?;
+    let config = config_digest(&mix_dir, &mix_env, process_env)?;
+    let issued = Issued::ToProcess(std::process::id());
+    let env = MixPrepReceipt::new(key, issued, config, &native)?.env()?;
+    Ok(Launch::Child(env, native.in_use.take()))
 }
 
-/// The crates and settings `dreamvm mix` prepares in `mix_dir`: those of the
-/// `dreamvm.toml` project it belongs to, or just the Mix graph's.
-fn mix_native_inputs(mix_dir: &Path, graph: &MixGraph) -> Result<NativeInputs, String> {
-    let subcommand = if graph.mix_env == "test" {
+#[cfg(unix)]
+fn parent_id() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+#[cfg(not(unix))]
+fn parent_id() -> u32 {
+    0
+}
+
+/// The `dreamvm.toml` project around `mix_dir`, and whether `mix_dir` is the
+/// project itself or one of its BEAM subprojects. Any other project merely
+/// encloses it.
+fn configured_project(
+    mix_dir: &Path,
+    mix_env: &str,
+    lookup: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Result<Option<(Project, bool)>, String> {
+    let subcommand = if mix_env == "test" {
         SubcommandKind::Test
     } else {
         SubcommandKind::Dev
@@ -392,23 +441,56 @@ fn mix_native_inputs(mix_dir: &Path, graph: &MixGraph) -> Result<NativeInputs, S
                 .any(|beam| canonical(&beam.dir) == root)
     };
     // `DREAMVM_MANIFEST` may still name the project of an enclosing `dreamvm`.
-    let selected = std::env::var_os("DREAMVM_MANIFEST")
-        .and_then(|_| Project::discover_in(mix_dir, None, None, None, false, subcommand).ok()?)
-        .filter(owns);
-    let project = match selected {
-        Some(project) => Some(project),
-        None => Project::discover_from_files(mix_dir, subcommand)?,
-    };
-    match project {
-        Some(project) if owns(&project) => {
-            project.native_inputs_with(&graph.mix_env, std::slice::from_ref(graph))
+    if lookup("DREAMVM_MANIFEST").is_some()
+        && let Ok(Some(project)) = Project::discover_with(mix_dir, subcommand, true, lookup)
+        && owns(&project)
+    {
+        return Ok(Some((project, true)));
+    }
+    let project = Project::discover_with(mix_dir, subcommand, false, lookup)?;
+    Ok(project.map(|project| {
+        let owned = owns(&project);
+        (project, owned)
+    }))
+}
+
+/// Identifies the DREAM configuration that applies in `mix_dir`: its files and
+/// the settings they resolve to.
+fn config_digest(
+    mix_dir: &Path,
+    mix_env: &str,
+    lookup: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Result<String, String> {
+    let mut digest = Sha256::new();
+    if let Some((project, _)) = configured_project(mix_dir, mix_env, lookup)? {
+        let local = project.dir.join("dreamvm.local.toml");
+        let files = [
+            Some(&project.manifest_path),
+            (!project.locked).then_some(&local),
+            project.runtime_config_path.as_ref(),
+        ];
+        for file in files.into_iter().flatten() {
+            let text = std::fs::read(file).unwrap_or_default();
+            digest.update(format!("{file:?} {}\n", text.len()));
+            digest.update(text);
         }
+        digest.update(format!("{} {:?}", project.profile(), project.config()));
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+/// The crates and settings `dreamvm mix` prepares in `mix_dir`: those of the
+/// `dreamvm.toml` project it belongs to, or just the Mix graph's.
+fn mix_native_inputs(mix_dir: &Path, graph: MixGraph) -> Result<NativeInputs, String> {
+    let mix_env = graph.mix_env.clone();
+    match configured_project(mix_dir, &mix_env, process_env)? {
+        Some((project, true)) => project.native_inputs_with(&mix_env, vec![graph]),
         enclosing => {
             let mut inputs = NativeInputs::for_mix(mix_dir, graph)?;
             // An enclosing project's crates are not this one's, but its choice
             // to have no companion modules also holds for its umbrella apps.
             inputs.companion_modules = enclosing
-                .and_then(|project| project.config().rust_companion_modules.clone())
+                .and_then(|(project, _)| project.config().rust_companion_modules.clone())
                 .filter(Vec::is_empty);
             Ok(inputs)
         }
@@ -457,106 +539,137 @@ fn launch(env: ChildEnv) -> ExitCode {
 mod tests {
     use super::*;
 
-    fn request(mix_env: Option<&str>, task: &str) -> MixRequest {
-        MixRequest {
-            mix_env: mix_env.map(str::to_owned),
-            mix_target: None,
-            task: Some(task.to_owned()),
-        }
+    const HERE: (u32, u32) = (200, 100);
+
+    fn task(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    fn invocation(dir: &Path, env: &'static [(&'static str, &'static str)]) -> Invocation {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("mix.exs"), "").unwrap();
-        Invocation::new(dir, Some("test".to_owned()), |name| {
-            env.iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.into())
-        })
-        .expect("a Mix project")
+    /// Coverage for the task [`prepared`] issues receipts for.
+    fn covers(
+        receipt: &MixPrepReceipt,
+        dir: &Path,
+        lookup: impl Fn(&str) -> Option<OsString> + Copy,
+    ) -> Coverage {
+        receipt.covers(dir, &task(&["test", "--trace"]), HERE, lookup)
     }
 
-    #[test]
-    fn a_receipt_covers_the_same_project_environment_and_target_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let here = invocation(&tmp.path().join("a"), &[]);
-        let library = tmp.path().join("liba.so");
-        std::fs::write(&library, "generation one").unwrap();
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A Mix project in `dir`, and a receipt issued for one prepared library.
+    fn prepared(dir: &Path, issued: Issued) -> MixPrepReceipt {
+        write(&dir.join("mix.exs"), "");
+        write(&dir.join("liba.so"), "generation one");
         let native = NativePrep {
-            cdylibs: vec![library.clone()],
+            cdylibs: vec![dir.join("liba.so")],
+            graphs: vec![MixGraphId {
+                project: canonical(dir),
+                task: task_digest(&task(&["test", "--trace"])),
+                digest: "resolved".to_owned(),
+            }],
             ..NativePrep::default()
         };
-        let receipt = MixPrepReceipt::new(
-            here.key.clone(),
-            ("test", "host"),
-            Some(request(None, "test")),
-            &native,
-        )
-        .unwrap();
-        let receipt: MixPrepReceipt =
-            serde_json::from_str(receipt.encode().unwrap().to_str().unwrap()).unwrap();
+        let key = MixPrepKey::new(dir, "test", |_| None).expect("a Mix project");
+        let config = config_digest(dir, "test", |_| None).unwrap();
+        let receipt = MixPrepReceipt::new(key, issued, config, &native).unwrap();
+        serde_json::from_str(receipt.encode().unwrap().to_str().unwrap()).unwrap()
+    }
 
-        // The process `dreamvm mix test` becomes, and `mix test` inside it.
-        assert_eq!(receipt.covers(&here.key, &here.request), Coverage::Yes);
-        let covers = |request| receipt.covers(&here.key, &request);
-        assert_eq!(covers(request(Some("test"), "test")), Coverage::Yes);
-        assert_eq!(covers(request(Some("dev"), "test")), Coverage::No);
-        // `mix.exs` may prefer any environment or target for another task.
-        assert_eq!(covers(request(None, "compile")), Coverage::AskMix);
-        assert_eq!(covers(request(Some("test"), "compile")), Coverage::AskMix);
-        let firmware = MixRequest {
-            mix_target: Some("rpi4".to_owned()),
-            ..request(None, "test")
-        };
-        assert_eq!(covers(firmware), Coverage::No);
-
-        let elsewhere = invocation(&tmp.path().join("b"), &[]);
-        assert_eq!(
-            receipt.covers(&elsewhere.key, &elsewhere.request),
-            Coverage::No
-        );
-        let other_deps = invocation(&tmp.path().join("a"), &[("MIX_DEPS_PATH", "vendor")]);
-        assert_eq!(
-            receipt.covers(&other_deps.key, &other_deps.request),
-            Coverage::No
-        );
-
-        std::fs::write(&library, "generation two, rebuilt").unwrap();
-        assert_eq!(receipt.covers(&here.key, &here.request), Coverage::No);
-        std::fs::remove_file(&library).unwrap();
-        assert_eq!(receipt.covers(&here.key, &here.request), Coverage::No);
+    fn mix_env(value: &'static str) -> impl Fn(&str) -> Option<OsString> + Copy {
+        move |name| (name == "MIX_ENV").then(|| value.into())
     }
 
     #[test]
-    fn a_receipt_from_dreamvm_itself_covers_every_task_in_its_environment() {
+    fn only_the_process_a_receipt_was_issued_to_need_not_ask_mix() {
         let tmp = tempfile::tempdir().unwrap();
-        let here = invocation(tmp.path(), &[]);
-        let receipt = MixPrepReceipt::new(
-            here.key.clone(),
-            ("prod", "host"),
-            None,
-            &NativePrep::default(),
-        )
-        .unwrap();
-        for task in ["deps.get", "compile"] {
-            assert_eq!(
-                receipt.covers(&here.key, &request(Some("prod"), task)),
-                Coverage::Yes
-            );
+        for (issued, expected) in [
+            (Issued::ToProcess(HERE.0), Coverage::Yes),
+            (Issued::ToProcess(HERE.1), Coverage::SameGraph),
+            (Issued::ToChildrenOf(HERE.1), Coverage::Yes),
+            (Issued::ToChildrenOf(7), Coverage::SameGraph),
+        ] {
+            let receipt = prepared(tmp.path(), issued);
+            assert_eq!(covers(&receipt, tmp.path(), |_| None), expected);
+            assert_eq!(covers(&receipt, tmp.path(), mix_env("test")), expected);
+            assert_eq!(covers(&receipt, tmp.path(), mix_env("dev")), Coverage::No);
         }
-        assert_eq!(
-            receipt.covers(&here.key, &request(None, "compile")),
-            Coverage::AskMix
-        );
     }
 
     #[test]
-    fn a_directory_without_mix_exs_is_not_an_invocation() {
+    fn another_task_must_ask_mix_even_in_the_process_a_receipt_was_issued_to() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("mix.exs"), "").unwrap();
+        for issued in [Issued::ToProcess(HERE.0), Issued::ToChildrenOf(HERE.1)] {
+            let mut receipt = prepared(tmp.path(), issued);
+            let covers = |receipt: &MixPrepReceipt, args: &[&str]| {
+                receipt.covers(tmp.path(), &task(args), HERE, |_| None)
+            };
+            assert_eq!(covers(&receipt, &["test", "--trace"]), Coverage::Yes);
+            for other in [&["compile"][..], &["test"], &["test --trace"], &[]] {
+                assert_eq!(covers(&receipt, other), Coverage::SameGraph, "{other:?}");
+            }
+            receipt.graph = None;
+            assert_eq!(covers(&receipt, &["test", "--trace"]), Coverage::SameGraph);
+        }
+    }
+
+    #[test]
+    fn another_project_configuration_or_library_invalidates_a_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let manifest = a.join("dreamvm.toml");
+        let config = |companions: &str| {
+            let text =
+                format!("[project]\nname = \"a\"\n[rust]\ncompanion_modules = {companions}\n");
+            write(&manifest, &text);
+        };
+        config("[]");
+        let receipt = prepared(&a, Issued::ToProcess(HERE.0));
+        let covers = |dir: &Path| covers(&receipt, dir, |_| None);
+        assert_eq!(covers(&a), Coverage::Yes);
+        write(&b.join("mix.exs"), "");
+        assert_eq!(covers(&b), Coverage::No);
+
+        config("[\"a_native\"]");
+        assert_eq!(covers(&a), Coverage::No);
+        config("[]");
+        assert_eq!(covers(&a), Coverage::Yes);
+        write(
+            &a.join("dreamvm.local.toml"),
+            "[rust]\ncompanion_modules = [\"x\"]\n",
+        );
+        assert_eq!(covers(&a), Coverage::No);
+        std::fs::remove_file(a.join("dreamvm.local.toml")).unwrap();
+
+        write(&a.join("liba.so"), "generation two, rebuilt");
+        assert_eq!(covers(&a), Coverage::No);
+        std::fs::remove_file(a.join("liba.so")).unwrap();
+        assert_eq!(covers(&a), Coverage::No);
+    }
+
+    #[test]
+    fn a_receipt_without_crates_covers_its_environment_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("mix.exs"), "");
+        let receipt = child_receipt(tmp.path(), "prod", &[], None)
+            .unwrap()
+            .unwrap();
+        let receipt: MixPrepReceipt = serde_json::from_str(receipt.to_str().unwrap()).unwrap();
+        assert_eq!(covers(&receipt, tmp.path(), |_| None), Coverage::No);
+        let covers = |env| covers(&receipt, tmp.path(), mix_env(env));
+        assert_eq!(covers("prod"), Coverage::Yes);
+        assert_eq!(covers("dev"), Coverage::No);
+    }
+
+    #[test]
+    fn a_directory_without_mix_exs_has_no_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("mix.exs"), "");
         let nested = tmp.path().join("lib");
         std::fs::create_dir(&nested).unwrap();
-        assert!(Invocation::new(&nested, None, |_| None).is_none());
+        assert!(MixPrepKey::new(&nested, "dev", |_| None).is_none());
     }
 
     #[test]

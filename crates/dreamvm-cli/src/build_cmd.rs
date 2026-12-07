@@ -869,7 +869,8 @@ fn note_unlinked_mix_crates(manifest: &BuildManifest, manifest_dir: &Path) {
             continue;
         }
         // Mix reports an unreadable project itself when the build reaches it.
-        let Ok(leaves) = MixGraph::probe(&dir, &[], &[("MIX_ENV", "prod")])
+        let Ok(leaves) = MixGraph::probe(&dir, &["compile".to_owned()], &[("MIX_ENV", "prod")])
+            .map_err(|error| error.reason)
             .and_then(|graph| graph.leaf_crates())
         else {
             continue;

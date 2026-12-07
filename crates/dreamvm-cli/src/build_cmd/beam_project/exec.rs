@@ -179,16 +179,16 @@ impl ProducerCommand {
         command_args.extend(args.iter().map(std::ffi::OsString::from));
         // The assembled executable links the Rust crates, so Mix must not
         // build them for loading, and crates another project loads stay out.
-        let receipt = crate::mix_cmd::child_receipt(
-            project,
-            "prod",
-            Some(&workspace.deps_path),
-            &crate::project::NativePrep::default(),
-        );
+        let receipt = crate::mix_cmd::child_receipt(project, "prod", &[], None);
         let receipt = receipt
             .ok()
             .flatten()
             .map(|receipt| (crate::mix_cmd::RECEIPT_ENV.into(), receipt));
+        // Nor does Mix load the companion modules of an enclosing `dreamvm`.
+        let aflags = std::env::var_os("ERL_AFLAGS").map(|_| {
+            let user = crate::mix_cmd::user_aflags().unwrap_or_default();
+            ("ERL_AFLAGS".into(), user)
+        });
         Self {
             program: tool.program.clone(),
             args: command_args,
@@ -209,6 +209,7 @@ impl ProducerCommand {
             ]
             .into_iter()
             .chain(receipt)
+            .chain(aflags)
             .collect(),
             env_remove: ["MIX_BUILD_ROOT", crate::project::PRELOAD_CDYLIBS_ENV]
                 .map(std::ffi::OsString::from)

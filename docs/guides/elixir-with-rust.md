@@ -80,7 +80,8 @@ If something goes wrong:
 | `crate-type = ["cdylib", "rlib"]` | Add `"rlib"` to `crate-type` in the crate's `Cargo.toml`, as the message shows. |
 | ``defines the BEAM module `x`, and so does ...`` | An Elixir or Erlang module has the same name. Rename the Rust one, or set [`companion_modules = []`](../reference/configuration.md#rust) to let its Rust functions replace the Elixir ones of the same name and arity. |
 | ``Rust crates `a` and `b` both define the BEAM module `x` `` | Give each crate its own `module` name. |
-| `Rust crates are not loaded; Mix cannot read this project` | Fix the `mix.exs` error Mix prints next. |
+| `cannot prepare Rust crates; Mix cannot read ...` | Fix the error printed below it, usually one in `mix.exs`. Mix does not run until then. |
+| `but this dreamvm was built from revision ...` | The crate takes the SDK from another Git revision. Depend on it by version, as in step 2. |
 
 To ship the function in one executable, continue with
 [Application assembly](assembly.md).

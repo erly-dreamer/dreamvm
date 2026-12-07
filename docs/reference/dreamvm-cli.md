@@ -530,13 +530,18 @@ builds and loads the project's Rust crates before the task starts:
   `dreamvm-nif`, `dreamvm-core-bif`, or `rustler`, found through `Cargo.toml`,
   `native/Cargo.toml`, `native/*`, and `crates/*` in the project, its umbrella
   applications, and the dependencies active for `MIX_ENV` and `MIX_TARGET`.
-  Symlinked directories are not followed; name such a crate in
-  `[rust] manifest`.
+  Symlinked directories, and a `Cargo.toml` that links to a file outside the
+  package, are not followed; name such a crate in `[rust] manifest`.
+- **SDK source:** a crate may take the SDK by version, or from DREAM's Git
+  repository at the revision `dreamvm` was built from. An installed `dreamvm`
+  without its Git checkout accepts only a version.
 - **Failures:** a crate that fails to build stops the command with exit status
-  `1`. A fetched dependency that uses only Rustler is reported and skipped, so
-  tasks that never load its NIF still run.
-- **Nested Mix:** a `mix` started by the task reuses the loaded crates for the
-  same project, environment, and target, and prepares its own otherwise.
+  `1`, and so does a project Mix cannot read. A fetched Git or Hex dependency
+  that uses only Rustler is reported and skipped, so tasks that never load its
+  NIF still run. A `path:` dependency counts as your own code.
+- **Nested Mix:** a `mix` started by the task reuses the loaded crates while
+  the project, environment, target, dependencies, and DREAM configuration are
+  the same, and prepares its own otherwise.
 - **Not prepared:** `--help`, `--version`, `elixir -S mix`, and `iex -S mix`.
   Use `dreamvm dev` for a shell with the crates loaded.
 

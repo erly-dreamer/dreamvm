@@ -194,8 +194,11 @@ tools find a module whose functions are written in Rust.
 The Rust functions work without stubs. List the modules when an assembled
 executable relies on `code:which/1` or `code:ensure_loaded/1`. Rustler
 modules already have an Elixir or Erlang module, so they get no stub unless
-you list them. A stub never replaces a real module: a name that is also
-compiled in the project, or that belongs to Erlang/OTP or Elixir, is an error.
+you list them. A stub never replaces a real module: a name that belongs to
+Erlang/OTP or Elixir, or that the project or a Mix dependency defines, is an
+error. For Mix that includes source files that are not compiled yet; a module
+that only a macro creates is noticed once its `.beam` exists. Two Rust crates
+that register functions in one module are an error with any setting.
 With `[]`, a module written in both languages keeps its Elixir or Erlang
 functions, except that a Rust function replaces the one with the same name and
 arity.

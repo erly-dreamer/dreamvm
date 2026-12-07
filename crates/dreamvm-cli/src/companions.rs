@@ -5,7 +5,8 @@
 //! a disabled Cargo feature or `cfg` gets no export and one a macro generates
 //! does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -13,13 +14,17 @@ use dreamvm_build::companion_stubs::{
     CompanionExportSpec, CompanionModuleInput, synthesize_companion_beam,
 };
 use dreamvm_core_bif::registry::CoreBifRegistry;
-use dreamvm_host_runtime::dev_reload::{AbiStamp, DevCrateReloadReport};
+use dreamvm_host_runtime::dev_reload::{AbiStamp, DevCrateReloadReport, DiscoveredLeafCrate};
 use sha2::{Digest as _, Sha256};
 
+use crate::mix_graph::{MixGraph, canonical, declared_modules};
+
 /// The functions one compiled crate registers.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct LeafExports {
-    pub package: String,
+    package: String,
+    /// The crate's canonical `Cargo.toml`. Two crates may share a package name.
+    manifest: PathBuf,
     exports: Vec<LeafExport>,
 }
 
@@ -35,7 +40,7 @@ struct LeafExport {
 
 impl LeafExports {
     /// Read from `report`, while its crate is still the one loaded.
-    pub(crate) fn from_report(package: &str, report: &DevCrateReloadReport) -> Self {
+    pub(crate) fn from_report(leaf: &DiscoveredLeafCrate, report: &DevCrateReloadReport) -> Self {
         let mut public: BTreeMap<&str, Vec<(&'static str, u8)>> = BTreeMap::new();
         let mut exports = Vec::new();
         for (module, function, arity) in &report.updated_bifs {
@@ -57,10 +62,55 @@ impl LeafExports {
             });
         }
         Self {
-            package: package.to_owned(),
+            package: leaf.package_name.clone(),
+            manifest: canonical(&leaf.manifest_path),
             exports,
         }
     }
+}
+
+#[cfg(test)]
+impl LeafExports {
+    /// The crate `package` with one public function in `module`.
+    pub(crate) fn for_test(package: &str, module: &str) -> Self {
+        Self {
+            package: package.to_owned(),
+            manifest: Path::new("/app/native").join(package).join("Cargo.toml"),
+            exports: vec![LeafExport {
+                module: module.to_owned(),
+                function: "call".to_owned(),
+                arity: 0,
+                public: true,
+            }],
+        }
+    }
+}
+
+/// Refuse two crates that register functions in one BEAM module, whether or
+/// not the module gets a stub.
+///
+/// # Errors
+///
+/// Returns a message naming both crates and the module.
+pub(crate) fn check_owners(leaves: &[LeafExports]) -> Result<(), String> {
+    let mut owners: BTreeMap<&str, &LeafExports> = BTreeMap::new();
+    for leaf in leaves {
+        for export in &leaf.exports {
+            let owner = owners.entry(&export.module).or_insert(leaf);
+            if owner.manifest != leaf.manifest {
+                return Err(format!(
+                    "Rust crates `{}` and `{}` both define the BEAM module `{}` ({} and {}); give \
+                     each crate its own module name in `#[bif(module = \"...\")]` or `bif_module!`",
+                    owner.package,
+                    leaf.package,
+                    export.module,
+                    owner.manifest.display(),
+                    leaf.manifest.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The stubs `selection` (`[rust] companion_modules`) asks for: every public
@@ -74,6 +124,7 @@ pub(crate) fn companion_modules(
     selection: Option<&[String]>,
     leaves: &[LeafExports],
 ) -> Result<Vec<CompanionModuleInput>, String> {
+    check_owners(leaves)?;
     let mut modules: BTreeMap<&str, (&str, Vec<CompanionExportSpec>)> = BTreeMap::new();
     for leaf in leaves {
         for export in &leaf.exports {
@@ -84,16 +135,9 @@ pub(crate) fn companion_modules(
             if !wanted {
                 continue;
             }
-            let (owner, exports) = modules
+            let (_, exports) = modules
                 .entry(&export.module)
                 .or_insert_with(|| (&leaf.package, Vec::new()));
-            if *owner != leaf.package {
-                return Err(format!(
-                    "Rust crates `{owner}` and `{}` both define the BEAM module `{}`; give each \
-                     crate its own module name in `#[bif(module = \"...\")]` or `bif_module!`",
-                    leaf.package, export.module
-                ));
-            }
             exports.push(CompanionExportSpec {
                 name: export.function.clone(),
                 arity: export.arity,
@@ -129,6 +173,20 @@ pub(crate) fn companion_modules(
         .collect())
 }
 
+/// Both ways out of a module that Rust and the project define.
+const SHARED_MODULE_HELP: &str = "\
+help: give the Rust functions a module of their own, for example \
+`#[bif(module = \"my_app_native\")]`
+help: to combine them, so that each Rust function replaces the one with the same \
+name and arity, set `companion_modules = []` under [rust] in dreamvm.toml";
+
+fn owner(companion: &CompanionModuleInput) -> String {
+    match &companion.rust_crate {
+        Some(package) => format!("Rust crate `{package}`"),
+        None => "[rust] companion_modules".to_owned(),
+    }
+}
+
 /// Refuse a stub that would hide a real module: one compiled into `ebins`, or
 /// one that belongs to Erlang/OTP, Elixir, or DREAM.
 ///
@@ -145,10 +203,7 @@ pub(crate) fn check_collisions(
     let runtime = runtime_beams();
     for companion in modules {
         let module = &companion.module;
-        let owner = match &companion.rust_crate {
-            Some(package) => format!("Rust crate `{package}`"),
-            None => "[rust] companion_modules".to_owned(),
-        };
+        let owner = owner(companion);
         let file = format!("{module}.beam");
         if let Some(beam) = ebins
             .iter()
@@ -157,10 +212,7 @@ pub(crate) fn check_collisions(
         {
             return Err(format!(
                 "{owner} defines the BEAM module `{module}`, and so does {}\n\
-                 help: give the Rust functions a module of their own, for example \
-                 `#[bif(module = \"my_app_native\")]`\n\
-                 help: to combine them, so that each Rust function replaces the one with the same \
-                 name and arity, set `companion_modules = []` under [rust] in dreamvm.toml\n\
+                 {SHARED_MODULE_HELP}\n\
                  help: if you already removed that module, delete the leftover .beam file",
                 beam.display()
             ));
@@ -183,6 +235,89 @@ pub(crate) fn check_collisions(
         }
     }
     Ok(())
+}
+
+/// Refuse a stub for a module that the source files of `graph` declare. A
+/// clean project has no `.beam` for [`check_collisions`] to find yet.
+///
+/// # Errors
+///
+/// Returns a message naming the Rust crate and the source file, or why Elixir
+/// could not read a file that may declare one of `modules`.
+pub(crate) fn check_source_collisions(
+    modules: &[CompanionModuleInput],
+    graph: &MixGraph,
+) -> Result<(), String> {
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let refuse = |companion: &CompanionModuleInput, source: &Path| {
+        Err(format!(
+            "{} defines the BEAM module `{}`, and so does {}\n{SHARED_MODULE_HELP}",
+            owner(companion),
+            companion.module,
+            source.display()
+        ))
+    };
+    // The compiler requires an Erlang, yecc, or leex file to be named after
+    // its module.
+    for file in source_files(&graph.erlang_sources, &["erl", "xrl", "yrl"]) {
+        let stem = file.file_stem().and_then(|stem| stem.to_str());
+        if let Some(companion) = modules.iter().find(|m| Some(m.module.as_str()) == stem) {
+            return refuse(companion, &file);
+        }
+    }
+    // Only Elixir's parser can tell a declaration from an example in a
+    // documentation string, so it reads the few files that might hold one. A
+    // declaration may span lines, but its file always spells the last name.
+    let last_names: Vec<&str> = modules
+        .iter()
+        .filter_map(|companion| companion.module.rsplit('.').next())
+        .collect();
+    let candidates: Vec<PathBuf> = source_files(&graph.elixir_sources, &["ex"])
+        .into_iter()
+        .filter(|file| {
+            let source = std::fs::read(file).unwrap_or_default();
+            let source = String::from_utf8_lossy(&source);
+            (source.contains("defmodule") || source.contains("defprotocol"))
+                && last_names.iter().any(|name| source.contains(name))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let files: Vec<&Path> = candidates.iter().map(PathBuf::as_path).collect();
+    let declared = declared_modules(&graph.project, &files)
+        .map_err(|error| error.in_project(&graph.project))?;
+    for (file, module) in declared {
+        if let Some(companion) = modules.iter().find(|m| m.module == module) {
+            return refuse(companion, &file);
+        }
+    }
+    Ok(())
+}
+
+/// Every file under `roots` with one of `extensions`, visiting a directory
+/// that links lead back to only once.
+fn source_files(roots: &[PathBuf], extensions: &[&str]) -> Vec<PathBuf> {
+    let mut seen = BTreeSet::new();
+    let mut files = Vec::new();
+    let mut pending = roots.to_vec();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            if seen.insert(canonical(&path)) {
+                let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
+                pending.extend(entries.map(|entry| entry.path()));
+            }
+        } else if path
+            .extension()
+            .is_some_and(|extension| extensions.iter().any(|wanted| extension == *wanted))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
 }
 
 /// The `.beam` entries of the OTP and Elixir archives in this executable.
@@ -212,12 +347,32 @@ fn runtime_beams() -> Vec<String> {
 pub(crate) fn clear(project_dir: &Path) -> Result<(), String> {
     let companions = project_dir.join(".dreamvm/companions");
     if companions.is_dir() {
+        let _lock = lock_companions(&companions)?;
         point_ebin_at(&companions, None)?;
     }
     Ok(())
 }
 
-/// Generations kept besides the one in use.
+/// A file in each generation. Whoever uses the generation holds a shared lock
+/// on it, and only an exclusive lock allows its removal.
+const IN_USE: &str = ".in-use";
+
+/// Keep `generation` from being removed until the result is dropped. A
+/// filesystem without locks gives none, and nothing is removed there.
+fn hold(generation: &Path) -> std::io::Result<File> {
+    let file = File::open(generation.join(IN_USE))?;
+    match file.lock_shared() {
+        Err(error) if error.kind() != std::io::ErrorKind::Unsupported => Err(error),
+        _ => Ok(file),
+    }
+}
+
+/// [`hold`] the generation that `cdylib` was published in, if it was.
+pub(crate) fn hold_library(cdylib: &Path) -> Option<File> {
+    hold(cdylib.parent()?.parent()?).ok()
+}
+
+/// Generations kept besides the one just published.
 const KEPT_GENERATIONS: usize = 3;
 
 /// A generation this recent may belong to a program that is still starting.
@@ -228,6 +383,7 @@ const GENERATION_GRACE: Duration = Duration::from_secs(60 * 60);
 pub(crate) struct StagedGeneration {
     companions: PathBuf,
     staging: tempfile::TempDir,
+    in_use: File,
     digest: Sha256,
     has_beams: bool,
     cdylibs: Vec<std::ffi::OsString>,
@@ -240,6 +396,8 @@ pub(crate) struct Generation {
     pub ebin: Option<PathBuf>,
     /// The crate libraries, in the order they were added.
     pub cdylibs: Vec<PathBuf>,
+    /// Keeps the directory from being removed.
+    pub in_use: File,
 }
 
 impl StagedGeneration {
@@ -264,11 +422,15 @@ impl StagedGeneration {
             .prefix(&format!(".staging-{}-", std::process::id()))
             .tempdir_in(&companions)
             .map_err(failed)?;
+        let in_use = File::create(staging.path().join(IN_USE))
+            .and_then(|_| hold(staging.path()))
+            .map_err(failed)?;
         let mut digest = Sha256::new();
         digest.update(AbiStamp::HOST.to_bytes());
         Ok(Self {
             companions,
             staging,
+            in_use,
             digest,
             has_beams: false,
             cdylibs: Vec::new(),
@@ -295,7 +457,7 @@ impl StagedGeneration {
             let modified = std::fs::metadata(cdylib)
                 .and_then(|meta| meta.modified())
                 .map_err(failed)?;
-            std::fs::File::options()
+            File::options()
                 .write(true)
                 .open(&staged)
                 .and_then(|file| file.set_modified(modified))
@@ -365,36 +527,41 @@ impl StagedGeneration {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let name = format!("gen-{name}");
-        let dir = self.companions.join(&name);
-        let failed = |error: std::io::Error| {
-            format!(
-                "cannot publish the generated companion directory {}: {error}",
-                dir.display()
-            )
+        let _lock = lock_companions(&self.companions)?;
+        let staged = self.staging.path();
+        // Windows does not rename a directory with an open file. Nothing is
+        // removed while this process has the lock above.
+        drop(self.in_use);
+        // A published directory may be in use, so it is never replaced. One
+        // that lost files to something else keeps its name, and this set takes
+        // the next.
+        let mut copy = 0;
+        let (name, dir) = loop {
+            let name = match copy {
+                0 => format!("gen-{name}"),
+                _ => format!("gen-{name}-{copy}"),
+            };
+            let dir = self.companions.join(&name);
+            match std::fs::rename(staged, &dir) {
+                Ok(()) => break (name, dir),
+                Err(_) if same_files(staged, &dir) => {
+                    // Keep the set in use among the newest.
+                    if let Ok(handle) = File::open(&dir) {
+                        let _ = handle.set_modified(SystemTime::now());
+                    }
+                    break (name, dir);
+                }
+                Err(_) if dir.is_dir() => copy += 1,
+                Err(error) => {
+                    return Err(format!(
+                        "cannot publish the generated companion directory {}: {error}",
+                        dir.display()
+                    ));
+                }
+            }
         };
-        if same_files(self.staging.path(), &dir) {
-            // Keep the set in use among the newest.
-            if let Ok(handle) = std::fs::File::open(&dir) {
-                let _ = handle.set_modified(SystemTime::now());
-            }
-        } else {
-            // An incomplete directory of this name is a damaged leftover.
-            match std::fs::remove_dir_all(&dir) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(failed(error));
-                }
-                _ => {}
-            }
-            let staged = self.staging.keep();
-            if let Err(error) = std::fs::rename(&staged, &dir) {
-                let _ = std::fs::remove_dir_all(&staged);
-                // Another process may have published the same set first.
-                if !dir.is_dir() {
-                    return Err(failed(error));
-                }
-            }
-        }
+        let in_use =
+            hold(&dir).map_err(|error| format!("cannot lock {}: {error}", dir.display()))?;
         let ebin = self.has_beams.then(|| dir.join("ebin"));
         point_ebin_at(&self.companions, ebin.as_ref().map(|_| name.as_str()))?;
         remove_old_generations(&self.companions, &name);
@@ -405,24 +572,57 @@ impl StagedGeneration {
                 .iter()
                 .map(|file| dir.join("native").join(file))
                 .collect(),
+            in_use,
         })
     }
 }
 
-/// Whether `published` holds every file of `staged`, at the same size.
-fn same_files(staged: &Path, published: &Path) -> bool {
-    ["ebin", "native"].iter().all(|part| {
-        let Ok(entries) = std::fs::read_dir(staged.join(part)) else {
-            return true;
-        };
-        entries.flatten().all(|entry| {
-            let copy = published.join(part).join(entry.file_name());
-            match (entry.metadata(), std::fs::metadata(copy)) {
-                (Ok(a), Ok(b)) => b.is_file() && a.len() == b.len(),
-                _ => false,
-            }
+/// Wait until no other `dreamvm` is publishing or removing generations in
+/// `companions`.
+fn lock_companions(companions: &Path) -> Result<File, String> {
+    lock_file(&companions.join(".lock"))
+}
+
+/// Hold the lock file `path` until the result is dropped. A filesystem without
+/// locks gives none.
+///
+/// # Errors
+///
+/// Returns a message when the file cannot be opened or locked.
+pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
+    File::create(path)
+        .and_then(|file| match file.lock() {
+            Err(error) if error.kind() != std::io::ErrorKind::Unsupported => Err(error),
+            _ => Ok(file),
         })
-    }) && published.is_dir()
+        .map_err(|error| format!("cannot lock {}: {error}", path.display()))
+}
+
+/// Whether `published` holds exactly the files of `staged`: the same beams, and
+/// libraries of the same size and build time.
+fn same_files(staged: &Path, published: &Path) -> bool {
+    let names = |dir: &Path| -> BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect()
+    };
+    published.join(IN_USE).is_file()
+        && ["ebin", "native"].iter().all(|part| {
+            let (staged, published) = (staged.join(part), published.join(part));
+            let files = names(&staged);
+            files == names(&published)
+                && files.iter().all(|file| {
+                    let (a, b) = (staged.join(file), published.join(file));
+                    if *part == "native" {
+                        matches!((FileStamp::of(&a), FileStamp::of(&b)), (Ok(a), Ok(b)) if a == b)
+                    } else {
+                        matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
+                    }
+                })
+        })
 }
 
 /// Atomically point `<companions>/ebin` at the stubs of `generation`, or
@@ -474,7 +674,8 @@ fn point_ebin_at(companions: &Path, generation: Option<&str>) -> Result<(), Stri
 }
 
 /// Remove generations past the newest few, and staging directories an
-/// interrupted run left behind. Both wait out [`GENERATION_GRACE`].
+/// interrupted run left behind. Both wait out [`GENERATION_GRACE`], and stay
+/// for as long as a process holds them.
 fn remove_old_generations(companions: &Path, current: &str) {
     let expired = |modified: SystemTime| modified.elapsed().is_ok_and(|age| age > GENERATION_GRACE);
     let mut generations = Vec::new();
@@ -493,15 +694,45 @@ fn remove_old_generations(companions: &Path, current: &str) {
         if name.starts_with("gen-") {
             generations.push((modified, entry.path()));
         } else if name.starts_with(".staging-") && expired(modified) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let path = entry.path();
+            if let Ok(_unused) = lock_unused(&path) {
+                let _ = std::fs::remove_dir_all(path);
+            }
         }
     }
     generations.sort_by_key(|found| std::cmp::Reverse(found.0));
     for (modified, path) in generations.into_iter().skip(KEPT_GENERATIONS) {
-        if expired(modified) {
-            let _ = std::fs::remove_dir_all(path);
+        if !expired(modified) {
+            continue;
+        }
+        let Ok(_unused) = lock_unused(&path) else {
+            continue;
+        };
+        // Renamed first, so an interrupted removal leaves no partial set
+        // under a published name.
+        let removed = path.with_file_name(format!(
+            ".staging-{}-removed-{}",
+            std::process::id(),
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if std::fs::rename(&path, &removed).is_ok() {
+            let _ = std::fs::remove_dir_all(removed);
         }
     }
+}
+
+/// Lock the directory `generation` for removal. Fails while a process
+/// [holds](hold) it, or when that cannot be known. One without the file was
+/// never published, or is already partly removed, and nobody can hold it.
+fn lock_unused(generation: &Path) -> std::io::Result<Option<File>> {
+    let file = match File::options().write(true).open(generation.join(IN_USE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        opened => opened?,
+    };
+    file.try_lock()?;
+    // On Windows an open file, this one or a holder's, itself prevents the
+    // rename.
+    Ok((!cfg!(windows)).then_some(file))
 }
 
 /// A file's size and modification time, which change whenever it is rebuilt.
@@ -525,6 +756,66 @@ impl FileStamp {
     }
 }
 
+/// The files of one published set, as they were when it was prepared.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GenerationManifest {
+    /// In load order.
+    cdylibs: Vec<(PathBuf, FileStamp)>,
+    ebin: Option<PathBuf>,
+    beams: Vec<(PathBuf, FileStamp)>,
+}
+
+impl GenerationManifest {
+    /// # Errors
+    ///
+    /// Returns a message when a file cannot be read.
+    pub(crate) fn read(cdylibs: &[PathBuf], ebin: Option<&Path>) -> Result<Self, String> {
+        let stamped = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| match FileStamp::of(path) {
+                    Ok(stamp) => Ok((path.clone(), stamp)),
+                    Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let mut beams = Vec::new();
+        if let Some(ebin) = ebin {
+            let entries = std::fs::read_dir(ebin)
+                .map_err(|error| format!("cannot read {}: {error}", ebin.display()))?;
+            beams.extend(entries.flatten().map(|entry| entry.path()));
+            beams.sort();
+        }
+        Ok(Self {
+            cdylibs: stamped(cdylibs)?,
+            ebin: ebin.map(Path::to_path_buf),
+            beams: stamped(&beams)?,
+        })
+    }
+
+    /// Whether the files on disk are still these.
+    pub(crate) fn intact(&self) -> bool {
+        Self::read(&self.cdylibs(), self.ebin()).is_ok_and(|now| now == *self)
+    }
+
+    /// [`hold`] the generation the files were published in.
+    pub(crate) fn hold(&self) -> Option<File> {
+        match (self.ebin(), self.cdylibs.first()) {
+            (Some(ebin), _) => hold(ebin.parent()?).ok(),
+            (None, Some((cdylib, _))) => hold_library(cdylib),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) fn cdylibs(&self) -> Vec<PathBuf> {
+        self.cdylibs.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    pub(crate) fn ebin(&self) -> Option<&Path> {
+        self.ebin.as_deref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +823,7 @@ mod tests {
     fn leaf(package: &str, exports: &[(&str, &str, u8, bool)]) -> LeafExports {
         LeafExports {
             package: package.to_owned(),
+            manifest: Path::new("/app/native").join(package).join("Cargo.toml"),
             exports: exports
                 .iter()
                 .map(|&(module, function, arity, public)| LeafExport {
@@ -580,6 +872,24 @@ mod tests {
             error.contains("`prices` and `taxes` both define the BEAM module `native`"),
             "{error}"
         );
+
+        // Nor when no stub, or another one, is asked for, or when the two
+        // packages have the same name.
+        let mut twins = [
+            leaf("prices", &[("native", "total", 2, true)]),
+            leaf("prices", &[("native", "rate", 0, false)]),
+        ];
+        companion_modules(None, &twins).unwrap();
+        twins[1].manifest = PathBuf::from("/elsewhere/prices/Cargo.toml");
+        for selection in [None, Some(Vec::new()), Some(vec!["other".to_owned()])] {
+            let error = companion_modules(selection.as_deref(), &twins).unwrap_err();
+            assert!(
+                error.contains("both define the BEAM module `native`")
+                    && error.contains("/app/native/prices/Cargo.toml")
+                    && error.contains("/elsewhere/prices/Cargo.toml"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -601,6 +911,52 @@ mod tests {
             let error = check_collisions(&stub(module), &[]).unwrap_err();
             assert!(error.contains("already exists in the runtime"), "{error}");
         }
+    }
+
+    #[test]
+    fn concurrent_publishers_share_one_generation_and_replace_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("libleaf.so");
+        std::fs::write(&library, "library").unwrap();
+        let publish = || {
+            let mut staged = StagedGeneration::new(tmp.path()).unwrap();
+            staged.add_cdylib(&library).unwrap();
+            staged.add_beam("prices", b"v1").unwrap();
+            staged.publish().unwrap()
+        };
+        let start = std::sync::Barrier::new(8);
+        let published: Vec<GenerationManifest> = std::thread::scope(|scope| {
+            let publishers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let set = publish();
+                        GenerationManifest::read(&set.cdylibs, set.ebin.as_deref()).unwrap()
+                    })
+                })
+                .collect();
+            publishers.into_iter().map(|p| p.join().unwrap()).collect()
+        });
+        assert!(published.iter().all(GenerationManifest::intact));
+        let ebins: BTreeSet<_> = published
+            .iter()
+            .filter_map(GenerationManifest::ebin)
+            .collect();
+        assert_eq!(ebins.len(), 1, "{ebins:?}");
+        let ebin = published[0].ebin().unwrap();
+        let leftovers = std::fs::read_dir(tmp.path().join(".dreamvm/companions"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        // A damaged directory is neither reused nor removed.
+        std::fs::write(ebin.join("prices.beam"), "xx").unwrap();
+        let next = publish().ebin.unwrap();
+        assert_ne!(next, ebin);
+        assert_eq!(std::fs::read(ebin.join("prices.beam")).unwrap(), b"xx");
+        assert_eq!(publish().ebin.unwrap(), next);
     }
 
     #[test]
@@ -633,13 +989,15 @@ mod tests {
         let current = companions.join("ebin/prices.beam");
         assert_eq!(std::fs::read(current).unwrap(), b"v2");
 
-        // Old generations go once they are both stale and past the newest few.
+        // Old generations go once they are stale, past the newest few, and
+        // nobody uses them.
+        drop((first.in_use, again.in_use, second.in_use));
         for dir in [
             first_ebin.parent().unwrap(),
             second.ebin.as_ref().unwrap().parent().unwrap(),
         ] {
             let old = SystemTime::now() - 2 * GENERATION_GRACE;
-            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
+            File::open(dir).unwrap().set_modified(old).unwrap();
         }
         for version in 3..=5u8 {
             publish(&[version]);
@@ -650,5 +1008,51 @@ mod tests {
 
         clear(tmp.path()).unwrap();
         assert!(!companions.join("ebin").exists());
+    }
+
+    #[test]
+    fn a_generation_in_use_is_never_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let companions = tmp.path().join(".dreamvm/companions");
+        let age = |dir: &Path| {
+            let old = SystemTime::now() - 100 * GENERATION_GRACE;
+            File::open(dir).unwrap().set_modified(old).unwrap();
+        };
+        let publish = |version: u8| {
+            let mut staged = StagedGeneration::new(tmp.path()).unwrap();
+            staged.add_beam("prices", &[version]).unwrap();
+            let generation = staged.publish().unwrap();
+            let dir = generation.ebin.as_ref().unwrap().parent().unwrap();
+            age(dir);
+            (dir.to_path_buf(), generation.in_use)
+        };
+        // The publisher's lock, and that of a Mix which inherited the receipt.
+        let (published, publisher) = publish(1);
+        let (inherited, other) = publish(2);
+        let files = GenerationManifest::read(&[], Some(&inherited.join("ebin"))).unwrap();
+        let nested = files.hold().expect("a published generation");
+        drop(other);
+        // A build that takes longer than the grace period.
+        let staged = StagedGeneration::new(tmp.path()).unwrap();
+        age(staged.staging.path());
+
+        for version in 3..20 {
+            publish(version);
+        }
+        assert!(published.join("ebin/prices.beam").is_file());
+        assert!(files.intact());
+        assert!(staged.staging.path().is_dir());
+        let kept = std::fs::read_dir(&companions)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("gen-"))
+            .count();
+        assert!(kept <= KEPT_GENERATIONS + 3, "{kept} generations kept");
+
+        drop((publisher, nested));
+        for version in 20..25 {
+            publish(version);
+        }
+        assert!(!published.exists() && !inherited.exists());
     }
 }

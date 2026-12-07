@@ -382,7 +382,8 @@ impl GlobalDevSession {
             .unwrap_or_else(PoisonError::into_inner);
         let graph = match MixGraph::probe(&self.project_root, &[], &[("MIX_ENV", &mix_env)]) {
             Ok(graph) => graph,
-            Err(reason) => {
+            Err(error) => {
+                let reason = error.reason;
                 if unreadable.as_ref() != Some(&reason) {
                     crate::project::note_unreadable_mix(&self.project_root, &reason);
                 }
@@ -440,7 +441,7 @@ impl GlobalDevSession {
 
     /// Remembers what `leaf` registers, for its companion modules.
     fn record_exports(&self, leaf: &DiscoveredLeafCrate, report: &DevCrateReloadReport) {
-        let exports = crate::companions::LeafExports::from_report(&leaf.package_name, report);
+        let exports = crate::companions::LeafExports::from_report(leaf, report);
         self.exports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3721,14 +3722,17 @@ fn run_beam_outer(
         profile: args.profile.clone(),
         locked: args.locked,
     };
-    let companion_ebin =
+    let _companion_generation =
         match sync_companion_modules_to_dev_ebin(root, &dev_config, &session, &leaves) {
-            Ok(ebin) => ebin,
+            Ok(generation) => generation,
             Err(err) => {
                 eprintln!("dreamvm dev: {err}");
                 return ExitCode::FAILURE;
             }
         };
+    let companion_ebin = _companion_generation
+        .as_ref()
+        .and_then(|generation| generation.ebin.clone());
 
     // Precompile Gleam / Rebar3 projects before booting the persistent in-process `VmIsolate`.
     // Mix compiles its sources when the VM starts.
@@ -3930,14 +3934,14 @@ struct DevConfigSelection {
     locked: bool,
 }
 
-/// Regenerates the project's companion stubs and returns their directory, or `None` when the
-/// project has none. The directory keeps its name while its contents follow each reload.
+/// Regenerates the project's companion stubs and returns the published immutable generation
+/// (holding its `.in-use` shared lock), or `None` when the project has none.
 fn sync_companion_modules_to_dev_ebin(
     root: &Path,
     selection: &DevConfigSelection,
     session: &GlobalDevSession,
     leaves: &[DiscoveredLeafCrate],
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<crate::companions::Generation>, String> {
     let project = crate::project::Project::discover_in(
         root,
         selection.manifest.as_deref(),
@@ -3960,7 +3964,7 @@ fn sync_companion_modules_to_dev_ebin(
         (None, None) => return Ok(None),
     };
     if let Some(packages) = &packages {
-        inputs.ebins.extend(packages.graph.ebin_dirs());
+        inputs.graphs.push(packages.graph.clone());
     }
     let exports: Vec<_> = {
         let loaded = session
@@ -3973,8 +3977,7 @@ fn sync_companion_modules_to_dev_ebin(
             .collect()
     };
     let modules = inputs.companion_modules(&exports, exports.len() == leaves.len())?;
-    let published = inputs.publish_companions(&modules)?;
-    Ok(published.map(|_| inputs.dir.join(".dreamvm/companions/ebin")))
+    inputs.publish_companions(&modules)
 }
 
 fn collect_pa_flags_for_ebins(root: &Path, companion_ebin: Option<&Path>) -> Vec<String> {
@@ -4383,14 +4386,17 @@ fn beam_outer_watch_loop(
                                                 .insert(leaf.manifest_path.clone(), stamps.clone());
                                         }
                                         session.record_exports(leaf, &report);
-                                        let companion_ebin = sync_companion_modules_to_dev_ebin(
-                                            root, dev_config, session, &leaves,
-                                        )
-                                        .unwrap_or_else(|err| {
-                                            eprintln!("dreamvm dev: {err}");
-                                            None
-                                        });
-                                        if let Some(companion_ebin) = companion_ebin
+                                        let companion_generation =
+                                            sync_companion_modules_to_dev_ebin(
+                                                root, dev_config, session, &leaves,
+                                            )
+                                            .unwrap_or_else(|err| {
+                                                eprintln!("dreamvm dev: {err}");
+                                                None
+                                            });
+                                        if let Some(ref companion_generation) = companion_generation
+                                            && let Some(ref companion_ebin) =
+                                                companion_generation.ebin
                                             && let Some(live) = session.live_vm_handle()
                                             && let Ok(entries) = std::fs::read_dir(companion_ebin)
                                         {

@@ -303,7 +303,7 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
     }
 
     let native = if run_beam {
-        project.prepare_native("test")?
+        project.prepare_native("test", &mix_test_task(&args.filters, &args.runner_args))?
     } else {
         NativePrep::default()
     };
@@ -323,6 +323,11 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
         return Ok(exit_code(code));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The Mix task of an ExUnit suite, with its arguments.
+fn mix_test_task(filters: &[String], runner_args: &[String]) -> Vec<String> {
+    [&["test".to_owned()], filters, runner_args].concat()
 }
 
 fn run_beam_suite(
@@ -345,7 +350,7 @@ fn run_beam_suite(
             let tool = project.tool.as_deref();
             let mut command =
                 crate::project::mix_command(&project.dir, tool, &build, envs, Some(native))?;
-            command.arg("test").args(filters).args(runner_args);
+            command.args(mix_test_task(filters, runner_args));
             crate::project::run_child(command, "`mix test`")
         }
         BeamProjectKind::Gleam => {
@@ -460,7 +465,8 @@ fn run_without_project(args: &TestArgs) -> Result<ExitCode, TestError> {
             dir: cwd,
             tool: None,
         };
-        let native = project.prepare_native("test")?;
+        let task = mix_test_task(&args.filters, &args.runner_args);
+        let native = project.prepare_native("test", &task)?;
         let envs: Vec<_> = native
             .preload_list()?
             .map(|list| (crate::project::PRELOAD_CDYLIBS_ENV.to_owned(), list))

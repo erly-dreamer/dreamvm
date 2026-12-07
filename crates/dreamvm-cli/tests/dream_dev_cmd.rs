@@ -2035,8 +2035,16 @@ fn once_fails_when_a_forced_dependency_build_fails() {
     std::fs::write(
         project.join("mix.exs"),
         "defmodule ForcedDep.MixProject do\n  use Mix.Project\n  def project do\n    \
-         [app: :forced_dep, version: \"0.1.0\", deps: [{:legacy_nif, path: \"deps/legacy_nif\"}]]\n  \
+         [app: :forced_dep, version: \"0.1.0\",\n     \
+         deps: [{:legacy_nif, git: \"https://example.invalid/legacy_nif\"}]]\n  \
          end\nend\n",
+    )
+    .unwrap();
+    // Mix takes a directory with a `.git/HEAD` for a fetched dependency.
+    std::fs::create_dir_all(project.join("deps/legacy_nif/.git")).unwrap();
+    std::fs::write(
+        project.join("deps/legacy_nif/.git/HEAD"),
+        "ref: refs/heads/main\n",
     )
     .unwrap();
     // A Rustler crate that builds only a `cdylib`, which DREAM cannot link.

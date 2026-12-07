@@ -6,7 +6,7 @@
 //! single function through the runner's `run` command.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use dreamvm_host_runtime::config::unified::{
@@ -91,11 +91,20 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
             )
         }
         ProjectShape::Beam => {
-            let native = project.prepare_native(mix_env)?;
+            let eff = project.config();
+            let entry = eff
+                .project_entry
+                .as_deref()
+                .map(dreamvm_runner::parse_project_entry)
+                .transpose()?;
+            let mix = mix_invocation(&project, entry.as_ref(), &args.app_args);
+            let compile = ["compile".to_owned()];
+            let task = mix.as_ref().map_or(&compile[..], |(_, task)| task);
+            let native = project.prepare_native(mix_env, task)?;
             let mut envs = project.child_env(mix_env, Some(&native));
             envs.extend(overrides);
             project.compile_beam(mix_env, &envs, Some(&native))?;
-            run_beam_project(&project, &native, &envs, &args.app_args)
+            run_beam_project(&project, entry, mix, &native, &envs, &args.app_args)
         }
         ProjectShape::RustLibrary(manifest) => {
             eprintln!(
@@ -142,33 +151,22 @@ fn run_cargo_binary(
     crate::project::run_child(cargo, "`cargo run`").map(exit_code)
 }
 
-fn run_beam_project(
+/// The directory and the Mix task, with its arguments, that run `entry`.
+/// `None` when the project does not start through Mix.
+fn mix_invocation(
     project: &Project,
-    native: &NativePrep,
-    envs: &[(String, OsString)],
+    entry: Option<&ProjectEntry>,
     app_args: &[String],
-) -> Result<ExitCode, String> {
-    let eff = project.config();
-    let entry = eff
-        .project_entry
-        .as_deref()
-        .map(dreamvm_runner::parse_project_entry)
-        .transpose()?;
-    let primary = project.beam_projects().into_iter().next();
-    let mix_dir = primary
-        .as_ref()
-        .filter(|p| p.kind == BeamProjectKind::Mix)
-        .map(|p| p.dir.clone());
-    let build = MixBuild::for_profile(project.profile());
-    let mix = |dir: &Path| crate::project::mix_command(dir, None, &build, envs, Some(native));
-
-    let mut command = match (entry, &mix_dir) {
-        (Some(ProjectEntry::Mix(task)), _) => {
-            let dir = mix_dir.clone().unwrap_or_else(|| project.dir.clone());
-            let mut command = mix(&dir)?;
-            command.args(&task);
-            forward_to_mix_task(&mut command, &task, app_args);
-            command
+) -> Option<(PathBuf, Vec<String>)> {
+    let mix_dir = project
+        .beam_projects()
+        .into_iter()
+        .next()
+        .filter(|primary| primary.kind == BeamProjectKind::Mix)
+        .map(|primary| primary.dir);
+    let (dir, mut task) = match (entry, mix_dir) {
+        (Some(ProjectEntry::Mix(task)), mix_dir) => {
+            (mix_dir.unwrap_or_else(|| project.dir.clone()), task.clone())
         }
         (
             Some(ProjectEntry::Call {
@@ -179,7 +177,7 @@ fn run_beam_project(
             Some(dir),
         ) => {
             let mut code = String::new();
-            for app in &eff.start_apps {
+            for app in &project.config().start_apps {
                 code.push_str(&format!(
                     "{{:ok, _}} = Application.ensure_all_started({}); ",
                     elixir_atom(app)
@@ -194,71 +192,67 @@ fn run_beam_project(
             };
             code.push_str(&format!(
                 "apply({}, {}, {call_args})",
-                elixir_atom(&module),
-                elixir_atom(&function)
+                elixir_atom(module),
+                elixir_atom(function)
             ));
-            let mut command = mix(dir)?;
-            let task = ["run".to_owned(), "-e".to_owned(), code];
-            command.args(&task);
-            forward_to_mix_task(&mut command, &task, app_args);
-            command
+            (dir, vec!["run".to_owned(), "-e".to_owned(), code])
         }
-        (
-            Some(ProjectEntry::Call {
-                module,
-                function,
-                arity,
-            }),
-            None,
-        ) => erl_command(
-            project,
-            native,
-            envs,
-            Some((&module, &function, arity)),
-            app_args,
-        )?,
         (None, Some(dir)) => {
-            let mut command = mix(dir)?;
-            let task: Vec<String> = default_mix_task(dir)
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            command.args(&task);
-            forward_to_mix_task(&mut command, &task, app_args);
-            command
+            let task = default_mix_task(&dir);
+            (dir, task.into_iter().map(str::to_owned).collect())
         }
-        (None, None)
-            if primary
-                .as_ref()
-                .is_some_and(|p| p.kind == BeamProjectKind::Gleam) =>
-        {
-            return run_gleam(primary.as_ref().expect("checked above"), envs, app_args);
-        }
-        (None, None) if !eff.start_apps.is_empty() => {
-            erl_command(project, native, envs, None, app_args)?
-        }
-        (None, None) => {
-            eprintln!(
-                "error: {} has no entry point to run\n\
-                 hint: set `[project] entry = \"module:function/0\"` or `[project] start_apps`",
-                project.manifest_path.display()
-            );
-            return Ok(ExitCode::from(EXIT_USAGE));
-        }
+        (_, None) => return None,
+    };
+    // While `mix run` is still parsing its own options, a `--` first ends them
+    // so the arguments reach `System.argv/0` verbatim; after a script path or
+    // an explicit `--` they already do. Other tasks parse their arguments
+    // themselves.
+    if !app_args.is_empty() && mix_run_parses_options_after(&task) {
+        task.push("--".to_owned());
+    }
+    task.extend_from_slice(app_args);
+    Some((dir, task))
+}
+
+fn run_beam_project(
+    project: &Project,
+    entry: Option<ProjectEntry>,
+    mix: Option<(PathBuf, Vec<String>)>,
+    native: &NativePrep,
+    envs: &[(String, OsString)],
+    app_args: &[String],
+) -> Result<ExitCode, String> {
+    let mut command = if let Some((dir, task)) = mix {
+        let build = MixBuild::for_profile(project.profile());
+        let mut command = crate::project::mix_command(&dir, None, &build, envs, Some(native))?;
+        command.args(task);
+        command
+    } else if let Some(ProjectEntry::Call {
+        module,
+        function,
+        arity,
+    }) = entry
+    {
+        let call = Some((module.as_str(), function.as_str(), arity));
+        erl_command(project, native, envs, call, app_args)?
+    } else if let Some(gleam) = project
+        .beam_projects()
+        .first()
+        .filter(|primary| primary.kind == BeamProjectKind::Gleam)
+    {
+        return run_gleam(gleam, envs, app_args);
+    } else if !project.config().start_apps.is_empty() {
+        erl_command(project, native, envs, None, app_args)?
+    } else {
+        eprintln!(
+            "error: {} has no entry point to run\n\
+             hint: set `[project] entry = \"module:function/0\"` or `[project] start_apps`",
+            project.manifest_path.display()
+        );
+        return Ok(ExitCode::from(EXIT_USAGE));
     };
     command.stdin(std::process::Stdio::inherit());
     crate::project::run_child(command, "the project").map(exit_code)
-}
-
-/// Append forwarded arguments to a Mix task. While `mix run` is still parsing
-/// its own options, a `--` first ends them so the arguments reach
-/// `System.argv/0` verbatim; after a script path or an explicit `--` they
-/// already do. Other tasks parse their arguments themselves.
-fn forward_to_mix_task(command: &mut Command, task: &[String], app_args: &[String]) {
-    if !app_args.is_empty() && mix_run_parses_options_after(task) {
-        command.arg("--");
-    }
-    command.args(app_args);
 }
 
 /// Whether `mix <task>` would still read the next argument as one of

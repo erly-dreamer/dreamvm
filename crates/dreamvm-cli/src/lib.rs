@@ -165,20 +165,20 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
         }
         // Mix decides for itself which crates to load: inherited ones may
         // belong to another project.
-        let mix = mix_cmd::MixCommandLine::current();
-        if mix.linked {
-            let args = std::env::args_os()
-                .skip(1)
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            return mix_cmd::run(args, &mut provider);
+        let preloaded = match mix_cmd::MixCommandLine::current() {
+            mix_cmd::MixCommandLine::Linked => mix_cmd::prepare_linked(),
+            mix_cmd::MixCommandLine::Subcommand => Ok(()),
+            mix_cmd::MixCommandLine::Other => {
+                project::preload_cdylibs_from_env().map_err(|message| {
+                    eprintln!("dreamvm: {message}");
+                    ExitCode::from(EXIT_INTERNAL)
+                })
+            }
+        };
+        if let Err(exit) = preloaded {
+            return exit;
         }
-        if !mix.is_mix
-            && let Err(message) = project::preload_cdylibs_from_env()
-        {
-            eprintln!("dreamvm: {message}");
-            return ExitCode::from(EXIT_INTERNAL);
-        }
+        // Runs a linked `mix`, as it does every linked tool.
         if let Some(exit) = dreamvm_runner::dispatch_cli(&mut provider) {
             return exit;
         }
