@@ -199,7 +199,7 @@ pub(crate) trait ErasedBridge {
     fn bitstring_read_u64(&self, raw: RawWord, rel_bit: usize, count: usize) -> Option<u64>;
     fn release_owned_binary(&self, owned: OwnedNifBinary) -> (&[u8], RawWord);
     fn release_owned_binary_raw(&self, owned: OwnedNifBinary) -> RawWord;
-    fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord;
+    fn alloc_bytes_raw(&self, bytes: &[u8]) -> Result<RawWord, Error>;
     fn alloc_resource_bytes_raw(&self, bytes: &[u8], resource: ColdRef) -> RawWord;
     fn encode_i64_slow(&self, v: i64) -> RawWord;
     fn decode_i64_slow(&self, raw: RawWord) -> Result<i64, Error>;
@@ -533,11 +533,10 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
         owned.release(self.bridge).raw()
     }
 
-    fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord {
-        let mut nb = BridgeNewBinary::new(self.bridge, bytes.len())
-            .expect("NewBinary size within MAX_NIF_BINARY_BYTES");
+    fn alloc_bytes_raw(&self, bytes: &[u8]) -> Result<RawWord, Error> {
+        let mut nb = BridgeNewBinary::new(self.bridge, bytes.len()).map_err(map_bridge_err)?;
         nb.as_mut_slice().copy_from_slice(bytes);
-        NifTerm::from(nb).raw()
+        Ok(NifTerm::from(nb).raw())
     }
 
     fn alloc_resource_bytes_raw(&self, bytes: &[u8], resource: ColdRef) -> RawWord {
@@ -1222,19 +1221,21 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         offset: usize,
         length: usize,
     ) -> Result<(&[u8], RawWord), Error> {
-        let (parent_bytes, pinned_raw) = self.pin_binary(bin_raw)?;
+        // Reject a bad range before pinning, so a refused call retains no parent bytes.
         let end = offset.checked_add(length).ok_or(Error::BadArg)?;
-        if end > parent_bytes.len() {
-            return Err(Error::BadArg);
-        }
         let bit_off = offset.checked_mul(8).ok_or(Error::BadArg)?;
         let bit_len = length.checked_mul(8).ok_or(Error::BadArg)?;
+        let (_, parent_len, _) = self.bitstring_meta(bin_raw)?;
+        if end > parent_len {
+            return Err(Error::BadArg);
+        }
+        let (parent_bytes, pinned_raw) = self.pin_binary(bin_raw)?;
         let sub_raw = {
             let mut st = self.state.borrow_mut();
             extract_otp_bitstring_raw(&mut st.call_ctx.ctx.heap, pinned_raw, bit_off, bit_len)
                 .map_err(|_| Error::BadArg)?
         };
-        Ok((&parent_bytes[offset..end], sub_raw))
+        Ok((parent_bytes.get(offset..end).ok_or(Error::BadArg)?, sub_raw))
     }
 
     fn bitstring_meta(&self, raw: RawWord) -> Result<(usize, usize, bool), Error> {
@@ -1260,9 +1261,12 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
         self.with_bridge(|benv| owned.release(benv).raw())
     }
 
-    fn alloc_bytes_raw(&self, bytes: &[u8]) -> RawWord {
+    fn alloc_bytes_raw(&self, bytes: &[u8]) -> Result<RawWord, Error> {
         if bytes.len() <= ON_HEAP_BIN_LIMIT {
-            return alloc_binary_raw(&mut self.state.borrow_mut().call_ctx.ctx.heap, bytes);
+            return Ok(alloc_binary_raw(
+                &mut self.state.borrow_mut().call_ctx.ctx.heap,
+                bytes,
+            ));
         }
         self.with_bridge(|benv| BridgeHolder { bridge: benv }.alloc_bytes_raw(bytes))
     }
@@ -1422,6 +1426,9 @@ pub(crate) struct CoreEnvFrame<'a> {
     pub(crate) atoms: &'a Arc<AtomTable>,
     pub(crate) arc_pins: CoreArcPinArena,
     pub(crate) ctx: runtime::CoreCallContext<'a>,
+    /// Set when an infallible encoder was refused by an admission limit (a full atom
+    /// table or the binary ceiling), so the call lowers to `system_limit`, not `badarg`.
+    pub(crate) system_limit_refused: Cell<bool>,
     /// Keeps `'a` invariant (and `CoreEnvFrame` `!Sync`) with zero runtime cost.
     pub(crate) _brand: core::marker::PhantomData<Cell<&'a ()>>,
 }
@@ -1724,6 +1731,27 @@ impl<'a> Env<'a> {
     pub(crate) fn make_badarg_term(self) -> Term<'a> {
         let raw = self.0.bridge.make_badarg_raw();
         Term { env: self, raw }
+    }
+
+    /// The term an infallible encoder returns when the bridge refused it with `err`.
+    ///
+    /// The call fails as `system_limit` for an admission refusal and as `badarg`
+    /// otherwise.
+    #[cold]
+    pub(crate) fn make_refused_term(self, err: &Error) -> Term<'a> {
+        if matches!(err, Error::RaiseAtom("system_limit")) {
+            self.0.system_limit_refused.set(true);
+        }
+        self.make_badarg_term()
+    }
+
+    /// Copy `bytes` into a new binary, or refuse the call as `system_limit` when the
+    /// binary ceiling rejects it.
+    pub(crate) fn make_bytes_term(self, bytes: &[u8]) -> Term<'a> {
+        match self.0.bridge.alloc_bytes_raw(bytes) {
+            Ok(raw) => Term { env: self, raw },
+            Err(err) => self.make_refused_term(&err),
+        }
     }
 }
 
@@ -3444,7 +3472,8 @@ impl<T: Resource> ResourceArc<T> {
     ///
     /// # Panics
     ///
-    /// Panics if `env` belongs to another VM domain.
+    /// Panics if `env` belongs to another VM domain, or if the resource is not yet
+    /// in the VM's table and the selected bytes exceed the NIF binary ceiling.
     pub fn make_binary<'env, F>(&self, env: Env<'env>, selector: F) -> Binary<'env>
     where
         F: for<'a> FnOnce(&'a T) -> &'a [u8],
@@ -3461,21 +3490,31 @@ impl<T: Resource> ResourceArc<T> {
                 .bridge
                 .alloc_resource_bytes_raw(slice, resource.clone()),
             // A resource not yet in the VM's table has no custody to share.
-            None => env.0.bridge.alloc_bytes_raw(slice),
+            None => env
+                .0
+                .bridge
+                .alloc_bytes_raw(slice)
+                .expect("ResourceArc::make_binary slice within the NIF binary ceiling"),
         };
         Binary::from_term(Term { env, raw })
             .expect("ResourceArc::make_binary allocated valid binary")
     }
 
-    ///Monitor `pid` on behalf of this resource, firing [`Resource::down`] if `pid` exits.
+    /// Monitor `pid` on behalf of this resource, firing [`Resource::down`] if `pid` exits.
+    ///
+    /// Returns `None` without checking the calling context when `T` has no
+    /// [`Resource::down`] callback.
     ///
     /// # Panics
     ///
-    /// Panics if `caller_env` is `None` on a process NIF scheduler thread outside
-    /// a resource callback, or `Some(_)` off scheduler threads.
+    /// Panics if `T` implements `down` and `caller_env` is `None` on a process NIF
+    /// scheduler thread outside a resource callback, or `Some(_)` off scheduler threads.
     pub fn monitor(&self, caller_env: Option<Env<'_>>, pid: &LocalPid) -> Option<Monitor> {
         if let Some(env) = caller_env {
             return self.monitor_in_env(env, pid);
+        }
+        if !T::IMPLEMENTS_DOWN {
+            return None;
         }
         if crate::thread::is_scheduler_thread() {
             assert!(
@@ -3489,13 +3528,19 @@ impl<T: Resource> ResourceArc<T> {
 
     /// Remove an active process monitor created by this resource.
     ///
+    /// Returns `false` without checking the calling context when `T` has no
+    /// [`Resource::down`] callback.
+    ///
     /// # Panics
     ///
-    /// Panics if `caller_env` is `None` on a process NIF scheduler thread outside
-    /// a resource callback, or `Some(_)` off scheduler threads.
+    /// Panics if `T` implements `down` and `caller_env` is `None` on a process NIF
+    /// scheduler thread outside a resource callback, or `Some(_)` off scheduler threads.
     pub fn demonitor(&self, caller_env: Option<Env<'_>>, monitor: &Monitor) -> bool {
         if let Some(env) = caller_env {
             return self.demonitor_in_env(env, monitor);
+        }
+        if !T::IMPLEMENTS_DOWN {
+            return false;
         }
         if crate::thread::is_scheduler_thread() {
             assert!(
@@ -3646,7 +3691,7 @@ impl Encoder for Atom {
                 env,
                 raw: RawWord::atom(id),
             },
-            Err(_) => env.make_badarg_term(),
+            Err(err) => env.make_refused_term(&err),
         }
     }
 }
@@ -3905,10 +3950,7 @@ impl<'a> Decoder<'a> for f32 {
 impl Encoder for str {
     #[inline]
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        Term {
-            env,
-            raw: env.0.bridge.alloc_bytes_raw(self.as_bytes()),
-        }
+        env.make_bytes_term(self.as_bytes())
     }
 }
 
@@ -4166,15 +4208,11 @@ where
     V: Encoder,
     S: core::hash::BuildHasher,
 {
+    /// Two Rust keys that encode to one term are a duplicate key, which fails the
+    /// call as `badarg` rather than letting the later entry overwrite the earlier.
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
-        let mut m = Term::map_new(env);
-        for (k, v) in self {
-            match m.map_put(k, v) {
-                Ok(next) => m = next,
-                Err(_) => return env.make_badarg_term(),
-            }
-        }
-        m
+        let (keys, values): (Vec<_>, Vec<_>) = self.iter().unzip();
+        Term::map_from_arrays(env, &keys, &values).unwrap_or_else(|_| env.make_badarg_term())
     }
 }
 
@@ -4745,5 +4783,40 @@ mod owned_binary_tests {
     fn realloc_or_copy_panics_when_size_exceeds_nif_ceiling() {
         let mut bin = OwnedBinary::new(4).expect("alloc 4 bytes");
         bin.realloc_or_copy(MAX_NIF_BINARY_BYTES + 1);
+    }
+}
+
+#[cfg(test)]
+mod direct_subbinary_tests {
+    use super::*;
+    use crate::core_rustler::runtime::CoreResourceDomain;
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+    use dreamvm_core_heap::RegionOwner;
+
+    #[test]
+    fn a_refused_subbinary_range_pins_no_parent_bytes() {
+        let domain = CoreResourceDomain::with_bootstrap_atoms();
+        let mut owner = RegionOwner::with_capacity(4096, 64);
+        owner
+            .with_bif_ctx(|ctx| {
+                let call_ctx = NifCallCtx::new(ctx, &domain.atoms, &domain.table, None, None);
+                let bridge = DirectNifCallBridge::new(call_ctx);
+                let parent = bridge
+                    .alloc_bytes_raw(&[7_u8; 200])
+                    .expect("a 200-byte binary is within the ceiling");
+                let pinned = || bridge.pins.small_count.get() + bridge.pins.refc_count.get();
+
+                assert!(bridge.make_subbinary(parent, 150, 100).is_err());
+                assert!(bridge.make_subbinary(parent, usize::MAX, 2).is_err());
+                assert!(bridge.make_subbinary(parent, 1, usize::MAX).is_err());
+                assert_eq!(pinned(), 0, "a refused range retains no parent bytes");
+
+                let (sub, _) = bridge
+                    .make_subbinary(parent, 10, 20)
+                    .expect("an in-range subbinary");
+                assert_eq!(sub, &[7_u8; 20]);
+                assert_eq!(pinned(), 1, "an accepted range pins its parent once");
+            })
+            .expect("with_bif_ctx");
     }
 }

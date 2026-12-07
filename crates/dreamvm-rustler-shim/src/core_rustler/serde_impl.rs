@@ -173,9 +173,14 @@ impl<T: Serialize> Encoder for SerdeTerm<T> {
     }
 }
 
+/// Decoding panics on a term that does not deserialize into `T`, as Rustler's
+/// `SerdeTerm` does; call [`from_term`] to get the error as a value.
 impl<'a, T: Deserialize<'a> + 'a> Decoder<'a> for SerdeTerm<T> {
     fn decode(term: Term<'a>) -> NifResult<Self> {
-        from_term(term).map(SerdeTerm).map_err(Into::into)
+        match from_term(term) {
+            Ok(decoded) => Ok(SerdeTerm(decoded)),
+            Err(_) => panic!("invalid conversion"),
+        }
     }
 }
 
@@ -265,11 +270,7 @@ fn tuple_elem(term: Term<'_>, idx0: usize) -> Result<Term<'_>, Error> {
 }
 
 #[inline]
-fn term_matches_str_or_bin(
-    term: Term<'_>,
-    expected: &str,
-    allow_over_255_bin: bool,
-) -> Result<bool, Error> {
+fn term_matches_str_or_bin(term: Term<'_>, expected: &str) -> Result<bool, Error> {
     let bytes = expected.as_bytes();
     if bytes.len() <= 255 && bytes.is_ascii() {
         if let Some(id) = term.env.0.bridge.existing_atom(expected) {
@@ -278,16 +279,10 @@ fn term_matches_str_or_bin(
         return Ok(parse_binary(term).is_ok_and(|b| b == bytes));
     }
     if bytes.len() > 255 {
-        if allow_over_255_bin {
-            return Ok(parse_binary(term).is_ok_and(|b| b == bytes));
-        }
         return Err(Error::ExpectedStructName);
     }
-    let expected_term = if allow_over_255_bin {
-        str_to_term_or_bin(&term.get_env(), expected)?
-    } else {
-        atoms::str_to_term(&term.get_env(), expected).or(Err(Error::ExpectedStructName))?
-    };
+    let expected_term =
+        atoms::str_to_term(&term.get_env(), expected).or(Err(Error::ExpectedStructName))?;
     Ok(term == expected_term)
 }
 
@@ -315,7 +310,7 @@ fn validate_struct<'a>(
         raw: struct_name_raw,
     };
     if let Some(name) = expected_name
-        && !term_matches_str_or_bin(struct_name_term, name, true)?
+        && !term_matches_str_or_bin(struct_name_term, name).or(Err(Error::InvalidStructName))?
     {
         return Err(Error::ExpectedStruct);
     }
@@ -483,10 +478,7 @@ impl<'a> ser::Serializer for Serializer<'a> {
 
     #[inline]
     fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
-        Ok(Term {
-            env: self.env,
-            raw: self.env.0.bridge.alloc_bytes_raw(v),
-        })
+        Ok(self.env.make_bytes_term(v))
     }
 
     #[inline]
@@ -1116,7 +1108,7 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         validate_tuple_len(self.term, Some(2))?;
         let tag = tuple_elem(self.term, 0)?;
         let inner = tuple_elem(self.term, 1)?;
-        if !term_matches_str_or_bin(tag, name, false)? {
+        if !term_matches_str_or_bin(tag, name)? {
             return Err(Error::InvalidStructName);
         }
         visitor.visit_newtype_struct(Deserializer::from(inner))
@@ -1143,7 +1135,7 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         let tagged_len = len.checked_add(1).ok_or(Error::InvalidTuple)?;
         let total = validate_tuple_len(self.term, Some(tagged_len))?;
         let tag = tuple_elem(self.term, 0)?;
-        if !term_matches_str_or_bin(tag, name, false)? {
+        if !term_matches_str_or_bin(tag, name)? {
             return Err(Error::InvalidStructName);
         }
         visitor.visit_seq(TupleSeqDeserializer::new(self.term, 1, total))
@@ -2283,5 +2275,70 @@ mod tests {
             "MapSerializer stack frame should use RawWordBuf<8> (actual {} B)",
             core::mem::size_of::<MapSerializer<'_>>()
         );
+    }
+
+    #[test]
+    fn serde_term_decode_panics_on_an_invalid_conversion_like_rustler() {
+        with_serde_env(|env| {
+            let not_a_string = 7_i64.encode(env);
+            let panic = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                SerdeTerm::<String>::decode(not_a_string)
+            }))
+            .expect_err("a term that is not a `String` must panic, not return an error");
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"invalid conversion"));
+
+            // `from_term` keeps the error as a value.
+            assert!(from_term::<String>(not_a_string).is_err());
+        });
+    }
+
+    /// A unit struct whose serde name is one byte past the atom limit.
+    struct LongNamed;
+
+    fn long_name() -> &'static str {
+        static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        NAME.get_or_init(|| Box::leak("N".repeat(256).into_boxed_str()))
+    }
+
+    impl Serialize for LongNamed {
+        fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            ser::SerializeStruct::end(s.serialize_struct(long_name(), 0)?)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for LongNamed {
+        fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visit;
+            impl<'de> de::Visitor<'de> for Visit {
+                type Value = LongNamed;
+
+                fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("a long-named struct")
+                }
+
+                fn visit_map<A: de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<LongNamed, A::Error> {
+                    while map.next_key::<de::IgnoredAny>()?.is_some() {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                    Ok(LongNamed)
+                }
+            }
+            d.deserialize_struct(long_name(), &[], Visit)
+        }
+    }
+
+    #[test]
+    fn a_struct_name_past_the_atom_limit_is_refused_when_read_like_rustler() {
+        with_serde_env(|env| {
+            // Rustler writes such a name as a binary but cannot compare against it.
+            let term = to_term(env, LongNamed).expect("the long name is written as a binary");
+            assert!(matches!(
+                from_term::<LongNamed>(term),
+                Err(Error::InvalidStructName)
+            ));
+        });
     }
 }

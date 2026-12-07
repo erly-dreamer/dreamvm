@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use dreamvm_core_bif::nif_rustler_bridge::{
-    DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
+    DetachedArena, DetachedTermSlab, NifError, ResourceTableRef, with_nif_env,
 };
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_heap::cold_resources::{
@@ -200,6 +200,7 @@ fn run_detached_destructor(
                             host: None,
                             staging: None,
                         },
+                        system_limit_refused: Cell::new(false),
                         _brand: core::marker::PhantomData,
                     };
                     let env = Env(&frame);
@@ -279,21 +280,25 @@ type DownRunnerFn = for<'a> fn(
     env: Env<'a>,
     pid: LocalPid,
     monitor: Monitor,
-) -> bool;
+) -> CallbackOutcome;
 
+/// Run `T::down` when the payload still reborrows as `T`; otherwise the callback is
+/// skipped rather than reported as run.
 fn run_typed_down<'a, T: Resource>(
     payload: &'a (dyn Any + Send + Sync),
     stored_layout: &ResourceLayoutMeta,
     env: Env<'a>,
     pid: LocalPid,
     monitor: Monitor,
-) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
-        if let Some(val) = T::dev_reborrow_verified(payload, stored_layout) {
-            val.down(env, pid, monitor);
-        }
-    }))
-    .is_ok()
+) -> CallbackOutcome {
+    let ran = catch_unwind(AssertUnwindSafe(|| {
+        T::dev_reborrow_verified(payload, stored_layout).map(|val| val.down(env, pid, monitor))
+    }));
+    match ran {
+        Ok(Some(())) => CallbackOutcome::DownOk,
+        Ok(None) => CallbackOutcome::DownSkipped,
+        Err(_) => CallbackOutcome::Panicked,
+    }
 }
 
 /// Each registration of a resource type is a type of its own, as each
@@ -315,6 +320,15 @@ struct RegisteredTypeMeta {
 }
 
 impl RegisteredTypeMeta {
+    /// Whether a type with this logical identity and shape can use the type instance
+    /// this row registered: the same non-zero layout hash, size and alignment.
+    fn layout_matches(&self, layout_hash: u64, size: usize, align: usize) -> bool {
+        layout_hash != 0
+            && self.layout_hash == layout_hash
+            && self.size == size
+            && self.align == align
+    }
+
     fn of<T: Resource>() -> Self {
         Self::of_with_gen::<T>(0)
     }
@@ -364,6 +378,9 @@ enum PendingCoreResourceCallback {
 pub struct CoreCallbackDrainReport {
     /// Number of `Resource::down` callbacks executed without panicking.
     pub down_callbacks_ran: usize,
+    /// Number of `Resource::down` callbacks not run because the resource was already
+    /// gone or no longer reborrows as its type.
+    pub down_callbacks_skipped: usize,
     /// Number of `Resource::destructor` callbacks executed without panicking.
     pub destructors_ran: usize,
     /// Number of callbacks isolated by `catch_unwind`.
@@ -477,10 +494,7 @@ impl CoreResourceDomain {
                 .copied()
         });
         if let Some(prev) = prior
-            && meta.layout_hash != 0
-            && prev.layout_hash == meta.layout_hash
-            && prev.size == meta.size
-            && prev.align == meta.align
+            && prev.layout_matches(meta.layout_hash, meta.size, meta.align)
             && (prev.type_id == meta.type_id || dylib_gen > 0)
         {
             meta.instance = prev.instance;
@@ -545,9 +559,8 @@ impl CoreResourceDomain {
             || cdylib_gen_changed
             || (resource.layout.dylib_gen > 0 && shape_changed)
         {
-            let cur_gen = reg_entry.map_or(resource.layout.dylib_gen.saturating_add(1), |m| {
-                m.dylib_gen.max(resource.layout.dylib_gen.saturating_add(1))
-            });
+            // The generation the registry holds now; `0` when the type has no row.
+            let cur_gen = reg_entry.map_or(0, |m| m.dylib_gen);
             let report_name = if !resource.layout.type_name.is_empty() {
                 resource.layout.type_name
             } else {
@@ -638,7 +651,14 @@ impl CoreResourceDomain {
         } else {
             T::TYPE_NAME
         };
-        self.lookup_type_instance_slow(tid, type_name, T::LAYOUT_HASH, epoch)
+        self.lookup_type_instance_slow(
+            tid,
+            type_name,
+            T::LAYOUT_HASH,
+            core::mem::size_of::<T>(),
+            core::mem::align_of::<T>(),
+            epoch,
+        )
     }
 
     #[cold]
@@ -648,6 +668,8 @@ impl CoreResourceDomain {
         tid: TypeId,
         type_name: &'static str,
         layout_hash: u64,
+        size: usize,
+        align: usize,
         epoch_before: u64,
     ) -> Option<u64> {
         let reg = self
@@ -662,7 +684,9 @@ impl CoreResourceDomain {
                 }
                 reg.values()
                     .filter(|m| {
-                        m.dylib_gen > 0 && m.type_name == type_name && m.layout_hash == layout_hash
+                        m.dylib_gen > 0
+                            && m.type_name == type_name
+                            && m.layout_matches(layout_hash, size, align)
                     })
                     .max_by_key(|m| m.dylib_gen)
             })
@@ -694,10 +718,15 @@ impl CoreResourceDomain {
         } else {
             T::TYPE_NAME
         };
-        T::LAYOUT_HASH != 0
-            && !type_name.is_empty()
+        !type_name.is_empty()
             && reg.values().any(|m| {
-                m.dylib_gen > 0 && m.type_name == type_name && m.layout_hash == T::LAYOUT_HASH
+                m.dylib_gen > 0
+                    && m.type_name == type_name
+                    && m.layout_matches(
+                        T::LAYOUT_HASH,
+                        core::mem::size_of::<T>(),
+                        core::mem::align_of::<T>(),
+                    )
             })
     }
 
@@ -1244,6 +1273,7 @@ impl CoreResourceDomain {
                                 host: None,
                                 staging: None,
                             },
+                            system_limit_refused: Cell::new(false),
                             _brand: core::marker::PhantomData,
                         };
                         let env = Env(&frame);
@@ -1259,13 +1289,9 @@ impl CoreResourceDomain {
                                 drop(holder);
                                 if let Some(payload_arc) = weak_payload.upgrade() {
                                     let pinned = frame.arc_pins.pin_any(payload_arc);
-                                    if down_runner(pinned, &stored_layout, env, pid, monitor) {
-                                        CallbackOutcome::DownOk
-                                    } else {
-                                        CallbackOutcome::Panicked
-                                    }
+                                    down_runner(pinned, &stored_layout, env, pid, monitor)
                                 } else {
-                                    CallbackOutcome::DownOk
+                                    CallbackOutcome::DownSkipped
                                 }
                             }
                             PendingCoreResourceCallback::Destructor(dtor) => {
@@ -1316,6 +1342,7 @@ impl CoreResourceDomain {
 
             match self.run_one_pending_callback(cb) {
                 CallbackOutcome::DownOk => report.down_callbacks_ran += 1,
+                CallbackOutcome::DownSkipped => report.down_callbacks_skipped += 1,
                 CallbackOutcome::DestructorOk => report.destructors_ran += 1,
                 CallbackOutcome::Panicked => report.panicked_callbacks += 1,
             }
@@ -1368,6 +1395,7 @@ impl CoreResourceDomain {
             let outcome = with_core_resource_domain(self, || self.run_one_pending_callback(cb));
             match outcome {
                 CallbackOutcome::DownOk => report.down_callbacks_ran += 1,
+                CallbackOutcome::DownSkipped => report.down_callbacks_skipped += 1,
                 CallbackOutcome::DestructorOk => report.destructors_ran += 1,
                 CallbackOutcome::Panicked => report.panicked_callbacks += 1,
             }
@@ -1380,6 +1408,7 @@ impl CoreResourceDomain {
 #[derive(Clone, Copy)]
 enum CallbackOutcome {
     DownOk,
+    DownSkipped,
     DestructorOk,
     Panicked,
 }
@@ -1604,14 +1633,12 @@ impl CoreModuleNifLoader {
     /// Pre-stage an automatic `#[resource_impl]` type `T` into this module's load transaction.
     #[must_use]
     pub fn with_resource_type<T: Resource>(mut self) -> Self {
-        self.prestaged
-            .push(RegisteredTypeMeta::of_with_gen::<T>(self.dylib_gen));
+        self.prestaged.push(RegisteredTypeMeta::of::<T>());
         self
     }
 
     pub(crate) fn push_resource_type<T: Resource>(&mut self) {
-        self.prestaged
-            .push(RegisteredTypeMeta::of_with_gen::<T>(self.dylib_gen));
+        self.prestaged.push(RegisteredTypeMeta::of::<T>());
     }
 
     /// Execute `load(env, load_info)` against `domain` and `host`.
@@ -1666,6 +1693,7 @@ impl CoreModuleNifLoader {
                                 host: Some(host_ops),
                                 staging: Some(RefCell::new(tx)),
                             },
+                            system_limit_refused: Cell::new(false),
                             _brand: core::marker::PhantomData,
                         };
                         let env = Env(&frame);
@@ -1700,10 +1728,10 @@ impl CoreModuleNifLoader {
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             for (tid, mut meta) in final_tx.staged {
+                // The transaction's final configuration owns the generation, so the
+                // order of `with_dev_reload` and the staging calls is immaterial.
+                meta.dylib_gen = self.dylib_gen;
                 if self.dev_reload {
-                    if self.dylib_gen != 0 && meta.dylib_gen == 0 {
-                        meta.dylib_gen = self.dylib_gen;
-                    }
                     meta.from_cdylib = self.from_cdylib;
                     let prior = reg.get(&tid).copied().or_else(|| {
                         if meta.type_name.is_empty() {
@@ -1716,12 +1744,12 @@ impl CoreModuleNifLoader {
                     });
                     if let Some(prev) = prior
                         && (!self.from_cdylib || prev.dylib_gen == meta.dylib_gen)
-                        && meta.size == prev.size
-                        && meta.align == prev.align
                         && if meta.layout_hash == 0 {
                             tid == prev.type_id
+                                && meta.size == prev.size
+                                && meta.align == prev.align
                         } else {
-                            prev.layout_hash == meta.layout_hash
+                            prev.layout_matches(meta.layout_hash, meta.size, meta.align)
                         }
                     {
                         meta.instance = prev.instance;
@@ -1918,6 +1946,7 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
                     host: host_ops,
                     staging: None,
                 },
+                system_limit_refused: Cell::new(false),
                 _brand: core::marker::PhantomData,
             };
             let env = Env(&frame);
@@ -1968,7 +1997,7 @@ pub(crate) fn run_core_nif_on_ctx_with_host_ops<'ctx, 'call, 'vm>(
             match res {
                 Ok(Ok(term)) => {
                     if direct.is_badarg_marked() {
-                        BifRet::err(BifErr::BadArg)
+                        lower_marked_refusal(env, &domain.atoms, raised_out)
                     } else {
                         BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
                     }
@@ -2022,18 +2051,18 @@ fn lower_core_nif_err<'call>(
         Error::BadArg => BifRet::err(BifErr::BadArg),
         Error::Atom(name) => {
             if bridge.is_badarg_marked() {
-                BifRet::err(BifErr::BadArg)
+                lower_marked_refusal(env, atoms, raised_out)
             } else {
                 match bridge.intern_atom(name) {
                     Ok(id) => BifRet::ok(BifVal::atom(id)),
-                    Err(_) => BifRet::err(BifErr::BadArg),
+                    Err(refusal) => lower_atom_refusal(atoms, refusal, raised_out),
                 }
             }
         }
         Error::Term(enc) => match encode_error_term_contained(env, enc) {
             Ok(payload_raw) => {
                 if bridge.is_badarg_marked() {
-                    BifRet::err(BifErr::BadArg)
+                    lower_marked_refusal(env, atoms, raised_out)
                 } else {
                     let tup = bridge.tuple2_raw(RawWord::atom(ATOM_ERROR), payload_raw);
                     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -2046,22 +2075,56 @@ fn lower_core_nif_err<'call>(
                 *raised_out = Some(RawWord::atom(id));
                 BifRet::err(map_raise_atom_to_bif_err(name))
             }
-            Err(_) => {
-                *raised_out = Some(RawWord::atom(ATOM_BADARG));
-                BifRet::err(BifErr::BadArg)
-            }
+            Err(refusal) => lower_atom_refusal(atoms, refusal, raised_out),
         },
         Error::RaiseTerm(enc) => match encode_error_term_contained(env, enc) {
             Ok(payload_raw) => {
                 if bridge.is_badarg_marked() {
-                    *raised_out = Some(RawWord::atom(ATOM_BADARG));
+                    let refused = lower_marked_refusal(env, atoms, raised_out);
+                    raised_out.get_or_insert(RawWord::atom(ATOM_BADARG));
+                    refused
                 } else {
                     *raised_out = Some(payload_raw);
+                    BifRet::err(BifErr::BadArg)
                 }
-                BifRet::err(BifErr::BadArg)
             }
             Err(()) => lower_core_nif_panic(atoms, raised_out),
         },
+    }
+}
+
+/// Lower a call whose infallible encoder was refused: `system_limit` when an
+/// admission limit refused it, `badarg` otherwise.
+#[cold]
+fn lower_marked_refusal<'call>(
+    env: Env<'_>,
+    atoms: &AtomTable,
+    raised_out: &mut Option<RawWord>,
+) -> BifRet<'call> {
+    if env.0.system_limit_refused.get() {
+        lower_atom_refusal(atoms, Error::RaiseAtom("system_limit"), raised_out)
+    } else {
+        BifRet::err(BifErr::BadArg)
+    }
+}
+
+/// Lower a refused atom intern: a full atom table raises `system_limit`, any other
+/// refusal is `badarg`.
+#[cold]
+fn lower_atom_refusal<'call>(
+    atoms: &AtomTable,
+    refusal: Error,
+    raised_out: &mut Option<RawWord>,
+) -> BifRet<'call> {
+    match refusal {
+        Error::RaiseAtom(name) => {
+            // The error class carries the reason even when its atom cannot be interned.
+            if let Ok(id) = atoms.try_intern(name) {
+                *raised_out = Some(RawWord::atom(id));
+            }
+            BifRet::err(map_raise_atom_to_bif_err(name))
+        }
+        _ => BifRet::err(BifErr::BadArg),
     }
 }
 
@@ -2112,9 +2175,42 @@ pub enum DirtyResumeStatus<'call> {
 
 type DirtyJob = Box<dyn FnOnce() + Send + 'static>;
 
+struct DirtyPoolQueue {
+    jobs: VecDeque<DirtyJob>,
+    /// Set while the pool is being torn down after a failed start; idle workers exit.
+    stopping: bool,
+}
+
 struct DirtyPoolState {
-    queue: Mutex<VecDeque<DirtyJob>>,
+    queue: Mutex<DirtyPoolQueue>,
     ready: Condvar,
+}
+
+impl DirtyPoolState {
+    /// Run queued jobs until the pool is stopped while idle.
+    fn run_worker(&self) {
+        loop {
+            let job = {
+                let mut q = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while q.jobs.is_empty() {
+                    if q.stopping {
+                        return;
+                    }
+                    q = self
+                        .ready
+                        .wait(q)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                q.jobs.pop_front()
+            };
+            if let Some(job) = job {
+                let _ = catch_unwind(AssertUnwindSafe(job));
+            }
+        }
+    }
 }
 
 /// Persistent bounded worker thread pool for `DirtyCpu` and `DirtyIo` Rustler NIFs.
@@ -2125,37 +2221,51 @@ struct DirtyWorkerPool {
 
 impl DirtyWorkerPool {
     fn new(name_prefix: &'static str, workers: usize) -> Self {
-        let state = Arc::new(DirtyPoolState {
-            queue: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
-        });
-        for idx in 0..workers {
-            let state_c = Arc::clone(&state);
+        Self::start(workers, |idx, body| {
             std::thread::Builder::new()
                 .name(format!("{name_prefix}-{idx}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let mut q = state_c
-                                .queue
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            while q.is_empty() {
-                                q = state_c
-                                    .ready
-                                    .wait(q)
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            }
-                            q.pop_front()
-                        };
-                        if let Some(job) = job {
-                            let _ = catch_unwind(AssertUnwindSafe(job));
-                        }
+                .spawn(body)
+        })
+        .expect("spawning persistent dirty NIF worker thread succeeded")
+    }
+
+    /// Start `workers` threads through `spawn`. When one fails to start, the workers
+    /// already running are stopped and joined before the error returns, so none
+    /// outlives a pool that was never published.
+    fn start(
+        workers: usize,
+        mut spawn: impl FnMut(
+            usize,
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> std::io::Result<Self> {
+        let state = Arc::new(DirtyPoolState {
+            queue: Mutex::new(DirtyPoolQueue {
+                jobs: VecDeque::new(),
+                stopping: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let mut started = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let state_c = Arc::clone(&state);
+            match spawn(idx, Box::new(move || state_c.run_worker())) {
+                Ok(handle) => started.push(handle),
+                Err(err) => {
+                    state
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .stopping = true;
+                    state.ready.notify_all();
+                    for handle in started {
+                        let _ = handle.join();
                     }
-                })
-                .expect("spawning persistent dirty NIF worker thread succeeded");
+                    return Err(err);
+                }
+            }
         }
-        Self { state }
+        Ok(Self { state })
     }
 
     fn submit(&self, job: DirtyJob) {
@@ -2164,7 +2274,7 @@ impl DirtyWorkerPool {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.push_back(job);
+        q.jobs.push_back(job);
         drop(q);
         self.state.ready.notify_one();
     }
@@ -2283,6 +2393,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                             host: None,
                             staging: None,
                         },
+                        system_limit_refused: Cell::new(false),
                         _brand: core::marker::PhantomData,
                     };
                     let env = Env(&frame);
@@ -2297,10 +2408,23 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                         });
                     }
                     let res = catch_unwind(AssertUnwindSafe(|| nif_fn(env, &terms)));
+                    // An admission refusal (a full atom table, the binary ceiling)
+                    // raises `system_limit`; any other refusal is `badarg`.
+                    let system_limit = || match bridge_env.intern_atom("system_limit") {
+                        Ok(a) => StagedDirtyResult::RaiseAtom(a.as_u32(), BifErr::SystemLimit),
+                        Err(_) => StagedDirtyResult::BadArg,
+                    };
+                    let marked = || {
+                        if env.0.system_limit_refused.get() {
+                            system_limit()
+                        } else {
+                            StagedDirtyResult::BadArg
+                        }
+                    };
                     match res {
                         Ok(Ok(term)) => {
                             if bridge_env.is_badarg_marked() {
-                                StagedDirtyResult::BadArg
+                                marked()
                             } else {
                                 match bridge_env.save(bridge_env.brand_raw(term.raw)) {
                                     Ok(s) => StagedDirtyResult::Return(s),
@@ -2311,13 +2435,14 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                         Ok(Err(Error::BadArg)) => StagedDirtyResult::BadArg,
                         Ok(Err(Error::Atom(name))) => {
                             if bridge_env.is_badarg_marked() {
-                                StagedDirtyResult::BadArg
+                                marked()
                             } else {
                                 match bridge_env.intern_atom(name) {
                                     Ok(a) => match bridge_env.save(a.to_term(bridge_env)) {
                                         Ok(s) => StagedDirtyResult::Return(s),
                                         Err(_) => StagedDirtyResult::BadArg,
                                     },
+                                    Err(NifError::RaiseAtom(_)) => system_limit(),
                                     Err(_) => StagedDirtyResult::BadArg,
                                 }
                             }
@@ -2325,7 +2450,7 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                         Ok(Err(Error::Term(enc))) => match encode_error_term_contained(env, enc) {
                             Ok(payload_raw) => {
                                 if bridge_env.is_badarg_marked() {
-                                    StagedDirtyResult::BadArg
+                                    marked()
                                 } else {
                                     let tup =
                                         holder.tuple2_raw(RawWord::atom(ATOM_ERROR), payload_raw);
@@ -2342,13 +2467,14 @@ pub fn spawn_dirty_core_nif<'call, F, C>(
                                 a.as_u32(),
                                 map_raise_atom_to_bif_err(name),
                             ),
+                            Err(NifError::RaiseAtom(_)) => system_limit(),
                             Err(_) => StagedDirtyResult::BadArg,
                         },
                         Ok(Err(Error::RaiseTerm(enc))) => {
                             match encode_error_term_contained(env, enc) {
                                 Ok(payload_raw) => {
                                     if bridge_env.is_badarg_marked() {
-                                        StagedDirtyResult::BadArg
+                                        marked()
                                     } else {
                                         match bridge_env.save(bridge_env.brand_raw(payload_raw)) {
                                             Ok(s) => StagedDirtyResult::RaiseTerm(s),
@@ -2846,6 +2972,35 @@ mod runtime_hook_tests {
         assert_eq!(
             exit_with(CoreResourceDomain::close_and_drain),
             ["destructor"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod dirty_pool_start_tests {
+    use super::DirtyWorkerPool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_failed_worker_start_stops_and_joins_the_workers_already_running() {
+        let exited = Arc::new(AtomicUsize::new(0));
+        let exited_c = Arc::clone(&exited);
+        let started = DirtyWorkerPool::start(4, |idx, body| {
+            if idx == 2 {
+                return Err(std::io::Error::other("no more threads"));
+            }
+            let exited = Arc::clone(&exited_c);
+            Ok(std::thread::spawn(move || {
+                body();
+                exited.fetch_add(1, Ordering::SeqCst);
+            }))
+        });
+        assert!(started.is_err(), "the third worker failed to start");
+        assert_eq!(
+            exited.load(Ordering::SeqCst),
+            2,
+            "both workers started before the failure have stopped by the time start returns"
         );
     }
 }
