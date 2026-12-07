@@ -457,6 +457,47 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_may_remove_itself_while_it_handles_an_event() {
+        use crate::logging::handler::LogHandler;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SelfRemoving {
+            backend: Arc<Backend>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl LogHandler for SelfRemoving {
+            fn id(&self) -> &str {
+                "self-removing"
+            }
+            fn handle(&self, _event: &LogEvent) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                assert!(self.backend.remove_handler("self-removing"));
+            }
+        }
+
+        let backend = Arc::new(Backend::new(8));
+        let calls = Arc::new(AtomicUsize::new(0));
+        backend.add_handler(Box::new(SelfRemoving {
+            backend: Arc::clone(&backend),
+            calls: Arc::clone(&calls),
+        }));
+        // Dispatch runs on a registry snapshot, so the removal does not wait for
+        // the lock that dispatch would otherwise hold. A deadlock shows up as
+        // the timeout, not as a hung suite.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let emitting = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            emitting.emit(LogEvent::new(Level::Error, "once", Vec::new()));
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("emit completed while a handler removed itself");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.handler_count(), 0);
+    }
+
+    #[test]
     fn emit_appends_to_ring() {
         const MARKER: &str = "ring-test-marker-b9e2";
         let _vm = enter_test_vm();

@@ -5063,7 +5063,9 @@ pub struct ProjectRoot {
 /// # Errors
 ///
 /// Returns [`UnifiedConfigError::Io`] if `start_dir` is relative and the current
-/// working directory cannot be read.
+/// working directory cannot be read, if a `dreamvm.toml` candidate cannot be
+/// inspected, or if one exists but is not a regular file (a directory or a
+/// dangling symlink). Those cases never fall through to a parent manifest.
 pub fn discover_project_root(start_dir: &Path) -> Result<Option<ProjectRoot>, UnifiedConfigError> {
     let abs_start = if start_dir.is_absolute() {
         start_dir.to_path_buf()
@@ -5084,7 +5086,7 @@ pub fn discover_project_root(start_dir: &Path) -> Result<Option<ProjectRoot>, Un
     };
     loop {
         let manifest_path = current.join("dreamvm.toml");
-        if manifest_path.is_file() {
+        if manifest_file_present(&manifest_path)? {
             return Ok(Some(ProjectRoot {
                 root_dir: current,
                 manifest_path,
@@ -5100,6 +5102,32 @@ pub fn discover_project_root(start_dir: &Path) -> Result<Option<ProjectRoot>, Un
             return Ok(None);
         }
         current = parent.to_path_buf();
+    }
+}
+
+/// Whether `path` names a readable manifest candidate: `Ok(false)` only when it
+/// does not exist. A directory, a dangling symlink or a failed inspection is an
+/// error naming the path, so the caller never skips past it to a parent
+/// manifest or reports a project as missing.
+fn manifest_file_present(path: &Path) -> Result<bool, UnifiedConfigError> {
+    let io_error = |source| UnifiedConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Err(io_error(source)),
+                Err(probe) if probe.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(probe) => Err(io_error(probe)),
+            }
+        }
+        Err(source) => Err(io_error(source)),
     }
 }
 
@@ -5120,7 +5148,7 @@ fn load_local_override_if_allowed(
         return Ok(None);
     }
     let local_path = dir.join("dreamvm.local.toml");
-    if !local_path.is_file() {
+    if !manifest_file_present(&local_path)? {
         return Ok(None);
     }
     read_config_file(&local_path).map(Some)
@@ -5238,7 +5266,7 @@ pub fn load_and_resolve_launch(
         let manifest = match search {
             ManifestSearch::StartDirOnly => {
                 let path = start_dir.join("dreamvm.toml");
-                path.is_file().then(|| ProjectRoot {
+                manifest_file_present(&path)?.then(|| ProjectRoot {
                     root_dir: start_dir.to_path_buf(),
                     manifest_path: path,
                 })
@@ -5525,38 +5553,50 @@ pub fn init_dreamvm_toml_in_dir(
     let starter = generate_starter_dream_toml(project_root);
     UnifiedDreamToml::parse(&starter)?;
     let gitignore_path = project_root.join(".gitignore");
-    let existing = if gitignore_path.exists() {
-        std::fs::read_to_string(&gitignore_path).map_err(|source| UnifiedConfigError::Io {
-            path: gitignore_path.clone(),
-            source,
-        })?
-    } else {
-        String::new()
+    let existing = match std::fs::read(&gitignore_path) {
+        Ok(bytes) => bytes,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(source) => {
+            return Err(UnifiedConfigError::Io {
+                path: gitignore_path,
+                source,
+            });
+        }
     };
-    let mut updated = existing;
-    let mut changed = false;
+    // Only the missing rules are appended: truncating and rewriting the bytes
+    // read above would drop edits another process made since the read, and the
+    // file need not be UTF-8 to be a valid ignore list.
+    let mut appended = String::new();
+    let listed = String::from_utf8_lossy(&existing);
+    let mut needs_separator = !existing.is_empty() && !existing.ends_with(b"\n");
     for (canonical, alt) in [
         ("/dreamvm.local.toml", "dreamvm.local.toml"),
         ("/.dreamvm/", ".dreamvm/"),
         ("/build/", "build/"),
     ] {
-        let already_ignored = updated
+        let already_ignored = listed
             .lines()
             .any(|line| matches!(line.trim(), trimmed if trimmed == canonical || trimmed == alt));
         if !already_ignored {
-            if !updated.is_empty() && !updated.ends_with('\n') {
-                updated.push('\n');
+            if needs_separator {
+                appended.push('\n');
+                needs_separator = false;
             }
-            updated.push_str(canonical);
-            updated.push('\n');
-            changed = true;
+            appended.push_str(canonical);
+            appended.push('\n');
         }
     }
-    if changed {
-        std::fs::write(&gitignore_path, updated).map_err(|source| UnifiedConfigError::Io {
-            path: gitignore_path,
+    if !appended.is_empty() {
+        let io_error = |source| UnifiedConfigError::Io {
+            path: gitignore_path.clone(),
             source,
-        })?;
+        };
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&gitignore_path)
+            .and_then(|mut file| io::Write::write_all(&mut file, appended.as_bytes()))
+            .map_err(io_error)?;
     }
     // The starter goes last: it is what makes a rerun refuse, so no earlier
     // failure may leave it behind. Stage into a uniquely named temp file beside
@@ -6442,6 +6482,69 @@ mod tests {
         let found = discover_project_root(&nested).unwrap().unwrap();
         assert_eq!(found.root_dir, repo);
         assert_eq!(found.manifest_path, manifest);
+    }
+
+    #[test]
+    fn discovery_reports_an_uninspectable_manifest_instead_of_walking_past_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(parent.join("dreamvm.toml"), "[project]\nname = \"p\"\n").unwrap();
+
+        // A directory named `dreamvm.toml` is not a manifest and not "missing".
+        std::fs::create_dir(child.join("dreamvm.toml")).unwrap();
+        let err = discover_project_root(&child).unwrap_err();
+        assert!(
+            matches!(&err, UnifiedConfigError::Io { path, .. } if *path == child.join("dreamvm.toml")),
+            "{err:?}"
+        );
+        std::fs::remove_dir(child.join("dreamvm.toml")).unwrap();
+
+        // Without the directory the parent manifest is still found.
+        let found = discover_project_root(&child).unwrap().unwrap();
+        assert_eq!(found.root_dir, parent);
+
+        // A dangling symlink is a broken manifest, not a missing one.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path().join("gone"), child.join("dreamvm.toml"))
+                .unwrap();
+            let err = discover_project_root(&child).unwrap_err();
+            assert!(
+                matches!(&err, UnifiedConfigError::Io { path, .. } if *path == child.join("dreamvm.toml")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_dir_only_search_reports_a_non_file_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("dreamvm.toml")).unwrap();
+        let err = load_and_resolve_unified(
+            tmp.path(),
+            ManifestSearch::StartDirOnly,
+            SubcommandKind::Run,
+            &UnifiedCliOverrides::default(),
+            &UnifiedEnvOverrides::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, UnifiedConfigError::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn init_appends_missing_ignore_rules_without_rewriting_existing_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Not UTF-8 and no trailing newline: a read-modify-write of the text
+        // would fail or replace it; appending leaves every existing byte alone.
+        let mut original = b"target/\n\xff\xfe-binary-entry".to_vec();
+        std::fs::write(tmp.path().join(".gitignore"), &original).unwrap();
+        init_dreamvm_toml_in_dir(tmp.path(), false).unwrap();
+        let after = std::fs::read(tmp.path().join(".gitignore")).unwrap();
+        assert!(after.starts_with(&original), "{after:?}");
+        original.extend_from_slice(b"\n/dreamvm.local.toml\n/.dreamvm/\n/build/\n");
+        assert_eq!(after, original);
     }
 
     #[test]

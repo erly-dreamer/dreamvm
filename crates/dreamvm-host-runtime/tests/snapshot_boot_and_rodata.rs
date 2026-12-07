@@ -914,6 +914,31 @@ park_loop(State) ->
                 "expected InvalidOldSpaceSlice, got {err:?}"
             );
 
+            // A repeated descriptor is ambiguous ownership even when each copy
+            // is itself valid: neither the later slice nor the earlier one may win.
+            let mut duplicate_actor = leak_static_spec_from_bytes_and_codegen(&good_bytes, &rust_mod);
+            let mut actors = duplicate_actor.actor_old_slices.to_vec();
+            actors.push(actors[0]);
+            duplicate_actor.actor_old_slices = Box::leak(actors.into_boxed_slice());
+            let err = PrevalidatedBootImage::from_static_rodata(duplicate_actor)
+                .expect_err("a repeated actor descriptor must be rejected");
+            assert!(
+                matches!(&err, SnapshotDecodeError::CorruptPayload(reason)
+                    if reason.contains("duplicate static old_words for actor #0")),
+                "{err:?}"
+            );
+            let mut duplicate_module = leak_static_spec_from_bytes_and_codegen(&good_bytes, &rust_mod);
+            let mut modules = duplicate_module.modules.to_vec();
+            modules.push(modules[0]);
+            duplicate_module.modules = Box::leak(modules.into_boxed_slice());
+            let err = PrevalidatedBootImage::from_static_rodata(duplicate_module)
+                .expect_err("a repeated module descriptor must be rejected");
+            assert!(
+                matches!(&err, SnapshotDecodeError::CorruptPayload(reason)
+                    if reason.contains("duplicate static insns for mod_id=")),
+                "{err:?}"
+            );
+
             // 4. `[P2-4]` Oversized collection counts (`atom_len = u32::MAX`, `max_mod_id = u32::MAX`,
             //    `export_ics_len = u32::MAX`, `fjs_len = u32::MAX`) with recomputed valid SHA-256
             //    must fail immediately with `SnapshotDecodeError::CorruptPayload` without OOM!

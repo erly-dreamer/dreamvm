@@ -167,20 +167,24 @@ OTP's `os_mon` application runs with native service backends on Linux:
   alarms. `get_system_memory_data/0` maps byte keys `total_memory`,
   `free_memory`, `available_memory`, `buffered_memory`, `cached_memory`
   (`Cached + SReclaimable`), `total_swap`, `free_swap`, and
-  `system_total_memory`. In `get_memory_data/0`, `Worst` currently returns
-  `{<0.0.0>, Processes::live_bytes()}` (or `undefined` when
-  `memsup_system_only` is `true`); VM-wide per-process selection remains open.
+  `system_total_memory`. In `get_memory_data/0`, the `Worst` element is
+  always `undefined`: the native worker does not sample individual processes,
+  so it never reports a worker pid with a VM-wide byte count.
 - **`disksup`:** Reads `/proc/mounts` and calls safe `statvfs(2)`, returning
   OTP's KiB size and GNU `df` capacity percentage shapes and raising
-  `{disk_almost_full, _}` alarms. Network filesystems and `squashfs` mounts are
-  skipped, while `overlay`, `tmpfs`, and `devtmpfs` are retained.
+  `{disk_almost_full, _}` alarms. It takes a first sample when it starts and
+  then one per check interval, and `get_disk_data/0` returns the last stored
+  sample (`[]` until the first one) without scanning. Network filesystems and
+  `squashfs` mounts are skipped, while `overlay`, `tmpfs`, and `devtmpfs` are
+  retained.
 
 Operational caveats:
 
 - **Linux-only backend:** Non-Linux operating systems return OTP's dummy
   fallback shapes (`0`, `[]`, `[{"none", 0, 0}]`).
 - **Unresponsive mounts:** `disksup` invokes `statvfs(2)` synchronously on
-  local mount entries, so an unresponsive local mount can stall a sample call.
+  local mount entries, so an unresponsive local mount can stall the worker's
+  periodic check and `get_disk_info` calls.
 
 ## External probes
 

@@ -1101,6 +1101,11 @@ mod vm_args_flag_tests {
             &["+SPgarbage"][..],
             &["+SDcpugarbage"][..],
             &["+SDPcpugarbage"][..],
+            // Operands OTP's usage path refuses on flags the node honours.
+            &["+W", "x"][..],
+            &["+pc", "bogus"][..],
+            &["+C", "bogus"][..],
+            &["+JPcover", "maybe"][..],
         ] {
             let err = parse(malformed).expect_err("a malformed topology flag must refuse startup");
             assert_eq!(
@@ -1112,6 +1117,7 @@ mod vm_args_flag_tests {
 
         assert!(parse(&["+SDio", "16"]).is_ok());
         assert!(parse(&["+SDio16"]).is_ok());
+        assert!(parse(&["+W", "e"]).is_ok());
     }
 
     #[test]

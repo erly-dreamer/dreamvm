@@ -2667,9 +2667,15 @@ impl VmIsolate {
         Ok(init)
     }
 
-    /// `erl_first_process_otp`: `erl_init:start/2` with `args`.
+    /// `erl_first_process_otp`: `erl_init:start/2` with `args`, as the system
+    /// process `erts_internal:is_system_process/1` reports `init` to be.
     fn spawn_init_process(&mut self, args: &[EtfTerm]) -> RawWord {
-        self.spawn_background_beam_mfa("erl_init", "start", args)
+        self.spawn_background_mfa(
+            "erl_init",
+            "start",
+            args,
+            Some(dreamvm_core_actor::ProcessPriority::Normal),
+        )
     }
 }
 
@@ -2887,6 +2893,18 @@ impl VmIsolate {
         function: &str,
         args: &[EtfTerm],
     ) -> RawWord {
+        self.spawn_background_mfa(module, function, args, None)
+    }
+
+    /// [`Self::spawn_background_beam_mfa`], as a system process at the given
+    /// priority when `system_priority` is set.
+    fn spawn_background_mfa(
+        &mut self,
+        module: &str,
+        function: &str,
+        args: &[EtfTerm],
+        system_priority: Option<dreamvm_core_actor::ProcessPriority>,
+    ) -> RawWord {
         let cs = self.code_server();
         let atoms = Arc::clone(&self.atoms);
         let quota = self.subsystems.memory_quota.clone();
@@ -2916,9 +2934,19 @@ impl VmIsolate {
                     })
                     .collect()
             };
-        let spawn = |cluster: &mut CoreClusterBackend| match cluster {
-            CoreClusterBackend::Single(sim) => sim.spawn_beam_mfa(module, function, &det_args),
-            CoreClusterBackend::Multi(pool) => pool.spawn_beam_mfa(module, function, &det_args),
+        let spawn = |cluster: &mut CoreClusterBackend| match (cluster, system_priority) {
+            (CoreClusterBackend::Single(sim), None) => {
+                sim.spawn_beam_mfa(module, function, &det_args)
+            }
+            (CoreClusterBackend::Multi(pool), None) => {
+                pool.spawn_beam_mfa(module, function, &det_args)
+            }
+            (CoreClusterBackend::Single(sim), Some(priority)) => {
+                sim.spawn_system_beam_mfa(module, function, &det_args, priority)
+            }
+            (CoreClusterBackend::Multi(pool), Some(priority)) => {
+                pool.spawn_system_beam_mfa(module, function, &det_args, priority)
+            }
         };
         if quota.is_some() && !dreamvm_core_heap::quota::has_active_isolate_quota() {
             dreamvm_core_heap::quota::with_isolate_quota(quota.as_ref(), || {
@@ -5128,9 +5156,29 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         reason: &DetachedTerm,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
-        self.port_host
+        // The port terminates at once, so its name goes with it, and before
+        // the exit and monitor signals are published (`io.c` unregisters
+        // first): a `DOWN` receiver must find `whereis(Name)` empty. A refused
+        // exit leaves the port open under its name.
+        let dir = self.dir.upgrade();
+        let name = dir.as_ref().and_then(|dir| dir.registered_name_of(port));
+        if let Some(dir) = &dir {
+            dir.release_port_name(port);
+        }
+        let res = self
+            .port_host
             .exit_port(port, caller_pid, reason, traces)
-            .map_err(|e| self.map_port_err(e))
+            .map_err(|e| self.map_port_err(e));
+        if let Some(dir) = &dir {
+            if res.is_ok() {
+                // Close any window where another thread re-registered the port
+                // between the pre-exit release and `exit_port` marking it dead.
+                dir.release_port_name(port);
+            } else if let Some(name) = name {
+                dir.register_name(name, port);
+            }
+        }
+        res
     }
 
     #[cfg(feature = "ports")]
@@ -5554,6 +5602,22 @@ struct CoreOsMonService {
     cpu_clients: std::collections::HashMap<u64, CpuClient>,
     /// This worker's pid, once it monitors a caller.
     observer: Option<RawWord>,
+    /// The `disksup` worker's last disk sample: empty until its first check,
+    /// then replaced by each periodic check. `get_disk_data` returns it as is.
+    disk_data: EtfTerm,
+    /// Whether the `disksup` worker has taken its first check, which it does
+    /// on its first turn, before any request.
+    disk_check_started: bool,
+    /// While `sys:suspend` is in effect the worker takes only system messages.
+    suspended: bool,
+}
+
+/// Why a native worker stops: an atom reason it interned, or the reason term
+/// of a `sys:terminate/2,3` request.
+#[cfg(feature = "os-mon")]
+enum WorkerStop {
+    Atom(u32),
+    Term(EtfTerm),
 }
 
 /// A monitored `cpu_sup:util` caller: its monitor and previous CPU sample.
@@ -5595,6 +5659,34 @@ impl CoreOsMonService {
             dir,
             cpu_clients: std::collections::HashMap::new(),
             observer: None,
+            disk_data: EtfTerm::Nil,
+            disk_check_started: false,
+            suspended: false,
+        }
+    }
+
+    /// `disksup`'s check interval in milliseconds.
+    fn disk_check_interval_ms() -> u64 {
+        dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+            u64::try_from(&s.disksup_check_interval_ms()).unwrap_or(1_800_000)
+        })
+    }
+
+    /// One `disksup` check (`handle_info(timeout)`): stores the sample from
+    /// `sample` and arms the `timeout` message for the next check. Requests
+    /// never scan; they read what the last check stored.
+    fn check_disk_space(&mut self, self_pid: RawWord, sample: impl FnOnce() -> EtfTerm) {
+        self.disk_check_started = true;
+        self.disk_data = sample();
+        if let Some(dir) = self.dir.upgrade() {
+            let timeout = DetachedTerm::immediate(RawWord::atom(self.atoms.intern("timeout")));
+            dir.schedule_bif_timer(
+                dreamvm_core_actor::alloc_kernel_ref_id(),
+                Self::disk_check_interval_ms(),
+                false,
+                self_pid,
+                timeout,
+            );
         }
     }
 
@@ -5717,6 +5809,165 @@ impl CoreOsMonService {
             .filter(|&v| v > 0)
     }
 
+    /// A list term: `[]` when empty.
+    fn list_etf(elements: Vec<EtfTerm>) -> EtfTerm {
+        if elements.is_empty() {
+            EtfTerm::Nil
+        } else {
+            EtfTerm::List {
+                elements,
+                tail: Box::new(EtfTerm::Nil),
+            }
+        }
+    }
+
+    fn charlist_etf(text: &str) -> EtfTerm {
+        Self::list_etf(text.bytes().map(EtfTerm::SmallInteger).collect())
+    }
+
+    /// The `sys:get_status/1` answer of a `gen_server` (`sys.erl` `get_status/5`
+    /// with `gen_server:format_status/1`), listing what this worker keeps.
+    fn status(&self, self_pid: RawWord) -> EtfTerm {
+        let (node, creation) = local_node_atom(&self.atoms);
+        let pid_term = |pid: RawWord| match local_raw_word_to_erly_pid(pid, &node, creation) {
+            Ok(pid) => EtfTerm::Pid(pid),
+            Err(_) => Self::atom_etf("undefined"),
+        };
+        let parent = self
+            .dir
+            .upgrade()
+            .and_then(|dir| dir.slot_for_pid(self_pid))
+            .and_then(|slot| slot.parent_pid())
+            .unwrap_or(self_pid);
+        let sys_state = Self::atom_etf(if self.suspended {
+            "suspended"
+        } else {
+            "running"
+        });
+        let (module, mut state) = match self.kind {
+            CoreOsMonKind::Cpu => ("cpu_sup", Vec::new()),
+            CoreOsMonKind::Mem => {
+                let ms = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                    u64::try_from(&s.memsup_check_interval_ms()).unwrap_or(60_000)
+                });
+                ("memsup", vec![("Timeout", Self::uint_etf(ms))])
+            }
+            CoreOsMonKind::Disk => {
+                let threshold = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
+                    s.disksup_almost_full_percent()
+                });
+                (
+                    "disksup",
+                    vec![
+                        ("Timeout", Self::uint_etf(Self::disk_check_interval_ms())),
+                        ("Threshold", Self::sint_etf(threshold)),
+                        ("DiskData", self.disk_data.clone()),
+                    ],
+                )
+            }
+        };
+        let name = self
+            .dir
+            .upgrade()
+            .and_then(|dir| dir.registered_name_of(self_pid))
+            .and_then(|id| self.atoms.resolve(id))
+            .unwrap_or_else(|| module.to_owned());
+        let pair = |key: &str, value: EtfTerm| EtfTerm::Tuple(vec![Self::charlist_etf(key), value]);
+        let data = |entries: Vec<EtfTerm>| {
+            EtfTerm::Tuple(vec![Self::atom_etf("data"), Self::list_etf(entries)])
+        };
+        let mut misc = vec![
+            EtfTerm::Tuple(vec![
+                Self::atom_etf("header"),
+                Self::charlist_etf(&format!("Status for generic server {name}")),
+            ]),
+            data(vec![
+                pair("Status", sys_state.clone()),
+                pair("Parent", pid_term(parent)),
+                pair("Logged events", EtfTerm::Nil),
+            ]),
+        ];
+        if !state.is_empty() {
+            misc.push(data(vec![pair(
+                "State",
+                Self::list_etf(
+                    state
+                        .drain(..)
+                        .map(|(key, value)| pair(key, value))
+                        .collect(),
+                ),
+            )]));
+        }
+        let initial_call = EtfTerm::Tuple(vec![
+            Self::atom_etf("$initial_call"),
+            EtfTerm::Tuple(vec![
+                Self::atom_etf(module),
+                Self::atom_etf("init"),
+                EtfTerm::SmallInteger(1),
+            ]),
+        ]);
+        EtfTerm::Tuple(vec![
+            Self::atom_etf("status"),
+            pid_term(self_pid),
+            EtfTerm::Tuple(vec![Self::atom_etf("module"), Self::atom_etf("gen_server")]),
+            Self::list_etf(vec![
+                Self::list_etf(vec![initial_call]),
+                sys_state,
+                pid_term(parent),
+                EtfTerm::Nil,
+                Self::list_etf(misc),
+            ]),
+        ])
+    }
+
+    /// The reply to a `{system, From, Request}` message, as `sys:handle_system_msg/8`
+    /// answers it for a `gen_server`, and the reason the worker stops with.
+    ///
+    /// `suspend`, `resume`, `get_status` and `{terminate, Reason}` for any
+    /// `Reason` behave as in `sys.erl`. A native worker has no Erlang state to
+    /// read, replace or debug, so those requests are refused with `{error,
+    /// {unsupported_system_msg, Request}}`; anything `sys` does not define gets
+    /// its `{error, {unknown_system_msg, Request}}`.
+    fn system_reply(&mut self, self_pid: RawWord, request: &EtfTerm) -> (EtfTerm, Option<EtfTerm>) {
+        let command = match request {
+            EtfTerm::Atom(name) => name.as_str(),
+            EtfTerm::Tuple(parts) => match parts.first() {
+                Some(EtfTerm::Atom(name)) => name.as_str(),
+                _ => "",
+            },
+            _ => "",
+        };
+        let arity = match request {
+            EtfTerm::Tuple(parts) => parts.len(),
+            _ => 0,
+        };
+        let refusal = |tag: &str| {
+            EtfTerm::Tuple(vec![
+                Self::atom_etf("error"),
+                EtfTerm::Tuple(vec![Self::atom_etf(tag), request.clone()]),
+            ])
+        };
+        match (command, arity, request) {
+            ("terminate", 2, EtfTerm::Tuple(parts)) => {
+                (Self::atom_etf("ok"), Some(parts[1].clone()))
+            }
+            ("suspend", 0, _) => {
+                self.suspended = true;
+                (Self::atom_etf("ok"), None)
+            }
+            ("resume", 0, _) => {
+                self.suspended = false;
+                (Self::atom_etf("ok"), None)
+            }
+            ("get_status", 0, _) => (self.status(self_pid), None),
+            ("get_state", 0, _)
+            | ("replace_state", 2, _)
+            | ("debug", 2, _)
+            | ("change_code", 4, _) => (refusal("unsupported_system_msg"), None),
+            _ => (refusal("unknown_system_msg"), None),
+        }
+    }
+
     fn handle_call(
         &mut self,
         self_pid: RawWord,
@@ -5770,17 +6021,12 @@ impl CoreOsMonService {
                 (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")))
             }
             CoreOsMonKind::Disk => match &request {
-                EtfTerm::Atom(a) if a.as_str() == "get_disk_data" => {
-                    (dreamvm_bif_io::os_mon::disksup_disk_data(), None)
-                }
+                EtfTerm::Atom(a) if a.as_str() == "get_disk_data" => (self.disk_data.clone(), None),
                 EtfTerm::Atom(a) if a.as_str() == "get_disk_info" => {
                     (dreamvm_bif_io::os_mon::disksup_disk_info(), None)
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_check_interval" => {
-                    let ms = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
-                        u64::try_from(&s.disksup_check_interval_ms()).unwrap_or(1_800_000)
-                    });
-                    (Self::uint_etf(ms), None)
+                    (Self::uint_etf(Self::disk_check_interval_ms()), None)
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_almost_full_threshold" => {
                     let pct = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
@@ -5844,21 +6090,16 @@ impl CoreOsMonService {
                     (dreamvm_bif_io::os_mon::memsup_system_memory_data(), None)
                 }
                 EtfTerm::Atom(a) if a.as_str() == "get_memory_data" => {
-                    let sys_only = dreamvm_resources::vm_settings::with_current_os_monitor(|s| {
-                        s.memsup_system_only()
-                    });
                     let (node, creation) = local_node_atom(&self.atoms);
-                    let worst = (!sys_only).then(|| {
-                        EtfTerm::Tuple(vec![
-                            EtfTerm::Pid(EtfPid::new(node.clone(), 0, 0, creation)),
-                            Self::uint_etf(Processes::live_bytes() as u64),
-                        ])
-                    });
                     let worker = local_raw_word_to_erly_pid(self_pid, &node, creation)
                         .unwrap_or_else(|_| EtfPid::new(node, 0, 0, creation));
+                    // memsup's third element is `{Pid, Bytes}` for the one
+                    // process holding the most memory. This worker does not
+                    // sample individual processes, and a VM-wide byte count is
+                    // not one process's allocation, so it reports `undefined`.
                     (
                         dreamvm_bif_io::os_mon::memsup_memory_data_tuple(
-                            worst,
+                            None,
                             EtfTerm::Pid(worker),
                         ),
                         None,
@@ -6017,6 +6258,10 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             self.forget_monitor(client, monitor_ref);
             return ServiceTurnStep::YieldMore;
         }
+        if self.kind == CoreOsMonKind::Disk && msg == RawWord::atom(self.atoms.intern("timeout")) {
+            self.check_disk_space(self_pid, dreamvm_bif_io::os_mon::disksup_disk_data);
+            return ServiceTurnStep::YieldMore;
+        }
         let atom_system = self.atoms.intern("system");
         let parsed = heap.with_turn_read(msg, |read, bw| {
             if msg.tag() != TAG_TUPLE {
@@ -6053,9 +6298,11 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
 
         let raw_tag_det = DetachedTerm::from_owner(heap, raw_tag_w);
         let (reply_etf, stop_reason) = if is_system {
-            (EtfTerm::Nil, None)
+            let (reply, stop) = self.system_reply(self_pid, &req_etf);
+            (reply, stop.map(WorkerStop::Term))
         } else {
-            self.handle_call(self_pid, client_pid, req_etf)
+            let (reply, stop) = self.handle_call(self_pid, client_pid, req_etf);
+            (reply, stop.map(WorkerStop::Atom))
         };
 
         let reply_w = etf_to_raw_word_on_owner(heap, &self.atoms, &reply_etf);
@@ -6074,11 +6321,46 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
             outbound.push((client_pid, det));
         }
 
-        if let Some(reason_atom) = stop_reason {
-            ServiceTurnStep::stop_atom(reason_atom)
-        } else {
-            ServiceTurnStep::YieldMore
+        match stop_reason {
+            Some(WorkerStop::Atom(reason)) => ServiceTurnStep::stop_atom(reason),
+            Some(WorkerStop::Term(reason)) => {
+                let reason = etf_to_raw_word_on_owner(heap, &self.atoms, &reason);
+                ServiceTurnStep::Stop {
+                    reason: DetachedTerm::from_owner(heap, reason),
+                }
+            }
+            None => ServiceTurnStep::YieldMore,
         }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.kind == CoreOsMonKind::Disk && !self.disk_check_started
+    }
+
+    /// `disksup`'s first check, as `init/1` queues it: before any request.
+    fn step_pending(
+        &mut self,
+        self_pid: RawWord,
+        _heap: &mut RegionOwner,
+        _outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        _alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<dreamvm_core_actor::homes::ServiceTurnStep> {
+        if !self.has_pending_work() {
+            return None;
+        }
+        self.check_disk_space(self_pid, dreamvm_bif_io::os_mon::disksup_disk_data);
+        Some(dreamvm_core_actor::homes::ServiceTurnStep::YieldMore)
+    }
+
+    fn accepts_message(&self, heap: &RegionOwner, msg: RawWord) -> bool {
+        !self.suspended
+            || dreamvm_core_actor::is_sys_or_parent_exit_word(
+                heap,
+                msg,
+                None,
+                self.atoms.intern("system"),
+                self.atoms.intern("EXIT"),
+            )
     }
 }
 
@@ -6324,6 +6606,38 @@ mod tests {
                 .map(str::to_owned),
         );
         args
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn boot_starts_init_as_a_normal_priority_system_process() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP required");
+        otp.require_canonical_beam().expect("canonical C BEAM");
+        let mut vm = VmIsolate::new();
+        vm.configure_code_path(otp_code_path());
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&captured);
+        vm.set_host_writer(Arc::new(move |_is_stderr, bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
+        }));
+        // Stock OTP 29.1.2: `erl_init.c` starts `erl_init:start/2` with its
+        // system-process constructor at normal priority.
+        let halted = boot_erl_until_halt(
+            &mut vm,
+            otp.root(),
+            &[
+                "-eval".to_owned(),
+                "Init = whereis(init), \
+                 io:format(\"~p ~p~n\", [erts_internal:is_system_process(Init), \
+                                         process_info(Init, priority)]), \
+                 halt(0)"
+                    .to_owned(),
+            ],
+        );
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert_eq!(halted, Some(0), "output={text}");
+        assert_eq!(text, "true {priority,normal}\n");
     }
 
     #[cfg(feature = "jit")]
@@ -7023,5 +7337,294 @@ mod os_mon_caller_tests {
             "no DOWN reaches a stopped worker"
         );
         let _ = vm.stop();
+    }
+
+    #[test]
+    fn a_native_worker_answers_system_messages_per_request() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (observer, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let pid = observer.raw_pid();
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Mem,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+        let error = |tag: &str, request: EtfTerm| {
+            EtfTerm::Tuple(vec![
+                atom("error"),
+                EtfTerm::Tuple(vec![atom(tag), request]),
+            ])
+        };
+        // State, replacement, debugging and code change need Erlang state.
+        for request in [
+            atom("get_state"),
+            EtfTerm::Tuple(vec![atom("debug"), atom("log")]),
+        ] {
+            assert_eq!(
+                service.system_reply(pid, &request),
+                (error("unsupported_system_msg", request), None)
+            );
+        }
+        // `sys` itself rejects a request it does not define.
+        assert_eq!(
+            service.system_reply(pid, &atom("bogus")),
+            (error("unknown_system_msg", atom("bogus")), None)
+        );
+        // `suspend` and `resume` answer `ok` and switch the worker's state.
+        assert_eq!(
+            service.system_reply(pid, &atom("suspend")),
+            (atom("ok"), None)
+        );
+        assert!(service.suspended);
+        assert_eq!(
+            service.system_reply(pid, &atom("resume")),
+            (atom("ok"), None)
+        );
+        assert!(!service.suspended);
+        // `{terminate, Reason}` takes any reason term.
+        for reason in [
+            atom("shutdown"),
+            EtfTerm::SmallInteger(1),
+            EtfTerm::Tuple(vec![atom("my"), atom("reason")]),
+        ] {
+            let terminate = EtfTerm::Tuple(vec![atom("terminate"), reason.clone()]);
+            assert_eq!(
+                service.system_reply(pid, &terminate),
+                (atom("ok"), Some(reason))
+            );
+        }
+        let _ = vm.stop();
+    }
+
+    /// `sys:get_status/1` answers `{status, Pid, {module, gen_server}, [PDict,
+    /// SysState, Parent, Debug, Misc]}`, with the state `suspend` set.
+    #[test]
+    fn a_native_worker_reports_its_status_as_a_gen_server_does() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (observer, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Disk,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let status = |service: &mut CoreOsMonService| {
+            let (reply, stop) = service.system_reply(
+                observer.raw_pid(),
+                &EtfTerm::Atom(Atom::known("get_status")),
+            );
+            assert_eq!(stop, None);
+            let EtfTerm::Tuple(parts) = &reply else {
+                panic!("a status is a tuple: {reply:?}");
+            };
+            parts.clone()
+        };
+        let parts = status(&mut service);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], EtfTerm::Atom(Atom::known("status")));
+        assert!(matches!(parts[1], EtfTerm::Pid(_)));
+        assert_eq!(
+            parts[2],
+            EtfTerm::Tuple(vec![
+                EtfTerm::Atom(Atom::known("module")),
+                EtfTerm::Atom(Atom::known("gen_server"))
+            ])
+        );
+        let EtfTerm::List { elements, .. } = &parts[3] else {
+            panic!("status details are a list: {:?}", parts[3]);
+        };
+        assert_eq!(elements.len(), 5, "PDict, SysState, Parent, Debug, Misc");
+        assert_eq!(elements[1], EtfTerm::Atom(Atom::known("running")));
+        service.suspended = true;
+        let parts = status(&mut service);
+        let EtfTerm::List { elements, .. } = &parts[3] else {
+            panic!("status details are a list");
+        };
+        assert_eq!(elements[1], EtfTerm::Atom(Atom::known("suspended")));
+        let _ = vm.stop();
+    }
+
+    /// While suspended a worker leaves every message but `{system, From, Msg}`
+    /// in its mailbox.
+    #[test]
+    fn a_suspended_native_worker_takes_only_system_messages() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Disk,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let mut heap = RegionOwner::with_capacity(256, 16);
+        let atom = |name: &str| EtfTerm::Atom(Atom::known(name));
+        let system = etf_to_raw_word_on_owner(
+            &mut heap,
+            &inner.atoms,
+            &EtfTerm::Tuple(vec![
+                atom("system"),
+                EtfTerm::Tuple(vec![EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(2)]),
+                atom("resume"),
+            ]),
+        );
+        let timeout = RawWord::atom(inner.atoms.intern("timeout"));
+        assert!(service.accepts_message(&heap, timeout));
+        service.suspended = true;
+        assert!(!service.accepts_message(&heap, timeout));
+        assert!(service.accepts_message(&heap, system));
+        let _ = vm.stop();
+    }
+
+    #[test]
+    fn memsup_does_not_attribute_a_vm_wide_byte_count_to_one_process() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Mem,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let (reply, stop) = service.handle_call(
+            RawWord::NIL,
+            RawWord::NIL,
+            EtfTerm::Atom(Atom::known("get_memory_data")),
+        );
+        assert_eq!(stop, None);
+        let EtfTerm::Tuple(ref parts) = reply else {
+            panic!("memory data is a tuple: {reply:?}");
+        };
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[2], EtfTerm::Atom(Atom::known("undefined")));
+        let _ = vm.stop();
+    }
+
+    /// `disksup` takes its first check before any request, answers
+    /// `get_disk_data` from what the last check stored, and arms the next one.
+    #[test]
+    fn disksup_serves_requests_from_the_sample_its_checks_store() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (observer, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let pid = observer.raw_pid();
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Disk,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let get_disk_data = EtfTerm::Atom(Atom::known("get_disk_data"));
+        let request = |service: &mut CoreOsMonService| {
+            service
+                .handle_call(pid, RawWord::NIL, get_disk_data.clone())
+                .0
+        };
+
+        // Before its first check the stored sample is empty, as in `init/1`;
+        // a request does not scan.
+        assert!(service.has_pending_work());
+        assert_eq!(request(&mut service), EtfTerm::Nil);
+        assert!(inner.dir.earliest_bif_timer_deadline().is_none());
+
+        // The first turn takes the check and arms the next.
+        let mut heap = RegionOwner::with_capacity(256, 16);
+        let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
+        assert!(
+            service
+                .step_pending(pid, &mut heap, &mut outbound, &mut alias_outbound)
+                .is_some()
+        );
+        assert!(!service.has_pending_work());
+        assert!(inner.dir.earliest_bif_timer_deadline().is_some());
+        let first = request(&mut service);
+        assert_ne!(first, EtfTerm::Nil, "a sample is never empty");
+        assert_eq!(request(&mut service), first, "requests reuse the sample");
+
+        // A `timeout` message is the next check: it replaces the sample.
+        service.check_disk_space(pid, || EtfTerm::SmallInteger(7));
+        assert_eq!(request(&mut service), EtfTerm::SmallInteger(7));
+        let timeout = RawWord::atom(inner.atoms.intern("timeout"));
+        let gen_call = inner.atoms.intern("$gen_call");
+        let _ = service.step_message(
+            pid,
+            timeout,
+            gen_call,
+            0,
+            &mut heap,
+            &mut outbound,
+            &mut alias_outbound,
+        );
+        let rescanned = request(&mut service);
+        assert_ne!(
+            rescanned,
+            EtfTerm::SmallInteger(7),
+            "the check scanned again"
+        );
+        assert!(outbound.is_empty() && alias_outbound.is_empty());
+        let _ = vm.stop();
+    }
+
+    #[cfg(all(feature = "ports", unix))]
+    #[test]
+    fn an_exited_port_releases_its_registered_name() {
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP required");
+        let dir =
+            std::env::temp_dir().join(format!("dreamvm_port_exit_name_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("port_exit_name_probe.erl");
+        std::fs::write(
+            &source,
+            "-module(port_exit_name_probe).\n-export([run/0]).\n\
+             run() ->\n\
+                 Port = open_port({spawn, \"cat\"}, []),\n\
+                 true = register(port_exit_name_probe_port, Port),\n\
+                 true = exit(Port, kill),\n\
+                 ok.\n",
+        )
+        .unwrap();
+        let compiled = dreamvm_test_toolchain::output_bounded(
+            std::process::Command::new(otp.executable("erlc").expect("erlc"))
+                .args(["-o", dir.to_str().unwrap(), source.to_str().unwrap()])
+                .env("ERL_CRASH_DUMP", "/dev/null"),
+            std::time::Duration::from_secs(30),
+        );
+        assert!(compiled.status.success(), "erlc failed: {compiled:?}");
+        let beam = std::fs::read(dir.join("port_exit_name_probe.beam")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut vm = VmIsolate::new();
+        vm.configure_code_path(CodePath::from_dirs(
+            ["erts", "kernel", "stdlib"]
+                .iter()
+                .filter_map(|app| otp.app_ebin(app).ok()),
+        ));
+        vm.load_bytes(&beam, "port_exit_name_probe.beam").unwrap();
+        vm.ensure_kernel_io().unwrap();
+        let outcome = vm
+            .run_scheduled_etf("port_exit_name_probe", "run", &[])
+            .unwrap();
+        assert!(matches!(outcome, ExecOutcome::Value(_)), "{outcome:?}");
+        let name = vm.atoms.intern("port_exit_name_probe_port");
+        assert!(
+            vm.dir()
+                .export_registered_names()
+                .iter()
+                .all(|&(registered, _)| registered != name),
+            "the exited port's name leaves the directory"
+        );
     }
 }

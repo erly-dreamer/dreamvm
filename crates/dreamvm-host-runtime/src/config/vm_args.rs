@@ -52,6 +52,9 @@ enum Glued {
     Any,
     /// One of these operands.
     OneOf(&'static [&'static str]),
+    /// An operand that starts with one of these letters; the emulator reads
+    /// only its first character.
+    Initial(&'static [char]),
     /// Nothing: the operand is a separate argument, and one of these words.
     /// `erl` exits on any other spelling, and so does
     /// [`parse_vm_flags_checked`].
@@ -104,7 +107,7 @@ const ON_UNIX: FlagSupport = if cfg!(unix) {
 const FLAG_SPECS: &[VmFlagSpec] = {
     use FlagArity::{Conditional, Fixed, Variadic};
     use FlagSupport::{Passthrough, Supported, Unsupported};
-    use Glued::{Any, No, OneOf, Separate};
+    use Glued::{Any, Initial, No, OneOf, Separate};
     &[
         spec("+SDPcpu", ONE, Any, Supported),
         spec("+SDcpu", ONE, Any, Supported),
@@ -124,7 +127,7 @@ const FLAG_SPECS: &[VmFlagSpec] = {
         spec("+sbt", ONE, Any, Supported),
         spec("+B", Conditional(&["c", "d", "i"]), Any, Supported),
         spec("+K", ONE, OneOf(&["true", "false"]), Supported),
-        spec("+W", ONE, OneOf(&["w", "e", "i"]), Supported),
+        spec("+W", ONE, Initial(&['w', 'e', 'i']), Supported),
         spec("+pc", ONE, OneOf(&["latin1", "unicode"]), Supported),
         spec(
             "+C",
@@ -271,7 +274,9 @@ fn flag_spec(token: &str) -> Option<(&'static VmFlagSpec, Option<&str>)> {
         match spec.glued {
             _ if rest.is_empty() => Some((spec, None)),
             Glued::No => None,
-            Glued::Any | Glued::OneOf(_) | Glued::Separate(_) => Some((spec, Some(rest))),
+            Glued::Any | Glued::OneOf(_) | Glued::Initial(_) | Glued::Separate(_) => {
+                Some((spec, Some(rest)))
+            }
         }
     })
 }
@@ -289,6 +294,11 @@ pub fn vm_flag_support(token: &str) -> Option<FlagSupport> {
     let (spec, operand) = flag_spec(token)?;
     match (spec.glued, operand) {
         (Glued::OneOf(words), Some(word)) if !words.contains(&word) => {
+            Some(FlagSupport::Unsupported)
+        }
+        (Glued::Initial(letters), Some(word))
+            if !word.chars().next().is_some_and(|c| letters.contains(&c)) =>
+        {
             Some(FlagSupport::Unsupported)
         }
         // A bare `+fn` selects nothing.
@@ -551,6 +561,26 @@ struct InvalidVmFlag {
     expected: &'static str,
 }
 
+// OTP's `erl_init.c` ends in its usage message for an operand of these flags
+// that it does not know, whether glued to the flag or separate.
+const WARNING_MAP_EXPECTED: &str = "w, e, or i";
+const PRINTABLE_RANGE_EXPECTED: &str = "latin1 or unicode";
+const TIME_WARP_EXPECTED: &str = "no_time_warp, single_time_warp, or multi_time_warp";
+const COVERAGE_EXPECTED: &str = "true, false, function, function_counters, line, or line_counters";
+
+/// `operand` of `flag` that OTP refuses; `None` when it has no operand.
+fn bad_operand<'a>(
+    flag: &'static str,
+    operand: impl Into<Option<&'a str>>,
+    expected: &'static str,
+) -> InvalidVmFlag {
+    InvalidVmFlag {
+        flag,
+        value: operand.into().unwrap_or("<missing>").to_owned(),
+        expected,
+    }
+}
+
 fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFlag>) {
     let mut flags = VmFlags::default();
     let mut unknown: Vec<String> = Vec::new();
@@ -605,7 +635,7 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         {
             match parse_warning_map(value) {
                 Some(warning_map) => flags.warning_map = Some(warning_map),
-                None => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+W", value, WARNING_MAP_EXPECTED)),
             }
             continue;
         }
@@ -617,7 +647,7 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         {
             match parse_printable_range(value) {
                 Some(range) => flags.printable_range = Some(range),
-                None => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+pc", value, PRINTABLE_RANGE_EXPECTED)),
             }
             continue;
         }
@@ -629,7 +659,7 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         {
             match parse_time_warp_mode(value) {
                 Some(mode) => flags.time_warp_mode = Some(mode),
-                None => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+C", value, TIME_WARP_EXPECTED)),
             }
             continue;
         }
@@ -715,7 +745,7 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         {
             match parse_coverage_mode(value) {
                 Some(mode) => flags.coverage_mode = Some(mode),
-                None => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+JPcover", value, COVERAGE_EXPECTED)),
             }
             continue;
         }
@@ -724,11 +754,11 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             "+D" => flags.debugger_enabled = true,
             "+JPcover" => match flag.text(0).and_then(parse_coverage_mode) {
                 Some(mode) => flags.coverage_mode = Some(mode),
-                None => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+JPcover", flag.text(0), COVERAGE_EXPECTED)),
             },
             "+W" => match flag.text(0).and_then(parse_warning_map) {
                 Some(warning_map) => flags.warning_map = Some(warning_map),
-                _ => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+W", flag.text(0), WARNING_MAP_EXPECTED)),
             },
             "+K" => match flag.text(0) {
                 Some("true") => flags.kernel_poll = Some(true),
@@ -738,13 +768,13 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             // `+pc latin1|unicode` -- node-wide printable-character range.
             "+pc" => match flag.text(0).and_then(parse_printable_range) {
                 Some(range) => flags.printable_range = Some(range),
-                _ => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+pc", flag.text(0), PRINTABLE_RANGE_EXPECTED)),
             },
             // `+C no_time_warp|single_time_warp|multi_time_warp` selects the
             // node's time-warp mode.
             "+C" => match flag.text(0).and_then(parse_time_warp_mode) {
                 Some(mode) => flags.time_warp_mode = Some(mode),
-                _ => unknown.push(flag.name.clone()),
+                None => invalid.push(bad_operand("+C", flag.text(0), TIME_WARP_EXPECTED)),
             },
             // Other `+` flags that OTP passes through to the emulator
             // (+R, +T, +M*, +n, +i, +IOt, +IOp, +Di, +J, etc.). Accept and
@@ -768,11 +798,13 @@ fn parse_node_table_gc_delay(value: &str) -> Option<NodeTableGcDelay> {
     (seconds <= 100_000_000).then_some(NodeTableGcDelay::Seconds(seconds))
 }
 
+/// `erl_init.c` selects the warning mode from the first character of the
+/// operand, so `+W warning` and `+Werror` behave as `+W w` and `+W e`.
 fn parse_warning_map(value: &str) -> Option<WarningMap> {
-    match value {
-        "w" => Some(WarningMap::Warning),
-        "e" => Some(WarningMap::Error),
-        "i" => Some(WarningMap::Info),
+    match value.chars().next()? {
+        'w' => Some(WarningMap::Warning),
+        'e' => Some(WarningMap::Error),
+        'i' => Some(WarningMap::Info),
         _ => None,
     }
 }
@@ -1130,9 +1162,13 @@ pub fn resolve_epmd_module(
     };
 
     // `-epmd_module Mod`: the init-argument form; first occurrence wins.
+    // `init:get_argument(epmd_module)` yields `{ok, [[Mod | _] | _]}` only when
+    // the first occurrence carries a value; a later occurrence never fills in
+    // for an empty first one.
     let arg_module = args
         .flags_named("-epmd_module")
-        .find_map(|f| f.text(0).map(str::to_owned));
+        .next()
+        .and_then(|f| f.text(0).map(str::to_owned));
 
     match (kernel_module, arg_module) {
         (Some(_), Some(_)) => Err(ConfigError::EpmdModuleConflict),
@@ -1732,6 +1768,66 @@ mod tests {
 
         let (f, _) = parse_vm_flags(&parse("+W i\n"));
         assert_eq!(f.warning_map, Some(WarningMap::Info));
+    }
+
+    #[test]
+    fn plus_w_reads_only_the_first_character_of_its_operand() {
+        for (input, expected) in [
+            ("+W warning\n", WarningMap::Warning),
+            ("+Werror\n", WarningMap::Error),
+            ("+W info\n", WarningMap::Info),
+        ] {
+            let (flags, unknown) = parse_vm_flags(&parse(input));
+            assert_eq!(flags.warning_map, Some(expected), "input {input:?}");
+            assert!(unknown.is_empty(), "input {input:?}");
+        }
+        for input in ["+Wx\n", "+W x\n"] {
+            let (flags, unknown) = parse_vm_flags(&parse(input));
+            assert_eq!(flags.warning_map, None, "input {input:?}");
+            assert!(!unknown.is_empty(), "input {input:?}");
+        }
+        assert_eq!(vm_flag_support("+Werror"), Some(FlagSupport::Supported));
+        assert_eq!(vm_flag_support("+Wx"), Some(FlagSupport::Unsupported));
+    }
+
+    /// OTP ends in its usage message for an operand it does not know, glued or
+    /// separate; node startup refuses the flag instead of dropping it unknown.
+    #[test]
+    fn startup_rejects_an_unknown_operand_of_a_known_flag() {
+        for (input, flag) in [
+            ("+W x\n", "+W"),
+            ("+Wx\n", "+W"),
+            ("+W\n", "+W"),
+            ("+pc bogus\n", "+pc"),
+            ("+pcbogus\n", "+pc"),
+            ("+C bogus\n", "+C"),
+            ("+Cbogus\n", "+C"),
+            ("+JPcover maybe\n", "+JPcover"),
+            ("+JPcovermaybe\n", "+JPcover"),
+        ] {
+            let result = parse_vm_flags_checked(&parse(input));
+            assert!(
+                matches!(&result, Err(ConfigError::BadVmFlag { flag: f, .. }) if *f == flag),
+                "input {input:?}: {result:?}"
+            );
+        }
+        for input in ["+W w\n", "+Werror\n", "+pc unicode\n", "+C no_time_warp\n"] {
+            assert!(
+                parse_vm_flags_checked(&parse(input)).is_ok(),
+                "input {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn epmd_module_comes_from_the_first_occurrence_only() {
+        let first_empty = parse("-epmd_module\n-epmd_module later_mod\n");
+        assert!(matches!(resolve_epmd_module(&first_empty, None), Ok(None)));
+        let first_set = parse("-epmd_module first_mod\n-epmd_module later_mod\n");
+        assert!(matches!(
+            resolve_epmd_module(&first_set, None),
+            Ok(Some(module)) if module == "first_mod"
+        ));
     }
 
     #[test]

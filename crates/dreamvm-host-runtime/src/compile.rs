@@ -76,6 +76,14 @@ pub enum CompileError {
         /// The reply.
         reply: OwnedTerm,
     },
+    /// [`Node::compile_and_load`] could not run its blocking worker to a
+    /// result: the worker thread did not start, or it ended without reporting.
+    /// No stage is implied, and the VM is not necessarily stopped.
+    #[error("compile worker failed: {reason}")]
+    Worker {
+        /// What went wrong with the worker.
+        reason: String,
+    },
 }
 
 impl Node {
@@ -103,7 +111,6 @@ impl Node {
             self.eval_blocking::<Vec<OwnedTerm>, OwnedTerm>(module, function, args, left)
                 .map_err(|source| CompileError::Eval { stage, source })
         };
-        let protocol = |stage, reply| CompileError::Protocol { stage, reply };
 
         let chars: Vec<i64> = source.chars().map(|c| i64::from(u32::from(c))).collect();
         let left = deadline.saturating_duration_since(Instant::now());
@@ -113,15 +120,7 @@ impl Node {
                 stage: CompileStage::Scan,
                 source,
             })?;
-        let tokens = match scanned.decode::<(Atom, Vec<OwnedTerm>, OwnedTerm)>() {
-            // Single decode on the expected shape; only the failure paths
-            // re-inspect the tag for its classification.
-            Ok((tag, tokens, _)) if tag.as_str() == "ok" => tokens,
-            _ => match tag_of(&scanned).as_deref() {
-                Some("error") => return Err(CompileError::Scan { reply: scanned }),
-                _ => return Err(protocol(CompileStage::Scan, scanned)),
-            },
-        };
+        let tokens = scan_reply(scanned)?;
 
         let mut forms = Vec::new();
         for form_tokens in split_forms(tokens) {
@@ -131,46 +130,19 @@ impl Node {
                 "parse_form",
                 &[form_tokens],
             )?;
-            match parsed.decode::<(Atom, OwnedTerm)>() {
-                Ok((tag, form)) if tag.as_str() == "ok" => forms.push(form),
-                _ => match tag_of(&parsed).as_deref() {
-                    Some("error") => return Err(CompileError::Parse { reply: parsed }),
-                    _ => return Err(protocol(CompileStage::Parse, parsed)),
-                },
-            }
+            forms.push(parse_reply(parsed)?);
         }
 
         let options = ["binary", "return_errors", "return_warnings"]
             .map(|option| OwnedTerm::from_atom(Atom::known(option)))
             .to_vec();
         let compiled = run_lists(CompileStage::Compile, "compile", "forms", &[forms, options])?;
-        let (module, binary) = match compiled.decode::<(Atom, Atom, OwnedTerm, OwnedTerm)>() {
-            Ok((tag, module, binary, _warnings)) if tag.as_str() == "ok" => (module, binary),
-            _ => match tag_of(&compiled).as_deref() {
-                Some("ok") => return Err(protocol(CompileStage::Compile, compiled)),
-                Some("error") => match compiled.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
-                    Ok((_, errors, warnings)) => {
-                        return Err(CompileError::Compiler { errors, warnings });
-                    }
-                    Err(_) => return Err(protocol(CompileStage::Compile, compiled)),
-                },
-                _ => return Err(protocol(CompileStage::Compile, compiled)),
-            },
-        };
+        let (module, binary) = compile_reply(compiled)?;
 
         let load_args = [OwnedTerm::from_atom(module.clone()), binary];
         let loaded = run(CompileStage::Load, "erlang", "load_module", &load_args)?;
-        match loaded.decode::<(Atom, OwnedTerm)>() {
-            Ok((tag, name))
-                if tag.as_str() == "module" && name.as_atom() == Some(module.clone()) =>
-            {
-                Ok(module)
-            }
-            _ => match tag_of(&loaded).as_deref() {
-                Some("error") => Err(CompileError::Load { reply: loaded }),
-                _ => Err(protocol(CompileStage::Load, loaded)),
-            },
-        }
+        load_reply(loaded, &module)?;
+        Ok(module)
     }
 
     /// Async [`Self::compile_and_load_blocking`].
@@ -182,7 +154,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CompileError`] as [`Self::compile_and_load_blocking`] does.
+    /// Returns [`CompileError`] as [`Self::compile_and_load_blocking`] does, and
+    /// [`CompileError::Worker`] when the blocking worker itself fails.
     pub async fn compile_and_load(
         &self,
         source: impl Into<String>,
@@ -194,28 +167,68 @@ impl Node {
             node.compile_and_load_blocking(&source, timeout)
         })
         .await
-        .map_err(|_| CompileError::Eval {
-            stage: CompileStage::Scan,
-            source: EvalError::VmStopped,
-        })?
+        .map_err(worker_failure)?
     }
 }
 
-/// The first element of a tagged tuple reply, such as `ok` or `error`.
-fn tag_of(reply: &OwnedTerm) -> Option<String> {
-    for arity in 2..=4 {
-        let tag = match arity {
-            2 => reply.decode::<(Atom, OwnedTerm)>().map(|t| t.0),
-            3 => reply.decode::<(Atom, OwnedTerm, OwnedTerm)>().map(|t| t.0),
-            _ => reply
-                .decode::<(Atom, OwnedTerm, OwnedTerm, OwnedTerm)>()
-                .map(|t| t.0),
-        };
-        if let Ok(tag) = tag {
-            return Some(tag.as_str().to_owned());
-        }
+fn worker_failure(error: crate::oneshot::SpawnBlockingError) -> CompileError {
+    CompileError::Worker {
+        reason: error.to_string(),
     }
-    None
+}
+
+fn protocol(stage: CompileStage, reply: OwnedTerm) -> CompileError {
+    CompileError::Protocol { stage, reply }
+}
+
+/// `erl_scan:string/1` replies `{ok, Tokens, End}` or `{error, Info, End}`.
+fn scan_reply(reply: OwnedTerm) -> Result<Vec<OwnedTerm>, CompileError> {
+    if let Ok((tag, tokens, _)) = reply.decode::<(Atom, Vec<OwnedTerm>, OwnedTerm)>()
+        && tag.as_str() == "ok"
+    {
+        return Ok(tokens);
+    }
+    Err(match reply.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
+        Ok((tag, _, _)) if tag.as_str() == "error" => CompileError::Scan { reply },
+        _ => protocol(CompileStage::Scan, reply),
+    })
+}
+
+/// `erl_parse:parse_form/1` replies `{ok, Form}` or `{error, Info}`.
+fn parse_reply(reply: OwnedTerm) -> Result<OwnedTerm, CompileError> {
+    match reply.decode::<(Atom, OwnedTerm)>() {
+        Ok((tag, form)) if tag.as_str() == "ok" => Ok(form),
+        Ok((tag, _)) if tag.as_str() == "error" => Err(CompileError::Parse { reply }),
+        _ => Err(protocol(CompileStage::Parse, reply)),
+    }
+}
+
+/// `compile:forms/2` with `return_errors` and `return_warnings` replies
+/// `{ok, Module, Binary, Warnings}` or `{error, Errors, Warnings}`.
+fn compile_reply(reply: OwnedTerm) -> Result<(Atom, OwnedTerm), CompileError> {
+    if let Ok((tag, module, binary, _warnings)) =
+        reply.decode::<(Atom, Atom, OwnedTerm, OwnedTerm)>()
+        && tag.as_str() == "ok"
+    {
+        return Ok((module, binary));
+    }
+    Err(match reply.decode::<(Atom, OwnedTerm, OwnedTerm)>() {
+        Ok((tag, errors, warnings)) if tag.as_str() == "error" => {
+            CompileError::Compiler { errors, warnings }
+        }
+        _ => protocol(CompileStage::Compile, reply),
+    })
+}
+
+/// `erlang:load_module/2` replies `{module, Module}` or `{error, Reason}`.
+fn load_reply(reply: OwnedTerm, module: &Atom) -> Result<(), CompileError> {
+    match reply.decode::<(Atom, OwnedTerm)>() {
+        Ok((tag, name)) if tag.as_str() == "module" && name.as_atom().as_ref() == Some(module) => {
+            Ok(())
+        }
+        Ok((tag, _)) if tag.as_str() == "error" => Err(CompileError::Load { reply }),
+        _ => Err(protocol(CompileStage::Load, reply)),
+    }
 }
 
 /// Splits scanned tokens into forms, each ending with its `{dot, Anno}` token.
@@ -235,4 +248,106 @@ fn split_forms(tokens: Vec<OwnedTerm>) -> Vec<Vec<OwnedTerm>> {
         forms.push(form);
     }
     forms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oneshot::SpawnBlockingError;
+
+    fn term<T: dreamvm_nif::core_codec::BeamEncode>(value: &T) -> OwnedTerm {
+        OwnedTerm::encode(value).expect("encodable test reply")
+    }
+
+    fn atom(name: &str) -> Atom {
+        Atom::known(name)
+    }
+
+    #[test]
+    fn an_error_tag_with_the_wrong_tuple_width_is_a_protocol_error() {
+        // `erl_scan` errors are three-element tuples, `erl_parse` and
+        // `load_module` errors are two-element ones, `compile:forms/2` errors
+        // carry errors and warnings. Another width is not that stage's reply.
+        let two = term(&(atom("error"), 1_i64));
+        let three = term(&(atom("error"), 1_i64, 2_i64));
+        let four = term(&(atom("error"), 1_i64, 2_i64, 3_i64));
+        assert!(matches!(
+            scan_reply(two.clone()),
+            Err(CompileError::Protocol {
+                stage: CompileStage::Scan,
+                ..
+            })
+        ));
+        assert!(matches!(
+            scan_reply(four.clone()),
+            Err(CompileError::Protocol {
+                stage: CompileStage::Scan,
+                ..
+            })
+        ));
+        assert!(matches!(
+            scan_reply(three.clone()),
+            Err(CompileError::Scan { .. })
+        ));
+        assert!(matches!(
+            parse_reply(three.clone()),
+            Err(CompileError::Protocol {
+                stage: CompileStage::Parse,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_reply(two.clone()),
+            Err(CompileError::Parse { .. })
+        ));
+        assert!(matches!(
+            load_reply(three.clone(), &atom("m")),
+            Err(CompileError::Protocol {
+                stage: CompileStage::Load,
+                ..
+            })
+        ));
+        assert!(matches!(
+            load_reply(two, &atom("m")),
+            Err(CompileError::Load { .. })
+        ));
+        assert!(matches!(
+            compile_reply(four),
+            Err(CompileError::Protocol {
+                stage: CompileStage::Compile,
+                ..
+            })
+        ));
+        assert!(matches!(
+            compile_reply(three),
+            Err(CompileError::Compiler { .. })
+        ));
+    }
+
+    #[test]
+    fn a_load_reply_must_name_the_compiled_module() {
+        let loaded = term(&(atom("module"), atom("m")));
+        assert!(load_reply(loaded.clone(), &atom("m")).is_ok());
+        assert!(matches!(
+            load_reply(loaded, &atom("other")),
+            Err(CompileError::Protocol {
+                stage: CompileStage::Load,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn worker_failure_is_not_reported_as_a_stopped_vm() {
+        for error in [
+            SpawnBlockingError::Panicked,
+            SpawnBlockingError::SpawnFailed(std::io::Error::other("no threads")),
+        ] {
+            let expected = error.to_string();
+            match worker_failure(error) {
+                CompileError::Worker { reason } => assert_eq!(reason, expected),
+                other => panic!("worker failure misclassified as {other:?}"),
+            }
+        }
+    }
 }

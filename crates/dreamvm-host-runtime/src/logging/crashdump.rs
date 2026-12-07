@@ -114,7 +114,8 @@ pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u6
 /// `ERL_CRASH_DUMP_SECONDS`) halts work right at its budget without extra RAM
 /// overhead.
 ///
-/// Values the model does not know are omitted rather than written as zero.
+/// Values the model does not know are omitted rather than written as zero,
+/// and so is an atom count too wide for the text format's `u32`.
 /// A process's `Spawned as:` or `Current call:` line is also omitted when its
 /// module or function name contains `:`, because the captured
 /// `module:function/arity` text cannot then be split reliably.
@@ -169,8 +170,9 @@ pub fn write_crashdump_text<W: std::io::Write>(dump: &CrashDump, w: &mut W) -> s
     buf.push('\n');
     let _ = writeln!(buf, "Slogan: {}", dump.slogan);
     let _ = writeln!(buf, "System version: {}", dump.system_version);
-    if let Some(atom_count) = dump.atom_count {
-        let count = u32::try_from(atom_count).unwrap_or(u32::MAX);
+    // The `Atoms:` line is read as a `u32`: a count beyond that is omitted as
+    // unknown rather than written as a different number.
+    if let Some(count) = dump.atom_count.and_then(|n| u32::try_from(n).ok()) {
         let _ = writeln!(buf, "Atoms: {count}");
     }
     let triggering_thread = dump.triggering_thread.as_deref().unwrap_or("unknown");
@@ -1444,6 +1446,19 @@ mod tests {
                 old_size_bytes: None,
             }];
             d
+        }
+
+        /// A count beyond the text format's `u32` is omitted, not rewritten as
+        /// `u32::MAX`; the largest representable count is written as is.
+        #[test]
+        fn crashdump_to_text_omits_an_atom_count_wider_than_u32() {
+            let mut dump = dump_with_atom_count();
+            dump.atom_count = Some(u64::from(u32::MAX));
+            assert!(crashdump_to_text(&dump).contains(&format!("Atoms: {}\n", u32::MAX)));
+            dump.atom_count = Some(u64::from(u32::MAX) + 1);
+            let text = crashdump_to_text(&dump);
+            assert!(!text.contains("Atoms:"), "{text}");
+            assert!(erly_crashdump::from_bytes(text.as_bytes()).is_ok());
         }
 
         /// The `=atoms` body carries the names, in OTP's descending order.

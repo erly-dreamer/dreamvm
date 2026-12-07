@@ -1499,9 +1499,39 @@ pub(crate) fn build_isolate_atoms_and_state(
     (atoms, state)
 }
 
+/// Objects a table holds. A fixed table's deleted keys also travel as anchor
+/// rows, which are not objects.
+#[cfg(feature = "ets")]
+fn live_object_count(rows: &[dreamvm_core_heap::ets_full::DetachedRow]) -> u64 {
+    rows.iter()
+        .filter(|row| !dreamvm_core_heap::ets_full::EtsTable::is_fixed_anchor_row(row))
+        .count() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fixed table lists its deleted keys beside its rows, as `[Key]` anchors.
+    #[cfg(feature = "ets")]
+    #[test]
+    fn crashdump_object_count_skips_fixed_anchor_rows() {
+        use dreamvm_core_heap::ets_full::DetachedRow;
+        use dreamvm_core_heap::origin_alloc::OriginAlloc;
+        use dreamvm_core_word::{RawWord, SPACE_DETACHED, TAG_CONS, TAG_TUPLE};
+
+        let row = |tag| {
+            DetachedRow::from_parts(
+                Vec::new_in(OriginAlloc::new()),
+                Vec::new_in(OriginAlloc::new()),
+                Vec::new_in(OriginAlloc::new()),
+                RawWord::direct(tag, SPACE_DETACHED, 0),
+            )
+        };
+        let rows = [row(TAG_TUPLE), row(TAG_CONS), row(TAG_TUPLE), row(TAG_CONS)];
+        assert_eq!(live_object_count(&rows), 2);
+        assert_eq!(live_object_count(&[]), 0);
+    }
 
     #[test]
     fn isolate_quota_hook_releases_its_state_and_sink() {
@@ -2397,7 +2427,7 @@ impl VmIsolate {
                     owner,
                     name,
                     table_type,
-                    object_count: Some(t.rows.len() as u64),
+                    object_count: Some(live_object_count(&t.rows)),
                     words: None,
                 });
             }

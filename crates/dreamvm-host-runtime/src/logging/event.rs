@@ -89,10 +89,9 @@ fn render_format(format: &EtfTerm, args: &EtfTerm) -> Option<String> {
 
 fn format_string(value: &EtfTerm) -> Option<String> {
     match value {
-        EtfTerm::Binary(bytes) => Some(match std::str::from_utf8(bytes) {
-            Ok(text) => text.to_owned(),
-            Err(_) => bytes.iter().map(|byte| char::from(*byte)).collect(),
-        }),
+        // `io_lib_format:scan/2` runs `binary_to_list/1` on a binary format, so
+        // every byte is one character, whether or not the bytes are valid UTF-8.
+        EtfTerm::Binary(bytes) => Some(bytes.iter().map(|byte| char::from(*byte)).collect()),
         EtfTerm::Nil => Some(String::new()),
         EtfTerm::List { .. } => char_code_list(value),
         _ => None,
@@ -209,6 +208,10 @@ fn printable_latin1_list(value: &EtfTerm) -> Option<String> {
 }
 
 /// Flatten logger metadata for the host ring and tracing subscriber.
+///
+/// This is a diagnostic projection to text: each key and value is rendered
+/// and its term category is not kept. OTP logger metadata keys are atoms, so a
+/// binary key and an atom key with the same spelling project to the same key.
 pub fn flatten_meta(meta: &EtfTerm) -> Vec<(String, String)> {
     let EtfTerm::Map(pairs) = meta else {
         return Vec::new();
@@ -285,6 +288,20 @@ mod tests {
         );
         let msg = EtfTerm::Tuple(vec![EtfTerm::Atom(Atom::known("string")), chardata]);
         assert_eq!(render_msg(&msg), "\u{127}ello w\u{f6}rld!?");
+    }
+
+    #[test]
+    fn binary_format_expands_each_byte_as_one_character() {
+        // `logger:log(info, <<"caf\xc3\xa9 ~p">>, [x])` runs `binary_to_list/1`
+        // over the format in `io_lib_format:scan/2`, so the UTF-8 bytes of an
+        // accented letter print as two Latin-1 characters on the pinned OTP.
+        let msg = EtfTerm::Tuple(vec![
+            EtfTerm::Binary("caf\u{e9} ~p".as_bytes().to_vec()),
+            list(vec![EtfTerm::Atom(Atom::known("x"))], EtfTerm::Nil),
+        ]);
+        assert_eq!(render_msg(&msg), "caf\u{c3}\u{a9} x");
+        let invalid = EtfTerm::Tuple(vec![EtfTerm::Binary(vec![0xff, b'~', b'n']), EtfTerm::Nil]);
+        assert_eq!(render_msg(&invalid), "\u{ff}\n");
     }
 
     #[test]

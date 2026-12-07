@@ -337,21 +337,21 @@ fn impl_dreamvm_snapshot_1<'call>(
                     output_path = Some(s.to_owned());
                 }
                 "max_procs" => match env.as_i64(v) {
-                    Some(n) if n > 0 => opts.max_procs = n as usize,
+                    Some(n) if n > 0 => opts.max_procs = saturate(n, usize::MAX),
                     _ => {
                         parse_ok = false;
                         break;
                     }
                 },
                 "max_flight_events" => match env.as_i64(v) {
-                    Some(n) if n > 0 => opts.max_flight_events = n as usize,
+                    Some(n) if n > 0 => opts.max_flight_events = saturate(n, usize::MAX),
                     _ => {
                         parse_ok = false;
                         break;
                     }
                 },
                 "max_bytes" => match env.as_i64(v) {
-                    Some(n) if n > 0 => opts.max_bytes = n as usize,
+                    Some(n) if n > 0 => opts.max_bytes = saturate(n, usize::MAX),
                     _ => {
                         parse_ok = false;
                         break;
@@ -419,7 +419,7 @@ fn impl_dreamvm_snapshot_1<'call>(
                 {
                     return env.ret_error_atom(fs_err);
                 }
-                return match std::fs::write(p, &cbor) {
+                return match write_snapshot_file(std::path::Path::new(p), &cbor) {
                     Ok(()) => env.ret_atom_str("ok"),
                     Err(io_err) => {
                         let msg = io_err.to_string();
@@ -440,6 +440,131 @@ fn impl_dreamvm_snapshot_1<'call>(
             Err(e) => BifRet::err(e),
         },
     }
+}
+
+/// `value` as `T`, or `max` when it is beyond `T`'s range: a limit larger than
+/// the target's native width is no limit at all.
+fn saturate<T: TryFrom<i64>>(value: i64, max: T) -> T {
+    T::try_from(value).unwrap_or(max)
+}
+
+/// Publishes `bytes` at `path` so that a failed write leaves an earlier
+/// snapshot there untouched: the bytes go to a staging file beside the
+/// destination and replace it by rename. A symlinked destination is written
+/// through, even when its referent does not exist yet, and an existing file's
+/// permissions carry over. The staging file is private until the bytes are
+/// complete.
+fn write_snapshot_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let destination = resolve_destination(path)?;
+    let name = destination
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let staged = destination.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    publish_staged(&staged, &destination, bytes)
+}
+
+/// Creates `staged` (which must not exist) for a snapshot that will replace
+/// Create the staging file owner-only (`0o600` on Unix) so no byte is ever
+/// readable by another user or group before publication applies any preserved
+/// destination mode.
+fn create_staging(
+    staged: &std::path::Path,
+    existing: Option<&std::fs::Metadata>,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let _ = existing;
+    options.open(staged)
+}
+
+fn publish_staged(
+    staged: &std::path::Path,
+    destination: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let existing = std::fs::metadata(destination).ok();
+    // The staging path is ours only once `create_new` succeeds: an occupied
+    // path belongs to someone else and must survive the failure.
+    let mut file = create_staging(staged, existing.as_ref())?;
+    let written = (|| {
+        file.write_all(bytes)?;
+        if let Some(existing) = &existing {
+            file.set_permissions(existing.permissions())?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(staged, destination));
+    published.inspect_err(|_| {
+        let _ = std::fs::remove_file(staged);
+    })
+}
+
+fn has_trailing_separator(path: &std::path::Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    {
+        bytes.ends_with(b"/") || bytes.ends_with(b"\\")
+    }
+    #[cfg(not(windows))]
+    {
+        bytes.ends_with(b"/")
+    }
+}
+
+/// The file `path` names after following any symlink chain, including links
+/// whose referent does not exist yet (the write creates it). Relative link
+/// targets resolve against the link's directory.
+fn resolve_destination(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    const MAX_LINK_HOPS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        if has_trailing_separator(&current) {
+            return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory));
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = current
+                    .parent()
+                    .unwrap_or(std::path::Path::new(""))
+                    .join(target);
+            }
+            Ok(_) => return resolved_in_parent(&current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return resolved_in_parent(&current);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
+}
+
+/// `file` with its directory canonicalized (the file itself is not a link).
+fn resolved_in_parent(file: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let name = file
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let parent = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    Ok(std::fs::canonicalize(parent)?.join(name))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -976,4 +1101,172 @@ pub(crate) fn link_anchor() -> usize {
         cbif_dreamvm_native_resource_info_1 as *const (),
     ])
     .len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn limits_beyond_the_native_width_saturate_instead_of_wrapping() {
+        assert_eq!(saturate(70_000, u16::MAX), u16::MAX);
+        assert_eq!(saturate(i64::MAX, u32::MAX), u32::MAX);
+        assert_eq!(saturate(42, u16::MAX), 42);
+        assert_eq!(
+            saturate(i64::MAX, usize::MAX),
+            usize::try_from(i64::MAX).unwrap_or(usize::MAX)
+        );
+    }
+
+    #[test]
+    fn a_published_snapshot_replaces_the_old_file_and_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.cbor");
+        std::fs::write(&path, b"old complete snapshot").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        // A second name for the old file keeps seeing the old bytes: the new
+        // snapshot replaced the file, it was not written over it in place.
+        #[cfg(unix)]
+        std::fs::hard_link(&path, dir.path().join("held")).unwrap();
+        write_snapshot_file(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                std::fs::read(dir.path().join("held")).unwrap(),
+                b"old complete snapshot"
+            );
+            std::fs::remove_file(dir.path().join("held")).unwrap();
+        }
+        assert_eq!(entries(dir.path()), ["snap.cbor"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640);
+        }
+    }
+
+    #[test]
+    fn a_failed_publication_leaves_the_destination_and_no_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be replaced by a file: the write fails after the
+        // staging file is complete, which is the late failure `fs::write`
+        // would have left half-written at the destination.
+        let destination = dir.path().join("snap.cbor");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("keep"), b"prior").unwrap();
+        assert!(write_snapshot_file(&destination, b"new").is_err());
+        assert_eq!(std::fs::read(destination.join("keep")).unwrap(), b"prior");
+        assert_eq!(entries(dir.path()), ["snap.cbor"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_destination_is_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.cbor");
+        let link = dir.path().join("link.cbor");
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_snapshot_file(&link, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_destination_is_created_through_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let link = dir.path().join("link.cbor");
+        // A relative target resolves against the link's directory.
+        std::os::unix::fs::symlink("sub/real.cbor", &link).unwrap();
+        write_snapshot_file(&link, b"new").unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("sub/real.cbor")).unwrap(),
+            b"new"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(entries(&dir.path().join("sub")), ["real.cbor"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_destination_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert!(write_snapshot_file(&a, b"new").is_err());
+        assert!(
+            std::fs::symlink_metadata(&a)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn an_occupied_staging_path_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join(".snap.tmp");
+        std::fs::write(&staged, b"someone else's").unwrap();
+        let err = publish_staged(&staged, &dir.path().join("snap.cbor"), b"new").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&staged).unwrap(), b"someone else's");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_is_never_more_permissive_than_the_snapshot_it_replaces() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.cbor");
+        std::fs::write(&private, b"old").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let existing = std::fs::metadata(&private).unwrap();
+        let staged = create_staging(&dir.path().join(".private.tmp"), Some(&existing)).unwrap();
+        // Checked on the empty staging file, before any snapshot byte exists.
+        assert_eq!(staged.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let fresh = create_staging(&dir.path().join(".fresh.tmp"), None).unwrap();
+        assert_eq!(fresh.metadata().unwrap().permissions().mode() & 0o077, 0);
+        write_snapshot_file(&private, b"new").unwrap();
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn a_trailing_separator_destination_is_rejected_without_creating_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let trailing = format!("{}/", dir.path().join("missing").display());
+        let err = write_snapshot_file(std::path::Path::new(&trailing), b"new").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+        assert!(!dir.path().join("missing").exists());
+    }
 }

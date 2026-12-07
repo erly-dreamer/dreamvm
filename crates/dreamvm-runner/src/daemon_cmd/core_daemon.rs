@@ -318,7 +318,17 @@ fn run_core_node_inner(
                 unicode_stdio,
                 &sel.capture_args,
             ) {
-                boot_cache::store_cached_snapshot(&sel.cache_dir, &sel.snap_path, &img.to_bytes());
+                // The cache is an optimisation: an image the format cannot
+                // hold just boots from the captured copy without persisting.
+                match img.try_to_bytes() {
+                    Ok(bytes) => {
+                        boot_cache::store_cached_snapshot(&sel.cache_dir, &sel.snap_path, &bytes);
+                    }
+                    Err(err) => tracing::debug!(
+                        error = %err,
+                        "not persisting an unencodable boot snapshot"
+                    ),
+                }
                 restored_image = Some(img);
                 cached_boot = Some(sel);
             }

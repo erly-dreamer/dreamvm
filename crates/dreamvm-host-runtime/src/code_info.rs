@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_actor::LingeringCodeProcess;
-use dreamvm_core_bif::registry::CoreBifRegistry;
+use dreamvm_core_bif::registry::{CoreBifRegistry, DevCrateBifSummary};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal, CoreBifEnv};
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_word::RawWord;
@@ -70,13 +70,29 @@ fn collect_dangling_imports(
 }
 
 fn merged_native_crates() -> Vec<LoadedDevCrateInfo> {
-    let mut crates = dev_loaded_crates_snapshot();
-    for summary in CoreBifRegistry::dev_crate_generations() {
+    merge_native_crates(
+        dev_loaded_crates_snapshot(),
+        &CoreBifRegistry::dev_crate_generations(),
+    )
+}
+
+/// The loader's per-crate history, plus a row for each crate the BIF table
+/// knows that the history does not yet cover.
+///
+/// The BIF table's generation is a caller-supplied tag, not a count of mapped
+/// libraries, so such a row reports it as the current generation only. Its
+/// retained-generation count and pinned bytes are the history's to supply and
+/// read as zero until the history row exists.
+fn merge_native_crates(
+    mut crates: Vec<LoadedDevCrateInfo>,
+    bif_crates: &[DevCrateBifSummary],
+) -> Vec<LoadedDevCrateInfo> {
+    for summary in bif_crates {
         if !crates.iter().any(|c| c.crate_name == summary.crate_name) {
             crates.push(LoadedDevCrateInfo {
                 crate_name: summary.crate_name.to_owned(),
                 current_gen: summary.dylib_gen,
-                retained_generations: summary.dylib_gen,
+                retained_generations: 0,
                 total_pinned_bytes: 0,
                 modules: Vec::new(),
             });
@@ -429,4 +445,53 @@ pub(crate) fn link_anchor() -> usize {
         dreamvm_code_info_one_shim as *const (),
     ])
     .len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history(name: &str, current_gen: u32, retained: u32) -> LoadedDevCrateInfo {
+        LoadedDevCrateInfo {
+            crate_name: name.to_owned(),
+            current_gen,
+            retained_generations: retained,
+            total_pinned_bytes: 4096,
+            modules: vec!["m".to_owned()],
+        }
+    }
+
+    #[test]
+    fn a_bif_only_crate_does_not_report_its_generation_tag_as_a_library_count() {
+        // The BIF table accepts any generation tag: 7 here says nothing about
+        // how many libraries were mapped.
+        let merged = merge_native_crates(
+            Vec::new(),
+            &[DevCrateBifSummary {
+                crate_name: "leaf",
+                dylib_gen: 7,
+                bif_count: 2,
+            }],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].current_gen, 7);
+        assert_eq!(merged[0].retained_generations, 0);
+        assert_eq!(merged[0].total_pinned_bytes, 0);
+    }
+
+    #[test]
+    fn a_history_row_is_kept_over_the_bif_table_summary() {
+        let merged = merge_native_crates(
+            vec![history("b", 3, 2), history("a", 1, 1)],
+            &[DevCrateBifSummary {
+                crate_name: "b",
+                dylib_gen: 9,
+                bif_count: 1,
+            }],
+        );
+        let names: Vec<_> = merged.iter().map(|c| c.crate_name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(merged[1].current_gen, 3);
+        assert_eq!(merged[1].retained_generations, 2);
+    }
 }

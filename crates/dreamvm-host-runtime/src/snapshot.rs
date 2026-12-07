@@ -162,6 +162,90 @@ pub enum SnapshotCaptureError {
     },
 }
 
+/// Largest payload [`PrevalidatedBootImage::to_bytes`] writes.
+///
+/// Collection counts and byte lengths are written as `u32` prefixes. Every
+/// element takes at least one payload byte, so a payload within this bound
+/// proves that no prefix was narrowed.
+pub const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = u32::MAX as u64;
+
+/// Errors reported when serializing a [`PrevalidatedBootImage`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotEncodeError {
+    /// The encoded payload is larger than the format's `u32` length prefixes allow.
+    #[error(
+        "boot snapshot payload of {bytes} bytes exceeds the {MAX_SNAPSHOT_PAYLOAD_BYTES}-byte limit"
+    )]
+    PayloadTooLarge {
+        /// Encoded payload size.
+        bytes: u64,
+    },
+}
+
+fn check_payload_extent(bytes: u64) -> Result<(), SnapshotEncodeError> {
+    if bytes > MAX_SNAPSHOT_PAYLOAD_BYTES {
+        return Err(SnapshotEncodeError::PayloadTooLarge { bytes });
+    }
+    Ok(())
+}
+
+/// A payload under construction that never grows past
+/// [`MAX_SNAPSHOT_PAYLOAD_BYTES`]. Once a write would cross the bound it and
+/// every later write are dropped and the size they asked for is kept, so an
+/// oversized image reports [`SnapshotEncodeError::PayloadTooLarge`] without
+/// first being built in memory.
+#[derive(Clone, Default)]
+struct SnapWriter {
+    buf: Vec<u8>,
+    refused: Option<u64>,
+}
+
+impl std::ops::Deref for SnapWriter {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for SnapWriter {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+}
+
+impl SnapWriter {
+    /// Whether `extra` more bytes fit; records the refusal when they do not.
+    fn fits(&mut self, extra: u64) -> bool {
+        if self.refused.is_some() {
+            return false;
+        }
+        let total = (self.buf.len() as u64).saturating_add(extra);
+        if check_payload_extent(total).is_err() {
+            self.refused = Some(total);
+            return false;
+        }
+        true
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if self.fits(bytes.len() as u64) {
+            self.buf.extend_from_slice(bytes);
+        }
+    }
+
+    /// The payload, or the size that was refused.
+    fn finish(self) -> Result<Vec<u8>, SnapshotEncodeError> {
+        match self.refused {
+            Some(bytes) => Err(SnapshotEncodeError::PayloadTooLarge { bytes }),
+            None => Ok(self.buf),
+        }
+    }
+}
+
 /// Errors reported when decoding or validating a [`PrevalidatedBootImage`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SnapshotDecodeError {
@@ -714,7 +798,12 @@ impl PrevalidatedBootImage {
         image.literal_words = WordsBacking::Static(spec.literal_words);
         let mut mod_map: HashMap<u32, &'static [Insn]> = HashMap::with_capacity(spec.modules.len());
         for m in spec.modules {
-            mod_map.insert(m.mod_id, m.insns);
+            if mod_map.insert(m.mod_id, m.insns).is_some() {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "duplicate static insns for mod_id={}",
+                    m.mod_id
+                )));
+            }
         }
         for rec in &mut image.modules {
             let Some(&insns) = mod_map.get(&rec.mod_id) else {
@@ -734,7 +823,12 @@ impl PrevalidatedBootImage {
                     word_idx,
                 });
             }
-            old_map.insert(a.actor_index, a.old_words);
+            if old_map.insert(a.actor_index, a.old_words).is_some() {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "duplicate static old_words for actor #{}",
+                    a.actor_index
+                )));
+            }
         }
         for (idx, actor) in image.actors.iter_mut().enumerate() {
             let Some(&old_words) = old_map.get(&idx) else {
@@ -754,9 +848,26 @@ impl PrevalidatedBootImage {
     }
 
     /// Serializes this [`PrevalidatedBootImage`] into a self-contained binary image with SHA-256 integrity verification.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the payload exceeds [`MAX_SNAPSHOT_PAYLOAD_BYTES`]; use
+    /// [`Self::try_to_bytes`] to receive that as an error.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(64 * 1024);
+        self.try_to_bytes()
+            .unwrap_or_else(|error| panic!("cannot serialize boot snapshot: {error}"))
+    }
+
+    /// [`Self::to_bytes`] that reports a payload too large for the format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotEncodeError::PayloadTooLarge`] when the encoded payload
+    /// exceeds [`MAX_SNAPSHOT_PAYLOAD_BYTES`], so no length prefix was narrowed.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, SnapshotEncodeError> {
+        let mut payload = SnapWriter::default();
+        payload.buf.reserve(64 * 1024);
         self.encode_envelope_into(&mut payload);
         write_words(&mut payload, self.literal_words.as_slice());
         write_u32(&mut payload, self.modules.len() as u32);
@@ -773,13 +884,14 @@ impl PrevalidatedBootImage {
             write_bytes(&mut payload, b.as_slice());
         }
 
+        let payload = payload.finish()?;
         let digest = Sha256::digest(&payload);
         let mut out = Vec::with_capacity(12 + 4 + 32 + payload.len());
         out.extend_from_slice(SNAPSHOT_MAGIC);
         out.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&digest);
         out.extend_from_slice(&payload);
-        out
+        Ok(out)
     }
 
     /// Validates and decodes a binary [`PrevalidatedBootImage`] produced by [`Self::to_bytes`].
@@ -859,12 +971,32 @@ impl PrevalidatedBootImage {
 
     /// Emits a self-contained safe-Rust module defining `64 B`-aligned `.rodata` arrays and
     /// `pub static BOOT_SNAPSHOT: std::sync::LazyLock<PrevalidatedBootImage>` for `dreamvm build --snapshot`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the envelope exceeds [`MAX_SNAPSHOT_PAYLOAD_BYTES`]; use
+    /// [`Self::try_emit_rust_rodata_module`] to receive that as an error.
     #[must_use]
     pub fn emit_rust_rodata_module(&self, crate_prefix: &str) -> String {
+        self.try_emit_rust_rodata_module(crate_prefix)
+            .unwrap_or_else(|error| panic!("cannot emit boot snapshot module: {error}"))
+    }
+
+    /// [`Self::emit_rust_rodata_module`] that reports an envelope too large for the format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotEncodeError::PayloadTooLarge`] when the envelope
+    /// exceeds [`MAX_SNAPSHOT_PAYLOAD_BYTES`], so no length prefix was narrowed.
+    pub fn try_emit_rust_rodata_module(
+        &self,
+        crate_prefix: &str,
+    ) -> Result<String, SnapshotEncodeError> {
         use std::fmt::Write as _;
 
-        let mut env_bytes = Vec::new();
-        self.encode_envelope_into(&mut env_bytes);
+        let mut env_writer = SnapWriter::default();
+        self.encode_envelope_into(&mut env_writer);
+        let env_bytes = env_writer.finish()?;
 
         let mut out = String::with_capacity(128 * 1024);
         let _ = writeln!(
@@ -949,7 +1081,7 @@ impl PrevalidatedBootImage {
             "    }}).expect(\"valid compile-time PrevalidatedBootImage\")"
         );
         let _ = writeln!(out, "}});");
-        out
+        Ok(out)
     }
 
     fn decode_envelope_only(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
@@ -959,7 +1091,7 @@ impl PrevalidatedBootImage {
         Ok(image)
     }
 
-    fn encode_envelope_into(&self, out: &mut Vec<u8>) {
+    fn encode_envelope_into(&self, out: &mut SnapWriter) {
         write_u64(out, self.min_next_ref_id);
         write_u64(out, self.min_next_unique);
         write_u64(out, self.min_elapsed_monotonic_ns);
@@ -1184,7 +1316,11 @@ impl PrevalidatedBootImage {
                     "module generation {mod_id} exceeds the module table"
                 ))
             })?;
-            *present = true;
+            if std::mem::replace(present, true) {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "duplicate module id {mod_id}"
+                )));
+            }
             let meta_bytes = cur.read_bytes()?;
             modules.push(ModuleBootRecord {
                 mod_id,
@@ -1420,6 +1556,8 @@ impl PrevalidatedBootImage {
 
         let cd_len = cur.read_len(10)?;
         let mut cold_descriptors = Vec::with_capacity(cd_len);
+        // One physical slot has one owner, whatever its generation or kind.
+        let mut seen_cold_slots = HashSet::with_capacity(cd_len);
         for _ in 0..cd_len {
             let slot_idx = cur.read_u32()?;
             let generation = cur.read_u32()?;
@@ -1433,6 +1571,11 @@ impl PrevalidatedBootImage {
                 kind,
             };
             let desc = decode_cold_descriptor(cur)?;
+            if !seen_cold_slots.insert(slot_idx) {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "duplicate cold descriptor (slot={slot_idx}, gen={generation})"
+                )));
+            }
             cold_descriptors.push((id, desc));
         }
 
@@ -1445,8 +1588,24 @@ impl PrevalidatedBootImage {
 
         let rn_len = cur.read_len(12)?;
         let mut registered_names = Vec::with_capacity(rn_len);
+        // A name has one binding and a process one name, as in the directory
+        // this table was exported from.
+        let mut seen_names = HashSet::with_capacity(rn_len);
+        let mut seen_named_pids = HashSet::with_capacity(rn_len);
         for _ in 0..rn_len {
-            registered_names.push((cur.read_u32()?, RawWord(cur.read_u64()?)));
+            let name = cur.read_u32()?;
+            let pid = RawWord(cur.read_u64()?);
+            if !seen_names.insert(name) {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "duplicate registered name (atom={name})"
+                )));
+            }
+            if !seen_named_pids.insert(pid.0) {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "process registered under two names (atom={name})"
+                )));
+            }
+            registered_names.push((name, pid));
         }
 
         let ac_len = cur.read_len(64)?;
@@ -2135,10 +2294,11 @@ impl VmIsolate {
             if atoms
                 .lookup("application_controller")
                 .is_some_and(|ac_atom| {
-                    image
-                        .registered_names
-                        .iter()
-                        .any(|&(name, _)| name == ac_atom)
+                    registered_to_resident_actor(
+                        &image.registered_names,
+                        ac_atom,
+                        image.actors.iter().map(|a| a.pid),
+                    )
                 })
             {
                 cs.real_application_controller
@@ -2394,23 +2554,37 @@ pub(crate) fn fresh_os_csprng_u64() -> u64 {
 // Compact Binary Reader / Writer & Rust `.rodata` Codegen Helpers
 // ============================================================================
 
-fn write_bool(out: &mut Vec<u8>, v: bool) {
+/// Whether `name` is registered to a pid that one of `resident_pids` owns.
+///
+/// A registration the image records for a pid that is not restored with it
+/// would otherwise mark a controller the restored VM does not have.
+fn registered_to_resident_actor(
+    registered_names: &[(u32, RawWord)],
+    name: u32,
+    resident_pids: impl Iterator<Item = RawWord> + Clone,
+) -> bool {
+    registered_names
+        .iter()
+        .any(|&(candidate, pid)| candidate == name && resident_pids.clone().any(|p| p == pid))
+}
+
+fn write_bool(out: &mut SnapWriter, v: bool) {
     out.push(u8::from(v));
 }
 
-fn write_u32(out: &mut Vec<u8>, v: u32) {
+fn write_u32(out: &mut SnapWriter, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn write_i32(out: &mut Vec<u8>, v: i32) {
+fn write_i32(out: &mut SnapWriter, v: i32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn write_u64(out: &mut Vec<u8>, v: u64) {
+fn write_u64(out: &mut SnapWriter, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn write_opt_u32(out: &mut Vec<u8>, v: Option<u32>) {
+fn write_opt_u32(out: &mut SnapWriter, v: Option<u32>) {
     match v {
         None => write_bool(out, false),
         Some(n) => {
@@ -2420,7 +2594,7 @@ fn write_opt_u32(out: &mut Vec<u8>, v: Option<u32>) {
     }
 }
 
-fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+fn write_opt_u64(out: &mut SnapWriter, v: Option<u64>) {
     match v {
         None => write_bool(out, false),
         Some(n) => {
@@ -2430,24 +2604,30 @@ fn write_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
     }
 }
 
-fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+fn write_bytes(out: &mut SnapWriter, b: &[u8]) {
     write_u32(out, b.len() as u32);
     out.extend_from_slice(b);
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
+fn write_str(out: &mut SnapWriter, s: &str) {
     write_bytes(out, s.as_bytes());
 }
 
-fn write_words(out: &mut Vec<u8>, words: &[RawWord]) {
+fn write_words(out: &mut SnapWriter, words: &[RawWord]) {
     write_u32(out, words.len() as u32);
+    if !out.fits(8 * words.len() as u64) {
+        return;
+    }
     for &w in words {
         write_u64(out, w.0);
     }
 }
 
-fn write_insns(out: &mut Vec<u8>, insns: &[Insn]) {
+fn write_insns(out: &mut SnapWriter, insns: &[Insn]) {
     write_u32(out, insns.len() as u32);
+    if !out.fits(8 * insns.len() as u64) {
+        return;
+    }
     for &i in insns {
         write_u64(out, i.0);
     }
@@ -2467,7 +2647,7 @@ fn reject_trailing_bytes(cur: &SnapReader<'_>, section: &str) -> Result<(), Snap
     }
 }
 
-fn write_cold_ids(out: &mut Vec<u8>, ids: &[ColdHandleId]) {
+fn write_cold_ids(out: &mut SnapWriter, ids: &[ColdHandleId]) {
     write_u32(out, ids.len() as u32);
     for id in ids {
         write_u32(out, id.slot_idx);
@@ -2476,7 +2656,7 @@ fn write_cold_ids(out: &mut Vec<u8>, ids: &[ColdHandleId]) {
     }
 }
 
-fn write_detached_row_rec(out: &mut Vec<u8>, rec: &DetachedRowRecord) {
+fn write_detached_row_rec(out: &mut SnapWriter, rec: &DetachedRowRecord) {
     write_words(out, &rec.words);
     write_u32(out, rec.bin_indices.len() as u32);
     for &bi in &rec.bin_indices {
@@ -2505,7 +2685,7 @@ fn read_detached_row_rec(
     })
 }
 
-fn encode_cold_descriptor(out: &mut Vec<u8>, desc: &BootColdDescriptor) {
+fn encode_cold_descriptor(out: &mut SnapWriter, desc: &BootColdDescriptor) {
     match desc {
         BootColdDescriptor::Counters {
             size,
@@ -2639,7 +2819,7 @@ fn decode_cold_descriptor(
     }
 }
 
-fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
+fn encode_ets_table_rec(out: &mut SnapWriter, t: &EtsTableRecord) {
     write_u64(out, t.id_num);
     write_u64(out, t.tid_ref_id);
     out.push(t.table_type_code);
@@ -2798,7 +2978,7 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     })
 }
 
-fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
+fn encode_actor_meta(out: &mut SnapWriter, a: &ActorBootRecord) {
     out.extend_from_slice(&a.sched_id.to_le_bytes());
     write_u32(out, a.slot_idx);
     out.extend_from_slice(&a.generation.to_le_bytes());
@@ -3546,7 +3726,7 @@ mod tests {
     use super::*;
 
     fn envelope_with_fun_generation(watermark: u64, module_id: u32, fun_id: u32) -> Vec<u8> {
-        let mut envelope = Vec::new();
+        let mut envelope = SnapWriter::default();
         write_u64(&mut envelope, watermark);
         write_u64(&mut envelope, 1); // Unique-integer watermark
         write_u64(&mut envelope, 1); // Monotonic-clock watermark
@@ -3568,7 +3748,7 @@ mod tests {
         // Empty remaining collections, unset flags and options, the default
         // `system_logger`, and zero ETS next ID.
         envelope.extend_from_slice(&[0; 6 * 4 + 7 + 8 + 3 * 4 + 8 + 3 * 4]);
-        envelope
+        envelope.finish().unwrap()
     }
 
     #[test]
@@ -3672,6 +3852,145 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_decode_rejects_a_repeated_cold_descriptor_identity() {
+        let mut image = small_capture();
+        let id = ColdHandleId {
+            slot_idx: 3,
+            generation: 1,
+            kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
+        };
+        let descriptor = BootColdDescriptor::PrimBuffer {
+            bytes: Vec::new(),
+            locked: false,
+        };
+        image.cold_descriptors = vec![(id, descriptor.clone()), (id, descriptor)];
+        let result = PrevalidatedBootImage::from_bytes(&image.to_bytes());
+        assert!(
+            matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                if reason.contains("duplicate cold descriptor (slot=3, gen=1)")),
+            "{result:?}",
+        );
+    }
+
+    #[test]
+    fn snapshot_decode_rejects_two_cold_owners_of_one_slot() {
+        use dreamvm_core_heap::cold_resources::ColdKind;
+        let descriptor = BootColdDescriptor::PrimBuffer {
+            bytes: Vec::new(),
+            locked: false,
+        };
+        let id = |generation, kind| ColdHandleId {
+            slot_idx: 3,
+            generation,
+            kind,
+        };
+        let mut image = small_capture();
+        image.cold_descriptors = vec![
+            (id(1, ColdKind::Resource), descriptor.clone()),
+            (id(2, ColdKind::Resource), descriptor.clone()),
+        ];
+        let result = PrevalidatedBootImage::from_bytes(&image.to_bytes());
+        assert!(
+            matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                if reason.contains("duplicate cold descriptor (slot=3, gen=2)")),
+            "{result:?}",
+        );
+        image.cold_descriptors = vec![
+            (id(1, ColdKind::Resource), descriptor.clone()),
+            (id(1, ColdKind::MagicRef), descriptor),
+        ];
+        assert!(PrevalidatedBootImage::from_bytes(&image.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn snapshot_decode_rejects_a_repeated_module_id_on_both_input_paths() {
+        let mut image = small_capture();
+        let repeated = image.modules[0].clone();
+        let reason = format!("duplicate module id {}", repeated.mod_id);
+        image.modules.push(repeated);
+        let from_bytes = PrevalidatedBootImage::from_bytes(&image.to_bytes());
+        let mut envelope = SnapWriter::default();
+        image.encode_envelope_into(&mut envelope);
+        let from_envelope = PrevalidatedBootImage::decode_envelope_only(&envelope);
+        for result in [from_bytes, from_envelope] {
+            assert!(
+                matches!(&result, Err(SnapshotDecodeError::CorruptPayload(r)) if r.contains(&reason)),
+                "{result:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_decode_rejects_conflicting_registered_name_bindings() {
+        let mut image = small_capture();
+        image.registered_names = vec![(7, RawWord(0x10)), (7, RawWord(0x20))];
+        let result = PrevalidatedBootImage::from_bytes(&image.to_bytes());
+        assert!(
+            matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                if reason.contains("duplicate registered name (atom=7)")),
+            "{result:?}",
+        );
+        image.registered_names = vec![(7, RawWord(0x10)), (8, RawWord(0x10))];
+        let result = PrevalidatedBootImage::from_bytes(&image.to_bytes());
+        assert!(
+            matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                if reason.contains("two names")),
+            "{result:?}",
+        );
+    }
+
+    #[test]
+    fn a_registered_controller_needs_a_resident_actor_with_that_pid() {
+        let (name, other) = (7_u32, 8_u32);
+        let (resident, absent) = (RawWord(0x10), RawWord(0x20));
+        let registered = [(name, absent), (other, resident)];
+        let resident_pids = [resident];
+        // The name is registered, but to a pid the image does not restore; and
+        // a resident pid is registered under a different name.
+        assert!(!registered_to_resident_actor(
+            &registered,
+            name,
+            resident_pids.iter().copied()
+        ));
+        assert!(registered_to_resident_actor(
+            &[(name, resident)],
+            name,
+            resident_pids.iter().copied()
+        ));
+    }
+
+    #[test]
+    fn payload_extent_is_bounded_by_the_length_prefix_width() {
+        assert_eq!(check_payload_extent(0), Ok(()));
+        assert_eq!(check_payload_extent(u64::from(u32::MAX)), Ok(()));
+        assert_eq!(
+            check_payload_extent(u64::from(u32::MAX) + 1),
+            Err(SnapshotEncodeError::PayloadTooLarge {
+                bytes: u64::from(u32::MAX) + 1
+            })
+        );
+    }
+
+    #[test]
+    fn the_payload_writer_refuses_an_oversized_write_without_allocating_it() {
+        let mut out = SnapWriter::default();
+        out.extend_from_slice(b"abc");
+        // A bulk write that cannot fit is refused from its length alone.
+        assert!(!out.fits(MAX_SNAPSHOT_PAYLOAD_BYTES));
+        out.extend_from_slice(b"def");
+        assert_eq!(out.buf, b"abc");
+        assert_eq!(
+            out.finish(),
+            Err(SnapshotEncodeError::PayloadTooLarge {
+                bytes: MAX_SNAPSHOT_PAYLOAD_BYTES + 3
+            })
+        );
+        let mut exact = SnapWriter::default();
+        assert!(exact.fits(MAX_SNAPSHOT_PAYLOAD_BYTES));
+        assert_eq!(exact.finish(), Ok(Vec::new()));
+    }
+
+    #[test]
     fn snapshot_decode_rejects_bytes_after_the_last_section() {
         let captured = small_capture();
         let mut bytes = captured.to_bytes();
@@ -3686,7 +4005,7 @@ mod tests {
             "{result:?}",
         );
 
-        let mut envelope = Vec::new();
+        let mut envelope = SnapWriter::default();
         captured.encode_envelope_into(&mut envelope);
         assert!(PrevalidatedBootImage::decode_envelope_only(&envelope).is_ok());
         envelope.push(0);
@@ -3801,7 +4120,7 @@ mod tests {
         let from_bytes = PrevalidatedBootImage::from_bytes(&captured.to_bytes()).unwrap();
         assert_eq!(from_bytes.cold_descriptors, captured.cold_descriptors);
 
-        let mut envelope = Vec::new();
+        let mut envelope = SnapWriter::default();
         captured.encode_envelope_into(&mut envelope);
         let from_envelope = PrevalidatedBootImage::decode_envelope_only(&envelope).unwrap();
         assert_eq!(from_envelope.cold_descriptors, captured.cold_descriptors);
@@ -3905,7 +4224,7 @@ mod tests {
                 x_ext: vec![RawWord::NIL; words],
                 ..idle_actor()
             };
-            let mut bytes = Vec::new();
+            let mut bytes = SnapWriter::default();
             encode_actor_meta(&mut bytes, &actor);
             decode_actor_meta(&mut SnapReader::new(&bytes), 3).map(|a| a.x_ext.len())
         };
@@ -3994,7 +4313,7 @@ mod tests {
             }],
             ..idle_actor()
         };
-        let mut plain = Vec::new();
+        let mut plain = SnapWriter::default();
         encode_actor_meta(&mut plain, &catching);
         assert_eq!(decode(&plain), Ok(()));
         // The encoding ends with the catch kind, an empty saved-word count,
@@ -4031,7 +4350,7 @@ mod tests {
             }),
             ..catching
         };
-        let mut bytes = Vec::new();
+        let mut bytes = SnapWriter::default();
         encode_actor_meta(&mut bytes, &cold);
         assert_eq!(decode(&bytes), Ok(()));
         // The priority follows the presence flag and the bound scheduler.
@@ -4068,7 +4387,7 @@ mod tests {
             rows: vec![row.clone(); rows],
         };
         for keypos in [1, 1 << 31, 1 << 32, (1 << 40) + 3] {
-            let mut bytes = Vec::new();
+            let mut bytes = SnapWriter::default();
             encode_ets_table_rec(&mut bytes, &table(keypos, 0));
             let decoded = decode_ets_table_rec(&mut SnapReader::new(&bytes)).unwrap();
             assert_eq!(decoded.keypos_1based, keypos);
@@ -4076,7 +4395,7 @@ mod tests {
 
         // A row needs at least 20 bytes, so a declared count the remaining
         // bytes cannot hold is refused before rows are reserved.
-        let mut bytes = Vec::new();
+        let mut bytes = SnapWriter::default();
         encode_ets_table_rec(&mut bytes, &table(1, 4));
         let count = bytes.len() - 4 * 20 - 4;
         bytes[count..count + 4].copy_from_slice(&5u32.to_le_bytes());
