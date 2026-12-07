@@ -131,20 +131,29 @@ impl PrimBuffer {
     }
 }
 
+/// A boot-snapshot image of a buffer: its queued bytes, then one byte that is `1` while the
+/// `try_lock/1` lock is held, so a restored buffer answers `busy` exactly as the captured one.
 pub(crate) fn try_capture_prim_buffer(any: &(dyn core::any::Any + Send + Sync)) -> Option<Vec<u8>> {
     let pb = any.downcast_ref::<PrimBuffer>()?;
     let q = pb.queue();
-    let mut out = Vec::with_capacity(q.size());
+    let mut out = Vec::with_capacity(q.size() + 1);
     for seg in &q.segments {
         out.extend_from_slice(seg.bytes());
     }
     out.extend_from_slice(&q.accumulator);
+    out.push(u8::from(pb.external_lock.load(Ordering::Acquire)));
     Some(out)
 }
 
+/// The buffer a `try_capture_prim_buffer` image describes, with its byte count; an image with
+/// no lock byte is an empty, unlocked buffer.
 pub(crate) fn rehydrate_prim_buffer(
-    bytes: &[u8],
+    image: &[u8],
 ) -> (Arc<dyn core::any::Any + Send + Sync>, usize, &'static str) {
+    let (bytes, locked) = match image.split_last() {
+        Some((&lock, bytes)) => (bytes, lock != 0),
+        None => (image, false),
+    };
     let mut q = Queue::default();
     if !bytes.is_empty() {
         let backing = Arc::new(alloc_tracked_bin_box(bytes));
@@ -157,7 +166,7 @@ pub(crate) fn rehydrate_prim_buffer(
     (
         Arc::new(PrimBuffer {
             queue: Mutex::new(q),
-            external_lock: AtomicBool::new(false),
+            external_lock: AtomicBool::new(locked),
         }),
         len,
         core::any::type_name::<PrimBuffer>(),
@@ -276,18 +285,26 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
     let Some(count) = byte_count(env, args.get(1).map(|v| v.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let read = with_queue(env, args.first().map(|v| v.raw()), |queue| {
-        queue.flush_accumulator();
-        (count <= queue.queued).then(|| {
-            let bytes = queue.copy_front(count);
-            queue.dequeue(count);
-            bytes
-        })
-    });
-    match read {
-        Some(Some(bytes)) => env.ret_bytes(&bytes),
-        _ => BifRet::err(BifErr::BadArg),
+    let Some(buffer) = args
+        .first()
+        .and_then(|v| env.get_resource_arc::<PrimBuffer>(v.raw()))
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mut queue = buffer.queue();
+    queue.flush_accumulator();
+    if count > queue.queued {
+        return BifRet::err(BifErr::BadArg);
     }
+    // The bytes leave the queue only once the caller owns them, as in OTP: a result that
+    // cannot be allocated (`system_limit`) leaves the buffer as it was.
+    let result = match env.alloc_bytes(&queue.copy_front(count)) {
+        Ok(result) => result,
+        Err(err) => return BifRet::err(err),
+    };
+    queue.dequeue(count);
+    drop(queue);
+    env.ret_raw(result)
 }
 
 pub(crate) fn impl_prim_buffer_write_2<'call>(
@@ -411,6 +428,94 @@ mod tests {
             .collect();
         let size = parts.iter().map(|p| p.len()).sum();
         IoVec { segments, size }
+    }
+
+    fn with_env<R>(test: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>) -> R) -> R {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::ets::EtsRegistry;
+        use dreamvm_core_word::AtomTable;
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = dreamvm_core_heap::RegionOwner::with_capacity(4096, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                test(&mut env)
+            })
+            .expect("bif ctx")
+            .0
+    }
+
+    fn new_buffer(env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8]) -> RawWord {
+        let buffer = env.alloc_resource(PrimBuffer {
+            queue: Mutex::new(Queue::default()),
+            external_lock: AtomicBool::new(false),
+        });
+        let arc = env.get_resource_arc::<PrimBuffer>(buffer).unwrap();
+        arc.queue().write(iovec(&[bytes]));
+        buffer
+    }
+
+    /// OTP's `copying_read` takes its result storage before it dequeues, so a result the
+    /// isolate has no room for is `system_limit` and the bytes are still queued.
+    #[test]
+    fn copying_read_keeps_its_bytes_when_the_result_cannot_be_allocated() {
+        use dreamvm_core_heap::quota::{
+            IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota,
+        };
+
+        with_env(|env| {
+            let buffer = new_buffer(env, &[7; 4096]);
+            let arc = env.get_resource_arc::<PrimBuffer>(buffer).unwrap();
+            let args = [
+                BifVal::from_raw_unchecked_call(buffer),
+                BifVal::from_raw_unchecked_call(RawWord::small(4096)),
+            ];
+            let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+                max_binary_bytes: 1024,
+                max_total_bytes: 8192,
+                ..IsolateMemoryQuota::default()
+            }));
+            let refused = with_isolate_quota(Some(&tight), || {
+                impl_prim_buffer_copying_read_2(env, &args).into_result()
+            });
+            assert_eq!(refused.map(|_| ()), Err(BifErr::SystemLimit));
+            assert_eq!(arc.queue().size(), 4096);
+
+            assert!(
+                impl_prim_buffer_copying_read_2(env, &args)
+                    .into_result()
+                    .is_ok()
+            );
+            assert_eq!(arc.queue().size(), 0);
+        });
+    }
+
+    #[test]
+    fn boot_image_keeps_queued_bytes_and_lock_state() {
+        for locked in [false, true] {
+            let buffer = PrimBuffer {
+                queue: Mutex::new(Queue::default()),
+                external_lock: AtomicBool::new(locked),
+            };
+            buffer.queue().write(iovec(&[b"ab", b"cd"]));
+            let image = try_capture_prim_buffer(&buffer).expect("a prim_buffer");
+            let (restored, len, _) = rehydrate_prim_buffer(&image);
+            let restored = restored
+                .downcast_ref::<PrimBuffer>()
+                .expect("a prim_buffer");
+            assert_eq!(len, 4);
+            assert_eq!(restored.external_lock.load(Ordering::Acquire), locked);
+            let mut queue = restored.queue();
+            queue.flush_accumulator();
+            assert_eq!(queue.copy_front(4), b"abcd");
+        }
+        // An image with no lock byte is an empty, unlocked buffer.
+        let (empty, len, _) = rehydrate_prim_buffer(&[]);
+        let empty = empty.downcast_ref::<PrimBuffer>().unwrap();
+        assert_eq!(len, 0);
+        assert!(!empty.external_lock.load(Ordering::Acquire));
     }
 
     #[test]
