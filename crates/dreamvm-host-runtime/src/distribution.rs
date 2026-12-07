@@ -14,8 +14,6 @@ use std::sync::{Arc, RwLock};
 
 use dreamvm_core_actor::PidSlotDirectory;
 #[cfg(feature = "beam-core")]
-use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, FunCode};
-#[cfg(feature = "beam-core")]
 use dreamvm_core_exec::cluster::CodeServerView;
 use dreamvm_core_heap::etf_wire::{
     LocalFunEncoder, LocalFunWireMeta, SharedExportStubMaker, SharedLocalFunResolver, VmIdentity,
@@ -23,6 +21,9 @@ use dreamvm_core_heap::etf_wire::{
 use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_resources::core_resource::CoreResourceOwnerRegistry;
+
+#[cfg(feature = "beam-core")]
+pub use crate::core_vm::local_fun_resolver;
 
 /// Finds the process emulator reports go to (`erlang:system_flag(system_logger, _)`).
 pub type SystemLoggerLookup = Arc<dyn Fn() -> Option<RawWord> + Send + Sync>;
@@ -175,48 +176,6 @@ pub fn native_export_stub_maker() -> SharedExportStubMaker {
 pub fn native_system_logger(dir: Arc<PidSlotDirectory>, atoms: &AtomTable) -> SystemLoggerLookup {
     let logger_atom = atoms.intern("logger");
     Arc::new(move || dir.whereis_name(logger_atom))
-}
-
-/// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda
-/// metadata and, since OTP 27, the sending node's `init` process as creator.
-#[cfg(feature = "beam-core")]
-#[must_use]
-pub fn local_fun_resolver(code: CodeServerView) -> SharedLocalFunResolver {
-    Arc::new(VmLocalFuns(code))
-}
-
-#[cfg(feature = "beam-core")]
-struct VmLocalFuns(CodeServerView);
-
-#[cfg(feature = "beam-core")]
-impl LocalFunEncoder for VmLocalFuns {
-    fn lambda(&self, flags: u8, packed: u64) -> Option<LocalFunWireMeta> {
-        let code_server = self.0.current();
-        let lam_idx = (packed >> 32) as usize;
-        let code = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
-            code_server.fun_code(packed as u32)?
-        } else {
-            FunCode::Loaded(code_server.get_by_id(code_server.active_id_of(packed as u32)?)?)
-        };
-        let lam = code.lambdas().get(lam_idx).copied()?;
-        Some(LocalFunWireMeta {
-            mod_atom: code.module(),
-            arity: lam.arity,
-            uniq: code.md5(),
-            index: lam.index,
-            old_index: lam.old_index as i32,
-            old_uniq: lam.old_uniq as i32,
-        })
-    }
-
-    fn creator(&self) -> Option<RawWord> {
-        self.0
-            .current()
-            .boot_init
-            .get()
-            .copied()
-            .or_else(|| Some(RawWord::pid(0, 0)))
-    }
 }
 
 /// Snapshots the VM's current global literal pool (`CodeServer::global_literals`).

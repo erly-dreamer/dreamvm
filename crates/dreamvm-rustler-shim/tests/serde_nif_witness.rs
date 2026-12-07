@@ -42,6 +42,7 @@ fn a_serde_argument_that_does_not_convert_raises_nif_panicked() {
             dirty_done: Arc::new(|_| true),
             active_export: Arc::new(|_, _, _| false),
             make_export_stub: Arc::new(|_, _, _| {}),
+            local_funs: None,
             local_node: Arc::new(|| "nonode@nohost".to_owned()),
             dev_reload_enabled: Arc::new(|| false),
             allow_nif_upgrade_bypass: Arc::new(|| false),

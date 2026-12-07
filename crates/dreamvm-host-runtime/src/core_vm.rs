@@ -4557,6 +4557,53 @@ fn register_core_vm_dirty_waker(
     )
 }
 
+/// Local funs travel as `NEW_FUN_EXT` with their defining module's lambda
+/// metadata and, since OTP 27, the sending node's `init` process as creator.
+#[must_use]
+pub fn local_fun_resolver(
+    code: dreamvm_core_exec::CodeServerView,
+) -> dreamvm_core_heap::etf_wire::SharedLocalFunResolver {
+    Arc::new(VmLocalFuns(code))
+}
+
+struct VmLocalFuns(dreamvm_core_exec::CodeServerView);
+
+impl dreamvm_core_heap::etf_wire::LocalFunEncoder for VmLocalFuns {
+    fn lambda(
+        &self,
+        flags: u8,
+        packed: u64,
+    ) -> Option<dreamvm_core_heap::etf_wire::LocalFunWireMeta> {
+        use dreamvm_core_code::{CLOSURE_FLAG_HAS_MOD_ID, FunCode};
+
+        let code_server = self.0.current();
+        let lam_idx = (packed >> 32) as usize;
+        let code = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            code_server.fun_code(packed as u32)?
+        } else {
+            FunCode::Loaded(code_server.get_by_id(code_server.active_id_of(packed as u32)?)?)
+        };
+        let lam = code.lambdas().get(lam_idx).copied()?;
+        Some(dreamvm_core_heap::etf_wire::LocalFunWireMeta {
+            mod_atom: code.module(),
+            arity: lam.arity,
+            uniq: code.md5(),
+            index: lam.index,
+            old_index: lam.old_index as i32,
+            old_uniq: lam.old_uniq as i32,
+        })
+    }
+
+    fn creator(&self) -> Option<RawWord> {
+        self.0
+            .current()
+            .boot_init
+            .get()
+            .copied()
+            .or_else(|| Some(RawWord::pid(0, 0)))
+    }
+}
+
 /// The Rustler export policy shared by the embedded and in-process VM
 /// attachments: whether `m:f/arity` resolves in the current code view or the
 /// linked BIF registry, and staging an export stub when the registry does not
@@ -4631,6 +4678,7 @@ fn attach_rustler_lease_to_core_vm(
     let atoms_node = Arc::clone(atoms);
     let dir_dirty = Arc::clone(dir);
     let nodes = Arc::clone(&code_view.current().nodes);
+    let local_funs = Some(local_fun_resolver(code_view.clone()));
     let (active_export, make_export_stub) = rustler_export_policy(code_view, atoms);
 
     let callbacks = CoreVmRustlerCallbacks {
@@ -4674,6 +4722,7 @@ fn attach_rustler_lease_to_core_vm(
         }),
         active_export,
         make_export_stub,
+        local_funs,
         dirty_done: Arc::new(move |pid| {
             dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
         }),

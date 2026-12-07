@@ -1,6 +1,5 @@
-//! `Term::to_binary` names the atoms a term holds, whichever table numbers them:
-//! a dirty worker and a load callback hold the term in a detached copy whose atom
-//! ids differ from the VM table's.
+//! `Term::to_binary` names the atoms a term holds, also when a dirty worker or a
+//! load callback holds the term outside the calling process's heap.
 
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 

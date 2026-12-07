@@ -9277,6 +9277,7 @@ impl CoreVm {
                     }),
                     active_export,
                     make_export_stub,
+                    local_funs: Some(crate::core_vm::local_fun_resolver(pool.code_server_view())),
                     dirty_done: Arc::new(move |pid| {
                         dir_dirty.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
                     }),

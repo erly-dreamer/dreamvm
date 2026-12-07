@@ -29,7 +29,8 @@ use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ResourceArc as ColdResourceArc,
 };
 use dreamvm_core_heap::etf_wire::{
-    EtfContext, EtfEncodeErr, EtfEncodeOpts, ExportEntries, VmIdentity, encode_etf_v131_bounded,
+    EtfContext, EtfEncodeErr, EtfEncodeOpts, ExportEntries, ResolveLocalFunFn, VmIdentity,
+    encode_etf_v131_bounded,
 };
 use dreamvm_core_heap::origin_alloc::{Binary as BinaryOrigin, OriginAlloc};
 use dreamvm_core_heap::region::{BinBacking, OffHeapBinTable, TurnRead};
@@ -224,11 +225,15 @@ pub(crate) trait ErasedBridge {
     fn hash_internal(&self, raw: RawWord, salt: u32) -> u32;
     fn is_badarg_marked(&self) -> bool;
     fn cons_raw(&self, head: RawWord, tail: RawWord) -> RawWord;
+    /// `raw` as ETF of at most `max_bytes`. `atoms` is the env's own table, which
+    /// numbers the atoms of `raw`, `vm_id`, and what `funs` resolves.
     fn to_etf_bytes(
         &self,
         raw: RawWord,
+        atoms: &Arc<AtomTable>,
         nodes: &NodeIdentityTable,
         vm_id: &VmIdentity,
+        funs: Option<ResolveLocalFunFn<'_>>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error>;
     #[cfg(feature = "big_integer")]
@@ -643,28 +648,22 @@ impl<'env> ErasedBridge for BridgeHolder<'env> {
     fn to_etf_bytes(
         &self,
         raw: RawWord,
+        atoms: &Arc<AtomTable>,
         nodes: &NodeIdentityTable,
         vm_id: &VmIdentity,
+        funs: Option<ResolveLocalFunFn<'_>>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
-        // The detached copy renumbers the term's atoms into its own table, so the
-        // encoder reads that table, and the node name is interned there as well.
-        let atoms = Arc::new(AtomTable::with_bootstrap());
-        let mut arena = DetachedArena::with_atoms(Arc::clone(&atoms));
-        let saved = arena
-            .save(self.bridge.brand_raw(raw))
-            .map_err(map_bridge_err)?;
-        let slab = arena.extract_detached(&saved).map_err(map_bridge_err)?;
-        let local_id = VmIdentity::new(&atoms, &vm_id.node_name, vm_id.creation);
+        let slab = self.detach_to_slab(raw, atoms)?;
         slab.with_turn_read(&[], |read, root| {
             encode_etf_v131_bounded(
                 read,
                 root.raw(),
-                &atoms,
+                atoms,
                 nodes,
-                &local_id,
+                vm_id,
                 EtfEncodeOpts::default(),
-                None,
+                funs,
                 max_bytes,
             )
         })
@@ -1338,8 +1337,10 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
     fn to_etf_bytes(
         &self,
         raw: RawWord,
+        atoms: &Arc<AtomTable>,
         nodes: &NodeIdentityTable,
         vm_id: &VmIdentity,
+        funs: Option<ResolveLocalFunFn<'_>>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         let st = self.state.borrow();
@@ -1350,11 +1351,11 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
             return encode_etf_v131_bounded(
                 &read,
                 raw,
-                st.call_ctx.atoms,
+                atoms,
                 nodes,
                 vm_id,
                 EtfEncodeOpts::default(),
-                None,
+                funs,
                 max_bytes,
             )
             .map_err(map_etf_encode_err);
@@ -1364,11 +1365,11 @@ impl ErasedBridge for DirectNifCallBridge<'_, '_, '_> {
             encode_etf_v131_bounded(
                 read,
                 root.raw(),
-                st.call_ctx.atoms,
+                atoms,
                 nodes,
                 vm_id,
                 EtfEncodeOpts::default(),
-                None,
+                funs,
                 max_bytes,
             )
         })
@@ -2050,15 +2051,22 @@ impl<'a> Term<'a> {
     ///
     /// Panics, as Rustler does, if ETF serialization or buffer allocation fails:
     /// when the encoding would exceed the NIF binary ceiling (refused before it
-    /// is built), or when the term holds a local fun, which this runtime does
-    /// not yet resolve to its module's metadata.
+    /// is built), or when the term holds a local fun whose defining module the
+    /// VM no longer knows.
     pub fn to_binary(self) -> OwnedBinary {
+        let frame = self.env.0;
         let (nodes, vm_id) = self.env.etf_identity();
-        let bytes = self
-            .env
-            .0
+        let funs = frame.ctx.domain.and_then(crate::__private::vm_local_funs);
+        let bytes = frame
             .bridge
-            .to_etf_bytes(self.raw, &nodes, &vm_id, MAX_NIF_BINARY_BYTES)
+            .to_etf_bytes(
+                self.raw,
+                frame.atoms,
+                &nodes,
+                &vm_id,
+                funs.as_deref().map(|funs| funs as _),
+                MAX_NIF_BINARY_BYTES,
+            )
             .expect("Term::to_binary ETF v131 encode succeeded");
         OwnedBinary::from_slice(&bytes).expect("OwnedBinary within MAX_NIF_BINARY_BYTES")
     }

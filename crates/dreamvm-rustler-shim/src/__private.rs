@@ -678,6 +678,16 @@ pub(crate) fn vm_node_table(
         .map(|state| Arc::clone(&state.callbacks.nodes))
 }
 
+/// The local-fun resolver of the VM `domain` serves, when it serves one.
+pub(crate) fn vm_local_funs(
+    domain: &CoreResourceDomain,
+) -> Option<dreamvm_core_heap::etf_wire::SharedLocalFunResolver> {
+    lookup_attached_vm_state(domain.table.table_id())?
+        .callbacks
+        .local_funs
+        .clone()
+}
+
 struct VmProcessHost<'a> {
     state: &'a AttachedCoreVmState,
     caller_pid: Option<RawWord>,
@@ -1213,6 +1223,7 @@ mod tests {
             dirty_done: Arc::new(|_| true),
             active_export: Arc::new(|_, _, _| false),
             make_export_stub: Arc::new(|_, _, _| {}),
+            local_funs: None,
             local_node: Arc::new(|| "nonode@nohost".to_owned()),
             dev_reload_enabled: Arc::new(|| false),
             allow_nif_upgrade_bypass: Arc::new(|| false),

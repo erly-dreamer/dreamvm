@@ -410,6 +410,7 @@ fn compute<'ctx, 'call, 'vm>(
             local_node: Arc::new(|| "nonode@nohost".to_owned()),
             nodes: Arc::new(NodeIdentityTable::new()),
             dev_reload_enabled: Arc::new(|| true),
+            local_funs: None,
             allow_nif_upgrade_bypass: Arc::new(|| true),
         },
     )
