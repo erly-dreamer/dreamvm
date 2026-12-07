@@ -45,31 +45,11 @@ struct CoreDecodeOpts {
 }
 
 fn alloc_tuple(env: &mut CoreBifEnv<'_, '_, '_>, elems: &[RawWord]) -> RawWord {
-    if elems.is_empty() {
-        return RawWord::EMPTY_TUPLE;
-    }
-    let need = 1 + elems.len();
-    let top = env.ctx.heap.young_top;
-    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + need) {
-        dst[0] = RawWord::tuple_header(elems.len());
-        dst[1..].copy_from_slice(elems);
-        env.ctx.heap.young_top = top + need;
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
-    } else {
-        env.ctx.heap.overflow_mut().alloc_tuple(elems)
-    }
+    env.ctx.heap.alloc_tuple(elems)
 }
 
 fn alloc_cons(env: &mut CoreBifEnv<'_, '_, '_>, head: RawWord, tail: RawWord) -> RawWord {
-    let top = env.ctx.heap.young_top;
-    if let Some(dst) = env.ctx.heap.young.get_mut(top..top + 2) {
-        dst[0] = head;
-        dst[1] = tail;
-        env.ctx.heap.young_top = top + 2;
-        RawWord::direct(TAG_CONS, SPACE_YOUNG, top)
-    } else {
-        env.ctx.heap.overflow_mut().alloc_cons(head, tail)
-    }
+    env.ctx.heap.alloc_cons(head, tail)
 }
 
 fn alloc_float(env: &mut CoreBifEnv<'_, '_, '_>, val: f64) -> RawWord {
@@ -1133,4 +1113,35 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_jiffy_decode_2 as *const (),
     ];
     core::hint::black_box(fns).len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_bif::RegionOwnerBifExt;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::AtomTable;
+
+    /// A cell or tuple holding a spilled child must spill too: the young
+    /// block does not own the overflow words the child's reference names.
+    #[test]
+    fn composite_with_a_spilled_child_is_spilled() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(256, 0);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
+                let spilled = env.ctx.heap.overflow_mut().alloc_float(1.5);
+                assert!(spilled.as_overflow_ref().is_some());
+                let tuple = alloc_tuple(&mut env, &[RawWord::small(1), spilled]);
+                assert!(tuple.as_overflow_ref().is_some(), "tuple stayed in young");
+                let cell = alloc_cons(&mut env, spilled, RawWord::nil());
+                assert!(cell.as_overflow_ref().is_some(), "cons stayed in young");
+                let plain = alloc_tuple(&mut env, &[RawWord::small(1)]);
+                assert!(plain.as_overflow_ref().is_none());
+            })
+            .expect("bif ctx");
+    }
 }
