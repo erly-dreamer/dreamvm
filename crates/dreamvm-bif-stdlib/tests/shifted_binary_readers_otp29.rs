@@ -308,8 +308,22 @@ fn live_heap_readers_follow_a_shifted_descriptor_in_overflow() {
                 let (md5, _) = call(ctx, atoms, ("erlang", "md5"), &[iodata]).unwrap();
                 assert_eq!(bytes_of(ctx, md5), expected);
             }
-            let (same, _) = call(ctx, atoms, ("erlang", "iolist_to_binary"), &[list]).unwrap();
+            let to_binary = ("erlang", "iolist_to_binary");
+            let (same, _) = call(ctx, atoms, to_binary, &[list]).unwrap();
             assert_eq!(bytes_of(ctx, same), input);
+
+            // A one-element list is answered without a walk; `[1, [Bin], Bin | Bin]` is not.
+            let rest = ctx.heap.alloc_cons(spilled, spilled);
+            let rest = ctx.heap.alloc_cons(list, rest);
+            let cells = ctx.heap.alloc_cons(RawWord::small(1), rest);
+            assert!(rest.as_overflow_ref().is_some() && cells.as_overflow_ref().is_some());
+            let (joined, _) = call(ctx, atoms, to_binary, &[cells]).unwrap();
+            let expected = [&[1], &input[..], &input, &input].concat();
+            assert_eq!(bytes_of(ctx, joined), expected);
+
+            let bad = ctx.heap.alloc_cons(spilled, RawWord::small(1));
+            let bad = ctx.heap.alloc_cons(spilled, bad);
+            assert_eq!(call(ctx, atoms, to_binary, &[bad]), Err(BifErr::BadArg));
         });
     }
 }

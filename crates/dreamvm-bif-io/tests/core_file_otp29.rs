@@ -1567,6 +1567,15 @@ fn file_paths_and_writes_accept_shifted_whole_byte_binaries_like_otp() {
 
 #[test]
 fn is_translatable_checks_utf8_across_blocks_of_a_shifted_binary() {
+    use dreamvm_resources::env_store::EnvStore;
+    use dreamvm_resources::vm_settings::{NativeNameEncoding, VmContext, enter};
+
+    // Latin-1 names accept every byte, so the result must not depend on the host locale.
+    let vm = VmContext::new(Arc::new(EnvStore::from_pairs::<_, &str, &str>([])));
+    vm.settings()
+        .set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+    let _entered = enter(vm);
+
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
     let mut owner = RegionOwner::with_capacity(4096, 512);
@@ -1631,6 +1640,42 @@ fn native_names_past_the_path_limit_answer_enametoolong() {
                     assert_eq!(elem(2), Some(RawWord::atom(atoms.intern("enametoolong"))));
                 })
                 .unwrap();
+        }
+    });
+}
+
+/// `prim_file_nif.c` checks the other arguments of `open_nif`, `read_info_nif` and `set_time_nif`
+/// before it reads the name. `prim_file` does not export these, so OTP cannot be asked directly.
+#[test]
+fn a_bad_argument_raises_badarg_before_an_oversized_native_name_is_refused() {
+    const MAX: usize = dreamvm_bif_io::core_file::MAX_FILE_PATH_BYTES;
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    let name = vec![b'a'; MAX + 1];
+    let bad = RawWord::atom(atoms.intern("bad"));
+    let zero = RawWord::small(0);
+    with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+        for (function, rest) in [
+            ("read_info_nif", &[bad][..]),
+            ("open_nif", &[bad]),
+            ("set_time_nif", &[bad, zero, zero]),
+            ("set_time_nif", &[zero, bad, zero]),
+            ("set_time_nif", &[zero, zero, bad]),
+        ] {
+            let arity = u8::try_from(rest.len() + 1).unwrap();
+            let ret = call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                RawWord::NIL,
+                ("prim_file", function, arity),
+                |ctx| [&[shifted_binary(ctx, &name, 3)], rest].concat(),
+            );
+            assert!(
+                matches!(ret.into_result(), Err(BifErr::BadArg)),
+                "{function}"
+            );
         }
     });
 }

@@ -3528,13 +3528,14 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
     let [path_v, modes_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
-        Ok(p) => p,
-        Err(refused) => return refused,
-    };
+    // As in OTP, a bad argument raises before the name's own errors are reported.
     let modes = match parse_open_modes(env.ctx, env.atoms, modes_v.raw()) {
         Ok(m) => m,
         Err(e) => return BifRet::err(e),
+    };
+    let path = match decode_native_binary_path(env, path_v.raw()) {
+        Ok(p) => p,
+        Err(refused) => return refused,
     };
     let reg = file_registry_from_env(env);
     match open_file_without_host(&reg, &path, modes) {
@@ -4455,16 +4456,17 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
     let [path_v, follow_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
-        Ok(p) => p,
-        Err(refused) => return refused,
-    };
+    // As in OTP, a bad argument raises before the name's own errors are reported.
     let follow = if let Some(b) = read_bool(follow_v.raw()) {
         b
     } else if let Some(n) = read_int_i64(&env.ctx.heap, follow_v.raw()) {
         n != 0
     } else {
         return BifRet::err(BifErr::BadArg);
+    };
+    let path = match decode_native_binary_path(env, path_v.raw()) {
+        Ok(p) => p,
+        Err(refused) => return refused,
     };
     let reg = file_registry_from_env(env);
     match read_info_without_host(&reg, &path, FileTimeFormat::Posix, follow) {
@@ -4768,10 +4770,7 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
     let [path_v, atime_v, mtime_v, ctime_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env, path_v.raw()) {
-        Ok(p) => p,
-        Err(refused) => return refused,
-    };
+    // As in OTP, a bad argument raises before the name's own errors are reported.
     let Some(atime) = read_int_i64(&env.ctx.heap, atime_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -4780,6 +4779,10 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
     };
     let Some(_ctime) = read_int_i64(&env.ctx.heap, ctime_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
+    };
+    let path = match decode_native_binary_path(env, path_v.raw()) {
+        Ok(p) => p,
+        Err(refused) => return refused,
     };
     let _ = Duration::from_secs(0);
     let _ = UNIX_EPOCH;

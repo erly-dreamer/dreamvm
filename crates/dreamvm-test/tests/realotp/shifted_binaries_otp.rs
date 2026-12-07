@@ -6,7 +6,7 @@ use dreamvm_test::{OtpOracle, OwnedTerm, Vm};
 
 const SOURCE: &str = r#"
 -module(shifted_binaries).
--export([json/1, decode_packet/1, file/2, socket/1, string_options/1,
+-export([json/1, decode_packet/1, asn1/1, bytes/1, iodata/1, file/2, socket/1, string_options/1,
          interface_names/0, search_options/0]).
 
 %% `B` as a window `N` bits into a parent binary.
@@ -41,6 +41,59 @@ decode_packet(N) ->
                         {line, shift(<<"one\ntwo\n">>, N)},
                         {http_bin, shift(Http, N)},
                         {raw, <<1:N>>}]].
+
+asn1(N) ->
+    Long = long(),
+    Tlv = fun(B) -> {16, [{4, B}, {2, shift(<<5>>, N)}]} end,
+    [begin
+         Ber = iolist_to_binary(asn1rt_nif:encode_ber_tlv(Tlv(shift(B, N)))),
+         <<Head:3/binary, Tail/binary>> = Ber,
+         {Ber,
+          asn1rt_nif:decode_ber_tlv(shift(<<Ber/binary, "rest">>, N)),
+          asn1rt_nif:decode_ber_tlv([shift(Head, N) | shift(Tail, N)])}
+     end || B <- [<<>>, <<"hello">>, Long]]
+        ++ [try_call(F)
+            || F <- [fun() -> asn1rt_nif:decode_ber_tlv(shift(<<4, 9, 1>>, N)) end,
+                     fun() -> asn1rt_nif:decode_ber_tlv(<<1:N>>) end,
+                     %% Opcode 20 copies that many whole octets.
+                     fun() -> asn1rt_nif:encode_per_complete(shift(<<20, 200, Long/binary>>, N)) end,
+                     fun() ->
+                             asn1rt_nif:encode_per_complete([shift(<<20, 200>>, N) | shift(Long, N)])
+                     end,
+                     fun() -> asn1rt_nif:encode_per_complete(<<1:N>>) end]].
+
+%% `binary:copy/2` and `binary_to_list/1` around the 64-byte heap binary limit, and large enough
+%% to yield.
+bytes(N) ->
+    [begin
+         B = shift(binary:part(binary:copy(long(), 300), 0, Size), N),
+         Copies = [binary:copy(B, Times) || Times <- [0, 1, 3]],
+         {Size, hash(Copies), [byte_size(C) || C <- Copies], hash(binary_to_list(B)),
+          length(binary_to_list(B))}
+     end || Size <- [0, 1, 63, 64, 65, 200, 60000]]
+        ++ [try_call(F) || F <- [fun() -> binary:copy(shift(<<"ab">>, N), 2) end,
+                                 fun() -> binary:copy(shift(<<"ab">>, N), -1) end,
+                                 fun() -> binary:copy(<<1:N>>, 2) end,
+                                 fun() -> binary_to_list(shift(<<"ab">>, N)) end,
+                                 fun() -> binary_to_list(<<1:N>>) end]].
+
+%% Iodata that takes several slices to read, with shifted binaries as elements and as the tail.
+iodata(N) ->
+    Big = binary:copy(long(), 1000),
+    Many = [[I band 255, shift(<<I:32>>, N)] || I <- lists:seq(1, 20000)],
+    [begin
+         Flat = iolist_to_binary(Io),
+         {byte_size(Flat), iolist_size(Io), hash(Flat), erlang:md5(Io), erlang:crc32(Io),
+          erlang:adler32(Io), hash(iolist_to_iovec_bytes(Io)), hash(list_to_binary(Io))}
+     end || Io <- [[1, shift(Big, N) | shift(<<"tail">>, N)],
+                   [Many, shift(Big, N), [shift(long(), N)] | shift(Big, N)]]]
+        ++ [try_call(fun() -> F([Many, shift(Big, N) | <<1:N>>]) end)
+            || F <- [fun erlang:iolist_to_binary/1, fun erlang:md5/1, fun erlang:crc32/1]].
+
+iolist_to_iovec_bytes(Io) -> << <<B/binary>> || B <- erlang:iolist_to_iovec(Io) >>.
+
+%% Stands in for a large result.
+hash(Term) -> erlang:md5(term_to_binary(Term)).
 
 file(Dir, N) ->
     Name = shift(<<Dir/binary, "/shifted">>, N),
@@ -133,7 +186,7 @@ fn library_functions_read_shifted_binaries_like_otp() {
     let dir = tempfile::tempdir().expect("tempdir");
     for shift in [1, 3, 7] {
         let shift = OwnedTerm::from_i64(shift);
-        for function in ["json", "decode_packet", "socket"] {
+        for function in ["json", "decode_packet", "asn1", "bytes", "iodata", "socket"] {
             assert_parity(&vm, function, std::slice::from_ref(&shift));
         }
         let dir = dir.path().to_str().expect("UTF-8 temp path");
