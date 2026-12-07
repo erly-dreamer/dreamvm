@@ -22,13 +22,16 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **A lexical `#[bif]` callback cannot call back into BEAM.** A lexical native
-   function runs synchronously to completion on the calling process without
-   re-entering BEAM. Rust code that needs to invoke BEAM code uses a
-   process-aware `#[bif]` (which supports owned same-pid MFA and fun calls),
-   `#[beam_module]` imports from a `Service` / `Process` actor,
-   `AsyncCtx::apply` and `Fiber::apply` under the process's own pid, or
-   `Node::eval` in an isolated process. See
+3. **Same-pid reentrant `#[bif(typed)]` callbacks require owned arguments and
+   leave mailbox reads to BEAM.** Lexical `#[bif]` functions run synchronously
+   on the calling scheduler without re-entering BEAM; when Rust needs to call
+   back into BEAM, run `$gen_call`, sleep, or access the process dictionary on
+   the caller's own `Pid`, use a reentrant `#[bif(typed)]` (`async fn`,
+   `schedule = "fiber"`, or `schedule = "thread"`). Reentrant BIFs accept only
+   owned `Send + 'static` decoded arguments (no borrowed `&str` or `&[u8]`),
+   omit `recv()`, `try_recv()`, and `node()` so BEAM owns mailbox demand, and
+   cannot run in guards or `tracer_module` callbacks. Use a native `Service` or
+   `Process` actor when Rust should own the mailbox receive loop. See
    [Calling Rust from BEAM](../guides/calling-rust-from-beam.md) and
    [Native functions](rust-sdk/native-functions.md).
 4. **Pure-Rust `actors` profiles drop the BEAM engine.** Turning off default
@@ -148,16 +151,41 @@ Common native packages require a DREAM-native implementation or curated Rust/C
 backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
 surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
-Linked lexical `#[bif]` functions and supported Rustler normal/dirty callbacks
-execute directly inside DREAM. External consumer tests load a real wrapper
-through the public VM builder and check return values, exceptions, resource
-identity, reload rejection, and independent VM activation. Process-aware
-`#[bif]` functions also support owned same-pid MFA and local/external fun calls;
-their one-shot completion runs after the original caller is restored. Borrowed
-lexical values remain confined to the callback. The stock OTP Rustler oracle
+Linked lexical `#[bif]` functions, dirty `#[bif(typed)]` functions, same-pid
+reentrant `#[bif(typed)]` functions (`async fn`, `schedule = "fiber"`, and
+`schedule = "thread"`), and supported Rustler normal/dirty callbacks execute
+directly inside DREAM. External consumer tests load a real wrapper through the
+public VM builder and check return values, exceptions, resource identity,
+reload rejection, and independent VM activation. Borrowed lexical values remain
+confined to synchronous lexical callbacks. The stock OTP Rustler oracle
 (`acceptance/rustler_oracle/`) exercises a broader compatibility corpus; see
 [Native functions](rust-sdk/native-functions.md) for the supported callback
 boundary.
+
+Remaining boundaries for same-pid reentrant `#[bif(typed)]` callbacks:
+
+- **Owned arguments only:** reentrant `#[bif(typed)]` value parameters must be
+  owned, `'static + Send` `Decode` values; borrowed parameters such as `&str`
+  or `&[u8]` are rejected at compile time.
+- **BEAM-owned mailbox and scoped context:** `BifAsyncCtx`, `BifFiberCtx`, and
+  `BifThreadCtx` intentionally omit `recv()`, `try_recv()`, and `node()` so
+  mailbox demand stays owned by BEAM and unread messages plus the `receive`
+  scan position remain untouched across reentrant calls.
+- **Guard and tracer call sites:** guard expressions (`when m:f(X)`) and
+  `tracer_module` callbacks cannot invoke reentrant BIFs.
+- **Snapshot capture boundary:** VM and isolate boot snapshots
+  (`VmIsolate::capture_boot_image`) reject actors that currently have active
+  cross-language frames on their call stack.
+- **Non-terminating synchronous Rust code:** a stuck synchronous Rust loop or
+  blocked C FFI call (including inside a `schedule = "thread"` BIF) cannot be
+  preempted forcibly in-process, so hostile untrusted workloads require a
+  separate OS process boundary. `Vm::stop` runs supervisor and application
+  shutdown before the core starts its bounded drain deadline, and both
+  `Vm::stop` and `VmIsolate::shutdown` perform scheduler thread joins and
+  resource cleanup outside that drain deadline. Timed-out worker threads are
+  detached cleanly, and each worker releases its pool permit only when the
+  worker body and its Rust guards finish (before OS thread-local destructors
+  run).
 
 ## Rust interoperability
 

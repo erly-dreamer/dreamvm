@@ -11,7 +11,7 @@ and the [Rust BIFs and Rustler NIFs example](../../../examples/07-rust-bifs-and-
 
 | Approach | Choose it when | Rust dependency |
 | --- | --- | --- |
-| Option 1: DREAM-native (`#[bif(typed)]`, `#[bif]`) | You own the Rust source and want DREAM's typed codec, scoped `BifEnv`, and dirty pool schedules | `dreamvm` |
+| Option 1: DREAM-native (`#[bif(typed)]`, `#[bif]`) | You own the Rust source and want DREAM's typed codec, scoped `BifEnv`, dirty pool schedules, or same-pid BEAM-reentrant callbacks | `dreamvm` |
 | Option 2: Rustler compatibility (`#[rustler::nif]`) | An existing Rustler 0.37.4 crate must keep one shared source across standard Erlang/OTP and DREAM | `rustler`, wired to DREAM's shim during `dreamvm build` |
 
 Assembled production executables produced by `dreamvm build` link native crates
@@ -67,6 +67,184 @@ For CPU-intensive or blocking I/O helpers that must leave the scheduler thread,
 worker pool and park only the calling BEAM process until completion. Borrowed
 `&[u8]` and `&str` parameters are rejected at compile time on dirty schedules;
 take `Bytes`, `String`, or `Vec<u8>` instead.
+
+### Same-pid reentrant typed BIFs
+
+When a native function needs to call back into BEAM, perform `$gen_call`,
+sleep, access the caller's process dictionary, or allocate `Pid`-owned
+resources while staying on the calling BEAM process's own `Pid`, declare a
+same-pid reentrant `#[bif(typed)]` function.
+
+```rust
+use dreamvm::bif::{BeamRaised, BifAsyncCtx, BifCallError, bif};
+use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
+
+#[beam_module("order_rules_beam")]
+mod rules {
+    #[import(process)]
+    pub fn normalize(cents: u64) -> u64;
+}
+
+#[bif(module = "order_rules", typed, error_info = "order_rules_err")]
+pub async fn apply_and_check(
+    cx: &mut BifAsyncCtx<'_>,
+    cents: u64,
+    callback: OwnedTerm,
+) -> Result<u64, BifCallError> {
+    let base = rules::normalize(cx, cents).await?;
+    let adjusted: u64 = match cx
+        .apply_typed_caught(&mfa!("order_rules_beam", "cap", 1), (base,))
+        .await?
+    {
+        Ok(capped) => capped,
+        Err(BeamRaised { .. }) => base,
+    };
+    let final_cents: u64 = cx.call_fun(&callback, (adjusted,)).await?;
+    Ok(final_cents)
+}
+# fn main() {}
+```
+
+#### Attribute grammar and compile-time checks
+
+A reentrant BIF selects one of three execution schedules, each paired with its
+exact leading `&mut` context parameter:
+
+| Declaration | Leading parameter (excluded from arity) | Execution model |
+| --- | --- | --- |
+| `#[bif(typed)] async fn ...` (or `schedule = "async"`) | `cx: &mut BifAsyncCtx<'_>` | Future polled on the caller's scheduler shard (no Tokio required for BEAM calls or `sleep`) |
+| `#[bif(typed, schedule = "fiber")] fn ...` | `cx: &mut BifFiberCtx<'_>` | Scheduler-pinned stackful coroutine (`fiber` Cargo feature) |
+| `#[bif(typed, schedule = "thread")] fn ...` | `cx: &mut BifThreadCtx<'_>` | Dedicated OS worker thread from the VM's bounded thread pool |
+
+Supported optional attribute keys on reentrant `#[bif(typed)]` functions:
+
+- `module = "..."` (string literal or const path; defaults to crate-root
+  `bif_module!("...")`).
+- `name = "..."` (defaults to the Rust function identifier).
+- `arity = N` (optional; inferred from value parameters excluding `cx`, up to
+  `255`; if supplied, must match the inferred value parameter count).
+- `visibility = "public" | "private_nif"` (defaults to `"public"`).
+- `error_info = "<module>"` (attaches a companion error-info module name to
+  native `BifErr` raises on public exported BIFs (`visibility = "public"`);
+  does not apply to `visibility = "private_nif"` stubs, and is rejected on
+  non-reentrant BIFs).
+
+Compile-time rejections enforced by `#[bif]`:
+
+- Omitting `typed` on an `async fn` or with `schedule = "async" | "fiber" | "thread"`.
+- Pairing `async fn` with any schedule other than omitted or `"async"`, or
+  pairing a non-`async fn` with `schedule = "async"`.
+- `unsafe fn`, variadic functions, or any non-Rust ABI (only default /
+  `extern "Rust"` is accepted so panics can be caught instead of aborting).
+- `self` receivers, generic type/lifetime/const parameters, `where` clauses, or
+  `impl Trait` parameters.
+- `capability = "..."` (use `SandboxPolicy::{allow_reentrant_bifs, allow_reentrant_thread_bifs}`
+  for runtime admission) or `wants_process = false`.
+- Missing, shared (`&Bif*Ctx<'_>`), or mismatched context parameter types (type
+  aliases for the matching `&mut Bif*Ctx<'_>` are accepted).
+- Borrowed or non-`Send` value arguments: every value parameter must implement
+  `for<'de> Decode<'de> + Send + 'static` (borrowed `&str` and `&[u8]` fail at
+  compile time; use `String`, `Bytes`, or `Vec<u8>`).
+
+#### Branded contexts and method surface
+
+All three context types live in `dreamvm::bif` (`BifFiberCtx` is gated on the
+`fiber` feature). Each carries an invariant lifetime `'inv` so it cannot escape
+its invocation scope or unify with `'static`:
+
+- `BifAsyncCtx<'_>`: `Send + !Sync + !Clone + !Copy`
+- `BifFiberCtx<'_>`: `!Send + !Sync + !Clone + !Copy`
+- `BifThreadCtx<'_>`: `!Send + !Sync + !Clone + !Copy`
+
+All three intentionally omit `recv()`, `try_recv()`, and `node()`: mailbox
+demand remains owned by BEAM, and unread messages plus the caller's active
+`receive` scan position stay untouched across reentrant calls.
+
+Methods below return a `Future + Send + '_` (requiring `.await`) on
+`BifAsyncCtx` and execute synchronously on `BifFiberCtx` and `BifThreadCtx`,
+except `pid`, `is_cancelled`, `resource_owner`, and `send`, which are
+synchronous on all three contexts. Codec bounds follow standard SDK traits:
+encoded inputs (`A`, `F`, `M`, `K`, `V`) implement `Encode`, decoded outputs
+(`Resp`, `V`, `Prev`) implement `for<'de> Decode<'de>`, `$gen_call` requests
+implement `Req: Request`, and heterogeneous argument tuples (`Args` on
+`apply_typed_caught`, `call_fun`, and `call_fun_caught`) accept tuple cohorts
+from `()` through 16 elements (`BeamCohortEncode`):
+
+| Method | Signature / behavior |
+| --- | --- |
+| `pid(&self) -> Pid` | Returns the calling BEAM process's canonical `Pid` (`self()` stays identical across nested calls) |
+| `is_cancelled(&self) -> bool` | `true` once the calling process exited, discarded its call stack via `erlang:hibernate/3`, or the VM began stopping |
+| `apply(&mut self, module: &str, function: &str, args: &[A]) -> Result<Resp, BifCallError>` | Calls `module:function(args)` on the caller's `Pid` (`A: Encode`, `Resp: for<'de> Decode<'de>`); uncaught BEAM exceptions return `Err(BifCallError::Raised(Box<BeamRaised>))` |
+| `apply_caught(&mut self, module: &str, function: &str, args: &[A]) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Same-pid MFA call (`A: Encode`, `Resp: for<'de> Decode<'de>`) returning caught BEAM exceptions as `Ok(Err(BeamRaised))` |
+| `apply_typed_caught(&mut self, target: impl Borrow<Mfa>, args: Args) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Checks `Args::ARITY == target.arity` before encoding a heterogeneous tuple of up to 16 arguments (`Args: BeamCohortEncode`, `Resp: for<'de> Decode<'de>`); reply decode mismatches return `BifCallError::ResultDecode(Box<DecodeFailure>)` retaining the raw term and path |
+| `#[import(process)]` wrappers | `BifAsyncCtx` works with `func(cx, ...).await`, `BifFiberCtx` with `func_fiber(cx, ...)`, and `BifThreadCtx` with `func_blocking(cx, ...)`. `?` converts default `ImportError` (`ImportError<Infallible>`) into `BifCallError`; wrappers declaring a custom domain error return `ImportError<E>` and must map `E` explicitly |
+| `call_fun(&mut self, fun: &F, args: Args) -> Result<Resp, BifCallError>` | Invokes a BEAM `fun` (`F: Encode`, such as `OwnedTerm` or captured `Fun`) on the caller's `Pid` via same-pid `erlang:apply/2` with a tuple cohort of up to 16 arguments |
+| `call_fun_caught(&mut self, fun: &F, args: Args) -> Result<Result<Resp, BeamRaised>, BifCallError>` | Same-pid `erlang:apply/2` (`F: Encode`, tuple cohort up to 16 arguments) returning caught BEAM exceptions as `Ok(Err(BeamRaised))` |
+| `call(&mut self, dest: impl Into<ProcessDest>, req: Req, timeout: Duration) -> Result<Req::Reply, BifCallError>` | Drop-safe OTP `$gen_call` (`Req: Request`) using a reply alias and post-timeout drain without disturbing unread mailbox messages (requires `SandboxSurface::SupervisedActors`) |
+| `send(&mut self, dest: impl Into<ProcessDest>, msg: M) -> Result<(), BifCallError>` | Synchronous on all three contexts (no `.await`, `M: Encode`); delivers in FIFO order with the process's other sends; sends to a dead `Pid` succeed silently (requires `SandboxSurface::SupervisedActors`) |
+| `sleep(&mut self, duration: Duration) -> Result<(), BifCallError>` | Suspends on the scheduler shard's timer wheel (`BifAsyncCtx` / `BifFiberCtx`, virtual-clock deterministic under `ScriptSandbox`) or on a cancellable worker condvar (`BifThreadCtx`, returning `Err(BifCallError::Cancelled)` promptly on exit or stop) |
+| `pdict_get<K, V>(&mut self, key: K) -> Result<Option<V>, BifCallError>` | Reads the caller's process dictionary (`K: Encode`, `V: for<'de> Decode<'de>`) with BEAM exact equality (`=:=`), distinguishing an absent key (`Ok(None)`) from an explicitly stored `undefined` atom (`Ok(Some(...))`); requires `SandboxSurface::SupervisedActors` (otherwise `Eval(EvalError::Undef)` for `erlang:get/1`) |
+| `pdict_put<K, V, Prev>(&mut self, key: K, val: V) -> Result<Option<Prev>, BifCallError>` | Writes `key => val` (`K: Encode`, `V: Encode`, `Prev: for<'de> Decode<'de>`) into the caller's process dictionary with exact equality (`=:=`), returning `Ok(None)` if absent; requires `SandboxSurface::SupervisedActors` (otherwise `Eval(EvalError::Undef)` for `erlang:put/2`) |
+| `resource_owner(&self) -> &ResourceOwner` | Borrows the calling `Pid`'s `ResourceOwner` for `Resource::new_owned`; `on_owner_down` hooks fire when the calling `Pid` terminates (or on forced VM teardown), never when the reentrant BIF returns |
+
+#### Error types, 3-tier return lowering, and OTP exception mapping
+
+- **`BeamRaised`** (`dreamvm::bif::BeamRaised`): `{ pub class: ExceptionClass, pub reason: OwnedTerm, pub stacktrace: OwnedTerm }`. Implements `Display`, `std::error::Error`, and bidirectional `From<BeamException>`. Preserves the symbolic BEAM stacktrace verbatim for lossless rethrow.
+- **`BifCallError`** (`dreamvm::bif::BifCallError`): compact (`<= 64 B`) error enum boxing large variants (`Raised(Box<BeamRaised>)`, `Eval(Box<EvalError>)`, `Call(Box<CallError>)`, `Send(Box<SendError>)`, `ResultDecode(Box<DecodeFailure>)`) alongside `Bif(BifErr)`, `Decode(DecodeError)`, `InvalidReply`, `Dispatch(String)`, and `Cancelled`. `std::error::Error::source()` unwraps the boxed inner errors directly (`&BeamRaised`, `&EvalError`, `&CallError`, `&SendError`, `&DecodeFailure`, `&DecodeError`). Implements `From` for `BeamRaised`, `BifErr`, `EncodeError`, `DecodeError`, `DecodeFailure`, `EvalError`, `CallError`, `SendError`, and `ImportError`.
+
+Reentrant `#[bif(typed)]` return values use 3-tier autoref lowering:
+
+1. **Tier 0 (`Result<T, BifCallError>`):** `Ok(val)` encodes `val` directly; `Err(err)` lowers to the OTP exception below.
+2. **Tier 1 (`Result<T, E>` where `E: TypedBifRaiseError`, such as `BifErr` or `EncodeError`):** `Ok(val)` encodes `val` directly; `Err(err)` raises `error:<bif_err>` (attaching `error_info` when declared). Tier 1 takes precedence over Tier 2 even when `E` also implements `Encode`.
+3. **Tier 2 (any `R: Encode`, including plain `T` or `Result<T, DomainErr>`):** encodes `R` as a normal BEAM term (`Result<T, DomainErr>` encodes as `{ok, T}` or `{error, DomainErr}` without raising).
+
+| Rust outcome | BEAM exception raised in caller |
+| --- | --- |
+| `Err(BifCallError::Raised(r))` (or `Eval(EvalError::Raised { .. })`) | `r.class : r.reason` with `r.stacktrace` preserved verbatim (`error_info` omitted); if re-encoding or restoring the reason/stacktrace onto the caller's heap fails (for example under isolate quota exhaustion), a replacement error such as `error:system_limit` is raised instead |
+| `Err(BifCallError::Bif(e))` or Tier-1 `TypedBifRaiseError` | `error:<e>` (`badarg`, `badarity`, `{badmap, []}`, `{badkey, []}`, `system_limit`, `badarith`); attaches `error_info` if set |
+| `Err(BifCallError::Call(CallError::Timeout))` or `Eval(EvalError::Timeout)` | `exit:timeout` |
+| `Err(BifCallError::Call(CallError::CallingSelf))` | `exit:calling_self` |
+| `Err(BifCallError::Call(CallError::ServerDown(reason)))` | `exit:<reason>` |
+| `Err(BifCallError::Eval(EvalError::Undef { .. }))` | `error:undef` (attaches `error_info` if set) |
+| `Err(BifCallError::Call/Send/Eval(Encode(e)))` | `error:<e.into_bif_err()>` (attaches `error_info` if set) |
+| `Err(BifCallError::Cancelled)` or `Call/Send/Eval(VmStopped)` | `exit:cancelled` |
+| `Err(BifCallError::Decode(_))`, `ResultDecode(_)`, `InvalidReply`, `Dispatch(_)`, `Send(NotRegistered)`, or other `Call`/`Send`/`Eval` errors | `error:badarg` (attaches `error_info` if set) |
+| Caught Rust panic (decode, poll, coroutine step, or worker body) | `error:{rust_panic, MsgBin}` (`MsgBin` truncated on a UTF-8 boundary to at most `4,096` bytes); VM stays alive |
+
+#### Feature flags, admission limits, sandboxing, and shutdown
+
+- **Cargo features:**
+  - `beam-core` (included in `full`): enables `dreamvm::bif`, `BifAsyncCtx`, `BifThreadCtx`, `BeamRaised`, `BifCallError`, and reentrant `#[bif(typed)]` code generation without requiring Tokio.
+  - `fiber` (included in `full`): enables `BifFiberCtx` and `schedule = "fiber"` at compile time; disabling `fiber` causes a compile-time error for `schedule = "fiber"` and `BifFiberCtx`.
+  - `tokio` (included in `actors` and `full`, off in bare `beam-core`): optional. When active on the VM, `BifAsyncCtx` polls and `BifThreadCtx` workers automatically enter the VM's Tokio runtime handle so user code may also call Tokio I/O, while pure BEAM callbacks and `cx.sleep` work without Tokio.
+- **Admission order and limits:**
+  1. `SandboxPolicy` schedule gate (denied schedules raise `error:undef`).
+  2. Scheduler availability gate (bare interpreter without a scheduler shard raises `error:notsup`; synchronous `ScriptSandbox` also rejects `schedule = "thread"` with `error:notsup` because OS threads wait outside the virtual clock).
+  3. Cross-language nesting limit: `MAX_ACTIVATION_DEPTH = 64` active cross-language frames per process. Attempting a 65th nested activation raises `error:system_limit` before argument decoding runs.
+  4. Non-blocking resource reservation before decoding:
+     - `Thread`: attempts a non-blocking acquire on the bounded thread pool; a saturated pool raises `error:system_limit` immediately without blocking the scheduler.
+     - `Fiber`: charges a persistent `1 MiB` (`DEFAULT_STACK_BYTES`) stack reservation against the active `IsolateMemoryQuota` in isolates (raising `error:system_limit` if over quota) and refunds it only after the coroutine stack unwinds.
+  5. One-shot argument decode executes only after admission succeeds (inside `catch_unwind`), raising `error:badarg` on mismatch.
+  6. Guard expressions (`when m:f(X)`) and `tracer_module` callbacks cannot invoke reentrant BIFs, and `VmIsolate::capture_boot_image` rejects actors with active cross-language stack frames.
+- **`SandboxPolicy` opt-in:** below `SandboxSurface::TrustedNode`, both
+  `SandboxPolicy::allow_reentrant_bifs` and
+  `SandboxPolicy::allow_reentrant_thread_bifs` default to `false`. Enable
+  `Async` and `Fiber` reentrant BIFs with
+  `SandboxPolicy::with_allow_reentrant_bifs(true)` (or
+  `ScriptSandboxBuilder::with_allow_reentrant_bifs(true)`). Enabling `Thread`
+  reentrant BIFs requires both `allow_reentrant_bifs` and
+  `allow_reentrant_thread_bifs` (`with_allow_reentrant_thread_bifs(true)`),
+  making `allow_reentrant_bifs` the master switch.
+- **Bounded drain shutdown:** `Vm::stop` runs supervisor and application
+  shutdown before the core starts its single monotonic drain deadline, and both
+  `Vm::stop` / `Vm::stop_blocking` and `VmIsolate::shutdown(timeout)` perform
+  scheduler thread joins and resource cleanup outside that drain deadline. If
+  the drain or worker-thread waits exceed the deadline, shutdown returns
+  `ShutdownOutcome::TimedOut` or `VmIsolateShutdownOutcome::TimedOut` and
+  detaches still-running worker threads cleanly; each detached worker releases
+  its thread-pool permit only when the worker body and its Rust guards finish
+  (before OS thread-local destructors run).
 
 ### Low-level term BIFs (`#[bif]`)
 
@@ -131,13 +309,16 @@ set before the wrapper loads. See
 
 ### Keep normal scheduler calls bounded
 
-Untyped `#[bif]` callbacks (taking `&mut BifCtx` or `&mut BifEnv`) run on the
-calling process's normal scheduler thread and must not block, sleep, or wait
-for another process. Use `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
-with owned parameter types for bounded off-scheduler function calls, an async or
-thread process when work needs its own mailbox or lifecycle, and a fiber for
-cooperative scheduler operations. See [Process homes](process-homes.md) for the
-waiting and suspension rules.
+Untyped `#[bif]` callbacks (taking `&mut BifCtx` or `&mut BifEnv`) and lexical
+`#[bif(typed)]` callbacks run on the calling process's normal scheduler thread
+and must not block, sleep, or wait for another process. Use
+`#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
+types for bounded off-scheduler function calls, a same-pid reentrant
+`#[bif(typed)]` (`async fn`, `schedule = "fiber"`, or `schedule = "thread"`)
+when Rust must call back into BEAM or wait on the caller's own `Pid`, and a
+native process home when Rust should own its own mailbox or supervision
+lifecycle. See [Process homes](process-homes.md) for the waiting and suspension
+rules.
 
 ## Captured Rust closures (`Fun<Args, Out>`)
 
@@ -214,6 +395,7 @@ charges.
 | --- | --- |
 | `#[bif(typed)]` / `#[bif]` | Short, bounded, non-blocking work finishing on the calling scheduler |
 | `#[bif(typed, schedule = "dirty_cpu" \| "dirty_io")]` | Bounded CPU-heavy or blocking I/O work with owned arguments offloaded to the blocking pool |
+| Reentrant `#[bif(typed)]` (`async fn`, `schedule = "fiber" \| "thread"`) | Same-pid BEAM callbacks, `$gen_call`, sleeps, process dictionary access, and `Pid`-owned resources without taking over the caller's mailbox |
 | Rustler dirty NIF | Existing Rustler source whose bounded call must leave the scheduler thread |
 | Native process or typed service | Waiting, long-lived state, mailboxes, backpressure, independent failure, or supervision |
 

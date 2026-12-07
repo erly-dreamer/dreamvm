@@ -59,8 +59,8 @@ a message that decodes as neither is dropped.
 ## BEAM exceptions in Rust
 
 `Node::eval` runs an exported function in a fresh BEAM process. If that code
-raises, the result is `EvalError::Raised` carrying the exception class and
-exact reason term:
+raises, the result is `EvalError::Raised` carrying the exception class, exact
+reason term, and symbolic stacktrace:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -73,17 +73,26 @@ let result: Result<i64, EvalError> = node
 
 match result {
     Ok(total) => println!("total {total}"),
-    Err(EvalError::Raised { class, reason }) => {
-        eprintln!("billing:total raised {}: {reason:?}", class.as_str());
+    Err(EvalError::Raised {
+        class,
+        reason,
+        stacktrace,
+    }) => {
+        eprintln!(
+            "billing:total raised {}: {reason:?} ({stacktrace:?})",
+            class.as_str()
+        );
     }
     Err(other) => eprintln!("eval failed: {other}"),
 }
 # }
 ```
 
-`ExceptionClass` is `Error`, `Exit`, or `Throw`, and `reason` remains an
-`OwnedTerm`. Missing exports return `EvalError::Undef`, and a VM without BEAM
-execution returns `EvalError::Unavailable`.
+`ExceptionClass` is `Error`, `Exit`, or `Throw`, and both `reason` and
+`stacktrace` remain `OwnedTerm` values. `stacktrace` carries the symbolic
+stacktrace when available; `Node::eval`'s isolated evaluation path currently
+returns an empty list `[]`. Missing exports return `EvalError::Undef`, and a VM
+without BEAM execution returns `EvalError::Unavailable`.
 
 Typed imports report raised exceptions as `ImportError::Raised(BeamException)`
 alongside `Undef`, `Timeout`, `Unavailable`, `Domain`, and `ResultDecode`; see

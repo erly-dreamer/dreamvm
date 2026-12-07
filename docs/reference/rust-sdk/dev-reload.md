@@ -24,7 +24,10 @@ dynamic `dlopen` reload out:
   `2`.
 - `VmConfig::enable_dev_reload()` sets per-VM generational reload state on
   `CodeServer`. Outside `dreamvm dev`, `VmConfig::new()` leaves dev reload off
-  so `@on_load` NIF upgrade behavior matches standard Erlang/OTP.
+  so `@on_load` NIF upgrade behavior matches standard Erlang/OTP. Dynamic
+  `dlopen` loading is strictly development-only on Unix with the `dev-reload`
+  feature enabled, and is compiled in only on `debug_assertions` builds (unless
+  `force-dev-reload` is explicitly enabled).
 
 ## Public Rust SDK surface
 
@@ -127,12 +130,35 @@ Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name
 layout_hash, dylib_gen }` alongside, and strictly separate from, the table's
 slot-recycling `ColdHandleId.generation`.
 
+### Reentrant `#[bif(typed)]` functions across generations
+
+Same-pid reentrant `#[bif(typed)]` functions (`Async`, `Fiber`, and `Thread`)
+reload across `dylib_gen` generations under the same development-only rules:
+
+- **Latest dispatch with pinned in-flight execution:** New BEAM calls
+  (including cached call sites) dispatch to the latest loaded generation
+  `N + 1`, while already-running `Async`, `Fiber`, and `Thread` invocations
+  from generation `N` stay pinned to generation `N` and finish cleanly on its
+  permanently mapped code.
+- **Retirement back to Erlang fallback:** Removing a reentrant `#[bif(typed)]`
+  function in generation `N + 1` retires its native entry and restores
+  dispatch to the module's Erlang implementation (when the BEAM module was
+  loaded with an Erlang definition rather than replaced at load time).
+- **Quarantined resource handles across generations:** When a `#[resource]` or
+  `#[derive(Resource)]` type's layout changes across generations `N -> N + 1`,
+  in-flight generation `N` invocations retain access to their own generation
+  `N` `Resource<T>` handles, while generation `N + 1` rejects stale generation
+  `N` handles before downcasting: typed BEAM arguments fail decoding with
+  `error:badarg`, and explicit `OwnedTerm::decode::<Resource<T>>()` calls
+  receive `DecodeError::Resource(ResourceError::StaleDevResource { old_gen,
+  new_gen, .. })`.
+
 ### Resource transition matrix
 
 | Condition across `dylib_gen` `N -> N + 1` | `ResourceReloadAction` | Caller observation |
 | --- | --- | --- |
 | `old_hash == new_hash` | `Preserved { label, layout_hash, new_gen }` | Existing `Resource<T>` and Rustler `ResourceArc<T>` handles borrow `&T` directly without copying or restarting. |
-| `old_hash != new_hash` | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }`; BEAM callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
+| `old_hash != new_hash` | `QuarantinedStale { label, old_gen, new_gen, old_hash, new_hash }` | Downcast is refused before `Any::downcast_ref`. Rust callers receive `ResourceError::StaleDevResource { type_name, old_gen, new_gen }` (or `DecodeError::Resource(ResourceError::StaleDevResource { .. })` from `OwnedTerm::decode`); reentrant `#[bif(typed)]` arguments raise `error:badarg`, and BEAM/NIF callers raise `error:{stale_dev_resource, TypeNameAtom, OldGen, NewGen}`. |
 
 ### Service transition matrix
 
@@ -145,11 +171,12 @@ slot-recycling `ColdHandleId.generation`.
 ## Pinned shared-library safety invariants
 
 1. **64-byte `.dreamvm_abi_stamp` check before execution:** Every leaf dev
-   `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`, format and
-   vtable versions, `rustc -vV` BLAKE3 digest, a build digest covering the
-   target, profile, `dreamvm` SDK version, and the runtime's layout-relevant
-   Cargo features, and a word/ABI layout BLAKE3 digest). Any single-byte
-   mismatch is rejected before `__dreamvm_dev_register` executes.
+   `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`,
+   `format_version = 3` and `vtable_version = 4`, `rustc -vV` BLAKE3 digest, a
+   build digest covering the target, profile, `dreamvm` SDK version, and the
+   runtime's layout-relevant Cargo features, and a word/ABI layout BLAKE3
+   digest covering core word types and the reentrant BIF ABI layout). Any
+   single-byte mismatch is rejected before loading or running `__dreamvm_dev_register`.
 2. **Leaves match the host feature set:** `dreamvm dev` builds each leaf
    against exactly the host executable's runtime features. A leaf that enables
    fewer features is built with the host's set; a leaf that needs a feature the
@@ -158,14 +185,16 @@ slot-recycling `ColdHandleId.generation`.
 3. **Permanent mapping (`RTLD_NODELETE`):** Loaded generations are mapped with
    `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and remain mapped for the duration of
    the development session. Active async futures, dirty NIF closures, fiber
-   frames, static string slices, and `Drop` vtables from prior generations stay
-   valid until process exit. Each load maps a fresh copy of the library from
-   a directory of its own process under the dev build's `generations`
-   directory, so a rebuild or a second `dreamvm dev` on the same project never
-   rewrites a file a running VM has mapped. `dreamvm dev` removes the copies
-   of processes that have exited when it starts.
-4. **Unified host allocator:** Leaf dev `cdylib`s route heap allocations and
-   deallocations through the host's `DreamDevHostVtable`, preventing
+   frames, reentrant `Thread` worker state, static string slices, and `Drop`
+   vtables from prior generations stay valid until process exit. Each load maps
+   a fresh copy of the library from a directory of its own process under the
+   dev build's `generations` directory, so a rebuild or a second `dreamvm dev`
+   on the same project never rewrites a file a running VM has mapped.
+   `dreamvm dev` removes the copies of processes that have exited when it starts.
+4. **Unified host allocator and vtable:** Leaf dev `cdylib`s route heap
+   allocations, deallocations, and generation registration through the host's
+   `DreamDevHostVtable` (version `4`), while reentrant BIF invocations receive
+   a separate call-scoped host callback table across the boundary, preventing
    cross-allocator `free` mismatches when values cross threads or generations.
 
 ## `dreamvm:code_info/0,1` (`DreamVM.code_info/0,1`) contract

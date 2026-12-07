@@ -49,6 +49,7 @@ assert_eq!(fact_5, 120);
 | Atom delta limit | `4,096` dynamic atoms (`DEFAULT_SCRIPT_ATOM_DELTA_LIMIT`) |
 | Clock and entropy | `ClockEntropyProvider::CoarsenedClock { resolution_ns: 100_000 }` |
 | Execution engine | Safe interpreter (`with_jit(false)`) |
+| Reentrant BIFs | Denied (`allow_reentrant_bifs = false`, `allow_reentrant_thread_bifs = false` below `TrustedNode`) |
 
 ### `ScriptSandboxBuilder` methods
 
@@ -66,6 +67,17 @@ assert_eq!(fact_5, 120);
   `AllowedModules::allow_only(...)`, or `AllowedModules::deny(...)`.
 - `with_mask_override` / `with_policy`: customize individual BIF slots or replace
   the full `SandboxPolicy`.
+- `with_allow_reentrant_bifs` / `with_allow_reentrant_thread_bifs`: opt into
+  same-pid reentrant `#[bif(typed)]` calls (`Async` and `Fiber`), `fun_async`
+  closures, and `call_fun`. Under `ScriptSandbox`, the `SandboxPolicy` gate
+  runs first so a denied `Thread` BIF raises `error:undef`; once both
+  `allow_reentrant_bifs` and `allow_reentrant_thread_bifs` permit it,
+  `schedule = "thread"` reentrant BIFs are rejected at admission with
+  `error:notsup` because OS worker threads run outside the synchronous virtual
+  clock. Virtual-clock `BifAsyncCtx::sleep` and `BifFiberCtx::sleep` resolve
+  deterministically without wall-clock waiting, while awaiting an external
+  non-VM future completes normally if immediately ready and returns
+  `ScriptEvalError::Blocked` when evaluation stalls without producing a result.
 - `with_memory_quota` / `with_atom_delta_limit` / `with_clock_entropy`: override
   memory bounds, atom delta ceiling, and clock/RNG realm.
 - `with_jit`: request Cranelift JIT execution (returns
@@ -122,6 +134,35 @@ process the script spawned, makes a call that ends in `system_limit` or
 4. `VirtualNode`: adds virtualized filesystem (`VfsProvider`), socket
    (`SocketProvider`), port (`PortCapability`), and logging realms.
 5. `TrustedNode`: unrestricted OTP node surface.
+
+### Reentrant BIF admission (`SandboxPolicy`)
+
+`SandboxPolicy` opt-in flags (`with_allow_reentrant_bifs`,
+`with_allow_reentrant_thread_bifs`, defaulting to `false` below
+`SandboxSurface::TrustedNode`) apply to `ScriptSandbox` and lower-level
+`CodeServer` sandbox policies. When denied, direct reentrant `#[bif(typed)]`
+calls and reentrant `fun_async` closures raise `error:undef`:
+
+- **`allow_reentrant_bifs` (default `false` below `TrustedNode`):** Configured
+  with `SandboxPolicy::with_allow_reentrant_bifs(bool)`. When `true`, enables
+  `Async` and `Fiber` reentrant BIFs plus `fun_async` and `call_fun` /
+  `call_fun_caught`. Setting it to `false` disables all reentrant schedules,
+  including `Thread`.
+- **`allow_reentrant_thread_bifs` (default `false` below `TrustedNode`):**
+  Configured with `SandboxPolicy::with_allow_reentrant_thread_bifs(bool)`. When
+  both `allow_reentrant_bifs` and `allow_reentrant_thread_bifs` are `true`,
+  additionally enables `schedule = "thread"` reentrant BIFs under a `CodeServer`
+  sandbox policy (still rejected with `error:notsup` on synchronous
+  `ScriptSandbox`).
+- **Process operations remain ring-gated:** Enabling `allow_reentrant_bifs =
+  true` on `SandboxSurface::PureScript` still denies `send`, `call`, and
+  process dictionary (`pdict_get` / `pdict_put`) operations with `error:undef`
+  unless `SandboxSurface::SupervisedActors` (or higher) is active.
+- **`VmIsolate` facade defaults:** The `dreamvm::sandbox::VmIsolate` facade
+  configures isolation through `IsolateConfig` (`VirtualIoRealm`,
+  `IsolateMemoryQuota`, `SlicePolicy`, `CodeLoadPolicy`), exposes no
+  `SandboxPolicy` setter, and starts with reentrant BIFs enabled under its
+  default code-server policy.
 
 ## `VmIsolate` isolates
 
@@ -182,6 +223,22 @@ let _ = isolate.shutdown(Duration::from_secs(1));
   at reduction boundaries and report `IsolateOutcome::Completed`,
   `IsolateOutcome::Idle`, `IsolateOutcome::FuelExhausted`, or
   `IsolateOutcome::Terminated`.
+- **Reentrant BIF quotas and bounded shutdown:**
+  - Entering a `schedule = "fiber"` reentrant BIF charges a persistent `1 MiB`
+    stack reservation against the isolate's process memory quota on entry
+    (`error:system_limit` if exceeded) and refunds it on return, unwind, or
+    `erlang:hibernate/3`.
+  - `schedule = "thread"` workers install the isolate quota account for
+    quota-aware VM operations (such as term encoding and off-heap BEAM binary
+    allocations), enforcing `max_total_bytes` and `max_binary_bytes` ceilings
+    (`error:system_limit` on refusal), while ordinary direct Rust allocations
+    (such as a local `Vec`) are not capped by the isolate quota ceiling.
+  - `VmIsolate::shutdown(timeout)` enforces one monotonic `timeout` across core
+    drain and worker joins (with scheduler joins and resource cleanup occurring
+    outside that deadline), returning `VmIsolateShutdownOutcome::TimedOut` if a
+    blocked `Thread` worker exceeds the deadline and detaching that worker
+    cleanly; its thread-pool permit is released once the worker body and its
+    Rust guards finish (before OS thread-local destructors run).
 - **Default-deny I/O realm (`VirtualIoRealm`):** Host filesystem, network, OS
   subprocess ports, clocks, and dynamic code loading remain blocked unless
   explicitly granted through `VfsProvider` (`BoundedMemFs`), `SocketProvider`

@@ -4,6 +4,21 @@ Link a Rust crate into your application and declare `#[bif(typed)]` or `#[bif]`
 functions to call Rust directly from Erlang, Elixir, or Gleam using an ordinary
 module, function, and arity.
 
+## Choose the right native function shape
+
+Pick the execution shape that matches how your Rust code interacts with the
+calling BEAM process and the VM scheduler:
+
+| Shape | Declaration | Runs on | Choose it when |
+| --- | --- | --- | --- |
+| **Lexical `#[bif(typed)]`** | `#[bif(module = "...", typed)] fn ...` | Calling scheduler thread | Fast, sub-millisecond synchronous Rust with zero suspension, borrowed `&str` / `&[u8]` inputs, and no BEAM callbacks |
+| **Dirty `#[bif(typed)]`** | `#[bif(module = "...", typed, schedule = "dirty_cpu" \| "dirty_io")] fn ...` | Off-scheduler dirty worker pool | Bounded CPU-heavy or blocking I/O work with owned arguments that does not need to call back into BEAM |
+| **Same-pid reentrant `#[bif(typed)]`** | `async fn` (`schedule = "async"`), `schedule = "fiber"`, or `schedule = "thread"` | Calling process's own `Pid` (scheduler shard, coroutine stack, or bounded OS thread) | Rust needs to call back into BEAM (`apply`, `call_fun`, `#[import(process)]`), run `$gen_call`, sleep, read or write the process dictionary, or allocate `Pid`-owned resources |
+
+When Rust should own a long-lived mailbox receive loop, persistent service
+state, or supervision lifecycle, use a native Rust process (`TypedGenServer` or
+`ProcessSpec`) instead; see [Choose a function or a Rust process](#choose-a-function-or-a-rust-process).
+
 ## Write a typed native function (`#[bif(typed)]`)
 
 Start with `#[bif(typed)]` whenever your function has fixed Rust parameter and
@@ -83,6 +98,228 @@ Dirty typed BIFs stage owned inputs off the scheduler thread and park only the
 calling BEAM process until completion. Borrowed `&str`, `&[u8]`, `&mut BifCtx`,
 and `&mut BifEnv` parameters are rejected at compile time on dirty schedules;
 use owned types such as `String`, `Bytes`, or `Vec<u8>` instead.
+
+## Call back into BEAM on the caller's `Pid` (reentrant `#[bif(typed)]`)
+
+Sometimes a BEAM process calls a Rust function that needs to call back into
+Erlang or Elixir, make a `$gen_call` to a `gen_server`, sleep without stalling
+the scheduler, read or write the process dictionary, or allocate a resource
+tied to the calling process's lifetime. Same-pid reentrant `#[bif(typed)]`
+functions let Rust suspend and re-enter BEAM while keeping the calling process's
+exact identity.
+
+### How Rust and BEAM semantics fit together
+
+- **Same `Pid`, untouched mailbox:** for BEAM developers, calling a reentrant
+  BIF behaves like calling another module function on the same process. `self()`
+  stays identical across every `BEAM -> Rust -> BEAM` hop, process dictionary
+  keys are shared with the caller, and unread messages plus the active
+  `receive` scan position stay untouched. Reentrant contexts intentionally omit
+  `recv()`, `try_recv()`, and `node()` so mailbox demand stays owned by BEAM.
+- **Exceptions unwind Rust `Drop` guards cleanly:** for Rust developers, when a
+  nested BEAM call raises an `error`, `exit`, or `throw`, `cx.apply(...)`
+  returns `Err(BifCallError::Raised(Box<BeamRaised>))`. Propagating it with `?`
+  runs every local Rust `Drop` guard as the Rust frame unwinds, and DREAM then
+  re-raises the original `(class, reason, stacktrace)` verbatim into the outer
+  BEAM caller.
+- **Owned arguments:** every value parameter after the leading context must be
+  an owned `Send + 'static` `Decode` type (such as `String`, `Bytes`, `Pid`, or
+  primitive integers). The BEAM arity is inferred from those value parameters,
+  excluding `cx`.
+
+### Async reentrant BIFs (`async fn` / `BifAsyncCtx`)
+
+Start with `async fn` and `cx: &mut BifAsyncCtx<'_>` (omitting `schedule` or
+setting `schedule = "async"`). The future polls on the calling process's
+scheduler shard and uses the shard's timer wheel for `cx.sleep`, so pure BEAM
+callbacks and sleeps require no Tokio runtime.
+
+Here is the smallest complete `BEAM -> Rust -> BEAM` round-trip. An Erlang
+module exports `pricing_rules:normalize/1` and calls a Rust BIF that invokes
+it back on the same `Pid`:
+
+```erlang
+-module(pricing_rules).
+-export([normalize/1, demo/0]).
+
+normalize(Cents) when is_integer(Cents), Cents >= 0 ->
+    (Cents div 100) * 100.
+
+demo() ->
+    %% Calls into Rust, which calls pricing_rules:normalize/1 on self().
+    pricing_native:normalized_quote(1050).
+```
+
+```rust
+use dreamvm::bif::{BifAsyncCtx, BifCallError, bif};
+
+#[bif(module = "pricing_native", typed)]
+pub async fn normalized_quote(
+    cx: &mut BifAsyncCtx<'_>,
+    cents: u64,
+) -> Result<u64, BifCallError> {
+    let base: u64 = cx.apply("pricing_rules", "normalize", &[cents]).await?;
+    Ok(base.saturating_add(50))
+}
+# fn main() {}
+```
+
+When a reentrant BIF also needs to query an OTP `gen_server` via `$gen_call`,
+update the caller's process dictionary, sleep, send an audit message, or
+allocate a `Pid`-owned resource, the same `BifAsyncCtx<'_>` handles all of
+them. On the Erlang side, a `gen_server` matches the `#[term(tuple)]` request
+shape `{tax_lookup, RegionBin, Cents}`:
+
+```erlang
+handle_call({tax_lookup, <<"US">>, Cents}, _From, State) ->
+    {reply, Cents div 10, State};
+handle_call({tax_lookup, _Region, Cents}, _From, State) ->
+    {reply, Cents div 5, State}.
+```
+
+And the Rust BIF coordinates the BEAM callback, `$gen_call`, process
+dictionary, sleep, send, and resource allocation on the caller's `Pid`:
+
+```rust
+use std::time::Duration;
+use dreamvm::bif::{BifAsyncCtx, BifCallError, BifErr, bif};
+use dreamvm::prelude::*;
+use dreamvm::resources::{OnOwnerDown, Resource, resource};
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+pub struct TaxLookup {
+    pub region: String,
+    pub cents: u64,
+}
+
+#[resource(name = "quote_receipt")]
+pub struct QuoteReceipt {
+    pub total_cents: u64,
+}
+
+impl OnOwnerDown for QuoteReceipt {
+    fn on_owner_down(&self, _owner: Pid) {}
+}
+
+#[bif(module = "pricing_native", typed)]
+pub async fn quote_async(
+    cx: &mut BifAsyncCtx<'_>,
+    tax_server: Pid,
+    audit_pid: Pid,
+    region: String,
+    cents: u64,
+) -> Result<(u64, Resource<QuoteReceipt>), BifCallError> {
+    let base: u64 = cx.apply("pricing_rules", "normalize", &[cents]).await?;
+    let tax = cx
+        .call(
+            tax_server,
+            TaxLookup { region, cents: base },
+            Duration::from_secs(2),
+        )
+        .await?;
+    let total = base.saturating_add(tax);
+
+    let _prev: Option<u64> = cx.pdict_put(atom("last_quote"), total).await?;
+    let cached: Option<u64> = cx.pdict_get(atom("last_quote")).await?;
+    cx.sleep(Duration::from_millis(5)).await?;
+    cx.send(audit_pid, (atom("quoted"), cx.pid(), cached.unwrap_or(total)))?;
+
+    let receipt = Resource::new_owned(
+        QuoteReceipt { total_cents: total },
+        cx.resource_owner(),
+    )
+    .map_err(|_| BifErr::SystemLimit)?;
+    Ok((total, receipt))
+}
+# fn main() {}
+```
+
+Notice two details in `quote_async`:
+
+- `cx.send(...)` is synchronous (no `.await`), preserving FIFO message order
+  with the process's other sends.
+- `Resource::new_owned(..., cx.resource_owner())` binds `QuoteReceipt` to the
+  calling BEAM `Pid`, so `on_owner_down` runs when that process exits rather
+  than when `quote_async` returns.
+
+### Fiber and thread reentrant BIFs (`BifFiberCtx` and `BifThreadCtx`)
+
+When sequential code reads more clearly without `async` / `.await`, use
+`schedule = "fiber"` with `cx: &mut BifFiberCtx<'_>` (requires the `fiber`
+Cargo feature, included in `full`). When blocking synchronous Rust or C FFI
+libraries also need to call back into BEAM on the caller's `Pid`, use
+`schedule = "thread"` with `cx: &mut BifThreadCtx<'_>`:
+
+```rust
+use std::time::Duration;
+use dreamvm::bif::{BifCallError, BifFiberCtx, BifThreadCtx, bif};
+use dreamvm::prelude::*;
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+pub struct TaxLookup {
+    pub region: String,
+    pub cents: u64,
+}
+
+#[bif(module = "pricing_native", typed, schedule = "fiber")]
+pub fn quote_fiber(
+    cx: &mut BifFiberCtx<'_>,
+    tax_server: Pid,
+    region: String,
+    cents: u64,
+) -> Result<u64, BifCallError> {
+    let base: u64 = cx.apply("pricing_rules", "normalize", &[cents])?;
+    let tax = cx.call(
+        tax_server,
+        TaxLookup { region, cents: base },
+        Duration::from_secs(2),
+    )?;
+    let _prev: Option<u64> = cx.pdict_put(atom("last_quote"), base.saturating_add(tax))?;
+    cx.sleep(Duration::from_millis(5))?;
+    Ok(base.saturating_add(tax))
+}
+
+#[bif(module = "pricing_native", typed, schedule = "thread")]
+pub fn quote_thread(
+    cx: &mut BifThreadCtx<'_>,
+    tax_server: Pid,
+    audit_pid: Pid,
+    region: String,
+    cents: u64,
+) -> Result<u64, BifCallError> {
+    if cx.is_cancelled() {
+        return Err(BifCallError::Cancelled);
+    }
+    // Blocking Rust or C FFI work can run on this bounded OS worker thread
+    // before calling back into BEAM on the caller's own Pid.
+    let base: u64 = cx.apply("pricing_rules", "normalize", &[cents])?;
+    let tax = cx.call(
+        tax_server,
+        TaxLookup { region, cents: base },
+        Duration::from_secs(2),
+    )?;
+    let total = base.saturating_add(tax);
+    cx.send(audit_pid, (atom("quoted"), cx.pid(), total))?;
+    Ok(total)
+}
+# fn main() {}
+```
+
+`quote_fiber` yields cooperatively through `BifFiberCtx` methods on a
+scheduler-pinned coroutine stack (avoid OS-blocking calls inside a fiber).
+`quote_thread` runs on a dedicated OS worker thread from the VM's bounded
+thread pool. Checking `cx.is_cancelled()` once before blocking work only avoids
+starting work after the caller has exited or the VM has begun stopping; it
+cannot interrupt a blocking Rust or C FFI call already underway, so
+long-running loops should poll `cx.is_cancelled()` cooperatively between
+chunks. See
+[Native functions](../reference/rust-sdk/native-functions.md#same-pid-reentrant-typed-bifs)
+for the complete attribute grammar, error lowering table, sandbox opt-in flags,
+and admission limits.
 
 ## Write an untyped `#[bif]` for polymorphic terms
 
@@ -184,8 +421,10 @@ arity, return shapes, and exceptions:
    and output order on the pinned OTP release.
 2. **Choose the right execution shape.** Put short bounded calculations in a
    normal `#[bif(typed)]` or `#[bif]`, bounded CPU or blocking I/O helpers in
-   `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`, and stateful or
-   waiting workers in a native [process home](process-homes.md).
+   `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`, helpers that need
+   same-pid BEAM callbacks or `$gen_call` in a reentrant `#[bif(typed)]`
+   (`async fn`, `schedule = "fiber"`, or `schedule = "thread"`), and stateful
+   mailbox workers in a native [process home](process-homes.md).
 3. **Compare outputs against pinned OTP.** Run both implementations on the same
    inputs and verify identical encoded results and errors; see
    [Test from BEAM](testing-from-beam.md) and
@@ -203,10 +442,13 @@ $ dreamvm check --specs --stamp
 
 ## Choose a function or a Rust process
 
-Use a `#[bif]` function for a short operation with a direct return value. Use a
-Rust process when Rust should own the receive loop and service state, wait for
-another process, or run asynchronous or blocking work. A Rust service
-registered with `dreamvm::register_service!` starts from Erlang with
+Use a lexical or dirty `#[bif]` function for a bounded operation with a direct
+return value, or a reentrant `#[bif(typed)]` when the function needs to call
+back into BEAM, run `$gen_call`, sleep, or update the caller's process
+dictionary on the calling process's own `Pid`. Use a Rust process when Rust
+should own the mailbox receive loop and service state, handle arbitrary
+asynchronous deliveries, or manage an independent supervision lifecycle. A Rust
+service registered with `dreamvm::register_service!` starts from Erlang with
 `dreamvm_native:spawn_link(Type, Args)` or
 `dreamvm_native:spawn_link(Type, Args, RegisteredName)` (and in Elixir with
 `DreamVM.Native.spawn_link/2,3`), returning `{ok, Pid}` or `{error, Reason}`.

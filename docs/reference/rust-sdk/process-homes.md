@@ -16,6 +16,7 @@ For task-oriented walkthroughs, read the
 | Context | Runs on | How it waits | Continues Rust stack/body after wait? | Main constraint |
 | --- | --- | --- | --- | --- |
 | `#[bif(typed)]` / `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
+| Reentrant `#[bif(typed)]` (`BifAsyncCtx`, `BifFiberCtx`, `BifThreadCtx`) | Calling `Pid`'s scheduler shard (`Async` / `Fiber`) or bounded OS thread (`Thread`) | `.await` / `sleep` / `apply` / `call` on `Bif*Ctx` | Yes | Shares caller `Pid`, pdict, and `64`-frame stack; no `recv` or `try_recv` |
 | `TypedGenServer` | Scheduler-owned `RustService` process (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
 | `ProcessSpec::async_task` | Future polled on a DREAM scheduler thread; Tokio supplies only the timer and I/O context | `.await` (`AsyncCtx` and Tokio I/O); an `.await` that waits frees the scheduler thread, while an already-ready one continues without yielding | Yes | Never block inside a poll step (it stalls the DREAM scheduler); do not call `*_blocking` `Node` methods directly |
 | `ProcessSpec::thread` | Dedicated OS thread | Blocking `ThreadCtx`, `Node::*_blocking`, and OS/FFI calls | Yes | Consumes one `VmConfig::thread_ceiling` permit |
@@ -379,10 +380,67 @@ immediate/heap work. Neither is a process handle: BIFs cannot receive mail,
 link, monitor, or arm timers. When bounded CPU or I/O work must leave the
 normal scheduler without owning a mailbox, use
 `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` with owned parameter
-types; see [Write Rust functions that BEAM code can call](native-functions.md).
+types; when BEAM-called Rust code must suspend, call back into BEAM on the
+caller's own `Pid`, or call services via `$gen_call`, use a reentrant
+`#[bif(typed)]` function with `BifAsyncCtx`, `BifFiberCtx`, or `BifThreadCtx`
+below. See [Write Rust functions that BEAM code can call](native-functions.md).
 
 Across any suspension or thread boundary, retain decoded Rust types or
 `OwnedTerm` rather than call-scoped `BifVal<'call>` handles.
+
+## Same-pid reentrant BIF homes (`BifAsyncCtx`, `BifFiberCtx`, `BifThreadCtx`)
+
+A reentrant `#[bif(typed)]` function executes on the calling BEAM process's own
+`Pid` without creating a separate actor or draining the caller's mailbox. Take
+one of three lifetime-branded contexts from `dreamvm::bif` as the first
+parameter:
+
+| Attribute | Context | Auto-traits | Execution home and timer model |
+| --- | --- | --- | --- |
+| `#[bif(typed)] async fn` | `BifAsyncCtx<'inv>` | `Send + !Sync + !Clone + !Copy` | Polled on the caller's scheduler shard using the shard's local timer wheel; enters the VM's Tokio runtime (when configured) so Tokio futures also work |
+| `#[bif(typed, schedule = "fiber")] fn` (`fiber` feature) | `BifFiberCtx<'inv>` | `!Send + !Sync + !Clone + !Copy` | Runs on a scheduler-pinned `1 MiB` (`DEFAULT_STACK_BYTES`) coroutine stack; `sleep` parks on the shard's local timer wheel (real-time wall clock on multi-scheduler `Vm`, deterministic virtual time on single-scheduler `VmIsolate` and `ScriptSandbox`, where the evaluation loop can advance virtual time directly to the next deadline) |
+| `#[bif(typed, schedule = "thread")] fn` | `BifThreadCtx<'inv>` | `!Send + !Sync + !Clone + !Copy` | Runs on a dedicated OS worker thread guarded by `VmConfig::thread_ceiling`; `sleep` waits on a cancellable condvar and returns `Err(BifCallError::Cancelled)` on exit, `erlang:hibernate/3`, or VM stop |
+
+All three contexts are invariant in `'inv` so they cannot be escaped or unified
+with `'static`, and they share the same capability surface (`pid()`,
+`is_cancelled()`, `resource_owner()`, `apply`, `apply_caught`,
+`apply_typed_caught`, `call_fun`, `call_fun_caught`, `call`, `send`, `sleep`,
+`pdict_get`, `pdict_put`, and `#[import(process)]` wrappers):
+
+- **Caller identity and mailbox preservation:** Reentrant BIFs share `self()`
+  and the process dictionary (`pdict_get` / `pdict_put`) with the calling BEAM
+  process. `recv()` and `try_recv()` are intentionally absent so unread mailbox
+  messages and any active BEAM `receive` scan cursor remain untouched across
+  `apply`, `call`, and `sleep`.
+- **`CallWait` (`$gen_call`) deadline and reply behavior:** `cx.call(dest, req,
+  timeout)` uses an alias-tagged `$gen_call` (`[alias | Ref]` and `{Ref,
+  Reply}`) with post-timeout drain, leaving unrelated mailbox messages intact.
+  `Duration::MAX` waits without a timer; finite durations round up to
+  milliseconds. Timeouts surface as `CallError::Timeout` (`exit:timeout`),
+  self-calls as `CallError::CallingSelf` (`exit:calling_self`), and target
+  exits as `CallError::ServerDown(reason)` (`exit:Reason`).
+- **`resource_owner()` `Pid`-exit lifetime:** `cx.resource_owner()` borrows the
+  calling `Pid`'s `ResourceOwner` for `Resource::new_owned`. `OnOwnerDown`
+  hooks fire when that `Pid` exits (or on forced VM teardown), never when the
+  reentrant BIF returns.
+- **Exception propagation (`BifCallError::Raised`):** Returning `Result<T,
+  BifCallError>` preserves caught BEAM exceptions (`BeamRaised`) with their
+  original `(class, reason, stacktrace)` so `?` runs Rust destructors and
+  re-raises verbatim into the outer BEAM caller.
+- **Depth limit (`MAX_ACTIVATION_DEPTH = 64`):** Nested `BEAM -> reentrant BIF
+  -> BEAM` calls on a single `Pid` are bounded at `64` active frames. A 65th
+  nested entry is rejected before argument decoding with `error:system_limit`.
+- **Thread pool saturation:** `schedule = "thread"` reserves a permit from
+  `VmConfig::thread_ceiling` (or the isolate thread pool) non-blockingly at
+  admission; if all permits are held, the call raises `error:system_limit`
+  immediately.
+- **Hibernation:** `erlang:hibernate/0` preserves parked Rust caller frames and
+  resumes up the stack when woken. `erlang:hibernate/3` validates its third
+  argument up to `256` cons cells (`error:badarg` if a non-list tail is reached
+  before `256` cons cells, `error:system_limit` if `256` cons cells are
+  exceeded even when followed by a non-list tail), cancels and drops all parked
+  Rust frames (releasing fiber stack quota and signalling `Thread` workers to
+  exit and release permits), compacts the heap, and wakes into the target MFA.
 
 ## Shared lifecycle, scheduler safety, and supervision
 
@@ -393,6 +451,15 @@ Across async, thread, fiber, and service homes:
 - Dropping `ProcessHandle` never stops the process; `ProcessHandle::wait`
   observes exit without taking ownership, and call timeouts retire only the
   caller's wait.
+- `Vm::stop` / `Vm::stop_blocking` (`ShutdownOutcome`) runs supervisor and
+  application shutdown before the core starts its drain deadline, and both
+  `Vm::stop` and `VmIsolate::shutdown(timeout)` (`VmIsolateShutdownOutcome`)
+  perform scheduler joins and resource cleanup outside that deadline. If a
+  `Thread` actor or `Thread` reentrant BIF worker remains blocked past the
+  drain and worker-join deadline, shutdown returns `ShutdownOutcome::TimedOut`
+  (or `VmIsolateShutdownOutcome::TimedOut`) and detaches the wedged worker
+  thread cleanly; the worker releases its thread-pool permit once the worker
+  body and its Rust guards finish (before OS thread-local destructors run).
 - On a VM with `VmConfig::os_signals(true)`, `trap_signal(signal)` delivers
   `Delivery::Signal` until process exit.
 - Keep normal BIFs and `HandleCall` turns short, never block OS threads inside

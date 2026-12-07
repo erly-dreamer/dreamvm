@@ -205,6 +205,65 @@ in `Async`, `func_blocking(&mut ctx)` in `Thread`, and `func_fiber(fiber)` in
 short-lived caller with an explicit timeout. See
 [Call BEAM code from Rust](calling-beam-from-rust.md).
 
+## Reentrant Rust calls inside a BEAM process
+
+When BEAM code needs to call Rust and let that Rust function call back into
+BEAM, suspend on timers, or perform `$gen_call` requests as the same process,
+use a same-pid reentrant `#[bif(typed)]` function taking one of three branded
+contexts from `dreamvm::bif`:
+
+- `Async`: `async fn f(cx: &mut BifAsyncCtx<'_>, ...)` (default for `async fn`)
+- `Fiber`: `#[bif(typed, schedule = "fiber")] fn f(cx: &mut BifFiberCtx<'_>, ...)` (requires the `fiber` feature)
+- `Thread`: `#[bif(typed, schedule = "thread")] fn f(cx: &mut BifThreadCtx<'_>, ...)`
+
+### Unified cross-language call stack
+
+A reentrant BIF shares a single cross-language call stack with its calling BEAM
+process (`Pid`). A process can nest `BEAM -> Async/Fiber/Thread reentrant BIF ->
+BEAM` calls arbitrarily up to the activation depth limit (`64` active frames;
+entering a 65th frame raises `error:system_limit` before decoding arguments).
+
+Every Rust and BEAM frame on that stack observes the same `self()` (`cx.pid()`)
+and the same process dictionary (`cx.pdict_get` and `cx.pdict_put`). If an
+inner BEAM call raises an uncaught `error`, `exit`, or `throw`, propagating
+`Err(BifCallError::Raised(...))` with `?` runs Rust destructors as the frame
+unwinds and re-raises the original exception and stacktrace into the BEAM
+caller. See [the process homes contract](../reference/rust-sdk/process-homes.md#same-pid-reentrant-bif-homes-bifasyncctx-biffiberctx-bifthreadctx)
+for complete signatures and error rules.
+
+### Explicit demand-driven mailbox behavior
+
+Unlike `ProcessSpec` actors, reentrant BIFs do not read from the caller's
+BEAM mailbox: `recv()` and `try_recv()` are intentionally absent from
+`BifAsyncCtx`, `BifFiberCtx`, and `BifThreadCtx`. Unread mailbox messages and
+any in-progress BEAM `receive` scan cursor stay intact across `apply`, `call`,
+and `sleep` suspensions.
+
+When a reentrant BIF calls `cx.call(dest, req, timeout)`, the runtime uses an
+alias-tagged `$gen_call` wait (`[alias | Ref]` and `{Ref, Reply}`) that
+intercepts only its own reply or monitor down signal without disturbing
+unrelated messages in the process mailbox.
+
+### Hibernation (`erlang:hibernate/0` vs `erlang:hibernate/3`)
+
+When a process calls into BEAM from inside a reentrant BIF, the two OTP
+hibernation forms behave differently:
+
+- **`erlang:hibernate/0`** compacts the process heap while keeping all parked
+  Rust caller frames (`Async`, `Fiber`, and `Thread`) intact. When a message
+  wakes the process, execution resumes cleanly back up the cross-language call
+  stack.
+- **`erlang:hibernate/3`** first validates its third argument up to `256`
+  cons cells: a non-list tail encountered before `256` cons cells raises
+  `error:badarg`, while exceeding `256` cons cells (even if followed by a
+  non-list tail) raises `error:system_limit`. Once validated, it cancels and
+  drops all parked Rust frames before compacting the heap: Rust RAII
+  destructors run, any persistent `1 MiB` fiber stack quota is refunded
+  immediately, and active `Thread` workers observe `BifCallError::Cancelled` so
+  they can exit and release their pool permits (before OS thread-local
+  destructors run). When a message arrives later, the process wakes directly
+  into the target `Module:Function/Arity`.
+
 ## What to read next
 
 - [`03-rust-process-homes`](../../examples/03-rust-process-homes/): end-to-end
