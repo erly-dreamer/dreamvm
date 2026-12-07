@@ -735,18 +735,30 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                         .last_verdict
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = verdict;
-                    if let Some(lease) = rustler_lease.as_ref()
-                        && let Some(res) = lease.on_module_load(
+                    let handled = rustler_lease.as_ref().and_then(|lease| {
+                        lease.on_module_load(
                             mod_name,
                             calling_pid,
                             heap,
                             load_info_word,
                             predecessor_has_nif,
                         )
-                    {
-                        Some(res)
-                    } else {
-                        Some(Ok(()))
+                    });
+                    // Without a Rustler load result, the generation must itself
+                    // register entries for the module; otherwise the module would
+                    // be marked NIF-loaded with nothing behind it.
+                    match handled {
+                        Some(result) => Some(result),
+                        None if report_supplies_module(&report, mod_name) => Some(Ok(())),
+                        None => Some(Err(alloc_load_nif_error_tuple(
+                            heap,
+                            &atoms_arc,
+                            "load_failed",
+                            &format!(
+                                "native crate `{}` supplies no NIF module `{mod_name}`",
+                                leaf.package_name
+                            ),
+                        ))),
                     }
                 }
                 Err(summary) => Some(Err(alloc_load_nif_error_tuple(
@@ -758,6 +770,16 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
             }
         },
     )));
+}
+
+/// Whether `report` registered or retired entries of BEAM module `module`.
+fn report_supplies_module(report: &DevCrateReloadReport, module: &str) -> bool {
+    report
+        .updated_bifs
+        .iter()
+        .chain(&report.retired_bifs)
+        .chain(&report.kept_bifs)
+        .any(|(registered, _, _)| registered == module)
 }
 
 /// Formats a concise, human-friendly terminal status banner for a completed [`DevCrateReloadReport`].
@@ -1970,6 +1992,32 @@ pub fn discover_new_dep_ebins(
     discovered
 }
 
+/// The canonical PID of the local process `word` names, under the node name and creation the VM
+/// runs with. The VM's own conversion packs scheduler home and generation into the serial, so
+/// the term reaches that process rather than a lookalike slot of another creation.
+fn live_local_pid(
+    atoms: &dreamvm_core_word::AtomTable,
+    word: RawWord,
+) -> Option<erly_symbols::Pid> {
+    let (node, creation) = atoms.node_table()?.local()?;
+    let node = Atom::from_utf8(node.as_bytes()).ok()?;
+    dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(word, &node, creation).ok()
+}
+
+/// The dependency ebins to mount now: those present that `known` does not hold.
+/// Afterwards `known` is exactly the current inventory, so an ebin that left it
+/// (a retired or rebuilt dependency generation) mounts again when it returns.
+fn refresh_dep_ebins(project_root: &Path, known: &mut BTreeSet<PathBuf>) -> Vec<(String, PathBuf)> {
+    let present = discover_new_dep_ebins(project_root, &BTreeSet::new());
+    let fresh = present
+        .iter()
+        .filter(|(_, ebin)| !known.contains(ebin))
+        .cloned()
+        .collect();
+    *known = present.into_iter().map(|(_, ebin)| ebin).collect();
+    fresh
+}
+
 // ============================================================================
 // Dismissible Browser Polyglot Dev Error Overlay + Loopback Server
 // ============================================================================
@@ -2397,24 +2445,16 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
             let mut killed = 0usize;
             for (mod_atom_id, old_mod_id) in cs.modules_with_old_code() {
                 for lingering in live.dir.lingering_processes_for_mod_id(old_mod_id) {
-                    if let Some(parts) =
-                        dreamvm_core_word::erly_bridge::raw_word_to_local_pid(lingering.pid)
+                    if let Some(pid) = live_local_pid(&live.atoms, lingering.pid)
+                        && let Ok(pid_term) = OwnedTerm::encode(&pid)
                     {
-                        let pid = erly_symbols::Pid::new(
-                            live.node.name().clone().into(),
-                            parts.local_id(),
-                            u32::from(parts.generation()),
-                            0,
+                        let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                            "erlang",
+                            "exit",
+                            &[pid_term, OwnedTerm::from_atom(Atom::known("kill"))],
+                            Duration::from_secs(2),
                         );
-                        if let Ok(pid_term) = OwnedTerm::encode(&pid) {
-                            let _ = live.node.eval_blocking::<OwnedTerm, OwnedTerm>(
-                                "erlang",
-                                "exit",
-                                &[pid_term, OwnedTerm::from_atom(Atom::known("kill"))],
-                                Duration::from_secs(2),
-                            );
-                            killed += 1;
-                        }
+                        killed += 1;
                     }
                 }
                 if let Some(mod_name) = live.atoms.resolve(mod_atom_id)
@@ -2570,7 +2610,8 @@ fn nif_load_failure_note(failed: &[String]) -> Option<String> {
 }
 
 /// Runs each shortcut key read from `input` until end of input or `stop`; a read error, such
-/// as input that is not UTF-8, ends the loop and is returned.
+/// as input that is not UTF-8, ends the loop and is returned. Input that arrives as `stop` is
+/// set is dropped rather than run.
 fn read_shortcuts(
     mut input: impl std::io::BufRead,
     stop: &AtomicBool,
@@ -2579,7 +2620,7 @@ fn read_shortcuts(
     let mut line = String::new();
     while !stop.load(Ordering::Acquire) {
         line.clear();
-        if input.read_line(&mut line)? == 0 {
+        if input.read_line(&mut line)? == 0 || stop.load(Ordering::Acquire) {
             break;
         }
         line.trim()
@@ -2590,22 +2631,93 @@ fn read_shortcuts(
     Ok(())
 }
 
-fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
+/// Standard input that reads as end of input once `stop` is set, instead of staying inside a
+/// blocking `read` the thread could never leave.
+#[cfg(unix)]
+struct StoppableInput<'a, Fd: std::os::fd::AsFd> {
+    fd: Fd,
+    stop: &'a AtomicBool,
+}
+
+#[cfg(unix)]
+impl<Fd: std::os::fd::AsFd> Read for StoppableInput<'_, Fd> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use rustix::event::{PollFd, PollFlags, Timespec};
+        const POLL_INTERVAL: Timespec = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+            match rustix::event::poll(&mut fds, Some(&POLL_INTERVAL)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => {}
+                Err(err) => return Err(err.into()),
+            }
+            return match rustix::io::read(&self.fd, &mut *buf) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => result.map_err(Into::into),
+            };
+        }
+    }
+}
+
+/// The thread reading shortcut keys from standard input. Dropping the guard stops the reader
+/// and, where its reads can be interrupted, waits for it, so a session does not return to its
+/// caller with a reader still attached to stdin.
+struct ShortcutReader {
+    stop: Arc<AtomicBool>,
+    /// Joined on drop where the reader's reads can be interrupted (Unix).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ShortcutReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Without `poll`, a blocked `read_line` cannot be interrupted; joining would hang.
+        #[cfg(unix)]
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn spawn_nonblocking_shortcut_reader() -> ShortcutReader {
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop);
     let spawned = std::thread::Builder::new()
         .name("dreamvm-dev-keys".into())
         .spawn(move || {
-            let read = read_shortcuts(std::io::stdin().lock(), &stop, |shortcut| {
-                eprintln!("{}", execute_terminal_shortcut(shortcut));
-            });
+            let on_shortcut = |shortcut| eprintln!("{}", execute_terminal_shortcut(shortcut));
+            #[cfg(unix)]
+            let read = read_shortcuts(
+                std::io::BufReader::new(StoppableInput {
+                    fd: std::io::stdin(),
+                    stop: &reader_stop,
+                }),
+                &reader_stop,
+                on_shortcut,
+            );
+            #[cfg(not(unix))]
+            let read = read_shortcuts(std::io::stdin().lock(), &reader_stop, on_shortcut);
             if let Err(err) = read {
                 eprintln!("[dreamvm dev] keyboard shortcuts stopped: cannot read stdin ({err})");
             }
         });
-    if let Err(err) = spawned {
-        eprintln!(
-            "[dreamvm dev] keyboard shortcuts are unavailable: cannot start their reader ({err})"
-        );
-    }
+    let thread = match spawned {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!(
+                "[dreamvm dev] keyboard shortcuts are unavailable: cannot start their reader ({err})"
+            );
+            None
+        }
+    };
+    ShortcutReader { stop, thread }
 }
 
 // ============================================================================
@@ -3005,9 +3117,7 @@ fn run_beam_outer(
         .runner_args
         .iter()
         .any(|a| a == "-noshell" || a == "-noinput");
-    if non_shell {
-        spawn_nonblocking_shortcut_reader(Arc::clone(&stop_watcher));
-    }
+    let shortcut_reader = non_shell.then(spawn_nonblocking_shortcut_reader);
 
     // Project env vars and `--port` are applied directly into the VM's `EnvStore` inside
     // `install_dev_hooks_on_core_vm`, preserving arbitrary `OsString` bytes and `"--"` values.
@@ -3071,6 +3181,7 @@ fn run_beam_outer(
     };
 
     stop_watcher.store(true, Ordering::Release);
+    drop(shortcut_reader);
     if let Some(watcher) = watcher
         && watcher.join().is_err()
     {
@@ -3383,6 +3494,65 @@ fn snapshot_all_leaf_stamps(
     Ok(out)
 }
 
+/// The verdict a failed Rust build of `package` publishes, naming its first diagnostic.
+fn rust_compile_failure_verdict(
+    package: &str,
+    diagnostics: &[DevCompileDiagnostic],
+) -> Option<String> {
+    let first = diagnostics.first()?;
+    Some(format!(
+        "[dreamvm dev] Rust compile error in `{package}` ({}:{}:{}): {} — keeping previous generation active",
+        first.file, first.line, first.column, first.message
+    ))
+}
+
+/// Publishes the latest build outcome for the `v` shortcut.
+fn set_last_verdict(session: &GlobalDevSession, verdict: String) {
+    *session
+        .last_verdict
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = verdict;
+}
+
+/// Source stamps of a producer's inputs and what was built from them.
+///
+/// A change is consumed only when a build of it is accepted. After a failed
+/// build the same stamps are tried again once `RUST_RELOAD_RETRY` has passed,
+/// and a further edit is tried immediately.
+struct SourceBuildTracker {
+    /// Stamps of the sources the last accepted build used.
+    built: Stamps,
+    /// Stamps the last attempt used, accepted or not.
+    attempted: Stamps,
+    retry_at: Option<Instant>,
+}
+
+impl SourceBuildTracker {
+    fn new(built: Stamps) -> Self {
+        Self {
+            attempted: built.clone(),
+            built,
+            retry_at: None,
+        }
+    }
+
+    /// Whether `current` sources need a build attempt now.
+    fn due(&self, current: &Stamps, now: Instant) -> bool {
+        *current != self.built
+            && (*current != self.attempted || self.retry_at.is_some_and(|at| now >= at))
+    }
+
+    fn record(&mut self, current: Stamps, accepted: bool, now: Instant) {
+        if accepted {
+            self.built = current.clone();
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(now + RUST_RELOAD_RETRY);
+        }
+        self.attempted = current;
+    }
+}
+
 fn beam_outer_watch_loop(
     root: &Path,
     tool: BeamBuildTool,
@@ -3402,9 +3572,11 @@ fn beam_outer_watch_loop(
     let mut failed_load_leaves: BTreeSet<PathBuf> = BTreeSet::new();
     let mut leaf_compile_errors: BTreeMap<PathBuf, Vec<DevCompileDiagnostic>> = BTreeMap::new();
     let mut rust_retry_at: Option<Instant> = None;
-    let mut beam_src_stamps = watch_failures
-        .observe("src/", source_stamps())
-        .unwrap_or_default();
+    let mut beam_src = SourceBuildTracker::new(
+        watch_failures
+            .observe("src/", source_stamps())
+            .unwrap_or_default(),
+    );
     let mut beam_out_stamps = watch_failures
         .observe("compiled BEAM output", snapshot_beam_outputs(root))
         .unwrap_or_default();
@@ -3414,10 +3586,8 @@ fn beam_outer_watch_loop(
     let mut dep_manifest_stamp = watch_failures
         .observe("dependency manifests", dep_stamps())
         .unwrap_or_default();
-    let mut known_ebins: BTreeSet<PathBuf> = discover_new_dep_ebins(root, &BTreeSet::new())
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
+    let mut known_ebins = BTreeSet::new();
+    refresh_dep_ebins(root, &mut known_ebins);
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(200));
@@ -3520,17 +3690,16 @@ fn beam_outer_watch_loop(
                                             banner.push_str(&note);
                                         }
                                         eprintln!("{banner}");
-                                        *session
-                                            .last_verdict
-                                            .lock()
-                                            .unwrap_or_else(PoisonError::into_inner) = banner;
+                                        set_last_verdict(session, banner);
                                     }
                                     Err(err) => {
                                         failed_load_leaves.insert(leaf.manifest_path.clone());
-                                        eprintln!(
+                                        let message = format!(
                                             "[dreamvm dev] failed to load `{}`: {err} - keeping previous generation active",
                                             leaf.package_name
                                         );
+                                        eprintln!("{message}");
+                                        set_last_verdict(session, message);
                                     }
                                 }
                             }
@@ -3539,11 +3708,11 @@ fn beam_outer_watch_loop(
                                 if let Some(stamps) = next_stamps_map.get(&leaf.manifest_path) {
                                     leaf_stamps.insert(leaf.manifest_path.clone(), stamps.clone());
                                 }
-                                if let Some(first) = diags.first() {
-                                    eprintln!(
-                                        "[dreamvm dev] Rust compile error ({}:{}:{}): {} — keeping previous generation active",
-                                        first.file, first.line, first.column, first.message
-                                    );
+                                if let Some(message) =
+                                    rust_compile_failure_verdict(&leaf.package_name, &diags)
+                                {
+                                    eprintln!("{message}");
+                                    set_last_verdict(session, message);
                                 }
                                 leaf_compile_errors.insert(leaf.manifest_path.clone(), diags);
                             }
@@ -3579,15 +3748,16 @@ fn beam_outer_watch_loop(
         // 1b. Watch `.gleam` / `.erl` sources in Gleam and Rebar3 projects -> recompile & hot-load `.beam` into `VmIsolate`!
         if matches!(tool, BeamBuildTool::Gleam | BeamBuildTool::Rebar3)
             && let Some(next_beam_src) = watch_failures.observe("src/", source_stamps())
-            && next_beam_src != beam_src_stamps
+            && beam_src.due(&next_beam_src, Instant::now())
         {
-            beam_src_stamps = next_beam_src;
             let (tool_name, subcmd) = if tool == BeamBuildTool::Gleam {
                 ("gleam", "build")
             } else {
                 ("rebar3", "compile")
             };
-            match run_external_producer_tool(tool_name, root, subcmd, &[]) {
+            let built = run_external_producer_tool(tool_name, root, subcmd, &[]);
+            beam_src.record(next_beam_src, matches!(built, Ok(true)), Instant::now());
+            match built {
                 Ok(true) => {
                     if let Some(ov) = overlay {
                         ov.clear_subsystem("BEAM");
@@ -3688,7 +3858,7 @@ fn beam_outer_watch_loop(
             };
             if ok {
                 let live = session.live_vm_handle();
-                for (app, ebin) in discover_new_dep_ebins(root, &known_ebins) {
+                for (app, ebin) in refresh_dep_ebins(root, &mut known_ebins) {
                     if let Some(ref l) = live {
                         hot_mount_dep_ebin_on_node(
                             &l.node,
@@ -3702,7 +3872,6 @@ fn beam_outer_watch_loop(
                         "[dreamvm dev] hot-mounted dependency `{app}` ({})",
                         ebin.display()
                     );
-                    known_ebins.insert(ebin);
                 }
             }
         }
@@ -5046,8 +5215,8 @@ fn run_rust_outer_unix_supervisor(
         unreaped_children: Vec::new(),
     };
 
-    let stop_keys = Arc::new(AtomicBool::new(false));
-    spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
+    // Retired when this function returns, by any path.
+    let _shortcut_reader = spawn_nonblocking_shortcut_reader();
 
     // Install `SIGINT` / `SIGTERM` traps so Ctrl-C or service stop terminates and reaps the
     // active child process and drops the handoff `TempDir` cleanly.
@@ -5099,7 +5268,6 @@ fn run_rust_outer_unix_supervisor(
                 bin_name,
                 Duration::from_secs(1),
             );
-            stop_keys.store(true, Ordering::Release);
             drop(sock_dir);
             return ExitCode::from(130);
         }
@@ -5114,7 +5282,6 @@ fn run_rust_outer_unix_supervisor(
                 bin_name,
                 Duration::from_secs(1),
             );
-            stop_keys.store(true, Ordering::Release);
             return exit_code;
         }
 
@@ -6679,6 +6846,178 @@ mod watcher_and_project_tests {
             Some("loading its NIFs into `Elixir.Bad` failed")
         );
         assert_eq!(nif_load_failure_note(&[]), None);
+    }
+
+    #[test]
+    fn a_failed_source_build_stays_pending_until_the_retry_or_a_new_edit() {
+        let stamp = |n: u64| {
+            Stamps::from([(
+                PathBuf::from("src/app.erl"),
+                (n, SystemTime::UNIX_EPOCH + Duration::from_secs(n)),
+            )])
+        };
+        let start = Instant::now();
+        let mut tracker = SourceBuildTracker::new(stamp(1));
+        assert!(!tracker.due(&stamp(1), start), "nothing changed");
+
+        assert!(tracker.due(&stamp(2), start), "an edit is built at once");
+        tracker.record(stamp(2), false, start);
+        assert!(
+            !tracker.due(&stamp(2), start),
+            "a failed build is not repeated before the retry interval"
+        );
+        assert!(
+            tracker.due(&stamp(2), start + RUST_RELOAD_RETRY),
+            "the failed sources are tried again, not consumed"
+        );
+        assert!(
+            tracker.due(&stamp(3), start),
+            "a further edit is built at once"
+        );
+
+        tracker.record(stamp(2), true, start + RUST_RELOAD_RETRY);
+        assert!(!tracker.due(&stamp(2), start + RUST_RELOAD_RETRY * 2));
+    }
+
+    #[test]
+    fn a_dependency_ebin_that_left_the_inventory_mounts_again_on_return() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ebin = root.path().join("_build/default/lib/jason/ebin");
+        let mut known = BTreeSet::new();
+
+        std::fs::create_dir_all(&ebin).unwrap();
+        assert_eq!(refresh_dep_ebins(root.path(), &mut known).len(), 1);
+        assert!(refresh_dep_ebins(root.path(), &mut known).is_empty());
+
+        std::fs::remove_dir_all(root.path().join("_build")).unwrap();
+        assert!(refresh_dep_ebins(root.path(), &mut known).is_empty());
+        assert!(known.is_empty(), "the inventory follows what is present");
+
+        std::fs::create_dir_all(&ebin).unwrap();
+        let fresh = refresh_dep_ebins(root.path(), &mut known);
+        assert_eq!(fresh, [("jason".to_owned(), ebin)]);
+    }
+
+    #[test]
+    fn a_local_pid_keeps_its_scheduler_home_and_the_vm_creation() {
+        let atoms = dreamvm_core_word::AtomTable::new();
+        let nodes = Arc::new(dreamvm_core_word::NodeIdentityTable::new());
+        nodes.set_local("dev@host", 7);
+        atoms.attach_node_table(nodes);
+
+        let word = dreamvm_core_word::erly_bridge::local_pid_to_raw_word(3, 5, 42);
+        let pid = live_local_pid(&atoms, word).expect("a local pid on a node with an identity");
+        assert_eq!(pid.node().as_str(), "dev@host");
+        assert_eq!(pid.id(), 42);
+        assert_eq!(pid.creation(), 7);
+        let parts = dreamvm_core_word::erly_bridge::LocalPidParts::from_id_and_serial(
+            pid.id(),
+            pid.serial(),
+        )
+        .expect("serial fits");
+        assert_eq!((parts.sched_home(), parts.generation()), (3, 5));
+
+        let bare = dreamvm_core_word::AtomTable::new();
+        assert!(
+            live_local_pid(&bare, word).is_none(),
+            "no invented creation"
+        );
+    }
+
+    #[test]
+    fn a_generation_supplies_only_the_modules_it_registered() {
+        let entry = |module: &str| (module.to_owned(), "run".to_owned(), 0);
+        let report = DevCrateReloadReport {
+            crate_name: "pricing".to_owned(),
+            dylib_gen: 1,
+            pinned_path: PathBuf::new(),
+            artifact_bytes: 0,
+            updated_bifs: vec![entry("Elixir.Pricing")],
+            retired_bifs: vec![entry("Elixir.Old")],
+            kept_bifs: vec![entry("Elixir.Kept")],
+            resource_actions: Vec::new(),
+            service_actions: Vec::new(),
+            beam_imports: Vec::new(),
+            changed_liveviews: Vec::new(),
+            swap_elapsed: Duration::ZERO,
+        };
+        for supplied in ["Elixir.Pricing", "Elixir.Old", "Elixir.Kept"] {
+            assert!(report_supplies_module(&report, supplied), "{supplied}");
+        }
+        assert!(!report_supplies_module(&report, "Elixir.Unrelated"));
+    }
+
+    /// A reader parked in a blocking `read` on an open pipe must leave when `stop` is set, and
+    /// input that arrived before then must still run.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_the_shortcut_reader_retires_a_read_blocked_on_open_input() {
+        let (read_end, write_end) = rustix::pipe::pipe().expect("pipe");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader_stop = Arc::clone(&stop);
+        let reader = std::thread::spawn(move || {
+            let input = std::io::BufReader::new(StoppableInput {
+                fd: read_end,
+                stop: &reader_stop,
+            });
+            let result = read_shortcuts(input, &reader_stop, |shortcut| {
+                let _ = seen_tx.send(shortcut);
+            });
+            let _ = done_tx.send(result.is_ok());
+        });
+
+        rustix::io::write(&write_end, b"s\n").expect("write");
+        assert_eq!(
+            seen_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the key runs"),
+            TerminalShortcut::PrintCodeInfoStatus
+        );
+
+        // The write end stays open, so the reader has nothing to read and no end of input.
+        // Give it time to park in its wait for more input before stopping it.
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::Release);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the reader must retire without further input"
+        );
+        reader.join().expect("reader thread");
+        drop(write_end);
+    }
+
+    #[test]
+    fn a_shortcut_read_completing_after_stop_is_not_run() {
+        let stop = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        struct StopAfterRead<'a>(&'a [u8], &'a AtomicBool);
+        impl std::io::Read for StopAfterRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.store(true, Ordering::Release);
+                self.0.read(buf)
+            }
+        }
+        let input = std::io::BufReader::new(StopAfterRead(b"s\n", &stop));
+        read_shortcuts(input, &stop, |shortcut| seen.push(shortcut)).expect("reads");
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_rust_compile_failure_publishes_a_verdict_naming_the_package() {
+        let diagnostic = DevCompileDiagnostic {
+            file: "src/lib.rs".to_owned(),
+            line: 7,
+            column: 3,
+            message: "mismatched types".to_owned(),
+            rendered: String::new(),
+        };
+        let verdict = rust_compile_failure_verdict("pricing", &[diagnostic]).expect("verdict");
+        assert!(verdict.contains("`pricing`"), "{verdict}");
+        assert!(verdict.contains("src/lib.rs:7:3"), "{verdict}");
+        assert_eq!(rust_compile_failure_verdict("pricing", &[]), None);
     }
 
     #[test]

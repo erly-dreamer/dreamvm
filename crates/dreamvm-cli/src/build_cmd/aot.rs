@@ -142,8 +142,11 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
 
     let emit_frozen_file = standalone_frozen && !report.objects.is_empty();
     let aot_dir = crate_dir.join(".dreamvm/aot");
+    let aot_mod_src = emit_aot_modules_rs_with_frozen_atoms(&report.objects, emit_frozen_file);
+    let aot_mod_path = crate_dir.join("src/aot_modules.rs");
     if report.objects.is_empty() {
         super::remove_generated_directory(&aot_dir).map_err(|e| e.to_string())?;
+        write_aot_module(&aot_mod_path, &aot_mod_src)?;
     } else {
         super::ensure_generated_subdirectory(crate_dir, &[".dreamvm", "aot"]).map_err(|e| {
             format!(
@@ -151,33 +154,52 @@ pub(super) fn emit_aot_artifacts(inputs: AotEmitInputs<'_>) -> Result<Option<Str
                 aot_dir.display()
             )
         })?;
-        let mut expected_files = BTreeSet::new();
-        for obj in &report.objects {
-            let file_name = format!("{}.o", obj.stem);
-            let obj_path = aot_dir.join(&file_name);
-            super::write_bytes_if_changed(&obj_path, &obj.object_bytes)
-                .map_err(|e| format!("cannot write {}: {e}", obj_path.display()))?;
-            expected_files.insert(obj_path);
-        }
+        let mut files: Vec<(std::path::PathBuf, &[u8])> = report
+            .objects
+            .iter()
+            .map(|obj| {
+                (
+                    aot_dir.join(format!("{}.o", obj.stem)),
+                    obj.object_bytes.as_slice(),
+                )
+            })
+            .collect();
         if emit_frozen_file {
-            let frozen_path = aot_dir.join("frozen_atoms.bin");
-            super::write_bytes_if_changed(&frozen_path, frozen_atoms.as_bytes())
-                .map_err(|e| format!("cannot write {}: {e}", frozen_path.display()))?;
-            expected_files.insert(frozen_path);
+            files.push((aot_dir.join("frozen_atoms.bin"), frozen_atoms.as_bytes()));
         }
-        super::remove_stale_generated_entries(&aot_dir, &expected_files)
-            .map_err(|e| e.to_string())?;
+        publish_aot_generation(&aot_dir, &files, &aot_mod_path, &aot_mod_src)?;
     }
-
-    let aot_mod_src = emit_aot_modules_rs_with_frozen_atoms(&report.objects, emit_frozen_file);
-    let aot_mod_path = crate_dir.join("src/aot_modules.rs");
-    super::write_bytes_if_changed(&aot_mod_path, aot_mod_src.as_bytes())
-        .map_err(|e| format!("cannot write {}: {e}", aot_mod_path.display()))?;
 
     Ok(Some(emit_aot_build_rs_with_frozen_atoms(
         &report.objects,
         emit_frozen_file,
     )))
+}
+
+fn write_aot_module(path: &Path, source: &str) -> Result<(), String> {
+    super::write_bytes_if_changed(path, source.as_bytes())
+        .map(|_| ())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Publishes one AOT generation: the objects, then the module that consumes
+/// them, then the retirement of files the new module no longer names. The
+/// previous module keeps every object it references until its replacement is
+/// in place, so a failed write never leaves a consumer without its objects.
+fn publish_aot_generation(
+    aot_dir: &Path,
+    files: &[(std::path::PathBuf, &[u8])],
+    module_path: &Path,
+    module_source: &str,
+) -> Result<(), String> {
+    let mut expected_files = BTreeSet::new();
+    for (path, bytes) in files {
+        super::write_bytes_if_changed(path, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        expected_files.insert(path.clone());
+    }
+    write_aot_module(module_path, module_source)?;
+    super::remove_stale_generated_entries(aot_dir, &expected_files).map_err(|e| e.to_string())
 }
 
 /// Decodes the frozen-atom seed a standalone AOT build carries from the
@@ -212,4 +234,56 @@ pub(super) fn remove_stale_aot_artifacts(crate_dir: &Path) -> Result<(), String>
     super::remove_generated_directory(&crate_dir.join(".dreamvm/aot"))
         .map_err(|e| e.to_string())?;
     super::remove_generated_file(&crate_dir.join("src/aot_modules.rs"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_module_write_keeps_the_objects_the_old_module_names() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let aot_dir = root.path().join("aot");
+        std::fs::create_dir_all(&aot_dir).unwrap();
+        let stale = aot_dir.join("old.o");
+        std::fs::write(&stale, b"old object").unwrap();
+        let fresh = aot_dir.join("new.o");
+        // The generated `src` directory does not exist, so the module write fails.
+        let module = root.path().join("src/aot_modules.rs");
+
+        let error = publish_aot_generation(
+            &aot_dir,
+            &[(fresh.clone(), b"new object".as_slice())],
+            &module,
+            "// module",
+        )
+        .expect_err("the module cannot be written");
+
+        assert!(error.contains("aot_modules.rs"), "{error}");
+        assert!(stale.exists(), "the previous generation's object remains");
+    }
+
+    #[test]
+    fn a_published_generation_retires_files_its_module_no_longer_names() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let aot_dir = root.path().join("aot");
+        std::fs::create_dir_all(&aot_dir).unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        let stale = aot_dir.join("old.o");
+        std::fs::write(&stale, b"old object").unwrap();
+        let fresh = aot_dir.join("new.o");
+        let module = root.path().join("src/aot_modules.rs");
+
+        publish_aot_generation(
+            &aot_dir,
+            &[(fresh.clone(), b"new object".as_slice())],
+            &module,
+            "// module",
+        )
+        .expect("publishes");
+
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"new object");
+        assert_eq!(std::fs::read_to_string(&module).unwrap(), "// module");
+    }
 }

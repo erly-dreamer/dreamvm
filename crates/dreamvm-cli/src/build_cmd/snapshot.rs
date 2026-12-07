@@ -31,16 +31,25 @@ pub(super) fn load_materialized_runtime_bundle(
     };
 
     let mut embedded_apps = Vec::with_capacity(manifest.applications.len());
+    // The archives were bounded when they were packed; reopening them from the
+    // generated directory applies the same compressed budget to what is on disk.
+    let mut remaining_archive_bytes = super::MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES;
     for app in &manifest.applications {
         let zip_path = crate_dir
             .join(".dreamvm/applications")
             .join(format!("{}-{}.zip", app.name, app.version));
-        let zip_bytes = std::fs::read(&zip_path).map_err(|e| {
+        let zip_bytes = super::read_bounded_file(
+            &zip_path,
+            remaining_archive_bytes,
+            "the remaining application bundle archive budget",
+        )
+        .map_err(|e| {
             format!(
                 "cannot read materialized application archive {} for {context_flag}: {e}",
                 zip_path.display()
             )
         })?;
+        remaining_archive_bytes -= zip_bytes.len() as u64;
         let embedded = EmbeddedApplication::from_zip_bytes(&app.name, &app.version, zip_bytes)
             .map_err(|e| format!("invalid application archive {}: {e}", zip_path.display()))?;
         embedded_apps.push(embedded);
@@ -114,4 +123,35 @@ pub(super) fn emit_boot_snapshot_module(
 /// Removes a stale `src/boot_snapshot.rs` when rebuilding an `--eject` directory without `--snapshot`.
 pub(super) fn remove_stale_boot_snapshot_module(crate_dir: &Path) -> Result<(), String> {
     super::remove_generated_file(&crate_dir.join("src/boot_snapshot.rs"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_oversized_staged_archive_is_rejected_before_it_is_read() {
+        let crate_dir = tempfile::tempdir().expect("tempdir");
+        let applications = crate_dir.path().join(".dreamvm/applications");
+        std::fs::create_dir_all(&applications).unwrap();
+        let archive = std::fs::File::create(applications.join("probe-1.0.0.zip")).unwrap();
+        // A sparse file one byte past the budget: no data is written or read.
+        archive
+            .set_len(super::super::MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES + 1)
+            .unwrap();
+        let mut manifest =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n")
+                .expect("parses");
+        manifest.applications = vec![super::super::ApplicationSection {
+            name: "probe".to_owned(),
+            version: "1.0.0".to_owned(),
+            path: std::path::PathBuf::new(),
+        }];
+
+        let error =
+            load_materialized_runtime_bundle(&manifest, crate_dir.path(), None, None, "--snapshot")
+                .expect_err("the archive exceeds the bundle budget");
+        assert!(error.contains("probe-1.0.0.zip"), "{error}");
+        assert!(error.contains("budget"), "{error}");
+    }
 }

@@ -613,12 +613,15 @@ impl BuildManifest {
                 profile.as_str()
             )));
         }
-        if snapshot_explicit && eff.snapshot && !has_beam_std {
+        // A snapshot needs both BEAM runtime features and a BEAM runtime profile;
+        // the same predicate rejects an explicit request and projects the default.
+        let snapshot_possible = has_beam_std && profile != ManifestRuntimeProfile::None;
+        if snapshot_explicit && eff.snapshot && !snapshot_possible {
             return Err(BuildError::BadEntry(
                 "build.snapshot = true requires a BEAM runtime (`beam-std`, `mobile-aot`, or `server` with project.runtime != \"none\")".to_owned(),
             ));
         }
-        let snapshot = eff.snapshot && has_beam_std && profile != ManifestRuntimeProfile::None;
+        let snapshot = eff.snapshot && snapshot_possible;
 
         Ok(Self {
             runtime: RuntimeSection {
@@ -2533,25 +2536,14 @@ fn generate_and_build(
         EXIT_USAGE
     })?;
 
-    let user_lock_bytes = if let Some(user_lock_path) = &effective_manifest.rust.lockfile_path {
-        if options.locked {
-            match std::fs::read(user_lock_path) {
-                Ok(bytes) => Some((user_lock_path.clone(), bytes)),
-                Err(error) => {
-                    eprintln!(
-                        "dreamvm build: --locked requires a readable {}: {error}. Generate and commit Cargo.lock, then retry with --locked",
-                        user_lock_path.display()
-                    );
-                    return Err(EXIT_BUILD_FAILED);
-                }
-            }
-        } else {
-            std::fs::read(user_lock_path)
-                .ok()
-                .map(|bytes| (user_lock_path.clone(), bytes))
-        }
-    } else {
-        None
+    let user_lock_bytes = match &effective_manifest.rust.lockfile_path {
+        Some(path) => read_user_lockfile(path, options.locked)
+            .map(|bytes| bytes.map(|bytes| (path.clone(), bytes)))
+            .map_err(|error| {
+                eprintln!("dreamvm build: {error}");
+                EXIT_BUILD_FAILED
+            })?,
+        None => None,
     };
 
     resolve_missing_application_versions(&mut effective_manifest.applications, &manifest_dir)
@@ -2851,6 +2843,11 @@ fn generate_and_build(
         write_file(&eject_lock_path, &seeded_lock_bytes)?;
     }
 
+    // The seeded lock does not yet list the generated root package, so Cargo
+    // must be allowed to add it: `--locked` applies here only to an ejected
+    // lock that already has it. For `--locked` builds the resolved graph is
+    // admitted right below, before anything compiles, and the build itself
+    // then runs `--locked` against the stamped lock.
     let fetch_args = cargo_fetch_args(&target, preserve_ejected_lock && options.locked);
     run_cargo(crate_dir.path(), &fetch_args)?;
 
@@ -2901,11 +2898,29 @@ fn generate_and_build(
         publish_artifact(&built_binary, &output)?;
     }
 
-    let native_srcs = locate_native_sources(crate_dir.path(), &effective_manifest);
+    let native_srcs = locate_native_sources(crate_dir.path(), &effective_manifest, &target);
     crate::lint_cmd::build_warn_scan(&native_srcs);
 
     print_built(&output, &effective_manifest);
     Ok(())
+}
+
+/// The discovered user `Cargo.lock`. `--locked` requires one. Otherwise a project
+/// without a lock yet is fine, but one this tool cannot read is an error rather
+/// than a silent loss of the user's resolution.
+fn read_user_lockfile(path: &Path, locked: bool) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if locked => Err(format!(
+            "--locked requires a readable {}: {error}. Generate and commit Cargo.lock, then retry with --locked",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "cannot read {}: {error}. Fix its permissions or remove it, then retry",
+            path.display()
+        )),
+    }
 }
 
 type ExternalPkgKey = (String, String, String);
@@ -3725,6 +3740,7 @@ fn materialize_application_bundle(
     })?;
     let mut applications = Vec::with_capacity(manifest.applications.len().max(1));
     let mut expected_archives = std::collections::BTreeSet::new();
+    let mut staged_archives: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     if manifest.applications.is_empty() {
         let stage_root = crate_dir.join(".dreamvm/companion_app_stage");
         let _ = std::fs::remove_dir_all(&stage_root);
@@ -3732,14 +3748,7 @@ fn materialize_application_bundle(
         std::fs::create_dir_all(&stage_ebin).map_err(|error| {
             BuildError::BadApplication(format!("cannot create {}: {error}", stage_ebin.display()))
         })?;
-        let app_mods: String = companions
-            .iter()
-            .map(|c| format!("'{}'", c.module))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let app_file = format!(
-            "{{application, dreamvm_companions, [\n  {{description, \"DREAM companion BIF stubs\"}},\n  {{vsn, \"0.1.0\"}},\n  {{modules, [{app_mods}]}},\n  {{registered, []}},\n  {{applications, [kernel, stdlib]}}\n]}}.\n"
-        );
+        let app_file = companion_app_resource(companions);
         std::fs::write(
             stage_ebin.join("dreamvm_companions.app"),
             app_file.as_bytes(),
@@ -3761,15 +3770,8 @@ fn materialize_application_bundle(
         let _ = std::fs::remove_dir_all(&stage_root);
         let digest = sha256_hex(&bytes);
         let destination = destination_dir.join("dreamvm_companions-0.1.0.zip");
-        write_bytes_if_changed(&destination, &bytes)
-            .map(|_| ())
-            .map_err(|error| {
-                BuildError::BadApplication(format!(
-                    "cannot write {}: {error}",
-                    destination.display()
-                ))
-            })?;
-        expected_archives.insert(destination);
+        expected_archives.insert(destination.clone());
+        staged_archives.push((destination, bytes));
         applications.push(dreamvm_resources::ApplicationBuildInfo {
             name: "dreamvm_companions".to_owned(),
             version: "0.1.0".to_owned(),
@@ -3891,20 +3893,21 @@ fn materialize_application_bundle(
         )?;
         let destination =
             destination_dir.join(format!("{}-{}.zip", application.name, application.version));
-        write_bytes_if_changed(&destination, &bytes)
-            .map(|_| ())
-            .map_err(|error| {
-                BuildError::BadApplication(format!(
-                    "cannot write {}: {error}",
-                    destination.display()
-                ))
-            })?;
-        expected_archives.insert(destination);
+        expected_archives.insert(destination.clone());
+        staged_archives.push((destination, bytes));
         applications.push(dreamvm_resources::ApplicationBuildInfo {
             name: application.name.clone(),
             version: application.version.clone(),
             sha256: digest,
         });
+    }
+    // Every archive is packed and within the bundle limits before the first
+    // one is published, so a packing or limit failure leaves the previous
+    // generation as it was.
+    for (destination, bytes) in &staged_archives {
+        write_bytes_if_changed(destination, bytes).map_err(|error| {
+            BuildError::BadApplication(format!("cannot write {}: {error}", destination.display()))
+        })?;
     }
     remove_stale_generated_entries(&destination_dir, &expected_archives)?;
     dreamvm_build::notices::write_third_party_notices(crate_dir.join(".dreamvm/notices")).map_err(
@@ -3916,6 +3919,24 @@ fn materialize_application_bundle(
         )),
         applications,
     })
+}
+
+/// The `.app` text of the synthetic application that carries companion stubs.
+/// Module names are arbitrary configured strings, so each is written as a
+/// source-level atom, quoting and escaping it when it needs it.
+fn companion_app_resource(
+    companions: &[dreamvm_build::companion_stubs::CompanionModuleInput],
+) -> String {
+    let mut modules = String::new();
+    for (index, companion) in companions.iter().enumerate() {
+        if index > 0 {
+            modules.push_str(", ");
+        }
+        erly_symbols::push_atom_name(&mut modules, &companion.module);
+    }
+    format!(
+        "{{application, dreamvm_companions, [\n  {{description, \"DREAM companion BIF stubs\"}},\n  {{vsn, \"0.1.0\"}},\n  {{modules, [{modules}]}},\n  {{registered, []}},\n  {{applications, [kernel, stdlib]}}\n]}}.\n"
+    )
 }
 
 /// The versioned preimage of an application bundle's provenance digest: one
@@ -3954,16 +3975,23 @@ fn apply_tree_shaking(
     };
 
     let mut app_inputs = Vec::with_capacity(manifest.applications.len());
+    let mut remaining_archive_bytes = MAX_APPLICATION_BUNDLE_ARCHIVE_BYTES;
     for app in &manifest.applications {
         let zip_path = crate_dir
             .join(".dreamvm/applications")
             .join(format!("{}-{}.zip", app.name, app.version));
-        let zip_bytes = std::fs::read(&zip_path).map_err(|e| {
+        let zip_bytes = read_bounded_file(
+            &zip_path,
+            remaining_archive_bytes,
+            "the remaining application bundle archive budget",
+        )
+        .map_err(|e| {
             format!(
                 "cannot read materialized application archive {}: {e}",
                 zip_path.display()
             )
         })?;
+        remaining_archive_bytes -= zip_bytes.len() as u64;
         app_inputs.push(dreamvm_build::shake::AppArchiveInput {
             name: app.name.clone(),
             version: app.version.clone(),
@@ -4004,6 +4032,18 @@ fn apply_tree_shaking(
     )
     .map_err(|e| e.to_string())?;
 
+    // The runtime pair is content-addressed, so publishing it first only adds
+    // files. The application archives, which replace files in place, follow;
+    // a failure to prepare the pair then leaves the applications untouched.
+    if report.otp_zip_bytes.is_some() || report.elixir_zip_bytes.is_some() {
+        *runtime_archives = materialize_runtime_archives_from(
+            crate_dir,
+            manifest.runtime.profile,
+            report.otp_zip_bytes.as_deref(),
+            report.elixir_zip_bytes.as_deref(),
+        )?;
+    }
+
     if !report.apps.is_empty() {
         let mut new_app_infos = Vec::with_capacity(report.apps.len());
         for shaken in &report.apps {
@@ -4022,15 +4062,6 @@ fn apply_tree_shaking(
             application_bundle_identity(&new_app_infos).as_bytes(),
         ));
         application_bundle.applications = new_app_infos;
-    }
-
-    if report.otp_zip_bytes.is_some() || report.elixir_zip_bytes.is_some() {
-        *runtime_archives = materialize_runtime_archives_from(
-            crate_dir,
-            manifest.runtime.profile,
-            report.otp_zip_bytes.as_deref(),
-            report.elixir_zip_bytes.as_deref(),
-        )?;
     }
 
     Ok((report.otp_zip_bytes, report.elixir_zip_bytes))
@@ -4225,6 +4256,20 @@ fn publish_artifact(built_binary: &Path, output: &Path) -> Result<(), u8> {
     Ok(())
 }
 
+/// Arguments for the lint scan's `cargo metadata` over the generated crate. It
+/// asks about the graph that was built: the generated lock is not changed
+/// (`--locked`) and resolution is limited to the effective `target`.
+fn cargo_metadata_args(target: &str) -> Vec<&str> {
+    vec![
+        "metadata",
+        "--format-version",
+        "1",
+        "--locked",
+        "--filter-platform",
+        target,
+    ]
+}
+
 /// Locate the on-disk source directory of each manifest-named native crate via
 /// `cargo metadata` on the generated crate, so the lint warn hook can scan it.
 /// Best-effort: when `cargo metadata` cannot run or its output cannot be
@@ -4237,7 +4282,11 @@ fn lint_scan_skipped_note(reason: &str) -> String {
     format!("dreamvm build: native lint warning scan skipped: {reason}")
 }
 
-fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(String, PathBuf)> {
+fn locate_native_sources(
+    crate_dir: &Path,
+    manifest: &BuildManifest,
+    target: &str,
+) -> Vec<(String, PathBuf)> {
     let names: std::collections::HashSet<&str> = manifest
         .native
         .crates
@@ -4248,7 +4297,7 @@ fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(Str
         return Vec::new();
     }
     let output = std::process::Command::new("cargo")
-        .args(["metadata", "--format-version", "1"])
+        .args(cargo_metadata_args(target))
         .current_dir(crate_dir)
         .output();
     let stdout = match output {
@@ -4642,9 +4691,14 @@ fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     if let Some(metadata) = existing.as_ref()
         && metadata.file_type().is_file()
     {
-        make_generated_entry_writable(path, metadata)?;
+        // Renaming over a file needs no write access to it on Unix, so the old
+        // file keeps its mode until the replacement is published. Windows
+        // refuses to replace a read-only file, so it is cleared first.
         #[cfg(not(unix))]
-        std::fs::remove_file(path)?;
+        {
+            make_generated_entry_writable(path, metadata)?;
+            std::fs::remove_file(path)?;
+        }
     } else if existing.is_some() {
         remove_generated_entry(path)?;
     }
@@ -6119,13 +6173,164 @@ mod tests {
 
     /// When `cargo metadata` cannot run over the generated crate, the scan
     /// reports why and returns nothing to scan, so the build continues.
+    /// The replaced file's mode is not touched: a hard link keeps the old inode
+    /// observable, and it must still be read-only after the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_readonly_generated_file_leaves_the_old_file_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let target = dir.path().join("generated.txt");
+        let old = dir.path().join("old-inode.txt");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::hard_link(&target, &old).unwrap();
+
+        assert!(write_bytes_if_changed(&target, b"new").unwrap());
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(
+            std::fs::metadata(&old).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "the previous file must keep its mode"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "the replacement is writable for the next build"
+        );
+    }
+
+    #[test]
+    fn an_explicit_snapshot_is_rejected_for_a_no_beam_profile_even_with_beam_features() {
+        let text = "[project]\nruntime = \"none\"\n[build]\nsnapshot = true\n\
+                    runtime_features = [\"beam-std\"]\n";
+        let error = BuildManifest::parse(text).expect_err("snapshot needs a BEAM profile");
+        assert!(
+            error.to_string().contains("build.snapshot = true requires"),
+            "{error}"
+        );
+        // Not requesting a snapshot is still fine for the same profile.
+        let quiet = "[project]\nruntime = \"none\"\n[build]\nruntime_features = [\"beam-std\"]\n";
+        assert!(!BuildManifest::parse(quiet).unwrap().runtime.snapshot);
+    }
+
+    #[test]
+    fn companion_app_resource_quotes_module_atoms_so_they_parse_back() {
+        let modules = ["my_nif", "It's Rust", "if", "ünï"];
+        let companions: Vec<_> = modules
+            .iter()
+            .map(
+                |module| dreamvm_build::companion_stubs::CompanionModuleInput {
+                    module: (*module).to_owned(),
+                    exports: Vec::new(),
+                    spec_verified: false,
+                    rust_crate: None,
+                },
+            )
+            .collect();
+        let text = companion_app_resource(&companions);
+        let app = erly_release::app_resource::from_source_bytes(text.as_bytes())
+            .expect("the synthetic .app text parses");
+        let parsed: Vec<&str> = app.modules.iter().map(|atom| atom.as_str()).collect();
+        assert_eq!(parsed, modules);
+    }
+
+    #[test]
+    fn a_later_application_failure_publishes_no_earlier_archive() {
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let root = dir.path().join("probe");
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}]}.",
+        )
+        .unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), probe_beam(false)).unwrap();
+        let manifest = BuildManifest {
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+                snapshot: false,
+                snapshot_explicit: true,
+            },
+            applications: vec![
+                ApplicationSection {
+                    name: "probe".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    path: root,
+                },
+                ApplicationSection {
+                    name: "missing".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    path: dir.path().join("does-not-exist"),
+                },
+            ],
+            beam_projects: Vec::new(),
+            native: NativeSection::default(),
+            rust: ResolvedRustBuild::default(),
+            build: ResolvedBuildPolicy::default(),
+            project: ProjectSection::default(),
+            toolchain: ToolchainSection::default(),
+        };
+        let generated = dir.path().join("generated");
+        materialize_for_test(&manifest, dir.path(), &generated)
+            .expect_err("the second application's root does not exist");
+        assert!(
+            !generated
+                .join(".dreamvm/applications/probe-1.0.0.zip")
+                .exists(),
+            "the first archive must not be published before the whole set is valid"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_user_lockfile_is_an_error_but_a_missing_one_is_not() {
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let missing = dir.path().join("Cargo.lock");
+        assert_eq!(read_user_lockfile(&missing, false), Ok(None));
+        let error = read_user_lockfile(&missing, true).expect_err("--locked needs a lock");
+        assert!(error.contains("--locked requires"), "{error}");
+
+        // A directory in the lock's place exists but cannot be read as a file.
+        let unreadable = dir.path().join("dir/Cargo.lock");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let error = read_user_lockfile(&unreadable, false).expect_err("unreadable lock");
+        assert!(error.contains("cannot read"), "{error}");
+
+        std::fs::write(&missing, b"version = 4\n").unwrap();
+        assert_eq!(
+            read_user_lockfile(&missing, false),
+            Ok(Some(b"version = 4\n".to_vec()))
+        );
+    }
+
+    #[test]
+    fn lint_metadata_follows_the_locked_graph_of_the_effective_target() {
+        assert_eq!(
+            cargo_metadata_args("aarch64-unknown-linux-musl"),
+            [
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--filter-platform",
+                "aarch64-unknown-linux-musl"
+            ]
+        );
+    }
+
     #[test]
     fn a_failed_cargo_metadata_skips_the_native_lint_scan_without_failing_the_build() {
         let scratch = cargo_test_tempdir().expect("tempdir");
         let root = scratch.path();
         std::fs::write(root.join("Cargo.toml"), "not [valid toml\n").unwrap();
         assert_eq!(
-            locate_native_sources(root, &sample_manifest_with_natives()),
+            locate_native_sources(
+                root,
+                &sample_manifest_with_natives(),
+                "x86_64-unknown-linux-gnu"
+            ),
             Vec::<(String, PathBuf)>::new()
         );
         assert_eq!(

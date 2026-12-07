@@ -129,6 +129,9 @@ impl Template {
 }
 
 fn create_project(path: &Path, name: &str, template: Template) -> Result<(), String> {
+    if matches!(template, Template::Erlang) {
+        validate_erlang_application_name(name)?;
+    }
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
             return Err(format!("destination already exists: {}", path.display()));
@@ -304,6 +307,18 @@ fn parse_package_name(value: &str) -> Result<String, String> {
         ));
     }
     Ok(value.to_owned())
+}
+
+/// The Erlang starter writes the application and module name as an unquoted
+/// atom, so a reserved word would not scan as an atom.
+fn validate_erlang_application_name(name: &str) -> Result<(), String> {
+    let app = name.replace('-', "_");
+    if ERLANG_RESERVED_WORDS.contains(&app.as_str()) {
+        return Err(format!(
+            "invalid package name {name:?}; `{app}` is an Erlang reserved word and cannot name an Erlang module or application"
+        ));
+    }
+    Ok(())
 }
 
 fn cargo_toml(name: &str) -> String {
@@ -675,6 +690,13 @@ const RUST_KEYWORDS: &[&str] = &[
     "type", "union", "unsafe", "use", "where", "while", "yield",
 ];
 
+/// Reserved tokens of `erl_scan` (OTP `lib/stdlib/src/erl_scan.erl`).
+const ERLANG_RESERVED_WORDS: &[&str] = &[
+    "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
+    "catch", "cond", "div", "else", "end", "fun", "if", "let", "maybe", "not", "of", "or",
+    "orelse", "receive", "rem", "try", "when", "xor",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +717,19 @@ mod tests {
         assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm"));
         assert!(manifest.contains(".dreamvm/source/dreamvm/crates/dreamvm-test"));
         assert!(!manifest.contains(env!("CARGO_MANIFEST_DIR")));
+    }
+
+    #[test]
+    fn erlang_starter_rejects_reserved_word_names_before_creating_anything() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for name in ["if", "end", "maybe", "or"] {
+            let dest = root.path().join(name);
+            let error = create_project(&dest, name, Template::Erlang)
+                .expect_err("reserved word must be rejected");
+            assert!(error.contains("Erlang reserved word"), "{error}");
+            assert!(!dest.exists(), "{name} left a directory behind");
+        }
+        assert!(validate_erlang_application_name("risk-engine").is_ok());
+        assert!(validate_erlang_application_name("ends").is_ok());
     }
 }
