@@ -1,6 +1,6 @@
 //! PIDs of Rust grain activations.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_core_actor::grain::GrainError;
 use dreamvm_core_actor::{
@@ -11,10 +11,38 @@ use dreamvm_core_word::erly_bridge::intern_atom_checked;
 use dreamvm_core_word::{AtomTable, RawWord};
 use erly_symbols::Atom;
 
+use super::lock;
+
+/// Who a grain's process tells that it exited.
+#[derive(Default)]
+enum SeatOwner {
+    /// The activation is still being built.
+    #[default]
+    Starting,
+    /// Stops the activation.
+    Running(Box<dyn FnOnce() + Send>),
+    /// The process exited, or its activation gave the PID back.
+    Gone,
+}
+
 /// The process behind a Rust grain's PID. The grain runs elsewhere, so this one discards its
 /// mail and waits. It exists to answer the signals every live PID must: without it
 /// `process_info/2` and a code purge would wait on the PID forever.
-struct GrainSeat;
+///
+/// It is dropped when the process exits, before any link or monitor hears of it. An exit that
+/// its grain did not ask for, as from `exit(Pid, kill)`, stops the grain.
+struct GrainSeat {
+    owner: Arc<Mutex<SeatOwner>>,
+}
+
+impl Drop for GrainSeat {
+    fn drop(&mut self) {
+        let owner = core::mem::replace(&mut *lock(&self.owner), SeatOwner::Gone);
+        if let SeatOwner::Running(stop) = owner {
+            stop();
+        }
+    }
+}
 
 impl AsyncActorBody for GrainSeat {
     fn poll_turn(&mut self, ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
@@ -29,6 +57,7 @@ pub(crate) struct OwnedGrainPid {
     pid: RawWord,
     /// The `shutdown` atom, the reason the PID's process exits with.
     shutdown: RawWord,
+    owner: Arc<Mutex<SeatOwner>>,
 }
 
 impl OwnedGrainPid {
@@ -57,10 +86,13 @@ impl OwnedGrainPid {
         {
             slot.set_initial_call(module, function, 1);
         }
+        let owner = Arc::default();
         dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
             pid,
             slot_idx,
-            target: SpawnTarget::RustHome(Box::new(GrainSeat)),
+            target: SpawnTarget::RustHome(Box::new(GrainSeat {
+                owner: Arc::clone(&owner),
+            })),
             initial_link: None,
             initial_remote_link: None,
             initial_monitor: None,
@@ -76,6 +108,7 @@ impl OwnedGrainPid {
             dir: Arc::downgrade(dir),
             pid,
             shutdown,
+            owner,
         }))
     }
 
@@ -86,16 +119,39 @@ impl OwnedGrainPid {
             dir: Weak::new(),
             pid: RawWord::local_pid(0, (seq >> 32) as u16, seq as u32),
             shutdown: RawWord::NIL,
+            owner: Arc::default(),
         })
     }
 
     pub(crate) const fn pid(&self) -> RawWord {
         self.pid
     }
+
+    /// Run `stop` if the PID's process exits before this is dropped. It runs on the exiting
+    /// process's scheduler thread, so it must not block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::HandoffFailed`] when the process has already exited.
+    pub(crate) fn on_exit(&self, stop: impl FnOnce() + Send + 'static) -> Result<(), GrainError> {
+        let mut owner = lock(&self.owner);
+        if matches!(*owner, SeatOwner::Gone) {
+            return Err(process_exited());
+        }
+        *owner = SeatOwner::Running(Box::new(stop));
+        Ok(())
+    }
+}
+
+/// What the running turns of a grain whose process exited fail with.
+pub(crate) fn process_exited() -> GrainError {
+    GrainError::HandoffFailed("the grain's process exited".into())
 }
 
 impl Drop for OwnedGrainPid {
     fn drop(&mut self) {
+        let owner = core::mem::replace(&mut *lock(&self.owner), SeatOwner::Gone);
+        drop(owner);
         if let Some(dir) = self.dir.upgrade() {
             // Its scheduler releases the PID when the process exits.
             let _ = dir.send_signal(

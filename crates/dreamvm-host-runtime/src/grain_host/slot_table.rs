@@ -197,15 +197,9 @@ pub(crate) struct SlotActivationClaim {
     key: GrainKey,
     claim_id: u64,
     published: bool,
-    /// Whether this activation replaces one that just stopped, to run the mail it left.
-    succeeds: bool,
 }
 
 impl SlotActivationClaim {
-    pub(crate) const fn succeeds(&self) -> bool {
-        self.succeeds
-    }
-
     /// Publish `handle` at `epoch` as the slot's `Resident` and return the waiters to wake
     /// once the caller holds no lock. A stopped `handle`, or a claim a moved-in grain or the
     /// host's shutdown replaced, publishes nothing and returns `false`.
@@ -374,7 +368,6 @@ impl GrainSlotTable {
                 key: key.clone(),
                 claim_id,
                 published: false,
-                succeeds: false,
             }),
             retired,
         )
@@ -427,7 +420,6 @@ impl GrainSlotTable {
                 key: key.clone(),
                 claim_id,
                 published: false,
-                succeeds: false,
             },
         })
     }
@@ -507,7 +499,6 @@ impl GrainSlotTable {
             key: key.clone(),
             claim_id,
             published: false,
-            succeeds: true,
         })
     }
 
@@ -524,7 +515,11 @@ impl GrainSlotTable {
     }
 
     /// Returns `true` when `key` currently has a live local resident activation.
-    #[cfg(any(feature = "beam-core", feature = "cluster", test))]
+    #[cfg(any(
+        feature = "beam-core",
+        feature = "cluster",
+        all(test, feature = "tokio")
+    ))]
     pub(crate) fn is_live_resident(&self, key: &GrainKey) -> bool {
         let shard = self
             .shard_for(key)

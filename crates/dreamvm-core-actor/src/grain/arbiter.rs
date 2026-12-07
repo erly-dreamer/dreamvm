@@ -134,6 +134,10 @@ impl ActivationSemaphore {
     }
 }
 
+fn epoch_exhausted() -> GrainError {
+    StorageError::CorruptData("grain epoch exhausted".into()).into()
+}
+
 #[derive(Debug)]
 struct LeaseState {
     configured_voters: u32,
@@ -492,7 +496,7 @@ impl<R> ArbiterShard<R> {
             .ok()
             .and_then(next)
             .map(GrainEpoch)
-            .ok_or_else(|| StorageError::CorruptData("grain epoch exhausted".into()).into())
+            .ok_or_else(epoch_exhausted)
     }
 
     /// Shared quorum lease tracker.
@@ -519,7 +523,9 @@ impl<R> ArbiterShard<R> {
     }
 
     /// Mint the epoch of a new activation of `key` and load its stored record, publishing
-    /// nothing: check the quorum, then raise the store's fence.
+    /// nothing: check the quorum, then raise the store's fence. The epoch is above the one
+    /// of the residence the directory has for `key`, which stays until the caller replaces
+    /// it.
     ///
     /// No lock is held while the store runs. The caller owns the only activation of `key` in
     /// progress here and publishes the residence itself.
@@ -536,7 +542,17 @@ impl<R> ArbiterShard<R> {
         now_ms: u64,
     ) -> Result<(GrainEpoch, Option<LoadedGrainRecord>), GrainError> {
         self.quorum.check_policy(options.partition, now_ms)?;
-        let min_epoch = self.mint_min_epoch()?;
+        let mut min_epoch = self.mint_min_epoch()?;
+        if let Some(known) = self.directory.lookup(key)
+            && known.epoch >= min_epoch
+        {
+            min_epoch = known
+                .epoch
+                .as_u64()
+                .checked_add(1)
+                .map(GrainEpoch)
+                .ok_or_else(epoch_exhausted)?;
+        }
         // A grain without durability takes the store's next fence too, though it loads
         // nothing: the activation it replaces may not have written a reminder yet, and must
         // not once it is replaced. Stateless workers replace nobody.

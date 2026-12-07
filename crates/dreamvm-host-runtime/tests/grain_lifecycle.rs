@@ -124,6 +124,128 @@ async fn process_count(vm: &Vm) -> i64 {
         .expect("process count")
 }
 
+/// The processes of the resident Rust grains of type `grain_type`.
+async fn grain_pids(vm: &Vm, grain_type: &str) -> Vec<OwnedTerm> {
+    let mut pids: Vec<OwnedTerm> = vm
+        .node()
+        .eval("erlang", "processes", Vec::<i64>::new(), HANG)
+        .await
+        .expect("processes");
+    let initial_call = OwnedTerm::encode(&Atom::from_static("initial_call")).expect("encode");
+    let mut runs_type = Vec::new();
+    for pid in &pids {
+        let args = vec![pid.clone(), initial_call.clone()];
+        let info: OwnedTerm = vm
+            .node()
+            .eval("erlang", "process_info", args, HANG)
+            .await
+            .expect("process_info answers");
+        let call = info.decode::<(Atom, (Atom, Atom, i64))>();
+        runs_type.push(call.is_ok_and(|(_, (module, function, arity))| {
+            (module.as_str(), function.as_str(), arity) == ("dreamvm_grain", grain_type, 1)
+        }));
+    }
+    let mut runs_type = runs_type.into_iter();
+    pids.retain(|_| runs_type.next() == Some(true));
+    pids
+}
+
+/// Kill the process of the one resident grain of type `grain_type`.
+async fn kill_grain(vm: &Vm, grain_type: &str) {
+    let mut pids = grain_pids(vm, grain_type).await;
+    assert_eq!(pids.len(), 1, "one process per resident grain");
+    let kill = OwnedTerm::encode(&Atom::from_static("kill")).expect("encode");
+    let args = vec![pids.remove(0), kill];
+    let killed: bool = vm
+        .node()
+        .eval("erlang", "exit", args, HANG)
+        .await
+        .expect("exit");
+    assert!(killed);
+}
+
+/// Poll `call` once, which takes it to the mailbox of a resident grain, or to its wait for a
+/// grain that is starting.
+async fn sent(mut call: std::pin::Pin<&mut impl Future>) {
+    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx)));
+    assert!(polled.await.is_pending());
+}
+
+/// Counts its calls. A `true` call then never ends.
+struct Holding;
+
+static HELD: Semaphore = Semaphore::const_new(0);
+
+impl GrainSpec for Holding {
+    const GRAIN_TYPE: &'static str = "holding";
+
+    type Key = String;
+    type State = i64;
+    type Call = bool;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    async fn handle_call(holds: bool, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+        let calls = ctx.update(|n| {
+            *n += 1;
+            *n
+        });
+        if holds {
+            HELD.add_permits(1);
+            std::future::pending::<()>().await;
+        }
+        Ok(calls)
+    }
+}
+
+/// Killing the process of a Rust grain stops the grain: its running turn fails, and the call
+/// waiting behind it, like every later one, gets a new activation with a process of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killing_its_process_stops_a_rust_grain() {
+    let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+    let host = vm.node().grain_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_grain::<Holding>(store.clone())
+        .expect("register");
+    host.register_sync_grain::<SyncTotal<false>>(store)
+        .expect("register sync");
+
+    let grain = host.grain::<Holding>("k").expect("ref");
+    assert_eq!(grain.call(false).await, Ok(1));
+    let mut running = std::pin::pin!(grain.call(true));
+    sent(running.as_mut()).await;
+    HELD.acquire().await.expect("open").forget();
+    let mut queued = std::pin::pin!(grain.call(false));
+    sent(queued.as_mut()).await;
+    kill_grain(&vm, "holding").await;
+    let failed = tokio::time::timeout(HANG, running).await.expect("answered");
+    assert_eq!(
+        failed,
+        Err(GrainError::HandoffFailed(
+            "the grain's process exited".into()
+        ))
+    );
+    let queued = tokio::time::timeout(HANG, queued).await.expect("answered");
+    assert_eq!(queued, Ok(1), "a new activation");
+    assert_eq!(grain.call(false).await, Ok(2));
+    assert_eq!(grain_pids(&vm, "holding").await.len(), 1);
+
+    let sync_grain = host.sync_grain::<SyncTotal<false>>("k").expect("ref");
+    assert_eq!(sync_grain.call_blocking(5, HANG), Ok(5));
+    kill_grain(&vm, "sync_total").await;
+    eventually("the synchronous grain stops", async || {
+        host.info().active_grains == 1
+    })
+    .await;
+    assert_eq!(sync_grain.call_blocking(1, HANG), Ok(1), "a new activation");
+    assert_eq!(grain_pids(&vm, "sync_total").await.len(), 1);
+    vm.stop().await.expect("stop");
+}
+
 /// A Rust grain holds one PID of its VM while it is resident, and gives it back when it
 /// passivates, is evicted, or fails to load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,40 +370,20 @@ async fn a_resident_rust_grain_answers_process_info_and_code_checks() {
         .eval("erlang", "processes", Vec::<i64>::new(), HANG)
         .await
         .expect("processes");
-    let mut seats = 0;
     for pid in pids {
         let lists = OwnedTerm::encode(&Atom::from_static("lists")).expect("encode");
         let runs_old_code: bool = vm
             .node()
-            .eval(
-                "erlang",
-                "check_process_code",
-                vec![pid.clone(), lists],
-                HANG,
-            )
+            .eval("erlang", "check_process_code", vec![pid, lists], HANG)
             .await
             .expect("check_process_code answers");
         assert!(!runs_old_code);
-        let info: OwnedTerm = vm
-            .node()
-            .eval(
-                "erlang",
-                "process_info",
-                vec![
-                    pid,
-                    OwnedTerm::encode(&Atom::from_static("initial_call")).expect("encode"),
-                ],
-                HANG,
-            )
-            .await
-            .expect("process_info answers");
-        if let Ok((_, (module, function, 1))) = info.decode::<(Atom, (Atom, Atom, i64))>()
-            && (module.as_str(), function.as_str()) == ("dreamvm_grain", "total")
-        {
-            seats += 1;
-        }
     }
-    assert_eq!(seats, 1, "the resident grain is one process");
+    assert_eq!(
+        grain_pids(&vm, "total").await.len(),
+        1,
+        "the resident grain is one process"
+    );
     vm.stop().await.expect("stop");
 }
 
@@ -353,6 +455,35 @@ async fn a_waking_grain_counts_against_its_type_until_it_is_ready() {
         WAKING.acquire().await.expect("open").forget();
     }
     assert_eq!(host.semaphore().in_flight(), 0);
+}
+
+/// Evicting a grain suspended in `on_activate` ends the wake: its caller is answered, and its
+/// PID and its place among the waking grains are free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eviction_ends_a_suspended_wake() {
+    let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+    let host = vm.node().grain_host();
+    host.register_grain::<OneWake>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.grain::<OneWake>("k").expect("ref");
+    let idle = process_count(&vm).await;
+    let waking = tokio::spawn({
+        let grain = grain.clone();
+        async move { grain.call(()).await }
+    });
+    WAKING.acquire().await.expect("open").forget();
+
+    let (evicting, key) = (Arc::clone(&host), grain.key().clone());
+    tokio::task::spawn_blocking(move || evicting.evict_without_passivate_blocking(&key, HANG))
+        .await
+        .expect("join")
+        .expect("evicted during its wake");
+    assert_eq!(host.semaphore().in_flight(), 0);
+    assert_eq!(waking.await.expect("join"), Err(GrainError::GrainNotFound));
+    eventually("the PID returns", async || process_count(&vm).await == idle).await;
+    WAKE.add_permits(1);
+    assert_eq!(grain.call(()).await, Ok(()));
+    vm.stop().await.expect("stop");
 }
 
 /// While one grain's store loads it, other grains of every directory and slot shard start.
@@ -478,9 +609,7 @@ async fn a_call_waiting_for_a_start_outlives_a_changed_registration() {
     });
     loading.recv().await.expect("the load starts");
     let mut waiting = std::pin::pin!(grain.call(2));
-    // One poll takes the call to its wait for the slot.
-    let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx)));
-    assert!(polled.await.is_pending());
+    sent(waiting.as_mut()).await;
 
     host.register_grain::<Total<true>>(Arc::new(InMemoryGrainStore::new()))
         .expect("register again");
@@ -518,6 +647,39 @@ async fn a_start_gives_way_to_a_later_activation_elsewhere() {
     assert_eq!(grain.call(1).await, Err(GrainError::GrainNotFound));
     assert_eq!(host.directory().lookup(grain.key()), Some(elsewhere));
     assert_eq!(host.info().total_activations, 0);
+}
+
+/// A grain known to run elsewhere stays known while it fails to start here, and until a start
+/// here supersedes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_start_keeps_the_known_residence() {
+    let (_atoms, host) = standalone_host();
+    let store = HookedStore::new(InMemoryGrainStore::new());
+    host.register_grain::<Total<true>>(store.clone())
+        .expect("register");
+    let grain = host.grain::<Total<true>>("k").expect("ref");
+    let elsewhere = GrainResidence {
+        pid: RawWord::local_pid(0, 0, 1),
+        node_slot: 9,
+        creation: 1,
+        epoch: GrainEpoch(5),
+        schema: 1,
+    };
+    host.directory()
+        .insert_or_adopt(grain.key().clone(), elsewhere);
+    store.hook(|call| {
+        if call.is(At::Before, FaultOp::FenceBumpAndLoad) {
+            return Err(StorageError::Io("no load".into()));
+        }
+        Ok(())
+    });
+    grain.call(1).await.expect_err("the load fails");
+    assert_eq!(host.directory().lookup(grain.key()), Some(elsewhere));
+
+    store.hook(|_| Ok(()));
+    assert_eq!(grain.call(1).await, Ok(1));
+    let here = host.directory().lookup(grain.key()).expect("residence");
+    assert!(here.epoch > elsewhere.epoch, "{here:?}");
 }
 
 /// The longest timeout there is means no deadline, not an overflow.

@@ -137,14 +137,6 @@ impl GrainExitWatch {
             });
     }
 
-    pub(crate) fn sub_live(&self, count: usize) {
-        let _ = self
-            .live_grains
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(count))
-            });
-    }
-
     /// The VM's process `pid` has exited: retire the grain activation it ran, if any, so
     /// the mail it never ran is answered now.
     pub(crate) fn on_process_exit(&self, pid: RawWord) {
@@ -307,11 +299,38 @@ pub(crate) struct BeamGrainType {
     pub runs_as: u64,
 }
 
+/// The wait of a BEAM process for one reply. Once [`Self::cancel`] returns, the reply is
+/// either in the process's mailbox already or never sent.
+#[derive(Default)]
+struct CallerWait {
+    cancelled: Arc<AtomicBool>,
+    delivering: Mutex<()>,
+}
+
+impl CallerWait {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        let _delivered = lock(&self.delivering);
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Send the reply with `send` unless the process stopped waiting.
+    fn deliver(&self, send: impl FnOnce()) {
+        let _delivering = lock(&self.delivering);
+        if !self.is_cancelled() {
+            send();
+        }
+    }
+}
+
 enum PendingCaller {
     Beam {
         caller_pid: RawWord,
         reply_ref: Arc<DetachedTermSlab>,
-        cancelled: Arc<AtomicBool>,
+        wait: Arc<CallerWait>,
         cancel_token: u64,
     },
     Host(ReplyResponder),
@@ -321,7 +340,7 @@ impl PendingCaller {
     /// Whether the caller stopped waiting, so nobody would read the reply.
     fn is_cancelled(&self) -> bool {
         match self {
-            Self::Beam { cancelled, .. } => cancelled.load(Ordering::Acquire),
+            Self::Beam { wait, .. } => wait.is_cancelled(),
             Self::Host(reply) => reply.is_cancelled(),
         }
     }
@@ -339,23 +358,23 @@ impl PendingCaller {
             Self::Beam {
                 caller_pid,
                 reply_ref,
-                cancelled,
+                wait,
                 cancel_token,
             } => {
+                wait.deliver(|| {
+                    let _ = deliver_reply_to_beam_caller(
+                        host, atoms, dir, nodes, caller_pid, &reply_ref, &res,
+                    );
+                });
+                // Until the reply is sent, a caller that gives up has to find its wait.
                 host.beam.remove_cancel_token(cancel_token);
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let _ = deliver_reply_to_beam_caller(
-                    host, atoms, dir, nodes, caller_pid, &reply_ref, &res,
-                );
             }
         }
     }
 }
 
 struct PendingCallCancel {
-    cancelled: Arc<AtomicBool>,
+    wait: Arc<CallerWait>,
     /// The reply a worker thread waits for on the caller's behalf, answered when the caller
     /// stops waiting or the host shuts down.
     awaited: Option<ReplyResponder>,
@@ -716,15 +735,6 @@ impl BeamGrainActor {
             >= self.options.max_queued_requests.max(1)
     }
 
-    /// Refuse a cast this activation has no room for.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn check_room(&self) -> Result<(), GrainError> {
-        if self.is_full(&lock(&self.cell)) {
-            return Err(GrainError::ActivationQueueFull);
-        }
-        Ok(())
-    }
-
     fn release_boot_permit(&self) {
         let permit = lock(&self.boot_permit).take();
         drop(permit);
@@ -947,30 +957,25 @@ impl BeamGrainState {
         removed
     }
 
-    fn clear_all_actor_pids(&self) -> Vec<RawWord> {
-        let mut pids = Vec::new();
-        for stripe in self.actors_by_pid.iter() {
-            let mut map = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
-            pids.extend(map.keys().map(|&raw| RawWord(raw)));
-            map.clear();
-        }
-        let count = pids.len();
-        if count > 0 {
-            let _ =
-                self.live_beam_grain_pids
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                        Some(c.saturating_sub(count))
-                    });
-            if let Some(watch) = self
-                .exit_watch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-            {
-                watch.sub_live(count);
+    /// Stop every activation, answer its work with [`GrainError::GrainNotFound`] and return
+    /// the PIDs. Each stays registered until it is stopped, so a process that exits first
+    /// still has its work answered.
+    fn stop_all_actors(&self, host: &GrainHost) -> Vec<RawWord> {
+        // A worker is among the registered actors until it stops.
+        drop(self.worker_pools.close_all());
+        // Answering a caller may register or look up an activation, so nothing is locked.
+        let actors = core::mem::take(&mut *lock(&self.actors_by_token));
+        let vm = self.vm_handles();
+        for actor in actors.values() {
+            match &vm {
+                Some((atoms, dir, _, nodes)) => {
+                    let stopped = GrainError::GrainNotFound;
+                    abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, &stopped);
+                }
+                None => self.unregister_actor(host, actor),
             }
         }
-        pids
+        actors.values().map(|actor| actor.pid).collect()
     }
 
     fn register_cancel_token(&self, token: u64, entry: PendingCallCancel) {
@@ -987,7 +992,7 @@ impl BeamGrainState {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&token);
         if let Some(entry) = entry {
-            entry.cancelled.store(true, Ordering::Release);
+            entry.wait.cancel();
             if let Some(reply) = entry.awaited {
                 reply.resolve(Err(GrainError::CallTimedOut));
             }
@@ -1085,25 +1090,7 @@ impl BeamGrainState {
                 }
             }
         }
-        // A worker is in its pool and, until it stops, among the registered actors.
-        let mut pids = self.clear_all_actor_pids();
-        pids.extend(self.worker_pools.close(|_| true).iter().map(|w| w.pid));
-        pids.sort_unstable_by_key(|pid| pid.0);
-        pids.dedup();
-        self.actors_by_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-
-        if let Some((atoms, dir, _, _)) = self.vm_handles() {
-            for pid in &pids {
-                if dir.is_alive(*pid) {
-                    let evict =
-                        DetachedTerm::immediate(RawWord::atom(atoms.intern("evict_zombie")));
-                    send_ctrl_to_actor(&atoms, &dir, *pid, evict);
-                }
-            }
-        }
+        let pids = self.stop_all_actors(host);
         let grace = std::time::Instant::now() + Duration::from_millis(50);
         for pid in &pids {
             while core.is_alive_raw(*pid) && std::time::Instant::now() < grace {
@@ -1115,17 +1102,8 @@ impl BeamGrainState {
         }
     }
 
-    pub(crate) fn clear_all_registrations(&self) {
-        drop(self.worker_pools.close(|_| true));
-        let _ = self.clear_all_actor_pids();
-        self.actors_by_token
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.pending_call_cancels
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    pub(crate) fn clear_all_registrations(&self, host: &GrainHost) {
+        self.stop_all_actors(host);
         let types = core::mem::take(&mut *write_lock(&self.types));
         drop(types);
         self.filesystem_stores
@@ -2281,7 +2259,9 @@ impl GrainHost {
         if actor.is_stateless_worker {
             self.beam
                 .worker_pools
-                .discard(&actor.key, |w| w.init_token == actor.init_token);
+                .discard(&actor.key, actor.runs_as, |w| {
+                    w.init_token == actor.init_token
+                });
         }
     }
 
@@ -2320,7 +2300,7 @@ impl GrainHost {
         let (beam_type, claim) = loop {
             let (beam_type, pool) =
                 self.factory_and_pool(&self.beam.types, &self.beam.worker_pools, key, |t| {
-                    t.options.activation
+                    (t.options.activation, t.runs_as)
                 })?;
             if let Some(pool) = pool {
                 let mut started = None;
@@ -2449,7 +2429,7 @@ impl GrainHost {
                 loaded,
                 merging,
                 branch,
-                permit,
+                permit: Some(permit),
             },
         )?;
         let (node_slot, creation) = self.local_slot_and_creation();
@@ -2493,7 +2473,7 @@ impl GrainHost {
         key: &GrainKey,
         successor: Option<SlotActivationClaim>,
         mut mail: Vec<GrainEnvelope>,
-    ) -> Result<(), GrainError> {
+    ) {
         if let Some(claim) = successor
             && let Some(beam_type) = self.beam.get_type(&key.grain_type)
             && matches!(beam_type.options.activation, ActivationMode::Single { .. })
@@ -2507,24 +2487,22 @@ impl GrainHost {
                 for env in mail {
                     abort_envelope(env, &err);
                 }
-                return Err(err);
+                return;
             }
         }
         if mail.is_empty() {
-            return Ok(());
+            return;
         }
         match self.resolve_or_activate_beam(key) {
             Ok(next) => {
                 for env in mail {
                     self.route_to_beam_actor(&next, env, true);
                 }
-                Ok(())
             }
             Err(err) => {
                 for env in mail {
                     abort_envelope(env, &err);
                 }
-                Err(err)
             }
         }
     }
@@ -2577,10 +2555,8 @@ impl GrainHost {
 
     /// Retire the stateless workers an earlier registration of `grain_type` started.
     pub(crate) fn retire_beam_workers(self: &Arc<Self>, grain_type: &Atom) {
-        let retired = self
-            .beam
-            .worker_pools
-            .close(|key| key.grain_type == *grain_type);
+        let current = self.beam.get_type(grain_type).map(|t| t.runs_as);
+        let retired = self.beam.worker_pools.close_superseded(grain_type, current);
         for worker in retired {
             self.force_beam_passivation(&worker);
         }
@@ -2614,14 +2590,6 @@ impl GrainHost {
             }
             return;
         };
-        if env.is_request() && !accepted {
-            let full = actor.is_full(&lock(&actor.cell));
-            if full && actor.owns_grain() {
-                abort_envelope(env, &GrainError::ActivationQueueFull);
-                return;
-            }
-        }
-
         match env {
             GrainEnvelope::Call {
                 chain_id,
@@ -2652,6 +2620,11 @@ impl GrainHost {
                     }
                     return;
                 }
+                if !accepted && actor.is_full(&cell) {
+                    drop(cell);
+                    reply.resolve(Err(GrainError::ActivationQueueFull));
+                    return;
+                }
                 let Err(admitted) = cell.forwarding.route_incoming(GrainEnvelope::Call {
                     chain_id,
                     request_id,
@@ -2669,80 +2642,7 @@ impl GrainHost {
                 }
             }
             GrainEnvelope::Cast { chain_id, payload } => {
-                let cid = chain_id.unwrap_or_else(|| {
-                    ChainId(mint_128_token(
-                        actor.key.stable_hash(),
-                        current_epoch_ms(),
-                        self.next_seq(),
-                    ))
-                });
-                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                if cell.stopped_with.is_some() {
-                    #[cfg(all(feature = "cluster", feature = "tokio"))]
-                    let handoff_ended = cell.handoff == HandoffStage::Ended;
-                    #[cfg(not(all(feature = "cluster", feature = "tokio")))]
-                    let handoff_ended = false;
-                    drop(cell);
-                    #[cfg(all(feature = "cluster", feature = "tokio"))]
-                    if handoff_ended {
-                        let _ = self.dispatch_polyglot_cast(&actor.key, Some(cid), payload);
-                        return;
-                    }
-                    let _ = handoff_ended;
-                    self.retire_exited_beam_actor(actor);
-                    let _ =
-                        deliver_beam_cast_with_retry(self, &atoms, &dir, &actor.key, cid, payload);
-                    return;
-                }
-                if cell.forwarding.stub_reply().is_some() {
-                    drop(cell);
-                    if let Ok(next_actor) = self.next_beam_activation(actor) {
-                        self.route_to_beam_actor(
-                            &next_actor,
-                            GrainEnvelope::Cast {
-                                chain_id: Some(cid),
-                                payload,
-                            },
-                            accepted,
-                        );
-                    }
-                    return;
-                }
-                let Err(admitted) = cell.forwarding.route_incoming(GrainEnvelope::Cast {
-                    chain_id: Some(cid),
-                    payload,
-                }) else {
-                    return;
-                };
-                let (cid, env_id) = self.insert_beam_envelope(actor, &mut cell, admitted);
-                if cell.ready {
-                    drop(cell);
-                    if !deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, env_id) {
-                        let withdrawn = actor
-                            .cell
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .envelopes
-                            .remove(&env_id);
-                        if let Some(BeamInboundKind::Cast {
-                            chain_id: w_cid,
-                            payload_etf,
-                        }) = withdrawn
-                        {
-                            self.retire_exited_beam_actor(actor);
-                            let _ = deliver_beam_cast_with_retry(
-                                self,
-                                &atoms,
-                                &dir,
-                                &actor.key,
-                                w_cid,
-                                payload_etf,
-                            );
-                        }
-                    }
-                } else {
-                    cell.pre_ready_env_ids.push((cid, env_id));
-                }
+                let _ = self.cast_to_beam_actor(actor, chain_id, payload, accepted);
             }
             GrainEnvelope::Reminder { delivery, ack_tx } => {
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2766,6 +2666,13 @@ impl GrainHost {
                                 ack.resolve(Err(err));
                             }
                         }
+                    }
+                    return;
+                }
+                if !accepted && actor.is_full(&cell) {
+                    drop(cell);
+                    if let Some(ack) = ack_tx {
+                        ack.resolve(Err(GrainError::ActivationQueueFull));
                     }
                     return;
                 }
@@ -2889,6 +2796,31 @@ impl GrainHost {
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             GrainEnvelope::FreezeForHandoff { .. } => {}
         }
+    }
+
+    /// Send a cast to `actor`, or to the activation that replaced it. A grain whose queue is
+    /// full refuses it with [`GrainError::ActivationQueueFull`], unless the grain has
+    /// `accepted` it before.
+    pub(crate) fn cast_to_beam_actor(
+        self: &Arc<Self>,
+        actor: &Arc<BeamGrainActor>,
+        chain_id: Option<ChainId>,
+        payload: Vec<u8>,
+        accepted: bool,
+    ) -> Result<(), GrainError> {
+        let Some((atoms, dir, _, _)) = self.beam.vm_handles() else {
+            return Err(GrainError::GrainNotFound);
+        };
+        let key = &actor.key;
+        let cid = chain_id.unwrap_or_else(|| {
+            ChainId(mint_128_token(
+                key.stable_hash(),
+                current_epoch_ms(),
+                self.next_seq(),
+            ))
+        });
+        let first = Some(Arc::clone(actor));
+        deliver_beam_cast_with_retry(self, &atoms, &dir, key, first, cid, payload, accepted)
     }
 
     /// The activation that replaces `stub`, which passivated and now only forwards. A
@@ -3216,7 +3148,9 @@ fn settle_stopped_beam_actor(
 
     let total_waiters =
         drained_frames.len() + drained_envs.len() + inf_waiters.len() + drained_forwarding.len();
+    // A stopping host answers them here: its worker threads may stop first.
     if total_waiters > 4
+        && !host.is_stopped()
         && let Some(host_arc) = exit_watch_for_atoms(atoms).and_then(|w| {
             w.host
                 .read()
@@ -3338,7 +3272,7 @@ fn create_forwarding_responder(host: &GrainHost, caller: Option<PendingCaller>) 
         Some(PendingCaller::Beam {
             caller_pid,
             reply_ref,
-            cancelled,
+            wait,
             cancel_token,
         }) => {
             let host_name = host.node_name_str();
@@ -3355,7 +3289,17 @@ fn create_forwarding_responder(host: &GrainHost, caller: Option<PendingCaller>) 
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            ReplyResponder::from_cancellable_callback(Arc::clone(&cancelled), move |res| {
+            ReplyResponder::from_cancellable_callback(Arc::clone(&wait.cancelled), move |res| {
+                if let Some(aw) = atoms_w
+                    && let Some(at) = aw.upgrade()
+                    && let Some((_, d, _, n)) = lookup_beam_vm_attachment(&at)
+                {
+                    wait.deliver(|| {
+                        let _ = deliver_reply_to_beam_caller_with_node(
+                            &host_name, creation, &at, &d, &n, caller_pid, &reply_ref, &res,
+                        );
+                    });
+                }
                 if let Some(host_arc) = watch_opt.as_ref().and_then(|w| {
                     w.host
                         .read()
@@ -3363,17 +3307,6 @@ fn create_forwarding_responder(host: &GrainHost, caller: Option<PendingCaller>) 
                         .upgrade()
                 }) {
                     host_arc.beam.remove_cancel_token(cancel_token);
-                }
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Some(aw) = atoms_w
-                    && let Some(at) = aw.upgrade()
-                    && let Some((_, d, _, n)) = lookup_beam_vm_attachment(&at)
-                {
-                    let _ = deliver_reply_to_beam_caller_with_node(
-                        &host_name, creation, &at, &d, &n, caller_pid, &reply_ref, &res,
-                    );
                 }
             })
         }
@@ -3930,7 +3863,14 @@ fn impl_bif_dispatch_call<'call>(
     };
     let cancel_token = host.next_seq();
     let cancel_tok_w = env.alloc_u64(cancel_token);
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let wait = Arc::new(CallerWait::default());
+    let caller_pid = env.self_pid;
+    let caller = PendingCaller::Beam {
+        caller_pid,
+        reply_ref: reply_ref_arc,
+        wait: Arc::clone(&wait),
+        cancel_token,
+    };
 
     // 1. Synchronous Rust `SyncGrainSpec` path: offload onto `StorageExecutor` so a BEAM
     //    scheduler OS thread NEVER blocks on synchronous Rust handlers or `FsWalGrainStore`!
@@ -3939,17 +3879,14 @@ fn impl_bif_dispatch_call<'call>(
         host.beam.register_cancel_token(
             cancel_token,
             PendingCallCancel {
-                cancelled: Arc::clone(&cancelled),
+                wait,
                 awaited: Some(reply.clone()),
                 #[cfg(feature = "tokio")]
                 abort_handle: None,
             },
         );
-        let caller_pid = env.self_pid;
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
-        let ref_spawn = Arc::clone(&reply_ref_arc);
-        let cancelled_spawn = Arc::clone(&cancelled);
         host.spawn_blocking_io(move || {
             let _guard = CancelTokenGuard {
                 host: Arc::clone(&host_spawn),
@@ -3963,19 +3900,8 @@ fn impl_bif_dispatch_call<'call>(
             let res = host_spawn
                 .send_sync_call(&key_spawn, Some(cid), request_id, req_etf, reply)
                 .and_then(|()| wait_sync_reply_for(&slot, timeout));
-            if cancelled_spawn.load(Ordering::Acquire) {
-                return;
-            }
             if let Some((at, d, _, n)) = host_spawn.beam.vm_handles() {
-                let _ = deliver_reply_to_beam_caller(
-                    &host_spawn,
-                    &at,
-                    &d,
-                    &n,
-                    caller_pid,
-                    &ref_spawn,
-                    &res,
-                );
+                caller.resolve_bytes(&host_spawn, &at, &d, &n, res);
             }
         });
         let wait_res = (|| -> Result<RawWord, BifErr> {
@@ -4001,11 +3927,8 @@ fn impl_bif_dispatch_call<'call>(
     if (host.is_cluster_active() || host.has_async_type(&key.grain_type))
         && let Some(th) = host.tokio_handle_opt()
     {
-        let caller_pid = env.self_pid;
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
-        let ref_spawn = Arc::clone(&reply_ref_arc);
-        let cancelled_spawn = Arc::clone(&cancelled);
         let join = th.spawn(async move {
             let _guard = CancelTokenGuard {
                 host: Arc::clone(&host_spawn),
@@ -4020,25 +3943,14 @@ fn impl_bif_dispatch_call<'call>(
                 },
                 None => fut.await,
             };
-            if cancelled_spawn.load(Ordering::Acquire) {
-                return;
-            }
             if let Some((at, d, _, n)) = host_spawn.beam.vm_handles() {
-                let _ = deliver_reply_to_beam_caller(
-                    &host_spawn,
-                    &at,
-                    &d,
-                    &n,
-                    caller_pid,
-                    &ref_spawn,
-                    &res,
-                );
+                caller.resolve_bytes(&host_spawn, &at, &d, &n, res);
             }
         });
         host.beam.register_cancel_token(
             cancel_token,
             PendingCallCancel {
-                cancelled: Arc::clone(&cancelled),
+                wait,
                 awaited: None,
                 abort_handle: Some(join.abort_handle()),
             },
@@ -4071,30 +3983,21 @@ fn impl_bif_dispatch_call<'call>(
     host.beam.register_cancel_token(
         cancel_token,
         PendingCallCancel {
-            cancelled: Arc::clone(&cancelled),
+            wait,
             awaited: None,
             #[cfg(feature = "tokio")]
             abort_handle: None,
         },
     );
     if needs_offload {
-        let caller_pid = env.self_pid;
         let host_spawn = Arc::clone(&host);
         let key_spawn = key.clone();
-        let ref_spawn = Arc::clone(&reply_ref_arc);
-        let cancelled_spawn = Arc::clone(&cancelled);
         host.spawn_blocking_io(move || {
-            let caller_entry = PendingCaller::Beam {
-                caller_pid,
-                reply_ref: Arc::clone(&ref_spawn),
-                cancelled: Arc::clone(&cancelled_spawn),
-                cancel_token,
-            };
             let target_actor = match host_spawn.resolve_or_activate_beam(&key_spawn) {
                 Ok(a) => a,
                 Err(err) => {
                     if let Some((at, d, _, n)) = host_spawn.beam.vm_handles() {
-                        caller_entry.resolve_bytes(&host_spawn, &at, &d, &n, Err(err));
+                        caller.resolve_bytes(&host_spawn, &at, &d, &n, Err(err));
                     }
                     return;
                 }
@@ -4110,7 +4013,7 @@ fn impl_bif_dispatch_call<'call>(
                     cid,
                     request_id,
                     req_etf,
-                    caller_entry,
+                    caller,
                 );
             }
         });
@@ -4147,23 +4050,17 @@ fn impl_bif_dispatch_call<'call>(
         }
     };
 
-    let caller_entry = PendingCaller::Beam {
-        caller_pid: env.self_pid,
-        reply_ref: reply_ref_arc,
-        cancelled,
-        cancel_token,
-    };
     enqueue_beam_call_to_actor(
         &host,
         &atoms,
         &dir,
         &nodes,
         &target_actor,
-        env.self_pid,
+        caller_pid,
         cid,
         request_id,
         req_etf,
-        caller_entry,
+        caller,
     );
 
     let wait_res = (|| -> Result<RawWord, BifErr> {
@@ -4431,17 +4328,25 @@ fn ret_journaled_outcome<'call>(
     env.ret_raw(outcome)
 }
 
-/// Reliably deliver a BEAM grain cast across passivation, process exit, or live handoff.
+/// Reliably deliver a BEAM grain cast across passivation, process exit, or live handoff,
+/// trying the activation `first` if given. A full queue refuses it unless the grain has
+/// `accepted` it before.
+#[allow(clippy::too_many_arguments)]
 fn deliver_beam_cast_with_retry(
     host: &Arc<GrainHost>,
     atoms: &AtomTable,
     dir: &PidSlotDirectory,
     key: &GrainKey,
+    mut first: Option<Arc<BeamGrainActor>>,
     cid: ChainId,
     mut payload: Vec<u8>,
+    accepted: bool,
 ) -> Result<(), GrainError> {
     for _attempt in 0..4 {
-        let actor = host.resolve_or_activate_beam(key)?;
+        let actor = match first.take() {
+            Some(actor) => actor,
+            None => host.resolve_or_activate_beam(key)?,
+        };
         actor
             .last_active_mono_ms
             .store(current_monotonic_ms(), Ordering::Release);
@@ -4465,7 +4370,7 @@ fn deliver_beam_cast_with_retry(
             let _ = host.next_beam_activation(&actor)?;
             continue;
         }
-        if actor.is_full(&cell) {
+        if !accepted && actor.is_full(&cell) {
             return Err(GrainError::ActivationQueueFull);
         }
         if !cell.forwarding.is_active() {
@@ -4537,7 +4442,7 @@ fn send_grain_cast(
             host.next_seq(),
         ))
     });
-    deliver_beam_cast_with_retry(host, atoms, dir, key, cid, msg_etf)
+    deliver_beam_cast_with_retry(host, atoms, dir, key, None, cid, msg_etf, false)
 }
 
 /// Read the latest in-cell BEAM grain state and refresh `observed_rev = state_rev`.
@@ -5587,14 +5492,14 @@ fn impl_bif_drain<'call>(
             let Ok(reply_ref_slab) = DetachedTermSlab::from_heap(&env.ctx.heap, ref_raw) else {
                 return BifRet::err(BifErr::SystemLimit);
             };
-            let cancelled = Arc::new(AtomicBool::new(false));
+            let wait = Arc::new(CallerWait::default());
             let cancel_token = host.next_seq();
             // Registered first: the drain may answer before this function returns. A caller
             // that stops waiting gets no late answer, and the moves go on.
             host.beam.register_cancel_token(
                 cancel_token,
                 PendingCallCancel {
-                    cancelled: Arc::clone(&cancelled),
+                    wait: Arc::clone(&wait),
                     awaited: None,
                     abort_handle: None,
                 },
@@ -5602,7 +5507,7 @@ fn impl_bif_drain<'call>(
             let caller = PendingCaller::Beam {
                 caller_pid: env.self_pid,
                 reply_ref: Arc::new(reply_ref_slab),
-                cancelled,
+                wait,
                 cancel_token,
             };
             let host_spawn = Arc::clone(&host);
@@ -9739,19 +9644,20 @@ fn finish_beam_passivation_io(
     };
     host.beam.unregister_actor(host, actor);
 
+    host.record_passivation_pub(&actor.key, actor.epoch);
+
     if pre_envs.is_empty() {
-        host.record_passivation_pub(&actor.key, actor.epoch);
         host.slots.mark_passivated_stub(&actor.key, expires_at_ms);
         resolve_all(done, &Ok(()));
         return "passivated";
     }
 
+    // It passivated, whether or not its successor can start.
+    resolve_all(done, &Ok(()));
     let claimed = successor.is_some();
     let hand_on = move |host: &Arc<GrainHost>, key: &GrainKey| {
-        resolve_all(done, &host.hand_on_beam(key, successor, pre_envs));
+        host.hand_on_beam(key, successor, pre_envs);
     };
-
-    host.record_passivation_pub(&actor.key, actor.epoch);
     if on_blocking_thread || (!claimed && host.slots.is_live_resident(&actor.key)) {
         hand_on(host, &actor.key);
     } else {
@@ -10043,13 +9949,13 @@ pub(crate) mod test_vm {
 mod retirement_tests {
     use std::sync::{Arc, Mutex};
 
-    use dreamvm_core_actor::grain::GrainKey;
+    use dreamvm_core_actor::grain::{ChainId, GrainError, GrainKey};
     use erly_etf::Term;
 
     use super::BeamGrainActor;
     use crate::core_vm::{ExecOutcome, VmIsolate};
     use crate::grain_host::slot_table::ResidentHandle;
-    use crate::grain_host::{GrainHost, ReplyResponder};
+    use crate::grain_host::{GrainEnvelope, GrainHost, ReplyResponder};
 
     const PROBE: &str = r#"
 -module(retirement_probe).
@@ -10086,9 +9992,11 @@ passivate_mid_turn(Token, Done) ->
     Full = (catch add(retirement_probe, 100)),
     Actor ! go,
     asked = receive {first, First} -> First end,
-    {Next, 11} = receive {second, Reply} -> Reply end,
-    true = Next =/= Actor,
-    {full, Full}.
+    {error, activation_queue_full} = Full,
+    case receive {second, Reply} -> Reply end of
+        {Next, 11} when Next =/= Actor -> ran_next;
+        {error, Refused} -> Refused
+    end.
 
 waiting(Pid) ->
     case process_info(Pid, status) of
@@ -10143,43 +10051,123 @@ kill_worker() ->
 
     /// A forced passivation asked for during a turn is answered only once the activation has
     /// passivated after that turn, though a call is queued behind it. That call fills the
-    /// grain's queue, so another is refused, and it runs on the next activation.
+    /// grain's queue, so another is refused. It runs on the next activation if one may start;
+    /// otherwise it alone fails, not the passivation.
     #[test]
     fn a_forced_passivation_waits_for_the_running_turn() {
-        let mut vm = super::test_vm::boot_probe("retirement_probe", PROBE);
+        for (room, second) in [(true, "ran_next"), (false, "activation_queue_full")] {
+            let mut vm = super::test_vm::boot_probe("retirement_probe", PROBE);
+            let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+            let key = GrainKey::from_static("retirement_probe", "k");
+            let actor = resident(&host, &key).expect("resident");
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let done = ReplyResponder::from_callback({
+                let (host, answers, token) =
+                    (Arc::clone(&host), Arc::clone(&answers), actor.init_token);
+                move |res| {
+                    let runs = host.beam.actor_for_token(token).is_some();
+                    answers.lock().expect("answers").push((res, runs));
+                }
+            });
+            let done_token = host.next_seq();
+            super::lock(&actor.cell)
+                .freeze_done_tokens
+                .insert(done_token, done);
+
+            let args = [actor.init_token, done_token]
+                .map(|n| Term::Integer(i32::try_from(n).expect("small")));
+            let mut waking: Vec<_> =
+                std::iter::from_fn(|| host.semaphore().try_acquire().ok()).collect();
+            if room {
+                waking.pop();
+            }
+            let outcome = eval(&mut vm, "passivate_mid_turn", &args);
+            drop(waking);
+            assert!(
+                matches!(&outcome, Term::Atom(a) if a.as_str() == second),
+                "{outcome:?}"
+            );
+            assert_eq!(
+                *answers.lock().expect("answers"),
+                [(Ok(Vec::new()), false)],
+                "answered once, after the activation stopped"
+            );
+        }
+    }
+
+    /// Casts sent at once to a grain with room for one leave one in its queue, and every
+    /// other sender hears that the queue is full.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn concurrent_casts_never_overfill_a_beam_grain() {
+        let vm = super::test_vm::boot_probe("retirement_probe", PROBE);
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
         let key = GrainKey::from_static("retirement_probe", "k");
         let actor = resident(&host, &key).expect("resident");
+        // An activation that is not ready keeps what it is sent.
+        super::lock(&actor.cell).ready = false;
+        let cast = || host.dispatch_polyglot_cast(&key, None, super::REPLY_OK_ETF.to_vec());
+        let start = std::sync::Barrier::new(8);
+        let sent: Vec<_> = std::thread::scope(|scope| {
+            let senders: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        cast()
+                    })
+                })
+                .collect();
+            senders
+                .into_iter()
+                .map(|sender| sender.join().expect("join"))
+                .collect()
+        });
+        assert_eq!(sent.iter().filter(|sent| sent.is_ok()).count(), 1);
+        assert_eq!(cast(), Err(GrainError::ActivationQueueFull));
+        assert!(
+            sent.iter()
+                .all(|sent| matches!(sent, Ok(()) | Err(GrainError::ActivationQueueFull)))
+        );
+        assert_eq!(super::lock(&actor.cell).envelopes.len(), 1);
+    }
+
+    /// Stopping every activation answers the call a stateless worker never ran, with no
+    /// registry locked, and leaves none registered.
+    #[test]
+    fn stopping_the_host_answers_a_workers_queue_unlocked() {
+        let mut vm = super::test_vm::boot_probe("retirement_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        eval(&mut vm, "register_again", &[]);
+        let worker = host
+            .resolve_or_activate_beam(&GrainKey::from_static("pool", "k"))
+            .expect("worker");
+        super::lock(&worker.cell).ready = false;
         let answers = Arc::new(Mutex::new(Vec::new()));
-        let done = ReplyResponder::from_callback({
-            let (host, answers, token) =
-                (Arc::clone(&host), Arc::clone(&answers), actor.init_token);
+        let reply = ReplyResponder::from_callback({
+            let (host, answers) = (Arc::clone(&host), Arc::clone(&answers));
             move |res| {
-                let runs = host.beam.actor_for_token(token).is_some();
-                answers.lock().expect("answers").push((res, runs));
+                let unlocked = host.beam.actors_by_token.try_lock().is_ok();
+                answers.lock().expect("answers").push((res, unlocked));
             }
         });
-        let done_token = host.next_seq();
-        super::lock(&actor.cell)
-            .freeze_done_tokens
-            .insert(done_token, done);
-
-        let args =
-            [actor.init_token, done_token].map(|n| Term::Integer(i32::try_from(n).expect("small")));
-        // No other grain may start: the call behind the passivation still gets the next
-        // activation, as the grain already accepted it.
-        let waking: Vec<_> = std::iter::from_fn(|| host.semaphore().try_acquire().ok()).collect();
-        let full = eval(&mut vm, "passivate_mid_turn", &args);
-        drop(waking);
-        assert!(
-            format!("{full:?}").contains("activation_queue_full"),
-            "{full:?}"
+        host.enqueue_envelope_to_beam_actor(
+            &worker,
+            GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: super::REPLY_OK_ETF.to_vec(),
+                reply,
+            },
         );
+        drop(worker);
+        host.beam.stop_all_actors(&host);
         assert_eq!(
             *answers.lock().expect("answers"),
-            [(Ok(Vec::new()), false)],
-            "answered once, after the activation stopped"
+            [(Err(GrainError::GrainNotFound), true)]
         );
+        assert!(super::lock(&host.beam.actors_by_token).is_empty());
+        let registered = &host.beam.live_beam_grain_pids;
+        assert_eq!(registered.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// Registering a type again with other options passivates its activations and workers;
@@ -10244,10 +10232,9 @@ kill_worker() ->
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
         let done = eval(&mut vm, "kill_worker", &[]);
         assert!(matches!(&done, Term::Atom(a) if a.as_str() == "ok"));
-        let pool = host
-            .beam
-            .worker_pools
-            .pool(&GrainKey::from_static("pool", "k"), 1);
+        let key = GrainKey::from_static("pool", "k");
+        let runs_as = host.beam.get_type(&key.grain_type).expect("type").runs_as;
+        let pool = host.beam.worker_pools.pool(&key, runs_as, 1);
         assert_eq!(pool.snapshot_workers().len(), 1);
     }
 }
@@ -10369,7 +10356,7 @@ kill() ->
 #[cfg(all(test, feature = "tokio"))]
 mod forwarded_waiter_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
@@ -10381,7 +10368,7 @@ mod forwarded_waiter_tests {
     use dreamvm_core_word::{AtomTable, RawWord};
     use tokio::sync::Notify;
 
-    use super::{PendingCaller, create_forwarding_responder};
+    use super::{CallerWait, PendingCaller, create_forwarding_responder};
     use crate::grain_host::{
         GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, encode_grain_bytes,
     };
@@ -10436,12 +10423,12 @@ mod forwarded_waiter_tests {
             .with_heap_mut(|heap| DetachedTermSlab::from_heap(heap, RawWord::small(7)))
             .expect("heap");
         let reply_ref = Arc::new(slab.expect("reply ref"));
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let wait = Arc::new(CallerWait::default());
         for cancel_token in 0..MAX_COALESCED_WAITERS as u64 {
             let caller = PendingCaller::Beam {
                 caller_pid: RawWord::pid(1, 0),
                 reply_ref: Arc::clone(&reply_ref),
-                cancelled: Arc::clone(&cancelled),
+                wait: Arc::clone(&wait),
                 cancel_token,
             };
             send(create_forwarding_responder(&host, Some(caller))).await;
@@ -10454,12 +10441,12 @@ mod forwarded_waiter_tests {
             "every place is taken by a waiting caller"
         );
 
-        cancelled.store(true, Ordering::Release);
+        wait.cancel();
         let (live_reply, live) = ReplyResponder::new_async();
         send(live_reply).await;
         // The turn is still held, so only admitting the live retry can drop these callers.
         tokio::time::timeout(Duration::from_secs(10), async {
-            while Arc::strong_count(&cancelled) > 1 {
+            while Arc::strong_count(&wait) > 1 {
                 tokio::task::yield_now().await;
             }
         })
@@ -10972,12 +10959,13 @@ run() ->
 #[cfg(test)]
 mod awaited_call_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use dreamvm_core_actor::grain::GrainError;
     use dreamvm_core_word::AtomTable;
 
-    use super::PendingCallCancel;
+    use super::{CallerWait, PendingCallCancel};
     use crate::grain_host::{GrainHost, ReplyResponder, wait_sync_reply_for};
 
     /// A worker thread waiting without a deadline for a synchronous grain's reply is released
@@ -10988,11 +10976,11 @@ mod awaited_call_tests {
         let host = GrainHost::get_or_init_for_atoms(&atoms);
         for shutdown in [false, true] {
             let (reply, slot) = ReplyResponder::new_sync();
-            let cancelled = Arc::new(AtomicBool::new(false));
+            let wait = Arc::new(CallerWait::default());
             host.beam.register_cancel_token(
                 9,
                 PendingCallCancel {
-                    cancelled: Arc::clone(&cancelled),
+                    wait: Arc::clone(&wait),
                     awaited: Some(reply),
                     #[cfg(feature = "tokio")]
                     abort_handle: None,
@@ -11007,8 +10995,41 @@ mod awaited_call_tests {
                 GrainError::CallTimedOut
             };
             assert_eq!(waiting.join().expect("join"), Err(released));
-            assert_eq!(cancelled.load(Ordering::Acquire), !shutdown);
+            assert_eq!(wait.is_cancelled(), !shutdown);
         }
+    }
+
+    /// A caller that gives up while its reply is being sent goes on once the reply is in its
+    /// mailbox, where it can discard it. Nothing is sent to it after that.
+    #[test]
+    fn no_reply_is_sent_once_its_caller_gave_up() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let wait = Arc::new(CallerWait::default());
+        host.beam.register_cancel_token(
+            9,
+            PendingCallCancel {
+                wait: Arc::clone(&wait),
+                awaited: None,
+                #[cfg(feature = "tokio")]
+                abort_handle: None,
+            },
+        );
+        let (gave_up_tx, gave_up) = mpsc::channel();
+        let mut canceller = None;
+        wait.deliver(|| {
+            canceller = Some(std::thread::spawn(move || {
+                host.beam.cancel_call_token(9);
+                gave_up_tx.send(()).expect("test waits");
+            }));
+            assert_eq!(
+                gave_up.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "the caller waits for the reply being sent"
+            );
+        });
+        canceller.expect("sent").join().expect("gave up");
+        wait.deliver(|| panic!("the caller no longer waits"));
     }
 }
 

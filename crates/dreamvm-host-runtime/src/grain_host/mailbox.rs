@@ -14,6 +14,7 @@ use std::sync::Arc;
 use dreamvm_core_actor::grain::GrainError;
 use tokio::sync::mpsc;
 
+use super::grain_pid::process_exited;
 use super::{Delivery, GrainEnvelope, ReplyResponder, abort_envelope};
 
 /// One request's place in an activation's mailbox, freed when the request is done.
@@ -37,6 +38,9 @@ pub(crate) struct QueuedMail {
 pub(crate) struct Eviction {
     pub(crate) reason: GrainError,
     pub(crate) done: Option<ReplyResponder>,
+    /// The process behind the activation's PID exited: requests that have not started go to
+    /// the next activation.
+    pub(crate) process_exited: bool,
 }
 
 impl Eviction {
@@ -85,12 +89,29 @@ impl GrainMailbox {
         match env {
             GrainEnvelope::EvictWithoutPassivate { reason, done } if !self.is_closed() => self
                 .evictions
-                .send(Eviction { reason, done })
+                .send(Eviction {
+                    reason,
+                    done,
+                    process_exited: false,
+                })
                 .map(Ok)
-                .map_err(|mpsc::error::SendError(Eviction { reason, done })| {
+                .map_err(|mpsc::error::SendError(Eviction { reason, done, .. })| {
                     GrainEnvelope::EvictWithoutPassivate { reason, done }
                 }),
             env => self.push(env, None).map(Ok),
+        }
+    }
+
+    /// Stops the activation once the process behind its PID exits. It does not keep the
+    /// mailbox open.
+    pub(crate) fn process_exit_eviction(&self) -> impl FnOnce() + Send + 'static {
+        let evictions = self.evictions.clone();
+        move || {
+            let _ = evictions.send(Eviction {
+                reason: process_exited(),
+                done: None,
+                process_exited: true,
+            });
         }
     }
 
@@ -174,10 +195,6 @@ impl MailQueue {
     #[cfg(feature = "cluster")]
     pub(crate) fn len(&self) -> usize {
         self.held.len() + self.rx.len()
-    }
-
-    pub(crate) fn has_held(&self) -> bool {
-        !self.held.is_empty()
     }
 
     pub(crate) fn try_next(&mut self) -> Option<QueuedMail> {

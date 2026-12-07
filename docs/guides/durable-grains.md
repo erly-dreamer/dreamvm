@@ -337,7 +337,10 @@ after a short delay.
 On a VM, each resident Rust grain takes one place in the process table. It shows
 up in `erlang:processes/0` with the initial call `dreamvm_grain:GrainType/1` and
 counts toward the process limit. Messages sent to that PID are discarded: call
-the grain through its reference instead.
+the grain through its reference instead. Killing the process, as with
+`exit(Pid, kill)`, stops the grain without saving it. A running `GrainSpec` turn
+fails with `GrainError::HandoffFailed`, a running `SyncGrainSpec` turn finishes
+first, and waiting or later calls start the grain again.
 
 ## Write a synchronous `SyncGrainSpec` in Rust
 

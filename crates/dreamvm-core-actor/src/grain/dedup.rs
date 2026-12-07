@@ -282,6 +282,11 @@ impl<W> InFlightDedup<W> {
         waiters
     }
 
+    /// Forget a request whose turn never started and return its waiters.
+    pub fn withdraw(&mut self, request_id: RequestId) -> Vec<W> {
+        self.active.remove(&request_id).unwrap_or_default()
+    }
+
     /// Drain all active requests on zombie kill or shutdown abort without caching outcomes.
     pub fn drain_all(&mut self) -> Vec<(RequestId, Vec<W>)> {
         self.active.drain().collect()

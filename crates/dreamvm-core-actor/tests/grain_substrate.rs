@@ -56,6 +56,17 @@ fn grain_directory_keeps_the_first_residence_at_an_epoch() {
     };
     assert_eq!(directory.insert_or_adopt(key.clone(), newer), newer);
     assert_eq!(directory.lookup(&key), Some(newer));
+
+    // An activation is recorded only with a newer epoch, and only once it is published.
+    assert!(!directory.publish_residence(&key, original, || panic!("superseded")));
+    let newest = GrainResidence {
+        epoch: GrainEpoch(12),
+        ..original
+    };
+    assert!(!directory.publish_residence(&key, newest, || false));
+    assert_eq!(directory.lookup(&key), Some(newer));
+    assert!(directory.publish_residence(&key, newest, || true));
+    assert_eq!(directory.lookup(&key), Some(newest));
 }
 
 #[test]

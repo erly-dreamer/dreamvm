@@ -362,7 +362,8 @@ configurations without Tokio:
   grain counts against its type's `max_concurrent_activations` and against the
   node's limit of 256 until it is ready to take turns, which includes loading,
   replay, and `on_activate`. A wake over either limit fails at once with
-  `GrainError::ActivationQueueFull`.
+  `GrainError::ActivationQueueFull`. So do the requests queued on a grain that
+  stopped, if its next activation is over a limit.
 - `tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize`: polls due
   reminders up to `now_epoch_ms` and dispatches them, waking cold target grains
   automatically (also driven periodically by the background host ticker).
@@ -376,9 +377,10 @@ configurations without Tokio:
   requests wait, so steady traffic
   cannot hold the passivation off. A Rust `GrainSpec` grain with requests waiting
   by then saves its state and keeps its activation to run them; a BEAM grain runs
-  them on its next activation. With `ReentrancyPolicy::Interleave`, where a turn
-  may wait for a later request, later requests still start, and the passivation
-  waits for a moment with no turn running. Passivation needs the same admission as a
+  them on its next activation. If that activation cannot start, those requests
+  fail and the passivation still succeeds. With `ReentrancyPolicy::Interleave`,
+  where a turn may wait for a later request, later requests still start, and the
+  passivation, like a branch merge, waits for a moment with no turn running. Passivation needs the same admission as a
   turn: a `PartitionPolicy::Consistency` grain without its quorum lease returns
   the refusal, keeps its activation, and writes nothing. A failed passivation
   returns its error and keeps the grain running with its unsaved state.
@@ -586,7 +588,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `ActivationQueueFull` | Too many grains of the type, or on the node, were waking at once, or the grain already held `max_queued_requests` requests; retry after a short delay. An Erlang or Elixir caller sees `{error, activation_queue_full}` |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
-| `HandoffFailed(String)` | The VM's process limit left no PID for a starting grain (`process limit reached`), a type registered again while one of its grains started, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew) |
+| `HandoffFailed(String)` | The VM's process limit left no PID for a starting grain (`process limit reached`), a type registered again while one of its grains started, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew), or a `GrainSpec` grain whose process was killed while running the call (`the grain's process exited`; calls it had not started run on its next activation) |
 | `NestedInEffect` | `persist`, `schedule_reminder`, or `cancel_reminder` was called inside an effect of a `DurabilityMode::Journal` grain; call it from the handler instead. An Erlang or Elixir grain sees `{error, nested_in_effect}` |
 | `CallTimedOut` | A call's own timeout passed before its reply arrived; an Erlang or Elixir caller sees `{error, timeout}` |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-character atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |

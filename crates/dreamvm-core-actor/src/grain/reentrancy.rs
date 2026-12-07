@@ -72,6 +72,12 @@ impl<E> ReentrancyGate<E> {
         self.active_turns = 0;
         self.suspended_turns = 0;
         self.active_chains.clear();
+        self.drain_queued()
+    }
+
+    /// Return the queued envelopes, oldest first, for the caller to settle. Running turns
+    /// stay counted.
+    pub fn drain_queued(&mut self) -> Vec<E> {
         self.queue.drain(..).map(|item| item.envelope).collect()
     }
 

@@ -1,5 +1,6 @@
 //! Queue limits, control requests and `drain/1` timeouts, seen from inside the host.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -12,8 +13,8 @@ use dreamvm_core_word::AtomTable;
 use tokio::sync::Semaphore;
 
 use super::{
-    GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, SyncGrainCtx, SyncGrainSpec,
-    encode_grain_bytes, run_sync_passivations,
+    GrainCtx, GrainEnvelope, GrainHost, GrainSpec, MergeFn, ReplyResponder, SyncGrainCtx,
+    SyncGrainSpec, SyncTypeEntry, TypeRegistration, encode_grain_bytes, run_sync_passivations,
 };
 
 const HANG: Duration = Duration::from_secs(10);
@@ -21,8 +22,8 @@ const HANG: Duration = Duration::from_secs(10);
 /// Adds each call to its total, after a place in its type's semaphore lets the turn go on.
 struct Held<const VARIANT: u8>;
 
-static STARTED: [Semaphore; 4] = [const { Semaphore::const_new(0) }; 4];
-static RELEASED: [Semaphore; 4] = [const { Semaphore::const_new(0) }; 4];
+static STARTED: [Semaphore; 6] = [const { Semaphore::const_new(0) }; 6];
+static RELEASED: [Semaphore; 6] = [const { Semaphore::const_new(0) }; 6];
 
 impl<const VARIANT: u8> GrainSpec for Held<VARIANT> {
     const GRAIN_TYPE: &'static str = [
@@ -30,11 +31,17 @@ impl<const VARIANT: u8> GrainSpec for Held<VARIANT> {
         "held_evicted",
         "held_drained",
         "held_replaced",
+        "held_replaced_without_room",
+        "held_worker",
     ][VARIANT as usize];
-    const OPTIONS: GrainOptions = GrainOptions::single()
-        .durability(DurabilityMode::Snapshot)
-        .idle_timeout(None)
-        .max_queued_requests(2);
+    const OPTIONS: GrainOptions = if VARIANT == 5 {
+        GrainOptions::stateless_worker(1)
+    } else {
+        GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .idle_timeout(None)
+            .max_queued_requests(2)
+    };
 
     type Key = String;
     type State = i64;
@@ -136,25 +143,113 @@ async fn a_full_grain_passivates_on_request() {
 }
 
 /// Calls a grain accepted before its type was registered again run in order on the
-/// activation that replaces it, though no other grain may start.
+/// activation that replaces it, if one more grain may start. Otherwise they are refused.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replaced_grain_hands_its_calls_on_in_order() {
+    let new_store = [value(10), value(30)];
+    assert_eq!(replace_with_calls_waiting::<3>(1).await, new_store);
+    let refused = [const { Err(GrainError::ActivationQueueFull) }; 2];
+    assert_eq!(replace_with_calls_waiting::<4>(0).await, refused);
+}
+
+/// Register a busy `Held<VARIANT>` again while `room` more grains may start, and return the
+/// answers of the calls of 10 and 20 it accepted before it stopped.
+async fn replace_with_calls_waiting<const VARIANT: u8>(room: usize) -> [Reply; 2] {
     let atoms = Arc::new(AtomTable::with_bootstrap());
-    let (host, key, [first, second]) = full_grain::<3>(&atoms).await;
+    let (host, key, [first, second]) = full_grain::<VARIANT>(&atoms).await;
     let old = host.resolve_or_activate_async(&key).await.expect("handle");
-    host.register_grain::<Held<3>>(Arc::new(InMemoryGrainStore::new()))
+    host.register_grain::<Held<VARIANT>>(Arc::new(InMemoryGrainStore::new()))
         .expect("register again");
     let ((third, third_answer), (fourth, fourth_answer)) = (call(10), call(20));
     old.mail.send_accepted(third).expect("running");
     old.mail.send_accepted(fourth).expect("running");
     let waking: Vec<_> = std::iter::from_fn(|| host.semaphore().try_acquire().ok()).collect();
+    let _waking: Vec<_> = waking.into_iter().skip(room).collect();
 
-    RELEASED[3].add_permits(4);
+    RELEASED[VARIANT as usize].add_permits(4);
     assert_eq!(first.await.expect("answer"), value(1));
     assert_eq!(second.await.expect("answer"), value(3));
-    assert_eq!(third_answer.await.expect("answer"), value(10), "new store");
-    assert_eq!(fourth_answer.await.expect("answer"), value(30));
-    drop(waking);
+    [
+        third_answer.await.expect("answer"),
+        fourth_answer.await.expect("answer"),
+    ]
+}
+
+/// Registering a stateless type again closes its old worker. A call that worker has not
+/// started goes to a new one, though the turn ahead of it still runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_closed_worker_hands_its_waiting_calls_on() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_grain::<Held<5>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = host.grain::<Held<5>>("k").expect("ref").key().clone();
+    let worker = host.resolve_or_activate_async(&key).await.expect("worker");
+    let ((first, first_answer), (second, second_answer)) = (call(1), call(2));
+    worker.mail.deliver(first).expect("running");
+    STARTED[5].acquire().await.expect("open").forget();
+    worker.mail.deliver(second).expect("running");
+    drop(worker);
+
+    host.register_grain::<Held<5>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register again");
+    let started = tokio::time::timeout(HANG, STARTED[5].acquire()).await;
+    started
+        .expect("the new worker takes it")
+        .expect("open")
+        .forget();
+    RELEASED[5].add_permits(2);
+    assert_eq!(first_answer.await.expect("answer"), value(1));
+    assert_eq!(second_answer.await.expect("answer"), value(2));
+}
+
+/// A stateless synchronous grain.
+struct Worker;
+
+impl SyncGrainSpec for Worker {
+    const GRAIN_TYPE: &'static str = "sync_worker";
+    const OPTIONS: GrainOptions = GrainOptions::stateless_worker(1);
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn handle_call((): (), _ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        Ok(())
+    }
+}
+
+/// A call that finds a type just registered again, before its old workers retire, gets a
+/// worker of the new registration, which then outlives their retirement.
+#[test]
+fn a_new_registration_never_uses_an_old_worker_pool() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_sync_grain::<Worker>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let key = host.sync_grain::<Worker>("k").expect("ref").key().clone();
+    let old = host.resolve_or_activate_sync(&key).expect("old worker");
+
+    let store = Arc::new(InMemoryGrainStore::new());
+    {
+        let mut types = host.sync_types.write().expect("types");
+        let replaced = types.get(&key.grain_type).map(|old| old.registration());
+        let registration = TypeRegistration::new::<Worker>(&host, Worker::OPTIONS, store, replaced);
+        let entry = SyncTypeEntry::<Worker> {
+            registration,
+            _marker: PhantomData,
+        };
+        types.insert(key.grain_type.clone(), Arc::new(entry));
+    }
+    let new = host.resolve_or_activate_sync(&key).expect("new worker");
+    assert!(!Arc::ptr_eq(&old, &new));
+    host.retire_superseded(&key.grain_type);
+    let next = host.resolve_or_activate_sync(&key).expect("worker");
+    assert!(Arc::ptr_eq(&new, &next));
 }
 
 /// Waits in a `false` call for a `true` call.
@@ -164,6 +259,7 @@ static MET: Semaphore = Semaphore::const_new(0);
 
 impl GrainSpec for Meeting {
     const GRAIN_TYPE: &'static str = "meeting";
+    const MERGE: Option<MergeFn<()>> = Some(|_, _, _| Ok(()));
     const OPTIONS: GrainOptions = GrainOptions::single()
         .reentrancy(ReentrancyPolicy::Interleave)
         .idle_timeout(None);
@@ -186,40 +282,48 @@ impl GrainSpec for Meeting {
     }
 }
 
-/// A turn of an interleaving grain may wait for a later call, so a forced passivation that
-/// waits for the turn lets that call in.
+/// A turn of an interleaving grain may wait for a later call, so a merge or a forced
+/// passivation that waits for the turn lets that call in.
 #[tokio::test(flavor = "current_thread")]
-async fn a_forced_passivation_lets_interleaved_calls_in() {
+async fn pending_control_lets_interleaved_calls_in() {
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let host = GrainHost::get_or_init_for_atoms(&atoms);
     host.register_grain::<Meeting>(Arc::new(InMemoryGrainStore::new()))
         .expect("register");
     let key = host.grain::<Meeting>("k").expect("ref").key().clone();
-    let handle = host.resolve_or_activate_async(&key).await.expect("start");
-    let (done, passivated) = ReplyResponder::new_async();
-    let mut answers = vec![passivated];
-    let mut mail = vec![GrainEnvelope::PassivateIfIdle {
+    let merge = |done| GrainEnvelope::MergeBranches {
+        branches: Vec::new(),
+        done,
+        activate: true,
+    };
+    let passivate = |done| GrainEnvelope::PassivateIfIdle {
         force: true,
         now_mono_ms: 0,
         done: Some(done),
-    }];
-    for (place, arrives) in [(0, false), (2, true)] {
-        let (reply, answer) = ReplyResponder::new_async();
-        let call = GrainEnvelope::Call {
-            chain_id: ChainId(place as u128 + 1),
-            request_id: None,
-            payload: encode_grain_bytes(&arrives).expect("encode"),
-            reply,
-        };
-        mail.insert(place, call);
-        answers.push(answer);
-    }
-    for env in mail {
-        handle.mail.deliver(env).expect("running");
-    }
-    for answer in answers {
-        let answer = tokio::time::timeout(HANG, answer).await;
-        assert!(answer.expect("no wedge").expect("answer").is_ok());
+    };
+    for control in [merge as fn(ReplyResponder) -> GrainEnvelope, passivate] {
+        let handle = host.resolve_or_activate_async(&key).await.expect("start");
+        let (done, served) = ReplyResponder::new_async();
+        let mut answers = vec![served];
+        let mut mail = vec![control(done)];
+        for (place, arrives) in [(0, false), (2, true)] {
+            let (reply, answer) = ReplyResponder::new_async();
+            let call = GrainEnvelope::Call {
+                chain_id: ChainId(place as u128 + 1),
+                request_id: None,
+                payload: encode_grain_bytes(&arrives).expect("encode"),
+                reply,
+            };
+            mail.insert(place, call);
+            answers.push(answer);
+        }
+        for env in mail {
+            handle.mail.deliver(env).expect("running");
+        }
+        for answer in answers {
+            let answer = tokio::time::timeout(HANG, answer).await;
+            assert!(answer.expect("no wedge").expect("answer").is_ok());
+        }
     }
 }
 

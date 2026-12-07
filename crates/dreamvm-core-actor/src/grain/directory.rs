@@ -124,6 +124,29 @@ impl GrainDirectory {
         residence
     }
 
+    /// Record `residence` if empty or strictly newer in [`GrainEpoch`], together with the
+    /// activation that `publish` makes reachable. `publish` runs with `key`'s stripe locked,
+    /// so no other residence of `key` lands between the two; it must not use this directory.
+    ///
+    /// Returns `false` and leaves the directory as it was when a residence at least as new
+    /// is known, without running `publish`, or when `publish` returns `false`.
+    pub fn publish_residence(
+        &self,
+        key: &GrainKey,
+        residence: GrainResidence,
+        publish: impl FnOnce() -> bool,
+    ) -> bool {
+        let residences = &mut self.stripe_for(key).lock().residences;
+        let superseded = residences
+            .get(key)
+            .is_some_and(|known| known.epoch >= residence.epoch);
+        if superseded || !publish() {
+            return false;
+        }
+        residences.insert(key.clone(), residence);
+        true
+    }
+
     /// Remove `key` unconditionally from the local cache.
     pub fn invalidate(&self, key: &GrainKey) -> Option<GrainResidence> {
         self.stripe_for(key).lock().residences.remove(key)
