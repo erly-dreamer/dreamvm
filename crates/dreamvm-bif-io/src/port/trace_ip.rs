@@ -118,6 +118,8 @@ impl Inner {
         let diff = self.stop as isize - self.start as isize;
         let cap = self.capacity as isize;
         if diff == -1 || diff == cap - 1 {
+            // The count is the frame's 32-bit field; `put_be32(get_be(..) + 1, ..)` in
+            // the C driver wraps it at `2^32` drops, and so does this.
             if let Some(top) = self.queue[self.stop].as_mut() {
                 let count = u32::from_be_bytes([top.bin[1], top.bin[2], top.bin[3], top.bin[4]]);
                 top.bin[1..5].copy_from_slice(&count.wrapping_add(1).to_be_bytes());

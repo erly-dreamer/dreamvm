@@ -1861,6 +1861,12 @@ impl CorePortHost {
         retire_meta_in(&self.table, &self.metas, port);
     }
 
+    /// Drops the published metadata of every port that is no longer live.
+    fn prune_closed_metas(&self) {
+        lock_poisoned(&self.metas)
+            .retain(|&raw, meta| !meta.published || self.table.port_info(RawWord(raw)).is_some());
+    }
+
     /// `open_port({fd, In, Out}, Opts)`: a port over the VM's own descriptors, as
     /// the `fd` driver opens one (`sys_drivers.c` `fd_start`). `peer`'s
     /// `standard_io` connection is `{fd, 0, 1}`. Only the standard streams can be
@@ -2575,9 +2581,7 @@ impl CorePortHost {
     pub fn port_name_and_os_pid(&self, port: RawWord) -> Option<(Vec<u8>, Option<u32>)> {
         // A closing port still answers `port_info` while it flushes.
         self.table.port_info(port)?;
-        if let Ok(g) = self.metas.lock()
-            && let Some(m) = g.get(&port.0)
-        {
+        if let Some(m) = lock_poisoned(&self.metas).get(&port.0) {
             return Some((m.name_label.clone(), m.os_pid));
         }
         let drv_name = self.table.port_driver_name(port).unwrap_or("port");
@@ -2599,7 +2603,7 @@ impl CorePortHost {
         let mut cells = self.data.lock().unwrap_or_else(|e| e.into_inner());
         // Keep the table from outliving its ports: drop the cells of closed ports
         // once the table is larger than the set of live ports could explain.
-        if cells.len() >= 64 && cells.len() >= 2 * self.live_ports().len().max(1) {
+        if cells.len() >= 64 && cells.len() >= 2 * self.table.live_port_count().max(1) {
             cells.retain(|&word, _| self.table.port_info(RawWord(word)).is_some());
         }
         cells.insert(port.0, data);
@@ -2710,10 +2714,8 @@ impl CorePortHost {
         let closed_count = self
             .table
             .on_linked_process_exit(dead_pid, reason, &deferred);
-        if closed_count > 0
-            && let Ok(mut g) = self.metas.lock()
-        {
-            g.retain(|&raw, meta| !meta.published || self.table.port_info(RawWord(raw)).is_some());
+        if closed_count > 0 {
+            self.prune_closed_metas();
         }
         deferred.into_notices()
     }
@@ -2728,10 +2730,8 @@ impl CorePortHost {
         let closed_count =
             self.table
                 .on_linked_process_exit(dead_pid, reason, self.trap_host.as_ref());
-        if closed_count > 0
-            && let Ok(mut g) = self.metas.lock()
-        {
-            g.retain(|&raw, meta| !meta.published || self.table.port_info(RawWord(raw)).is_some());
+        if closed_count > 0 {
+            self.prune_closed_metas();
         }
         closed_count
     }
@@ -3939,8 +3939,10 @@ pub fn parse_core_open_port_args(
                 opts.env = read_raw_env_list(src, val, encoding).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.busy_limits_port {
                 if val.as_atom() == Some(port_atoms.disabled) {
-                    opts.high_watermark = usize::MAX / 2;
-                    opts.low_watermark = usize::MAX / 4;
+                    // `disabled` is the all-ones limit on both sides (`erl_bif_port.c`), which
+                    // no pending byte count reaches.
+                    opts.high_watermark = usize::MAX;
+                    opts.low_watermark = usize::MAX;
                 } else if let Some(pair_lims) = read_tuple_elems(src, val)
                     && pair_lims.len() == 2
                 {
@@ -6169,5 +6171,115 @@ mod tests {
                 "shared reaper must reap closed child pid {os_pid} without leaving a zombie"
             );
         }
+    }
+
+    /// `{busy_limits_port, disabled}` is the all-ones limit on both sides
+    /// (`low = high = ERL_DRV_BUSY_MSGQ_DISABLED`), not a finite threshold, and
+    /// that limit is not accepted as an explicit pair.
+    #[test]
+    fn disabled_port_busy_limits_are_the_all_ones_limit_on_both_sides() {
+        use dreamvm_core_bif::RegionOwnerBifExt;
+        use dreamvm_core_heap::region::RegionOwner;
+
+        let atoms = AtomTable::with_bootstrap();
+        let port_atoms = CorePortAtoms::new(&atoms);
+        let mut owner = RegionOwner::with_capacity(512, 16);
+        owner
+            .with_bif_ctx(|ctx| {
+                let name = ctx.heap.alloc_tuple(&[
+                    RawWord::atom(port_atoms.fd),
+                    RawWord::small(0),
+                    RawWord::small(1),
+                ]);
+                let pair = ctx
+                    .heap
+                    .alloc_tuple(&[RawWord::small(8), RawWord::small(32)]);
+                let mut parse = |limits: RawWord| {
+                    let opt = ctx
+                        .heap
+                        .alloc_tuple(&[RawWord::atom(port_atoms.busy_limits_port), limits]);
+                    let opts = ctx.heap.alloc_cons(opt, RawWord::NIL);
+                    parse_core_open_port_args(&ctx.heap, name, opts, &atoms, &port_atoms)
+                };
+                let (_, opts) = parse(RawWord::atom(port_atoms.disabled)).expect("disabled");
+                assert_eq!(
+                    (opts.high_watermark, opts.low_watermark),
+                    (usize::MAX, usize::MAX)
+                );
+                let (_, opts) = parse(pair).expect("a finite pair");
+                assert_eq!((opts.high_watermark, opts.low_watermark), (32, 8));
+            })
+            .unwrap();
+    }
+
+    /// Port metadata is read, pruned and retired through the same recovering
+    /// lock, so a panic that poisoned it does not strand the metadata of a port
+    /// that closed.
+    #[test]
+    fn port_metadata_is_pruned_through_a_poisoned_lock() {
+        let (host, owner_pid, _dir) = test_host(4);
+        let port = host
+            .open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("open ram_file port");
+        let metas = Arc::clone(&host.metas);
+        let poisoner = std::thread::spawn(move || {
+            let _guard = metas.lock().expect("lock before the panic");
+            panic!("poison the port metadata lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(host.metas.is_poisoned());
+
+        let label = lock_poisoned(&host.metas)
+            .get(&port.0)
+            .map(|meta| meta.name_label.clone())
+            .expect("metadata of the open port");
+        assert_eq!(host.port_name_and_os_pid(port), Some((label, None)));
+
+        let normal = DetachedTerm::immediate(RawWord::atom(host.atoms.normal));
+        assert_eq!(host.on_linked_process_exit(owner_pid, &normal), 1);
+        assert!(
+            !lock_poisoned(&host.metas).contains_key(&port.0),
+            "the closed port's metadata is pruned despite the poison"
+        );
+    }
+
+    /// The data cells of closed ports are dropped once the table is more than
+    /// twice the number of live ports, judged from the live count alone.
+    #[test]
+    fn port_data_cells_of_closed_ports_are_swept_once_they_outnumber_live_ports() {
+        let (host, owner_pid, _dir) = test_host(80);
+        let open = || {
+            host.open_port(
+                0,
+                owner_pid,
+                CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
+                CorePortOpenOpts::default(),
+            )
+            .expect("open ram_file port")
+        };
+        let data = || DetachedTerm::immediate(RawWord::small(7));
+        let ports: Vec<RawWord> = (0..66).map(|_| open()).collect();
+        for &port in &ports {
+            assert!(host.set_port_data(port, data()));
+        }
+        assert_eq!(lock_poisoned(&host.data).len(), 66);
+
+        let (survivor, closed) = ports.split_last().expect("ports");
+        for &port in closed {
+            host.close_port(port, host.atoms.normal).expect("close");
+        }
+        assert!(host.set_port_data(*survivor, data()));
+        assert_eq!(
+            lock_poisoned(&host.data)
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![survivor.0]
+        );
     }
 }

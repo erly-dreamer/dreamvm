@@ -24,11 +24,16 @@ pub(crate) enum OptShape {
     /// An `unsigned int`, as `GET_UINT` accepts it. `TCP_USER_TIMEOUT` is the
     /// only option OTP reads this way.
     Uint,
-    /// A NUL-padded string of at most `max - 1` bytes, written from a charlist
-    /// or a binary and read back as a charlist. `strip_nul` drops a trailing
-    /// NUL the kernel reported, which OTP does for `TCP_CONGESTION` and not
-    /// for `SO_BINDTODEVICE`.
-    Str { max: usize, strip_nul: bool },
+    /// A NUL-padded string written from a charlist or a binary of at most
+    /// `write_max - 1` bytes and read back as a charlist from a `read_max`-byte
+    /// buffer. OTP gives `SO_BINDTODEVICE` one more byte to read than to write.
+    /// `strip_nul` drops a trailing NUL the kernel reported, which OTP does for
+    /// `TCP_CONGESTION` and not for `SO_BINDTODEVICE`.
+    Str {
+        write_max: usize,
+        read_max: usize,
+        strip_nul: bool,
+    },
 }
 
 /// Whether the kernel option can be written, read, or both.
@@ -128,7 +133,8 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
         libc::SOL_SOCKET,
         libc::SO_BINDTODEVICE,
         OptShape::Str {
-            max: libc::IFNAMSIZ,
+            write_max: libc::IFNAMSIZ,
+            read_max: libc::IFNAMSIZ + 1,
             strip_nul: false
         }
     ),
@@ -430,7 +436,8 @@ pub(super) const PLAIN_TCP_OPTIONS: &[PlainOpt] = &[
         libc::IPPROTO_TCP,
         libc::TCP_CONGESTION,
         OptShape::Str {
-            max: TCP_CONGESTION_NAME_MAX + 1,
+            write_max: TCP_CONGESTION_NAME_MAX + 1,
+            read_max: TCP_CONGESTION_NAME_MAX + 1,
             strip_nul: true
         }
     ),
@@ -774,4 +781,29 @@ pub(crate) fn ip_tos_name(
     codes
         .iter()
         .find_map(|(name, candidate)| (*candidate == value).then_some(*name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `esock_setopt_so_bindtodevice` admits `IFNAMSIZ - 1` bytes plus the NUL,
+    /// while `esock_getopt_so_bindtodevice` reads into `IFNAMSIZ + 1` bytes.
+    #[test]
+    fn bind_to_device_reads_one_byte_more_than_it_writes() {
+        let row = PLAIN_SOCKET_OPTIONS
+            .iter()
+            .find(|opt| opt.name == "bindtodevice")
+            .expect("bindtodevice row");
+        let OptShape::Str {
+            write_max,
+            read_max,
+            strip_nul,
+        } = row.shape
+        else {
+            panic!("bindtodevice is a string option");
+        };
+        assert_eq!((write_max, read_max), (libc::IFNAMSIZ, libc::IFNAMSIZ + 1));
+        assert!(!strip_nul);
+    }
 }

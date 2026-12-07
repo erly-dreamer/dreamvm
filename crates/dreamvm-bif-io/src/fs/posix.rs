@@ -138,6 +138,21 @@ mod tests {
         );
     }
 
+    /// A native `ENOSYS` is `Unsupported` to Rust, but OTP names it `enosys`; only
+    /// a synthetic unsupported error, which has no errno, is `enotsup`.
+    #[cfg(unix)]
+    #[test]
+    fn native_enosys_keeps_its_name_and_synthetic_unsupported_is_enotsup() {
+        assert_eq!(
+            io_error_to_posix(&io::Error::from_raw_os_error(libc::ENOSYS)),
+            PosixError::Enosys
+        );
+        assert_eq!(
+            io_error_to_posix(&kind_err(io::ErrorKind::Unsupported)),
+            PosixError::Enotsup
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn unnamed_native_errno_preserves_numeric_identity() {

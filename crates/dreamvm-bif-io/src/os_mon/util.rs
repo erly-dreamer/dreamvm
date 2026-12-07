@@ -56,10 +56,12 @@ pub struct CpuDelta {
 /// in step. `old` is matched by CPU id; a CPU absent from `old` (first call,
 /// or a newly onlined CPU) diffs against zero, the clause OTP's
 /// `cpu_util_diff` uses when a new CPU appears. Linux counters only ever
-/// advance, so the backwards and 32-bit-wrap handling in OTP's `val_diff` is
-/// a no-op here on 64-bit jiffy counters; a defensive `saturating_sub` keeps
-/// a non-monotonic read (which "should never happen" per OTP's own comment)
-/// from underflowing.
+/// advance; a counter that steps backwards (iowait and idle occasionally do)
+/// contributes no jiffies, so a one-step decrease is `0` as OTP's Linux
+/// `val_diff` treats it. OTP reads a larger decrease between 32-bit values as a
+/// 32-bit wrap and adds `2^32`, which would report a window of billions of
+/// jiffies for what is a counter glitch on 64-bit `/proc/stat` values; this
+/// diff keeps it at `0` instead.
 ///
 /// A CPU whose counters did not advance at all is charged one `user` jiffy,
 /// as `cpu_util_diff` does for a caller that samples again immediately. Every
@@ -536,6 +538,25 @@ mod tests {
     }
 
     #[test]
+    fn a_counter_that_steps_back_contributes_no_jiffies() {
+        // `user` steps back one jiffy and `idle` a hundred; only `kernel` advances.
+        // A decrease is no work (neither wraps into a 2^32 window), so the delta
+        // is the kernel's seven jiffies alone.
+        let old = [cpu(0, 100, 10, 1_000)];
+        let new = [cpu(0, 99, 17, 900)];
+        let [delta] = diff(&new, &old).try_into().expect("one CPU");
+        let jiffies = |states: &[(&str, u64)], name: &str| {
+            states
+                .iter()
+                .find(|(state, _)| *state == name)
+                .map(|(_, jiffies)| *jiffies)
+        };
+        assert_eq!(jiffies(&delta.busy, "user"), Some(0));
+        assert_eq!(jiffies(&delta.busy, "kernel"), Some(7));
+        assert_eq!(jiffies(&delta.non_busy, "idle"), Some(0));
+    }
+
+    #[test]
     fn first_call_diffs_against_empty_old_since_boot() {
         // An empty old snapshot (first call) diffs against zero, i.e. the
         // since-boot totals -- OTP's documented "garbage" first value.
@@ -1006,12 +1027,17 @@ mod shapers {
         disksup_disk_info_from(&disks)
     }
 
-    /// Shape immediate disk info from an already collected filesystem sample.
+    /// Shape immediate disk info from an already collected filesystem sample. A scan
+    /// that found no filesystem answers `[{"", 0, 0, 0}]`, as the running service's
+    /// aggregate request does.
     #[must_use]
     pub fn disksup_disk_info_from(disks: &[DiskUsage]) -> EtfTerm {
         if disks.is_empty() {
+            // The running service forwards an empty path for the aggregate request and
+            // `dummy_reply({get_disk_info, Path})` echoes it; `"none"` belongs to the
+            // reply of a service that is not running.
             return list_of(vec![EtfTerm::Tuple(vec![
-                string_term("none"),
+                string_term(""),
                 integer_term(0),
                 integer_term(0),
                 integer_term(0),
@@ -1053,6 +1079,19 @@ mod shapers {
             assert_eq!(
                 basic_memory_bytes(&mi),
                 Some((16_384_000 * 1024, (16_384_000 - 2_048_000) * 1024))
+            );
+        }
+
+        #[test]
+        fn an_empty_aggregate_scan_answers_the_empty_path_like_the_running_service() {
+            assert_eq!(
+                disksup_disk_info_from(&[]),
+                list_of(vec![EtfTerm::Tuple(vec![
+                    string_term(""),
+                    integer_term(0),
+                    integer_term(0),
+                    integer_term(0),
+                ])])
             );
         }
 

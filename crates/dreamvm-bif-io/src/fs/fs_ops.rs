@@ -514,6 +514,11 @@ pub fn read_link(path: &Path) -> Result<Vec<u8>, PosixError> {
 /// `prim_file:list_dir`).
 ///
 /// Reference: `prim_file:list_dir/1` -> `prim_file_nif.c:efile_listdir`.
+///
+/// An error while reading the entries fails the listing. `efile_list_dir` reads
+/// `NULL` from `readdir` as the end of the directory and answers the names
+/// collected so far as a success, whether that `NULL` is the end or an error;
+/// DREAM reports the error instead of a silently truncated listing.
 pub fn list_dir(path: &Path) -> Result<Vec<Vec<u8>>, PosixError> {
     let rd = std::fs::read_dir(path).map_err(|e| io_error_to_posix(&e))?;
     let mut names = Vec::new();

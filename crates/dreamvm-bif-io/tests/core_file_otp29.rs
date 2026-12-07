@@ -171,12 +171,7 @@ fn core_file_full_lifecycle_and_otp29_posix_parity() {
             "prim_file",
             "read_info_nif",
             2,
-            |ctx| {
-                vec![
-                    alloc_binary_raw(&mut ctx.heap, &p_a),
-                    RawWord::atom(ATOM_TRUE),
-                ]
-            },
+            |ctx| vec![alloc_binary_raw(&mut ctx.heap, &p_a), RawWord::small(1)],
         );
         let idx = info_w.ptr_index();
         assert_eq!(owner.young[idx + 2], RawWord::small(19));
@@ -1678,4 +1673,358 @@ fn a_bad_argument_raises_badarg_before_an_oversized_native_name_is_refused() {
             );
         }
     });
+}
+
+/// Renders a result term the way `io:format("~w", [Term])` does, for the shapes
+/// the native file calls answer: atoms, integers, lists, tuples and binaries.
+fn render_term(owner: &RegionOwner, atoms: &AtomTable, w: RawWord) -> String {
+    use dreamvm_core_word::TAG_TUPLE;
+    if w == RawWord::NIL {
+        return "[]".to_owned();
+    }
+    if let Some(n) = w.as_small() {
+        return n.to_string();
+    }
+    if let Some(atom) = w.as_atom() {
+        let known = [
+            "ok",
+            "error",
+            "no_translation",
+            "einval",
+            "badarg",
+            "enoent",
+            "enotsup",
+            "eisdir",
+            "file_info",
+        ];
+        return known
+            .into_iter()
+            .find(|name| atoms.intern(name) == atom)
+            .unwrap_or("<unknown atom>")
+            .to_owned();
+    }
+    if w.tag() == TAG_CONS {
+        let mut items = Vec::new();
+        let mut cur = w;
+        while cur.tag() == TAG_CONS {
+            items.push(render_term(owner, atoms, owner.young[cur.ptr_index()]));
+            cur = owner.young[cur.ptr_index() + 1];
+        }
+        return format!("[{}]", items.join(","));
+    }
+    if w.tag() == TAG_TUPLE {
+        let idx = w.ptr_index();
+        let arity = RawWord::header_payload(owner.young[idx].0);
+        let items: Vec<String> = (1..=arity)
+            .map(|i| render_term(owner, atoms, owner.young[idx + i]))
+            .collect();
+        return format!("{{{}}}", items.join(","));
+    }
+    let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
+    let Some(bytes) = read_binary(&read, read.brand(w)) else {
+        return "<opaque>".to_owned();
+    };
+    let bytes: Vec<String> = bytes.as_slice().iter().map(u8::to_string).collect();
+    format!("<<{}>>", bytes.join(","))
+}
+
+fn call_file_term(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    ets: &EtsRegistry,
+    (module, name, arity): (&str, &str, u8),
+    build_args: impl FnOnce(&mut BifCtx<'_>) -> Vec<RawWord>,
+) -> String {
+    let w = call_file(owner, atoms, ets, module, name, arity, build_args);
+    render_term(owner, atoms, w)
+}
+
+/// Native integer and name arguments follow `prim_file_nif.c`: `enif_get_int`
+/// admits a C `int` and nothing else, and a name that is not a binary, or holds an
+/// interior NUL, is `{error, einval}` from `efile_marshal_path` once the other
+/// arguments have been admitted.
+#[test]
+fn native_calls_admit_c_ints_and_refuse_bad_names_with_einval() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("probe.bin");
+    std::fs::write(&file, b"x").unwrap();
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(8192, 512);
+    let not_a_name = RawWord::atom(atoms.intern("not_a_name"));
+    let zero = RawWord::small(0);
+
+    with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+        // `get_device_cwd_nif/1` decodes its drive with `enif_get_int`.
+        assert_eq!(
+            call_file_term(
+                &mut owner,
+                &atoms,
+                &ets,
+                ("prim_file", "get_device_cwd_nif", 1),
+                |_| vec![zero]
+            ),
+            "{error,enotsup}"
+        );
+        for bad_drive in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+            let ret = call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                RawWord::NIL,
+                ("prim_file", "get_device_cwd_nif", 1),
+                |ctx| {
+                    vec![dreamvm_core_heap::bigint::from_i64(
+                        &mut ctx.heap,
+                        bad_drive,
+                    )]
+                },
+            );
+            assert_eq!(
+                ret.into_result().unwrap_err(),
+                BifErr::BadArg,
+                "{bad_drive}"
+            );
+        }
+
+        // `read_info_nif/2` decodes FollowLinks with `enif_get_int`: a boolean, or an
+        // integer wider than `int`, is badarg.
+        for bad_follow in [RawWord::atom(ATOM_TRUE), RawWord::atom(ATOM_FALSE)] {
+            let ret = call_file_ret(
+                &mut owner,
+                &atoms,
+                &ets,
+                RawWord::NIL,
+                ("prim_file", "read_info_nif", 2),
+                |ctx| {
+                    vec![
+                        alloc_binary_raw(&mut ctx.heap, file.as_os_str().as_bytes()),
+                        bad_follow,
+                    ]
+                },
+            );
+            assert_eq!(ret.into_result().unwrap_err(), BifErr::BadArg);
+        }
+        let ret = call_file_ret(
+            &mut owner,
+            &atoms,
+            &ets,
+            RawWord::NIL,
+            ("prim_file", "read_info_nif", 2),
+            |ctx| {
+                vec![
+                    alloc_binary_raw(&mut ctx.heap, file.as_os_str().as_bytes()),
+                    dreamvm_core_heap::bigint::from_i64(&mut ctx.heap, i64::from(i32::MAX) + 1),
+                ]
+            },
+        );
+        assert_eq!(ret.into_result().unwrap_err(), BifErr::BadArg);
+
+        // A name that is not a binary, or has an interior NUL, is `{error, einval}`
+        // after the integers are admitted (`set_time_nif/4`, `set_permissions_nif/2`,
+        // `set_owner_nif/3`, `read_info_nif/2`).
+        for interior_nul in [false, true] {
+            let name = |ctx: &mut BifCtx<'_>| {
+                if interior_nul {
+                    alloc_binary_raw(&mut ctx.heap, b"a\0b")
+                } else {
+                    not_a_name
+                }
+            };
+            for (function, rest) in [
+                ("set_time_nif", &[zero, zero, zero][..]),
+                ("set_permissions_nif", &[RawWord::small(0o644)]),
+                ("set_owner_nif", &[zero, zero]),
+                ("read_info_nif", &[RawWord::small(1)]),
+            ] {
+                let arity = u8::try_from(rest.len() + 1).unwrap();
+                assert_eq!(
+                    call_file_term(
+                        &mut owner,
+                        &atoms,
+                        &ets,
+                        ("prim_file", function, arity),
+                        |ctx| { [&[name(ctx)], rest].concat() }
+                    ),
+                    "{error,einval}",
+                    "{function} (interior NUL: {interior_nul})"
+                );
+            }
+        }
+
+        // Any run of trailing NULs ends a name, as `has_invalid_null_termination` allows.
+        let doubly_terminated = call_file_term(
+            &mut owner,
+            &atoms,
+            &ets,
+            ("prim_file", "read_info_nif", 2),
+            |ctx| {
+                let mut name = file.as_os_str().as_bytes().to_vec();
+                name.extend([0, 0]);
+                vec![alloc_binary_raw(&mut ctx.heap, &name), RawWord::small(1)]
+            },
+        );
+        assert!(
+            doubly_terminated.starts_with("{file_info,"),
+            "{doubly_terminated}"
+        );
+    });
+}
+
+/// `efile_open` adds `O_DIRECTORY` to the access the modes selected, so a
+/// writable directory open fails as the host fails it instead of being opened
+/// read-only; `proplist_get_value(time, Opts, local)` selects a bare `time` as
+/// `true`, which `adjust_times/2` then refuses.
+#[test]
+fn directory_open_and_bare_time_option_match_otp() {
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let otp_out = run_erl_eval(
+        &otp,
+        &format!(
+            concat!(
+                "P = \"{p}\", ",
+                "io:format(\"~w|~w|~w|~w|~w|~w~n\", [",
+                "prim_file:open(P, [write, directory]), ",
+                "prim_file:open(P, [append, directory]), ",
+                "prim_file:open(P, [read, write, directory]), ",
+                "prim_file:read_file_info(P, [time]), ",
+                "prim_file:read_file_info(\"{m}\", [time]), ",
+                "prim_file:read_file_info(P, [time, {{time, posix}}])]), halt()."
+            ),
+            p = dir.path().display(),
+            m = missing.display(),
+        ),
+    );
+    assert_eq!(
+        otp_out.trim(),
+        "{error,einval}|{error,einval}|{error,einval}|{error,badarg}|{error,enoent}|{error,badarg}"
+    );
+
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(8192, 512);
+    let dir_bytes = dir.path().as_os_str().as_bytes().to_vec();
+    let missing_bytes = missing.as_os_str().as_bytes().to_vec();
+    with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+        let open = |owner: &mut RegionOwner, modes: &[&str]| {
+            call_file_term(owner, &atoms, &ets, ("prim_file", "open_nif", 2), |ctx| {
+                let modes = alloc_atom_list(ctx, &atoms, modes);
+                vec![alloc_binary_raw(&mut ctx.heap, &dir_bytes), modes]
+            })
+        };
+        assert_eq!(open(&mut owner, &["write", "directory"]), "{error,einval}");
+        assert_eq!(open(&mut owner, &["append", "directory"]), "{error,einval}");
+        assert_eq!(
+            open(&mut owner, &["read", "write", "directory"]),
+            "{error,einval}"
+        );
+        // The read-only directory open is unchanged.
+        assert!(open(&mut owner, &["read", "directory"]).starts_with("{ok,"));
+
+        let info = |owner: &mut RegionOwner, path: &[u8], opts: &[&str]| {
+            call_file_term(
+                owner,
+                &atoms,
+                &ets,
+                ("prim_file", "read_file_info", 2),
+                |ctx| {
+                    let opts = opts
+                        .iter()
+                        .map(|opt| match *opt {
+                            "posix" => {
+                                let time = RawWord::atom(atoms.intern("time"));
+                                let posix = RawWord::atom(atoms.intern("posix"));
+                                ctx.heap.alloc_tuple2(time, posix)
+                            }
+                            bare => RawWord::atom(atoms.intern(bare)),
+                        })
+                        .collect::<Vec<_>>();
+                    vec![
+                        alloc_binary_raw(&mut ctx.heap, path),
+                        ctx.heap.alloc_word_list(&opts),
+                    ]
+                },
+            )
+        };
+        assert_eq!(info(&mut owner, &dir_bytes, &["time"]), "{error,badarg}");
+        assert_eq!(
+            info(&mut owner, &missing_bytes, &["time"]),
+            "{error,enoent}"
+        );
+        assert_eq!(
+            info(&mut owner, &dir_bytes, &["time", "posix"]),
+            "{error,badarg}"
+        );
+    });
+}
+
+/// With `+fnu`, a name that is not valid UTF-8 is not translatable: `set_cwd/1`
+/// refuses a binary holding one before it changes directory, and `list_dir/1`
+/// follows the `+fnu{w,i,e}` warning mode while `list_dir_all/1` keeps the raw
+/// name as a binary.
+#[test]
+fn untranslatable_names_follow_the_warning_mode_in_cwd_and_listings() {
+    use dreamvm_bif_io::{
+        FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode,
+        set_native_name_encoding,
+    };
+
+    let otp = OtpInstallation::discover().expect("discover OTP installation");
+    otp.require_pinned_version().expect("pinned OTP");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xffname")),
+        b"x",
+    )
+    .unwrap();
+    let dir_bytes = dir.path().as_os_str().as_bytes().to_vec();
+    let oracle = |flag: &str| {
+        run_erl_flags(
+            &otp,
+            &[flag],
+            &format!(
+                concat!(
+                    "P = \"{}\", ",
+                    "io:format(\"~w|~w|~w~n\", [prim_file:set_cwd(<<255>>), ",
+                    "prim_file:list_dir(P), prim_file:list_dir_all(P)]), halt()."
+                ),
+                dir.path().display()
+            ),
+        )
+        .lines()
+        // The default warning mode reports the skipped name on the logger.
+        .find(|line| line.starts_with("{error,no_translation}|"))
+        .expect("oracle line")
+        .to_owned()
+    };
+
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+    for (flag, mode) in [
+        ("+fnu", FilenameWarningMode::Warning),
+        ("+fnui", FilenameWarningMode::Ignore),
+        ("+fnue", FilenameWarningMode::Error),
+    ] {
+        set_filename_warning_mode(Some(mode));
+        let want = oracle(flag);
+        let mut owner = RegionOwner::with_capacity(8192, 512);
+        let got = with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+            let mut call = |name: &str, arg: Vec<u8>| {
+                call_file_term(&mut owner, &atoms, &ets, ("prim_file", name, 1), |ctx| {
+                    vec![alloc_binary_raw(&mut ctx.heap, &arg)]
+                })
+            };
+            [
+                call("set_cwd", vec![255]),
+                call("list_dir", dir_bytes.clone()),
+                call("list_dir_all", dir_bytes.clone()),
+            ]
+            .join("|")
+        });
+        assert_eq!(got, want, "{flag}");
+    }
 }

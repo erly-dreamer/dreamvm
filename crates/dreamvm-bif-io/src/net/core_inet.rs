@@ -7618,8 +7618,8 @@ fn execute_setopt_target<'call>(
                     };
                     n.to_ne_bytes().to_vec()
                 }
-                OptShape::Str { max, .. } => {
-                    let Some(value) = str_opt_value(env.ctx, val_w, max) else {
+                OptShape::Str { write_max, .. } => {
+                    let Some(value) = str_opt_value(env.ctx, val_w, write_max) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
                     value
@@ -7973,7 +7973,7 @@ fn execute_getopt_target<'call>(
             }
             let max_len = match opt.shape {
                 OptShape::Bool | OptShape::Int | OptShape::Uint => 4,
-                OptShape::Str { max, .. } => max,
+                OptShape::Str { read_max, .. } => read_max,
             };
             let mut buf = vec![0u8; max_len];
             let got_len = {
