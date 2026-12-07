@@ -12,7 +12,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use dreamvm_host_runtime::config::unified::{
     BeamProjectKind, EffectiveDreamConfig, ManifestSearch, MixBuild, ProjectRuntime,
@@ -683,7 +683,7 @@ fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {
             Err(_) => (toml::Table::new(), pkg_dir.to_path_buf()),
         };
     dreamvm_host_runtime::dev_reload::sdk_dependencies(&doc, pkg_dir, &ws_deps, &workspace_root)
-        .dreamvm_liveview
+        .has_liveview_dep
 }
 
 /// Apply resolved project environment variables to a child command, clearing
@@ -902,6 +902,21 @@ pub(crate) fn new_leaf_registry(generations_dir: &Path) -> DevReloadRegistry {
     dreamvm_rustler_shim::__private::dev_reload_registry(generations_dir)
 }
 
+/// The registry of the crates [`preload_cdylibs_from_env`] loads, and the
+/// directory holding their libraries.
+static PRELOADED: OnceLock<(Arc<DevReloadRegistry>, tempfile::TempDir)> = OnceLock::new();
+
+/// The registry that loaded this process's preloaded crates, if any.
+pub(crate) fn preloaded_registry() -> Option<Arc<DevReloadRegistry>> {
+    let (registry, _) = PRELOADED.get()?;
+    (!registry.loaded_crates().is_empty()).then(|| Arc::clone(registry))
+}
+
+/// Whether [`preload_cdylibs_from_env`] loaded a crate into this process.
+pub(crate) fn has_preloaded_crates() -> bool {
+    preloaded_registry().is_some()
+}
+
 /// Load the leaf `cdylib`s named by `DREAMVM_PRELOAD_CDYLIBS` so their BIFs,
 /// services, and NIF modules are registered before any VM boots.
 ///
@@ -909,22 +924,21 @@ pub(crate) fn new_leaf_registry(generations_dir: &Path) -> DevReloadRegistry {
 ///
 /// Returns a message naming the library that failed to load.
 pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
-    static REGISTRY: OnceLock<(DevReloadRegistry, tempfile::TempDir)> = OnceLock::new();
     let Some(list) = std::env::var_os(PRELOAD_CDYLIBS_ENV).filter(|list| !list.is_empty()) else {
         return Ok(());
     };
-    let (registry, _generations) = match REGISTRY.get() {
+    let (registry, _generations) = match PRELOADED.get() {
         Some(pair) => pair,
         None => {
             let generations = tempfile::Builder::new()
                 .prefix("dreamvm-preload-")
                 .tempdir()
                 .map_err(|error| format!("cannot create a preload directory: {error}"))?;
-            let reg = new_leaf_registry(generations.path());
-            let _ = REGISTRY.set((reg, generations));
-            REGISTRY
+            let reg = Arc::new(new_leaf_registry(generations.path()));
+            let _ = PRELOADED.set((reg, generations));
+            PRELOADED
                 .get()
-                .expect("REGISTRY was just initialized or populated concurrently")
+                .expect("PRELOADED was just initialized or populated concurrently")
         }
     };
     for cdylib in std::env::split_paths(&list) {
@@ -966,6 +980,56 @@ mod tests {
         )
         .expect("manifest resolves")
         .expect("manifest found")
+    }
+
+    /// Example 10's manifest: the SDK by path, in a workspace of its own.
+    #[test]
+    fn liveview_companions_are_written_for_a_path_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"pulse\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\" }\n\n\
+             [rust]\nmanifest = \"native/pulse_views/Cargo.toml\"\n",
+        );
+        write(&tmp.path().join("mix.exs"), "");
+        let native = tmp.path().join("native/pulse_views");
+        write(&native.join("src/lib.rs"), "");
+        for (deps, expected) in [
+            (
+                "dreamvm = { path = \"../../../../crates/dreamvm\" }\n\
+                 dreamvm-liveview = { path = \"../../../../crates/dreamvm-liveview\" }\n",
+                true,
+            ),
+            ("dreamvm-liveview = \"=0.1.0-dev\"\n", true),
+            (
+                "dreamvm = { path = \"../../../../crates/dreamvm\" }\n",
+                false,
+            ),
+        ] {
+            write(
+                &native.join("Cargo.toml"),
+                &format!(
+                    "[workspace]\n\n[package]\nname = \"pulse_views\"\nversion = \"0.0.0\"\n\
+                     edition = \"2024\"\npublish = false\n\n[dependencies]\n{deps}"
+                ),
+            );
+            let project = load(tmp.path());
+            let leaves = project.leaf_crates().unwrap();
+            assert_eq!(leaves.len(), 1, "{deps}");
+            let ebin = project.write_companions(&leaves).unwrap();
+            assert_eq!(ebin.is_some(), expected, "{deps}");
+            if let Some(ebin) = ebin {
+                for (beam, bytes) in [
+                    ("Elixir.DreamVM.LiveView.beam", LIVEVIEW_BEAM),
+                    (
+                        "Elixir.DreamVM.LiveView.Adapter.beam",
+                        LIVEVIEW_ADAPTER_BEAM,
+                    ),
+                ] {
+                    assert_eq!(std::fs::read(ebin.join(beam)).unwrap(), bytes, "{beam}");
+                }
+            }
+        }
     }
 
     #[test]

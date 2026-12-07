@@ -48,10 +48,12 @@ pub(crate) fn has_static_boot_snapshot() -> bool {
     ACTIVE_BOOT_SNAPSHOT.get().is_some()
 }
 
+/// Whether this process may run Rust functions loaded from shared libraries. A
+/// boot cache written with their call slots would outlive the libraries.
 pub(crate) fn dev_mode_hooks_active() -> bool {
     DEV_MODE_HOOKS
         .get()
-        .is_some_and(|hooks| (hooks.is_active)())
+        .is_some_and(|hooks| (hooks.is_active)() || (hooks.has_preloaded_crates)())
 }
 
 pub(crate) fn runner_support_modules_fingerprint() -> [u8; 32] {
@@ -71,6 +73,9 @@ pub(crate) fn runner_support_modules_fingerprint() -> [u8; 32] {
 pub struct DevModeHooks {
     /// Returns `true` when `dreamvm dev` or implicit Mix IEx reload mode is active.
     pub is_active: fn() -> bool,
+    /// Returns `true` once project Rust crates were loaded into this process
+    /// before boot, as `dreamvm run` and `dreamvm test` do.
+    pub has_preloaded_crates: fn() -> bool,
     /// Activates implicit Mix IEx development mode when `iex` runs inside a Mix project.
     pub activate_implicit_mix_iex: fn(),
     /// Installs code-reload hooks onto a newly created [`VmIsolate`].
@@ -643,10 +648,15 @@ fn finish_core_vm_setup(
 
     vm.set_online_schedulers(online);
     vm.enable_real_time_clock();
-    if let Some(hooks) = DEV_MODE_HOOKS.get()
-        && (hooks.is_active)()
-    {
-        (hooks.install_on_core_vm)(&vm);
+    if let Some(hooks) = DEV_MODE_HOOKS.get() {
+        // Preloaded crates need only function lookup. Rebuilding NIFs and
+        // watching files belong to an interactive dev session.
+        if (hooks.has_preloaded_crates)() {
+            vm.code_server().set_dev_reload_enabled(true);
+        }
+        if (hooks.is_active)() {
+            (hooks.install_on_core_vm)(&vm);
+        }
     }
     let preemption_enabled = !vm.slice_policy().is_cooperative();
     match mode {

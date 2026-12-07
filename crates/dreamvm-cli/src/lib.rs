@@ -123,6 +123,7 @@ fn ensure_dev_hooks_registered() {
     HOOKS.call_once(|| {
         dreamvm_runner::register_dev_mode_hooks(dreamvm_runner::DevModeHooks {
             is_active: dev_cmd::is_dev_mode_active,
+            has_preloaded_crates: project::has_preloaded_crates,
             activate_implicit_mix_iex: dev_cmd::activate_implicit_mix_iex_dev_mode,
             install_on_core_vm: dev_cmd::install_dev_hooks_on_core_vm,
             attach_live_node: dev_cmd::attach_live_node_to_dev_session,

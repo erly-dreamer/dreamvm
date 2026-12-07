@@ -49,7 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### `VmConfig::enable_dev_reload`
 
 - Enables `CodeServer::is_dev_reload_enabled()` on the booted `Vm` (also
-  enabled when `DREAMVM_DEV=1` is present in the host environment).
+  enabled when `DREAMVM_DEV=1` is present in the host environment, and by
+  `dreamvm run` and `dreamvm test` when they load the project's Rust crates).
+- Lets the VM call `#[bif]` functions and LiveViews from dynamically loaded
+  crates. Other VMs in the same process do not see them.
 - Permits idempotent `.beam` reloads of NIF wrapper modules whose native crate
   registered no explicit upgrade callback, rebinding module exports to the
   latest native generation while preserving `{:error, {:upgrade, ...}}` when

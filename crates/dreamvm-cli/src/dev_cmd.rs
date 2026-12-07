@@ -526,7 +526,9 @@ fn ensure_global_dev_session(
     } = resolve_dev_leaf_build_dirs(project_root, cargo_dir)?;
     let generations = work_dir.join("generations");
     remove_exited_generations(&generations);
-    let registry = Arc::new(crate::project::new_leaf_registry(&generations));
+    // A crate loaded before boot reloads in the registry that owns it.
+    let registry = crate::project::preloaded_registry()
+        .unwrap_or_else(|| Arc::new(crate::project::new_leaf_registry(&generations)));
     let session = Arc::new(GlobalDevSession {
         project_root: project_root.to_path_buf(),
         dream_crates_dir,

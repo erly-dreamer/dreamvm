@@ -43,6 +43,9 @@ pub struct SdkDependencies {
     pub dreamvm: bool,
     /// Depends on `dreamvm-liveview` by version rather than by path.
     pub dreamvm_liveview: bool,
+    /// Depends on `dreamvm-liveview` at all, so it needs the Elixir companion
+    /// modules.
+    pub has_liveview_dep: bool,
     /// Depends on any SDK crate: `dreamvm`, `dreamvm-liveview`, `dreamvm-nif`,
     /// or `dreamvm-core-bif`.
     pub sdk: bool,
@@ -103,7 +106,10 @@ pub fn sdk_dependencies(
                     continue;
                 }
                 "dreamvm" => usage.dreamvm |= by_version,
-                "dreamvm-liveview" => usage.dreamvm_liveview |= by_version,
+                "dreamvm-liveview" => {
+                    usage.has_liveview_dep = true;
+                    usage.dreamvm_liveview |= by_version;
+                }
                 "dreamvm-nif" | "dreamvm-core-bif" => {}
                 _ => continue,
             }
