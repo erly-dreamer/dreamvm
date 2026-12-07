@@ -190,8 +190,7 @@ fn parse_type_def(
         });
     }
 
-    let arity = u8_arity(td.arity, "type arity exceeds the adapter's TypeRef bound")?;
-    let type_ref = TypeRef::new(module.clone(), td.name.clone(), arity);
+    let type_ref = TypeRef::new(module.clone(), td.name.clone(), td.arity);
     let decl = TypeDecl {
         kind,
         type_ref: type_ref.clone(),
@@ -312,10 +311,10 @@ fn visibility_kind_str(v: TypeVisibility) -> &'static str {
 /// exceeds 255.
 ///
 /// `reason` names the limit that binds: OTP's documented 255-argument
-/// bound for spec and callback arities, which mirror function arities,
-/// or this adapter's `TypeRef` u8 arity bound for type declarations
-/// (OTP's linter derives a type's arity from its parameter list without
-/// any bound). The payload carries the offending value.
+/// bound for spec and callback arities, which mirror function arities.
+/// Type declarations are not narrowed: OTP derives a type's arity from
+/// its parameter list without any bound, and `TypeRef` carries a `u32`.
+/// The payload carries the offending value.
 fn u8_arity(arity: u32, reason: &'static str) -> Result<u8, ElixirSpecError> {
     u8::try_from(arity).map_err(|_| ElixirSpecError::UnexpectedShape {
         reason,
@@ -1017,7 +1016,7 @@ mod tests {
         // malformed declaration, not a normal input. The dbgi DTOs carry
         // u32 arity fields (the wire width), so the public surface can
         // represent any u32; u8_arity is the choke point where every
-        // parse_* path narrows to the supported declaration arity.
+        // spec and callback path narrows to function arity.
         // Exercise it directly instead of hand-assembling an over-wide
         // declaration just to reach the overflow branch.
         let result = u8_arity(300, "spec arity exceeds the OTP 255 bound");

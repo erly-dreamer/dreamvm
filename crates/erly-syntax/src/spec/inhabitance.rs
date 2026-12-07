@@ -250,7 +250,7 @@ fn expr_inhabited(
             // resolves `m:t()` inside `m` through the local table) --
             // resolves against the declaration set. Any other qualifier is
             // a foreign body.
-            let arity = u8::try_from(args.len()).ok();
+            let arity = u32::try_from(args.len()).ok();
             let local = arity.and_then(|arity| match module {
                 None => Some(erly_symbols::TypeRef::new(
                     owner.clone(),
@@ -300,7 +300,7 @@ fn expr_inhabited(
 /// both at arity zero (`erl_internal:is_type/2`). Any other identity --
 /// unknown names, or either name at a nonzero arity -- is conservatively
 /// treated as inhabited.
-fn builtin_inhabited(name: &str, arity: Option<u8>) -> bool {
+fn builtin_inhabited(name: &str, arity: Option<u32>) -> bool {
     match (name, arity) {
         // OTP's empty-type builtins exist only at arity zero
         // (`erl_internal:is_type/2`); `none/1` is not that builtin.
@@ -331,7 +331,7 @@ mod tests {
         TypeRef::new(module(), Atom::known(name), 0)
     }
 
-    fn tref_arity(name: &str, arity: u8) -> TypeRef {
+    fn tref_arity(name: &str, arity: u32) -> TypeRef {
         TypeRef::new(module(), Atom::known(name), arity)
     }
 

@@ -560,6 +560,64 @@ g() -> ok.
     );
 }
 
+/// A type declared, exported, and used remotely at arity 256 is an ordinary
+/// OTP declaration: it resolves like any other.
+#[test]
+fn type_arity_past_255_is_declared_exported_and_resolved() {
+    let dir = TempDirGuard::new("wide_type");
+    let width = 256;
+    let params = (1..=width)
+        .map(|i| format!("P{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!("{{{params}}}");
+    let provider = compile_erlang(
+        &dir.0,
+        "wide_type_provider.erl",
+        &format!(
+            r#"
+-module(wide_type_provider).
+-export([f/0]).
+-export_type([t/{width}]).
+-type t({params}) :: {body}.
+-spec f() -> t({terms}).
+f() -> undefined.
+"#,
+            terms = vec!["term()"; width].join(",")
+        ),
+    );
+    let reference = compile_erlang(
+        &dir.0,
+        "wide_type_ref.erl",
+        &format!(
+            r#"
+-module(wide_type_ref).
+-export([g/0]).
+-spec g() -> wide_type_provider:t({terms}).
+g() -> ok.
+"#,
+            terms = vec!["term()"; width].join(",")
+        ),
+    );
+
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("wide_type_provider"), &provider),
+            BeamModuleInput::new(Atom::known("wide_type_ref"), &reference),
+        ],
+        &no_library,
+    )
+    .expect("a 256-parameter type declaration is checkable");
+    assert!(
+        summary
+            .diagnostics
+            .iter()
+            .all(|d| d.kind != SpecDiagnosticKind::UnresolvedRemoteType),
+        "a declared and exported 256-parameter type must resolve: {:?}",
+        summary.diagnostics
+    );
+}
+
 /// Same-length rename of the atom table's first entry (the module atom),
 /// leaving every other chunk byte, including the `Dbgi` payload's inline
 /// module name, untouched.

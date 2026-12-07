@@ -41,7 +41,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use erly_beam::{DebugInfo, ParsedBeam};
-use erly_symbols::{Atom, ModuleRef, TypeRef};
+use erly_symbols::{Atom, FunctionRef, ModuleRef, TypeRef};
 use erly_types::spec_lower::{LoweredSpec, LoweredTypeBody, lower_spec_db};
 use erly_types::{AtomKind, IntBound, Type, TypeCtx, TypeKind};
 
@@ -309,6 +309,43 @@ fn render_corpus(otp: &str) -> Result<Vec<(String, String)>, String> {
     Ok(files)
 }
 
+/// Preloaded stubs whose declared result is narrower than the function they
+/// forward to. OTP's preloaded `-spec` for each marks it "Shadowed by
+/// erl_bif_types", whose type authority aliases it to another BIF (here
+/// `erlang:append/2` is `erlang:'++'/2`, `erl_bif_types.erl`), so the callable
+/// result is the alias's: an empty left list returns the tail unchanged, which
+/// the stub's `maybe_improper_list()` excludes. Each row is
+/// `(module, function, arity, alias function)`; the alias is in the same
+/// module with the same arity, and the row's result is taken from its spec.
+const RESULT_ALIASES: &[(&str, &str, u8, &str)] = &[("erlang", "append", 2, "++")];
+
+/// Gives each [`RESULT_ALIASES`] function in `module` its alias's result.
+fn apply_result_aliases(module: &str, specs: &mut BTreeMap<FunctionRef, LoweredSpec>) {
+    for &(alias_module, name, arity, target) in RESULT_ALIASES {
+        if alias_module != module {
+            continue;
+        }
+        let key = |name: &str| {
+            FunctionRef::new(
+                ModuleRef::Erlang(Atom::known(module)),
+                Atom::known(name),
+                arity,
+            )
+        };
+        let Some(target_ret) = specs
+            .get(&key(target))
+            .and_then(|spec| spec.clauses.first().map(|clause| clause.ret))
+        else {
+            continue;
+        };
+        if let Some(spec) = specs.get_mut(&key(name)) {
+            for clause in &mut spec.clauses {
+                clause.ret = target_ret;
+            }
+        }
+    }
+}
+
 /// Drive the pipeline for one module: parse its `.beam`, lower its specs
 /// into the shared `ctx` (registering bodies as a side effect), collect
 /// transparent type bodies, and emit signature builder strings.
@@ -337,7 +374,8 @@ fn lower_module(module: &str, beam: &[u8], ctx: &TypeCtx) -> Result<ModuleData, 
     // Lower into the SHARED ctx (registers this module's bodies as a side
     // effect, so they are available to subsequent modules in the pass and
     // to emit_type when walking the shared ctx).
-    let lowered = lower_spec_db(ctx, &spec_db);
+    let mut lowered = lower_spec_db(ctx, &spec_db);
+    apply_result_aliases(module, &mut lowered.specs);
 
     // Collect (name, arity) -> emitted builder body, sorted for
     // deterministic output. Only this module's own specs (remote -spec
@@ -678,7 +716,7 @@ fn emit_typeref_helper(out: &mut String) {
     );
     let _ = writeln!(
         out,
-        "fn tr(module: &str, name: &str, arity: u8) -> erly_symbols::TypeRef {{"
+        "fn tr(module: &str, name: &str, arity: u32) -> erly_symbols::TypeRef {{"
     );
     let _ = writeln!(out, "    erly_symbols::TypeRef::new(");
     let _ = writeln!(out, "        erly_symbols::ModuleRef::Erlang(a(module)),");

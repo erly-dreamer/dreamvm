@@ -33,7 +33,7 @@ fn mfa(module: &str, function: &str, arity: u32) -> Mfa {
 }
 
 /// Build a TypeRef for a known-good corpus type.
-fn tr(module: &str, name: &str, arity: u8) -> TypeRef {
+fn tr(module: &str, name: &str, arity: u32) -> TypeRef {
     TypeRef::new(
         ModuleRef::Erlang(Atom::known(module)),
         Atom::known(name),
@@ -116,6 +116,25 @@ fn register_stdlib_types_is_idempotent() {
         .expect("array:array/0 body still registered");
 
     assert_eq!(first, second);
+}
+
+#[test]
+fn erlang_append_returns_what_its_bif_alias_returns() {
+    // The preloaded stub declares `maybe_improper_list()`, but its BIF type
+    // authority aliases it to `'++'/2`, and an empty left list returns the
+    // tail unchanged: `erlang:append([], marker)` is the atom `marker`.
+    let ctx = TypeCtx::new();
+    register_stdlib_types(&ctx);
+    let append = only_clause(&ctx, &mfa("erlang", "append", 2));
+    let plus_plus = only_clause(&ctx, &mfa("erlang", "++", 2));
+    assert!(
+        same(&ctx, append.ret, plus_plus.ret),
+        "append/2 and ++/2 share one result"
+    );
+    assert!(
+        is_subtype(&ctx, ctx.atom_any(), append.ret),
+        "an atom tail comes back as itself"
+    );
 }
 
 // ---- Concrete return shapes (monomorphic specs) -----------------------

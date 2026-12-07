@@ -297,18 +297,16 @@ fn bench_sparse_compound_substitution(c: &mut Criterion) {
 
 fn bench_recursive_parameterized_named_type_emptiness(c: &mut Criterion) {
     let ctx = TypeCtx::new();
-    let arity = 32_u8;
+    let arity = 32_u32;
     let type_ref = TypeRef::new(
         ModuleRef::erlang("benchmark_types"),
         Atom::known("recursive"),
         arity,
     );
-    let params: Vec<Type> = (0..u32::from(arity))
-        .map(|index| ctx.param(index))
-        .collect();
+    let params: Vec<Type> = (0..arity).map(|index| ctx.param(index)).collect();
     let recursive_body = ctx.user_type(type_ref.clone(), params);
     ctx.define_body(&type_ref, arity as usize, recursive_body);
-    let args: Vec<Type> = (0..u32::from(arity))
+    let args: Vec<Type> = (0..arity)
         .map(|index| {
             if index.is_multiple_of(2) {
                 ctx.integer()

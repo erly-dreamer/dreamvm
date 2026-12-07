@@ -1249,7 +1249,7 @@ fn check_remote_types_in_expr(
                 );
             }
             if let Some(remote_mod) = module {
-                let resolved = if let Ok(type_arity) = u8::try_from(args.len()) {
+                let resolved = if let Ok(type_arity) = u32::try_from(args.len()) {
                     let target_mod_ref = ModuleRef::from_atom(remote_mod);
                     let tref = TypeRef::new(target_mod_ref.clone(), name.clone(), type_arity);
                     if analyzed_refs.contains(&target_mod_ref) {
@@ -1283,14 +1283,6 @@ fn check_remote_types_in_expr(
                     false
                 };
                 if !resolved {
-                    let size_note = if args.len() > u8::MAX as usize {
-                        format!(
-                            " (application width {} exceeds the maximum type arity of 255)",
-                            args.len()
-                        )
-                    } else {
-                        String::new()
-                    };
                     let pos_note = if anno.line == 0 {
                         String::new()
                     } else if let Some(column) = anno.column {
@@ -1304,14 +1296,13 @@ fn check_remote_types_in_expr(
                         arity: fn_arity,
                         kind: SpecDiagnosticKind::UnresolvedRemoteType,
                         message: format!(
-                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}{}{}",
+                            "spec for {}:{}/{} references unresolved remote type {}:{}/{}{}",
                             module_atom.as_str(),
                             fn_name.as_str(),
                             fn_arity,
                             remote_mod.as_str(),
                             name.as_str(),
                             args.len(),
-                            size_note,
                             pos_note
                         ),
                     });

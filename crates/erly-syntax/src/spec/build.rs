@@ -65,7 +65,11 @@ pub(crate) fn from_forms(module: ModuleRef, forms: Vec<Form>) -> Result<SpecDb, 
                 }
                 "optional_callbacks" => {
                     for (n, a) in decode_fa_list(&value, "optional_callbacks", &anno)? {
-                        optional_callbacks.push(FunctionRef::new(module.clone(), n, a));
+                        optional_callbacks.push(FunctionRef::new(
+                            module.clone(),
+                            n,
+                            u8_arity(a, &anno)?,
+                        ));
                     }
                 }
                 _ => { /* unrelated wild attribute -- ignore */ }
@@ -119,17 +123,15 @@ fn insert_type(
     anno: Anno,
     types: &mut BTreeMap<TypeRef, TypeDecl>,
 ) -> Result<(), SpecError> {
-    // DREAM's `TypeRef` identity carries `u8` arity. OTP's own tables do
-    // not bound type arity (`erl_lint` derives the key from the argument
-    // list length, and the pinned OTP compiles and exports declarations
-    // past 255 parameters), so this limit is DREAM's, not OTP's: it is
-    // documented on `spec::from_forms` and a larger declaration is
-    // refused with `InvalidArity` rather than narrowed silently.
-    let arity = u8::try_from(params.len()).map_err(|_| SpecError::InvalidArity {
-        actual: u32::try_from(params.len()).unwrap_or(u32::MAX),
+    // OTP does not bound type arity (`erl_lint` derives the key from the
+    // argument list length, and the pinned OTP compiles and exports
+    // declarations past 255 parameters), and `TypeRef` carries a `u32`
+    // arity, so only a parameter list past `u32` is refused.
+    let arity = u32::try_from(params.len()).map_err(|_| SpecError::InvalidArity {
+        actual: u32::MAX,
         anno: Box::new(anno.clone()),
     })?;
-    let builtin = is_builtin_type_name(name.as_str(), u32::from(arity));
+    let builtin = is_builtin_type_name(name.as_str(), arity);
     let type_ref = TypeRef::new(module.clone(), name, arity);
     let param_atoms: Vec<Atom> = params.into_iter().map(|tv| tv.name).collect();
 
@@ -329,7 +331,7 @@ fn decode_fa_list(
     value: &Term,
     kind: &'static str,
     anno: &Anno,
-) -> Result<Vec<(Atom, u8)>, SpecError> {
+) -> Result<Vec<(Atom, u32)>, SpecError> {
     let unsupported = || SpecError::UnsupportedFormVariant {
         kind,
         anno: Box::new(anno.clone()),
@@ -344,7 +346,7 @@ fn decode_fa_list(
         return Err(unsupported());
     }
 
-    let mut out: Vec<(Atom, u8)> = Vec::with_capacity(elements.len());
+    let mut out: Vec<(Atom, u32)> = Vec::with_capacity(elements.len());
     for elem in elements {
         let parts = match elem {
             Term::Tuple(parts) if parts.len() == 2 => parts,
@@ -362,8 +364,7 @@ fn decode_fa_list(
             // INTEGER_EXT on the wire.  Anything else is corrupt/non-OTP.
             _ => return Err(unsupported()),
         };
-        let arity = u8::try_from(arity_u32).map_err(|_| unsupported())?;
-        out.push((name, arity));
+        out.push((name, arity_u32));
     }
     Ok(out)
 }
@@ -426,6 +427,40 @@ mod tests {
         let db = from_forms(module(), forms).unwrap();
         let key = TypeRef::new(module(), Atom::known("t"), 0);
         assert_eq!(db.types[&key].kind, TypeDeclKind::Type);
+    }
+
+    #[test]
+    fn type_declaration_arity_past_255_is_keyed_and_exported() {
+        // OTP derives a type's arity from its parameter list, unbounded.
+        let params = (0..256)
+            .map(|i| TypeVar {
+                name: Atom::known(&format!("P{i}")),
+            })
+            .collect();
+        let forms = vec![
+            Form::Type {
+                kind: TypeKind::Type,
+                name: Atom::known("wide"),
+                params,
+                body: integer_call(),
+                anno: Anno::new(1),
+            },
+            Form::WildAttribute {
+                name: Atom::known("export_type"),
+                value: Term::List {
+                    elements: vec![Term::Tuple(vec![
+                        Term::Atom(Atom::known("wide")),
+                        Term::Integer(256),
+                    ])],
+                    tail: Box::new(Term::Nil),
+                },
+                anno: Anno::new(2),
+            },
+        ];
+        let db = from_forms(module(), forms).unwrap();
+        let key = TypeRef::new(module(), Atom::known("wide"), 256);
+        assert!(db.types.contains_key(&key));
+        assert!(db.exported_types.contains(&key));
     }
 
     #[test]

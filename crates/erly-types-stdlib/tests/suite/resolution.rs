@@ -44,7 +44,7 @@ fn mfa(module: &str, function: &str, arity: u32) -> Mfa {
     }
 }
 
-fn tr(module: &str, name: &str, arity: u8) -> TypeRef {
+fn tr(module: &str, name: &str, arity: u32) -> TypeRef {
     TypeRef::new(
         ModuleRef::Erlang(Atom::known(module)),
         Atom::known(name),

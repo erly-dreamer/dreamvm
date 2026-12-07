@@ -30,7 +30,7 @@ const UNICODE_MAX: i128 = 0x10_FFFF;
 #[derive(Debug, Clone)]
 pub(crate) struct LocalScope {
     module: ModuleRef,
-    declarations: BTreeMap<Atom, BTreeMap<u8, LocalTypeKind>>,
+    declarations: BTreeMap<Atom, BTreeMap<u32, LocalTypeKind>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,14 +67,14 @@ impl LocalScope {
             .insert(type_ref.arity(), kind);
     }
 
-    fn declaration(&self, name: &Atom, arity: u8) -> Option<LocalTypeKind> {
+    fn declaration(&self, name: &Atom, arity: u32) -> Option<LocalTypeKind> {
         self.declarations
             .get(name)
             .and_then(|arities| arities.get(&arity))
             .copied()
     }
 
-    fn type_ref(&self, name: &Atom, arity: u8) -> TypeRef {
+    fn type_ref(&self, name: &Atom, arity: u32) -> TypeRef {
         TypeRef::new(self.module.clone(), name.clone(), arity)
     }
 }
@@ -363,13 +363,10 @@ fn lower_local_call(
     // name/arity, resolve to the registered local body before falling
     // through to the builtin. The common case (no redefinition) finds no
     // registered local ref and falls through to `lower_builtin` unchanged.
-    // `TypeRef` stores arity as `u8`, and `erly_syntax::spec::from_forms`
-    // refuses wider declarations when building a `SpecDb`. OTP itself does
-    // not bound type arity and can compile wider declarations, so a call
-    // naming more arguments than that identity can hold is reachable from
-    // real modules; it has no representable reference and widens to
-    // `any()` like any other unresolvable shape.
-    let arity = match u8::try_from(args.len()) {
+    // `TypeRef` stores arity as `u32`; a call naming more arguments than
+    // that has no representable reference and widens to `any()` like any
+    // other unresolvable shape.
+    let arity = match u32::try_from(args.len()) {
         Ok(arity) => arity,
         Err(_) => return ctx.any(),
     };
@@ -631,9 +628,9 @@ fn lower_remote_type(
     local: Option<&LocalScope>,
 ) -> Type {
     // Same checked conversion as `lower_local_call`: a call wider than
-    // the `u8` `TypeRef` arity has no representable reference and widens
+    // the `u32` `TypeRef` arity has no representable reference and widens
     // to `any()` before any argument is lowered.
-    let arity = match u8::try_from(args.len()) {
+    let arity = match u32::try_from(args.len()) {
         Ok(arity) => arity,
         Err(_) => return ctx.any(),
     };
@@ -687,7 +684,7 @@ fn bigint_to_i128(b: &BigInt) -> Option<i128> {
 }
 
 /// A `TypeRef` in the `erlang` prelude module.
-fn erlang_type_ref(name: &str, arity: u8) -> TypeRef {
+fn erlang_type_ref(name: &str, arity: u32) -> TypeRef {
     TypeRef::new(
         ModuleRef::Erlang(Atom::known("erlang")),
         Atom::known(name),
@@ -765,11 +762,11 @@ mod tests {
         fn borrowed_local_lookup_matches_full_type_ref_membership(
             local_kind in 0_u8..3,
             declarations in prop::collection::vec(
-                (0_u8..3, "[a-z][a-z0-9_]{0,15}", any::<u8>(), any::<bool>()),
+                (0_u8..3, "[a-z][a-z0-9_]{0,15}", any::<u32>(), any::<bool>()),
                 0..80,
             ),
             query_name in "[a-z][a-z0-9_]{0,15}",
-            query_arity in any::<u8>(),
+            query_arity in any::<u32>(),
         ) {
             let module = module_ref(local_kind);
             let mut old_locals = BTreeSet::new();
@@ -1552,24 +1549,15 @@ mod tests {
     }
 
     #[test]
-    fn over_wide_type_calls_widen_to_any_before_resolution() {
+    fn type_calls_past_255_arguments_keep_their_arity() {
         // OTP 29.1.2 compiles a /256 type declaration and a 256-argument
-        // reference, but `TypeRef` stores arity as `u8` (`erly_syntax`
-        // refuses wider declarations when building a `SpecDb`). A call
-        // naming 256 arguments therefore has no representable reference:
-        // both the local and the remote path widen to `any()` instead of
-        // minting a /255 reference that carries 256 arguments.
+        // reference, and `TypeRef` carries a `u32` arity, so the remote
+        // reference names `other:big/256`, not a narrowed /255 identity.
         use crate::spec_lower::lower_type_expr_in_module;
 
         let ctx = TypeCtx::new();
         let m = ModuleRef::Erlang(Atom::known("m"));
         let args = || (0..256).map(|_| builtin("any")).collect::<Vec<_>>();
-
-        let local = lower_type_expr_in_module(&ctx, &call(None, "big", args()), &empty_scope(), &m);
-        assert!(
-            same(&ctx, local, ctx.any()),
-            "256-argument local call widens to any()"
-        );
 
         let remote = lower_type_expr_in_module(
             &ctx,
@@ -1577,10 +1565,23 @@ mod tests {
             &empty_scope(),
             &m,
         );
-        assert!(
-            same(&ctx, remote, ctx.any()),
-            "256-argument remote call widens to any()"
+        let expected = ctx.user_type(
+            TypeRef::new(
+                ModuleRef::Erlang(Atom::known("other")),
+                Atom::known("big"),
+                256,
+            ),
+            vec![ctx.any(); 256],
         );
+        assert_eq!(remote, expected, "256-argument remote call keeps /256");
+
+        // A local call names the enclosing module's /256 declaration.
+        let local = lower_type_expr_in_module(&ctx, &call(None, "big", args()), &empty_scope(), &m);
+        let expected = ctx.user_type(
+            TypeRef::new(m.clone(), Atom::known("big"), 256),
+            vec![ctx.any(); 256],
+        );
+        assert_eq!(local, expected, "256-argument local call keeps /256");
     }
 
     // ---- Records ----------------------------------------------------

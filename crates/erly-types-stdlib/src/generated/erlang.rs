@@ -17,7 +17,7 @@ fn a(name: &str) -> Atom {
 }
 
 /// Build a [`erly_symbols::TypeRef`] from static, known-good components.
-fn tr(module: &str, name: &str, arity: u8) -> erly_symbols::TypeRef {
+fn tr(module: &str, name: &str, arity: u32) -> erly_symbols::TypeRef {
     erly_symbols::TypeRef::new(erly_symbols::ModuleRef::Erlang(a(module)), a(name), arity)
 }
 
@@ -358,7 +358,7 @@ fn build_append_2(ctx: &TypeCtx) -> Signature {
                 ctx.proper_list(ctx.user_type(tr("erlang", "term", 0), vec![])),
                 ctx.user_type(tr("erlang", "term", 0), vec![]),
             ],
-            ret: ctx.user_type(tr("erlang", "maybe_improper_list", 0), vec![]),
+            ret: ctx.user_type(tr("erlang", "term", 0), vec![]),
         }],
     }
 }

@@ -17,7 +17,7 @@ fn a(name: &str) -> Atom {
 }
 
 /// Build a [`erly_symbols::TypeRef`] from static, known-good components.
-fn tr(module: &str, name: &str, arity: u8) -> erly_symbols::TypeRef {
+fn tr(module: &str, name: &str, arity: u32) -> erly_symbols::TypeRef {
     erly_symbols::TypeRef::new(erly_symbols::ModuleRef::Erlang(a(module)), a(name), arity)
 }
 

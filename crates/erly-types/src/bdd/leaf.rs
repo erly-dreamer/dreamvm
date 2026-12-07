@@ -1864,12 +1864,12 @@ mod tests {
             let user_ref = TypeRef::new(
                 ModuleRef::erlang("shared_args"),
                 "user".parse().unwrap(),
-                owned_args.len() as u8,
+                owned_args.len() as u32,
             );
             let opaque_ref = TypeRef::new(
                 ModuleRef::erlang("shared_args"),
                 "opaque".parse().unwrap(),
-                owned_args.len() as u8,
+                owned_args.len() as u32,
             );
 
             // The public Vec-accepting constructor and an independently

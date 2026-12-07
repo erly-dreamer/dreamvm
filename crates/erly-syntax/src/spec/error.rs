@@ -64,11 +64,9 @@ pub enum SpecError {
         /// Anno of the duplicate occurrence.
         second: Box<Anno>,
     },
-    /// A `-spec` / `-callback` or type declaration declared an arity
-    /// that does not fit in `u8`. Function arities are bounded at 255 by
-    /// OTP; the same bound applies to DREAM's type-declaration identity
-    /// (see `spec::from_forms`), although OTP's own tables do not bound
-    /// type arity.
+    /// A `-spec` / `-callback` / `-optional_callbacks` entry declared an
+    /// arity past 255, the bound OTP puts on function arities. Type
+    /// declarations are not bounded this way: their arity is a `u32`.
     InvalidArity {
         /// The offending arity value.
         actual: u32,

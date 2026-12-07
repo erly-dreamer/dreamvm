@@ -13,10 +13,10 @@ use crate::{Atom, ModuleRef, write_atom_name};
 
 /// A reference to a declared type in a module: `M:T/A`.
 ///
-/// `arity` is `u8` for parity with [`FunctionRef`](crate::FunctionRef). That
-/// 255 limit is an erly restriction, not OTP's: OTP keys type declarations by
-/// the length of their parameter list, so a type of arity 256 or more is
-/// valid there but cannot be represented here.
+/// `arity` is `u32`, wider than [`FunctionRef`](crate::FunctionRef)'s `u8`:
+/// OTP keys type declarations by the length of their parameter list and does
+/// not cap it at 255, so a type of arity 256 or more is a valid declaration,
+/// export, and remote use that this identity must name.
 ///
 /// Equality, hashing, and ordering are component-wise (module, then
 /// name, then arity). Ord is required because `erly-syntax`'s
@@ -26,12 +26,12 @@ use crate::{Atom, ModuleRef, write_atom_name};
 pub struct TypeRef {
     module: ModuleRef,
     name: Atom,
-    arity: u8,
+    arity: u32,
 }
 
 impl TypeRef {
     /// Construct a [`TypeRef`] from its components.
-    pub fn new(module: ModuleRef, name: Atom, arity: u8) -> Self {
+    pub fn new(module: ModuleRef, name: Atom, arity: u32) -> Self {
         Self {
             module,
             name,
@@ -50,7 +50,7 @@ impl TypeRef {
     }
 
     /// The type arity (number of type parameters).
-    pub fn arity(&self) -> u8 {
+    pub fn arity(&self) -> u32 {
         self.arity
     }
 }
@@ -81,7 +81,7 @@ mod tests {
         ModuleRef::Erlang(name.parse().unwrap())
     }
 
-    fn tr(module: ModuleRef, name: &str, arity: u8) -> TypeRef {
+    fn tr(module: ModuleRef, name: &str, arity: u32) -> TypeRef {
         TypeRef::new(module, name.parse().unwrap(), arity)
     }
 
@@ -91,6 +91,17 @@ mod tests {
         assert_eq!(t.module(), &erlang("orddict"));
         assert_eq!(t.name().as_str(), "orddict");
         assert_eq!(t.arity(), 2);
+    }
+
+    #[test]
+    fn arity_past_the_function_ref_width_is_representable() {
+        let wide = tr(erlang("wide"), "t", 256);
+        assert_eq!(wide.arity(), 256);
+        assert_ne!(wide, tr(erlang("wide"), "t", 0));
+        assert_eq!(wide.to_string(), "wide:t/256");
+        assert!(wide > tr(erlang("wide"), "t", 255));
+        let max = tr(erlang("wide"), "t", u32::MAX);
+        assert_eq!(max.to_string(), format!("wide:t/{}", u32::MAX));
     }
 
     #[test]

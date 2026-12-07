@@ -320,7 +320,7 @@ fn elixir_and_erlang_types_match_in_kind_and_body() {
     let erl_db = load_erlang_spec_db();
 
     // Shared types: plain_type/0, parameterised/1, opaque_type/0.
-    let shared: &[(&str, u8, TypeDeclKind)] = &[
+    let shared: &[(&str, u32, TypeDeclKind)] = &[
         ("plain_type", 0, TypeDeclKind::Type),
         ("parameterised", 1, TypeDeclKind::Type),
         ("opaque_type", 0, TypeDeclKind::Opaque),
@@ -478,7 +478,7 @@ fn exported_types_are_correct() {
 
     // @type and @opaque are exported; @typep is not. Compare the whole
     // set: selected membership would let extra exported types pass.
-    let mut exported: Vec<(&str, u8)> = ex_db
+    let mut exported: Vec<(&str, u32)> = ex_db
         .exported_types
         .iter()
         .map(|t| (t.name().as_str(), t.arity()))

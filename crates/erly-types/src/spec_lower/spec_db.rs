@@ -131,7 +131,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
         // indexed here under the key's arity while its body registers
         // under the parameter count, so references resolve at an arity
         // the body table does not honour. Skip the split extent.
-        if usize::from(type_ref.arity()) != decl.params.len() {
+        if usize::try_from(type_ref.arity()) != Ok(decl.params.len()) {
             continue;
         }
         if !is_predefined_builtin_marker(type_ref, decl) {
@@ -162,7 +162,7 @@ pub fn lower_spec_db(ctx: &TypeCtx, specs: &SpecDb) -> LoweredSpecs {
         // registering the self-ref body would cause infinite expansion
         // at resolution time).
         if type_ref.module() != &specs.module
-            || usize::from(type_ref.arity()) != decl.params.len()
+            || usize::try_from(type_ref.arity()) != Ok(decl.params.len())
             || is_predefined_builtin_marker(type_ref, decl)
         {
             continue;

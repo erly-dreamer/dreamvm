@@ -717,7 +717,7 @@ proptest! {
     fn type_ref_roundtrip_proptest(
         module_name in arb_name_part(),
         type_name in arb_name_part(),
-        arity in any::<u8>(),
+        arity in any::<u32>(),
     ) {
         let module = ModuleRef::Erlang(module_name.parse().expect("valid atom"));
         let name: Atom = type_name.parse().expect("valid atom");

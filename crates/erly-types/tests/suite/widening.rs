@@ -23,7 +23,7 @@
 use erly_symbols::{Atom, ModuleRef, TypeRef};
 use erly_types::{TypeCtx, WideningParams, WideningPreset, ops};
 
-fn type_ref(module: &str, name: &str, arity: u8) -> TypeRef {
+fn type_ref(module: &str, name: &str, arity: u32) -> TypeRef {
     TypeRef::new(
         ModuleRef::Erlang(module.parse::<Atom>().unwrap()),
         name.parse::<Atom>().unwrap(),

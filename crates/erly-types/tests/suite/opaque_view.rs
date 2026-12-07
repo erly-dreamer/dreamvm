@@ -14,7 +14,7 @@ fn erlang_module(name: &str) -> ModuleRef {
     ModuleRef::Erlang(Atom::known(name))
 }
 
-fn type_ref(module: &str, name: &str, arity: u8) -> TypeRef {
+fn type_ref(module: &str, name: &str, arity: u32) -> TypeRef {
     TypeRef::new(erlang_module(module), Atom::known(name), arity)
 }
 
