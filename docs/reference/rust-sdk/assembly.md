@@ -64,8 +64,13 @@ dreamvm build
   `.exe` or `.wasm` where the target requires that suffix).
 - **Locked builds (`--locked`):** `Cargo.toml` and `Cargo.lock` own the Rust
   dependency graph. Passing `--locked` requires an up-to-date `Cargo.lock` (and
-  locked BEAM manifests such as `mix.lock` or `manifest.toml`) and exits with
-  status `5` if Cargo would modify dependency resolution:
+  locked BEAM manifests such as `mix.lock` or `manifest.toml`). The build exits
+  with status `5` if resolution would add or change an external package: every
+  external package must be one that `Cargo.lock` (or the SDK's own lock) pins,
+  with the pinned version, source and checksum, and a path package must keep its
+  locked version and dependencies. DREAM does not compare the dependency edges between pinned
+  external packages, because Cargo unifies features across the assembled
+  graph and may add edges among packages the lock already pins:
 
   ```console
   dreamvm build --locked

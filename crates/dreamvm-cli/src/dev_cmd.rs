@@ -729,12 +729,6 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                             .registry
                             .notify_code_server(&cs_live, &atoms_arc, &report);
                     }
-                    let verdict = format_reload_report_banner(&report);
-                    eprintln!("{verdict}");
-                    *session
-                        .last_verdict
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = verdict;
                     let handled = rustler_lease.as_ref().and_then(|lease| {
                         lease.on_module_load(
                             mod_name,
@@ -747,7 +741,7 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                     // Without a Rustler load result, the generation must itself
                     // register entries for the module; otherwise the module would
                     // be marked NIF-loaded with nothing behind it.
-                    match handled {
+                    let outcome = match handled {
                         Some(result) => Some(result),
                         None if report_supplies_module(&report, mod_name) => Some(Ok(())),
                         None => Some(Err(alloc_load_nif_error_tuple(
@@ -759,7 +753,18 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                                 leaf.package_name
                             ),
                         ))),
+                    };
+                    // The verdict reports a load that succeeded, so it is
+                    // published only once a Rustler callback has not vetoed it.
+                    if matches!(outcome, Some(Ok(()))) {
+                        let verdict = format_reload_report_banner(&report);
+                        eprintln!("{verdict}");
+                        *session
+                            .last_verdict
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = verdict;
                     }
+                    outcome
                 }
                 Err(summary) => Some(Err(alloc_load_nif_error_tuple(
                     heap,
@@ -772,12 +777,13 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
     )));
 }
 
-/// Whether `report` registered or retired entries of BEAM module `module`.
+/// Whether `report` leaves native entries of BEAM module `module` live: newly
+/// registered or still running in place. A module whose entries were only
+/// retired falls back to its Erlang definitions, so it supplies nothing.
 fn report_supplies_module(report: &DevCrateReloadReport, module: &str) -> bool {
     report
         .updated_bifs
         .iter()
-        .chain(&report.retired_bifs)
         .chain(&report.kept_bifs)
         .any(|(registered, _, _)| registered == module)
 }
@@ -1899,6 +1905,10 @@ fn apply_three_rung_config_plan_on_node_with_status(
 
 /// Mounts a newly compiled dependency `ebin` directory onto a running VM (`CodePath`,
 /// `CodeServer`, OTP `code:add_pathz/1`, and `application:ensure_all_started/1`).
+///
+/// Returns `true` once the directory is on the VM's code path and every `.beam` file in it has
+/// loaded. Starting the application is best effort: a library without an application resource
+/// still mounts.
 pub fn hot_mount_dep_ebin_on_node(
     node: &Node,
     code_path: Option<&Arc<std::sync::RwLock<CodePath>>>,
@@ -1906,6 +1916,9 @@ pub fn hot_mount_dep_ebin_on_node(
     app_name: &str,
     ebin: &Path,
 ) -> bool {
+    let Ok(app_atom) = Atom::from_utf8(app_name.as_bytes()) else {
+        return false;
+    };
     if let Some(cp) = code_path {
         cp.write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1919,44 +1932,44 @@ pub fn hot_mount_dep_ebin_on_node(
         .chars()
         .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
         .collect();
-    if let Ok(path_term) = OwnedTerm::encode(&charlist) {
-        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+    let on_path = OwnedTerm::encode(&charlist).is_ok_and(|path_term| {
+        node.eval_blocking::<OwnedTerm, OwnedTerm>(
             "code",
             "add_pathz",
             &[path_term],
             Duration::from_secs(3),
-        );
+        )
+        .is_ok()
+    });
+    let Ok(entries) = std::fs::read_dir(ebin) else {
+        return false;
+    };
+    let mut beam_paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "beam"))
+        .collect();
+    beam_paths.sort();
+    let mut loaded = true;
+    for bp in beam_paths {
+        loaded &= std::fs::read(&bp)
+            .ok()
+            .is_some_and(|bytes| node.load_beam_bytes(&bytes).is_ok());
     }
-    if let Ok(entries) = std::fs::read_dir(ebin) {
-        let mut beam_paths: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "beam"))
-            .collect();
-        beam_paths.sort();
-        for bp in beam_paths {
-            if let Ok(bytes) = std::fs::read(&bp) {
-                let _ = node.load_beam_bytes(&bytes);
-            }
-        }
-    }
-    if let Ok(app_atom) = Atom::from_utf8(app_name.as_bytes()) {
-        let app_term = OwnedTerm::from_atom(app_atom);
-        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-            "application",
-            "load",
-            std::slice::from_ref(&app_term),
-            Duration::from_secs(3),
-        );
-        let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
-            "application",
-            "ensure_all_started",
-            &[app_term],
-            Duration::from_secs(5),
-        );
-        return true;
-    }
-    false
+    let app_term = OwnedTerm::from_atom(app_atom);
+    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+        "application",
+        "load",
+        std::slice::from_ref(&app_term),
+        Duration::from_secs(3),
+    );
+    let _ = node.eval_blocking::<OwnedTerm, OwnedTerm>(
+        "application",
+        "ensure_all_started",
+        &[app_term],
+        Duration::from_secs(5),
+    );
+    on_path && loaded
 }
 
 // ============================================================================
@@ -2004,18 +2017,71 @@ fn live_local_pid(
     dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(word, &node, creation).ok()
 }
 
-/// The dependency ebins to mount now: those present that `known` does not hold.
-/// Afterwards `known` is exactly the current inventory, so an ebin that left it
-/// (a retired or rebuilt dependency generation) mounts again when it returns.
-fn refresh_dep_ebins(project_root: &Path, known: &mut BTreeSet<PathBuf>) -> Vec<(String, PathBuf)> {
+/// Which build of a dependency's `ebin` was mounted: the directory itself and the `.beam` files
+/// in it. A producer that deletes and recreates the directory changes the identity, and one
+/// that rewrites it in place changes the files, so a rebuilt generation at the same path is
+/// told apart from the one already mounted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EbinStamp {
+    dir: DirIdentity,
+    beams: Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>,
+}
+
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+#[cfg(not(unix))]
+type DirIdentity = Option<std::time::SystemTime>;
+
+impl EbinStamp {
+    fn of(ebin: &Path) -> Self {
+        let dir = std::fs::metadata(ebin).ok();
+        #[cfg(unix)]
+        let dir = dir.map_or((0, 0), |meta| {
+            use std::os::unix::fs::MetadataExt as _;
+            (meta.dev(), meta.ino())
+        });
+        #[cfg(not(unix))]
+        let dir = dir.and_then(|meta| meta.modified().ok());
+        let mut beams: Vec<_> = std::fs::read_dir(ebin)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "beam"))
+            .filter_map(|entry| {
+                let meta = entry.metadata().ok()?;
+                Some((entry.file_name(), meta.len(), meta.modified().ok()))
+            })
+            .collect();
+        beams.sort();
+        Self { dir, beams }
+    }
+}
+
+/// A dependency `ebin` that has to be mounted, with the stamp to record once it is.
+#[derive(Debug, PartialEq, Eq)]
+struct DepEbin {
+    app: String,
+    ebin: PathBuf,
+    stamp: EbinStamp,
+}
+
+/// The dependency ebins to mount now: those present whose build `mounted` does not hold. An
+/// ebin that left the inventory is forgotten, so it mounts again when it returns. A returned
+/// ebin is recorded in `mounted` by the caller only once it is on a live VM, so one that could
+/// not be mounted is offered again.
+fn refresh_dep_ebins(
+    project_root: &Path,
+    mounted: &mut BTreeMap<PathBuf, EbinStamp>,
+) -> Vec<DepEbin> {
     let present = discover_new_dep_ebins(project_root, &BTreeSet::new());
-    let fresh = present
-        .iter()
-        .filter(|(_, ebin)| !known.contains(ebin))
-        .cloned()
-        .collect();
-    *known = present.into_iter().map(|(_, ebin)| ebin).collect();
-    fresh
+    mounted.retain(|ebin, _| present.iter().any(|(_, present)| present == ebin));
+    present
+        .into_iter()
+        .filter_map(|(app, ebin)| {
+            let stamp = EbinStamp::of(&ebin);
+            (mounted.get(&ebin) != Some(&stamp)).then_some(DepEbin { app, ebin, stamp })
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -2633,29 +2699,48 @@ fn read_shortcuts(
 
 /// Standard input that reads as end of input once `stop` is set, instead of staying inside a
 /// blocking `read` the thread could never leave.
+///
+/// The wait is a `poll` over the input and a wake pipe, so stopping the reader (a byte written
+/// to the pipe) ends it at once and no timeout paces it. A hang-up or error on the input also
+/// ends the wait, and the `read` that follows reports end of input or the error.
+///
+/// The input stays in blocking mode: `O_NONBLOCK` belongs to the open file description that
+/// fd 0 shares with every process that inherited it, so setting it would turn the stdio of
+/// those processes non-blocking. The `read` after a ready `poll` therefore relies on this
+/// reader being the only one consuming standard input: `dreamvm dev` runs it only without an
+/// interactive shell, and the builds, producers and child runtimes it starts get a null stdin.
 #[cfg(unix)]
 struct StoppableInput<'a, Fd: std::os::fd::AsFd> {
     fd: Fd,
+    /// Becomes readable when the reader's owner asks it to stop.
+    wake: &'a std::os::fd::OwnedFd,
     stop: &'a AtomicBool,
+    /// Called just before each wait for input; tests use it to know the reader is parked.
+    waiting: Option<&'a dyn Fn()>,
 }
 
 #[cfg(unix)]
 impl<Fd: std::os::fd::AsFd> Read for StoppableInput<'_, Fd> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use rustix::event::{PollFd, PollFlags, Timespec};
-        const POLL_INTERVAL: Timespec = Timespec {
-            tv_sec: 0,
-            tv_nsec: 100_000_000,
-        };
+        use rustix::event::{PollFd, PollFlags};
         loop {
             if self.stop.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
-            match rustix::event::poll(&mut fds, Some(&POLL_INTERVAL)) {
-                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            if let Some(waiting) = self.waiting {
+                waiting();
+            }
+            let mut fds = [
+                PollFd::new(&self.fd, PollFlags::IN),
+                PollFd::new(self.wake, PollFlags::IN),
+            ];
+            match rustix::event::poll(&mut fds, None) {
                 Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
                 Err(err) => return Err(err.into()),
+            }
+            if !fds[1].revents().is_empty() {
+                return Ok(0);
             }
             return match rustix::io::read(&self.fd, &mut *buf) {
                 Err(rustix::io::Errno::INTR) => continue,
@@ -2673,6 +2758,9 @@ struct ShortcutReader {
     /// Joined on drop where the reader's reads can be interrupted (Unix).
     #[cfg_attr(not(unix), allow(dead_code))]
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Written on drop to wake the reader out of its wait for input.
+    #[cfg(unix)]
+    wake: Option<std::os::fd::OwnedFd>,
 }
 
 impl Drop for ShortcutReader {
@@ -2680,8 +2768,13 @@ impl Drop for ShortcutReader {
         self.stop.store(true, Ordering::Release);
         // Without `poll`, a blocked `read_line` cannot be interrupted; joining would hang.
         #[cfg(unix)]
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        {
+            if let Some(wake) = &self.wake {
+                let _ = rustix::io::write(wake, &[0]);
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -2689,6 +2782,20 @@ impl Drop for ShortcutReader {
 fn spawn_nonblocking_shortcut_reader() -> ShortcutReader {
     let stop = Arc::new(AtomicBool::new(false));
     let reader_stop = Arc::clone(&stop);
+    #[cfg(unix)]
+    let (wake_rx, wake_tx) = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
+        Ok(pipe) => pipe,
+        Err(err) => {
+            eprintln!(
+                "[dreamvm dev] keyboard shortcuts are unavailable: cannot create their wake pipe ({err})"
+            );
+            return ShortcutReader {
+                stop,
+                thread: None,
+                wake: None,
+            };
+        }
+    };
     let spawned = std::thread::Builder::new()
         .name("dreamvm-dev-keys".into())
         .spawn(move || {
@@ -2697,7 +2804,9 @@ fn spawn_nonblocking_shortcut_reader() -> ShortcutReader {
             let read = read_shortcuts(
                 std::io::BufReader::new(StoppableInput {
                     fd: std::io::stdin(),
+                    wake: &wake_rx,
                     stop: &reader_stop,
+                    waiting: None,
                 }),
                 &reader_stop,
                 on_shortcut,
@@ -2717,7 +2826,12 @@ fn spawn_nonblocking_shortcut_reader() -> ShortcutReader {
             None
         }
     };
-    ShortcutReader { stop, thread }
+    ShortcutReader {
+        stop,
+        thread,
+        #[cfg(unix)]
+        wake: Some(wake_tx),
+    }
 }
 
 // ============================================================================
@@ -3586,8 +3700,13 @@ fn beam_outer_watch_loop(
     let mut dep_manifest_stamp = watch_failures
         .observe("dependency manifests", dep_stamps())
         .unwrap_or_default();
-    let mut known_ebins = BTreeSet::new();
-    refresh_dep_ebins(root, &mut known_ebins);
+    // The ebins present at start are on the VM's code path from its boot flags.
+    let mut mounted_ebins = BTreeMap::new();
+    for dep in refresh_dep_ebins(root, &mut mounted_ebins) {
+        mounted_ebins.insert(dep.ebin, dep.stamp);
+    }
+    // Dependencies built while no VM was live are mounted once one is.
+    let mut dep_mounts_pending = false;
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(200));
@@ -3856,21 +3975,29 @@ fn beam_outer_watch_loop(
                 }
                 BeamBuildTool::DreamManifest => true,
             };
-            if ok {
-                let live = session.live_vm_handle();
-                for (app, ebin) in refresh_dep_ebins(root, &mut known_ebins) {
-                    if let Some(ref l) = live {
-                        hot_mount_dep_ebin_on_node(
-                            &l.node,
-                            l.code_path.as_ref(),
-                            l.code_view.as_ref(),
-                            &app,
-                            &ebin,
-                        );
-                    }
+            dep_mounts_pending |= ok;
+        }
+        if dep_mounts_pending && let Some(live) = session.live_vm_handle() {
+            dep_mounts_pending = false;
+            for dep in refresh_dep_ebins(root, &mut mounted_ebins) {
+                if hot_mount_dep_ebin_on_node(
+                    &live.node,
+                    live.code_path.as_ref(),
+                    live.code_view.as_ref(),
+                    &dep.app,
+                    &dep.ebin,
+                ) {
                     eprintln!(
-                        "[dreamvm dev] hot-mounted dependency `{app}` ({})",
-                        ebin.display()
+                        "[dreamvm dev] hot-mounted dependency `{}` ({})",
+                        dep.app,
+                        dep.ebin.display()
+                    );
+                    mounted_ebins.insert(dep.ebin, dep.stamp);
+                } else {
+                    eprintln!(
+                        "[dreamvm dev] cannot mount dependency `{}` ({}); the next dependency change tries again",
+                        dep.app,
+                        dep.ebin.display()
                     );
                 }
             }
@@ -6880,22 +7007,65 @@ mod watcher_and_project_tests {
     }
 
     #[test]
-    fn a_dependency_ebin_that_left_the_inventory_mounts_again_on_return() {
+    fn a_dependency_ebin_mounts_again_when_its_build_changes_or_it_returns() {
         let root = tempfile::tempdir().expect("tempdir");
         let ebin = root.path().join("_build/default/lib/jason/ebin");
-        let mut known = BTreeSet::new();
+        let mut mounted = BTreeMap::new();
+        let mount_all = |mounted: &mut BTreeMap<PathBuf, EbinStamp>| {
+            let fresh = refresh_dep_ebins(root.path(), mounted);
+            for dep in &fresh {
+                mounted.insert(dep.ebin.clone(), dep.stamp.clone());
+            }
+            fresh
+        };
 
         std::fs::create_dir_all(&ebin).unwrap();
-        assert_eq!(refresh_dep_ebins(root.path(), &mut known).len(), 1);
-        assert!(refresh_dep_ebins(root.path(), &mut known).is_empty());
+        std::fs::write(ebin.join("jason.beam"), b"one").unwrap();
+        assert_eq!(mount_all(&mut mounted).len(), 1);
+        assert!(mount_all(&mut mounted).is_empty());
+
+        // Rewritten in place at the same path, with no scan in between.
+        std::fs::write(ebin.join("jason.beam"), b"longer second build").unwrap();
+        assert_eq!(
+            mount_all(&mut mounted).len(),
+            1,
+            "a rewritten beam mounts again"
+        );
+        assert!(mount_all(&mut mounted).is_empty());
+
+        // Replaced by a new directory at the same path.
+        std::fs::rename(&ebin, root.path().join("old-ebin")).unwrap();
+        std::fs::create_dir_all(&ebin).unwrap();
+        std::fs::write(ebin.join("jason.beam"), b"longer second build").unwrap();
+        assert_eq!(
+            mount_all(&mut mounted).len(),
+            1,
+            "a replaced directory mounts again even with the same files"
+        );
 
         std::fs::remove_dir_all(root.path().join("_build")).unwrap();
-        assert!(refresh_dep_ebins(root.path(), &mut known).is_empty());
-        assert!(known.is_empty(), "the inventory follows what is present");
-
+        assert!(mount_all(&mut mounted).is_empty());
+        assert!(mounted.is_empty(), "the inventory follows what is present");
         std::fs::create_dir_all(&ebin).unwrap();
-        let fresh = refresh_dep_ebins(root.path(), &mut known);
-        assert_eq!(fresh, [("jason".to_owned(), ebin)]);
+        let fresh = mount_all(&mut mounted);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!((fresh[0].app.as_str(), &fresh[0].ebin), ("jason", &ebin));
+    }
+
+    #[test]
+    fn an_ebin_that_was_not_mounted_is_offered_again() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ebin = root.path().join("_build/default/lib/jason/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        let mut mounted = BTreeMap::new();
+
+        // No live VM, or a mount that failed: nothing is recorded.
+        assert_eq!(refresh_dep_ebins(root.path(), &mut mounted).len(), 1);
+        assert_eq!(
+            refresh_dep_ebins(root.path(), &mut mounted).len(),
+            1,
+            "an unmounted ebin stays pending"
+        );
     }
 
     #[test]
@@ -6925,7 +7095,7 @@ mod watcher_and_project_tests {
     }
 
     #[test]
-    fn a_generation_supplies_only_the_modules_it_registered() {
+    fn a_generation_supplies_only_the_modules_with_live_native_entries() {
         let entry = |module: &str| (module.to_owned(), "run".to_owned(), 0);
         let report = DevCrateReloadReport {
             crate_name: "pricing".to_owned(),
@@ -6941,26 +7111,36 @@ mod watcher_and_project_tests {
             changed_liveviews: Vec::new(),
             swap_elapsed: Duration::ZERO,
         };
-        for supplied in ["Elixir.Pricing", "Elixir.Old", "Elixir.Kept"] {
+        for supplied in ["Elixir.Pricing", "Elixir.Kept"] {
             assert!(report_supplies_module(&report, supplied), "{supplied}");
         }
+        // Retired entries fall back to Erlang, so a module with only those has
+        // nothing for the VM to mark as NIF-loaded.
+        assert!(!report_supplies_module(&report, "Elixir.Old"));
         assert!(!report_supplies_module(&report, "Elixir.Unrelated"));
     }
 
-    /// A reader parked in a blocking `read` on an open pipe must leave when `stop` is set, and
-    /// input that arrived before then must still run.
+    /// A reader parked in a blocking `read` on an open pipe must leave when its owner wakes it,
+    /// and input that arrived before then must still run.
     #[cfg(unix)]
     #[test]
     fn stopping_the_shortcut_reader_retires_a_read_blocked_on_open_input() {
         let (read_end, write_end) = rustix::pipe::pipe().expect("pipe");
+        let (wake_rx, wake_tx) = rustix::pipe::pipe().expect("wake pipe");
         let stop = Arc::new(AtomicBool::new(false));
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let reader_stop = Arc::clone(&stop);
         let reader = std::thread::spawn(move || {
+            let waiting = || {
+                let _ = waiting_tx.send(());
+            };
             let input = std::io::BufReader::new(StoppableInput {
                 fd: read_end,
+                wake: &wake_rx,
                 stop: &reader_stop,
+                waiting: Some(&waiting),
             });
             let result = read_shortcuts(input, &reader_stop, |shortcut| {
                 let _ = seen_tx.send(shortcut);
@@ -6977,9 +7157,15 @@ mod watcher_and_project_tests {
         );
 
         // The write end stays open, so the reader has nothing to read and no end of input.
-        // Give it time to park in its wait for more input before stopping it.
-        std::thread::sleep(Duration::from_millis(300));
+        // Each wait announces itself: one before the key, and a second once the reader has
+        // gone back for more input.
+        for _ in 0..2 {
+            waiting_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the reader waits for input");
+        }
         stop.store(true, Ordering::Release);
+        rustix::io::write(&wake_tx, &[0]).expect("wake");
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(10)),
             Ok(true),
@@ -6987,6 +7173,25 @@ mod watcher_and_project_tests {
         );
         reader.join().expect("reader thread");
         drop(write_end);
+    }
+
+    /// The wake pipe alone ends the wait: no timeout and no stop-flag poll paces it.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_up_shortcut_input_reads_as_end_of_input() {
+        let (read_end, write_end) = rustix::pipe::pipe().expect("pipe");
+        let (wake_rx, _wake_tx) = rustix::pipe::pipe().expect("wake pipe");
+        let stop = AtomicBool::new(false);
+        drop(write_end);
+        let input = std::io::BufReader::new(StoppableInput {
+            fd: read_end,
+            wake: &wake_rx,
+            stop: &stop,
+            waiting: None,
+        });
+        let mut seen = Vec::new();
+        read_shortcuts(input, &stop, |shortcut| seen.push(shortcut)).expect("end of input");
+        assert!(seen.is_empty());
     }
 
     #[test]

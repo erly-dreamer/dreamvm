@@ -2673,11 +2673,16 @@ fn generate_and_build(
             .collect();
         verify_application_specs(&applications, &effective_manifest, &manifest_dir)?;
     }
+    // Application archives are replaced in place, so an error before the
+    // consumers (`Cargo.toml`, the Cargo configuration and `main.rs`) are
+    // written restores the previous archives and the ejected crate still builds.
+    let mut generation = GenerationBackup::new(crate_dir.path());
     let mut application_bundle = match materialize_application_bundle(
         &effective_manifest,
         &manifest_dir,
         crate_dir.path(),
         &companions,
+        &mut generation,
     ) {
         Ok(bundle) => bundle,
         Err(error) => {
@@ -2705,6 +2710,7 @@ fn generate_and_build(
             crate_dir.path(),
             &mut application_bundle,
             &mut runtime_archives,
+            &mut generation,
         ) {
             Ok((otp_ov, elixir_ov)) => {
                 shaken_otp_override = otp_ov;
@@ -2763,7 +2769,7 @@ fn generate_and_build(
         &effective_manifest,
         &manifest_dir,
     ));
-    let custom_build_rs = match aot::emit_aot_artifacts(aot::AotEmitInputs {
+    let aot_artifacts = match aot::emit_aot_artifacts(aot::AotEmitInputs {
         manifest: &effective_manifest,
         crate_dir: crate_dir.path(),
         has_beam_std,
@@ -2774,20 +2780,14 @@ fn generate_and_build(
         elixir_archive_bytes: active_elixir_bytes,
         extra_exclude_modules: &aot_exclude_modules,
     }) {
-        Ok(src_opt) => src_opt,
+        Ok(artifacts) => artifacts,
         Err(error) => {
             eprintln!("dreamvm build: --codegen AOT emission failed: {error}");
             return Err(EXIT_BUILD_FAILED);
         }
     };
 
-    write_file(
-        &crate_dir.path().join("build.rs"),
-        custom_build_rs
-            .as_deref()
-            .unwrap_or(generate_static_build_rs())
-            .as_bytes(),
-    )?;
+    publish_build_script(crate_dir.path(), aot_artifacts)?;
     let cargo_toml = generate_cargo_toml_with_source_root(
         &effective_manifest,
         &manifest_dir,
@@ -2881,6 +2881,7 @@ fn generate_and_build(
         application_bundle.bundle_sha256.as_deref(),
     );
     write_file(&main_rs, stamped.as_bytes())?;
+    generation.commit();
 
     if let Some(scratch_root) = crate_dir.scratch_root() {
         let shared_target_dir = scratch_root.join("cargo-target");
@@ -2903,6 +2904,26 @@ fn generate_and_build(
 
     print_built(&output, &effective_manifest);
     Ok(())
+}
+
+/// Writes `build.rs`, then retires the AOT outputs it no longer links.
+///
+/// The previous `build.rs` names the previous generation's objects, so they are
+/// removed only after the new script is in place: a failed write leaves the
+/// ejected crate linkable.
+fn publish_build_script(crate_dir: &Path, artifacts: aot::AotArtifacts) -> Result<(), u8> {
+    let aot::AotArtifacts { build_rs, stale } = artifacts;
+    write_file(
+        &crate_dir.join("build.rs"),
+        build_rs
+            .as_deref()
+            .unwrap_or(generate_static_build_rs())
+            .as_bytes(),
+    )?;
+    stale.remove().map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })
 }
 
 /// The discovered user `Cargo.lock`. `--locked` requires one. Otherwise a project
@@ -2941,6 +2962,27 @@ fn collect_external_packages_from_lock(doc: &toml::Table, out: &mut BTreeSet<Ext
         };
         out.insert((name.to_owned(), version.to_owned(), source.to_owned()));
     }
+}
+
+/// The recorded `checksum` of each external package that has one.
+fn collect_package_checksums(doc: &toml::Table) -> BTreeMap<ExternalPkgKey, String> {
+    let Some(pkgs) = doc.get("package").and_then(toml::Value::as_array) else {
+        return BTreeMap::new();
+    };
+    pkgs.iter()
+        .filter_map(toml::Value::as_table)
+        .filter_map(|pkg| {
+            let text = |key: &str| pkg.get(key).and_then(toml::Value::as_str);
+            Some((
+                (
+                    text("name")?.to_owned(),
+                    text("version")?.to_owned(),
+                    text("source")?.to_owned(),
+                ),
+                text("checksum")?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3303,6 +3345,17 @@ fn verify_locked_resolution(
             .map_err(|e| format!("{} is not UTF-8: {e}", path.display()))?;
         let user_doc: toml::Table = toml::from_str(user_str)
             .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+        let resolved_checksums = collect_package_checksums(&resolved_doc);
+        for ((name, version, source), pinned) in collect_package_checksums(&user_doc) {
+            let key = (name, version, source);
+            if resolved_external.contains(&key) && resolved_checksums.get(&key) != Some(&pinned) {
+                let (name, version, source) = key;
+                return Err(format!(
+                    "{} pins a checksum for {name} {version} ({source}) that the resolved Cargo.lock does not carry; update and commit Cargo.lock first",
+                    path.display()
+                ));
+            }
+        }
         let user_locals = collect_local_package_deps(&user_doc);
         let resolved_locals = collect_local_package_deps(&resolved_doc);
         for (pkg_name, (user_ver, user_deps)) in &user_locals {
@@ -3711,12 +3764,14 @@ fn stage_companion_ebin(
 }
 
 /// Pack the applications, and the `companions` staged before the producers
-/// ran, into the generated crate.
+/// ran, into the generated crate. Files it replaces or retires stay in
+/// `generation` until the caller commits it.
 fn materialize_application_bundle(
     manifest: &BuildManifest,
     manifest_dir: &Path,
     crate_dir: &Path,
     companions: &[dreamvm_build::companion_stubs::CompanionModuleInput],
+    generation: &mut GenerationBackup,
 ) -> Result<MaterializedApplicationBundle, BuildError> {
     ensure_generated_subdirectory(crate_dir, &[".dreamvm"]).map_err(|error| {
         BuildError::BadApplication(format!(
@@ -3725,10 +3780,17 @@ fn materialize_application_bundle(
         ))
     })?;
     if manifest.applications.is_empty() && companions.is_empty() {
-        remove_generated_directory(&crate_dir.join(".dreamvm/applications"))?;
         // The nonempty path publishes third-party notices beside the
         // applications; a generation with none must retire the stale ones.
-        remove_generated_directory(&crate_dir.join(".dreamvm/notices"))?;
+        for stale in [".dreamvm/applications", ".dreamvm/notices"] {
+            let stale = crate_dir.join(stale);
+            generation.remove(&stale).map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot remove stale generated directory {}: {error}",
+                    stale.display()
+                ))
+            })?;
+        }
         return Ok(MaterializedApplicationBundle::default());
     }
     let destination_dir = crate_dir.join(".dreamvm/applications");
@@ -3742,8 +3804,16 @@ fn materialize_application_bundle(
     let mut expected_archives = std::collections::BTreeSet::new();
     let mut staged_archives: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     if manifest.applications.is_empty() {
-        let stage_root = crate_dir.join(".dreamvm/companion_app_stage");
-        let _ = std::fs::remove_dir_all(&stage_root);
+        // Removed on every exit, including the error returns below.
+        let stage = tempfile::Builder::new()
+            .prefix("companion_app_stage-")
+            .tempdir_in(crate_dir.join(".dreamvm"))
+            .map_err(|error| {
+                BuildError::BadApplication(format!(
+                    "cannot create the companion staging directory: {error}"
+                ))
+            })?;
+        let stage_root = stage.path();
         let stage_ebin = stage_root.join("ebin");
         std::fs::create_dir_all(&stage_ebin).map_err(|error| {
             BuildError::BadApplication(format!("cannot create {}: {error}", stage_ebin.display()))
@@ -3764,10 +3834,9 @@ fn materialize_application_bundle(
         .map_err(|e| {
             BuildError::BadApplication(format!("cannot synthesize companion stubs: {e}"))
         })?;
-        let bytes = pack_application("dreamvm_companions", "0.1.0", &stage_root).map_err(|e| {
+        let bytes = pack_application("dreamvm_companions", "0.1.0", stage_root).map_err(|e| {
             BuildError::BadApplication(format!("cannot pack companion application: {e}"))
         })?;
-        let _ = std::fs::remove_dir_all(&stage_root);
         let digest = sha256_hex(&bytes);
         let destination = destination_dir.join("dreamvm_companions-0.1.0.zip");
         expected_archives.insert(destination.clone());
@@ -3904,12 +3973,18 @@ fn materialize_application_bundle(
     // Every archive is packed and within the bundle limits before the first
     // one is published, so a packing or limit failure leaves the previous
     // generation as it was.
+    // A later write, the stale-archive retirement or the notices can still
+    // fail; `generation` then restores the archives replaced so far.
     for (destination, bytes) in &staged_archives {
-        write_bytes_if_changed(destination, bytes).map_err(|error| {
+        generation.replace(destination, bytes).map_err(|error| {
             BuildError::BadApplication(format!("cannot write {}: {error}", destination.display()))
         })?;
     }
-    remove_stale_generated_entries(&destination_dir, &expected_archives)?;
+    for stale in stale_generated_entries(&destination_dir, &expected_archives)? {
+        generation
+            .remove(&stale)
+            .map_err(|error| stale_removal_error(&stale, &error))?;
+    }
     dreamvm_build::notices::write_third_party_notices(crate_dir.join(".dreamvm/notices")).map_err(
         |error| BuildError::BadApplication(format!("cannot write third-party notices: {error}")),
     )?;
@@ -3961,6 +4036,7 @@ fn apply_tree_shaking(
     crate_dir: &Path,
     application_bundle: &mut MaterializedApplicationBundle,
     runtime_archives: &mut MaterializedRuntimeArchives,
+    generation: &mut GenerationBackup,
 ) -> Result<ShakenRuntimePair, String> {
     let shake_mode = match manifest.build.shake {
         TreeShakeMode::None => return Ok((None, None)),
@@ -4050,7 +4126,8 @@ fn apply_tree_shaking(
             let zip_path = crate_dir
                 .join(".dreamvm/applications")
                 .join(format!("{}-{}.zip", shaken.name, shaken.version));
-            write_bytes_if_changed(&zip_path, &shaken.zip_bytes)
+            generation
+                .replace(&zip_path, &shaken.zip_bytes)
                 .map_err(|e| format!("cannot write shaken {}: {e}", zip_path.display()))?;
             new_app_infos.push(dreamvm_resources::ApplicationBuildInfo {
                 name: shaken.name.clone(),
@@ -4078,35 +4155,42 @@ fn remove_generated_directory(path: &Path) -> Result<(), BuildError> {
     }
 }
 
-fn remove_stale_generated_entries(
+/// The entries of `directory` that `expected` does not name.
+fn stale_generated_entries(
     directory: &Path,
     expected: &std::collections::BTreeSet<PathBuf>,
-) -> Result<(), BuildError> {
-    let entries = std::fs::read_dir(directory).map_err(|error| {
+) -> Result<Vec<PathBuf>, BuildError> {
+    let inspect_error = |error: std::io::Error| {
         BuildError::BadApplication(format!(
             "cannot inspect generated application directory {}: {error}",
             directory.display()
         ))
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            BuildError::BadApplication(format!(
-                "cannot inspect generated application directory {}: {error}",
-                directory.display()
-            ))
-        })?;
-        let path = entry.path();
-        if expected.contains(&path) {
-            continue;
+    };
+    let mut stale = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(inspect_error)? {
+        let path = entry.map_err(inspect_error)?.path();
+        if !expected.contains(&path) {
+            stale.push(path);
         }
-        remove_generated_entry(&path).map_err(|error| {
-            BuildError::BadApplication(format!(
-                "cannot remove stale generated application {}: {error}",
-                path.display()
-            ))
-        })?;
+    }
+    Ok(stale)
+}
+
+fn remove_stale_generated_entries(
+    directory: &Path,
+    expected: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), BuildError> {
+    for path in stale_generated_entries(directory, expected)? {
+        remove_generated_entry(&path).map_err(|error| stale_removal_error(&path, &error))?;
     }
     Ok(())
+}
+
+fn stale_removal_error(path: &Path, error: &std::io::Error) -> BuildError {
+    BuildError::BadApplication(format!(
+        "cannot remove stale generated application {}: {error}",
+        path.display()
+    ))
 }
 
 fn producer_error_as_application_error(error: BuildError) -> BuildError {
@@ -4665,18 +4749,135 @@ fn remove_generated_entry(path: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(path)
 }
 
+/// Backs up generated files before a build replaces or removes them, so an
+/// ejected crate that built before keeps working when a later step fails.
+///
+/// Dropping the backup without [`GenerationBackup::commit`] puts every saved
+/// file back and deletes what the failed build created. Commit once every file
+/// that consumes the generation (`Cargo.toml`, the Cargo configuration and
+/// `main.rs`) has been written. The guard handles errors; it cannot undo a
+/// killed process.
+struct GenerationBackup {
+    root: PathBuf,
+    backups: Option<tempfile::TempDir>,
+    /// Each saved path with where its previous entry went, newest last.
+    saved: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl GenerationBackup {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            backups: None,
+            saved: Vec::new(),
+        }
+    }
+
+    /// Writes `bytes` to `path`, keeping the previous entry. Identical content
+    /// is left untouched, with its metadata.
+    fn replace(&mut self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if generated_file_holds(path, bytes)? {
+            return Ok(());
+        }
+        self.save(path)?;
+        write_bytes_if_changed(path, bytes).map(|_| ())
+    }
+
+    /// Removes `path` (a file, directory or symlink), keeping it for rollback.
+    fn remove(&mut self, path: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => self.save(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Moves the current entry at `path`, if any, into the backup directory.
+    fn save(&mut self, path: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                if self.backups.is_none() {
+                    let parent = ensure_generated_subdirectory(&self.root, &[".dreamvm"])?;
+                    self.backups = Some(
+                        tempfile::Builder::new()
+                            .prefix("rollback-")
+                            .tempdir_in(parent)?,
+                    );
+                }
+                let backups = self.backups.as_ref().expect("created above");
+                let backup = backups.path().join(self.saved.len().to_string());
+                std::fs::rename(path, &backup)?;
+                self.saved.push((path.to_path_buf(), Some(backup)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.saved.push((path.to_path_buf(), None));
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Keeps the new generation and discards the backups.
+    fn commit(mut self) {
+        self.saved.clear();
+    }
+}
+
+impl Drop for GenerationBackup {
+    fn drop(&mut self) {
+        let mut restored = true;
+        while let Some((path, backup)) = self.saved.pop() {
+            match remove_generated_entry(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!(
+                        "dreamvm build: cannot discard {} while restoring the previous generation: {error}",
+                        path.display()
+                    );
+                    restored = false;
+                    continue;
+                }
+            }
+            if let Some(backup) = backup
+                && let Err(error) = std::fs::rename(&backup, &path)
+            {
+                eprintln!(
+                    "dreamvm build: cannot restore {} from {}: {error}",
+                    path.display(),
+                    backup.display()
+                );
+                restored = false;
+            }
+        }
+        if !restored && let Some(backups) = self.backups.take() {
+            // The previous files stay recoverable by hand.
+            let _ = backups.keep();
+        }
+    }
+}
+
+/// Whether `path` is a regular file holding exactly `bytes`.
+fn generated_file_holds(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() && metadata.len() == bytes.len() as u64 => {
+            Ok(std::fs::read(path)?.as_slice() == bytes)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if generated_file_holds(path, bytes)? {
+        return Ok(false);
+    }
     let existing = match std::fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    if existing.as_ref().is_some_and(|metadata| {
-        metadata.file_type().is_file() && metadata.len() == bytes.len() as u64
-    }) && std::fs::read(path)?.as_slice() == bytes
-    {
-        return Ok(false);
-    }
 
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -4688,22 +4889,67 @@ fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     std::io::Write::write_all(&mut staged, bytes)?;
     set_generated_replacement_permissions(staged.path(), existing.as_ref())?;
 
-    if let Some(metadata) = existing.as_ref()
-        && metadata.file_type().is_file()
+    if existing
+        .as_ref()
+        .is_some_and(|metadata| metadata.file_type().is_file())
     {
         // Renaming over a file needs no write access to it on Unix, so the old
-        // file keeps its mode until the replacement is published. Windows
-        // refuses to replace a read-only file, so it is cleared first.
+        // file keeps its mode until the replacement is published.
+        #[cfg(unix)]
+        {
+            staged.persist(path).map_err(|error| error.error)?;
+        }
+        // Windows refuses to rename over a read-only file, so the old file
+        // moves aside first and returns, mode and all, if publication fails.
         #[cfg(not(unix))]
         {
-            make_generated_entry_writable(path, metadata)?;
-            std::fs::remove_file(path)?;
+            let metadata = existing.as_ref().expect("checked above");
+            persist_over_existing(staged, path, metadata)?;
         }
-    } else if existing.is_some() {
-        remove_generated_entry(path)?;
+    } else {
+        if existing.is_some() {
+            remove_generated_entry(path)?;
+        }
+        staged.persist(path).map_err(|error| error.error)?;
     }
-    staged.persist(path).map_err(|error| error.error)?;
     Ok(true)
+}
+
+/// Publishes `staged` over the existing regular file `path` on platforms that
+/// cannot rename over a read-only file. The old file moves to a sibling backup
+/// first; a failed publication puts it back with its original permissions.
+#[cfg(not(unix))]
+fn persist_over_existing(
+    staged: tempfile::NamedTempFile,
+    path: &Path,
+    existing: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("generated path {} has no parent", path.display()),
+        )
+    })?;
+    let backup = tempfile::Builder::new()
+        .prefix(".replaced-")
+        .tempfile_in(parent)?
+        .into_temp_path();
+    make_generated_entry_writable(path, existing)?;
+    if let Err(error) = std::fs::rename(path, &backup) {
+        let _ = std::fs::set_permissions(path, existing.permissions());
+        return Err(error);
+    }
+    match staged.persist(path) {
+        Ok(_) => {
+            // `backup` is removed when its `TempPath` drops.
+            Ok(())
+        }
+        Err(error) => {
+            let _ = std::fs::rename(&backup, path);
+            let _ = std::fs::set_permissions(path, existing.permissions());
+            Err(error.error)
+        }
+    }
 }
 
 fn set_generated_replacement_permissions(
@@ -4917,7 +5163,16 @@ mod tests {
         crate_dir: &Path,
     ) -> Result<MaterializedApplicationBundle, BuildError> {
         let companions = resolve_companion_modules_for_manifest(manifest, manifest_dir)?;
-        materialize_application_bundle(manifest, manifest_dir, crate_dir, &companions)
+        let mut generation = GenerationBackup::new(crate_dir);
+        let bundle = materialize_application_bundle(
+            manifest,
+            manifest_dir,
+            crate_dir,
+            &companions,
+            &mut generation,
+        )?;
+        generation.commit();
+        Ok(bundle)
     }
 
     fn test_target_root() -> PathBuf {
@@ -6202,6 +6457,37 @@ mod tests {
         );
     }
 
+    /// A replacement that cannot be staged leaves the old file, its bytes and
+    /// its read-only mode, in place.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_replacement_keeps_the_old_file_and_its_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let target = locked.join("generated.txt");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // No file can be created beside the target, so the replacement fails.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let can_create = std::fs::File::create(locked.join("probe")).is_ok();
+
+        let outcome = write_bytes_if_changed(&target, b"new");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if can_create {
+            eprintln!("skipping: permission bits do not restrict this user");
+            return;
+        }
+        outcome.expect_err("the replacement cannot be staged");
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "a failed replacement must not change the old file's mode"
+        );
+    }
+
     #[test]
     fn an_explicit_snapshot_is_rejected_for_a_no_beam_profile_even_with_beam_features() {
         let text = "[project]\nruntime = \"none\"\n[build]\nsnapshot = true\n\
@@ -7338,6 +7624,151 @@ mod tests {
         )));
     }
 
+    /// A usable ejected build (`probe` 1.0.0) and the manifest that would
+    /// replace it with 2.0.0, which retires the 1.0.0 archive.
+    fn ejected_probe_build(dir: &Path) -> (PathBuf, impl Fn(&str) -> BuildManifest) {
+        let root = dir.join("probe");
+        std::fs::create_dir_all(root.join("ebin")).unwrap();
+        std::fs::write(
+            root.join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, [probe]}]}.",
+        )
+        .unwrap();
+        std::fs::write(root.join("ebin/probe.beam"), probe_beam(false)).unwrap();
+        let manifest = move |version: &str| BuildManifest {
+            runtime: RuntimeSection {
+                profile: ManifestRuntimeProfile::Minimal,
+                snapshot: false,
+                snapshot_explicit: true,
+            },
+            applications: vec![ApplicationSection {
+                name: "probe".to_string(),
+                version: version.to_string(),
+                path: root.clone(),
+            }],
+            beam_projects: Vec::new(),
+            native: NativeSection::default(),
+            rust: ResolvedRustBuild::default(),
+            build: ResolvedBuildPolicy::default(),
+            project: ProjectSection::default(),
+            toolchain: ToolchainSection::default(),
+        };
+        (dir.join("generated"), manifest)
+    }
+
+    fn bump_probe_to_2(dir: &Path) {
+        std::fs::write(
+            dir.join("probe/ebin/probe.app"),
+            b"{application, probe, [{vsn, \"2.0.0\"}, {modules, [probe]}]}.",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failed_notice_write_restores_the_previous_archives() {
+        let dir = cargo_test_tempdir().unwrap();
+        let (generated, manifest) = ejected_probe_build(dir.path());
+        materialize_for_test(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        let old = generated.join(".dreamvm/applications/probe-1.0.0.zip");
+        let old_bytes = std::fs::read(&old).unwrap();
+
+        // The notices cannot be published after the archives were replaced.
+        let notices = generated.join(".dreamvm/notices");
+        std::fs::remove_dir_all(&notices).unwrap();
+        std::fs::write(&notices, b"not a directory").unwrap();
+        bump_probe_to_2(dir.path());
+        materialize_for_test(&manifest("2.0.0"), dir.path(), &generated)
+            .expect_err("the notices cannot be written");
+
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
+        assert!(
+            !generated
+                .join(".dreamvm/applications/probe-2.0.0.zip")
+                .exists(),
+            "the failed generation's archive is discarded"
+        );
+        assert!(
+            std::fs::read_dir(generated.join(".dreamvm"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("rollback-")),
+            "backups are cleaned up"
+        );
+    }
+
+    #[test]
+    fn an_uncommitted_generation_restores_the_previous_archives() {
+        let dir = cargo_test_tempdir().unwrap();
+        let (generated, manifest) = ejected_probe_build(dir.path());
+        materialize_for_test(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        let old = generated.join(".dreamvm/applications/probe-1.0.0.zip");
+        let old_bytes = std::fs::read(&old).unwrap();
+
+        // Everything is written, then a consumer (`main.rs`, the Cargo
+        // configuration) fails: dropping the generation is the failure path.
+        bump_probe_to_2(dir.path());
+        let next = manifest("2.0.0");
+        let companions = resolve_companion_modules_for_manifest(&next, dir.path()).unwrap();
+        let mut generation = GenerationBackup::new(&generated);
+        materialize_application_bundle(&next, dir.path(), &generated, &companions, &mut generation)
+            .unwrap();
+        assert!(!old.exists(), "the stale archive is retired in the attempt");
+        drop(generation);
+
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
+        assert!(
+            !generated
+                .join(".dreamvm/applications/probe-2.0.0.zip")
+                .exists()
+        );
+
+        // Committed, the same attempt keeps the new generation.
+        let mut generation = GenerationBackup::new(&generated);
+        materialize_application_bundle(&next, dir.path(), &generated, &companions, &mut generation)
+            .unwrap();
+        generation.commit();
+        assert!(!old.exists());
+        assert!(
+            generated
+                .join(".dreamvm/applications/probe-2.0.0.zip")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn a_failed_second_write_restores_the_first_replacement_and_retired_files() {
+        let dir = cargo_test_tempdir().unwrap();
+        let first = dir.path().join("first.zip");
+        let second = dir.path().join("second.zip");
+        let retired = dir.path().join("retired.zip");
+        for (path, bytes) in [
+            (&first, "old first"),
+            (&second, "old second"),
+            (&retired, "old"),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let created = dir.path().join("created.zip");
+
+        let mut generation = GenerationBackup::new(dir.path());
+        generation.replace(&first, b"new first").unwrap();
+        generation.replace(&created, b"created").unwrap();
+        generation.remove(&retired).unwrap();
+        generation
+            .replace(&dir.path().join("missing/second.zip"), b"new second")
+            .expect_err("the parent directory does not exist");
+        assert_eq!(std::fs::read(&first).unwrap(), b"new first");
+        drop(generation);
+
+        assert_eq!(std::fs::read(&first).unwrap(), b"old first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"old second");
+        assert_eq!(std::fs::read(&retired).unwrap(), b"old");
+        assert!(!created.exists());
+    }
+
     #[test]
     fn application_bundle_preserves_unchanged_archives_and_removes_stale_ones() {
         let dir = cargo_test_tempdir().unwrap();
@@ -8201,7 +8632,16 @@ mod tests {
 
         let mut app_bundle = materialize_for_test(&manifest, dir.path(), &generated).unwrap();
         let mut rt_arch = MaterializedRuntimeArchives::default();
-        apply_tree_shaking(&manifest, &generated, &mut app_bundle, &mut rt_arch).unwrap();
+        let mut generation = GenerationBackup::new(&generated);
+        apply_tree_shaking(
+            &manifest,
+            &generated,
+            &mut app_bundle,
+            &mut rt_arch,
+            &mut generation,
+        )
+        .unwrap();
+        generation.commit();
 
         let frozen = snapshot::emit_boot_snapshot_module(&manifest, &generated, None, None)
             .unwrap()
@@ -8218,8 +8658,8 @@ mod tests {
             elixir_archive_bytes: None,
             extra_exclude_modules: &empty_excludes,
         })
-        .unwrap()
-        .expect("aot build.rs");
+        .unwrap();
+        let build_rs = build_rs.build_rs.expect("aot build.rs");
         assert!(build_rs.contains("cargo:rustc-link-arg="));
         assert!(build_rs.contains("factorial_"));
         assert!(
@@ -8252,6 +8692,7 @@ mod tests {
             extra_exclude_modules: &empty_excludes,
         })
         .unwrap()
+        .build_rs
         .expect("no-snapshot aot build.rs");
         assert!(nosnap_build_rs.contains("factorial_"));
         assert!(nosnap_build_rs.contains("frozen_atoms.bin"));
@@ -8260,9 +8701,131 @@ mod tests {
         assert!(nosnap_aot_rs.contains("Some(include_bytes!("));
         syn::parse_file(&nosnap_aot_rs).expect("no-snapshot aot_modules.rs must be valid Rust");
 
-        aot::remove_stale_aot_artifacts(&generated).unwrap();
+        // A build that emits no AOT artifacts retires every one of them, but
+        // only through the deferred removal.
+        let jit =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\ncodegen = \"jit\"\n")
+                .unwrap();
+        let retired = aot::emit_aot_artifacts(aot::AotEmitInputs {
+            manifest: &jit,
+            crate_dir: &generated,
+            has_beam_std: true,
+            rust_target: target,
+            snapshot_frozen_atoms: None,
+            carried_frozen_seed: None,
+            otp_archive_bytes: None,
+            elixir_archive_bytes: None,
+            extra_exclude_modules: &empty_excludes,
+        })
+        .unwrap();
+        assert!(retired.build_rs.is_none());
+        assert!(generated.join("src/aot_modules.rs").exists());
+        retired.stale.remove().unwrap();
         assert!(!generated.join("src/aot_modules.rs").exists());
         assert!(!generated.join(".dreamvm/aot").exists());
+    }
+
+    /// The previous `build.rs` names the previous objects, so a failed `build.rs`
+    /// write must leave them in place, and a published one retires them.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_build_script_write_keeps_the_objects_the_old_script_links() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = cargo_test_tempdir().expect("tempdir");
+        let app_root = dir.path().join("mini_app");
+        std::fs::create_dir_all(app_root.join("ebin")).expect("create ebin");
+        std::fs::write(
+            app_root.join("ebin/mini_app.app"),
+            b"{application, mini_app, [{vsn, \"0.1.0\"}, {modules, [factorial]}, {applications, []}, {mod, {factorial, []}}]}.",
+        )
+        .expect("write .app");
+        std::fs::write(
+            app_root.join("ebin/factorial.beam"),
+            dreamvm_test_support::fixtures::fixture_bytes("factorial"),
+        )
+        .expect("write factorial.beam");
+        let generated = dir.path().join("generated");
+        std::fs::create_dir_all(generated.join("src")).expect("create src");
+        let aot_toml = format!(
+            "[project]\nruntime = \"minimal\"\n\n\
+             [[project.applications]]\nname = \"mini_app\"\nversion = \"0.1.0\"\npath = {:?}\n\n\
+             [build]\ncodegen = \"aot-only\"\nsnapshot = false\n",
+            app_root.display().to_string()
+        );
+        let aot_manifest = BuildManifest::parse(&aot_toml).unwrap();
+        materialize_for_test(&aot_manifest, dir.path(), &generated).unwrap();
+        let empty_excludes = std::collections::BTreeSet::new();
+        let inputs = |manifest| aot::AotEmitInputs {
+            manifest,
+            crate_dir: &generated,
+            has_beam_std: true,
+            rust_target: "x86_64-unknown-linux-gnu",
+            snapshot_frozen_atoms: None,
+            carried_frozen_seed: embedded_frozen_seed(),
+            otp_archive_bytes: None,
+            elixir_archive_bytes: None,
+            extra_exclude_modules: &empty_excludes,
+        };
+        let first = aot::emit_aot_artifacts(inputs(&aot_manifest)).unwrap();
+        publish_build_script(&generated, first).expect("first generation publishes");
+        let objects = generated.join(".dreamvm/aot");
+        let old_build_rs = std::fs::read_to_string(generated.join("build.rs")).unwrap();
+        assert!(old_build_rs.contains("factorial_"), "{old_build_rs}");
+        assert!(objects.join("frozen_atoms.bin").is_file());
+
+        // Switching to JIT retires every object, but only after build.rs is replaced.
+        let jit =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\ncodegen = \"jit\"\n")
+                .unwrap();
+        let next = aot::emit_aot_artifacts(inputs(&jit)).unwrap();
+        assert!(next.build_rs.is_none());
+        assert!(
+            objects.join("frozen_atoms.bin").is_file(),
+            "emission alone retires nothing"
+        );
+
+        // A read-only crate directory refuses the new build.rs.
+        std::fs::set_permissions(&generated, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = std::fs::File::create(generated.join("probe")).is_ok();
+        let outcome = if writable {
+            None
+        } else {
+            Some(publish_build_script(&generated, next))
+        };
+        std::fs::set_permissions(&generated, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let Some(outcome) = outcome else {
+            std::fs::remove_file(generated.join("probe")).unwrap();
+            eprintln!("skipping: permission bits do not restrict this user");
+            return;
+        };
+        assert_eq!(outcome, Err(EXIT_BUILD_FAILED));
+        assert_eq!(
+            std::fs::read_to_string(generated.join("build.rs")).unwrap(),
+            old_build_rs,
+            "the old build.rs is untouched"
+        );
+        assert!(objects.join("frozen_atoms.bin").is_file());
+        assert!(generated.join("src/aot_modules.rs").is_file());
+        let linked_objects = std::fs::read_dir(&objects)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "o"))
+            })
+            .count();
+        assert!(linked_objects > 0, "the objects build.rs links remain");
+
+        // The retry publishes the static script and retires the objects.
+        let retry = aot::emit_aot_artifacts(inputs(&jit)).unwrap();
+        publish_build_script(&generated, retry).expect("retry publishes");
+        assert!(!objects.exists());
+        assert!(!generated.join("src/aot_modules.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(generated.join("build.rs")).unwrap(),
+            generate_static_build_rs()
+        );
     }
 
     #[test]
@@ -8584,5 +9147,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let err = verify_locked_resolution(stale_user_dep_resolved, &allowed, Some(&orig))
             .expect_err("unlocked dependency added to user Cargo.toml must fail --locked");
         assert!(err.contains("serde_json"), "{err}");
+    }
+
+    #[test]
+    fn locked_resolution_rejects_a_drifted_package_checksum() {
+        let dir = cargo_test_tempdir().unwrap();
+        let user_lock = |checksum: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.228\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{checksum}\"\n"
+            )
+        };
+        let pinned = user_lock(&"a".repeat(64));
+        let path = dir.path().join("Cargo.lock");
+        std::fs::write(&path, &pinned).unwrap();
+        let mut allowed = BTreeSet::new();
+        collect_external_packages_from_lock(&toml::from_str(&pinned).unwrap(), &mut allowed);
+        let orig = (path, pinned.clone().into_bytes());
+
+        verify_locked_resolution(pinned.as_bytes(), &allowed, Some(&orig))
+            .expect("an unchanged checksum passes");
+        let error =
+            verify_locked_resolution(user_lock(&"b".repeat(64)).as_bytes(), &allowed, Some(&orig))
+                .expect_err("a different checksum for a pinned package is drift");
+        assert!(error.contains("serde 1.0.228"), "{error}");
+        let unverified = pinned.replace(&format!("checksum = \"{}\"\n", "a".repeat(64)), "");
+        verify_locked_resolution(unverified.as_bytes(), &allowed, Some(&orig))
+            .expect_err("a dropped checksum is drift");
     }
 }
