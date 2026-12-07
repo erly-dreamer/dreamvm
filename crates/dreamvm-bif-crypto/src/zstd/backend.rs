@@ -31,7 +31,14 @@
 //! `codec_loop` bytecode yields between calls under normal reduction
 //! accounting, so a large payload never monopolises a scheduler thread. All 24
 //! internal `zstd:*_nif` leaves are registered synchronously as private
-//! `CoreBifRegistration`s (`is_public: false`) driven by `zstd.beam`.
+//! `CoreBifRegistration`s (`is_public: false`) driven by `zstd.beam`. Each step
+//! is charged the timeslice OTP consumes for the input it took (one percent of a
+//! slice per 1024 bytes, between one and one hundred percent).
+//!
+//! Dictionary loading and preparation (`ZSTD_CCtx_loadDictionary`,
+//! `ZSTD_createCDict` and their decompression counterparts) is one libzstd call
+//! that cannot be resumed. OTP runs it on a dirty CPU scheduler; DREAM has no
+//! dirty-scheduler owner for built-in functions, so it runs in the call.
 
 use std::collections::HashMap;
 

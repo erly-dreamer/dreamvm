@@ -2484,25 +2484,31 @@ pub(crate) enum DirectBinOut {
 }
 
 impl DirectBinOut {
+    /// Publishes the output as a binary result, refusing it with
+    /// [`HeapErr::SystemLimit`](dreamvm_core_heap::HeapErr::SystemLimit) when it would
+    /// exceed the isolate's off-heap binary quota, exactly like the ordinary
+    /// `try_alloc_binary_raw` publisher.
     #[inline]
     pub(crate) fn alloc_on_heap(
         self,
         heap: &mut dreamvm_core_heap::HeapMut<'_>,
-    ) -> dreamvm_core_word::RawWord {
+    ) -> Result<dreamvm_core_word::RawWord, dreamvm_core_heap::HeapErr> {
+        use dreamvm_core_heap::binary::{
+            ON_HEAP_BIN_LIMIT, alloc_shared_refc_bin_raw, check_offheap_binary_quota,
+            try_alloc_binary_raw,
+        };
         match self {
-            Self::Inline { buf, len } => {
-                dreamvm_core_heap::binary::alloc_binary_raw(heap, &buf[..usize::from(len)])
+            Self::Inline { buf, len } => try_alloc_binary_raw(heap, &buf[..usize::from(len)]),
+            Self::Tracked(vec) if vec.len() <= ON_HEAP_BIN_LIMIT => {
+                try_alloc_binary_raw(heap, &vec)
             }
             Self::Tracked(vec) => {
-                if vec.len() <= dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT {
-                    dreamvm_core_heap::binary::alloc_binary_raw(heap, &vec)
-                } else {
-                    let shared =
-                        std::sync::Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(vec));
-                    dreamvm_core_heap::binary::alloc_shared_refc_bin_raw(heap, shared)
-                }
+                check_offheap_binary_quota(vec.len())?;
+                let shared =
+                    std::sync::Arc::new(dreamvm_core_heap::region::TrackedBinBox::from(vec));
+                Ok(alloc_shared_refc_bin_raw(heap, shared))
             }
-            Self::Owned(vec) => dreamvm_core_heap::binary::alloc_binary_raw(heap, &vec),
+            Self::Owned(vec) => try_alloc_binary_raw(heap, &vec),
         }
     }
 }

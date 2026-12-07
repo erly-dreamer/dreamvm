@@ -38,7 +38,6 @@ crypto = [
     "dep:p256",
     "dep:p384",
     "dep:p521",
-    "dep:pbkdf2",
     "dep:poly1305",
     "dep:rand",
     "dep:rc2",
@@ -105,7 +104,6 @@ ripemd = { workspace = true, optional = true }
 sm3 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 digest = { workspace = true, optional = true }
-pbkdf2 = { workspace = true, optional = true }
 # Additional AEAD, stream, and block cipher backends.
 blake2 = { workspace = true, optional = true }
 # ghash: GHASH universal hash for AES-GCM non-96-bit-IV J0 derivation.
@@ -196,6 +194,8 @@ openssl = { version = "0.10", optional = true }
 # Resolve the pinned OTP for direct differentials without a VM facade.
 dreamvm-test-toolchain = { workspace = true }
 hex = "0.4"
+# Independent PBKDF2 implementation checking the resumable job.
+pbkdf2 = { workspace = true }
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.
 ml-kem = { workspace = true, features = ["hazmat"] }

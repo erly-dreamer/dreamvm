@@ -652,6 +652,18 @@ fn cbif_set_pledged_size<'call>(
 /// cannot be returned (the output is over the isolate's binary quota), the
 /// session is reset, as `zstd_nif.c` resets it after any raised error, so the
 /// context stays usable.
+/// Reductions one percent of a timeslice (a 4,000-reduction slice) stands for.
+const REDUCTIONS_PER_TIMESLICE_PERCENT: u32 = 40;
+
+/// What a codec step that consumed `consumed` input bytes costs. OTP's
+/// `codec_nif` consumes `MIN(100, MAX(1, consumed / 1024))` percent of the
+/// caller's timeslice (`zstd_nif.c`), so a step is at least one percent of a
+/// slice and a large input uses up the whole of it.
+fn codec_step_work(consumed: usize) -> u32 {
+    let percent = (consumed / 1024).clamp(1, 100) as u32;
+    percent * REDUCTIONS_PER_TIMESLICE_PERCENT
+}
+
 fn codec_stream<'call, C: Send + 'static>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -674,13 +686,22 @@ fn codec_stream<'call, C: Send + 'static>(
         return BifRet::err(BifErr::BadArg);
     };
     match streamed {
-        Ok(Ok(out)) => match encode_codec_outcome(env, data_v.raw(), input_len, out) {
-            Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-            Err(e) => {
-                let _ = with_ctx(&res, reset);
-                BifRet::err(e)
+        Ok(Ok(out)) => {
+            let consumed = match &out {
+                CodecOutcome::ContinueRem {
+                    unconsumed_from, ..
+                } => *unconsumed_from,
+                _ => input_len,
+            };
+            env.ctx.charge_work(codec_step_work(consumed));
+            match encode_codec_outcome(env, data_v.raw(), input_len, out) {
+                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+                Err(e) => {
+                    let _ = with_ctx(&res, reset);
+                    BifRet::err(e)
+                }
             }
-        },
+        }
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -1145,6 +1166,47 @@ mod tests {
                         assert_eq!(output(&env, done), bytes, "shift {shift}");
                     }
                 }
+            })
+            .unwrap();
+    }
+
+    /// Each codec step is charged the timeslice OTP consumes for the input it
+    /// took: one percent per 1024 bytes, between one and one hundred percent.
+    #[test]
+    fn codec_steps_are_charged_by_consumed_input() {
+        assert_eq!(codec_step_work(0), 40);
+        assert_eq!(codec_step_work(1023), 40);
+        assert_eq!(codec_step_work(1024), 40);
+        assert_eq!(codec_step_work(10 * 1024 + 5), 400);
+        assert_eq!(codec_step_work(100 * 1024), 4000);
+        assert_eq!(codec_step_work(usize::MAX), 4000);
+
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(16384, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let cctx = call(&mut env, cbif_init_compress, &[]).unwrap();
+                let (cont, end) = (RawWord::small(0), RawWord::small(2));
+                let data: Vec<u8> = (0..5 * 1024 + 7).map(|i| (i % 251) as u8).collect();
+                let input = alloc_binary_raw(&mut env.ctx.heap, &data);
+                call(&mut env, cbif_compress_stream, &[cctx, input, cont]).unwrap();
+                assert_eq!(env.ctx.extra_reds, 5 * 40, "5 KiB consumed");
+                let small = alloc_binary_raw(&mut env.ctx.heap, b"x");
+                call(&mut env, cbif_compress_stream, &[cctx, small, end]).unwrap();
+                assert_eq!(env.ctx.extra_reds, 6 * 40, "a tiny step still costs 1%");
+                // A refused call charges nothing.
+                assert_eq!(
+                    call(
+                        &mut env,
+                        cbif_compress_stream,
+                        &[cctx, RawWord::atom(ATOM_OK), cont]
+                    ),
+                    Err(BifErr::BadArg)
+                );
+                assert_eq!(env.ctx.extra_reds, 6 * 40);
             })
             .unwrap();
     }

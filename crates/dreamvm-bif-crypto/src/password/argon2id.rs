@@ -21,10 +21,10 @@
 //! RFC 9106 (Argon2), OWASP Password Storage Cheat Sheet 2023.
 //! OTP community reference: `:argon2_elixir` -> `Argon2.Base` -> NIF.
 
-use argon2::password_hash::{Error as PhcError, PasswordHash, PasswordHasher, PasswordVerifier};
-use argon2::{Algorithm, Argon2, Version};
+use argon2::password_hash::{Error as PhcError, Output, ParamsString, PasswordHash};
+use argon2::{Algorithm, Argon2, Block, Version};
 
-use super::{PasswordError, ensure_reservable, generate_salt};
+use super::{PasswordError, generate_salt};
 
 /// Parameters for Argon2id hashing.
 ///
@@ -78,12 +78,25 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
     )
     .map_err(|e| PasswordError::InvalidParams(format!("argon2 params: {e}")))?;
 
-    ensure_reservable(argon2_memory_bytes(&argon2_params))?;
+    let mut blocks = reserve_blocks(&argon2_params)?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon2_params);
     let salt = generate_salt()?;
-    let hash = argon2
-        .hash_password(password, &salt)
-        .map_err(|e| PasswordError::HashFailed(format!("argon2id hash: {e}")))?;
+    let mut salt_buf = [0u8; 64];
+    let salt_bytes = salt
+        .decode_b64(&mut salt_buf)
+        .map_err(|e| PasswordError::HashFailed(format!("argon2id salt: {e}")))?;
+    let output = Output::init_with(params.output_len, |out| {
+        Ok(argon2.hash_password_into_with_memory(password, salt_bytes, out, &mut blocks)?)
+    })
+    .map_err(|e| PasswordError::HashFailed(format!("argon2id hash: {e}")))?;
+    let hash = PasswordHash {
+        algorithm: Algorithm::Argon2id.ident(),
+        version: Some(Version::V0x13.into()),
+        params: ParamsString::try_from(argon2.params())
+            .map_err(|e| PasswordError::HashFailed(format!("argon2id hash: {e}")))?,
+        salt: Some(salt.as_salt()),
+        hash: Some(output),
+    };
     Ok(hash.to_string())
 }
 
@@ -105,28 +118,51 @@ pub fn hash_argon2id(password: &[u8], params: &Argon2idParams) -> Result<String,
 pub fn verify_argon2id(password: &[u8], hash_str: &str) -> Result<bool, PasswordError> {
     let parsed = PasswordHash::new(hash_str)
         .map_err(|e| PasswordError::InvalidHash(format!("argon2id parse: {e}")))?;
-    if parsed.salt.is_none() || parsed.hash.is_none() {
+    let (Some(salt), Some(expected)) = (parsed.salt, parsed.hash) else {
         return Err(PasswordError::InvalidHash(
             "argon2id parse: missing salt or hash".to_owned(),
         ));
-    }
+    };
     let stored_params = argon2::Params::try_from(&parsed)
         .map_err(|e| PasswordError::InvalidHash(format!("argon2id params: {e}")))?;
-    ensure_reservable(argon2_memory_bytes(&stored_params))?;
-    match Argon2::default().verify_password(password, &parsed) {
-        Ok(()) => Ok(true),
-        Err(PhcError::Password) => Ok(false),
+    let mut blocks = reserve_blocks(&stored_params)?;
+    fn invalid(e: impl std::fmt::Display) -> PasswordError {
+        PasswordError::InvalidHash(format!("argon2id verify: {e}"))
+    }
+    let algorithm = Algorithm::try_from(parsed.algorithm).map_err(invalid)?;
+    let version = parsed
+        .version
+        .map(Version::try_from)
+        .transpose()
+        .map_err(invalid)?
+        .unwrap_or_default();
+    let argon2 = Argon2::new(algorithm, version, stored_params);
+    let mut salt_buf = [0u8; 64];
+    let salt_bytes = salt.decode_b64(&mut salt_buf).map_err(invalid)?;
+    let computed = Output::init_with(expected.len(), |out| {
+        Ok(argon2.hash_password_into_with_memory(password, salt_bytes, out, &mut blocks)?)
+    });
+    match computed {
+        // `Output` equality is constant-time.
+        Ok(computed) => Ok(computed == expected),
         Err(PhcError::Crypto) => Err(PasswordError::HashFailed(
             "argon2id verify: cryptographic error".to_owned(),
         )),
-        Err(e) => Err(PasswordError::InvalidHash(format!("argon2id verify: {e}"))),
+        Err(e) => Err(invalid(e)),
     }
 }
 
-fn argon2_memory_bytes(params: &argon2::Params) -> Option<usize> {
-    params
-        .block_count()
-        .checked_mul(std::mem::size_of::<argon2::Block>())
+/// Reserves Argon2's working memory fallibly and hands it to the hash call, so a
+/// memory cost the host cannot supply is a typed error rather than an allocation
+/// abort inside the dependency, and the allocation checked is the one used.
+fn reserve_blocks(params: &argon2::Params) -> Result<Vec<Block>, PasswordError> {
+    let count = params.block_count();
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve_exact(count)
+        .map_err(|_| PasswordError::HashFailed("memory cost cannot be allocated".to_owned()))?;
+    blocks.resize(count, Block::default());
+    Ok(blocks)
 }
 
 #[cfg(test)]
@@ -152,6 +188,35 @@ mod tests {
             hash_argon2id(b"pw", &params),
             Err(PasswordError::HashFailed(_))
         ));
+    }
+
+    /// Hashing and verifying run on caller-reserved working memory; both must stay
+    /// byte-compatible with the dependency's own PHC hasher and verifier.
+    #[test]
+    fn caller_reserved_memory_matches_the_dependency_phc_hasher_and_verifier() {
+        use argon2::password_hash::{PasswordHasher, PasswordVerifier, SaltString};
+
+        let params = Argon2idParams {
+            m_cost: 64,
+            t_cost: 2,
+            p_cost: 2,
+            output_len: 24,
+        };
+        let ours = hash_argon2id(b"pw", &params).expect("hash");
+        let parsed = PasswordHash::new(&ours).expect("our PHC string parses");
+        assert!(Argon2::default().verify_password(b"pw", &parsed).is_ok());
+        assert_eq!(parsed.hash.expect("hash").len(), 24);
+
+        let salt = SaltString::encode_b64(b"0123456789abcdef").unwrap();
+        for algorithm in [Algorithm::Argon2i, Algorithm::Argon2d, Algorithm::Argon2id] {
+            let dep_params = argon2::Params::new(64, 2, 2, Some(24)).unwrap();
+            let theirs = Argon2::new(algorithm, Version::V0x13, dep_params)
+                .hash_password(b"pw", &salt)
+                .unwrap()
+                .to_string();
+            assert_eq!(verify_argon2id(b"pw", &theirs), Ok(true), "{theirs}");
+            assert_eq!(verify_argon2id(b"nope", &theirs), Ok(false), "{theirs}");
+        }
     }
 
     // -------------------------------------------------------------------------

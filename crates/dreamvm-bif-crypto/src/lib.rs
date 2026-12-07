@@ -47,11 +47,17 @@
 //! ## Runtime stance and features
 //!
 //! Most bounded work here is synchronous CPU computation charged through
-//! reduction costs. PBKDF2 and RSA key generation run synchronously on the
-//! calling scheduler thread inside their NIF leaves and build their result
-//! terms on return; OTP hands large PBKDF2 requests to a dirty CPU scheduler
-//! (`pbkdf2_hmac.c`) and registers `rsa_generate_key_nif` on the ordinary
-//! scheduler, and DREAM adds no worker handoff to either. OTP keeps modular
+//! reduction costs. A PBKDF2 request over OTP's direct threshold (more than
+//! 100 iterations or 64 bytes of output, which OTP hands to a dirty CPU
+//! scheduler in `pbkdf2_hmac.c`) runs in reduction-budgeted slices on the
+//! calling process's own turns and publishes the key when the last slice ends;
+//! an XOF read of more than 64 KiB (`hash_final_xof_nif`, which OTP generates
+//! in the call) is sliced the same way, billed for the bytes each slice makes.
+//! RSA key generation and Zstandard dictionary preparation run in the call: OTP
+//! registers `rsa_generate_key_nif` on the ordinary scheduler, DREAM has no
+//! dirty-scheduler owner for built-in functions, and each is one call into a
+//! library that cannot be resumed.
+//! OTP keeps modular
 //! exponentiation, RSA encrypt/decrypt, ordinary signing, verification, and
 //! every ML-KEM/ML-DSA operation direct; DREAM does the same. ML-DSA is not
 //! OTP's heavy signing case: that separate entry is selected only for
