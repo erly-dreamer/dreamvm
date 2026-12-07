@@ -6873,27 +6873,28 @@ impl SubtreeTracker {
     }
 
     /// Kills every process of this subtree, the deepest subtrees first, and
-    /// waits for them to exit within one deadline for the whole subtree.
-    fn brutal_kill_all(&self, node: &Node) {
+    /// returns their pids. It never waits: a supervisor fiber that blocked its
+    /// scheduler would keep the processes there from handling the kill.
+    fn brutal_kill_all(&self, node: &Node) -> Vec<RawWord> {
         let mut pids = Vec::new();
-        self.take_subtree_pids(&mut pids);
+        self.collect_subtree_pids(&mut pids);
         kill_all(node, &pids);
-        wait_for_exits(node, &pids, ShutdownDeadline::Unbounded);
+        pids
     }
 
-    /// Moves the subtree's pids into `out`, nested subtrees before this one.
-    fn take_subtree_pids(&self, out: &mut Vec<RawWord>) {
-        let subs: Vec<SubtreeTracker> = self
+    /// Adds the subtree's pids to `out`, nested subtrees before this one. They
+    /// stay recorded, so a parent can await what its killed supervisor left.
+    fn collect_subtree_pids(&self, out: &mut Vec<RawWord>) {
+        let subs = self
             .children
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
+            .clone();
         for sub in &subs {
-            sub.take_subtree_pids(out);
+            sub.collect_subtree_pids(out);
         }
-        out.append(
-            &mut self
+        out.extend_from_slice(
+            &self
                 .pids
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -6910,8 +6911,8 @@ fn kill_all(node: &Node, pids: &[RawWord]) {
     }
 }
 
-/// Waits for every process of `pids` to exit, 500 ms in all and no later than
-/// the stop's `deadline`.
+/// Blocks a host thread until every process of `pids` exits, 500 ms in all and
+/// no later than the stop's `deadline`.
 fn wait_for_exits(node: &Node, pids: &[RawWord], deadline: ShutdownDeadline) {
     let deadline = Instant::now() + deadline.time_left().min(Duration::from_millis(500));
     for pid in pids {
@@ -6930,7 +6931,7 @@ struct SubtreeDropGuard {
 impl Drop for SubtreeDropGuard {
     fn drop(&mut self) {
         if !self.disarmed {
-            self.tracker.brutal_kill_all(&self.node);
+            let _ = self.tracker.brutal_kill_all(&self.node);
         }
     }
 }
@@ -7394,7 +7395,9 @@ pub(crate) enum SupCommand {
     CountChildren {
         reply: crate::oneshot::OneshotSender<SupervisorChildCounts>,
     },
+    /// Shuts every child down, killing those still running at `deadline`.
     ShutdownTree {
+        deadline: ShutdownDeadline,
         reply: mpsc::SyncSender<()>,
     },
 }
@@ -7996,12 +7999,44 @@ impl SupHost for ThreadCtx<'_, '_> {
     }
 }
 
+/// Kills what an exited nested supervisor left behind and waits for it to exit,
+/// 500 ms in all and no later than `deadline`. Waiting yields the scheduler.
+fn settle_subtree<H: SupHost>(
+    host: &mut H,
+    node: &Node,
+    subtree: &SubtreeTracker,
+    deadline: ShutdownDeadline,
+) {
+    let settle_dl = Instant::now() + deadline.time_left().min(Duration::from_millis(500));
+    for pid in subtree.brutal_kill_all(node) {
+        while node.core.is_alive_raw(pid) && Instant::now() < settle_dl {
+            host.sup_sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Shuts a child down as its [`Shutdown`] says, within the VM's stop deadline
+/// once the VM is stopping.
 fn shutdown_sup_entry<H: SupHost>(
     host: &mut H,
     node: &Node,
     tracker: &SubtreeTracker,
     entry: &mut SupEntry,
     stashed: &mut SupStashed,
+) {
+    let deadline = node.shutdown_track.stop_deadline();
+    shutdown_sup_entry_until(host, node, tracker, entry, stashed, deadline);
+}
+
+/// Shuts a child down as its [`Shutdown`] says, but kills it at `deadline` and
+/// waits no longer.
+fn shutdown_sup_entry_until<H: SupHost>(
+    host: &mut H,
+    node: &Node,
+    tracker: &SubtreeTracker,
+    entry: &mut SupEntry,
+    stashed: &mut SupStashed,
+    deadline: ShutdownDeadline,
 ) {
     entry.restarting = false;
     let Some(inst) = entry.running.take() else {
@@ -8014,39 +8049,33 @@ fn shutdown_sup_entry<H: SupHost>(
         return;
     }
 
-    match entry.child.shutdown {
-        Shutdown::BrutalKill => {
-            if let Some(ref sub) = inst.nested_tracker {
-                sub.brutal_kill_all(node);
-            }
-            let _ = node
-                .core
-                .exit_raw_from(host.sup_raw_pid(), child_raw, "kill");
-            wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed);
+    let grace = match entry.child.shutdown {
+        Shutdown::BrutalKill => None,
+        Shutdown::Timeout(dur) => Some(dur),
+        Shutdown::Infinity => Some(Duration::MAX),
+    };
+    let exited = grace.is_some_and(|grace| {
+        let _ = node
+            .core
+            .exit_raw_from(host.sup_raw_pid(), child_raw, "shutdown");
+        let grace = grace.min(deadline.time_left());
+        wait_for_child_exit(host, node, &child_pid, child_raw, grace, stashed)
+    });
+    if !exited {
+        if let Some(ref sub) = inst.nested_tracker {
+            let _ = sub.brutal_kill_all(node);
         }
-        Shutdown::Timeout(dur) => {
-            let _ = node
-                .core
-                .exit_raw_from(host.sup_raw_pid(), child_raw, "shutdown");
-            if !wait_for_child_exit(host, node, &child_pid, child_raw, Some(dur), stashed) {
-                if let Some(ref sub) = inst.nested_tracker {
-                    sub.brutal_kill_all(node);
-                }
-                let _ = node
-                    .core
-                    .exit_raw_from(host.sup_raw_pid(), child_raw, "kill");
-                wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed);
-            }
-        }
-        Shutdown::Infinity => {
-            let _ = node
-                .core
-                .exit_raw_from(host.sup_raw_pid(), child_raw, "shutdown");
-            wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed);
+        let _ = node
+            .core
+            .exit_raw_from(host.sup_raw_pid(), child_raw, "kill");
+        let left = deadline.time_left();
+        wait_for_child_exit(host, node, &child_pid, child_raw, left, stashed);
+        if let Some(ref sub) = inst.nested_tracker {
+            settle_subtree(host, node, sub, deadline);
         }
     }
     // Ensure `PidSlotDirectory` slot release is visible before any name reuse.
-    let settle_dl = Instant::now() + Duration::from_millis(200);
+    let settle_dl = Instant::now() + deadline.time_left().min(Duration::from_millis(200));
     while node.core.is_alive_raw(child_raw) && Instant::now() < settle_dl {
         host.sup_sleep(Duration::from_millis(1));
     }
@@ -8058,7 +8087,7 @@ fn wait_for_child_exit<H: SupHost>(
     node: &Node,
     target_pid: &Pid,
     target_raw: RawWord,
-    timeout: Option<Duration>,
+    timeout: Duration,
     stashed: &mut SupStashed,
 ) -> bool {
     let is_target_exit = |deferred: &SupDeferred| matches!(deferred, SupDeferred::Exit { pid, .. } if pid == target_pid);
@@ -8067,7 +8096,7 @@ fn wait_for_child_exit<H: SupHost>(
         return true;
     }
     // A timeout beyond the clock's range never expires, as `infinity`.
-    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+    let deadline = Instant::now().checked_add(timeout);
     loop {
         if !node.core.is_alive_raw(target_raw) {
             // Drain any already-queued EXIT message for `target_pid`.
@@ -8348,9 +8377,16 @@ fn run_supervisor<H: SupHost>(
                         }
                         let _ = reply.send(counts);
                     }
-                    SupCommand::ShutdownTree { reply } => {
+                    SupCommand::ShutdownTree { deadline, reply } => {
                         for entry in entries.iter_mut().rev() {
-                            shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
+                            shutdown_sup_entry_until(
+                                host,
+                                &node,
+                                &tracker,
+                                entry,
+                                &mut stashed,
+                                deadline,
+                            );
                         }
                         drop_guard.disarmed = true;
                         let _ = reply.send(());
@@ -8414,6 +8450,11 @@ fn run_supervisor<H: SupHost>(
                     let settle_dl = Instant::now() + Duration::from_millis(200);
                     while node.core.is_alive_raw(old_raw) && Instant::now() < settle_dl {
                         host.sup_sleep(Duration::from_millis(1));
+                    }
+                    // A restart may need the names the subtree registered.
+                    if let Some(ref sub) = old_inst.nested_tracker {
+                        let deadline = node.shutdown_track.stop_deadline();
+                        settle_subtree(host, &node, sub, deadline);
                     }
                     tracker.remove_pid(old_raw);
                 }
@@ -8764,10 +8805,8 @@ impl ProcessHandle {
         R: Request,
     {
         let inner = &self.node.core.inner;
-        if inner.stopped.load(Ordering::Acquire) {
-            return Err(CallError::VmStopped);
-        }
         let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.node.check_call_start(deadline)?;
         let req_payload = {
             let encoded = inner.encode_detached(&req).map_err(CallError::Encode)?;
             drop(req);
@@ -8927,6 +8966,8 @@ pub(crate) struct VmShutdownTrack {
     drain_timeout: Duration,
     top_supervisors: Mutex<Vec<SupervisorHandle>>,
     standalone_pids: Mutex<Vec<RawWord>>,
+    /// Set when the VM's stop begins.
+    stop_deadline: std::sync::OnceLock<ShutdownDeadline>,
 }
 
 impl VmShutdownTrack {
@@ -8935,7 +8976,16 @@ impl VmShutdownTrack {
             drain_timeout,
             top_supervisors: Mutex::new(Vec::new()),
             standalone_pids: Mutex::new(Vec::new()),
+            stop_deadline: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The deadline of the VM's stop, unbounded while the VM is not stopping.
+    fn stop_deadline(&self) -> ShutdownDeadline {
+        self.stop_deadline
+            .get()
+            .copied()
+            .unwrap_or(ShutdownDeadline::Unbounded)
     }
 
     fn record_standalone(&self, pid: RawWord) {
@@ -9559,8 +9609,7 @@ impl Node {
         self.memory_stats_blocking()
     }
 
-    /// Classifies a mailbox message into a [`Delivery`]. One too large to copy
-    /// arrives as the foreign atom `system_limit`.
+    /// Classifies a mailbox message into a [`Delivery`].
     fn classify<T>(&self, det: &DetachedTerm) -> Delivery<T>
     where
         T: for<'a> BeamDecode<'a>,
@@ -9575,7 +9624,7 @@ impl Node {
                 &n.node_atom,
                 n.creation(),
             ),
-            Err(_) => Delivery::Foreign(OwnedTerm::from_atom(Atom::known("system_limit"))),
+            Err(_) => Delivery::Unreadable,
         }
     }
 
@@ -9791,8 +9840,21 @@ impl Node {
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
         let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.check_call_start(deadline)?;
         let to = to.into_node_dest()?;
         crate::blocking::run(|| self.call_dest(&to, &req, deadline))
+    }
+
+    /// Refuses a call before it resolves, encodes or starts anything, once the
+    /// VM has stopped or `deadline` has passed.
+    fn check_call_start(&self, deadline: Instant) -> Result<(), CallError> {
+        if self.core.inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
+        if Instant::now() >= deadline {
+            return Err(CallError::Timeout);
+        }
+        Ok(())
     }
 
     /// Resolves `to` and calls it, all by `deadline`.
@@ -9802,6 +9864,7 @@ impl Node {
         req: &R,
         deadline: Instant,
     ) -> Result<R::Reply, CallError> {
+        self.check_call_start(deadline)?;
         let left = deadline.saturating_duration_since(Instant::now());
         let dest = to.resolve(self, left).map_err(call_resolve_error)?;
         self.core.call_blocking_until(&dest, req, deadline)
@@ -9822,11 +9885,9 @@ impl Node {
         R: Request,
     {
         let deadline = dreamvm_core_actor::instant_after(timeout);
+        self.check_call_start(deadline)?;
         let to = to.into_node_dest()?;
         let inner = &self.core.inner;
-        if inner.stopped.load(Ordering::Acquire) {
-            return Err(CallError::VmStopped);
-        }
         let req_res = {
             let encoded = inner.encode_detached(&req);
             drop(req);
@@ -9845,6 +9906,17 @@ impl Node {
         inner
             .decode_detached(&det)
             .map_err(|e| CallError::decode(inner.owned_term(&det), e))
+    }
+
+    /// The outcomes of calls [`Self::check_call_start`] refused.
+    fn refuse_calls<T>(&self, dests: Vec<NodeDest>, deadline: Instant) -> Vec<MultiCallOutcome<T>> {
+        dests
+            .into_iter()
+            .map(|destination| MultiCallOutcome {
+                destination,
+                result: self.check_call_start(deadline).and(Err(CallError::Timeout)),
+            })
+            .collect()
     }
 
     /// Calls every destination concurrently under one shared deadline and
@@ -9869,8 +9941,11 @@ impl Node {
         R: Request + Sync,
         R::Reply: Send,
     {
-        let dests: Vec<NodeDest> = dests.into_iter().collect();
         let deadline = dreamvm_core_actor::instant_after(timeout);
+        let dests: Vec<NodeDest> = dests.into_iter().collect();
+        if self.check_call_start(deadline).is_err() {
+            return self.refuse_calls(dests, deadline);
+        }
         let results: Vec<_> = crate::blocking::run(|| {
             std::thread::scope(|scope| {
                 let calls: Vec<_> = dests
@@ -9909,17 +9984,21 @@ impl Node {
     where
         R: Request,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let dests: Vec<NodeDest> = dests.into_iter().collect();
-        if dests.is_empty() {
-            return Vec::new();
+        if dests.is_empty() || self.check_call_start(deadline).is_err() {
+            return self.refuse_calls(dests, deadline);
         }
         let inner = &self.core.inner;
-        let deadline = dreamvm_core_actor::instant_after(timeout);
         let req_encoded = {
             let encoded = inner.encode_detached(&req);
             drop(req);
             encoded
         };
+        // Encoding may have used up the budget.
+        if self.check_call_start(deadline).is_err() {
+            return self.refuse_calls(dests, deadline);
+        }
         #[cfg(feature = "tokio")]
         {
             let mut receivers = Vec::with_capacity(dests.len());
@@ -13418,6 +13497,7 @@ impl Vm {
     fn stop_sync(&mut self, graceful: bool) -> ShutdownOutcome {
         let drain_timeout = self.node.shutdown_track.drain_timeout;
         let deadline = ShutdownDeadline::from_timeout(graceful.then_some(drain_timeout));
+        let _ = self.node.shutdown_track.stop_deadline.set(deadline);
         let sups: Vec<SupervisorHandle> = core::mem::take(
             &mut *self
                 .node
@@ -13441,7 +13521,7 @@ impl Vm {
         let mut killed: Vec<RawWord> = Vec::new();
         let kill_tree = |sup: &SupervisorHandle, killed: &mut Vec<RawWord>| {
             let first = killed.len();
-            sup.tracker.take_subtree_pids(killed);
+            sup.tracker.collect_subtree_pids(killed);
             killed.push(sup.process.raw_pid());
             kill_all(&self.node, &killed[first..]);
         };
@@ -13450,8 +13530,7 @@ impl Vm {
                 if !sup.process.is_alive() {
                     continue;
                 }
-                let rem = deadline.time_left();
-                if rem.is_zero() {
+                if deadline.time_left().is_zero() {
                     sup_timed_out = true;
                     kill_tree(&sup, &mut killed);
                     continue;
@@ -13459,11 +13538,16 @@ impl Vm {
                 let (tx, rx) = mpsc::sync_channel(1);
                 if sup
                     .cmd_tx
-                    .send(SupCommand::ShutdownTree { reply: tx })
+                    .send(SupCommand::ShutdownTree {
+                        deadline,
+                        reply: tx,
+                    })
                     .is_ok()
                 {
                     let _ = sup.process.send_blocking(());
-                    if rx.recv_timeout(rem).is_err() {
+                    let replied = rx.recv_timeout(deadline.time_left()).is_ok();
+                    // At the deadline the supervisor kills what is left and replies.
+                    if !replied || deadline.time_left().is_zero() {
                         sup_timed_out = true;
                         kill_tree(&sup, &mut killed);
                     } else {
@@ -13516,19 +13600,12 @@ impl Vm {
         // it booted, then it is killed, since it traps exits.
         #[cfg(feature = "beam-core")]
         if let Some(init) = self.host_init.take() {
-            if graceful && self.booted_applications && self.node.core.inner.halted().is_none() {
-                let left = deadline.time_left();
-                // `receive ... after` takes at most 32 bits of milliseconds.
-                let budget = u32::try_from(left.as_millis()).map_or_else(
-                    |_| OwnedTerm::from_atom(Atom::known("infinity")),
-                    |millis| OwnedTerm::from_i64(i64::from(millis)),
-                );
-                let res: Result<Atom, _> =
-                    self.node
-                        .eval_blocking("dreamvm_host_init", "shutdown", &[budget], left);
-                if !matches!(res, Ok(ref tag) if tag.as_str() == "ok") {
-                    sup_timed_out = true;
-                }
+            if graceful
+                && self.booted_applications
+                && self.node.core.inner.halted().is_none()
+                && !self.node.core.inner.shutdown_host_init(deadline)
+            {
+                sup_timed_out = true;
             }
             let _ = init.exit("kill");
         }
@@ -14019,6 +14096,150 @@ mod supervisor_init_scoping_tests {
         }
     }
 
+    /// A child that traps exits and never exits by itself.
+    fn stubborn_child(id: &str) -> Child {
+        Child::process(Atom::known(id), || {
+            ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                while ctx.recv::<OwnedTerm>().await.is_some() {}
+                Ok(())
+            })
+            .trap_exit(true)
+        })
+        .shutdown(Shutdown::Infinity)
+    }
+
+    /// No child here ever exits by itself, and nobody but the supervisor kills
+    /// them, so it answers only if its own shutdown keeps to the deadline.
+    #[test]
+    fn a_tree_shutdown_kills_what_is_left_at_its_deadline() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let hour = Shutdown::Timeout(Duration::from_secs(3_600));
+        let spec = SupervisorSpec::new()
+            .child(stubborn_child("infinity"))
+            .child(stubborn_child("hour").shutdown(hour));
+        let supervisor = vm.node().spawn_supervisor_blocking(spec).expect("starts");
+        let (reply, replied) = mpsc::sync_channel(1);
+        let deadline = ShutdownDeadline::from_timeout(Some(Duration::from_millis(50)));
+        supervisor
+            .cmd_tx
+            .send(SupCommand::ShutdownTree { deadline, reply })
+            .expect("the supervisor runs");
+        let _ = supervisor.process.send_blocking(());
+        replied
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the tree shuts down at its deadline");
+        assert!(
+            deadline.time_left().is_zero(),
+            "the children had their time"
+        );
+        let exited = supervisor
+            .process
+            .wait_timeout_blocking(Duration::from_secs(10));
+        assert!(exited.is_ok(), "{exited:?}");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    /// A supervisor that blocked the only scheduler while it killed a nested
+    /// tree would add half a second for each of the six.
+    #[test]
+    fn nested_infinity_children_keep_to_the_stop_deadline_on_one_scheduler() {
+        let budget = Duration::from_millis(100);
+        let config = VmConfig::new()
+            .native_only()
+            .schedulers(1)
+            .drain_timeout(budget);
+        let mut vm = Vm::start_blocking(config).expect("VM boots");
+        let spec = (0..6).fold(SupervisorSpec::new(), |spec, n| {
+            let inner = SupervisorSpec::new().child(stubborn_child("leaf"));
+            let middle = SupervisorSpec::new()
+                .child(stubborn_child("leaf"))
+                .child(Child::supervisor(Atom::known("inner"), inner));
+            let id = Atom::known(&format!("middle_{n}"));
+            spec.child(Child::supervisor(id, middle).shutdown(Shutdown::Infinity))
+        });
+        vm.node().spawn_supervisor_blocking(spec).expect("starts");
+        let started = Instant::now();
+        assert_eq!(vm.stop_sync(true), ShutdownOutcome::TimedOut);
+        let took = started.elapsed();
+        assert!(took >= budget, "the children had their time: {took:?}");
+        assert!(took < budget + Duration::from_secs(2), "{took:?}");
+    }
+
+    /// Only the nested supervisor is told to exit here, so nothing but its own
+    /// use of the stop deadline ends its wait for the child.
+    #[test]
+    fn nested_supervisor_handles_its_parent_exit_by_the_stop_deadline() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("VM boots");
+        let node = vm.node();
+        let nested = SupervisorSpec::new().child(stubborn_child("leaf"));
+        let nested =
+            Child::supervisor(Atom::known("nested"), nested).restart(RestartType::Temporary);
+        let top = node
+            .spawn_supervisor_blocking(SupervisorSpec::new().child(nested))
+            .expect("starts");
+        let children = top.children_blocking().expect("children");
+        let SupervisorChildStatus::Running(nested) = &children[0].status else {
+            panic!("the nested supervisor runs");
+        };
+        let deadline = ShutdownDeadline::from_timeout(Some(Duration::from_millis(50)));
+        node.shutdown_track
+            .stop_deadline
+            .set(deadline)
+            .expect("not stopping yet");
+        let _ = node
+            .core
+            .exit_raw_from(top.process.raw_pid(), nested.raw_pid(), "shutdown");
+        let exited = nested.wait_timeout_blocking(Duration::from_secs(10));
+        assert!(exited.is_ok(), "{exited:?}");
+        assert!(deadline.time_left().is_zero(), "the child had its time");
+    }
+
+    /// The leaf holds its own scheduler while its supervisor is killed, so a
+    /// parent that did not wait would find the leaf's name still registered.
+    #[cfg(feature = "fiber")]
+    #[test]
+    fn killed_nested_supervisor_restarts_once_its_names_are_free() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only().schedulers(4)).expect("VM boots");
+        let node = vm.node();
+        let (busy_tx, busy_rx) = mpsc::channel::<()>();
+        let leaf = Child::process(Atom::known("leaf"), move || {
+            let busy = busy_tx.clone();
+            ProcessSpec::fiber(move |fiber| {
+                let _ = fiber.recv::<OwnedTerm>();
+                let _ = busy.send(());
+                std::thread::sleep(Duration::from_millis(100));
+                loop {
+                    let _ = fiber.recv::<OwnedTerm>();
+                }
+            })
+            .named("nested_restart_leaf")
+        })
+        .shutdown(Shutdown::BrutalKill);
+        let nested = Child::supervisor(Atom::known("nested"), SupervisorSpec::new().child(leaf));
+        let spec = SupervisorSpec::new()
+            .intensity(1, Duration::from_secs(60))
+            .child(nested);
+        let top = node.spawn_supervisor_blocking(spec).expect("starts");
+        let first = node.whereis("nested_restart_leaf").expect("leaf runs");
+        let children = top.children_blocking().expect("children");
+        let SupervisorChildStatus::Running(nested) = &children[0].status else {
+            panic!("the nested supervisor runs");
+        };
+        first.send_blocking(()).expect("leaf runs");
+        busy_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("leaf is busy");
+        assert!(nested.exit("kill"));
+        let exited = first.wait_timeout_blocking(Duration::from_secs(10));
+        assert!(exited.is_ok(), "{exited:?}");
+        // The supervisor answers once the restart is over.
+        let counts = top.count_children_blocking().expect("top runs");
+        assert_eq!(counts.active, 1);
+        assert!(node.whereis("nested_restart_leaf").is_some());
+        let _ = vm.stop_blocking();
+    }
+
     /// Cloning a `Child` across two supervisors must not hold `child.starter`
     /// locked across a child's init readiness wait; otherwise starting the
     /// second instance would deadlock waiting for the first to finish init.
@@ -14219,6 +14440,73 @@ mod supervisor_init_scoping_tests {
                 .is_empty(),
             "supervisor must remain alive after contained child init panic"
         );
+        let _ = vm.stop_blocking();
+    }
+}
+
+#[cfg(test)]
+mod call_deadline_tests {
+    use super::*;
+
+    /// A request that takes `0` to encode, and then fails to.
+    struct SlowToEncode(Duration);
+
+    impl BeamEncode for SlowToEncode {
+        fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+            &self,
+            _: &mut S,
+        ) -> Result<RawWord, dreamvm_nif::core_codec::CoreEncodeError> {
+            std::thread::sleep(self.0);
+            Err(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+        }
+    }
+
+    impl Request for SlowToEncode {
+        type Reply = Atom;
+    }
+
+    #[test]
+    fn zero_budget_node_calls_time_out_before_converting_the_destination() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let node = vm.node();
+        let overlong = "x".repeat(256);
+        let request = || SlowToEncode(Duration::ZERO);
+        let call = |budget| {
+            let blocking = node.call_blocking(overlong.as_str(), request(), budget);
+            let call = node.call(overlong.as_str(), request(), budget);
+            [
+                blocking,
+                crate::core_host::homes::block_on_host_thread(call, None),
+            ]
+        };
+        for result in call(Duration::ZERO) {
+            assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+        }
+        for result in call(Duration::from_secs(10)) {
+            assert!(
+                matches!(result, Err(CallError::Destination(_))),
+                "{result:?}"
+            );
+        }
+        let _ = vm.stop_blocking();
+    }
+
+    /// A worker would report the encoding failure, so a timeout shows that none
+    /// started.
+    #[test]
+    fn multi_call_starts_no_worker_once_encoding_used_the_budget() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let node = vm.node();
+        let server = node
+            .spawn_supervisor_blocking(SupervisorSpec::new())
+            .expect("starts");
+        let budget = Duration::from_millis(200);
+        let dests = [NodeDest::process(server.process().clone())];
+        let call = node.multi_call(dests, SlowToEncode(budget), budget);
+        let outcomes = crate::core_host::homes::block_on_host_thread(call, None);
+        assert_eq!(outcomes.len(), 1);
+        let result = &outcomes[0].result;
+        assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
         let _ = vm.stop_blocking();
     }
 }

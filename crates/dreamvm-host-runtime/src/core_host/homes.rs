@@ -169,6 +169,69 @@ pub(crate) struct ThreadJoinEntry {
     pub(crate) kind: ThreadJoinKind,
 }
 
+/// Thread homes between their admission and the retention of their join handle.
+///
+/// The thread may run before its handle is retained, so a stop first refuses
+/// further thread homes and waits for these, and only then stops the schedulers.
+#[derive(Default)]
+pub(crate) struct ThreadHomeHandoffs {
+    state: Mutex<ThreadHomeHandoffState>,
+    settled: Condvar,
+}
+
+#[derive(Default)]
+struct ThreadHomeHandoffState {
+    in_flight: usize,
+    closed: bool,
+}
+
+impl ThreadHomeHandoffs {
+    /// Admits one thread home, or `None` once a stop has begun.
+    fn begin(&self) -> Option<ThreadHomeHandoff<'_>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(ThreadHomeHandoff(self))
+    }
+
+    fn close_and_settle(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        while state.in_flight > 0 {
+            state = self
+                .settled
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Ends when the join handle is retained, or when the spawn is rolled back and
+/// its thread joined.
+struct ThreadHomeHandoff<'a>(&'a ThreadHomeHandoffs);
+
+impl Drop for ThreadHomeHandoff<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.in_flight -= 1;
+        if state.in_flight == 0 {
+            self.0.settled.notify_all();
+        }
+    }
+}
+
 /// Monotonic deadline shared across every phase of a VM or isolate shutdown.
 ///
 /// The outermost stop fixes it once, so no later phase starts a budget of its own.
@@ -1421,6 +1484,7 @@ pub(crate) struct CoreNodeInner {
     #[cfg_attr(not(feature = "beam-core"), allow(dead_code))]
     pub(crate) initial_beam_slice_budget: u32,
     pub(crate) thread_joins: Arc<Mutex<Vec<ThreadJoinEntry>>>,
+    thread_home_handoffs: ThreadHomeHandoffs,
     pub(crate) cohort_accounts: Mutex<HashMap<u32, Arc<dreamvm_alloc::NativeAccount>>>,
     pub(crate) memory_quota: Option<Arc<dreamvm_core_heap::quota::IsolateQuotaAccount>>,
     pub(crate) charged_atom_bytes: core::sync::atomic::AtomicUsize,
@@ -1493,9 +1557,9 @@ impl CoreNodeInner {
         )
     }
 
-    /// Keeps a running thread home's join handle for shutdown, and joins the threads
-    /// that have finished since.
-    fn retain_thread_home(&self, join: JoinHandle<()>) {
+    /// Keeps a running thread home's join handle for shutdown, which ends its
+    /// `handoff`, and joins the threads that have finished since.
+    fn retain_thread_home(&self, join: JoinHandle<()>, handoff: ThreadHomeHandoff<'_>) {
         let mut finished = Vec::new();
         {
             let mut joins = self
@@ -1515,8 +1579,19 @@ impl CoreNodeInner {
                 kind: ThreadJoinKind::ThreadHome,
             });
         }
+        drop(handoff);
         for done in finished {
             let _ = done.handle.join();
+        }
+    }
+
+    /// Drops the processes still queued for the stopped schedulers.
+    fn drop_queued_spawns(&self) {
+        for shard in &self.dir.shards {
+            let mut spawns = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
+            shard.drain_spawns(&mut spawns);
+            drop(spawns);
+            drop(shard.take_immigrants());
         }
     }
 
@@ -2339,6 +2414,7 @@ impl CoreNodeInner {
             outcome: CoreShutdownOutcome::TimedOut,
             published: false,
         };
+        self.thread_home_handoffs.close_and_settle();
 
         let deadline = drain.unwrap_or(ShutdownDeadline::Unbounded);
 
@@ -2445,6 +2521,12 @@ impl CoreNodeInner {
             }
         }
         self.owners.stop_vm();
+        if !self.attached {
+            // The schedulers may have stopped before admitting these. Dropping
+            // a queued thread home tells its running thread to finish, so it
+            // must come before the joins.
+            self.drop_queued_spawns();
+        }
         let joins: Vec<ThreadJoinEntry> = {
             let mut guard = self
                 .thread_joins
@@ -2469,12 +2551,7 @@ impl CoreNodeInner {
                 self.dir.release_pid(raw);
             }
             let _ = self.dir.clear_bif_timers(None);
-            for shard in &self.dir.shards {
-                let mut spawns = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
-                shard.drain_spawns(&mut spawns);
-                drop(spawns);
-                drop(shard.take_immigrants());
-            }
+            self.drop_queued_spawns();
             #[cfg(feature = "beam-core")]
             if let Some(ref cs) = self.code_server {
                 cs.persistent_terms.erase_all();
@@ -2538,6 +2615,42 @@ impl CoreNodeInner {
             }
         }
         outcome
+    }
+
+    /// Has the embedded `init` shut its kernel processes down, and returns
+    /// whether it finished by `deadline`.
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn shutdown_host_init(self: &Arc<Self>, deadline: ShutdownDeadline) -> bool {
+        let left = deadline.time_left();
+        if left.is_zero() {
+            return false;
+        }
+        // `receive ... after` takes at most 32 bits of milliseconds.
+        let budget = u32::try_from(left.as_millis()).map_or_else(
+            |_| RawWord::atom(self.atoms.intern("infinity")),
+            |millis| RawWord::small(i64::from(millis)),
+        );
+        let args = [DetachedTerm::immediate(budget)];
+        let Some(pid) = self.spawn_beam_mfa("dreamvm_host_init", "shutdown", &args) else {
+            return false;
+        };
+        let mut runner = EvalRunner {
+            inner: Arc::clone(self),
+            pid,
+            finished: false,
+        };
+        loop {
+            if let Some(done) = runner.take_result() {
+                return done
+                    .normal_return
+                    .is_some_and(|reply| reply.as_atom() == Some(dreamvm_core_word::ATOM_OK));
+            }
+            let left = deadline.time_left();
+            if left.is_zero() || self.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(left.min(Duration::from_micros(250)));
+        }
     }
 
     /// `halt(Status)` for an embedded VM: stops every process at once, as OTP's
@@ -2629,8 +2742,7 @@ impl CoreNodeInner {
             .map(|a| a.as_str().to_owned())
     }
 
-    #[cfg(feature = "beam-core")]
-    #[cfg(feature = "fiber")]
+    #[cfg(any(test, feature = "beam-core"))]
     fn kill_raw(&self, raw_pid: RawWord) {
         let _ = self.dir.send_signal(
             raw_pid,
@@ -2645,7 +2757,6 @@ impl CoreNodeInner {
     }
 
     #[cfg(feature = "beam-core")]
-    #[cfg(feature = "fiber")]
     fn discard_eval_runner(&self, runner_pid: RawWord) {
         if let CorePoolBackend::Beam(mtx) = &self.backend
             && let Some(pool) = mtx
@@ -3106,7 +3217,7 @@ impl CoreAsyncCtx {
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
         let deadline = self.inner.call_deadline(timeout);
-        self.start_call(&target.into(), req, deadline, None)
+        self.start_call(&target.into(), req, deadline)
     }
 
     /// [`Self::call`] bounded by a host thread's `deadline` instead of a
@@ -3121,24 +3232,26 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        self.start_call(target, req, CallDeadline::Infinite, Some(deadline))
+        self.start_call(target, req, CallDeadline::HostWatched(deadline))
     }
 
     fn start_call<'a, Req, Resp>(
         &'a self,
         target: &ProcessDest,
         req: &Req,
-        wheel_deadline: CallDeadline,
-        host_deadline: Option<Instant>,
+        deadline: CallDeadline,
     ) -> CoreCallFuture<'a, Resp>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        let state = match self.send_call(target, req, wheel_deadline, host_deadline) {
+        let state = match self.send_call(target, req, deadline) {
             Ok(pending) => CallFutureState::InFlight {
                 pending,
-                host_deadline,
+                host_deadline: match deadline {
+                    CallDeadline::HostWatched(at) => Some(at),
+                    _ => None,
+                },
             },
             Err(err) => CallFutureState::ImmediateErr(Some(err)),
         };
@@ -3149,18 +3262,16 @@ impl CoreAsyncCtx {
         }
     }
 
-    /// Resolves and encodes a call, and hands it to the scheduler unless either
-    /// deadline has passed by then.
+    /// Resolves and encodes a call, and hands it to the scheduler unless
+    /// `deadline` has passed by then.
     fn send_call<Req: NifBeamEncode>(
         &self,
         target: &ProcessDest,
         req: &Req,
-        wheel_deadline: CallDeadline,
-        host_deadline: Option<Instant>,
+        deadline: CallDeadline,
     ) -> Result<PendingRequest, CallError> {
         let check_deadline = || {
-            let now = Instant::now();
-            if wheel_deadline.is_expired(now) || host_deadline.is_some_and(|at| now >= at) {
+            if deadline.is_expired(Instant::now()) {
                 return Err(CallError::Timeout);
             }
             Ok(())
@@ -3183,7 +3294,7 @@ impl CoreAsyncCtx {
         check_deadline()?;
         Ok(self
             .handle
-            .call_gen_server_timeout(target, request, wheel_deadline))
+            .call_gen_server_timeout(target, request, deadline))
     }
 
     /// Calls `target` with an encoded request until `deadline`, when `expiry`
@@ -3201,7 +3312,10 @@ impl CoreAsyncCtx {
         if Instant::now() >= deadline {
             return Err(CallError::Timeout);
         }
-        let mut pending = self.handle.call_gen_server(target, request);
+        let deadline = CallDeadline::HostWatched(deadline);
+        let mut pending = self
+            .handle
+            .call_gen_server_timeout(target, request, deadline);
         let mut expiry = core::pin::pin!(expiry);
         core::future::poll_fn(|cx| match Pin::new(&mut pending).poll(cx) {
             Poll::Ready(Ok(reply)) => Poll::Ready(Ok(reply)),
@@ -4047,16 +4161,16 @@ impl<C: CoreFiberCoroutine> FiberCoroutine for CoreFiberAdapter<C> {
 // Stackful `dreamvm_fiber::PinnedCoroutine` Driver (`ProcessSpec::fiber`)
 // ============================================================================
 
-/// The BEAM process of an isolated evaluation a fiber waits for. Dropped before
-/// its result is taken, it is killed and the result discarded.
-#[cfg(all(feature = "fiber", feature = "beam-core"))]
+/// The BEAM process of an isolated evaluation. Dropped before its result is
+/// taken, it is killed and the result discarded, without waiting for it to exit.
+#[cfg(feature = "beam-core")]
 struct EvalRunner {
     inner: Arc<CoreNodeInner>,
     pid: RawWord,
     finished: bool,
 }
 
-#[cfg(all(feature = "fiber", feature = "beam-core"))]
+#[cfg(feature = "beam-core")]
 impl EvalRunner {
     fn take_result(&mut self) -> Option<dreamvm_core_exec::CompletedActorRecord> {
         let done = self.inner.take_completed_record(self.pid);
@@ -4065,7 +4179,7 @@ impl EvalRunner {
     }
 }
 
-#[cfg(all(feature = "fiber", feature = "beam-core"))]
+#[cfg(feature = "beam-core")]
 impl Drop for EvalRunner {
     fn drop(&mut self) {
         if !self.finished {
@@ -4126,6 +4240,14 @@ struct StackfulFiberDriver {
 #[cfg(feature = "fiber")]
 impl Drop for StackfulFiberDriver {
     fn drop(&mut self) {
+        // The coroutine's stack unwinds after this, and its destructors may block.
+        #[cfg(feature = "beam-core")]
+        if matches!(
+            self.wait_state,
+            StackfulWaitState::WaitingEvalIsolated { .. }
+        ) {
+            self.wait_state = StackfulWaitState::Initial;
+        }
         if let (Some(pid), Some(act_id)) = (self.self_pid, self.activation_id) {
             self.inner.wake_queue.cancel(pid, act_id);
         }
@@ -4610,6 +4732,17 @@ impl StackfulFiberDriver {
     }
 }
 
+/// Copies a message popped from a fiber's mailbox for its body.
+#[cfg(feature = "fiber")]
+fn fiber_message(
+    heap: &mut RegionOwner,
+    msg: RawWord,
+) -> Result<Box<DetachedTermSlab>, dreamvm_fiber::UnreadableMessage> {
+    raw_word_to_slab_on_owner(heap, msg)
+        .map(Box::new)
+        .map_err(|_| dreamvm_fiber::UnreadableMessage)
+}
+
 /// The exception class atom `id` names, if it names one.
 #[cfg(feature = "fiber")]
 fn caught_class(id: u32) -> Option<ExceptionClass> {
@@ -4697,13 +4830,7 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 .wake_queue
                                 .cancel(raw_ctx.self_pid, raw_ctx.activation_id);
                         }
-                        match raw_word_to_slab_on_owner(raw_ctx.heap, msg_w) {
-                            Ok(slab) => FiberResume::Message(Box::new(slab)),
-                            Err(_) => {
-                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
-                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
-                            }
-                        }
+                        FiberResume::Message(fiber_message(raw_ctx.heap, msg_w))
                     } else if let Some(dl) = deadline {
                         if Instant::now() >= dl {
                             self.inner
@@ -4970,29 +5097,15 @@ impl FiberCoroutine for StackfulFiberDriver {
                 FiberStepOutcome::Yielded(desire_box) => match *desire_box {
                     FiberDesire::TryRecv => {
                         self.notify_init_ready();
-                        let popped = raw_ctx
-                            .try_pop_message()
-                            .map(|w| raw_word_to_slab_on_owner(raw_ctx.heap, w))
-                            .transpose();
-                        match popped {
-                            Ok(slab) => next_resume = FiberResume::MaybeMessage(slab.map(Box::new)),
-                            Err(_) => {
-                                let reason = RawWord::atom(self.inner.atoms.intern("system_limit"));
-                                return self.emit_raise_exit_step(raw_ctx.heap, reason);
-                            }
-                        }
+                        let popped = raw_ctx.try_pop_message();
+                        next_resume = FiberResume::MaybeMessage(
+                            popped.map(|msg_w| fiber_message(raw_ctx.heap, msg_w)),
+                        );
                     }
                     FiberDesire::Recv { deadline } => {
                         self.notify_init_ready();
                         if let Some(msg_w) = raw_ctx.try_pop_message() {
-                            match raw_word_to_slab_on_owner(raw_ctx.heap, msg_w) {
-                                Ok(slab) => next_resume = FiberResume::Message(Box::new(slab)),
-                                Err(_) => {
-                                    let reason =
-                                        RawWord::atom(self.inner.atoms.intern("system_limit"));
-                                    return self.emit_raise_exit_step(raw_ctx.heap, reason);
-                                }
-                            }
+                            next_resume = FiberResume::Message(fiber_message(raw_ctx.heap, msg_w));
                         } else if let Some(dl) = deadline {
                             if Instant::now() >= dl {
                                 next_resume = FiberResume::TimedOut;
@@ -6778,6 +6891,12 @@ impl CoreNode {
             .thread_pool
             .acquire_timeout(self.inner.thread_acquire_timeout)
             .ok_or(CoreSpawnError::ThreadPoolExhausted)?;
+        // After the permit, whose wait must not hold up a stop.
+        let handoff = self
+            .inner
+            .thread_home_handoffs
+            .begin()
+            .ok_or(CoreSpawnError::VmStopped)?;
         let bridge = Arc::new(ThreadBridge::new());
         let handle = Box::new(dreamvm_core_actor::ThreadHomeHandle::new(Arc::clone(
             &bridge,
@@ -6859,7 +6978,9 @@ impl CoreNode {
                 kind: err.kind(),
                 message: err.to_string(),
             })?;
-        custody.hold_thread(gate, join, |join| self.inner.retain_thread_home(join));
+        custody.hold_thread(gate, join, move |join| {
+            self.inner.retain_thread_home(join, handoff);
+        });
         Ok(handle)
     }
 
@@ -8754,7 +8875,7 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         via_msg: bool,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
-        if via_msg {
+        let res = if via_msg {
             self.port_host
                 .port_close_msg(port, caller_pid, traces)
                 .map_err(|e| self.map_port_err(e))
@@ -8762,7 +8883,13 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             self.port_host
                 .port_close(port, caller_pid, traces)
                 .map_err(|e| self.map_port_err(e))
+        };
+        if res.is_ok()
+            && let Some(dir) = self.dir.upgrade()
+        {
+            dir.release_port_name(port);
         }
+        res
     }
 
     #[cfg(feature = "ports")]
@@ -8773,9 +8900,29 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         reason: &DetachedTerm,
         traces: &mut dyn PortTraceSink,
     ) -> Result<(), u32> {
-        self.port_host
+        // The port terminates at once, so its name goes with it, and before
+        // the exit and monitor signals are published (`io.c` unregisters
+        // first): a `DOWN` receiver must find `whereis(Name)` empty. A refused
+        // exit leaves the port open under its name.
+        let dir = self.dir.upgrade();
+        let name = dir.as_ref().and_then(|dir| dir.registered_name_of(port));
+        if let Some(dir) = &dir {
+            dir.release_port_name(port);
+        }
+        let res = self
+            .port_host
             .exit_port(port, caller_pid, reason, traces)
-            .map_err(|e| self.map_port_err(e))
+            .map_err(|e| self.map_port_err(e));
+        if let Some(dir) = &dir {
+            if res.is_ok() {
+                // Close any window where another thread re-registered the port
+                // between the pre-exit release and `exit_port` marking it dead.
+                dir.release_port_name(port);
+            } else if let Some(name) = name {
+                dir.register_name(name, port);
+            }
+        }
+        res
     }
 
     #[cfg(feature = "ports")]
@@ -9666,6 +9813,7 @@ impl CoreVm {
             slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins,
+            thread_home_handoffs: ThreadHomeHandoffs::default(),
             cohort_accounts: Mutex::new(HashMap::new()),
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
@@ -9820,6 +9968,7 @@ impl CoreVm {
             slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Arc::new(Mutex::new(Vec::new())),
+            thread_home_handoffs: ThreadHomeHandoffs::default(),
             cohort_accounts: Mutex::new(HashMap::new()),
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
@@ -9904,6 +10053,7 @@ impl CoreVm {
             slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Arc::new(Mutex::new(Vec::new())),
+            thread_home_handoffs: ThreadHomeHandoffs::default(),
             cohort_accounts: Mutex::new(HashMap::new()),
             memory_quota: vm_quota,
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
@@ -10937,20 +11087,27 @@ mod custody_unit_tests {
 
     /// Past the deadline a stop gives up on draining, not on its hooks or on a
     /// thread home that only a hook can release.
+    #[cfg(feature = "beam-core")]
     #[test]
     fn thread_home_unblocks_via_on_stop_hook_after_drain_timeout_and_joins() {
-        let vm = CoreVm::start_native(
+        let vm = CoreVm::start(
             CoreVmConfig::new()
                 .schedulers(1)
                 .drain_timeout(Duration::from_millis(40)),
         )
         .unwrap();
-        let _never_exits = vm
-            .node()
-            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
-                let _ = ctx.recv_raw().await;
-            }))
+        // A BEAM process that traps exits and waits in `receive` for good.
+        let inner = &vm.node().inner;
+        let no_arguments = [const { DetachedTerm::immediate(RawWord::nil()) }; 2];
+        inner
+            .spawn_beam_mfa("dreamvm_host_init", "start", &no_arguments)
             .unwrap();
+        let init = inner.atoms.intern("init");
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while inner.dir.whereis_name(init).is_none() {
+            assert!(Instant::now() < give_up, "the BEAM process starts");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let held_by_thread = Arc::new(());
         let held = Arc::clone(&held_by_thread);
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -11505,51 +11662,348 @@ mod custody_unit_tests {
         let _ = vm.stop();
     }
 
+    /// Registers an `init` that answers nothing, so `dreamvm_host_init:shutdown/1`
+    /// is a BEAM function that never returns.
+    #[cfg(feature = "beam-core")]
+    fn spawn_silent_init(node: &CoreNode) -> RawWord {
+        let mut spec = CoreProcessSpec::async_fn(|ctx| async move {
+            loop {
+                let _ = ctx.recv_raw().await;
+            }
+        });
+        spec.registered_name = Some("init".to_owned());
+        node.spawn_process(spec).unwrap().raw_pid()
+    }
+
     #[cfg(all(feature = "fiber", feature = "beam-core"))]
     #[test]
-    fn dropping_a_fiber_kills_the_evaluation_it_waits_for() {
-        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
-        let node = vm.node();
-        let runner = node
-            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
-                loop {
-                    let _ = ctx.recv_raw().await;
+    fn dropping_a_fiber_kills_its_evaluation_before_its_stack_unwinds() {
+        /// On the fiber's stack: reports whether the evaluation ends while
+        /// this destructor holds the unwind up.
+        struct EvaluationEnds {
+            inner: Arc<CoreNodeInner>,
+            runner: Arc<Mutex<Option<RawWord>>>,
+            ended: std::sync::mpsc::Sender<bool>,
+        }
+        impl Drop for EvaluationEnds {
+            fn drop(&mut self) {
+                let runner = self.runner.lock().unwrap().expect("the evaluation started");
+                let give_up = Instant::now() + Duration::from_secs(5);
+                while self.inner.dir.is_alive(runner) && Instant::now() < give_up {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
-            }))
-            .unwrap();
+                let _ = self.ended.send(!self.inner.dir.is_alive(runner));
+            }
+        }
+
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let init = spawn_silent_init(node);
+        let runner = Arc::new(Mutex::new(None));
+        let (ended, ended_rx) = std::sync::mpsc::channel();
+        let probe = EvaluationEnds {
+            inner: Arc::clone(&node.inner),
+            runner: Arc::clone(&runner),
+            ended,
+        };
         let build = FiberBuild {
             label: "eval".to_owned(),
             stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
         };
-        drop(StackfulFiberDriver {
+        let coro = PinnedCoroutine::from_body(build, move |fiber| {
+            let _probe = probe;
+            let infinity = [Atom::known("infinity")];
+            let _ = fiber.eval::<_, OwnedTerm>(
+                "dreamvm_host_init",
+                "shutdown",
+                &infinity,
+                Duration::MAX,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let mut driver = StackfulFiberDriver {
             cached_owner: None,
-            coro: PinnedCoroutine::from_body(build, |_| Ok(())).unwrap(),
+            coro,
             inner: Arc::clone(&node.inner),
             self_pid: None,
             activation_id: None,
             on_init: None,
             monitored_targets: HashMap::new(),
-            wait_state: StackfulWaitState::WaitingEvalIsolated {
-                runner: EvalRunner {
-                    inner: Arc::clone(&node.inner),
-                    pid: runner.raw_pid(),
-                    finished: false,
-                },
+            wait_state: StackfulWaitState::Initial,
+        };
+        let mut heap = RegionOwner::with_capacity(64, 8);
+        let mut fctx = FiberCtx {
+            self_pid: RawWord::local_pid(0, 1, 0),
+            activation_id: 1,
+            heap: &mut heap,
+            cold: &mut None,
+            mailbox: &mut dreamvm_core_actor::MailboxQueue::new(),
+            msg_head: &mut 0,
+            save_cursor: &mut 0,
+            popped_traces: &mut Vec::new(),
+            apply_outcome: None,
+            call_outcome: None,
+            accepted_down_refs: Vec::new(),
+            outbound: &mut Vec::new(),
+            traced_sends: None,
+        };
+        // The first runner may only load the module.
+        let give_up = Instant::now() + Duration::from_secs(5);
+        let evaluation = loop {
+            assert!(matches!(driver.resume(&mut fctx), FiberStep::WaitNative));
+            if let StackfulWaitState::WaitingEvalIsolated {
+                runner,
                 pending_target: None,
-                module: "m".to_owned(),
-                function: "f".to_owned(),
-                arity: 0,
-                deadline: dreamvm_core_actor::instant_after(Duration::MAX),
-            },
-        });
-        let until = Some(Instant::now() + Duration::from_secs(5));
-        let reason = node.wait_raw_until(runner.raw_pid(), until).unwrap();
-        let reason = reason.as_atom().expect("an atom");
-        assert!(
-            ["killed", "noproc"].contains(&reason.as_str()),
-            "{reason:?}"
-        );
+                ..
+            } = &driver.wait_state
+            {
+                break runner.pid;
+            }
+            assert!(Instant::now() < give_up, "the module did not load");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(node.inner.dir.is_alive(evaluation));
+        *runner.lock().unwrap() = Some(evaluation);
+
+        drop(driver);
+        assert_eq!(ended_rx.try_recv(), Ok(true));
+        node.inner.kill_raw(init);
         assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
+    }
+
+    /// A scheduler that cannot run the evaluation cannot exit it either, and
+    /// the stop must not wait for that past its deadline.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn host_init_shutdown_ends_at_the_stop_deadline() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let init = spawn_silent_init(node);
+        let release = block_scheduler(node);
+        let budget = Duration::from_millis(10);
+        // An extra wait for the runner would make every attempt this late.
+        let on_time = (0..10).any(|_| {
+            let started = Instant::now();
+            let deadline = ShutdownDeadline::from_timeout(Some(budget));
+            assert!(!node.inner.shutdown_host_init(deadline));
+            started.elapsed() < budget + Duration::from_millis(45)
+        });
+        drop(release);
+        assert!(on_time);
+        node.inner.kill_raw(init);
+        assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
+    }
+
+    /// Occupies the only scheduler until the returned sender is dropped.
+    fn block_scheduler(node: &CoreNode) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        node.spawn_process(CoreProcessSpec::async_fn(move |_ctx| async move {
+            let _ = blocked_tx.send(());
+            let _ = released.recv();
+        }))
+        .unwrap();
+        blocked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release
+    }
+
+    /// The scheduler reaches the call only after its deadline, and before the
+    /// host thread polls again and notices.
+    #[test]
+    fn a_host_call_that_expires_in_the_scheduler_queue_is_never_sent() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let server = node
+            .spawn_process(CoreProcessSpec::async_fn(move |ctx| async move {
+                loop {
+                    let got = ctx.recv_raw().await;
+                    let _ = got_tx.send(ctx.inner.decode_detached::<i64>(&got).ok());
+                }
+            }))
+            .unwrap()
+            .raw_pid();
+        for encoded in [false, true] {
+            let release = block_scheduler(node);
+            let called = node.with_process(async |ctx| {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let dest = ProcessDest::raw_pid(server);
+                let mut call: Pin<Box<dyn Future<Output = Result<(), CallError>> + '_>> = if encoded
+                {
+                    let request = DetachedTerm::immediate(RawWord::small(1));
+                    let call =
+                        ctx.call_detached_until(server, request, deadline, core::future::pending());
+                    Box::pin(async move { call.await.map(drop) })
+                } else {
+                    let call = ctx.call_until::<_, i64>(&dest, &1_i64, deadline);
+                    Box::pin(async move { call.await.map(drop) })
+                };
+                core::future::poll_fn(|cx| {
+                    assert!(call.as_mut().poll(cx).is_pending(), "queued in time");
+                    Poll::Ready(())
+                })
+                .await;
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                // Queued behind the call, so it arrives after any `$gen_call`.
+                ctx.handle.send(
+                    SentTo::Process(server),
+                    DetachedTerm::immediate(RawWord::small(2)),
+                );
+                drop(release);
+                let first = got_rx.recv_timeout(Duration::from_secs(5));
+                assert_eq!(first, Ok(Some(2)), "only the later message was sent");
+                call.await
+            });
+            let called = block_on_host_thread(called, None);
+            assert!(matches!(called, Ok(Err(CallError::Timeout))));
+        }
+        node.inner.kill_raw(server);
+        assert_eq!(vm.stop(), CoreShutdownOutcome::Drained);
+    }
+
+    /// Holds a spawn where its thread already runs but its join handle is not
+    /// retained yet, and stops the VM meanwhile.
+    #[test]
+    fn a_stop_waits_for_a_thread_home_still_handing_over_its_join() {
+        let vm = CoreVm::start_native(CoreVmConfig::new().schedulers(1)).unwrap();
+        let node = vm.node().clone();
+        let (hook_tx, hook_rx) = std::sync::mpsc::channel();
+        vm.on_vm_stop(move || {
+            let _ = hook_tx.send(());
+        });
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let finished = Arc::new(AtomicBool::new(false));
+        let body_finished = Arc::clone(&finished);
+
+        let joins = node.inner.thread_joins.lock().unwrap();
+        let spawner = std::thread::spawn({
+            let node = node.clone();
+            move || {
+                node.spawn_process(CoreProcessSpec::thread(move |_ctx| {
+                    let _ = started_tx.send(());
+                    let _ = released.recv();
+                    std::thread::sleep(Duration::from_millis(50));
+                    body_finished.store(true, Ordering::Release);
+                    Ok(())
+                }))
+                .map(drop)
+            }
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stop = std::thread::spawn(move || {
+            let _ = vm.stop();
+            finished.load(Ordering::Acquire)
+        });
+        let give_up = Instant::now() + Duration::from_secs(5);
+        while !node.inner.thread_home_handoffs.state.lock().unwrap().closed {
+            assert!(Instant::now() < give_up, "the stop began");
+            std::thread::yield_now();
+        }
+        assert!(
+            hook_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the stop went on without the thread's join handle"
+        );
+        let refused = node.start_thread_home(
+            &mut SpawnCustody::with_birth_watcher(
+                PidReservationGuard::new(
+                    &node.inner.dir,
+                    node.inner.dir.try_reserve_pid_round_robin().unwrap().1,
+                ),
+                None,
+            ),
+            RawWord::nil(),
+            0,
+            dreamvm_alloc::NativeAccount::none(),
+            Box::new(|_| panic!("a refused thread home never runs")),
+            None,
+        );
+        assert!(matches!(refused, Err(CoreSpawnError::VmStopped)));
+
+        drop(joins);
+        assert!(spawner.join().unwrap().is_ok());
+        drop(release);
+        assert!(stop.join().unwrap(), "the stop joined the thread");
+    }
+
+    /// A message that is not a valid term cannot be copied out of any mailbox.
+    /// Every receive says so, and the messages after it still arrive.
+    #[cfg(feature = "fiber")]
+    #[test]
+    fn an_unreadable_message_is_reported_alike_in_every_home() {
+        use crate::{Delivery, ProcessSpec, Vm, VmConfig};
+
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        const PAUSE: Duration = Duration::from_millis(1);
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).unwrap();
+        let node = vm.node();
+        // What each home got from `recv`, `recv_timeout`, `try_recv` and `recv`.
+        type Got = [Option<Delivery<OwnedTerm>>; 4];
+        let (async_tx, rx) = std::sync::mpsc::channel::<(&str, Got)>();
+        let (thread_tx, fiber_tx) = (async_tx.clone(), async_tx.clone());
+        let processes = [
+            node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                let first = ctx.recv().await;
+                let second = ctx.recv_timeout(TIMEOUT).await.ok();
+                let third = loop {
+                    match ctx.try_recv() {
+                        Ok(got) => break Some(got),
+                        Err(_) => ctx.sleep(PAUSE).await,
+                    }
+                };
+                let last = ctx.recv().await;
+                let _ = async_tx.send(("async", [first, second, third, last]));
+                Ok(())
+            })),
+            node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                let first = ctx.recv();
+                let second = ctx.recv_timeout(TIMEOUT).ok();
+                let third = loop {
+                    match ctx.try_recv() {
+                        Ok(got) => break Some(got),
+                        Err(_) => std::thread::sleep(PAUSE),
+                    }
+                };
+                let last = ctx.recv();
+                let _ = thread_tx.send(("thread", [first, second, third, last]));
+                Ok(())
+            })),
+            node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                let first = Some(fiber.recv());
+                let second = fiber.recv_timeout(TIMEOUT).ok();
+                let third = loop {
+                    match fiber.try_recv() {
+                        Some(got) => break Some(got),
+                        None => fiber.sleep(PAUSE),
+                    }
+                };
+                let last = Some(fiber.recv());
+                let _ = fiber_tx.send(("fiber", [first, second, third, last]));
+                Ok(())
+            })),
+        ]
+        .map(Result::unwrap);
+        // A heap object's header is no term of its own.
+        let no_term = RawWord::tuple_header(0);
+        for process in &processes {
+            for word in [no_term, no_term, no_term, RawWord::small(7)] {
+                let message = DetachedTerm::immediate(word);
+                let pid = process.raw_pid();
+                node.core().inner.send_detached(pid, message).unwrap();
+            }
+        }
+        for _ in &processes {
+            let (home, [first, second, third, last]) = rx.recv_timeout(TIMEOUT).unwrap();
+            for got in [first, second, third] {
+                assert!(matches!(got, Some(Delivery::Unreadable)), "{home}: {got:?}");
+            }
+            assert!(
+                matches!(&last, Some(Delivery::Info(term)) if term.decode::<i64>() == Ok(7)),
+                "{home}: {last:?}"
+            );
+        }
+        let _ = vm.stop_blocking();
     }
 
     #[cfg(all(feature = "fiber", feature = "beam-core"))]
@@ -13575,7 +14029,31 @@ mod port_and_socket_tests {
 
     const PROBE_ERL: &str = r#"
 -module(port_socket_probe).
--export([netns_open/1, port_monitors/1, socket_monitors/1, takeover/1, backlog/1]).
+-export([netns_open/1, port_monitors/1, socket_monitors/1, takeover/1, backlog/1,
+         ended_port_names/0]).
+
+%% Registers a port and ends it, in each way there is. A `DOWN` after an exit
+%% signal finds the name already gone.
+ended_port_names() ->
+    Exit = fun(Reason) ->
+        fun(P) ->
+            {registered_name, Name} = erlang:port_info(P, registered_name),
+            Mon = monitor(port, Name),
+            true = exit(P, Reason),
+            receive {'DOWN', Mon, port, {Name, _}, _} -> undefined = whereis(Name) end
+        end
+    end,
+    Ends = [{exited_port, Exit(kill)}, {shut_down_port, Exit(shutdown)},
+            {closed_port, fun port_close/1},
+            {told_to_close_port,
+             fun(P) -> P ! {self(), close}, receive {P, closed} -> ok end end}],
+    process_flag(trap_exit, true),
+    [begin
+         P = open_port({spawn, "cat"}, []),
+         true = register(Name, P),
+         End(P)
+     end || {Name, End} <- Ends],
+    ok.
 
 %% INET_REQ_OPEN, for a port command.
 open_op() -> 16#03f1a301.
@@ -13915,6 +14393,38 @@ backlog(PortBin) ->
         assert!(made.expect("mkfifo").success());
         let path = fifo.to_str().expect("a UTF-8 path");
         in_both_hosts("netns_open", || path.to_owned(), || {});
+    }
+
+    /// A name left behind is hidden from `whereis/1` but still in the directory.
+    #[test]
+    fn an_ended_port_releases_its_registered_name() {
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .library_dir(otp.root().join("lib"))
+                .schedulers(1)
+                .start_application("kernel"),
+        )
+        .expect("VM boots kernel");
+        let node = vm.node();
+        node.load_beam_bytes(&probe()).expect("probe loads");
+        let timeout = Duration::from_secs(30);
+        let none: [OwnedTerm; 0] = [];
+        let answer: erly_symbols::Atom = node
+            .eval_blocking("port_socket_probe", "ended_port_names", &none, timeout)
+            .expect("the probe runs");
+        assert_eq!(answer.as_str(), "ok");
+        let inner = &node.core().inner;
+        let left: Vec<_> = inner
+            .dir
+            .export_registered_names()
+            .into_iter()
+            .filter(|(_, named)| named.as_port().is_some())
+            .filter_map(|(name, _)| inner.atom_name(name))
+            .filter(|name| name.ends_with("_port"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = vm.stop_blocking();
     }
 
     #[test]

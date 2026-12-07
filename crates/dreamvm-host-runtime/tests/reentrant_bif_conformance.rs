@@ -5255,16 +5255,25 @@ fn wedged_reentrant_bif_detaches_without_extending_deadline() {
         assert!(gate.0, "the BIF starts");
     }
 
+    let release = || {
+        WEDGE_GATE
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1 = true;
+        WEDGE_GATE.1.notify_all();
+    };
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
     let started = Instant::now();
-    let outcome = vm.stop_blocking();
-    let elapsed = started.elapsed();
-
-    WEDGE_GATE
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .1 = true;
-    WEDGE_GATE.1.notify_all();
+    let stop = std::thread::spawn(move || {
+        let outcome = vm.stop_blocking();
+        let _ = stopped_tx.send((outcome, started.elapsed()));
+    });
+    let stopped = stopped_rx.recv_timeout(Duration::from_secs(10));
+    // Released either way, so a stop that joins the BIF's thread can finish.
+    release();
+    stop.join().expect("the stop returns");
+    let (outcome, elapsed) = stopped.expect("the stop waited for the wedged BIF");
     assert_eq!(outcome, ShutdownOutcome::TimedOut);
     assert!(elapsed >= Duration::from_millis(40), "took {elapsed:?}");
     assert!(elapsed < Duration::from_millis(400), "took {elapsed:?}");

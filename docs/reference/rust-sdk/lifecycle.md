@@ -362,7 +362,8 @@ OOM, or double panics inside `Drop` when unwinding a cancelled fiber stack.
 - A call's timeout starts when you make the call and covers finding the
   destination, encoding the request, and waiting for the reply. A call that
   expires before it is sent, as one with `Duration::ZERO` does, never reaches
-  the server.
+  the server. For `Node::multi_call` the timeout also covers producing the
+  destinations from the iterator you pass.
 - `Node::eval` / `eval_mfa`: timeout kills the isolated BEAM helper process and
   returns `EvalError::Timeout`.
 - `Node::compile_and_load`: one deadline covers scan, parse, compile, and load
@@ -373,8 +374,9 @@ OOM, or double panics inside `Drop` when unwinding a cancelled fiber stack.
   its stack) and causes `AsyncCtx::recv` / `ThreadCtx::recv` to return `None`.
   Blocking OS/FFI calls on a `thread` home cannot be preempted mid-syscall.
 - `Vm::stop`: one `VmConfig::drain_timeout` covers supervisors, OTP
-  applications, and the remaining processes. Stop hooks and `thread` home joins
-  still complete after it.
+  applications, and the remaining processes. At the deadline a supervisor kills
+  the children it still has, even those with `Shutdown::Infinity`. Stop hooks
+  and `thread` home joins still complete after it.
 - Once `Vm::stop` begins, bounded drain continues even if the awaiting host
   task is cancelled; see [Embed DREAM in a Rust application](embedding.md).
 

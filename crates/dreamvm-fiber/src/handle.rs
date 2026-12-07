@@ -2,7 +2,7 @@
 //! and typed `#[beam_module]` import host implementations.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use corosensei::Yielder;
 use dreamvm_core_actor::CallDeadline;
@@ -221,6 +221,9 @@ pub enum Delivery<T> {
     Signal(dreamvm_resources::os_signal::OsSignal),
     /// Message that did not match `T` or any recognized system envelope.
     Foreign(OwnedTerm),
+    /// A message the VM could not copy out of the mailbox, because it is too
+    /// large or malformed. It has left the mailbox and its content is lost.
+    Unreadable,
 }
 
 /// The `Info` of a `nodeup` or `nodedown` message, from a map
@@ -485,6 +488,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
                 .finish_non_exhaustive(),
             Self::Signal(signal) => f.debug_tuple("Signal").field(signal).finish(),
             Self::Foreign(_) => f.write_str("Foreign(..)"),
+            Self::Unreadable => f.write_str("Unreadable"),
         }
     }
 }
@@ -532,6 +536,12 @@ impl<T> FiberMultiCallOutcome<T> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 #[error("receive timed out")]
 pub struct RecvTimeout;
+
+/// A mailbox message the VM could not copy out, because it is too large or
+/// malformed. [`Fiber::recv`] reports it as [`Delivery::Unreadable`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("the message could not be copied out of the mailbox")]
+pub struct UnreadableMessage;
 
 /// Errors produced by [`Fiber::send`], [`Fiber::cast`], [`Fiber::reply`],
 /// [`Fiber::link`], [`Fiber::unlink`], [`Fiber::monitor`], and [`Fiber::exit`].
@@ -1281,44 +1291,13 @@ impl<'y> Fiber<'y> {
         })
     }
 
-    /// Suspends until the next raw [`DetachedTermSlab`] arrives in the mailbox.
-    pub fn recv_raw(&mut self) -> DetachedTermSlab {
-        match self.park_or_unwind(FiberDesire::Recv { deadline: None }) {
-            FiberResume::Message(slab) => *slab,
-            _ => unwind_cancelled(),
-        }
-    }
-
-    /// Checks for an already-queued mailbox message without waiting.
-    pub fn try_recv_raw(&mut self) -> Option<DetachedTermSlab> {
-        match self.park_or_unwind(FiberDesire::TryRecv) {
-            FiberResume::MaybeMessage(opt) => opt.map(|b| *b),
-            _ => unwind_cancelled(),
-        }
-    }
-
-    /// Suspends up to `timeout` waiting for the next raw [`DetachedTermSlab`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecvTimeout`] if `timeout` elapses with no message.
-    pub fn recv_timeout_raw(&mut self, timeout: Duration) -> Result<DetachedTermSlab, RecvTimeout> {
-        let deadline = dreamvm_core_actor::instant_after(timeout);
-        match self.park_or_unwind(FiberDesire::Recv {
-            deadline: Some(deadline),
-        }) {
-            FiberResume::Message(slab) => Ok(*slab),
-            FiberResume::TimedOut => Err(RecvTimeout),
-            _ => unwind_cancelled(),
-        }
-    }
-
-    /// Suspends until the next mailbox message arrives and classifies it into [`Delivery<T>`].
-    pub fn recv<T>(&mut self) -> Delivery<T>
+    fn classify<T>(&self, message: Result<DetachedTermSlab, UnreadableMessage>) -> Delivery<T>
     where
         T: for<'a> BeamDecode<'a>,
     {
-        let slab = self.recv_raw();
+        let Ok(slab) = message else {
+            return Delivery::Unreadable;
+        };
         classify_delivery_slab(
             slab,
             &self.host.atoms,
@@ -1329,20 +1308,61 @@ impl<'y> Fiber<'y> {
         )
     }
 
+    /// Suspends until the next raw [`DetachedTermSlab`] arrives in the mailbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UnreadableMessage`] if the message could not be copied out.
+    pub fn recv_raw(&mut self) -> Result<DetachedTermSlab, UnreadableMessage> {
+        match self.park_or_unwind(FiberDesire::Recv { deadline: None }) {
+            FiberResume::Message(message) => message.map(|slab| *slab),
+            _ => unwind_cancelled(),
+        }
+    }
+
+    /// Checks for an already-queued mailbox message without waiting.
+    pub fn try_recv_raw(&mut self) -> Option<Result<DetachedTermSlab, UnreadableMessage>> {
+        match self.park_or_unwind(FiberDesire::TryRecv) {
+            FiberResume::MaybeMessage(opt) => opt.map(|message| message.map(|slab| *slab)),
+            _ => unwind_cancelled(),
+        }
+    }
+
+    /// Suspends up to `timeout` waiting for the next raw [`DetachedTermSlab`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout`] if `timeout` elapses with no message.
+    pub fn recv_timeout_raw(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Result<DetachedTermSlab, UnreadableMessage>, RecvTimeout> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        match self.park_or_unwind(FiberDesire::Recv {
+            deadline: Some(deadline),
+        }) {
+            FiberResume::Message(message) => Ok(message.map(|slab| *slab)),
+            FiberResume::TimedOut => Err(RecvTimeout),
+            _ => unwind_cancelled(),
+        }
+    }
+
+    /// Suspends until the next mailbox message arrives and classifies it into [`Delivery<T>`].
+    pub fn recv<T>(&mut self) -> Delivery<T>
+    where
+        T: for<'a> BeamDecode<'a>,
+    {
+        let message = self.recv_raw();
+        self.classify(message)
+    }
+
     /// Non-blocking mailbox poll returning a classified [`Delivery<T>`] if available.
     pub fn try_recv<T>(&mut self) -> Option<Delivery<T>>
     where
         T: for<'a> BeamDecode<'a>,
     {
-        let slab = self.try_recv_raw()?;
-        Some(classify_delivery_slab(
-            slab,
-            &self.host.atoms,
-            Some(&self.host.resources),
-            Some(&self.host.nodes),
-            &self.host.local_node,
-            self.host.creation(),
-        ))
+        let message = self.try_recv_raw()?;
+        Some(self.classify(message))
     }
 
     /// Suspends up to `timeout` waiting for a mailbox message and classifies it into [`Delivery<T>`].
@@ -1354,15 +1374,8 @@ impl<'y> Fiber<'y> {
     where
         T: for<'a> BeamDecode<'a>,
     {
-        let slab = self.recv_timeout_raw(timeout)?;
-        Ok(classify_delivery_slab(
-            slab,
-            &self.host.atoms,
-            Some(&self.host.resources),
-            Some(&self.host.nodes),
-            &self.host.local_node,
-            self.host.creation(),
-        ))
+        let message = self.recv_timeout_raw(timeout)?;
+        Ok(self.classify(message))
     }
 
     /// Cooperatively parks the fiber for `duration` without blocking the scheduler OS thread.
@@ -1469,6 +1482,9 @@ impl<'y> Fiber<'y> {
         // A fiber runs on its scheduler's thread, inside a simulation's clock scope.
         let deadline =
             CallDeadline::for_clock(timeout, dreamvm_core_heap::clock::is_virtual_clock_active());
+        if deadline.is_expired(Instant::now()) {
+            return Err(FiberCallError::Timeout);
+        }
         let req_slab = self.encode_slab(&req).map_err(FiberCallError::Encode)?;
         match self.park(FiberDesire::Call {
             dest: dest.into(),

@@ -8,7 +8,9 @@ use dreamvm_core_actor::CallDeadline;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_nif::imports::ImportArgPack;
 
-use crate::handle::{FiberApplyError, FiberCallError, FiberDest, FiberSendError, ReplyTo};
+use crate::handle::{
+    FiberApplyError, FiberCallError, FiberDest, FiberSendError, ReplyTo, UnreadableMessage,
+};
 
 /// Maximum number of checked fiber operations (parked verbs and timer calls)
 /// permitted while no channel is installed during a teardown unwind if user
@@ -205,9 +207,9 @@ pub enum FiberResume {
     /// Initial coroutine entry before any verb has parked.
     Start,
     /// Mailbox message popped from the actor's inbox.
-    Message(Box<DetachedTermSlab>),
+    Message(Result<Box<DetachedTermSlab>, UnreadableMessage>),
     /// Result of a non-blocking `TryRecv` check.
-    MaybeMessage(Option<Box<DetachedTermSlab>>),
+    MaybeMessage(Option<Result<Box<DetachedTermSlab>, UnreadableMessage>>),
     /// Finite `recv_timeout` deadline elapsed with no message.
     TimedOut,
     /// `sleep` deadline elapsed.

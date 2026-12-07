@@ -358,7 +358,7 @@ fn stackful_non_send_rc_across_yield_and_same_thread_cancellation_drop() {
     ));
 
     let msg_slab = encode_to_detached_slab(&32_u64, atoms, None).unwrap();
-    let step2 = coro.step(FiberResume::Message(Box::new(msg_slab)));
+    let step2 = coro.step(FiberResume::Message(Ok(Box::new(msg_slab))));
     assert_eq!(
         match step2 {
             FiberStepOutcome::Completed(t) => t,

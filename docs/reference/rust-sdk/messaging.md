@@ -33,6 +33,7 @@ standard OTP control envelopes:
 | `PgJoin { monitor, group, pids }` | `{Ref, join, Group, Pids}` from `pg:monitor/1,2` or `pg:monitor_scope/0,1` |
 | `PgLeave { monitor, group, pids }` | `{Ref, leave, Group, Pids}` |
 | `Foreign(term)` | Any unmatched term, retained as an `OwnedTerm` |
+| `Unreadable` | A message the VM could not copy out of the mailbox |
 
 Node and `pg` events are classified when the message does not decode as `T`, so
 a custom `T` that matches their shape receives them as `Info(T)`. `NodeInfo`
@@ -45,6 +46,11 @@ Envelopes are checked first. A `$gen_call` or `$gen_cast` whose payload does
 not decode as `T` is not unwrapped: the whole envelope is tried as `Info(T)`
 and otherwise arrives as `Foreign(OwnedTerm)`. A foreign call carries no
 `ReplyTo`, leaving the caller to time out.
+
+`Unreadable` is the VM's report, never something a sender wrote: the message was
+too large to copy or malformed. It has left the mailbox and its content is lost,
+but the process keeps running and the messages after it still arrive. Async,
+thread, and fiber receives all report it this way.
 
 `reason` retains the exact exit reason as an `OwnedTerm`; `reason_atom` exposes
 its atom name when the reason is an atom. In `Down`, `object` is

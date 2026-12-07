@@ -431,7 +431,7 @@ impl HandleCall<Echo> for CountingEchoer {
 /// time it could be sent never reaches the server.
 #[test]
 fn a_call_that_expires_before_it_is_sent_never_reaches_the_server() {
-    use dreamvm_host_runtime::{FiberCallError, ProcessSpec};
+    use dreamvm_host_runtime::ProcessSpec;
 
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let node = vm.node();
@@ -478,13 +478,15 @@ fn a_call_that_expires_before_it_is_sent_never_reaches_the_server() {
         Ok(())
     }))
     .expect("task starts");
+    #[cfg(feature = "fiber")]
     node.spawn_process_blocking(ProcessSpec::fiber(move |ctx| {
         let result = ctx.call(atom("counting"), SlowEcho, short);
-        let _ = tx.send(matches!(result, Err(FiberCallError::Timeout)));
+        let timed_out = matches!(result, Err(dreamvm_host_runtime::FiberCallError::Timeout));
+        let _ = tx.send(timed_out);
         Ok(())
     }))
     .expect("fiber starts");
-    for _ in 0..3 {
+    for _ in 0..if cfg!(feature = "fiber") { 3 } else { 2 } {
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
@@ -492,5 +494,84 @@ fn a_call_that_expires_before_it_is_sent_never_reaches_the_server() {
     let pong = server.call_blocking(Echo, Duration::from_secs(5));
     assert_eq!(pong.expect("server is alive"), atom("pong"));
     assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Refuses to encode, and counts how often it was asked to.
+struct Unencodable(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl BeamEncode for Unencodable {
+    fn encode_beam<S: TermSink>(&self, _: &mut S) -> Result<RawWord, CoreEncodeError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(CoreEncodeError::SystemLimit)
+    }
+}
+
+impl Request for Unencodable {
+    type Reply = Atom;
+}
+
+/// A call with no time left is a timeout, whatever else is wrong with it.
+#[test]
+fn an_expired_call_is_neither_resolved_nor_encoded() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let server = node
+        .spawn_service_blocking(ServiceSpec::typed(|| Echoer))
+        .expect("service starts");
+    let encoded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let request = || Unencodable(std::sync::Arc::clone(&encoded));
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let absent = || NodeDest::local_name(atom("nobody_has_this_name"));
+    let zero = Duration::ZERO;
+
+    let results = [
+        node.call_blocking(absent(), request(), zero),
+        runtime.block_on(node.call(absent(), request(), zero)),
+        server.call_blocking(request(), zero),
+        runtime.block_on(server.call(request(), zero)),
+    ];
+    for result in results {
+        assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+    }
+
+    // The timeout also covers producing the destinations.
+    let slow_dests = || {
+        (0..2).map(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            absent()
+        })
+    };
+    let short = Duration::from_millis(10);
+    let outcomes = [
+        node.multi_call_blocking([absent(), absent()], request(), zero),
+        runtime.block_on(node.multi_call([absent(), absent()], request(), zero)),
+        node.multi_call_blocking(slow_dests(), request(), short),
+        runtime.block_on(node.multi_call(slow_dests(), request(), short)),
+    ];
+    for outcomes in outcomes {
+        assert_eq!(outcomes.len(), 2);
+        for outcome in outcomes {
+            let result = outcome.into_parts().1;
+            assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+        }
+    }
+
+    #[cfg(feature = "fiber")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fiber_request = request();
+        node.spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::fiber(move |fiber| {
+            let result = fiber.call(atom("nobody_has_this_name"), fiber_request, zero);
+            let _ = tx.send(matches!(
+                result,
+                Err(dreamvm_host_runtime::FiberCallError::Timeout)
+            ));
+            Ok(())
+        }))
+        .expect("fiber starts");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+    assert_eq!(encoded.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

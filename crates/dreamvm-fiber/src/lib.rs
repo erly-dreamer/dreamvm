@@ -33,5 +33,5 @@ pub use effects::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 pub use handle::{
     Delivery, DownObject, Fiber, FiberApplyError, FiberCallError, FiberDest, FiberMultiCallOutcome,
     FiberSendError, FiberTimeout, NodeDownReason, NodeInfo, NodeType, RecvTimeout, ReplyTo,
-    SIGNAL_TAG, TrapSignalError, classify_delivery_slab,
+    SIGNAL_TAG, TrapSignalError, UnreadableMessage, classify_delivery_slab,
 };

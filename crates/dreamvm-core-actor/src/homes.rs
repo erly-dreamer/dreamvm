@@ -635,6 +635,9 @@ pub enum CallDeadline {
     Infinite,
     /// A point on the host's real clock.
     At(Instant),
+    /// A point on the host's real clock that the calling host thread watches itself. The
+    /// scheduler refuses to send the request past it, but arms no timer for the reply.
+    HostWatched(Instant),
     /// Timer-wheel milliseconds from when the scheduler sends the request. `0` has
     /// already expired.
     RelativeMs(u64),
@@ -667,13 +670,13 @@ impl CallDeadline {
     pub fn is_expired(self, now: Instant) -> bool {
         match self {
             Self::Infinite => false,
-            Self::At(deadline) => now >= deadline,
+            Self::At(deadline) | Self::HostWatched(deadline) => now >= deadline,
             Self::RelativeMs(ms) => ms == 0,
         }
     }
 
-    /// The time left now: `None` once the deadline has passed, `Some(None)` when there is
-    /// no deadline.
+    /// The time left now for a scheduler timer: `None` once the deadline has passed,
+    /// `Some(None)` when the call needs no timer.
     #[must_use]
     #[allow(clippy::option_option)]
     pub fn remaining_or_expired(self) -> Option<Option<Duration>> {
@@ -683,6 +686,7 @@ impl CallDeadline {
                 let remaining = time_until(deadline);
                 (!remaining.is_zero()).then_some(Some(remaining))
             }
+            Self::HostWatched(deadline) => (Instant::now() < deadline).then_some(None),
             Self::RelativeMs(ms) => (ms != 0).then(|| Some(Duration::from_millis(ms))),
         }
     }
@@ -4697,6 +4701,7 @@ mod gen_call_from_tests {
     fn an_expired_call_times_out_without_registering_or_sending() {
         for deadline in [
             CallDeadline::from_timeout(Duration::ZERO),
+            CallDeadline::HostWatched(Instant::now()),
             CallDeadline::RelativeMs(0),
         ] {
             expired_call_times_out_unsent(deadline);

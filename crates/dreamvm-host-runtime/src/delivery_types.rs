@@ -451,6 +451,9 @@ pub enum Delivery<T> {
     Signal(dreamvm_resources::os_signal::OsSignal),
     /// Message that did not match `T` or any recognized system envelope.
     Foreign(OwnedTerm),
+    /// A message the VM could not copy out of the mailbox, because it is too
+    /// large or malformed. It has left the mailbox and its content is lost.
+    Unreadable,
 }
 
 /// The `Info` of a `nodeup` or `nodedown` message.
@@ -711,6 +714,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Delivery<T> {
                 .finish_non_exhaustive(),
             Self::Signal(signal) => f.debug_tuple("Signal").field(signal).finish(),
             Self::Foreign(_) => f.write_str("Foreign(..)"),
+            Self::Unreadable => f.write_str("Unreadable"),
         }
     }
 }
