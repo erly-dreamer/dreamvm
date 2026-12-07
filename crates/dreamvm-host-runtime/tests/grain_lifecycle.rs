@@ -246,6 +246,203 @@ async fn killing_its_process_stops_a_rust_grain() {
     vm.stop().await.expect("stop");
 }
 
+/// Suspends in its first `on_passivate`, which never ends.
+struct Leaving;
+
+static LEAVING: Semaphore = Semaphore::const_new(0);
+static LEFT_BEFORE: AtomicBool = AtomicBool::new(false);
+
+impl GrainSpec for Leaving {
+    const GRAIN_TYPE: &'static str = "leaving";
+    const OPTIONS: GrainOptions = total_options(false);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        if !LEFT_BEFORE.swap(true, Ordering::SeqCst) {
+            LEAVING.add_permits(1);
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
+/// Killing the process of an async grain suspended in `on_passivate` ends the hook: the
+/// passivation fails, and the call waiting behind it gets a new activation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_ends_a_suspended_passivation() {
+    let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+    let host = vm.node().grain_host();
+    host.register_grain::<Leaving>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.grain::<Leaving>("k").expect("ref");
+    assert_eq!(grain.call(5).await, Ok(5));
+    let (passivating, key) = (Arc::clone(&host), grain.key().clone());
+    let passivation =
+        tokio::task::spawn_blocking(move || passivating.passivate_grain_blocking(&key, HANG * 2));
+    LEAVING.acquire().await.expect("open").forget();
+    let mut queued = std::pin::pin!(grain.call(1));
+    sent(queued.as_mut()).await;
+
+    kill_grain(&vm, "leaving").await;
+    let queued = tokio::time::timeout(HANG, queued).await.expect("answered");
+    assert_eq!(queued, Ok(1), "a new activation");
+    let exited = GrainError::HandoffFailed("the grain's process exited".into());
+    assert_eq!(passivation.await.expect("join"), Err(exited));
+    assert_eq!(grain_pids(&vm, "leaving").await.len(), 1);
+    vm.stop().await.expect("stop");
+}
+
+/// Its first `on_passivate` waits for a release, then fails.
+struct Clinging;
+
+static CLINGING: Semaphore = Semaphore::const_new(0);
+static LET_GO: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+
+impl SyncGrainSpec for Clinging {
+    const GRAIN_TYPE: &'static str = "clinging";
+    const OPTIONS: GrainOptions = total_options(false).max_queued_requests(1);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    fn on_passivate(_ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        let Some(let_go) = LET_GO.lock().expect("release").take() else {
+            return Ok(());
+        };
+        CLINGING.add_permits(1);
+        let _ = let_go.recv_timeout(HANG);
+        Err(GrainError::MinorityPartition)
+    }
+}
+
+/// A synchronous grain whose process is killed while it passivates stays stopped though the
+/// passivation fails: the call waiting behind it gets a new activation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_passivation_does_not_revive_a_killed_grain() {
+    let vm = Vm::start(VmConfig::new()).await.expect("start vm");
+    let host = vm.node().grain_host();
+    host.register_sync_grain::<Clinging>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.sync_grain::<Clinging>("k").expect("ref");
+    assert_eq!(grain.call_blocking(5, HANG), Ok(5));
+    let (let_go, released) = mpsc::channel();
+    *LET_GO.lock().expect("release") = Some(released);
+    let (passivating, key) = (Arc::clone(&host), grain.key().clone());
+    let passivation =
+        tokio::task::spawn_blocking(move || passivating.passivate_grain_blocking(&key, HANG));
+    CLINGING.acquire().await.expect("open").forget();
+
+    // The grain has room for one of two calls. Once the other is refused, the first is
+    // ahead of whatever the kill does.
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let grain = grain.clone();
+        calls.spawn_blocking(move || grain.call_blocking(1, HANG));
+    }
+    let refused = calls.join_next().await.expect("a call").expect("join");
+    assert_eq!(refused, Err(GrainError::ActivationQueueFull));
+    kill_grain(&vm, "clinging").await;
+    eventually("the process exits", async || {
+        grain_pids(&vm, "clinging").await.is_empty()
+    })
+    .await;
+
+    let_go.send(()).expect("release");
+    let failed = passivation.await.expect("join");
+    assert_eq!(failed, Err(GrainError::MinorityPartition));
+    let waited = calls.join_next().await.expect("a call").expect("join");
+    assert_eq!(waited, Ok(1), "a new activation");
+    vm.stop().await.expect("stop");
+}
+
+/// A stateless type whose first worker never finishes `on_activate`.
+struct SlowWorker;
+
+static WORKER_WAKES: Semaphore = Semaphore::const_new(0);
+static WORKER_CASTS: Semaphore = Semaphore::const_new(0);
+static WOKE_BEFORE: AtomicBool = AtomicBool::new(false);
+
+impl GrainSpec for SlowWorker {
+    const GRAIN_TYPE: &'static str = "slow_worker";
+    const OPTIONS: GrainOptions = GrainOptions::stateless_worker(1);
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    async fn on_activate(_ctx: &GrainCtx<Self>, _restored: bool) -> Result<(), GrainError> {
+        if !WOKE_BEFORE.swap(true, Ordering::SeqCst) {
+            WORKER_WAKES.add_permits(1);
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    async fn handle_call((): (), _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        Ok(())
+    }
+
+    async fn handle_cast((): (), _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        WORKER_CASTS.add_permits(1);
+        Ok(())
+    }
+}
+
+/// Registering a stateless type again stops its worker suspended in `on_activate`, and the
+/// cast and the call that worker accepted run on a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retired_worker_hands_its_work_on_while_it_wakes() {
+    let (_atoms, host) = standalone_host();
+    host.register_grain::<SlowWorker>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let worker = host.grain::<SlowWorker>("k").expect("ref");
+    worker.cast(()).expect("accepted");
+    WORKER_WAKES.acquire().await.expect("open").forget();
+    let mut waiting = std::pin::pin!(worker.call(()));
+    sent(waiting.as_mut()).await;
+
+    host.register_grain::<SlowWorker>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register again");
+    let answer = tokio::time::timeout(HANG, waiting).await;
+    assert_eq!(answer.expect("no wedge"), Ok(()));
+    let cast = tokio::time::timeout(HANG, WORKER_CASTS.acquire()).await;
+    cast.expect("the cast ran").expect("open").forget();
+}
+
 /// A Rust grain holds one PID of its VM while it is resident, and gives it back when it
 /// passivates, is evicted, or fails to load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

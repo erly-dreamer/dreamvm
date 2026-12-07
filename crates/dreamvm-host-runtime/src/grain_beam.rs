@@ -56,6 +56,8 @@ use erly_symbols::NodeName;
 use sha2::{Digest as _, Sha256};
 
 use crate::grain_host::kernel::should_auto_compact_journal;
+#[cfg(feature = "tokio")]
+use crate::grain_host::mailbox::StartingCasts;
 use crate::grain_host::slot_table::{
     CachePadded, ResidentHandle, RewriteSlotGuard, SLOT_SHARDS, SlotActivationClaim, SlotProbe,
     SlotWaiter,
@@ -830,7 +832,7 @@ impl BeamBoot {
 
 /// A registered BEAM activation whose process has not started. Dropped before
 /// [`Self::start`], it is unregistered and frees its PID and permit.
-struct PendingBeamActor<'a> {
+pub(crate) struct PendingBeamActor<'a> {
     host: &'a GrainHost,
     actor: Arc<BeamGrainActor>,
     pid: ReservedPid,
@@ -861,6 +863,8 @@ pub(crate) struct BeamGrainState {
     rewrite_commits: RwLock<()>,
     filesystem_stores: Mutex<HashMap<PathBuf, Weak<FsWalGrainStore>>>,
     worker_pools: WorkerPools<Arc<BeamGrainActor>>,
+    #[cfg(feature = "tokio")]
+    starting_casts: StartingCasts,
     actors_by_pid: Box<[BeamActorPidShard; SLOT_SHARDS]>,
     live_beam_grain_pids: AtomicUsize,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
@@ -883,6 +887,8 @@ impl BeamGrainState {
             rewrite_commits: RwLock::new(()),
             filesystem_stores: Mutex::new(HashMap::new()),
             worker_pools: WorkerPools::default(),
+            #[cfg(feature = "tokio")]
+            starting_casts: StartingCasts::default(),
             actors_by_pid,
             live_beam_grain_pids: AtomicUsize::new(0),
             actors_by_token: Mutex::new(HashMap::new()),
@@ -2167,6 +2173,11 @@ fn prepare_beam_actor<'a>(
 }
 
 impl PendingBeamActor<'_> {
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn actor(&self) -> &Arc<BeamGrainActor> {
+        &self.actor
+    }
+
     /// Start the activation's process.
     fn start(mut self, atoms: &AtomTable) -> Arc<BeamGrainActor> {
         let actor = Arc::clone(&self.actor);
@@ -2288,47 +2299,133 @@ impl GrainHost {
         );
     }
 
-    pub(crate) fn resolve_or_activate_beam(
+    /// The type of the BEAM grain `key`, or a worker if its type is stateless. A new worker
+    /// counts against the node's wake limit until it is ready. Over the limit, a worker that
+    /// already runs takes the work, if there is one. Nothing here waits for storage.
+    fn beam_type_or_worker(
         self: &Arc<Self>,
         key: &GrainKey,
-    ) -> Result<Arc<BeamGrainActor>, GrainError> {
-        let (atoms, dir, _, _) = self
-            .beam
-            .vm_handles()
-            .ok_or_else(|| GrainError::HandoffFailed("BEAM VM handles unavailable".into()))?;
-
-        let (beam_type, claim) = loop {
+    ) -> Result<Result<Arc<BeamGrainActor>, BeamGrainType>, GrainError> {
+        loop {
             let (beam_type, pool) =
                 self.factory_and_pool(&self.beam.types, &self.beam.worker_pools, key, |t| {
                     (t.options.activation, t.runs_as)
                 })?;
-            if let Some(pool) = pool {
-                let mut started = None;
-                let worker = pool.select_or_spawn(
-                    |w| dir.is_alive(w.pid) && !w.zombie_killed.load(Ordering::Acquire),
-                    |place| {
-                        let worker = prepare_beam_actor(
-                            self,
-                            &atoms,
-                            key.clone(),
-                            &beam_type,
-                            ReservedPid::new(&dir)?,
-                            BeamBoot::at(GrainEpoch(place as u64)),
-                        )?
-                        .start(&atoms);
-                        started = Some(Arc::clone(&worker));
-                        Ok(worker)
+            let Some(pool) = pool else {
+                return Ok(Err(beam_type));
+            };
+            let (atoms, dir, _, _) = self
+                .beam
+                .vm_handles()
+                .ok_or_else(|| GrainError::HandoffFailed("BEAM VM handles unavailable".into()))?;
+            let runs = |w: &Arc<BeamGrainActor>| {
+                dir.is_alive(w.pid) && !w.zombie_killed.load(Ordering::Acquire)
+            };
+            let mut started = None;
+            let worker = pool.select_or_spawn(runs, |place| {
+                let permit = self
+                    .semaphore()
+                    .try_acquire_for(&key.grain_type, beam_type.options.activation)?;
+                let worker = prepare_beam_actor(
+                    self,
+                    &atoms,
+                    key.clone(),
+                    &beam_type,
+                    ReservedPid::new(&dir)?,
+                    BeamBoot {
+                        permit: Some(permit),
+                        ..BeamBoot::at(GrainEpoch(place as u64))
                     },
-                );
-                if worker.is_ok() || !pool.is_closed() {
-                    return worker;
-                }
+                )?
+                .start(&atoms);
+                started = Some(Arc::clone(&worker));
+                Ok(worker)
+            });
+            if worker.is_err() && pool.is_closed() {
                 // The pool closed while this worker started, so nobody else has it.
                 if let Some(worker) = started {
                     self.force_beam_passivation(&worker);
                 }
                 continue;
             }
+            return match worker {
+                Err(GrainError::ActivationQueueFull) => pool
+                    .snapshot_workers()
+                    .into_iter()
+                    .find(runs)
+                    .ok_or(GrainError::ActivationQueueFull),
+                worker => worker,
+            }
+            .map(Ok);
+        }
+    }
+
+    /// Send a cast to the BEAM grain `key` without waiting for a cold grain to start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::ActivationQueueFull`] if the grain's queue is full. While the
+    /// grain starts, the casts already on their way to it fill that queue. An accepted cast
+    /// is lost if the grain then fails to start.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn cast_to_beam_grain(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        chain_id: Option<ChainId>,
+        payload: Vec<u8>,
+    ) -> Result<(), GrainError> {
+        let options = match self.beam_type_or_worker(key)? {
+            Ok(worker) => return self.cast_to_beam_actor(&worker, chain_id, payload, false),
+            Err(beam_type) => beam_type.options,
+        };
+        let running = || match self.slots.lookup_resident(key) {
+            Some((_, ResidentHandle::Beam(actor)))
+                if actor.owns_grain()
+                    && self.beam_actor_runs(&actor)
+                    && !actor
+                        .branch
+                        .is_some_and(|id| self.branch_outdated(key, options, id)) =>
+            {
+                Some(actor)
+            }
+            _ => None,
+        };
+        if let Some(actor) = running() {
+            return self.cast_to_beam_actor(&actor, chain_id, payload, false);
+        }
+        let place = self
+            .beam
+            .starting_casts
+            .take_place(key, options.max_queued_requests)?;
+        // A cast that freed the place is in the queue of a grain that has started since.
+        if let Some(actor) = running() {
+            return self.cast_to_beam_actor(&actor, chain_id, payload, false);
+        }
+        let host = Arc::clone(self);
+        let key = key.clone();
+        self.spawn_blocking_io(move || {
+            if let Ok(actor) = host.resolve_or_activate_beam(&key) {
+                let _ = host.cast_to_beam_actor(&actor, chain_id, payload, true);
+            }
+            drop(place);
+        });
+        Ok(())
+    }
+
+    pub(crate) fn resolve_or_activate_beam(
+        self: &Arc<Self>,
+        key: &GrainKey,
+    ) -> Result<Arc<BeamGrainActor>, GrainError> {
+        let (_, dir, _, _) = self
+            .beam
+            .vm_handles()
+            .ok_or_else(|| GrainError::HandoffFailed("BEAM VM handles unavailable".into()))?;
+
+        let (beam_type, claim) = loop {
+            let beam_type = match self.beam_type_or_worker(key)? {
+                Ok(worker) => return Ok(worker),
+                Err(beam_type) => beam_type,
+            };
             let mut wait_pair: Option<Arc<(Mutex<bool>, Condvar)>> = None;
             let (probe, _retired) = self.slots.probe_or_claim(
                 key,
@@ -3034,11 +3131,11 @@ impl GrainHost {
         });
     }
 
-    /// Start the BEAM actor for a grain teleported here. The caller publishes it as the
-    /// grain's resident once the transferred envelopes are queued ahead of new calls.
+    /// Prepare the BEAM actor for a grain teleported here. The caller queues the transferred
+    /// envelopes on it, then starts it with [`Self::publish_teleported_beam_grain`].
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_teleported_beam_grain(
+    pub(crate) fn prepare_teleported_beam_grain(
         self: &Arc<Self>,
         key: GrainKey,
         new_epoch: GrainEpoch,
@@ -3047,7 +3144,7 @@ impl GrainHost {
         state_bytes: Vec<u8>,
         dedup_entries: Vec<DedupEntry>,
         last_turn_seq: u64,
-    ) -> Result<Arc<BeamGrainActor>, GrainError> {
+    ) -> Result<PendingBeamActor<'_>, GrainError> {
         let beam_type = self
             .beam
             .get_type(&key.grain_type)
@@ -3070,7 +3167,7 @@ impl GrainHost {
             journal: Vec::new(),
             reminders: Vec::new(),
         };
-        let actor = prepare_beam_actor(
+        prepare_beam_actor(
             self,
             &atoms,
             key,
@@ -3080,10 +3177,31 @@ impl GrainHost {
                 loaded: Some(loaded),
                 ..BeamBoot::at(new_epoch)
             },
-        )?
-        .start(&atoms);
-        self.bump_total_activations();
-        Ok(actor)
+        )
+    }
+
+    /// Publish the teleported grain `pending` at `residence` and start its process. Refused,
+    /// it never starts, and the calls queued on it get [`GrainError::GrainNotFound`].
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn publish_teleported_beam_grain(
+        &self,
+        pending: PendingBeamActor<'_>,
+        residence: GrainResidence,
+    ) -> Result<(), GrainError> {
+        let (atoms, ..) = self
+            .beam
+            .vm_handles()
+            .ok_or_else(|| GrainError::HandoffFailed("BEAM VM handles unavailable".into()))?;
+        let actor = &pending.actor;
+        self.publish_moved_in(
+            &self.beam.types,
+            |current| current.runs_as == actor.runs_as,
+            &actor.key,
+            residence,
+            ResidentHandle::Beam(Arc::clone(actor)),
+        )?;
+        pending.start(&atoms);
+        Ok(())
     }
 }
 
@@ -9960,10 +10078,12 @@ mod retirement_tests {
     const PROBE: &str = r#"
 -module(retirement_probe).
 -export([activate/2, handle_call/3, run/0, passivate_mid_turn/2, register_again/0,
-         kill_worker/0]).
+         kill_worker/0, wide_pool/0, total/0, handle_cast/2]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_cast(_, S) -> {noreply, S + 1}.
 
 handle_call({add, N}, _From, S) -> {reply, {self(), S + N}, S + N};
 handle_call({passivate, Token, Done, Driver}, _From, S) ->
@@ -10023,6 +10143,17 @@ register_again() ->
     {NextWorker, 0} = add(pool, 0),
     true = NextGrain =/= Grain andalso NextWorker =/= Worker,
     ok.
+
+wide_pool() ->
+    register(pool, #{mode => {stateless_worker, 2}}),
+    {_, 0} = add(pool, 0),
+    ok.
+
+total() ->
+    case add(retirement_probe, 0) of
+        {Pid, Total} when is_pid(Pid) -> Total;
+        {error, activation_queue_full} -> erlang:yield(), total()
+    end.
 
 kill_worker() ->
     register(pool, #{mode => {stateless_worker, 1}}),
@@ -10129,6 +10260,67 @@ kill_worker() ->
                 .all(|sent| matches!(sent, Ok(()) | Err(GrainError::ActivationQueueFull)))
         );
         assert_eq!(super::lock(&actor.cell).envelopes.len(), 1);
+    }
+
+    /// Casts to a cold grain with room for one, sent before it can start, are refused after
+    /// the first, which runs. A full stateless worker refuses a cast too.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn casts_hear_that_a_cold_beam_grain_or_a_worker_is_full() {
+        let mut vm = super::test_vm::boot_probe("retirement_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let key = GrainKey::from_static("retirement_probe", "k");
+        let cast =
+            |key: &GrainKey| host.dispatch_polyglot_cast(key, None, super::REPLY_OK_ETF.to_vec());
+        let full = || Err(GrainError::ActivationQueueFull);
+        host.passivate_grain_blocking(&key, std::time::Duration::from_secs(10))
+            .expect("passivate");
+        let (claimed, _) =
+            host.slots
+                .probe_or_claim(&key, |_| false, || super::SlotWaiter::Sync(Arc::default()));
+        assert!(matches!(claimed, super::SlotProbe::Claimed(_)));
+        assert_eq!([(); 3].map(|()| cast(&key)), [Ok(()), full(), full()]);
+        drop(claimed);
+        while !host.beam.starting_casts.is_empty() {
+            std::thread::yield_now();
+        }
+        let total = eval(&mut vm, "total", &[]);
+        assert!(matches!(total, Term::SmallInteger(1)), "{total:?}");
+
+        // Registered with room for seven.
+        eval(&mut vm, "register_again", &[]);
+        let key = GrainKey::from_static("pool", "k");
+        let worker = host.resolve_or_activate_beam(&key).expect("worker");
+        super::lock(&worker.cell).ready = false;
+        assert_eq!([(); 7].map(|()| cast(&key)), [const { Ok(()) }; 7]);
+        assert_eq!(cast(&key), full());
+    }
+
+    /// A stateless worker needs a place among the waking grains to start, and gives it back
+    /// once it is ready. Without one, only a pool with a running worker takes work.
+    #[test]
+    fn a_stateless_beam_worker_counts_against_the_wake_limit() {
+        let mut vm = super::test_vm::boot_probe("retirement_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        eval(&mut vm, "wide_pool", &[]);
+        let [running, cold] = ["k", "cold"].map(|id| GrainKey::from_static("pool", id));
+        let start = |key| host.resolve_or_activate_beam(key).map(|w| w.init_token);
+
+        let waking: Vec<_> = std::iter::from_fn(|| host.semaphore().try_acquire().ok()).collect();
+        assert_eq!(start(&cold), Err(GrainError::ActivationQueueFull));
+        let first = start(&running).expect("its first worker runs");
+        assert_eq!(start(&running), Ok(first));
+        drop(waking);
+        assert_ne!(start(&running).expect("a second worker"), first);
+        start(&cold).expect("a worker");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while host.semaphore().in_flight() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a worker kept its place"
+            );
+            std::thread::yield_now();
+        }
     }
 
     /// Stopping every activation answers the call a stateless worker never ran, with no

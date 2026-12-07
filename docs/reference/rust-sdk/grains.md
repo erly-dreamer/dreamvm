@@ -112,7 +112,9 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
   Passivation, eviction, moves, and branch merges are never refused. A Rust
   grain counts the requests that wait or run, including a nested call back into
   it; an Erlang or Elixir grain (`max_queued_requests => N`) counts those that
-  wait.
+  wait. While an Erlang or Elixir grain starts, the same limit applies to the
+  casts Rust code sends it; an accepted cast is lost if the grain then fails to
+  start.
 - `.max_concurrent_activations(u32)`: how many grains of an
   `ActivationMode::Single` type may wake at once on a node
 
@@ -323,9 +325,11 @@ configurations without Tokio:
   `drain_window`, plus, on a clustered host, cached records of grains that moved
   to another node; an out-of-date record may stay counted until a lookup removes
   it), `total_activations` (single-activation grains started,
-  including grains moved here: an async Rust or BEAM activation counts when it
-  launches, even if its state then fails to load, a synchronous Rust activation
-  once its state has loaded, and stateless worker launches not at all),
+  including grains moved here: one whose record fails to load from its store is
+  not counted, an async Rust or BEAM activation counts once its record has
+  loaded, even if replay, `on_activate`, or its BEAM boot then fails, a
+  synchronous Rust activation once it has finished those, and stateless worker
+  launches not at all),
   `total_passivations`,
   `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
   `fast_lane_restores` (wakes restored via fast-lane binary snapshots), and
@@ -363,7 +367,10 @@ configurations without Tokio:
   node's limit of 256 until it is ready to take turns, which includes loading,
   replay, and `on_activate`. A wake over either limit fails at once with
   `GrainError::ActivationQueueFull`. So do the requests queued on a grain that
-  stopped, if its next activation is over a limit.
+  stopped, if its next activation is over a limit. A stateless Erlang or Elixir
+  worker counts against the node's limit while it starts; over the limit, a
+  worker of the same key that already runs takes the request. Stateless Rust
+  workers are not counted.
 - `tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize`: polls due
   reminders up to `now_epoch_ms` and dispatches them, waking cold target grains
   automatically (also driven periodically by the background host ticker).

@@ -97,6 +97,23 @@ impl Drop for SlotWaiters {
     }
 }
 
+/// What a slot held before a resident replaced it. Drop it with no lock held: that wakes
+/// whoever waits for the slot, and a replaced handle or buffered mail may own callbacks.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[must_use]
+pub(crate) struct ReplacedSlot(GrainSlotState);
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+impl Drop for ReplacedSlot {
+    fn drop(&mut self) {
+        if let GrainSlotState::Activating { waiters, .. }
+        | GrainSlotState::Purging { waiters, .. } = &mut self.0
+        {
+            drop(SlotWaiters(core::mem::take(waiters)));
+        }
+    }
+}
+
 /// Counts one resident, in total and for its type, until dropped. Its counters are resolved
 /// before a slot shard is locked, so no registry lock nests inside one.
 pub(crate) struct ActiveResident {
@@ -624,42 +641,32 @@ impl GrainSlotTable {
         }
     }
 
-    /// Install a resident directly (used by inbound handoff completion after `HandoffFlushed`).
+    /// Make `handle` the resident of `key` whatever its slot holds, as for a grain that moved
+    /// here.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     pub(crate) fn install_resident(
         &self,
         key: &GrainKey,
         epoch: GrainEpoch,
         handle: ResidentHandle,
-    ) -> Option<ResidentHandle> {
+    ) -> ReplacedSlot {
         let resident = GrainSlotState::Resident {
             epoch,
             handle,
             _active: self.count_active(&key.grain_type),
         };
-        let prev = {
-            let mut shard = self
-                .shard_for(key)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let entry = shard
-                .entries
-                .entry(key.clone())
-                .or_insert_with(|| GrainSlotEntry {
-                    state: GrainSlotState::Cold,
-                    branch: None,
-                });
-            core::mem::replace(&mut entry.state, resident)
-        };
-        match prev {
-            GrainSlotState::Resident { handle: old, .. } => Some(old),
-            GrainSlotState::Activating { waiters, .. }
-            | GrainSlotState::Purging { waiters, .. } => {
-                drop(SlotWaiters(waiters));
-                None
-            }
-            _ => None,
-        }
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard
+            .entries
+            .entry(key.clone())
+            .or_insert_with(|| GrainSlotEntry {
+                state: GrainSlotState::Cold,
+                branch: None,
+            });
+        ReplacedSlot(core::mem::replace(&mut entry.state, resident))
     }
 
     /// Remove the resident for `key` if `predicate(epoch, &handle)` returns `true`.

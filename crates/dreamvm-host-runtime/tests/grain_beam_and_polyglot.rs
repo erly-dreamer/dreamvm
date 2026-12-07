@@ -2460,10 +2460,14 @@ release() -> held_turn ! go, ok.
     }
 
     /// A Rust or Erlang grain without durability does not start on the node it moves to when
-    /// that node's store cannot fence it: the move returns the store's error.
+    /// that node's store cannot fence it, or that node knows a later activation: the move
+    /// returns the error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_volatile_move_fails_when_the_target_cannot_fence_it() {
-        use dreamvm_core_actor::grain::{FaultAction, FaultOp, StorageError};
+        use dreamvm_core_actor::grain::{
+            FaultAction, FaultOp, GrainEpoch, GrainResidence, StorageError,
+        };
+        use dreamvm_core_word::RawWord;
 
         const _: () = assert!(matches!(
             VolatileTally::OPTIONS.durability,
@@ -2581,10 +2585,39 @@ handle_call(N, _From, S) -> {reply, S + N, S + N}.
             assert_eq!(store.current_epoch(&key), fence);
 
             assert_eq!(add(1).await, Ok(after_refusal), "{grain_type}");
+
+            // Nor does it start where a later activation is known.
+            let later = GrainResidence {
+                pid: RawWord::local_pid(0, 0, 1),
+                node_slot: 9,
+                creation: 1,
+                epoch: GrainEpoch(u64::MAX),
+                schema: 1,
+            };
+            host2.directory().insert_or_adopt(key.clone(), later);
+            assert_eq!(
+                host1.migrate_grain_to(&key, &n2).await,
+                Err(GrainError::HandoffFailed(
+                    "the target node knows a later activation of the grain".into()
+                )),
+                "{grain_type}"
+            );
+            let after = host2.info();
+            assert_eq!(after.total_activations, before.total_activations);
+            assert_eq!(after.active_grains, before.active_grains);
+            assert_eq!(host2.directory().lookup(&key), Some(later));
+            host2.directory().invalidate(&key);
+
+            let total = if grain_type == VolatileTally::GRAIN_TYPE {
+                after_refusal + 1
+            } else {
+                1
+            };
+            assert_eq!(add(1).await, Ok(total), "{grain_type}");
             let moved = host1.migrate_grain_to(&key, &n2).await.expect("move");
             assert_eq!(moved.node, n2);
             assert_eq!(store.current_epoch(&key), moved.epoch.as_u64());
-            assert_eq!(add(1).await, Ok(after_refusal + 1), "{grain_type}");
+            assert_eq!(add(1).await, Ok(total + 1), "{grain_type}");
         }
 
         assert_eq!(vm1.stop().await.unwrap(), ShutdownOutcome::Drained);
