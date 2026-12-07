@@ -116,6 +116,16 @@ pub struct ReplyTo {
     pub tag: dreamvm_core_actor::DetachedTerm,
 }
 
+impl ReplyTo {
+    /// The reply address in the call's `From` envelope. Always `Some`; the
+    /// type matches `ServiceContext::client_pid`, which has none outside a call.
+    #[inline]
+    #[must_use]
+    pub const fn client_pid(&self) -> Option<&ErlPid> {
+        Some(&self.client_pid)
+    }
+}
+
 impl std::fmt::Debug for ReplyTo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReplyTo")

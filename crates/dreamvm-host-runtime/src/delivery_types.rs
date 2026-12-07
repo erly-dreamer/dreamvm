@@ -348,11 +348,12 @@ pub struct ReplyTo {
 }
 
 impl ReplyTo {
-    /// The process waiting for this reply.
+    /// The reply address in the call's `From` envelope. Always `Some`; the
+    /// type matches `ServiceContext::client_pid`, which has none outside a call.
     #[inline]
     #[must_use]
-    pub const fn client_pid(&self) -> &ErlPid {
-        &self.client_pid
+    pub const fn client_pid(&self) -> Option<&ErlPid> {
+        Some(&self.client_pid)
     }
 }
 
