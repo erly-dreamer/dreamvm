@@ -178,7 +178,7 @@ fn test_vm_args_accessor_parses() {
 
     assert_eq!(args.flags_named("-name").count(), 1);
     let name = args.flags_named("-name").next().unwrap();
-    assert_eq!(name.args, vec!["myapp@127.0.0.1".to_string()]);
+    assert_eq!(name.args, vec![std::ffi::OsString::from("myapp@127.0.0.1")]);
     assert_eq!(args.flags_named("+P").count(), 1);
 }
 
