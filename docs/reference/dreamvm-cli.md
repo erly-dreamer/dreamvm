@@ -333,20 +333,22 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 A lint run ends with a coverage line on stderr, such as `no findings in 12
 files` or `12 files scanned, 0 skipped`. Inputs it cannot cover are listed as
 skipped, and the summary then reads `N scanned, M skipped; coverage is
-incomplete`.
+incomplete`, or `no Rust source was scanned; M skipped` when nothing could be
+scanned at all.
 
 | Exit | Meaning |
 | ---- | ------- |
 | `0` | The scan finished. Without `--deny-lints`, findings and skipped inputs do not fail it as long as at least one Rust file was scanned. An empty but readable tree is not an incomplete scan. |
-| `1` | `--deny-lints` and at least one finding (this takes precedence over `3` for the scan), or, in project mode, `cargo check` failed. |
+| `1` | `--deny-lints` and at least one finding, or, in project mode, `cargo check` failed. Either takes precedence over `3` from the same lint run. |
 | `2` | Usage error. A named path is rejected before scanning when it does not exist, its metadata cannot be read, or it is not a directory or a file the selected checks read. |
 | `3` | The scan did not cover its input: skipped inputs left no Rust file scanned (even without `--deny-lints`), or, under `--deny-lints`, any input was skipped. |
 
 An input that passes the path check can still be skipped. A readable directory
 holding an unreadable `.rs` file is scanned without that file, which is listed
-as skipped and so ends with `3` only under the conditions above. When a project
-run combines the scan and `cargo check`, the highest exit code of the two wins,
-so `3` outranks `1`.
+as skipped and so ends with `3` only under the conditions above. In a project
+run, a failed `cargo check` ends the lint phase with `1` even when the scan
+alone would have ended with `3`. When `dreamvm check` runs both the lint and
+specs phases, the higher of their two exit codes wins.
 
 See [Native Rust lints](native-lints.md) for the full lint catalog and
 guidance on handling findings.

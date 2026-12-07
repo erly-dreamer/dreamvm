@@ -532,8 +532,15 @@ impl State {
     }
 }
 
+/// The longest single `poll` wait, about 23 days. Some platforms take the
+/// timeout as signed 32-bit milliseconds, which `i32::MAX` seconds overflows
+/// into `EINVAL`, so a longer wait is made of several of these.
+#[cfg(unix)]
+const MAX_POLL_CHUNK: Duration = Duration::from_secs(2_000_000);
+
 /// Wait until `input` has something to read, or `timeout` elapses; `None`
-/// waits without a bound.
+/// waits without a bound. `Ok(false)` means the time ran out, or a signal
+/// interrupted the wait.
 #[cfg(unix)]
 fn wait_for_input(
     input: rustix::fd::BorrowedFd<'_>,
@@ -541,19 +548,38 @@ fn wait_for_input(
 ) -> Result<bool, rustix::io::Errno> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    let mut fds = [PollFd::new(
-        &input,
-        PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
-    )];
-    let deadline = timeout.map(|timeout| Timespec {
-        tv_sec: timeout.as_secs().try_into().unwrap_or(i64::MAX),
-        tv_nsec: timeout.subsec_nanos().into(),
-    });
-    match poll(&mut fds, deadline.as_ref()) {
-        Ok(0) => Ok(false),
-        Ok(_) => Ok(true),
-        Err(rustix::io::Errno::INTR) => Ok(false),
-        Err(error) => Err(error),
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    loop {
+        // `None` waits without a bound; otherwise wait one chunk toward the deadline.
+        let chunk = deadline
+            .map(|deadline| next_poll_chunk(deadline.saturating_duration_since(Instant::now())));
+        let wait = chunk.map(|(wait, _)| Timespec {
+            tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
+            tv_nsec: wait.subsec_nanos().into(),
+        });
+        let mut fds = [PollFd::new(
+            &input,
+            PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+        )];
+        match poll(&mut fds, wait.as_ref()) {
+            // This chunk ran out short of the deadline: wait the next one.
+            Ok(0) if chunk.is_some_and(|(_, reaches_deadline)| !reaches_deadline) => {}
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            Err(rustix::io::Errno::INTR) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// One `poll` wait toward a deadline `remaining` away: the time to wait now,
+/// and whether it reaches the deadline.
+#[cfg(unix)]
+fn next_poll_chunk(remaining: Duration) -> (Duration, bool) {
+    if remaining > MAX_POLL_CHUNK {
+        (MAX_POLL_CHUNK, false)
+    } else {
+        (remaining, true)
     }
 }
 
@@ -688,6 +714,37 @@ mod tests {
         assert_eq!(crash_dump_wait(b"0"), (0, Some(Duration::ZERO)));
         assert_eq!(crash_dump_wait(b"soon"), (0, Some(Duration::ZERO)));
         assert_eq!(crash_dump_wait(b"-5"), (-5, None));
+    }
+
+    /// A wait longer than the platform's `poll` timeout is split into chunks
+    /// that each fit, and only the last reaches the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn long_waits_are_polled_in_bounded_chunks() {
+        let max = Duration::from_secs(i32::MAX as u64);
+        let mut remaining = max;
+        let mut chunks = 0;
+        loop {
+            let (wait, last) = next_poll_chunk(remaining);
+            assert!(wait <= MAX_POLL_CHUNK);
+            assert!(
+                wait.as_millis() <= i32::MAX as u128,
+                "fits signed milliseconds"
+            );
+            chunks += 1;
+            if last {
+                assert_eq!(wait, remaining);
+                break;
+            }
+            remaining -= wait;
+        }
+        assert_eq!(chunks, 1074);
+        assert_eq!(
+            next_poll_chunk(Duration::from_secs(30)),
+            (Duration::from_secs(30), true)
+        );
+        assert_eq!(next_poll_chunk(Duration::ZERO), (Duration::ZERO, true));
+        assert_eq!(next_poll_chunk(MAX_POLL_CHUNK), (MAX_POLL_CHUNK, true));
     }
 
     /// `\x0b` (vertical tab) is C whitespace, so `%i` skips it where Rust's

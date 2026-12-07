@@ -868,7 +868,24 @@ fn cookie_creation_blocker(path: &std::path::Path) -> Option<String> {
         } else {
             dir
         };
-        match std::fs::metadata(probe) {
+        // Inspect the entry itself: a dangling symbolic link must stop the
+        // walk, not be passed over for a writable ancestor the link hides.
+        match std::fs::symlink_metadata(probe) {
+            Ok(link) if link.is_symlink() => match std::fs::metadata(probe) {
+                Ok(target) if !target.is_dir() => {
+                    return Some(format!("{} is not a directory", probe.display()));
+                }
+                Ok(_) if !directory_accepts_new_entries(probe) => {
+                    return Some(format!("{} is not writable", probe.display()));
+                }
+                Ok(_) => return None,
+                Err(_) => {
+                    return Some(format!(
+                        "{} is a symbolic link to a path that does not exist",
+                        probe.display()
+                    ));
+                }
+            },
             Ok(metadata) if !metadata.is_dir() => {
                 return Some(format!("{} is not a directory", probe.display()));
             }
@@ -1522,6 +1539,30 @@ mod tests {
             cookie_creation_blocker(&tmp.path().join("a").join("b").join(".erlang.cookie")),
             None
         );
+    }
+
+    /// A `$HOME` that is a dangling symbolic link is the blocker; the walk must
+    /// not pass it over for the writable directory that holds the link.
+    #[cfg(unix)]
+    #[test]
+    fn cookie_creation_stops_at_a_dangling_directory_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &home).expect("symlink");
+        let blocker = cookie_creation_blocker(&home.join(".erlang.cookie"));
+        assert!(
+            blocker.as_deref().is_some_and(|b| {
+                b.contains("is a symbolic link to a path that does not exist")
+                    && b.contains(&home.display().to_string())
+            }),
+            "{blocker:?}"
+        );
+        // A link to a real directory is followed, as the daemon does.
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).expect("real dir");
+        let live = tmp.path().join("live");
+        std::os::unix::fs::symlink(&real, &live).expect("symlink");
+        assert_eq!(cookie_creation_blocker(&live.join(".erlang.cookie")), None);
     }
 
     #[cfg(unix)]

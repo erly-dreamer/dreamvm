@@ -82,14 +82,17 @@ pub(crate) fn dispatch_for(basename: &str, args: &[String]) -> Option<ExitCode> 
 /// emulator's version query (erlexec.c:855-860), and stops scanning at
 /// `-extra`. The emulator prints the version and exits whatever else was
 /// asked for, so `-eval ok` beside the query is never evaluated. An operand
-/// the launcher consumes with its flag (`-sname -version`) is skipped, and
-/// text after `-extra` belongs to the program.
+/// the launcher consumes with its flag (`-sname -version`, or the file named
+/// by `-args_file`) is skipped, and text after `-extra` belongs to the
+/// program. `-S` hands every remaining token to the script, so it ends the
+/// scan too.
 fn is_version_query(args: &[String]) -> bool {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         match arg.as_str() {
             "-version" => return true,
-            "-extra" => return false,
+            "-extra" | "-S" => return false,
+            "-args_file" => index += 2,
             _ => index += 1 + launcher_operand_count(args, index),
         }
     }
@@ -595,6 +598,11 @@ mod tests {
             &["-sname", "-version"],
             &["-extra", "-version"],
             &["-noshell", "-extra", "-eval", "-version"],
+            // `-S` passes everything after it to the script.
+            &["-S", "script", "-version"],
+            &["-noshell", "-S", "script.escript", "-version"],
+            // `-args_file` consumes its file name, even one spelled `-version`.
+            &["-args_file", "-version"],
         ] {
             assert_eq!(dispatch_for("erl", &args(other)), None, "{other:?}");
         }
