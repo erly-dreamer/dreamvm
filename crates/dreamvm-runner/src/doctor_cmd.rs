@@ -1079,22 +1079,43 @@ fn nss_services_sources(nsswitch: &str) -> Option<Vec<NssSource<'_>>> {
         line.strip_prefix("services:")
     })?;
     let mut sources: Vec<NssSource<'_>> = Vec::new();
-    for token in line.split_whitespace() {
-        if token.starts_with('[') || token.ends_with(']') {
-            // `[A=x B=y]` may span tokens; any `=return` ends the search for
-            // the source before it. Only `UNAVAIL`/`NOTFOUND` matter here.
-            let early = token.contains("UNAVAIL=return") || token.contains("NOTFOUND=return");
-            if early && let Some(last) = sources.last_mut() {
-                last.returns_early = true;
-            }
-        } else {
-            sources.push(NssSource {
-                name: token,
-                returns_early: false,
-            });
+    let mut rest = line;
+    while !rest.is_empty() {
+        // Outside brackets every word names a provider; a `[...]` group, which
+        // may hold spaces around its `=`, belongs to the provider before it.
+        let (names, group, after) = match rest.split_once('[') {
+            Some((names, inside)) => match inside.split_once(']') {
+                Some((group, after)) => (names, Some(group), after),
+                None => (names, Some(inside), ""),
+            },
+            None => (rest, None, ""),
+        };
+        sources.extend(names.split_whitespace().map(|name| NssSource {
+            name,
+            returns_early: false,
+        }));
+        if let (Some(group), Some(last)) = (group, sources.last_mut())
+            && bracket_returns_early(group)
+        {
+            last.returns_early = true;
         }
+        rest = after;
     }
     Some(sources)
+}
+
+/// Whether a `[STATUS=action ...]` group makes `UNAVAIL` or `NOTFOUND` return
+/// without consulting later sources. Statuses and actions are matched without
+/// regard to case, and spaces may surround each `=`.
+fn bracket_returns_early(group: &str) -> bool {
+    let words: Vec<&str> = group
+        .split(|c: char| c.is_whitespace() || c == '=')
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.as_chunks::<2>().0.iter().any(|pair| {
+        (pair[0].eq_ignore_ascii_case("UNAVAIL") || pair[0].eq_ignore_ascii_case("NOTFOUND"))
+            && pair[1].eq_ignore_ascii_case("return")
+    })
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1142,7 +1163,13 @@ fn services_file_check(path: &std::path::Path, nsswitch: Option<&str>) -> Check 
         ""
     };
 
-    match std::fs::metadata(path).and_then(|_| std::fs::File::open(path)) {
+    match std::fs::metadata(path).and_then(|metadata| {
+        if metadata.is_file() {
+            std::fs::File::open(path)
+        } else {
+            Err(std::io::Error::other("not a regular file"))
+        }
+    }) {
         Ok(_) => Check::pass(
             NSS_SERVICES_NAME,
             format!(
@@ -1517,6 +1544,33 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn spaced_bracket_actions_are_not_provider_names() {
+        let sources =
+            nss_services_sources("services: sss [ unavail = return ] [NOTFOUND=continue] files\n")
+                .unwrap();
+        assert_eq!(
+            sources,
+            [
+                NssSource {
+                    name: "sss",
+                    returns_early: true
+                },
+                NssSource {
+                    name: "files",
+                    returns_early: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_directory_at_the_services_path_is_not_a_services_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let check = services_file_check(dir.path(), Some("services: files\n"));
+        assert!(!check.pass, "{}", check.reason);
     }
 
     #[test]

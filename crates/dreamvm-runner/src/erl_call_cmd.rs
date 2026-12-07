@@ -618,9 +618,7 @@ async fn execute(flags: &Flags, module: Option<Vec<u8>>, modname: Option<&str>) 
 
     // `ei_connect_xinit` reads the default cookie before any target is
     // resolved, and a failure there ends the run (erl_call.c:480).
-    let cookie = match resolve_cookie(flags, || {
-        read_ei_cookie(std::env::var_os("HOME").as_deref())
-    }) {
+    let cookie = match resolve_cookie(flags, || read_ei_cookie(ei_home().as_deref())) {
         Ok(cookie) => cookie,
         Err(cause) => {
             eprintln!("erl_call: can't create C node {self_name}; {cause}");
@@ -982,8 +980,23 @@ fn resolve_cookie(
 /// `ei`'s `EI_MAX_COOKIE_SIZE`: the longest cookie the C node keeps.
 const EI_MAX_COOKIE_SIZE: usize = 512;
 
-/// Read `$HOME/.erlang.cookie` as `get_cookie` does (`ei_connect.c`): `HOME`
-/// only (`.` when unset), no XDG lookup, and no mode check. The cookie is the
+/// The directory `get_home` (`ei_connect.c`) names: `HOME` on Unix, and on
+/// Windows `HOMEDRIVE` followed by `HOMEPATH`, which must both be set.
+fn ei_home() -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        let mut home = std::env::var_os("HOMEDRIVE")?;
+        home.push(std::env::var_os("HOMEPATH")?);
+        Some(home)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+    }
+}
+
+/// Read `.erlang.cookie` under `home` as `get_cookie` does (`ei_connect.c`):
+/// `.` when `home` is unset, no XDG lookup, and no mode check. The cookie is the
 /// file's text up to the first CR or LF. A file longer than
 /// [`EI_MAX_COOKIE_SIZE`] whose next byte is not whitespace is rejected.
 fn read_ei_cookie(home: Option<&std::ffi::OsStr>) -> Result<String, String> {

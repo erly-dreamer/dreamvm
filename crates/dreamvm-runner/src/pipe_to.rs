@@ -257,15 +257,25 @@ fn launch_target(
 /// harmless because the stop request is a flag.
 struct SignalRelay {
     pending: Arc<AtomicUsize>,
+    handlers: Vec<signal_hook::SigId>,
 }
 
 impl SignalRelay {
     fn install() -> std::io::Result<Self> {
         let pending = Arc::new(AtomicUsize::new(0));
+        let mut relay = Self {
+            pending: Arc::clone(&pending),
+            handlers: Vec::new(),
+        };
+        // A failure part way drops `relay`, which unregisters what was added.
         for signal in [SIGINT, SIGTERM] {
-            signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
+            relay.handlers.push(signal_hook::flag::register_usize(
+                signal,
+                Arc::clone(&pending),
+                signal as usize,
+            )?);
         }
-        Ok(Self { pending })
+        Ok(relay)
     }
 
     /// Pass a signal received since the last call on to `supervisor`.
@@ -280,6 +290,20 @@ impl SignalRelay {
         }
     }
 }
+
+impl Drop for SignalRelay {
+    /// Withdraw the handlers, which are process-wide, so a relay does not
+    /// outlive its launch.
+    fn drop(&mut self) {
+        for handler in self.handlers.drain(..) {
+            signal_hook::low_level::unregister(handler);
+        }
+    }
+}
+
+/// How long a startup status read blocks before the launcher checks for a
+/// signal to forward.
+const READY_READ_SLICE: Duration = Duration::from_millis(50);
 
 /// The most bytes of startup status the launcher reads: a diagnostic is a line
 /// or two, so a supervisor that sends more is not behaving as one.
@@ -298,7 +322,7 @@ fn await_ready(
             relay.forward(supervisor);
         }
         match listener.accept() {
-            Ok((stream, _)) => return read_ready_status(stream, supervisor, deadline),
+            Ok((stream, _)) => return read_ready_status(stream, supervisor, relay, deadline),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => {
                 stop_supervisor(supervisor);
@@ -328,6 +352,7 @@ fn await_ready(
 fn read_ready_status(
     mut stream: std::os::unix::net::UnixStream,
     supervisor: &mut Child,
+    relay: Option<&SignalRelay>,
     deadline: Instant,
 ) -> Result<(), String> {
     let mut message = Vec::new();
@@ -337,7 +362,10 @@ fn read_ready_status(
         if remaining.is_zero() {
             break Some("timed out reading supervisor status".to_string());
         }
-        if let Err(error) = stream.set_read_timeout(Some(remaining)) {
+        if let Some(relay) = relay {
+            relay.forward(supervisor);
+        }
+        if let Err(error) = stream.set_read_timeout(Some(remaining.min(READY_READ_SLICE))) {
             break Some(format!("cannot bound the supervisor status read: {error}"));
         }
         match stream.read(&mut chunk) {
@@ -349,15 +377,15 @@ fn read_ready_status(
                     break None;
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            // A slice that elapsed: loop to forward any signal and recheck
+            // the deadline.
             Err(error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break Some("timed out reading supervisor status".to_string());
-            }
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(error) => break Some(format!("cannot read supervisor status: {error}")),
         }
     };
@@ -835,19 +863,26 @@ impl OutputNegotiation {
 }
 
 /// Whether `text`, the bytes after the banner prefix, can still grow into
-/// `<high>-<low>` followed by anything: digits, `-`, digits.
+/// `<high>-<low>` followed by anything: digits, `-`, digits, each number
+/// within a `u32`. A run that has already overflowed only gets longer, so it
+/// cannot become an interval.
 fn interval_still_possible(text: &[u8]) -> bool {
+    fn fits(digits: &[u8]) -> bool {
+        digits.is_empty() || std::str::from_utf8(digits).is_ok_and(|n| n.parse::<u32>().is_ok())
+    }
     let high = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if !fits(&text[..high]) {
+        return false;
+    }
     let Some(&after_high) = text.get(high) else {
         return true;
     };
     if high == 0 || after_high != b'-' {
         return false;
     }
-    match text.get(high + 1) {
-        None => true,
-        Some(byte) => byte.is_ascii_digit(),
-    }
+    let low = &text[high + 1..];
+    let low_digits = low.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    (low.is_empty() || low_digits > 0) && fits(&low[..low_digits])
 }
 
 /// The highest protocol version both ends speak, or `None` when `run_erl`'s
@@ -2193,6 +2228,11 @@ fn create_named_pipe_pair(base: &Path) -> Result<(PathBuf, PathBuf), String> {
     let write = PathBuf::from(format!("{}.w", base.display()));
 
     let created_read = create_or_reuse_fifo(&read, "writing")?;
+    let created_read_id = if created_read {
+        fifo_identity(&read).ok()
+    } else {
+        None
+    };
     let refusal = (|| {
         // Probe only a real FIFO: following another kind of entry could
         // report or adopt a pipe that belongs to someone else.
@@ -2216,9 +2256,10 @@ fn create_named_pipe_pair(base: &Path) -> Result<(PathBuf, PathBuf), String> {
     })();
     if let Err(error) = refusal {
         // Retire only an endpoint this run created; a reused one may belong
-        // to the live run_erl that refused us.
-        if created_read {
-            let _ = std::fs::remove_file(&read);
+        // to the live run_erl that refused us. The created one goes only
+        // while it still carries the identity it was created with.
+        if let Some(id) = created_read_id {
+            let _ = unlink_if_owned(&read, id);
         }
         return Err(error);
     }
@@ -2302,8 +2343,11 @@ fn create_numbered_pipe_pair(pipe_dir: &Path) -> Result<(PathBuf, PathBuf), Stri
             }
             Err(error) => return Err(format!("cannot create {}: {error}", read.display())),
         }
+        let read_id = fifo_identity(&read);
         if let Err(error) = mkfifoat(CWD, &write, Mode::RUSR | Mode::WUSR) {
-            let _ = std::fs::remove_file(&read);
+            if let Ok(id) = read_id {
+                let _ = unlink_if_owned(&read, id);
+            }
             if error == rustix::io::Errno::EXIST {
                 number = number.checked_add(1).ok_or_else(|| {
                     format!(
@@ -2991,7 +3035,18 @@ mod tests {
         // The launcher's own pid is the only one signalled, as when a caller
         // signals the foreground command.
         kill_process(rustix::process::getpid(), Signal::TERM).unwrap();
-        let status = supervisor_exit_status(&mut supervisor.0, Some(&relay)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            relay.forward(&supervisor.0);
+            if let Some(status) = supervisor.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the supervisor never stopped after the signal"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
 
         assert!(status.success(), "{status}");
         assert!(stopped.exists(), "the supervisor never saw the signal");
@@ -3006,6 +3061,7 @@ mod tests {
         let error = read_ready_status(
             reader,
             &mut supervisor.0,
+            None,
             Instant::now() + Duration::from_millis(100),
         )
         .unwrap_err();
@@ -3031,6 +3087,7 @@ mod tests {
         let error = read_ready_status(
             reader,
             &mut supervisor.0,
+            None,
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap_err();
@@ -3296,6 +3353,8 @@ mod tests {
             b"[run_erl v1-x",
             b"[run_erl v-1",
             b"[run_erl v] ",
+            b"[run_erl v4294967296",
+            b"[run_erl v1-4294967296",
         ] {
             let mut negotiation = OutputNegotiation::default();
             assert_eq!(

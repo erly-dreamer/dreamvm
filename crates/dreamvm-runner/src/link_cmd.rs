@@ -1292,9 +1292,16 @@ fn fresh_slot_problem(directory: &Path, name: &str) -> Option<String> {
 /// overwritten.
 fn move_without_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     hard_link_or_copy(from, to)?;
-    std::fs::remove_file(from).inspect_err(|_| {
-        let _ = std::fs::remove_file(to);
-    })
+    match std::fs::remove_file(from) {
+        Ok(()) => Ok(()),
+        // A concurrent `link` already moved `from` away; `to` may now be the
+        // only copy left, so it stays.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(to);
+            Err(error)
+        }
+    }
 }
 
 /// Move the planned ERTS programs aside. A failed move puts the earlier ones
@@ -2227,24 +2234,22 @@ fn hard_link_or_copy_with(
     }
 }
 
+/// Copy `source` to `destination` without ever replacing it. The bytes go to a
+/// sibling temporary file that is published only once complete, so an
+/// interruption leaves no partial file under the final name; a name that is
+/// already taken fails with `AlreadyExists`.
 fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     let mut source_file = std::fs::File::open(source)?;
     let source_permissions = source_file.metadata()?.permissions();
-    let mut destination_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    if let Err(error) = std::io::copy(&mut source_file, &mut destination_file)
-        .and_then(|_| destination_file.set_permissions(source_permissions))
-    {
-        drop(destination_file);
-        return Err(match std::fs::remove_file(destination) {
-            Ok(()) => error,
-            Err(cleanup) => std::io::Error::other(format!(
-                "{error}; the incomplete copy {} could not be removed: {cleanup}",
-                destination.display()
-            )),
-        });
-    }
-    Ok(())
+    let directory = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::copy(&mut source_file, staged.as_file_mut())?;
+    staged.as_file().set_permissions(source_permissions)?;
+    staged
+        .persist_noclobber(destination)
+        .map(drop)
+        .map_err(|error| error.error)
 }
