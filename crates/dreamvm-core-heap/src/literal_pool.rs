@@ -65,15 +65,51 @@
 //! handles takes the carrier from the pool ([`LiteralSnapshot::active_area_carriers`]).
 //! A message that shares one of its literals takes the carriers into its own custody,
 //! since it can be delivered after the area is freed.
+//!
+//! # Pinned flatmap keys
+//!
+//! [`LiteralPool::pin_flatmap_descriptor`] stores one shared keys tuple per distinct
+//! atom key set. Nothing retires such a block, so its coordinate names the same keys
+//! for the life of the pool. [`PoolId`] tells one pool's coordinates from another's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use dreamvm_core_word::RawWord;
+use dreamvm_core_word::{RawWord, SPACE_LITERAL, TAG_TUPLE};
 
 use crate::cold_resources::{ColdHandleId, ColdRef};
-use crate::region::{TrackedBinBox, alloc_tracked_bin_box};
+use crate::flatmap::MAX_FLATMAP_ARITY;
+use crate::quota::{PersistentQuotaCharge, QuotaCategory, with_current_isolate_quota};
+use crate::region::{HeapErr, TrackedBinBox, alloc_tracked_bin_box, compute_flatmap_flags};
+
+/// The words [`LiteralPool::pin_flatmap_descriptor`] may hold in one pool (512 KiB).
+/// Pinned blocks are never freed, so this bounds what a caller that keeps inventing key
+/// sets can retain.
+pub const MAX_PINNED_DESCRIPTOR_WORDS: usize = 65_536;
+
+/// Identifies one [`LiteralPool`] among every pool this OS process has created. A
+/// literal coordinate means nothing in another pool, and an id is never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PoolId(u64);
+
+impl PoolId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A permanently pinned keys tuple, from [`LiteralPool::pin_flatmap_descriptor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedDescriptor {
+    /// Header flags of every flatmap that uses these keys.
+    pub flags: u8,
+    /// The `SPACE_LITERAL` keys tuple.
+    pub keys_word: RawWord,
+    /// The snapshot version that first resolves `keys_word` ([`LiteralPool::covering`]).
+    pub version: u64,
+}
 
 /// Off-heap binary payloads made for a block's large literal binaries, shared by every
 /// heap that copies one, as OTP's copies share the area's refc binary. A cache belongs
@@ -168,10 +204,53 @@ struct PoolState {
     /// One past the version current at the last reclaim: older snapshots can hold
     /// words that no longer belong to their index.
     reclaim_floor: u64,
+    /// Pinned keys tuples by their atoms, and the arena words they hold.
+    pinned: HashMap<Box<[RawWord]>, PinnedDescriptor>,
+    pinned_words: usize,
+    /// What isolates were charged for `pinned`, refunded when the pool is dropped.
+    pinned_charges: Vec<PersistentQuotaCharge>,
     stats: LiteralPoolStats,
 }
 
 impl PoolState {
+    /// Places and records a nonempty block; see [`LiteralPool::insert`].
+    fn insert_block(
+        &mut self,
+        len: usize,
+        cold: Arc<[ColdRef]>,
+        place: impl FnOnce(usize, &mut [RawWord]),
+    ) -> InsertedBlock {
+        let reused = take_free(self, len);
+        let words_vec = self.words.make_mut();
+        let base = reused.unwrap_or_else(|| {
+            let base = words_vec.len();
+            words_vec.resize(base + len, RawWord::nil());
+            base
+        });
+        place(base, &mut words_vec[base..base + len]);
+        let born = self.version + 1;
+        self.dirty = true;
+        self.blocks.insert(
+            base,
+            Block {
+                len,
+                born,
+                state: BlockState::Live,
+                cold,
+                bins: Arc::default(),
+            },
+        );
+        let stats = &mut self.stats;
+        stats.inserts += 1;
+        stats.inserted_words += len as u64;
+        stats.reused_inserts += u64::from(reused.is_some());
+        InsertedBlock {
+            base,
+            len,
+            version: born,
+        }
+    }
+
     fn block_at(&self, idx: usize) -> Option<&Block> {
         let (&start, block) = self.blocks.range(..=idx).next_back()?;
         (idx < start + block.len).then_some(block)
@@ -202,6 +281,7 @@ pub struct LiteralPoolStats {
 }
 
 struct PoolShared {
+    id: PoolId,
     /// A snapshot older than this must check its pointers against the release state
     /// ([`LiteralSnapshot::release_hazards`]). `u64::MAX` while an area is active.
     hazard_floor: AtomicU64,
@@ -420,6 +500,23 @@ impl LiteralSnapshot {
         self.0.version > other.0.version
     }
 
+    /// The newer of this snapshot and `other`, a snapshot of the same pool.
+    #[inline(always)]
+    #[must_use]
+    pub fn newest<'s>(&'s self, other: Option<&'s Self>) -> &'s Self {
+        match other {
+            Some(other) if other.is_newer_than(self) => other,
+            _ => self,
+        }
+    }
+
+    /// The pool that published this snapshot, or `None` for a private one.
+    #[inline]
+    #[must_use]
+    pub fn pool_id(&self) -> Option<PoolId> {
+        self.0.pool.as_ref().map(|pool| pool.id)
+    }
+
     /// Whether this snapshot was published by `pool`.
     #[must_use]
     pub fn is_of(&self, pool: &LiteralPool) -> bool {
@@ -449,6 +546,16 @@ impl LiteralSnapshot {
             Some(block) => Some(Arc::clone(&block.cold)),
             None => self.active_area_carriers(idx),
         }
+    }
+
+    /// The carriers of the pool's block at `idx` when that block was placed after this
+    /// snapshot. A heap scope that adopted a newer snapshot
+    /// ([`HeapMut::effective_lit`](crate::region::HeapMut::effective_lit)) can copy a
+    /// handle from such a block.
+    pub(crate) fn later_cold_carriers_at(&self, idx: usize) -> Option<Arc<[ColdRef]>> {
+        let state = self.0.pool.as_ref()?.lock();
+        let block = state.block_at(idx)?;
+        (block.born > self.0.version).then(|| Arc::clone(&block.cold))
     }
 
     /// The carriers of the area being released, when `idx` lies in it and this
@@ -604,6 +711,7 @@ impl LiteralPool {
     pub fn new() -> Self {
         let words = vec![RawWord::nil()];
         let shared = Arc::new(PoolShared {
+            id: PoolId::next(),
             hazard_floor: AtomicU64::new(0),
             notifications: AtomicUsize::new(0),
             state: Mutex::new(PoolState {
@@ -616,6 +724,9 @@ impl LiteralPool {
                 queue: VecDeque::new(),
                 active: None,
                 reclaim_floor: 0,
+                pinned: HashMap::new(),
+                pinned_words: 0,
+                pinned_charges: Vec::new(),
                 stats: LiteralPoolStats::default(),
             }),
         });
@@ -731,6 +842,7 @@ impl LiteralPool {
         }
         let cold_blocks = SnapshotColdBlock::capture(&blocks);
         let shared = Arc::new(PoolShared {
+            id: PoolId::next(),
             hazard_floor: AtomicU64::new(0),
             notifications: AtomicUsize::new(0),
             state: Mutex::new(PoolState {
@@ -743,6 +855,9 @@ impl LiteralPool {
                 queue: VecDeque::new(),
                 active: None,
                 reclaim_floor: 0,
+                pinned: HashMap::new(),
+                pinned_words: 0,
+                pinned_charges: Vec::new(),
                 stats: LiteralPoolStats::default(),
             }),
         });
@@ -758,6 +873,13 @@ impl LiteralPool {
             published: Mutex::new(published),
             published_version: AtomicU64::new(1),
         }
+    }
+
+    /// This pool's process-unique identity.
+    #[inline]
+    #[must_use]
+    pub fn pool_id(&self) -> PoolId {
+        self.shared.id
     }
 
     fn published(&self) -> MutexGuard<'_, LiteralSnapshot> {
@@ -876,35 +998,71 @@ impl LiteralPool {
                 version: state.version,
             };
         }
-        let reused = take_free(&mut state, len);
-        let words_vec = state.words.make_mut();
-        let base = reused.unwrap_or_else(|| {
-            let base = words_vec.len();
-            words_vec.resize(base + len, RawWord::nil());
-            base
-        });
-        place(base, &mut words_vec[base..base + len]);
-        let born = state.version + 1;
-        state.dirty = true;
-        state.blocks.insert(
-            base,
-            Block {
-                len,
-                born,
-                state: BlockState::Live,
-                cold,
-                bins: Arc::default(),
-            },
-        );
-        let stats = &mut state.stats;
-        stats.inserts += 1;
-        stats.inserted_words += len as u64;
-        stats.reused_inserts += u64::from(reused.is_some());
-        InsertedBlock {
-            base,
-            len,
-            version: born,
+        state.insert_block(len, cold, place)
+    }
+
+    /// Stores `sorted_atoms` as a keys tuple that flatmaps can share, and keeps it until
+    /// the pool is dropped. Pinning the same atoms again returns the same tuple and
+    /// allocates nothing.
+    ///
+    /// The isolate that first pins a key set is charged for it as long as the pool lives.
+    ///
+    /// The first pin of a key set dirties the arena, so reading it costs one publication
+    /// ([`Self::covering`]); pin at startup rather than per call.
+    ///
+    /// # Errors
+    ///
+    /// [`HeapErr::BadArg`] unless `sorted_atoms` is a nonempty, strictly ascending run of
+    /// atoms. [`HeapErr::SystemLimit`] for more than [`MAX_FLATMAP_ARITY`] atoms, or when
+    /// the pool's [`MAX_PINNED_DESCRIPTOR_WORDS`] or the thread's isolate quota has no
+    /// room. A refusal stores nothing.
+    pub fn pin_flatmap_descriptor(
+        &self,
+        sorted_atoms: &[RawWord],
+    ) -> Result<PinnedDescriptor, HeapErr> {
+        if sorted_atoms.len() > MAX_FLATMAP_ARITY {
+            return Err(HeapErr::SystemLimit);
         }
+        if sorted_atoms.is_empty()
+            || !sorted_atoms.iter().all(|k| k.is_atom())
+            || !sorted_atoms.array_windows::<2>().all(|[a, b]| a.0 < b.0)
+        {
+            return Err(HeapErr::BadArg);
+        }
+        if let Some(&pinned) = self.shared.lock().pinned.get(sorted_atoms) {
+            return Ok(pinned);
+        }
+        // Charging can run the isolate's audit callback, so it happens outside the pool
+        // lock. Every return below that stores nothing drops the charge, which refunds it.
+        let len = 1 + sorted_atoms.len();
+        // The arena block and the index's copy of the keys.
+        let bytes = (len + sorted_atoms.len()) * size_of::<RawWord>();
+        let charge = with_current_isolate_quota(|quota| {
+            quota
+                .try_hold_persistent_bytes(QuotaCategory::Code, bytes)
+                .ok_or(HeapErr::SystemLimit)
+        })
+        .transpose()?;
+        let mut state = self.shared.lock();
+        if let Some(&pinned) = state.pinned.get(sorted_atoms) {
+            return Ok(pinned);
+        }
+        if state.pinned_words + len > MAX_PINNED_DESCRIPTOR_WORDS {
+            return Err(HeapErr::SystemLimit);
+        }
+        let block = state.insert_block(len, Arc::from([]), |_, words| {
+            words[0] = RawWord::tuple_header(sorted_atoms.len());
+            words[1..].copy_from_slice(sorted_atoms);
+        });
+        let pinned = PinnedDescriptor {
+            flags: compute_flatmap_flags(sorted_atoms),
+            keys_word: RawWord::direct(TAG_TUPLE, SPACE_LITERAL, block.base),
+            version: block.version,
+        };
+        state.pinned_words += len;
+        state.pinned_charges.extend(charge);
+        state.pinned.insert(sorted_atoms.into(), pinned);
+        Ok(pinned)
     }
 
     /// Queues the block at `base` for release and owes the collector a `copy_literals`

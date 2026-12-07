@@ -186,55 +186,77 @@ pub fn decode_hamt_node(tail: &[RawWord]) -> Option<HamtNodeView<'_>> {
     }
 }
 
-/// Visits every `(key, val)` pair in `root` in deterministic CHAMP depth-first order
-/// (`inline_kvs` `0..data_cnt`, then `subnodes` `0..node_cnt`), returning `None` if `root` or any
-/// reachable subnode is malformed. `root` may be any locally decodable node, and the visitor runs
-/// as pairs are decoded, so a malformed descendant can deliver a strict prefix before `None`.
-/// Pending siblings wait on a fixed stack that spills onto a heap `Vec`, so its capacity is
-/// independent of trie depth; deep or wide canonical tries can require the spill.
+/// Depth-first walk over the nodes of a large map, reading each node once.
+///
+/// [`Self::next_pairs`] yields one node's inline `[k_0, v_0, k_1, v_1, ..]` words at a
+/// time, a node before its children. The walk keeps each open node's unvisited children
+/// as a borrowed slice, one per level, so it neither recurses nor allocates. A path
+/// deeper than [`HAMT_MAX_PATH`] is malformed, which also ends a walk of a cyclic graph.
+pub struct HamtDfs<'s, S> {
+    src: &'s S,
+    open: [&'s [RawWord]; HAMT_MAX_PATH],
+    depth: usize,
+}
+
+impl<'s, S: RawWordSource> HamtDfs<'s, S> {
+    /// A walk of the trie under `root`, which may be any locally decodable node.
+    #[must_use]
+    pub fn new(src: &'s S, root: &'s RawWord) -> Self {
+        let mut open: [&[RawWord]; HAMT_MAX_PATH] = [&[]; HAMT_MAX_PATH];
+        open[0] = core::slice::from_ref(root);
+        Self {
+            src,
+            open,
+            depth: 1,
+        }
+    }
+
+    /// The next node's inline pairs (an even number of words, possibly none), or
+    /// `Ok(None)` once every node is visited.
+    ///
+    /// # Errors
+    ///
+    /// [`HeapErr::BadMap`] at a node that cannot be read or decoded. Earlier nodes have
+    /// already been yielded.
+    pub fn next_pairs(&mut self) -> Result<Option<&'s [RawWord]>, HeapErr> {
+        while let Some(level) = self.depth.checked_sub(1) {
+            let Some((&node, rest)) = self.open[level].split_first() else {
+                self.depth = level;
+                continue;
+            };
+            self.open[level] = rest;
+            let src = self.src;
+            let tail = src.read_tail(node, TAG_BOXED).ok_or(HeapErr::BadMap)?;
+            let (inline_kvs, subnodes) = match decode_hamt_node(tail).ok_or(HeapErr::BadMap)? {
+                HamtNodeView::Champ {
+                    inline_kvs,
+                    subnodes,
+                    ..
+                } => (inline_kvs, subnodes),
+                HamtNodeView::Collision { inline_kvs, .. } => (inline_kvs, &[][..]),
+            };
+            if !subnodes.is_empty() {
+                *self.open.get_mut(self.depth).ok_or(HeapErr::BadMap)? = subnodes;
+                self.depth += 1;
+            }
+            return Ok(Some(inline_kvs));
+        }
+        Ok(None)
+    }
+}
+
+/// Visits every `(key, val)` pair in `root` in [`HamtDfs`] order, returning `None` if
+/// `root` or any reachable subnode is malformed. The visitor runs as nodes are decoded, so
+/// a malformed descendant can deliver a strict prefix before `None`.
 pub fn for_each_hamt_pair_raw(
     src: &impl RawWordSource,
     root: RawWord,
     mut visit: impl FnMut(RawWord, RawWord),
 ) -> Option<()> {
-    let mut stack_buf = [RawWord::nil(); (HAMT_MAX_PATH + 1) * 4];
-    let mut stack_len = 1usize;
-    stack_buf[0] = root;
-    let mut spill: Vec<RawWord> = Vec::new();
-
-    while stack_len > 0 || !spill.is_empty() {
-        let cur = if let Some(w) = spill.pop() {
-            w
-        } else {
-            stack_len -= 1;
-            stack_buf[stack_len]
-        };
-        let ntail = src.read_tail(cur, TAG_BOXED)?;
-        match decode_hamt_node(ntail)? {
-            HamtNodeView::Champ {
-                inline_kvs,
-                subnodes,
-                ..
-            } => {
-                let (pairs, _) = inline_kvs.as_chunks::<2>();
-                for &[k, v] in pairs {
-                    visit(k, v);
-                }
-                for &sub in subnodes.iter().rev() {
-                    if spill.is_empty() && stack_len < stack_buf.len() {
-                        stack_buf[stack_len] = sub;
-                        stack_len += 1;
-                    } else {
-                        spill.push(sub);
-                    }
-                }
-            }
-            HamtNodeView::Collision { inline_kvs, .. } => {
-                let (pairs, _) = inline_kvs.as_chunks::<2>();
-                for &[k, v] in pairs {
-                    visit(k, v);
-                }
-            }
+    let mut walk = HamtDfs::new(src, &root);
+    while let Some(kvs) = walk.next_pairs().ok()? {
+        for &[k, v] in kvs.as_chunks::<2>().0 {
+            visit(k, v);
         }
     }
     Some(())
@@ -884,16 +906,18 @@ pub fn hamt_get<'a, 'turn>(
     map: BrandWord<'turn>,
     key: BrandWord<'turn>,
 ) -> Option<BrandWord<'turn>> {
-    let w = map.raw().0;
-    if (w & TAG_MASK) != TAG_BOXED {
-        return None;
-    }
-    let tail = read.space_slice(w).get((w >> 5) as usize..)?;
+    let tail = read.object_slice(map.raw(), TAG_BOXED)?;
     let hdr = tail.first()?.0;
     if (hdr & 0x1FF) != CHAMP_HEAD_LOW9 {
         return None;
     }
-    let hash = dream_map_hash64(read, key.raw(), atoms.and_then(AtomTable::fun_table));
+    let funs = atoms.and_then(AtomTable::fun_table);
+    let hash = if key.raw().tag() == TAG_OVERFLOW {
+        cold_path();
+        dream_map_hash64(&read.objects(), key.raw(), funs)
+    } else {
+        dream_map_hash64(read, key.raw(), funs)
+    };
     let bit = 1u32 << (hash & HAMT_MASK);
     let datamap = (hdr >> 32) as u32;
     let kv_words = 2 * (datamap.count_ones() as usize);
@@ -933,7 +957,14 @@ fn hamt_keys_eq(
     a: RawWord,
     b: RawWord,
 ) -> bool {
-    a == b || (((a.0 | b.0) & 0b110) != 0 && crate::term_cmp::term_eq_exact(read, atoms, a, b))
+    if a == b {
+        return true;
+    }
+    if a.tag() == TAG_OVERFLOW || b.tag() == TAG_OVERFLOW {
+        cold_path();
+        return crate::compare::beam_eq_exact_in_source(&read.objects(), atoms, a, b);
+    }
+    ((a.0 | b.0) & 0b110) != 0 && crate::term_cmp::term_eq_exact(read, atoms, a, b)
 }
 
 #[inline(never)]
@@ -946,10 +977,7 @@ fn hamt_get_deeper(
     mut shift: u32,
 ) -> Option<RawWord> {
     loop {
-        if (node.0 & TAG_MASK) != TAG_BOXED {
-            return None;
-        }
-        let tail = read.space_slice(node.0).get((node.0 >> 5) as usize..)?;
+        let tail = read.object_slice(node, TAG_BOXED)?;
         match decode_hamt_node(tail)? {
             HamtNodeView::Collision { inline_kvs, .. } => {
                 let (pairs, _) = inline_kvs.as_chunks::<2>();
@@ -1349,6 +1377,34 @@ pub fn alloc_hamt_from_pairs(
     pairs: &[(RawWord, RawWord)],
 ) -> RawWord {
     crate::etf_wire::build_hamt_in_heap(heap, atoms, pairs)
+}
+
+/// An upper bound on the heap words [`alloc_hamt_from_pairs`] writes for distinct keys with
+/// these [`dream_map_hash64`] hashes. Reorders and overwrites `hashes`.
+///
+/// Keys whose hashes share `n` leading five-bit digits sit under a chain of `n` nodes below
+/// the head, so the bound depends on the hashes and not only on how many there are.
+pub fn hamt_words_bound(hashes: &mut [u64]) -> usize {
+    // The trie consumes a hash from its low bits. Reversed and sorted, the hashes under any
+    // one node are neighbours.
+    for hash in hashes.iter_mut() {
+        *hash = hash.reverse_bits();
+    }
+    hashes.sort_unstable();
+    let mut nodes = 0usize;
+    let mut open = 0usize;
+    for &[a, b] in hashes.array_windows::<2>() {
+        let shared = if a == b {
+            HAMT_MAX_LEVEL
+        } else {
+            ((a ^ b).leading_zeros() / HAMT_BITS) as usize
+        };
+        nodes += shared.saturating_sub(open);
+        open = shared;
+    }
+    // The head is a header, size and metadata word. Every other node is a header, at most one
+    // metadata word, and the pointer its parent holds.
+    3 + 2 * hashes.len() + 3 * nodes
 }
 
 // ============================================================================

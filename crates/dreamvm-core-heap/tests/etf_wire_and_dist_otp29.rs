@@ -1064,6 +1064,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
         .err(),
         Some(EtfDecodeErr::Truncated)
     );
+    // Past `MAX_ARITYVAL`, so refused before its elements are looked for.
     let huge_tuple = [ETF_VERSION_MAGIC, 105, 0xFF, 0xFF, 0xFF, 0xFF];
     assert_eq!(
         decode_etf_v131_to_detached(
@@ -1075,7 +1076,7 @@ fn safe_used_caps_and_adversarial_fuzz_bytes_never_panic_or_oom() {
             EtfDecodeOpts::default()
         )
         .err(),
-        Some(EtfDecodeErr::Truncated)
+        Some(EtfDecodeErr::BadArg)
     );
     let huge_map = [ETF_VERSION_MAGIC, 116, 0xFF, 0xFF, 0xFF, 0xFF];
     assert_eq!(

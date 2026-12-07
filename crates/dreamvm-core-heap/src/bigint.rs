@@ -14,6 +14,8 @@ use dreamvm_core_word::{
 
 use crate::region::{HeapErr, HeapMut, TurnRead};
 
+pub use num_bigint::BigInt;
+
 // OTP's BIG_ARITY_MAX (erl_term.h) bounds normalized arithmetic results in
 // native digits. DREAM stores 64-bit limbs even on a 32-bit target.
 const MAX_BIGINT_BITS: usize = if cfg!(target_pointer_width = "64") {
@@ -70,6 +72,12 @@ impl<'a> BigIntView<'a> {
         self.raw_limbs.iter().map(|w| w.0).collect()
     }
 
+    /// The value as a [`BigInt`].
+    #[must_use]
+    pub fn to_bigint(&self) -> BigInt {
+        OwnedBigInt::normalized(self.is_negative, self.to_limbs_vec()).to_num()
+    }
+
     #[inline]
     pub fn bit_len(&self) -> usize {
         let n = self.raw_limbs.len();
@@ -86,20 +94,12 @@ pub fn read_bigint_view<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
 ) -> Option<BigIntView<'a>> {
-    let w = word.raw().0;
-    if (w & TAG_MASK) != TAG_BOXED {
-        return None;
-    }
-    let idx = (w >> 5) as usize;
-    view_bigint_tail(read.space_slice(w).get(idx..)?)
+    view_bigint_tail(read.object_slice(word.raw(), TAG_BOXED)?)
 }
 
 /// Reads a `BigIntView<'a>` from `HeapMut` if `raw` points to a canonical `HDR_BIG_INT`.
 #[inline]
-pub(crate) fn view_bigint_in_heap<'a>(
-    heap: &'a HeapMut<'_>,
-    raw: RawWord,
-) -> Option<BigIntView<'a>> {
+pub fn view_bigint_in_heap<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<BigIntView<'a>> {
     heap.object_tail(raw, TAG_BOXED).and_then(view_bigint_tail)
 }
 
@@ -780,7 +780,7 @@ fn mul_bigint_by_u64_in_place(
         let src_space: &[RawWord] = match a_raw.ptr_space() {
             dreamvm_core_word::SPACE_YOUNG => young_init,
             dreamvm_core_word::SPACE_OLD => heap.old,
-            dreamvm_core_word::SPACE_LITERAL => heap.lit,
+            dreamvm_core_word::SPACE_LITERAL => heap.lit.newest(heap.lit_upgrade.as_ref()),
             _ => &[],
         };
         let a_idx = a_raw.ptr_index();
@@ -869,7 +869,7 @@ fn try_mul_schoolbook_in_young(
         match w.ptr_space() {
             dreamvm_core_word::SPACE_YOUNG => young_init,
             dreamvm_core_word::SPACE_OLD => heap.old,
-            dreamvm_core_word::SPACE_LITERAL => heap.lit,
+            dreamvm_core_word::SPACE_LITERAL => heap.lit.newest(heap.lit_upgrade.as_ref()),
             _ => &[],
         }
     };

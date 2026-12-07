@@ -20,6 +20,7 @@ use dreamvm_core_word::{
 };
 
 use crate::cold_resources::{ColdCustodyTable, ColdRef, cold_handle_key};
+use crate::etf_wire::RawWordSource;
 use crate::literal_pool::{LiteralPool, LiteralSnapshot};
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
 
@@ -669,6 +670,9 @@ impl Default for OffHeapBinTable {
     }
 }
 
+/// Words in a heap scope's first overflow buffer.
+const FIRST_OVERFLOW_WORDS: usize = 64;
+
 /// Cold spill arena created lazily only if `Young` fills mid-BIF before a safe GC point.
 ///
 /// The builders write the words they are given: callers pass headers, slot ids
@@ -1051,7 +1055,9 @@ pub struct MinorGcStats {
 }
 
 /// Read view over one owner's `[Young, Old, Literal, Detached]` spaces and its
-/// off-heap binary table, branded with the turn lifetime `'turn`.
+/// off-heap binary table, branded with the turn lifetime `'turn`. A view of a live
+/// [`HeapMut`] scope can also cover that scope's spilled terms
+/// ([`Self::with_overflow`]).
 ///
 /// The space index is masked to `0..4`, so [`Self::space_slice`] needs no bounds
 /// check. Readers check tags, headers and ranges before reading an object, but
@@ -1064,7 +1070,24 @@ pub struct MinorGcStats {
 pub struct TurnRead<'a, 'turn> {
     spaces: [&'a [RawWord]; 4],
     bins: &'a OffHeapBinTable,
+    overflow: Option<&'a [RawWord]>,
     _brand: PhantomData<fn(&'turn ()) -> &'turn ()>,
+}
+
+/// [`TurnRead::objects`]: a [`RawWordSource`] that also resolves overflow references.
+#[derive(Clone, Copy)]
+pub struct TurnObjects<'s, 'a, 'turn>(&'s TurnRead<'a, 'turn>);
+
+impl RawWordSource for TurnObjects<'_, '_, '_> {
+    #[inline]
+    fn read_tail(&self, word: RawWord, expected_tag: u64) -> Option<&[RawWord]> {
+        self.0.object_slice(word, expected_tag)
+    }
+
+    #[inline]
+    fn read_bin_slice(&self, bin_id: u32, byte_len: usize) -> Option<&[u8]> {
+        self.0.bins.get_slice(bin_id, byte_len)
+    }
 }
 
 impl<'a, 'turn> TurnRead<'a, 'turn> {
@@ -1073,8 +1096,62 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
         Self {
             spaces,
             bins,
+            overflow: None,
             _brand: PhantomData,
         }
+    }
+
+    /// Adds the overflow words of the scope this view reads, so terms spilled there
+    /// resolve too.
+    ///
+    /// [`Self::object_slice`], the accessors below, and the binary, bigint, flatmap and
+    /// [`hamt_get`](crate::hamt::hamt_get) readers follow overflow references. Generic
+    /// walks and comparisons do through [`Self::objects`]; given the `TurnRead` itself
+    /// they see only the direct spaces.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_overflow(mut self, overflow: Option<&'a [RawWord]>) -> Self {
+        self.overflow = overflow;
+        self
+    }
+
+    /// This view as a [`RawWordSource`] that also resolves overflow references.
+    #[inline(always)]
+    #[must_use]
+    pub const fn objects(&self) -> TurnObjects<'_, 'a, 'turn> {
+        TurnObjects(self)
+    }
+
+    /// The words from the object `raw` points at to the end of its space, when `raw` is
+    /// a direct or overflow pointer tagged `expected_ptr_tag`.
+    #[inline(always)]
+    pub fn object_slice(&self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        let tag = raw.0 & TAG_MASK;
+        if tag == expected_ptr_tag {
+            self.space_slice(raw.0).get((raw.0 >> 5) as usize..)
+        } else if tag == dreamvm_core_word::TAG_OVERFLOW {
+            self.overflow_object(raw, expected_ptr_tag)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_object(&self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        let (tag, idx) = raw.as_overflow_ref()?;
+        if tag != expected_ptr_tag {
+            return None;
+        }
+        self.overflow?.get(idx..)
+    }
+
+    /// The `[head, tail]` words of the list cell `raw`.
+    #[inline(always)]
+    pub fn cons_pair(&self, raw: RawWord) -> Option<[RawWord; 2]> {
+        self.object_slice(raw, TAG_CONS)?
+            .first_chunk::<2>()
+            .copied()
     }
 
     #[inline(always)]
@@ -1099,15 +1176,10 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
 
     #[inline(always)]
     pub fn as_cons(&self, word: BrandWord<'turn>) -> Option<(BrandWord<'turn>, BrandWord<'turn>)> {
-        let w = word.raw().0;
-        if (w & TAG_MASK) != TAG_CONS {
-            return None;
-        }
-        let idx = (w >> 5) as usize;
-        let pair = self.space_slice(w).get(idx..idx + 2)?;
+        let [head, tail] = self.cons_pair(word.raw())?;
         Some((
-            BrandWord::from_raw_unchecked_brand(pair[0]),
-            BrandWord::from_raw_unchecked_brand(pair[1]),
+            BrandWord::from_raw_unchecked_brand(head),
+            BrandWord::from_raw_unchecked_brand(tail),
         ))
     }
 
@@ -1117,13 +1189,11 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
         word: BrandWord<'turn>,
         index_1based: usize,
     ) -> Option<BrandWord<'turn>> {
-        let w = word.raw().0;
-        if (w & TAG_MASK) != TAG_TUPLE || index_1based == 0 {
+        if index_1based == 0 {
             return None;
         }
-        let idx = (w >> 5) as usize;
-        let slice = self.space_slice(w);
-        let hdr = slice.get(idx)?.0;
+        let tail = self.object_slice(word.raw(), TAG_TUPLE)?;
+        let hdr = tail.first()?.0;
         if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
             return None;
         }
@@ -1131,7 +1201,7 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
         if index_1based > arity {
             return None;
         }
-        let elem = *slice.get(idx.checked_add(index_1based)?)?;
+        let elem = *tail.get(index_1based)?;
         Some(BrandWord::from_raw_unchecked_brand(elem))
     }
 
@@ -1139,15 +1209,10 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
     /// `None` for any other term.
     #[inline(always)]
     pub fn tuple_arity(&self, word: BrandWord<'turn>) -> Option<usize> {
-        let w = word.raw().0;
-        if w == RawWord::EMPTY_TUPLE.0 {
+        if word.raw() == RawWord::EMPTY_TUPLE {
             return Some(0);
         }
-        if (w & TAG_MASK) != TAG_TUPLE {
-            return None;
-        }
-        let idx = (w >> 5) as usize;
-        let hdr = self.space_slice(w).get(idx)?.0;
+        let hdr = self.object_slice(word.raw(), TAG_TUPLE)?.first()?.0;
         if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
             return None;
         }
@@ -1156,16 +1221,10 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
 
     #[inline(always)]
     pub fn as_float(&self, word: BrandWord<'turn>) -> Option<f64> {
-        let w = word.raw().0;
-        if (w & TAG_MASK) != TAG_BOXED {
-            return None;
-        }
-        let idx = (w >> 5) as usize;
-        let pair = self.space_slice(w).get(idx..idx + 2)?;
-        if (pair[0].0 & HDR_SUBTAG_MASK) != HDR_FLOAT {
-            return None;
-        }
-        Some(f64::from_bits(pair[1].0))
+        let [hdr, bits] = *self
+            .object_slice(word.raw(), TAG_BOXED)?
+            .first_chunk::<2>()?;
+        ((hdr.0 & HDR_SUBTAG_MASK) == HDR_FLOAT).then(|| f64::from_bits(bits.0))
     }
 }
 
@@ -1369,8 +1428,8 @@ pub fn validate_no_match_ctx_in_old_slice(words: &[RawWord]) -> Result<(), usize
 }
 
 /// Calls `f` with each carrier a heap holds for the cold handle `(slot, generation)`
-/// stored at `word`: a literal's from the heap's literal snapshot `lit`, any other
-/// from its custody table `cold`. A copy of the handle takes its own carrier from
+/// stored at `word`: a literal's from the heap's literal snapshot `lit` (or from `lit`'s
+/// pool when the literal is newer than `lit`), any other from its custody table `cold`. A copy of the handle takes its own carrier from
 /// these, so it stays alive after the literal's area is released.
 pub fn for_each_cold_carrier(
     lit: &LiteralSnapshot,
@@ -1384,14 +1443,21 @@ pub fn for_each_cold_carrier(
         cold.carriers(slot, generation).for_each(f);
         return;
     }
-    let Some(carriers) = lit.cold_carriers_at(word.ptr_index()) else {
-        return;
-    };
-    for carrier in carriers.iter() {
-        let id = carrier.id();
-        if id.slot_idx == slot && id.generation == generation {
-            f(carrier);
+    let mut visit = |carriers: Option<Arc<[ColdRef]>>| {
+        let mut found = false;
+        for carrier in carriers.iter().flat_map(|carriers| carriers.iter()) {
+            let id = carrier.id();
+            if id.slot_idx == slot && id.generation == generation {
+                f(carrier);
+                found = true;
+            }
         }
+        found
+    };
+    let idx = word.ptr_index();
+    if !visit(lit.cold_carriers_at(idx)) {
+        cold_path();
+        visit(lit.later_cold_carriers_at(idx));
     }
 }
 
@@ -1429,7 +1495,8 @@ pub struct HeapMut<'a> {
     pub old_writes: Option<Vec<(usize, RawWord), OriginAlloc<Processes>>>,
     /// A newer literal snapshot this heap's owner adopts when the scope ends, so the
     /// process can read a literal pointer it was just handed (a `persistent_term`
-    /// lookup). See [`Self::request_literals`].
+    /// lookup). This scope already reads through it ([`Self::effective_lit`]). See
+    /// [`Self::request_literals`].
     pub lit_upgrade: Option<LiteralSnapshot>,
 }
 
@@ -1445,6 +1512,24 @@ impl<'a> HeapMut<'a> {
         if lit.version() > current {
             self.lit_upgrade = Some(lit.clone());
         }
+    }
+
+    /// The literals this scope reads: the newest snapshot it was given or requested, so
+    /// a literal pointer handed out mid-scope resolves before the owner adopts it.
+    #[inline(always)]
+    #[must_use]
+    pub fn effective_lit(&self) -> &LiteralSnapshot {
+        self.lit.newest(self.lit_upgrade.as_ref())
+    }
+
+    /// A read view of every term this scope can name: `Young`, `Old`,
+    /// [`Self::effective_lit`] and overflow.
+    #[inline]
+    #[must_use]
+    pub fn turn_read<'turn>(&self) -> TurnRead<'_, 'turn> {
+        let young = &self.young[..self.young_top];
+        TurnRead::new([young, self.old, self.effective_lit(), &[]], self.bins)
+            .with_overflow(self.overflow.as_ref().map(|ov| ov.words.as_slice()))
     }
 
     /// Runs `f` over this heap with `lit` as its literal space. `lit` must be newer
@@ -1572,15 +1657,51 @@ impl<'a> HeapMut<'a> {
     pub fn overflow_mut(&mut self) -> &mut OverflowScratch {
         cold_path();
         self.overflow
-            .get_or_insert_with(|| OverflowScratch::with_capacity(64))
+            .get_or_insert_with(|| OverflowScratch::with_capacity(FIRST_OVERFLOW_WORDS))
     }
 
-    /// Makes the next `words` words of allocation infallible: `Young` has them free, or the
-    /// overflow scratch has reserved room. Returns `false` when neither can be had.
+    /// Makes the next `words` words of allocation infallible: `Young` has them free, or
+    /// [`Self::try_reserve_overflow`] makes room. Returns `false` when neither can be had.
+    ///
+    /// A term that holds a spilled element spills too, so reserve overflow for it.
     #[must_use]
     pub fn try_reserve_words(&mut self, words: usize) -> bool {
-        self.young.len().saturating_sub(self.young_top) >= words
-            || self.overflow_mut().words.try_reserve(words).is_ok()
+        self.young.len().saturating_sub(self.young_top) >= words || self.try_reserve_overflow(words)
+    }
+
+    /// Makes room for `words` more overflow words. The isolate quota admits the whole
+    /// growth of the buffer, which can exceed `words`, before it is allocated. Returns
+    /// `false` when the quota or the allocator refuses.
+    ///
+    /// Call this before reserving quota for anything else: a reservation still pending on
+    /// the thread would be spent on this buffer.
+    #[cold]
+    #[must_use]
+    pub fn try_reserve_overflow(&mut self, words: usize) -> bool {
+        let (len, capacity) = self
+            .overflow
+            .as_ref()
+            .map_or((0, 0), |ov| (ov.words.len(), ov.words.capacity()));
+        let Some(needed) = len.checked_add(words) else {
+            return false;
+        };
+        if needed <= capacity {
+            return true;
+        }
+        let target = needed
+            .max(capacity.saturating_mul(2))
+            .max(FIRST_OVERFLOW_WORDS);
+        let growth = (target - capacity).saturating_mul(size_of::<RawWord>());
+        if crate::quota::with_current_isolate_quota(|quota| quota.check_total_bytes(growth))
+            == Some(false)
+        {
+            return false;
+        }
+        self.overflow
+            .get_or_insert_with(|| OverflowScratch::with_capacity(0))
+            .words
+            .try_reserve_exact(target - len)
+            .is_ok()
     }
 
     #[inline(always)]
@@ -1610,7 +1731,7 @@ impl<'a> HeapMut<'a> {
         match ((word >> 3) as usize) & 0b11 {
             SPACE_YOUNG => self.young.get(..self.young_top),
             SPACE_OLD => Some(self.old),
-            SPACE_LITERAL => Some(self.lit),
+            SPACE_LITERAL => Some(self.effective_lit()),
             _ => None,
         }
     }

@@ -148,7 +148,11 @@ pub fn map_get_atom<'a, 'turn>(
 ) -> Option<BrandWord<'turn>> {
     let w = map.raw().0;
     if (w & TAG_MASK) != TAG_BOXED {
-        return None;
+        return if (w & TAG_MASK) == TAG_OVERFLOW {
+            map_get_atom_slow(read, map, key_atom_idx, ic_slot)
+        } else {
+            None
+        };
     }
     let slice = read.space_slice(w);
     let idx = (w >> 5) as usize;
@@ -179,9 +183,7 @@ fn map_get_atom_slow<'a, 'turn>(
     ic_slot: &mut u32,
 ) -> Option<BrandWord<'turn>> {
     cold_path();
-    let w = map.raw().0;
-    let idx = (w >> 5) as usize;
-    let tail = read.space_slice(w).get(idx..)?;
+    let tail = read.object_slice(map.raw(), TAG_BOXED)?;
     let hdr = tail.first()?.0;
     if (hdr & HDR_SUBTAG_MASK) != HDR_FLATMAP {
         return None;
@@ -192,11 +194,7 @@ fn map_get_atom_slow<'a, 'turn>(
     }
     let map_words = tail.get(..2 + arity)?;
     let keys_word = map_words[1];
-    if (keys_word.0 & TAG_MASK) != TAG_TUPLE {
-        return None;
-    }
-    let keys_idx = (keys_word.0 >> 5) as usize;
-    let keys_tail = read.space_slice(keys_word.0).get(keys_idx..)?;
+    let keys_tail = read.object_slice(keys_word, TAG_TUPLE)?;
     let keys_hdr = keys_tail.first()?.0;
     if (keys_hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(keys_hdr) != arity {
         return None;
@@ -236,7 +234,7 @@ pub fn update_map_exact_raw(
         let src_slice: &[RawWord] = match ((w >> 3) as usize) & 0b11 {
             SPACE_YOUNG => young_init,
             SPACE_OLD => heap.old,
-            SPACE_LITERAL => heap.lit,
+            SPACE_LITERAL => heap.lit.newest(heap.lit_upgrade.as_ref()),
             _ => return update_map_exact_slow(heap, map, key_atom_idx, new_val, ic_slot),
         };
         let (expected_keys, val_idx) = decode_ic(*ic_slot);
@@ -248,7 +246,7 @@ pub fn update_map_exact_raw(
             let arity = RawWord::header_payload(hdr);
             let ks_slice: &[RawWord] = match ((hdr_pair[1].0 >> 3) as usize) & 0b11 {
                 SPACE_OLD => heap.old,
-                SPACE_LITERAL => heap.lit,
+                SPACE_LITERAL => heap.lit.newest(heap.lit_upgrade.as_ref()),
                 _ => &[],
             };
             if hdr_pair[1].0 == expected_keys
@@ -579,6 +577,20 @@ pub fn alloc_flatmap_sharing_keys(
         .map(|(flags, keys, _)| (flags, keys))
         .ok_or(HeapErr::BadMap)?;
     alloc_flatmap_with_descriptor_raw(heap, flags, keys_tuple, vals)
+}
+
+/// A flatmap's keys and values, position by position; both are empty for `#{}`. `None`
+/// for any other term.
+pub fn flatmap_entries_in_heap<'h>(
+    heap: &'h HeapMut<'_>,
+    map: RawWord,
+) -> Option<(&'h [RawWord], &'h [RawWord])> {
+    match flatmap_view(heap, map) {
+        Ok(view) => Some((view.keys, view.vals)),
+        // `flatmap_view` reports only the empty map this way.
+        Err(HeapErr::BadKey) => Some((&[], &[])),
+        Err(_) => None,
+    }
 }
 
 /// A flatmap's `(header flags, keys tuple word, size)`, or `None` for any other term.

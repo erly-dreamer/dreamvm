@@ -996,6 +996,21 @@ impl IsolateQuotaAccount {
             });
     }
 
+    /// [`Self::try_charge_persistent_bytes`], refunded when the returned charge is dropped.
+    #[must_use]
+    pub fn try_hold_persistent_bytes(
+        self: &Arc<Self>,
+        cat: QuotaCategory,
+        bytes: usize,
+    ) -> Option<PersistentQuotaCharge> {
+        self.try_charge_persistent_bytes(cat, bytes)
+            .then(|| PersistentQuotaCharge {
+                account: Arc::clone(self),
+                cat,
+                bytes,
+            })
+    }
+
     /// Atomically charges `extra_bytes` of `SplitAtomTable` delta memory against `max_total_bytes`
     /// using lock-free `try_update` admission.
     pub fn try_charge_atom_bytes(&self, extra_bytes: usize) -> bool {
@@ -1130,6 +1145,20 @@ impl IsolateQuotaAccount {
             ets_tables: self.ets_tables.load(Ordering::Relaxed) as u32,
             processes: self.processes.load(Ordering::Relaxed) as u32,
         }
+    }
+}
+
+/// Bytes charged to an isolate until this is dropped, on any thread
+/// ([`IsolateQuotaAccount::try_hold_persistent_bytes`]).
+pub struct PersistentQuotaCharge {
+    account: Arc<IsolateQuotaAccount>,
+    cat: QuotaCategory,
+    bytes: usize,
+}
+
+impl Drop for PersistentQuotaCharge {
+    fn drop(&mut self) {
+        self.account.release_persistent_bytes(self.cat, self.bytes);
     }
 }
 
