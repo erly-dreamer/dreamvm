@@ -36,7 +36,8 @@ use dreamvm_core_bif::{
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw,
-    read_binary_any_offset, read_binary_any_offset_capped,
+    read_binary_any_offset_capped, read_binary_range_any_offset_in_heap,
+    read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
@@ -1777,16 +1778,32 @@ fn decode_path_arg(
     }
 }
 
-fn decode_native_binary_path(ctx: &BifCtx<'_>, w: RawWord) -> Result<PathBuf, BifErr> {
-    let Some(mut bytes) = read_bin_bytes(&ctx.heap, w) else {
-        return Err(BifErr::BadArg);
+/// The path a native name binary holds, or the reply that refuses it. A name past
+/// [`MAX_FILE_PATH_BYTES`] answers `{error, enametoolong}`, as the host would, before
+/// any of it is copied.
+fn decode_native_binary_path<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    w: RawWord,
+) -> Result<PathBuf, BifRet<'call>> {
+    let capped = {
+        let read = env.ctx.heap.as_turn_read();
+        read_binary_any_offset_capped(&read, read.brand(w), MAX_FILE_PATH_BYTES + 1)
+            .map(|view| view.map(BinView::into_vec))
+    };
+    let mut bytes = match capped {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(BifRet::err(BifErr::BadArg)),
+        Err(_) => return Err(alloc_error_atom(env.ctx, env.atoms, "enametoolong")),
     };
     // `prim_file:internal_name2native/1` produces NUL-terminated binaries (`<<..., 0>>`);
     // also accept raw un-terminated path binaries from direct callers while rejecting interior NULs.
     if bytes.last() == Some(&0) {
         bytes.pop();
     }
-    bytes_to_pathbuf(bytes).ok_or(BifErr::BadArg)
+    if bytes.len() > MAX_FILE_PATH_BYTES {
+        return Err(alloc_error_atom(env.ctx, env.atoms, "enametoolong"));
+    }
+    bytes_to_pathbuf(bytes).ok_or(BifRet::err(BifErr::BadArg))
 }
 
 /// The open file `w` names. A term that is not a file handle is badarg; a handle
@@ -3511,9 +3528,9 @@ pub fn cbif_prim_file_open_nif_2<'ctx, 'call, 'vm>(
     let [path_v, modes_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     let modes = match parse_open_modes(env.ctx, env.atoms, modes_v.raw()) {
         Ok(m) => m,
@@ -4438,9 +4455,9 @@ pub fn cbif_prim_file_read_info_nif_2<'ctx, 'call, 'vm>(
     let [path_v, follow_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     let follow = if let Some(b) = read_bool(follow_v.raw()) {
         b
@@ -4627,9 +4644,9 @@ pub fn cbif_prim_file_set_permissions_nif_2<'ctx, 'call, 'vm>(
     let Ok(mode) = u32::try_from(mode_i) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     #[cfg(unix)]
     {
@@ -4707,9 +4724,9 @@ pub fn cbif_prim_file_set_owner_nif_3<'ctx, 'call, 'vm>(
     let (Ok(uid), Ok(gid)) = (i32::try_from(uid_i), i32::try_from(gid_i)) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     #[cfg(unix)]
     {
@@ -4751,9 +4768,9 @@ pub fn cbif_prim_file_set_time_nif_4<'ctx, 'call, 'vm>(
     let [path_v, atime_v, mtime_v, ctime_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     let Some(atime) = read_int_i64(&env.ctx.heap, atime_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
@@ -4814,9 +4831,9 @@ pub fn cbif_prim_file_list_dir_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     let reg = file_registry_from_env(env);
     match list_dir_without_host(&reg, &path) {
@@ -5033,9 +5050,9 @@ pub fn cbif_prim_file_read_link_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     let reg = file_registry_from_env(env);
     match vfs_read_link(&reg, &path) {
@@ -5112,9 +5129,9 @@ pub fn cbif_prim_file_make_dir_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let path = if native_binary_only {
-        match decode_native_binary_path(env.ctx, path_v.raw()) {
+        match decode_native_binary_path(env, path_v.raw()) {
             Ok(p) => p,
-            Err(e) => return BifRet::err(e),
+            Err(refused) => return refused,
         }
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
@@ -5158,9 +5175,9 @@ pub fn cbif_prim_file_del_dir_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let path = if native_binary_only {
-        match decode_native_binary_path(env.ctx, path_v.raw()) {
+        match decode_native_binary_path(env, path_v.raw()) {
             Ok(p) => p,
-            Err(e) => return BifRet::err(e),
+            Err(refused) => return refused,
         }
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
@@ -5204,9 +5221,9 @@ pub fn cbif_prim_file_del_file_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let path = if native_binary_only {
-        match decode_native_binary_path(env.ctx, path_v.raw()) {
+        match decode_native_binary_path(env, path_v.raw()) {
             Ok(p) => p,
-            Err(e) => return BifRet::err(e),
+            Err(refused) => return refused,
         }
     } else {
         match decode_path_arg(env.ctx, env.atoms, path_v.raw()) {
@@ -5302,13 +5319,13 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     let (a, b) = if native_binary_only {
-        let a = match decode_native_binary_path(env.ctx, a_v.raw()) {
+        let a = match decode_native_binary_path(env, a_v.raw()) {
             Ok(p) => p,
-            Err(e) => return BifRet::err(e),
+            Err(refused) => return refused,
         };
-        let b = match decode_native_binary_path(env.ctx, b_v.raw()) {
+        let b = match decode_native_binary_path(env, b_v.raw()) {
             Ok(p) => p,
-            Err(e) => return BifRet::err(e),
+            Err(refused) => return refused,
         };
         (a, b)
     } else {
@@ -5391,8 +5408,8 @@ pub fn cbif_prim_file_altname_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if let Err(e) = decode_native_binary_path(env.ctx, path_v.raw()) {
-        return BifRet::err(e);
+    if let Err(refused) = decode_native_binary_path(env, path_v.raw()) {
+        return refused;
     }
     alloc_error_atom(env.ctx, env.atoms, "enotsup")
 }
@@ -5532,9 +5549,9 @@ pub fn cbif_prim_file_set_cwd_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     let reg = file_registry_from_env(env);
     match vfs_set_cwd(&reg, &path) {
@@ -5638,9 +5655,9 @@ pub fn cbif_prim_file_read_file_nif_1<'ctx, 'call, 'vm>(
     let [path_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let path = match decode_native_binary_path(env.ctx, path_v.raw()) {
+    let path = match decode_native_binary_path(env, path_v.raw()) {
         Ok(p) => p,
-        Err(e) => return BifRet::err(e),
+        Err(refused) => return refused,
     };
     read_file_reply(env, args, path)
 }
@@ -5734,6 +5751,26 @@ pub fn cbif_prim_file_internal_normalize_utf8_1<'ctx, 'call, 'vm>(
     }
 }
 
+/// Whether the `len`-byte binary `w` is UTF-8, read in blocks so that a long bit-shifted
+/// binary is never realigned whole.
+fn is_utf8_binary(heap: &HeapMut<'_>, w: RawWord, len: usize) -> bool {
+    const BLOCK: usize = 4096;
+    let mut from = 0;
+    while from < len {
+        let step = (len - from).min(BLOCK);
+        let Some(view) = read_binary_range_any_offset_in_heap(heap, w, from, step) else {
+            return false;
+        };
+        from += match core::str::from_utf8(view.as_slice()) {
+            Ok(_) => step,
+            // A character cut off by the block's end starts the next block.
+            Err(e) if e.error_len().is_none() && from + step < len => e.valid_up_to(),
+            Err(_) => return false,
+        };
+    }
+    true
+}
+
 /// `prim_file:is_translatable/1`
 pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -5743,20 +5780,15 @@ pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     // `prim_file_is_translatable_1`: a binary only, valid UTF-8 unless names are latin1.
-    let classify = |bytes: &[u8]| match crate::fs::encoding::resolve_native_name_encoding() {
-        crate::fs::NativeNameEncoding::Utf8 => core::str::from_utf8(bytes).is_ok(),
-        crate::fs::NativeNameEncoding::Latin1 => true,
-    };
-    let read = env.ctx.heap.as_turn_read();
-    // Aligned binaries are read in place; a bit-shifted one is copied.
-    let Some(view) = read_binary_any_offset(&read, read.brand(arg.raw())) else {
+    let heap = &env.ctx.heap;
+    let Some(len) = read_whole_byte_len_in_heap(heap, arg.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let atom = if classify(view.as_slice()) {
-        ATOM_TRUE
-    } else {
-        ATOM_FALSE
+    let translatable = match crate::fs::encoding::resolve_native_name_encoding() {
+        crate::fs::NativeNameEncoding::Utf8 => is_utf8_binary(heap, arg.raw(), len),
+        crate::fs::NativeNameEncoding::Latin1 => true,
     };
+    let atom = if translatable { ATOM_TRUE } else { ATOM_FALSE };
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(atom)))
 }
 

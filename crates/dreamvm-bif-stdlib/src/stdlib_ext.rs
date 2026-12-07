@@ -7,7 +7,8 @@
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, read_binary_any_offset_in_heap, read_whole_byte_len_in_heap,
+    BinView, ON_HEAP_BIN_LIMIT, read_binary_any_offset_in_heap,
+    read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::compare::{beam_cmp_in_heap, beam_eq_exact_in_heap};
 use dreamvm_core_heap::flatmap::{
@@ -1421,26 +1422,19 @@ pub fn bif_binary_to_list_range<'call>(
         )));
     }
 
+    // Check the range first, then realign only the requested bytes.
+    if read_whole_byte_len_in_heap(&ctx.heap, raw).is_none_or(|len| stop_idx > len) {
+        return BifRet::err(BifErr::BadArg);
+    }
     enum SubMat {
         Inline([u8; ON_HEAP_BIN_LIMIT], u8),
         Owned(Vec<u8>),
     }
-    let mat = {
-        let Some(bytes) = read_binary_any_offset_in_heap(&ctx.heap, raw) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let Some(sub) = bytes.as_slice().get(start_idx..stop_idx) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        if sub.len() <= ON_HEAP_BIN_LIMIT {
-            let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-            if let Some(dst) = buf.get_mut(..sub.len()) {
-                dst.copy_from_slice(sub);
-            }
-            SubMat::Inline(buf, sub.len() as u8)
-        } else {
-            SubMat::Owned(sub.to_vec())
-        }
+    let len = stop_idx - start_idx;
+    let mat = match read_binary_range_any_offset_in_heap(&ctx.heap, raw, start_idx, len) {
+        Some(BinView::Inline { buf, len }) => SubMat::Inline(buf, len),
+        Some(view) => SubMat::Owned(view.into_vec()),
+        None => return BifRet::err(BifErr::BadArg),
     };
     let list = match &mat {
         SubMat::Inline(buf, len) => {

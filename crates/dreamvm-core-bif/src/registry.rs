@@ -2458,9 +2458,6 @@ fn cbif_erlang_iolist_to_binary<'call>(
         if (hooks.is_whole_byte_bitstring)(&env.ctx.heap, root) {
             return BifRet::ok(args[0]);
         }
-        if !root.is_nil() && root.tag() != TAG_CONS {
-            return BifRet::err(BifErr::BadArg);
-        }
         return (hooks.list_to_binary)(env.ctx, root);
     }
     if root.is_nil() {

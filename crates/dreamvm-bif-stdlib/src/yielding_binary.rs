@@ -4,9 +4,10 @@
 //! Subjects up to `64 KiB` run inline; larger subjects yield across turns and
 //! report their real public BIF MFA.
 
-use dreamvm_core_heap::binary::{BinView, extract_otp_bitstring_raw, read_binary_any_offset};
+use dreamvm_core_heap::binary::{
+    BinView, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
+};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
-use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord};
 
@@ -55,13 +56,6 @@ pub struct BinarySearch {
 
 const SUBJECT: usize = 0;
 const ACC: usize = 1;
-
-fn read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
-    TurnRead::new(
-        [&heap.young[..heap.young_top], heap.old, heap.lit, &[]],
-        heap.bins,
-    )
-}
 
 /// The earliest match starting in `subj[from..start_limit]`, longest first
 /// at one position, of a pattern ending by `end`.
@@ -265,13 +259,11 @@ impl BinarySearch {
     ) -> CoreYieldStep {
         let subject = roots[SUBJECT];
         if self.searching {
-            let r = read(&ctx.heap);
-            let brand = r.brand(subject);
             let view = match self.subject_bytes.take() {
                 Some(b) => Some(BinView::Owned(b)),
                 // A whole-byte window shifted inside its parent (a binary
                 // extracted after a non-byte-aligned prefix) is a valid subject.
-                None => read_binary_any_offset(&r, brand),
+                None => read_binary_any_offset_in_heap(&ctx.heap, subject),
             };
             let Some(view) = view else {
                 return CoreYieldStep::Failed {

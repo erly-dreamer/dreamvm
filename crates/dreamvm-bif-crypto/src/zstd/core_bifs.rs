@@ -1028,6 +1028,7 @@ mod tests {
     use std::sync::Arc;
 
     use dreamvm_core_bif::RegionOwnerBifExt as _;
+    use dreamvm_core_heap::binary::{read_binary, sub_bitstring_slice_raw};
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
     use dreamvm_core_heap::region::RegionOwner;
@@ -1087,10 +1088,7 @@ mod tests {
                 let frame = {
                     let read = env.turn_read();
                     let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
-                    read_binary_any_offset(&read, out)
-                        .unwrap()
-                        .as_slice()
-                        .to_vec()
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
                 };
                 let mut dctx = DecompressCtx::new().unwrap();
                 let CodecOutcome::Done { output } = dctx.stream(&frame, EndDirective::End).unwrap()
@@ -1098,6 +1096,52 @@ mod tests {
                     panic!("one small frame decodes in one step");
                 };
                 assert_eq!(output, b"hello");
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn streams_read_shifted_inputs_and_return_aligned_outputs() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let end = RawWord::small(2);
+                // `bytes` as a whole-byte window `shift` bits into a parent.
+                let shifted = |env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8], shift: usize| {
+                    let mut parent = vec![0u8; bytes.len() + 1];
+                    for (i, &b) in bytes.iter().enumerate() {
+                        parent[i] |= b >> shift;
+                        parent[i + 1] = b << (8 - shift);
+                    }
+                    let parent = alloc_binary_raw(&mut env.ctx.heap, &parent);
+                    sub_bitstring_slice_raw(&mut env.ctx.heap, parent, shift, bytes.len() * 8)
+                        .unwrap()
+                };
+                let output = |env: &CoreBifEnv<'_, '_, '_>, done| {
+                    let read = env.turn_read();
+                    let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
+                    read_binary(&read, out).unwrap().into_vec()
+                };
+                let long: Vec<u8> = (0..=255u8).cycle().take(1_000).collect();
+                for shift in [1, 3, 7] {
+                    for bytes in [&b"hello"[..], &long] {
+                        let cctx = call(&mut env, cbif_init_compress, &[]).unwrap();
+                        let input = shifted(&mut env, bytes, shift);
+                        let args = [cctx, input, end];
+                        let done = call(&mut env, cbif_compress_stream, &args).unwrap();
+                        let frame = output(&env, done);
+
+                        let dctx = call(&mut env, cbif_init_decompress, &[]).unwrap();
+                        let input = shifted(&mut env, &frame, shift);
+                        let args = [dctx, input, end];
+                        let done = call(&mut env, cbif_decompress_stream, &args).unwrap();
+                        assert_eq!(output(&env, done), bytes, "shift {shift}");
+                    }
+                }
             })
             .unwrap();
     }
@@ -1143,10 +1187,7 @@ mod tests {
                 let frame = {
                     let read = env.turn_read();
                     let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
-                    read_binary_any_offset(&read, out)
-                        .unwrap()
-                        .as_slice()
-                        .to_vec()
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
                 };
                 let mut dctx = DecompressCtx::new().unwrap();
                 let CodecOutcome::Done { output } = dctx.stream(&frame, EndDirective::End).unwrap()
@@ -1169,10 +1210,7 @@ mod tests {
                 let frame2 = {
                     let read = env.turn_read();
                     let out = read.tuple_element_1based(read.brand(done2), 2).unwrap();
-                    read_binary_any_offset(&read, out)
-                        .unwrap()
-                        .as_slice()
-                        .to_vec()
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
                 };
                 let mut dctx2 = DecompressCtx::new().unwrap();
                 let CodecOutcome::Done { output: output2 } =

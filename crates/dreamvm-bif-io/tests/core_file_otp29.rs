@@ -1564,3 +1564,73 @@ fn file_paths_and_writes_accept_shifted_whole_byte_binaries_like_otp() {
     let expected = [&b"Jello "[..], &[b'w'; 100], b"!tail"].concat();
     assert_eq!(written, expected);
 }
+
+#[test]
+fn is_translatable_checks_utf8_across_blocks_of_a_shifted_binary() {
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    // A three-byte character at each position around the 4096-byte block end.
+    for start in 4093..=4096 {
+        let valid = [&vec![b'a'; start][..], "\u{20ac}".as_bytes(), &[b'b'; 5000]].concat();
+        let cut_short = &valid[..start + 2];
+        let mut broken = valid.clone();
+        broken[start + 2] = b'x';
+        for (bytes, expected) in [
+            (&valid[..], "true"),
+            (cut_short, "false"),
+            (&broken, "false"),
+        ] {
+            for shift in [0, 1, 3, 7] {
+                let res = call_file(
+                    &mut owner,
+                    &atoms,
+                    &ets,
+                    "prim_file",
+                    "is_translatable",
+                    1,
+                    |ctx| match shift {
+                        0 => vec![alloc_binary_raw(&mut ctx.heap, bytes)],
+                        _ => vec![shifted_binary(ctx, bytes, shift)],
+                    },
+                );
+                let expected = RawWord::atom(atoms.intern(expected));
+                assert_eq!(res, expected, "start {start}, shift {shift}");
+            }
+        }
+    }
+}
+
+#[test]
+fn native_names_past_the_path_limit_answer_enametoolong() {
+    const MAX: usize = dreamvm_bif_io::core_file::MAX_FILE_PATH_BYTES;
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(4096, 512);
+    let terminated = |len| [&vec![b'a'; len][..], &[0]].concat();
+    with_core_file_registry(Arc::new(CoreFileRegistry::new()), || {
+        // The last is refused from its length alone.
+        for name in [
+            vec![b'a'; MAX + 1],
+            terminated(MAX + 1),
+            terminated(1 << 20),
+        ] {
+            let res = call_file(
+                &mut owner,
+                &atoms,
+                &ets,
+                "prim_file",
+                "read_info_nif",
+                2,
+                |ctx| vec![shifted_binary(ctx, &name, 3), RawWord::small(1)],
+            );
+            owner
+                .with_turn_read(res, |read, root| {
+                    let elem = |i| read.tuple_element_1based(root, i).map(|w| w.raw());
+                    assert_eq!(elem(1), Some(RawWord::atom(atoms.intern("error"))));
+                    assert_eq!(elem(2), Some(RawWord::atom(atoms.intern("enametoolong"))));
+                })
+                .unwrap();
+        }
+    });
+}

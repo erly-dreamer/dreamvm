@@ -508,7 +508,7 @@ pub fn core_bif_link_anchor() -> usize {
 mod tests {
     use super::*;
     use dreamvm_core_bif::RegionOwnerBifExt;
-    use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+    use dreamvm_core_heap::binary::{read_binary, sub_bitstring_slice_raw};
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::{AtomTable, TAG_OVERFLOW};
@@ -592,7 +592,7 @@ mod tests {
             .with_turn_read(decoded_word, |read, bw| {
                 assert_eq!(read.tuple_arity(bw), Some(2));
                 let tlv = read.tuple_element_1based(bw, 1).unwrap().raw();
-                let rest = read_binary_any_offset(read, read.tuple_element_1based(bw, 2).unwrap())
+                let rest = read_binary(read, read.tuple_element_1based(bw, 2).unwrap())
                     .unwrap()
                     .as_slice()
                     .to_vec();
@@ -618,10 +618,7 @@ mod tests {
 
         let reencoded = owner
             .with_turn_read(encoded_word, |read, bw| {
-                read_binary_any_offset(read, bw)
-                    .unwrap()
-                    .as_slice()
-                    .to_vec()
+                read_binary(read, bw).unwrap().as_slice().to_vec()
             })
             .expect("turn read");
         assert_eq!(reencoded, ber);
@@ -700,20 +697,14 @@ mod tests {
         let (dec_direct, dec_iolist, enc_out, per_out) = results;
         owner
             .with_turn_read(enc_out, |read, bw| {
-                let encoded = read_binary_any_offset(read, bw)
-                    .unwrap()
-                    .as_slice()
-                    .to_vec();
+                let encoded = read_binary(read, bw).unwrap().as_slice().to_vec();
                 assert_eq!(encoded, ber);
             })
             .unwrap();
 
         owner
             .with_turn_read(per_out, |read, bw| {
-                let per_bytes = read_binary_any_offset(read, bw)
-                    .unwrap()
-                    .as_slice()
-                    .to_vec();
+                let per_bytes = read_binary(read, bw).unwrap().as_slice().to_vec();
                 assert_eq!(per_bytes, vec![0xAA, 0x55]);
             })
             .unwrap();
@@ -722,11 +713,10 @@ mod tests {
             owner
                 .with_turn_read(dec, |read, bw| {
                     let tlv = read.tuple_element_1based(bw, 1).unwrap();
-                    let rest =
-                        read_binary_any_offset(read, read.tuple_element_1based(bw, 2).unwrap())
-                            .unwrap()
-                            .as_slice()
-                            .to_vec();
+                    let rest = read_binary(read, read.tuple_element_1based(bw, 2).unwrap())
+                        .unwrap()
+                        .as_slice()
+                        .to_vec();
                     assert!(rest.is_empty());
                     assert_eq!(
                         read.tuple_element_1based(tlv, 1).unwrap().as_small(),
@@ -739,11 +729,10 @@ mod tests {
                         read.tuple_element_1based(child, 1).unwrap().as_small(),
                         Some(0x04)
                     );
-                    let val =
-                        read_binary_any_offset(read, read.tuple_element_1based(child, 2).unwrap())
-                            .unwrap()
-                            .as_slice()
-                            .to_vec();
+                    let val = read_binary(read, read.tuple_element_1based(child, 2).unwrap())
+                        .unwrap()
+                        .as_slice()
+                        .to_vec();
                     assert_eq!(val, payload);
                 })
                 .unwrap();

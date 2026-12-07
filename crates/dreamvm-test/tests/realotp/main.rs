@@ -10,4 +10,6 @@ mod embedded_vm_otp;
 mod inline_source;
 #[cfg(feature = "runtime")]
 mod oracle_and_macros_otp;
+#[cfg(feature = "runtime")]
+mod shifted_binaries_otp;
 mod toolchain_oracle_pool;

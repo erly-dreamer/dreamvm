@@ -31,6 +31,7 @@ use dreamvm_core_bif::{
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
     BinView, alloc_binary_raw, read_binary_any_offset_capped, read_binary_bytes_any_offset,
+    read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
@@ -4194,6 +4195,36 @@ fn read_iodata(ctx: &BifCtx<'_>, root: RawWord, max_bytes: usize) -> Result<Vec<
 /// C string that buffer holds: a proper list of bytes with fewer than `cap`
 /// elements, ending at its first NUL. `None` for any other term.
 fn latin1_c_string(ctx: &BifCtx<'_>, w: RawWord, cap: usize) -> Option<Vec<u8>> {
+    let mut bytes = latin1_string(ctx, w, cap)?;
+    truncate_at_nul(&mut bytes);
+    Some(bytes)
+}
+
+fn truncate_at_nul(bytes: &mut Vec<u8>) {
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(nul);
+    }
+}
+
+/// The value OTP's `esock_setopt_str_opt` sets for a string option with a
+/// `max`-byte buffer: every byte of a string that fits, or a binary up to its
+/// first NUL or `max - 1` bytes. `None` for any other term.
+///
+/// OTP looks for that NUL past the end of a shorter binary; here the binary's
+/// end ends the value.
+fn str_opt_value(ctx: &BifCtx<'_>, w: RawWord, max: usize) -> Option<Vec<u8>> {
+    if let Some(string) = latin1_string(ctx, w, max) {
+        return Some(string);
+    }
+    let len = read_whole_byte_len_in_heap(&ctx.heap, w)?.min(max - 1);
+    let mut bytes = read_binary_range_any_offset_in_heap(&ctx.heap, w, 0, len)?.into_vec();
+    truncate_at_nul(&mut bytes);
+    Some(bytes)
+}
+
+/// The bytes `enif_get_string(.., ERL_NIF_LATIN1)` stores before its final NUL,
+/// including any NUL in the list itself.
+fn latin1_string(ctx: &BifCtx<'_>, w: RawWord, cap: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut cur = w;
     while let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(cur)) {
@@ -4203,13 +4234,7 @@ fn latin1_c_string(ctx: &BifCtx<'_>, w: RawWord, cap: usize) -> Option<Vec<u8>> 
         bytes.push(u8::try_from(hd.raw().as_small()?).ok()?);
         cur = tl.raw();
     }
-    if cur != RawWord::NIL {
-        return None;
-    }
-    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
-        bytes.truncate(nul);
-    }
-    Some(bytes)
+    (cur == RawWord::NIL).then_some(bytes)
 }
 
 fn alloc_list_words(ctx: &mut BifCtx<'_>, elems: &[RawWord]) -> RawWord {
@@ -7673,14 +7698,10 @@ fn execute_setopt_target<'call>(
                     n.to_ne_bytes().to_vec()
                 }
                 OptShape::Str { max, .. } => {
-                    let Ok(mut s) = read_iodata(env.ctx, val_w, max) else {
+                    let Some(value) = str_opt_value(env.ctx, val_w, max) else {
                         return alloc_nif_invalid(env.ctx, env.atoms, "value");
                     };
-                    if s.len() >= max {
-                        return alloc_nif_invalid(env.ctx, env.atoms, "value");
-                    }
-                    s.push(0);
-                    s
+                    value
                 }
             };
             let guard = res
@@ -9506,7 +9527,8 @@ pub fn cbif_prim_net_if_name2index_1<'ctx, 'call, 'vm>(
     let [name_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Ok(bytes) = read_iodata(env.ctx, name_v.raw(), libc::IF_NAMESIZE) else {
+    // OTP `nif_if_name2index`: a string that fits `char ifn[IF_NAMESIZE+1]`.
+    let Some(bytes) = latin1_c_string(env.ctx, name_v.raw(), libc::IF_NAMESIZE + 1) else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     let Ok(cs) = CString::new(bytes) else {

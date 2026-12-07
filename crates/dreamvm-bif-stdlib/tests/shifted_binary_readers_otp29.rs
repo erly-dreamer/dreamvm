@@ -185,9 +185,14 @@ fn binary_to_list_reads_a_shifted_binary_inline_and_across_slices() {
                 assert_eq!(byte_list(ctx, list), input);
                 assert_eq!(slices > 1, yields, "{len} bytes took {slices} slices");
 
-                let (from, to) = (RawWord::small(3), RawWord::small(len as i64 - 1));
-                let (list, _) = call(ctx, atoms, to_list, &[bin, from, to]).unwrap();
-                assert_eq!(byte_list(ctx, list), &input[2..len - 1]);
+                // Ranges `First..=Last` at both ends, across and past the binary.
+                for (first, last) in [(3, len - 1), (1, 1), (len, len), (len, len + 1)] {
+                    let range = [first, last].map(|n| RawWord::small(n as i64));
+                    let res = call(ctx, atoms, to_list, &[bin, range[0], range[1]]);
+                    let bytes = res.map(|(list, _)| byte_list(ctx, list));
+                    let expected = input.get(first - 1..last).ok_or(BifErr::BadArg);
+                    assert_eq!(bytes.as_deref(), expected.as_ref().map(|b| *b));
+                }
             });
         }
     }
@@ -259,6 +264,52 @@ fn binary_byte_access_reads_a_shifted_binary() {
                 let res = call(ctx, atoms, ("binary", name), &[empty]);
                 assert!(matches!(res, Err(BifErr::BadArg)));
             }
+        });
+    }
+}
+
+/// A BIF can receive a term an earlier allocation in the same call spilled: the `SubBin`
+/// descriptor (and the list cell holding it) is in overflow while its root stays in young.
+#[test]
+fn live_heap_readers_follow_a_shifted_descriptor_in_overflow() {
+    let input = pattern(200);
+    for shift in SHIFTS {
+        with_ctx(|ctx, atoms| {
+            let aligned = alloc_binary_raw(&mut ctx.heap, &input);
+            let needle = alloc_binary_raw(&mut ctx.heap, &input[120..122]);
+            let mut parent = vec![0u8; input.len() + 1];
+            for (i, &b) in input.iter().enumerate() {
+                parent[i] |= b >> shift;
+                parent[i + 1] = b << (8 - shift);
+            }
+            let parent = alloc_binary_raw(&mut ctx.heap, &parent);
+            ctx.heap.young_top = ctx.heap.young.len();
+            let spilled =
+                sub_bitstring_slice_raw(&mut ctx.heap, parent, shift, input.len() * 8).unwrap();
+            let list = ctx.heap.alloc_cons(spilled, RawWord::nil());
+            assert!(parent.as_overflow_ref().is_none());
+            assert!(spilled.as_overflow_ref().is_some());
+            assert!(list.as_overflow_ref().is_some());
+
+            for (name, byte) in [("first", input[0]), ("last", input[199])] {
+                let res = call(ctx, atoms, ("binary", name), &[spilled]);
+                assert_eq!(res, Ok((RawWord::small(i64::from(byte)), 0)));
+            }
+            let range = [RawWord::small(2), RawWord::small(4)];
+            let args = [spilled, range[0], range[1]];
+            let (bytes, _) = call(ctx, atoms, ("erlang", "binary_to_list"), &args).unwrap();
+            assert_eq!(byte_list(ctx, bytes), &input[1..4]);
+            assert!(call(ctx, atoms, ("binary", "matches"), &[spilled, needle]).is_ok());
+
+            // `IoWalk` over the binary itself and over a list holding it.
+            let (md5, _) = call(ctx, atoms, ("erlang", "md5"), &[aligned]).unwrap();
+            let expected = bytes_of(ctx, md5);
+            for iodata in [spilled, list] {
+                let (md5, _) = call(ctx, atoms, ("erlang", "md5"), &[iodata]).unwrap();
+                assert_eq!(bytes_of(ctx, md5), expected);
+            }
+            let (same, _) = call(ctx, atoms, ("erlang", "iolist_to_binary"), &[list]).unwrap();
+            assert_eq!(bytes_of(ctx, same), input);
         });
     }
 }

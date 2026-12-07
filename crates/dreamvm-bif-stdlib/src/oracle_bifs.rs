@@ -12,7 +12,7 @@ use dreamvm_core_heap::bigint::{
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw,
     bitstring_referenced_byte_size_raw, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
-    read_binary_range, read_binary_range_any_offset, read_whole_byte_len_in_heap,
+    read_binary_range, read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
     sub_bitstring_slice_raw, unwrap_bit_window_in_heap,
 };
 use dreamvm_core_heap::cold_resources::{
@@ -624,8 +624,7 @@ fn copy_binary_bytes(heap: &HeapMut<'_>, raw: RawWord) -> Option<Vec<u8>> {
 
 /// Byte `pos` of a whole-byte binary at any bit offset.
 fn binary_byte_at(heap: &HeapMut<'_>, raw: RawWord, pos: usize) -> Option<u8> {
-    let read = turn_read(heap);
-    let view = read_binary_range_any_offset(&read, read.brand(raw), pos, 1)?;
+    let view = read_binary_range_any_offset_in_heap(heap, raw, pos, 1)?;
     view.as_slice().first().copied()
 }
 
@@ -687,7 +686,21 @@ fn alloc_codepoint_list_in_heap(heap: &mut HeapMut<'_>, cps: &[u32]) -> RawWord 
     acc
 }
 
-fn read_proper_list_words(heap: &HeapMut<'_>, mut cur: RawWord) -> Option<Vec<RawWord>> {
+fn read_proper_list_words(heap: &HeapMut<'_>, list: RawWord) -> Option<Vec<RawWord>> {
+    let (items, tail) = read_list_prefix(heap, list)?;
+    tail.is_nil().then_some(items)
+}
+
+/// The elements of the `binary` option list `opts`. OTP's option parsers
+/// (`erl_bif_binary.c`) read cells while there are any and ignore an improper
+/// tail, but options that are not a list at all are `badarg`.
+fn read_binary_opts(heap: &HeapMut<'_>, opts: RawWord) -> Option<Vec<RawWord>> {
+    let (items, tail) = read_list_prefix(heap, opts)?;
+    (!items.is_empty() || tail.is_nil()).then_some(items)
+}
+
+/// The elements of a list and its final tail, which is `[]` for a proper list.
+fn read_list_prefix(heap: &HeapMut<'_>, mut cur: RawWord) -> Option<(Vec<RawWord>, RawWord)> {
     let mut out = Vec::new();
     while (cur.0 & TAG_MASK) == TAG_CONS
         || ((cur.0 & TAG_MASK) == TAG_OVERFLOW && ((cur.0 >> 3) & TAG_MASK) == TAG_CONS)
@@ -696,7 +709,7 @@ fn read_proper_list_words(heap: &HeapMut<'_>, mut cur: RawWord) -> Option<Vec<Ra
         out.push(pair[0]);
         cur = pair[1];
     }
-    if cur.is_nil() { Some(out) } else { None }
+    Some((out, cur))
 }
 
 // ============================================================================
@@ -2042,7 +2055,7 @@ fn parse_scope_bounds(
     let Some(opts_w) = opts_opt else {
         return Some((0, subj_len));
     };
-    let opts = read_proper_list_words(heap, opts_w)?;
+    let opts = read_binary_opts(heap, opts_w)?;
     let mut bounds = (0usize, subj_len);
     for opt in opts {
         let ts = heap.object_tail(opt, TAG_TUPLE)?;
@@ -2345,7 +2358,7 @@ fn binary_split_impl<'call>(
     let mut trim_all = false;
     let mut scope = (0usize, subj_len);
     if let Some(opts_w) = opts_opt {
-        let Some(opts) = read_proper_list_words(&env.ctx.heap, opts_w) else {
+        let Some(opts) = read_binary_opts(&env.ctx.heap, opts_w) else {
             return BifRet::err(BifErr::BadArg);
         };
         for opt in opts {

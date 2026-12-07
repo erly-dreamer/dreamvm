@@ -544,12 +544,10 @@ pub(crate) const UNIMPLEMENTED_SCTP_OPTIONS: &[&str] = &[
     "use_ext_recvinfo",
 ];
 
-/// `TCP_CA_NAME_MAX`, which `libc` does not export.
-///
-/// OTP: `ESOCK_OPT_TCP_CONGESTION_NAME_MAX`, defined as `TCP_CA_NAME_MAX`
-/// where the header provides it. Linux fixes it at 16 in
-/// `include/uapi/linux/tcp.h`.
-pub(super) const TCP_CONGESTION_NAME_MAX: usize = 16;
+/// OTP's `ESOCK_OPT_TCP_CONGESTION_NAME_MAX`: 256, because `TCP_CA_NAME_MAX` (16) is in
+/// `linux/tcp.h`, which `prim_socket_nif.c` does not include. The kernel reads only the
+/// first 15 bytes of a longer name.
+pub(super) const TCP_CONGESTION_NAME_MAX: usize = 256;
 
 /// Every option level the modern host serves, and the plain options at each.
 ///

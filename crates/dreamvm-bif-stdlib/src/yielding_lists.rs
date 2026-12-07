@@ -5,9 +5,10 @@
 //! continuation allocation and charge `work >> K` reductions. Larger inputs
 //! yield cooperatively across turns, reporting the real public BIF MFA.
 
-use dreamvm_core_heap::binary::{read_binary_range_any_offset, read_whole_byte_len};
+use dreamvm_core_heap::binary::{
+    read_binary_range_any_offset_in_heap, read_whole_byte_len_in_heap,
+};
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
-use dreamvm_core_heap::region::{HeapMut, TurnRead};
 use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
 use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_CONS};
 
@@ -182,13 +183,6 @@ pub struct BinaryToList {
     hi: usize,
 }
 
-fn turn_read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
-    TurnRead::new(
-        [&heap.young[..heap.young_top], heap.old, heap.lit, &[]],
-        heap.bins,
-    )
-}
-
 impl CoreYieldingBif for BinaryToList {
     fn step(
         &mut self,
@@ -204,8 +198,7 @@ impl CoreYieldingBif for BinaryToList {
             reductions: 1,
         };
         let Some(left) = self.hi.checked_sub(self.lo).filter(|_| {
-            let r = turn_read(&ctx.heap);
-            read_whole_byte_len(&r, r.brand(roots[LIST])).is_some_and(|len| self.hi <= len)
+            read_whole_byte_len_in_heap(&ctx.heap, roots[LIST]).is_some_and(|len| self.hi <= len)
         }) else {
             return BAD_RANGE;
         };
@@ -220,10 +213,12 @@ impl CoreYieldingBif for BinaryToList {
             let block_len = remaining.min(buf.len());
             let block_start = self.hi - block_len;
             {
-                let r = turn_read(&ctx.heap);
-                let bin = r.brand(roots[LIST]);
-                let Some(view) = read_binary_range_any_offset(&r, bin, block_start, block_len)
-                else {
+                let Some(view) = read_binary_range_any_offset_in_heap(
+                    &ctx.heap,
+                    roots[LIST],
+                    block_start,
+                    block_len,
+                ) else {
                     return BAD_RANGE;
                 };
                 buf[..block_len].copy_from_slice(view.as_slice());

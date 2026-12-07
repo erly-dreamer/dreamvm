@@ -881,9 +881,10 @@ impl<'a> WholeByteWindow<'a> {
         (covered <= root_len).then_some(self.byte_len)
     }
 
-    /// The sub-window of bytes `from..from + len`; `None` when it extends past this window.
-    fn range(self, from: usize, len: usize) -> Option<Self> {
-        if from.checked_add(len)? > self.byte_len {
+    /// The sub-window of bytes `from..from + len`; `None` when it extends past this window or the
+    /// root does not cover the whole window.
+    fn range(self, bins: &OffHeapBinTable, from: usize, len: usize) -> Option<Self> {
+        if from.checked_add(len)? > self.checked_len(bins)? {
             return None;
         }
         Some(Self {
@@ -1027,7 +1028,8 @@ pub fn read_binary_any_offset_capped<'a, 'turn>(
 }
 
 /// Reads bytes `from..from + len` of the binary [`read_binary_any_offset`] accepts, realigning
-/// only that range. Returns `None` when the range extends past the binary.
+/// only that range. Returns `None` when the range extends past the binary, and for any range of a
+/// binary its root does not cover.
 pub fn read_binary_range_any_offset<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
@@ -1035,8 +1037,20 @@ pub fn read_binary_range_any_offset<'a, 'turn>(
     len: usize,
 ) -> Option<BinView<'a>> {
     WholeByteWindow::in_turn(read, word)?
-        .range(from, len)?
+        .range(read.bins(), from, len)?
         .read(read.bins())
+}
+
+/// [`read_binary_range_any_offset`] over a live heap, including terms in its overflow space.
+pub fn read_binary_range_any_offset_in_heap<'a>(
+    heap: &'a HeapMut<'_>,
+    raw: RawWord,
+    from: usize,
+    len: usize,
+) -> Option<BinView<'a>> {
+    WholeByteWindow::in_heap(heap, raw)?
+        .range(heap.bins, from, len)?
+        .read(heap.bins)
 }
 
 /// Reads the `byte_len` bytes that start `bit_off_rem` bits (`0..8`) past byte `byte_off` of the
@@ -1545,6 +1559,53 @@ mod tests {
                 assert!(view.is_none());
             });
         }
+    }
+
+    #[test]
+    fn range_reader_rejects_every_range_of_a_window_its_root_does_not_cover() {
+        // Ten bytes at bit offset 3 end three bits past a ten-byte root.
+        for (byte_len, valid) in [(9, true), (10, false)] {
+            let young = sub_bin_over_heap_bin(&[7; 10], (0, 3), 0, byte_len);
+            let bins = OffHeapBinTable::default();
+            let word = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0);
+            let read = TurnRead::new([&young, &[], &[], &[]], &bins);
+            for (from, len) in [(0, 0), (0, 1), (8, 1)] {
+                let view = read_binary_range_any_offset(&read, read.brand(word), from, len);
+                assert_eq!(view.is_some(), valid, "{byte_len}: {from}+{len}");
+            }
+
+            let mut owner = RegionOwner::with_capacity(64, 64);
+            owner
+                .with_heap_mut(|heap| {
+                    heap.young[..young.len()].copy_from_slice(&young);
+                    heap.young_top = young.len();
+                    for (from, len) in [(0, 0), (0, 1), (8, 1)] {
+                        let view = read_binary_range_any_offset_in_heap(heap, word, from, len);
+                        assert_eq!(view.is_some(), valid, "{byte_len}: {from}+{len}");
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn in_heap_readers_follow_a_shifted_descriptor_that_spilled_to_overflow() {
+        let root = [0x5A; 40];
+        let expected = realigned(&root, 3);
+        let mut owner = RegionOwner::with_capacity(64, 64);
+        owner
+            .with_heap_mut(|heap| {
+                let parent = alloc_binary_raw(heap, &root);
+                heap.young_top = heap.young.len();
+                let sub = sub_bitstring_slice_raw(heap, parent, 3, expected.len() * 8).unwrap();
+                assert_eq!(parent.tag(), TAG_BOXED);
+                assert!(sub.as_overflow_ref().is_some());
+                assert_eq!(read_whole_byte_len_in_heap(heap, sub), Some(expected.len()));
+                let range = read_binary_range_any_offset_in_heap(heap, sub, 30, 9).unwrap();
+                assert_eq!(range.as_slice(), &expected[30..]);
+                assert!(read_binary_range_any_offset_in_heap(heap, sub, 30, 10).is_none());
+            })
+            .unwrap();
     }
 
     #[test]
