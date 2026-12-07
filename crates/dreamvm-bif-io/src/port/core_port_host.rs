@@ -2546,7 +2546,8 @@ impl CorePortHost {
         traces: &mut dyn PortTraceSink,
     ) {
         self.in_call(traces, |host| {
-            PortTable::trace_control_reply(ticket.port, &ticket.tracers, caller_pid, reply, host);
+            self.table
+                .parked_control_replied(ticket, caller_pid, reply, host);
         });
     }
 

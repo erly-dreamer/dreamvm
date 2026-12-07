@@ -115,12 +115,11 @@ are not yet portable to DREAM's other targets. In particular, Elixir
 
 ### Network namespace paths
 
-A `netns` option on classic `gen_tcp`, `gen_udp`, and `inet:getifaddrs/1`
-sockets enters the namespace on the calling scheduler thread. A path whose
-`open(2)` blocks, such as a FIFO, stalls that scheduler, and the other
-processes on it, until the open returns. `socket:open/4` and
-`prim_net:getifaddrs/1` open the namespace off the scheduler, except in a
-deterministic simulation (`dreamvm test --sim`).
+A `netns` option makes the runtime open the namespace path. `gen_tcp`,
+`gen_udp`, `inet:getifaddrs/1`, `socket:open/4`, and `prim_net:getifaddrs/1` do
+that off the scheduler. A path whose `open(2)` blocks, such as a FIFO, holds up
+the calling process and one dirty I/O worker until the open returns. In a
+deterministic simulation (`dreamvm test --sim`) it stalls the simulation.
 
 ### Explicit Mix partition executable
 

@@ -5334,7 +5334,8 @@ fn port_call_profile_snapshot(
     Some(PortCallProfileSnapshot { spec, port })
 }
 
-/// [`crate::trace_ops::PortCallProfile::report`] for a call that parked.
+/// [`crate::trace_ops::PortCallProfile::report`] for a call that parked, unless
+/// its profile has ended or changed since.
 fn report_parked_port_call(
     env: &InterpTurnEnv<'_, '_>,
     kctx: &mut KernelTurnCtx<'_>,
@@ -5345,6 +5346,10 @@ fn report_parked_port_call(
         return;
     };
     let spec = &profile.spec;
+    let current = port_call_profile_snapshot(kctx, profile.port);
+    if current.is_none_or(|current| current.spec != *spec) {
+        return;
+    }
     let mut send = |who: RawWord, active: bool, mfa: Option<(u32, u32, u32)>| {
         kctx.events.push(KernelTurnEvent::TraceDeliver {
             tracer: spec.receiver,
@@ -14655,6 +14660,8 @@ impl SimCluster {
                         || !cold.caller_frames.is_empty()
                         || cold.staged_native_entry.is_some()
                         || cold.pending_service_step.is_some()
+                        || cold.process_info_wait.is_some()
+                        || cold.port_control_wait.is_some()
                         || !cold.call_waits.is_empty())
                 {
                     return Err(SnapshotActorError::TransientSuspensionActive { pid });

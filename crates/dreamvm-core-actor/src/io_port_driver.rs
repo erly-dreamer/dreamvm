@@ -4110,7 +4110,7 @@ impl PortTable {
     }
 
     /// `port_control/3` for a process that can park. A parked call's reply is
-    /// traced with [`Self::trace_control_reply`].
+    /// traced with [`Self::parked_control_replied`].
     pub fn port_control_start(
         &self,
         port: RawWord,
@@ -4185,9 +4185,39 @@ impl PortTable {
         Ok((drv, return_binary, tracers))
     }
 
-    /// Reports the `reply` of a `port_control/3` call to `tracers`, the port's
-    /// sessions when the call started.
-    pub fn trace_control_reply(
+    /// Reports the `reply` of a parked `port_control/3` call to the sessions
+    /// that have traced the port since the call started. A session that stopped
+    /// meanwhile hears nothing more, as OTP's `trace/3` waits for the call.
+    pub fn parked_control_replied(
+        &self,
+        ticket: &PortControlTicket,
+        caller: RawWord,
+        reply: &[u8],
+        host: &dyn IoTrapHost,
+    ) {
+        if ticket.tracers.is_empty() {
+            return;
+        }
+        let mut tracers = ticket.tracers.clone();
+        if let Some((generation, local_id)) = unpack_local_port(ticket.port)
+            && let Some(slot) = self.slot_arc(local_id)
+        {
+            let inner = lock_mutex(&slot.inner);
+            if inner.alive && inner.generation == generation {
+                for started in &mut tracers {
+                    let same = |now: &&PortTracer| {
+                        (now.session, now.tracer) == (started.session, started.tracer)
+                    };
+                    let flags = inner.tracers.iter().find(same).map_or(0, |now| now.flags);
+                    started.flags &= flags;
+                }
+            }
+        }
+        Self::trace_control_reply(ticket.port, &tracers, caller, reply, host);
+    }
+
+    /// Reports the `reply` of a `port_control/3` call to `tracers`.
+    fn trace_control_reply(
         port: RawWord,
         tracers: &[PortTracer],
         caller: RawWord,

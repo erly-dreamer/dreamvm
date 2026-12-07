@@ -15444,7 +15444,7 @@ mod tests {
     fn a_dropped_immutable_sendfile_passes_the_writer_turn_on() {
         with_socket_env(|env, reg| {
             let (cold, res, _peer) = immutable_transfer(env, reg, 4 << 20);
-            let work = start_immutable(env, &cold, 611, 0).err().expect("a yield");
+            let work = start_immutable(env, &cold, 611, 0).expect_err("a yield");
             let next = RawWord::pid(77, 0);
             let entry = res.enter_request(CoreRequestKind::Writer, next, 612);
             assert!(matches!(entry, requests::CoreRequestEntry::Queued));
@@ -15463,7 +15463,7 @@ mod tests {
     fn a_socket_closed_between_quanta_ends_its_immutable_sendfile() {
         with_socket_env(|env, reg| {
             let (cold, res, _peer) = immutable_transfer(env, reg, 4 << 20);
-            let mut work = start_immutable(env, &cold, 621, 0).err().expect("a yield");
+            let mut work = start_immutable(env, &cold, 621, 0).expect_err("a yield");
             reg.retire_socket(cold.id());
             let reply = step_immutable(env, work.as_mut()).expect("an end");
             assert_eq!(elems(env, reply), [atom(env, "error"), atom(env, "closed")]);
