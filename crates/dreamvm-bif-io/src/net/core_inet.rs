@@ -1750,8 +1750,11 @@ impl CoreSocketResource {
         let (use_reg, states, pending_selects, pending_monitors, taken_sendfile, participant_pids) = {
             let mut ctrl = self.control();
             let was_open = !ctrl.closed;
-            ctrl.closed = true;
+            // Publish `closed_flag` before `ctrl.closed` so lock-free readers
+            // (`is_closed()` in `ImmutableSendfileYield`) never observe a closed
+            // control state while `is_closed()` still reports open.
             self.decrement_open_once();
+            ctrl.closed = true;
             let use_reg = ctrl.otp_opts.use_registry;
             let closed_bits = ESOCK_STATE_CLOSING | ESOCK_STATE_CLOSED;
             let states = (
