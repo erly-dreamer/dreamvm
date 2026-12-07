@@ -183,14 +183,26 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         match seed.persist_noclobber(&lock_path) {
             Ok(_) => {}
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // The filesystem cannot link the staged file into place. Renaming it is the same
-            // all-or-nothing publication, so a failure leaves no partial lock behind.
-            Err(e) if !lock_path.exists() => {
-                e.file
-                    .persist(&lock_path)
-                    .map_err(|e| format!("cannot write {}: {}", lock_path.display(), e.error))?;
+            // The filesystem cannot link the staged file into place. Creating the lock
+            // exclusively still never replaces one a concurrent writer published, and a
+            // failed write is removed so no partial lock stays behind.
+            Err(_) => {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(mut file) => {
+                        if let Err(e) = file.write_all(&bundled).and_then(|()| file.sync_all()) {
+                            drop(file);
+                            let _ = std::fs::remove_file(&lock_path);
+                            return Err(format!("cannot write {}: {e}", lock_path.display()));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("cannot write {}: {e}", lock_path.display())),
+                }
             }
-            Err(_) => {}
         }
     }
     Ok(())

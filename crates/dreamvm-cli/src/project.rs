@@ -289,15 +289,21 @@ impl Project {
             .collect()
     }
 
-    /// Declared `[[project.applications]]` entries whose `ebin` directory is absent, as
-    /// `(application name, expected ebin)`.
-    pub(crate) fn missing_application_ebins(&self) -> Vec<(String, PathBuf)> {
+    /// Declared `[[project.applications]]` entries as `(application name, ebin)`.
+    pub(crate) fn application_ebins(&self) -> Vec<(String, PathBuf)> {
         self.config()
             .applications
             .iter()
             .map(|app| (app.name.clone(), self.dir.join(&app.path).join("ebin")))
-            .filter(|(_, ebin)| !ebin.is_dir())
             .collect()
+    }
+
+    /// Declared `[[project.applications]]` entries whose `ebin` directory is absent, as
+    /// `(application name, expected ebin)`.
+    pub(crate) fn missing_application_ebins(&self) -> Vec<(String, PathBuf)> {
+        let mut ebins = self.application_ebins();
+        ebins.retain(|(_, ebin)| !ebin.is_dir());
+        ebins
     }
 
     /// Fetch dependencies when needed and compile every BEAM subproject.
@@ -817,13 +823,14 @@ fn find_executable_in(
     this: Option<&Path>,
 ) -> Option<PathBuf> {
     let names = executable_names(tool, std::env::var("PATHEXT").ok().as_deref());
-    let cwd = std::env::current_dir().ok();
     std::env::split_paths(search_path)
+        // `absolute` also completes entries `is_absolute` rejects on Windows, like `C:tools`.
+        // An empty entry names the current directory.
         .filter_map(|dir| {
-            if dir.is_absolute() {
-                Some(dir)
+            if dir.as_os_str().is_empty() {
+                std::env::current_dir().ok()
             } else {
-                Some(cwd.as_ref()?.join(dir))
+                std::path::absolute(dir).ok()
             }
         })
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
@@ -1031,6 +1038,33 @@ pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_application_ebins_are_listed_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"app\"\nruntime = \"otp\"\n\
+             [[project.applications]]\nname = \"inets\"\npath = \"vendor/inets-1.0\"\n",
+        );
+        let project = Project::discover(
+            Some(&tmp.path().join("dreamvm.toml")),
+            None,
+            None,
+            true,
+            SubcommandKind::Run,
+        )
+        .unwrap()
+        .unwrap();
+        let ebin = tmp.path().join("vendor/inets-1.0/ebin");
+        assert_eq!(
+            project.application_ebins(),
+            vec![("inets".to_owned(), ebin.clone())]
+        );
+        assert_eq!(project.missing_application_ebins().len(), 1);
+        std::fs::create_dir_all(&ebin).unwrap();
+        assert!(project.missing_application_ebins().is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

@@ -352,9 +352,18 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
                 .beam_lib_dirs("dev")
                 .into_iter()
                 .chain(project.ebin_dirs("dev"))
+                // Declared applications are scanned at their own `ebin`, not only where
+                // a parent library directory happens to expose them.
+                .chain(
+                    project
+                        .application_ebins()
+                        .into_iter()
+                        .map(|(_, ebin)| ebin),
+                )
                 .filter(|dir| dir.is_dir())
                 .collect();
-            roots.dedup();
+            let mut seen = std::collections::HashSet::new();
+            roots.retain(|dir| seen.insert(dir.clone()));
             if roots.is_empty() {
                 return Ok(EXIT_SUCCESS);
             }

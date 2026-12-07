@@ -2099,7 +2099,10 @@ fn start_dep_application(node: &Node, app: &str, app_term: &OwnedTerm) -> Result
                 std::slice::from_ref(app_term),
                 Duration::from_secs(3),
             ) {
-                Ok(_) => "; its descriptor is unloaded".to_owned(),
+                Ok(unload) if unload.as_atom().is_some_and(|tag| tag.as_str() == "ok") => {
+                    "; its descriptor is unloaded".to_owned()
+                }
+                Ok(unload) => format!("; unloading its descriptor was refused: {unload:?}"),
                 Err(unload_err) => format!("; unloading its descriptor failed: {unload_err}"),
             }
         } else {
@@ -2259,14 +2262,24 @@ impl EbinStamp {
                     .is_some_and(|ext| ext == "beam" || ext == "app")
             })
             .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
-                let bytes = std::fs::read(entry.path()).unwrap_or_default();
-                Some((
-                    entry.file_name(),
-                    meta.len(),
-                    meta.modified().ok(),
-                    hash_bytes(&bytes),
-                ))
+                let path = entry.path();
+                // The entry itself, not what it points at: only a regular file is read, so a
+                // FIFO named `dep.app` cannot block the watcher.
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                let ft = meta.file_type();
+                let (meta, content) = if ft.is_file() {
+                    let bytes = std::fs::read(&path).unwrap_or_default();
+                    (meta, hash_bytes(&bytes))
+                } else if ft.is_symlink() {
+                    // Replacing the link changes its target; a rewrite behind it still changes
+                    // the target's length or modification time.
+                    let target = std::fs::read_link(&path).unwrap_or_default();
+                    let behind = std::fs::metadata(&path).unwrap_or(meta);
+                    (behind, hash_bytes(target.as_os_str().as_encoded_bytes()))
+                } else {
+                    (meta, hash_bytes(b"not a regular file"))
+                };
+                Some((entry.file_name(), meta.len(), meta.modified().ok(), content))
             })
             .collect();
         files.sort();
@@ -4409,15 +4422,35 @@ fn beam_outer_watch_loop(
             let after_build = std::mem::take(&mut dep_mounts_pending);
             dep_mount_retry_at = None;
             failed_mounts.retain(|ebin, _| ebin.is_dir());
-            let batch: Vec<DepEbin> = refresh_dep_ebins(root, &mut mounted_ebins)
-                .into_iter()
-                .filter(|dep| after_build || failed_mounts.get(&dep.ebin) != Some(&dep.stamp))
-                .collect();
+            let batch = dep_batch_to_mount(
+                refresh_dep_ebins(root, &mut mounted_ebins),
+                &failed_mounts,
+                after_build,
+            );
             mount_dep_batch(&live, batch, &mut mounted_ebins, &mut failed_mounts);
             if !failed_mounts.is_empty() {
                 dep_mount_retry_at = Some(Instant::now() + RUST_RELOAD_RETRY);
             }
         }
+    }
+}
+
+/// The directories to mount in this pass. After a dependency build, or when any directory is new
+/// or changed since it last failed, every offered directory is tried, so an application that
+/// failed for want of a dependency starts once that dependency is corrected. With neither, a
+/// timed retry has nothing to try.
+fn dep_batch_to_mount(
+    offered: Vec<DepEbin>,
+    failed: &BTreeMap<PathBuf, EbinStamp>,
+    after_build: bool,
+) -> Vec<DepEbin> {
+    let changed = offered
+        .iter()
+        .any(|dep| failed.get(&dep.ebin) != Some(&dep.stamp));
+    if after_build || changed {
+        offered
+    } else {
+        Vec::new()
     }
 }
 
@@ -7816,6 +7849,61 @@ mod watcher_and_project_tests {
             .set_modified(modified)
             .unwrap();
         assert_eq!(refresh_dep_ebins(root.path(), &mut mounted).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_resource_does_not_block_the_stamp_and_a_replaced_link_changes_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ebin = root.path().join("ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        // Reading this would block forever: no writer ever opens it.
+        let fifo = ebin.join("dep.app");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stamp = EbinStamp::of(&ebin);
+        assert_eq!(stamp.files.len(), 1);
+
+        // A symlinked resource: pointing the link elsewhere is a new build.
+        std::fs::remove_file(&fifo).unwrap();
+        std::fs::write(root.path().join("one.app"), b"same bytes").unwrap();
+        std::fs::write(root.path().join("two.app"), b"same bytes").unwrap();
+        std::os::unix::fs::symlink(root.path().join("one.app"), &fifo).unwrap();
+        let first = EbinStamp::of(&ebin);
+        std::fs::remove_file(&fifo).unwrap();
+        std::os::unix::fs::symlink(root.path().join("two.app"), &fifo).unwrap();
+        assert_ne!(EbinStamp::of(&ebin), first);
+    }
+
+    #[test]
+    fn a_changed_dependency_retries_every_failed_mount() {
+        let stamp = |name: &str| EbinStamp {
+            dir: Default::default(),
+            files: vec![(name.into(), 0, None, 0)],
+        };
+        let dep = |name: &str, build: &str| DepEbin {
+            app: Ok(Some(name.to_owned())),
+            ebin: PathBuf::from(name),
+            stamp: stamp(build),
+        };
+        let failed: BTreeMap<_, _> = [(PathBuf::from("web"), stamp("web-1"))].into();
+
+        // Nothing changed since the failure: a timed retry has nothing to try.
+        assert!(dep_batch_to_mount(vec![dep("web", "web-1")], &failed, false).is_empty());
+        // The dependency it needs was edited, so the dependent is tried again with it.
+        let batch =
+            dep_batch_to_mount(vec![dep("web", "web-1"), dep("db", "db-2")], &failed, false);
+        assert_eq!(batch.len(), 2);
+        // A finished dependency build tries everything.
+        assert_eq!(
+            dep_batch_to_mount(vec![dep("web", "web-1")], &failed, true).len(),
+            1
+        );
     }
 
     #[test]
