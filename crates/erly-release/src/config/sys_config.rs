@@ -40,8 +40,7 @@ pub enum SysConfigEntry {
         /// string (list-of-integers) into Rust UTF-8. List elements
         /// outside the valid Unicode scalar value range (surrogates in
         /// `0xD800..=0xDFFF`, values above `0x10FFFF`) cause
-        /// [`SysConfigError::InvalidIncludeCodepoint`] with the
-        /// offending value rendered for diagnostics.
+        /// [`SysConfigError::InvalidIncludeCodepoint`].
         path: String,
     },
 }
@@ -62,10 +61,13 @@ pub fn otp_config_path_os(operand: &OsStr) -> PathBuf {
 /// `path` without a literal `.config` suffix, as `RELEASE_SYS_CONFIG` and
 /// `-config` spell it.
 pub fn strip_otp_config_suffix(path: &Path) -> PathBuf {
-    if path.extension() == Some(OsStr::new("config")) {
+    if !path.as_os_str().as_encoded_bytes().ends_with(b".config") {
+        path.to_path_buf()
+    } else if path.extension().is_some() {
         path.with_extension("")
     } else {
-        path.to_path_buf()
+        // The whole file name is `.config`.
+        path.with_file_name("")
     }
 }
 
@@ -190,10 +192,10 @@ pub enum SysConfigError {
     },
     /// An include-path string element was not a valid Unicode codepoint
     /// (negative, a UTF-16 surrogate, or a value above `0x10FFFF`).
-    #[error("include path contains invalid Unicode codepoint: {value}")]
+    #[error("include path element {position} is not a Unicode codepoint")]
     InvalidIncludeCodepoint {
-        /// The offending value, or its sign and magnitude size for wide integers.
-        value: String,
+        /// 1-based position of the element in the list.
+        position: usize,
     },
 }
 
@@ -496,7 +498,7 @@ fn parse_entry(mut term: Term) -> Result<SysConfigEntry, SysConfigError> {
     match string_to_utf8(&term) {
         Ok(Some(path)) => return Ok(SysConfigEntry::Include { path }),
         Ok(None) => {}
-        Err(value) => return Err(SysConfigError::InvalidIncludeCodepoint { value }),
+        Err(position) => return Err(SysConfigError::InvalidIncludeCodepoint { position }),
     }
     Err(SysConfigError::InvalidEntry {
         shape: describe_redacted_term(&term),
@@ -603,8 +605,9 @@ fn list_elements_mut(term: &mut Term) -> Option<&mut [Term]> {
 /// - `Ok(None)` if `term` is not a proper list, or contains a
 ///   non-integer element (i.e. it is not an Erlang string at all).
 /// - `Ok(Some(s))` on successful decode.
-/// - `Err(codepoint)` if an element is an integer but is not a valid
-///   Unicode scalar value. The caller maps this to a typed error.
+/// - `Err(position)` if the element at that 1-based position is an integer
+///   but not a valid Unicode scalar value. The caller maps this to a typed
+///   error.
 ///
 /// `Nil` and the empty proper list `[]` decode to an empty string.
 /// OTP's `check_conf_sys/4` matches `is_list(File)`, so an empty
@@ -612,50 +615,29 @@ fn list_elements_mut(term: &mut Term) -> Option<&mut [Term]> {
 /// failing at `erl_prim_loader:read_file_info`. This parser matches
 /// that shape: an empty path surfaces as `Include { path: "" }` and
 /// the caller encounters the failure at resolution time.
-fn string_to_utf8(term: &Term) -> Result<Option<String>, String> {
+fn string_to_utf8(term: &Term) -> Result<Option<String>, usize> {
     let Some(elements) = list_elements(term) else {
         return Ok(None);
     };
-    if elements.is_empty() {
-        return Ok(Some(String::new()));
-    }
     let mut out = String::with_capacity(elements.len());
-    for elem in elements {
+    for (index, elem) in elements.iter().enumerate() {
         let codepoint = match elem {
-            Term::SmallInteger(b) => u32::from(*b),
-            Term::Integer(i) => u32::try_from(*i).map_err(|_| i.to_string())?,
-            Term::BigInt(b) => bigint_codepoint(b)?,
+            Term::SmallInteger(b) => Some(u32::from(*b)),
+            Term::Integer(i) => u32::try_from(*i).ok(),
+            Term::BigInt(b) => bigint_codepoint(b),
             _ => return Ok(None),
         };
-        match char::from_u32(codepoint) {
-            Some(ch) => out.push(ch),
-            None => return Err(format!("0x{codepoint:04X}")),
-        }
+        out.push(codepoint.and_then(char::from_u32).ok_or(index + 1)?);
     }
     Ok(Some(out))
 }
 
-fn bigint_codepoint(bigint: &BigInt) -> Result<u32, String> {
-    let sign = if bigint.sign == Sign::Negative {
-        "-"
-    } else {
-        ""
-    };
-    if bigint.digits.len() > 8 {
-        return Err(format!(
-            "{sign}integer ({} magnitude bytes)",
-            bigint.digits.len()
-        ));
-    }
-    let mut bytes = [0; 8];
-    bytes[..bigint.digits.len()].copy_from_slice(&bigint.digits);
-    let magnitude = u64::from_le_bytes(bytes);
-    if sign.is_empty()
-        && let Ok(value) = u32::try_from(magnitude)
-    {
-        return Ok(value);
-    }
-    Err(format!("{sign}{magnitude}"))
+fn bigint_codepoint(bigint: &BigInt) -> Option<u32> {
+    let mut bytes = [0; 4];
+    bytes
+        .get_mut(..bigint.digits.len())?
+        .copy_from_slice(&bigint.digits);
+    (bigint.sign == Sign::Positive).then_some(u32::from_le_bytes(bytes))
 }
 
 fn term_kind(term: &Term) -> &'static str {
@@ -685,6 +667,16 @@ mod tests {
         parse_sys_config(src.as_bytes())
     }
 
+    fn assert_redacted(error: &dyn std::error::Error, source: &str) {
+        let mut next = Some(error);
+        while let Some(error) = next {
+            let shown = format!("{error} {error:?}").to_lowercase();
+            assert!(!shown.contains("hunter2"), "{source}\n{shown}");
+            assert!(!shown.contains("471100815"), "{source}\n{shown}");
+            next = error.source();
+        }
+    }
+
     #[test]
     fn errors_never_repeat_configured_values() {
         for source in [
@@ -700,14 +692,17 @@ mod tests {
             "[{\"hunter2\", []}].",
             "[{app, [hunter2]}].",
             "hunter2.",
+            "[[97, 471100815]].",
+            "[[97, 471100815471100815471100815]].",
         ] {
             let error = parse(source).expect_err(source);
-            let mut next: Option<&dyn std::error::Error> = Some(&error);
-            while let Some(error) = next {
-                let shown = format!("{error} {error:?}").to_lowercase();
-                assert!(!shown.contains("hunter2"), "{source}\n{shown}");
-                next = error.source();
-            }
+            assert_redacted(&error, source);
+            // So does an included file.
+            let including = parse("[\"inc\"].").expect("parses");
+            let error = including
+                .resolved_with(|_| Ok::<_, std::io::Error>(source.as_bytes().to_vec()))
+                .expect_err(source);
+            assert_redacted(&error, source);
         }
         assert_eq!(
             parse("[{a, b, c}].").unwrap_err().to_string(),
@@ -721,6 +716,8 @@ mod tests {
             ("sys", "sys.config", "sys"),
             ("rel/app.prod", "rel/app.prod.config", "rel/app.prod"),
             ("sys.config", "sys.config", "sys"),
+            ("sample.runtime", "sample.runtime.config", "sample.runtime"),
+            ("a.config.config", "a.config.config", "a.config"),
         ] {
             let path = otp_config_path_os(OsStr::new(operand));
             assert_eq!(path, Path::new(file));
@@ -929,11 +926,8 @@ mod tests {
         // InvalidEntry.
         let err = parse("[{kernel, []}, [55296]].").unwrap_err();
         assert!(
-            matches!(
-                err,
-                SysConfigError::InvalidIncludeCodepoint { ref value } if value == "0xD800"
-            ),
-            "expected InvalidIncludeCodepoint {{ value: \"0xD800\" }}, got {err:?}"
+            matches!(err, SysConfigError::InvalidIncludeCodepoint { position: 1 }),
+            "expected InvalidIncludeCodepoint, got {err:?}"
         );
     }
 
@@ -941,11 +935,8 @@ mod tests {
     fn include_path_with_above_unicode_limit_is_typed_error() {
         let err = parse("[{kernel, []}, [1114112]].").unwrap_err();
         assert!(
-            matches!(
-                err,
-                SysConfigError::InvalidIncludeCodepoint { ref value } if value == "0x110000"
-            ),
-            "expected InvalidIncludeCodepoint {{ value: \"0x110000\" }}, got {err:?}"
+            matches!(err, SysConfigError::InvalidIncludeCodepoint { position: 1 }),
+            "expected InvalidIncludeCodepoint, got {err:?}"
         );
     }
 
@@ -953,10 +944,7 @@ mod tests {
     fn include_path_with_bigint_codepoint_is_typed_error() {
         let err = parse("[{kernel, []}, [4294967296]].").unwrap_err();
         assert!(
-            matches!(
-                err,
-                SysConfigError::InvalidIncludeCodepoint { ref value } if value == "4294967296"
-            ),
+            matches!(err, SysConfigError::InvalidIncludeCodepoint { position: 1 }),
             "expected InvalidIncludeCodepoint for oversized BigInt, got {err:?}"
         );
     }
@@ -965,11 +953,7 @@ mod tests {
     fn include_path_with_very_large_bigint_codepoint_is_typed_error() {
         let err = parse("[{kernel, []}, [18446744073709551616]].").unwrap_err();
         assert!(
-            matches!(
-                err,
-                SysConfigError::InvalidIncludeCodepoint { ref value }
-                    if value == "integer (9 magnitude bytes)"
-            ),
+            matches!(err, SysConfigError::InvalidIncludeCodepoint { position: 1 }),
             "expected InvalidIncludeCodepoint for very large BigInt, got {err:?}"
         );
     }

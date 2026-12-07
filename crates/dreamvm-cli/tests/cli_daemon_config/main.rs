@@ -10,6 +10,8 @@ mod dream_boot_module_set_trace_diff;
 mod dream_boot_process_order_diff;
 mod dream_break_kill_pty;
 #[cfg(unix)]
+mod dream_config_sources_diff;
+#[cfg(unix)]
 mod dream_configfd_launcher_diff;
 mod dream_daemon_check;
 #[cfg(unix)]

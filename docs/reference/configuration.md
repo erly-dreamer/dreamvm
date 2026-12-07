@@ -107,6 +107,31 @@ The logging level also accepts OTP's `kernel.logger_level` from `sys.config` as
 a compatibility fallback below `dreamvm.toml` and above the built-in `"notice"`
 default.
 
+### OTP application configuration
+
+A launch can name several `sys.config` sources. They are read in this order, and
+for each application key the last source that sets it wins:
+
+1. The release's own `releases/<vsn>/sys.config`, only when nothing below is
+   given.
+2. `-config FILE` and `-configfd FD` flags, in the order they appear.
+3. `--sys-config FILE`, or `RELEASE_SYS_CONFIG` when no `--sys-config` is given.
+
+`-Application Key Value` flags, such as `-kernel logger_level info`, override
+all of them.
+
+A name without the `.config` suffix gets it: `-config app.prod` reads
+`app.prod.config`. As in OTP, only a file named `sys.config` or a descriptor can
+include other configuration files. Startup stops at the first source that is
+missing or malformed. A syntax error is reported by its position and kind,
+without the text around it, which may hold secrets.
+
+`-configfd` reads an inherited descriptor to its end and closes it. DREAM keeps
+the bytes in an unlinked file in `TMPDIR` for the VM, so that directory must be
+writable. `dreamvm daemon --check` reads and validates the descriptor without
+keeping it. `dreamvm config effective` never reads one, so its output leaves out
+what a descriptor would set.
+
 ## Inspection commands
 
 ```console
@@ -129,7 +154,7 @@ $ dreamvm config effective --locked --json
 | `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Across files, profiles, and targets, `beam` and `beam_projects` act as one setting: the highest-precedence table that sets either one supplies the whole producer list, and `beam_projects = []` there means no producers. |
 | `applications` | array of tables | `[]` | Pre-built OTP application directories (`[[project.applications]]` with `name`, `path`, optional `version`). |
 | `start_apps` | array of strings | `[]` | OTP applications started automatically via `application:ensure_all_started/1` in order after `.boot` finishes; any startup error stops daemon boot before readiness is published. |
-| `code_paths` | array of paths | `[]` | Extra `ebin` directories added to the code path (below `-pa` / `ERL_LIBS` and above `.boot` path entries). |
+| `code_paths` | array of paths | `[]` | Extra `ebin` directories, searched in this order. They act as `-pa` directories below the command line's own, so they come before bundled applications, OTP, and `ERL_LIBS`. With `-mode embedded`, an explicit `-path` replaces them, as it does `-pa`. |
 
 ### `[rust]`
 

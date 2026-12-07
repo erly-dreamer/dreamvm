@@ -8,13 +8,14 @@ use dreamvm_host_runtime::config::{
     UnifiedEnvOverrides, UnifiedEpmdMode, VmFlags, is_flag_token, load_and_resolve_launch,
     load_and_resolve_unified, parse_vm_flags_checked, project_launch_stream,
 };
-use erly_release::config::{otp_config_path_os, strip_otp_config_suffix};
+use erly_release::config::{describe_redacted_term, otp_config_path_os, strip_otp_config_suffix};
 
 use super::cookie::read_selected_cookie;
 #[cfg(feature = "cli")]
 use super::core_daemon::resolve_scheduler_counts;
 #[cfg(feature = "cli")]
 use super::sys_config::load_disk_sys_configs;
+use super::sys_config::{StagedRuntimeConfig, stage_runtime_config};
 use super::*;
 
 /// Resolve the active OTP release root and discover the release layout.
@@ -107,12 +108,7 @@ pub(super) fn apply_release_layout_defaults(
         && let Some(value) =
             std::env::var_os("RELEASE_SYS_CONFIG").filter(|value| !value.is_empty())
     {
-        let base = PathBuf::from(value);
-        args.sys_config.push(if base.is_file() {
-            base
-        } else {
-            otp_config_path_os(base.as_os_str())
-        });
+        args.sys_config.push(otp_config_path_os(&value));
     }
     if args.boot.is_none() {
         let raw = std::env::var_os("RELEASE_BOOT_SCRIPT")
@@ -170,19 +166,19 @@ pub(super) fn apply_release_layout_defaults(
 /// generated launcher copies that file under `RELEASE_TMP`, exports the copied
 /// base path as `RELEASE_SYS_CONFIG`, and passes the copy to the VM. This keeps
 /// the assembled release tree immutable while Config.Provider records its
-/// booted state. DREAM follows the same launcher contract and keeps the
-/// temporary file alive until the VM exits.
+/// booted state. DREAM follows the same launcher contract for the last
+/// `--sys-config`, or for the release's own file when the launch uses it.
 pub(super) fn prepare_release_runtime_config(
     args: &mut DaemonArgs,
     layout: &crate::release_layout::ReleaseLayout,
-) -> Result<Option<tempfile::NamedTempFile>, DaemonError> {
-    use std::io::Write;
-
-    let source = args
-        .sys_config
-        .last()
-        .cloned()
-        .unwrap_or_else(|| layout.sys_config.clone());
+) -> Result<Option<StagedRuntimeConfig>, DaemonError> {
+    let source = match args.sys_config.last() {
+        Some(path) => otp_config_path_os(path.as_os_str()),
+        None => match release_default_sys_config(args, Some(layout))? {
+            Some(path) => path.to_owned(),
+            None => return Ok(None),
+        },
+    };
     let contents = std::fs::read(&source).map_err(|error| {
         DaemonError::usage(format!(
             "cannot read release runtime configuration {}: {error}",
@@ -197,50 +193,19 @@ pub(super) fn prepare_release_runtime_config(
     }
 
     let release_tmp = effective_beam_environment_value(args, "RELEASE_TMP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| layout.release_root.join("tmp"));
-    std::fs::create_dir_all(&release_tmp).map_err(|error| {
-        DaemonError::usage(format!(
-            "cannot prepare release runtime configuration in {}: {error}. Set RELEASE_TMP to a writable directory",
-            release_tmp.display()
-        ))
-    })?;
-
-    let mut staged = tempfile::Builder::new()
-        .prefix("dreamvm-")
-        .suffix(".runtime.config")
-        .tempfile_in(&release_tmp)
-        .map_err(|error| {
-            DaemonError::usage(format!(
-                "cannot create a writable release runtime configuration in {}: {error}. Set RELEASE_TMP to a writable directory",
-                release_tmp.display()
-            ))
-        })?;
-    staged.write_all(&contents).map_err(|error| {
-        DaemonError::usage(format!(
-            "cannot copy release runtime configuration to {}: {error}. Set RELEASE_TMP to a writable directory",
-            staged.path().display()
-        ))
-    })?;
-    staged.flush().map_err(|error| {
-        DaemonError::usage(format!(
-            "cannot finish the release runtime configuration copy at {}: {error}",
-            staged.path().display()
-        ))
-    })?;
-
-    let staged_config = staged.path().to_path_buf();
-    if let Some(last) = args.sys_config.last_mut() {
-        *last = staged_config.clone();
+        .map_or_else(|| layout.release_root.join("tmp"), PathBuf::from);
+    let staged = stage_runtime_config(&source, &contents, &release_tmp)?;
+    // As Mix passes it: `-config` and `RELEASE_SYS_CONFIG` without the suffix.
+    let base = strip_otp_config_suffix(&staged.config);
+    set_beam_environment_assignment(args, "RELEASE_SYS_CONFIG", base.as_os_str());
+    args.sys_config.pop();
+    // OTP would take the `a.config` of `a.config.config` for the file itself.
+    let names_copy = otp_config_path_os(base.as_os_str()) == staged.config;
+    args.sys_config.push(if names_copy {
+        base
     } else {
-        args.sys_config.push(staged_config.clone());
-    }
-    set_beam_environment_assignment(
-        args,
-        "RELEASE_SYS_CONFIG",
-        strip_otp_config_suffix(&staged_config).as_os_str(),
-    );
-
+        staged.config.clone()
+    });
     Ok(Some(staged))
 }
 
@@ -346,7 +311,7 @@ pub(super) fn resolve_config(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     launch_state: Option<&DaemonLaunchState>,
-) -> Result<VmConfig, DaemonError> {
+) -> Result<ResolvedLaunch, DaemonError> {
     let erl_tool = launch_state.is_some_and(|ls| ls.erlexec_prepared);
     let fallback;
     let env = if let Some(env) = launch_state.and_then(|s| s.prepared_env.as_deref()) {
@@ -370,7 +335,18 @@ pub(super) fn resolve_config(
         erl_tool,
         read_cookie: true,
     };
-    resolve_launch_config(args, release_layout, &cli, env, resolution).map(|(_, config, _)| config)
+    resolve_launch_config(args, release_layout, &cli, env, resolution)
+}
+
+/// A launch's resolved configuration.
+pub(super) struct ResolvedLaunch {
+    #[cfg_attr(not(feature = "cli"), expect(dead_code))]
+    loaded: LoadedConfig,
+    pub(super) config: VmConfig,
+    #[cfg_attr(not(feature = "cli"), expect(dead_code))]
+    vm_flags: VmFlags,
+    /// Whether OTP's own sources give a log level other than `config`'s.
+    pub(super) otp_level_differs: bool,
 }
 
 /// How one command resolves a launch.
@@ -389,7 +365,7 @@ fn resolve_launch_config(
     cli: &UnifiedCliOverrides,
     env: &[EnvTuple],
     resolution: LaunchResolution,
-) -> Result<(LoadedConfig, VmConfig, VmFlags), DaemonError> {
+) -> Result<ResolvedLaunch, DaemonError> {
     let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
     let launch = args.launch_flags()?;
     let (vm_flags, _) = parse_vm_flags_checked(&launch.flags)
@@ -414,13 +390,14 @@ fn resolve_launch_config(
 
     // `kernel.logger_level` is OTP's conventional startup source. Keep it as
     // the compatibility fallback when DREAM's CLI, environment, and config
-    // file are all silent. An explicit DREAM setting wins and is written back
-    // into the application environment later, so the BEAM logger and native
-    // backend start from one value.
-    if resolved.provenance_of("logging.level") == Some(&ConfigRung::Default)
-        && let Some(level) = otp_logger_level(env)?
-    {
-        resolved.set_otp_log_level(&level, OTP_LOG_LEVEL_SOURCE);
+    // file are all silent. An explicit DREAM setting wins, even over an OTP
+    // setting that is invalid, and reaches the guest as a boot argument.
+    let mut otp_level = otp_logger_level(env);
+    if resolved.provenance_of("logging.level") == Some(&ConfigRung::Default) {
+        otp_level = Ok(otp_level?);
+        if let Ok(Some(level)) = &otp_level {
+            resolved.set_otp_log_level(level, OTP_LOG_LEVEL_SOURCE);
+        }
     }
 
     // `epmd_module` is an OTP init argument or `kernel` setting rather than a
@@ -446,7 +423,15 @@ fn resolve_launch_config(
     };
     let config = resolved.to_vm_config(dir, &vm_flags, epmd_module);
     validate_logging_level(&config.logging.level)?;
-    Ok((loaded, config, vm_flags))
+    let otp_level_differs = otp_level.map_or(true, |level| {
+        level.unwrap_or("notice") != config.logging.level
+    });
+    Ok(ResolvedLaunch {
+        loaded,
+        config,
+        vm_flags,
+        otp_level_differs,
+    })
 }
 
 /// How `dreamvm config effective` names OTP's log level setting.
@@ -573,8 +558,12 @@ pub(crate) fn resolve_for_inspection(
         erl_tool: false,
         read_cookie,
     };
-    let (mut loaded, config, vm_flags) =
-        resolve_launch_config(&args, layout.as_ref(), &cli, &env, resolution)?;
+    let ResolvedLaunch {
+        mut loaded,
+        config,
+        vm_flags,
+        ..
+    } = resolve_launch_config(&args, layout.as_ref(), &cli, &env, resolution)?;
     validate_preboot_vm_flags(&args, &config)?;
     let counts = resolve_scheduler_counts(&config.scheduler)?;
     loaded
@@ -597,17 +586,21 @@ pub(super) fn validate_logging_level(level: &str) -> Result<(), DaemonError> {
 }
 
 /// The `kernel` `logger_level` OTP would start with, from the launch's
-/// application environment.
-pub(super) fn otp_logger_level(env: &[EnvTuple]) -> Result<Option<String>, DaemonError> {
-    match dreamvm_host_runtime::config::kernel_env_value(env, "logger_level") {
-        None => Ok(None),
-        Some(erly_etf::Term::Atom(level)) if validate_logging_level(level.as_str()).is_ok() => {
-            Ok(Some(level.as_str().to_owned()))
+/// application environment. Only the setting that wins has to be valid.
+fn otp_logger_level(env: &[EnvTuple]) -> Result<Option<&str>, DaemonError> {
+    let found = match dreamvm_host_runtime::config::kernel_env_value(env, "logger_level") {
+        None => return Ok(None),
+        Some(erly_etf::Term::Atom(level)) => {
+            if validate_logging_level(level.as_str()).is_ok() {
+                return Ok(Some(level.as_str()));
+            }
+            format!("{:?}", level.as_str())
         }
-        Some(value) => Err(DaemonError::usage(format!(
-            "kernel logger_level must be one of {LOGGING_LEVELS}, got {value:?}"
-        ))),
-    }
+        Some(value) => describe_redacted_term(value),
+    };
+    Err(DaemonError::usage(format!(
+        "kernel logger_level must be one of {LOGGING_LEVELS}, got {found}"
+    )))
 }
 
 /// Load the configuration for a daemon, `run`, or launcher command: an explicit
@@ -1085,6 +1078,7 @@ mod vm_args_flag_tests {
                 None,
                 None,
             )
+            .map(|launch| launch.config)
         };
 
         for malformed in [

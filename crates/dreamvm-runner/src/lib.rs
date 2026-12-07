@@ -1828,21 +1828,6 @@ fn split_elements(source: &str) -> Result<Vec<&str>, String> {
 }
 
 #[cfg(all(feature = "cli", feature = "beam-std"))]
-fn build_code_path(
-    pa: Vec<PathBuf>,
-    dream_toml_paths: Vec<PathBuf>,
-) -> dreamvm_core_code::CodePath {
-    use dreamvm_core_code::{CodePath, CodePathSources};
-    let sources = CodePathSources {
-        pa,
-        erl_libs: std::env::var_os("ERL_LIBS"),
-        dream_toml_paths,
-        ..Default::default()
-    };
-    CodePath::from_sources(&sources)
-}
-
-#[cfg(all(feature = "cli", feature = "beam-std"))]
 fn resolve_vm_config(
     manifest: Option<&Path>,
     config: Option<&Path>,
@@ -2064,21 +2049,13 @@ pub(crate) fn cmd_run(
             return ExitCode::from(err.exit_code());
         }
     };
-    let mut code_path = build_code_path(code_sources.pa, vm_config.code_paths.clone());
-    let pz = code_sources.pz;
-
-    code_sources
-        .bundle
-        .applications()
-        .append_code_paths(&mut code_path);
-
-    daemon_cmd::augment_run_code_path_with_otp_libs(
-        &mut code_path,
-        vm_config.toolchain_otp_root.as_deref(),
+    let code_path = daemon_cmd::run_code_path(
         &code_sources.bundle,
+        vm_config.toolchain_otp_root.as_deref(),
+        code_sources.pa,
+        vm_config.code_paths.clone(),
+        code_sources.pz,
     );
-    code_path.add_paths(pz);
-    code_sources.bundle.register_archives(&mut code_path);
 
     let resolved_target = match &target {
         Some(path) => resolve_run_target(path, &module, &code_path),
@@ -3657,7 +3634,10 @@ mod unit_tests {
         std::fs::write(dir.path().join("my.mod.beam"), b"").unwrap();
         std::fs::write(dir.path().join("probe.beam.beam"), b"").unwrap();
         std::fs::write(dir.path().join("plain.beam"), b"").unwrap();
-        let path = build_code_path(vec![dir.path().to_path_buf()], Vec::new());
+        let path = dreamvm_core_code::CodePath::from_sources(&dreamvm_core_code::CodePathSources {
+            pa: vec![dir.path().to_path_buf()],
+            ..Default::default()
+        });
         let resolves = |arg: &str, module: &str| {
             matches!(
                 resolve_run_target(Path::new(arg), module, &path),

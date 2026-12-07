@@ -1122,7 +1122,10 @@ pub fn resolve_epmd_module(
 ) -> Result<Option<String>, ConfigError> {
     let kernel_module = match kernel_module {
         Some(erly_etf::Term::Atom(module)) => Some(module.as_str().to_owned()),
-        Some(value) => return Err(ConfigError::InvalidEpmdModule(format!("{value:?}"))),
+        Some(value) => {
+            let found = erly_release::config::describe_redacted_term(value);
+            return Err(ConfigError::InvalidEpmdModule(found));
+        }
         None => None,
     };
 

@@ -7,10 +7,13 @@ use std::time::Duration;
 
 #[cfg(feature = "distribution")]
 use dreamvm_cluster::NodeStartOptions;
+use dreamvm_core_code::code_path::CodePathMode;
 use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
-use dreamvm_host_runtime::config::{SchedulerConfig, SchedulerCountOp, VmConfig, launch_node};
+use dreamvm_host_runtime::config::{
+    BootMode, SchedulerConfig, SchedulerCountOp, VmConfig, launch_node,
+};
 use dreamvm_host_runtime::core_vm::{InitArg, VmIsolate};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
@@ -193,10 +196,6 @@ fn run_core_node_inner(
             launch_state.loaded_sys_config.as_deref(),
         )?,
     };
-    // An explicit DREAM log level replaces even an OTP setting that is invalid.
-    let otp_level_differs = super::config::otp_logger_level(&env_tuples).map_or(true, |level| {
-        level.as_deref().unwrap_or("notice") != config.logging.level
-    });
     env_tuples.push((
         "kernel".to_owned(),
         EtfTerm::Atom(Atom::from_utf8(b"logger_level").expect("static atom")),
@@ -280,7 +279,7 @@ fn run_core_node_inner(
         let mut candidate = guest.clone();
         add_boot_flags(
             &mut candidate,
-            otp_level_differs,
+            launch_state.otp_level_differs,
             &config,
             &start_flag,
             &bundle,
@@ -367,6 +366,11 @@ fn run_core_node_inner(
         debugger.set_line_breakpoints(line_breakpoints);
     }
     vm.configure_code_path(code_path.clone());
+    #[cfg(feature = "fs")]
+    vm.file_registry()
+        .bind_configfd_replay(super::sys_config::configfd_replay_files(std::mem::take(
+            &mut launch_state.config_descriptors,
+        ))?);
 
     let tokio_handle = runtime.handle().clone();
     let break_mode = vm_flags.break_mode;
@@ -529,7 +533,13 @@ fn run_core_node_inner(
     {
         guest.insert_before_start_flags(guest_flag("-no_epmd", [""; 0]));
     }
-    add_boot_flags(&mut guest, otp_level_differs, &config, &start_flag, &bundle);
+    add_boot_flags(
+        &mut guest,
+        launch_state.otp_level_differs,
+        &config,
+        &start_flag,
+        &bundle,
+    );
 
     let seeds: Vec<NodeName> = config
         .cluster
@@ -670,16 +680,10 @@ fn run_core_node_inner(
     #[cfg(feature = "distribution")]
     let node_hooks = Arc::clone(&hooks.node);
     let readiness_flag = health_ready.clone();
-    let mut reprovided_config_fds = std::mem::take(&mut launch_state.reprovided_config_fds);
     let readiness = tokio_handle.spawn(async move {
         while !boot_code_server.boot_started() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // OTP's `application_controller` already read and cached `-configfd`
-        // during boot (via `init:set_configfd/2`), and `prim_file` duplicated
-        // the descriptor via `F_DUPFD_CLOEXEC`. Release the raw pipe read ends
-        // now so they do not stay open for the lifetime of the daemon.
-        reprovided_config_fds.clear();
         if daemon {
             for app in &start_apps {
                 daemon_note!("dreamvm daemon: started application {app}");
@@ -793,6 +797,27 @@ fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
     (Duration::from_millis(ticktime_ms), intensity)
 }
 
+/// The `ebin` directories of an assembled executable's own applications.
+fn bundled_application_ebins(bundle: &RuntimeBundle) -> Vec<PathBuf> {
+    bundle
+        .applications()
+        .applications()
+        .iter()
+        .map(|application| application.ebin_dir().to_path_buf())
+        .collect()
+}
+
+/// The directories OTP's standard boot scripts put on the path.
+fn standard_boot_paths(otp_ebins: &[PathBuf]) -> Vec<PathBuf> {
+    ["kernel", "stdlib"]
+        .into_iter()
+        .filter_map(|app| otp_ebins.iter().find(|ebin| is_app_ebin(ebin, app)))
+        .cloned()
+        .collect()
+}
+
+/// The search path the host resolves modules on, the OTP root, and whether
+/// Elixir is on the path. It follows the path OTP's code server starts with.
 fn build_core_daemon_code_path(
     args: &DaemonArgs,
     config: &VmConfig,
@@ -801,18 +826,31 @@ fn build_core_daemon_code_path(
     env_tuples: &[EnvTuple],
 ) -> Result<(CodePath, PathBuf, bool), DaemonError> {
     let launch = args.launch_flags()?;
+    let mode = match config.boot.boot_mode {
+        BootMode::Embedded => CodePathMode::Embedded,
+        BootMode::Interactive | BootMode::Minimal => CodePathMode::Interactive,
+    };
     let dirs = vm_args_code_dirs(&launch.flags);
-    let sources = CodePathSources {
-        pa: dirs.pa,
-        pz: Vec::new(),
-        library_dirs: Vec::new(),
+    let pa = match mode {
+        CodePathMode::Embedded => dirs.pa,
+        // `code_server:add_pa_pz/3` puts each directory in front of the last.
+        CodePathMode::Interactive => {
+            let mut pa: Vec<PathBuf> = launch
+                .flags
+                .flags_named("-pa")
+                .flat_map(|flag| flag.args.iter().map(PathBuf::from))
+                .collect();
+            pa.reverse();
+            pa
+        }
+    };
+    let mut sources = CodePathSources {
+        pa,
         erl_libs: std::env::var_os("ERL_LIBS"),
         dream_toml_paths: config.code_paths.clone(),
-        boot_paths: Vec::new(),
+        bundled_paths: bundled_application_ebins(bundle),
+        ..CodePathSources::default()
     };
-    let mut path = CodePath::from_sources(&sources);
-    bundle.applications().append_code_paths(&mut path);
-    let mut entries: Vec<PathBuf> = path.get_path().to_vec();
 
     let needs_otp_libs = args.shell
         || args.boot.is_some()
@@ -835,7 +873,8 @@ fn build_core_daemon_code_path(
             config.toolchain_otp_root.as_deref(),
             bundle,
         )?)
-    } else if let Some(root) = entries
+    } else if let Some(root) = CodePath::from_sources(&sources)
+        .get_path()
         .iter()
         .find(|p| is_app_ebin(p, "kernel"))
         .and_then(|p| p.parent())
@@ -861,6 +900,7 @@ fn build_core_daemon_code_path(
 
     let mut embedded_otp = None;
     let mut otp_root = PathBuf::from(EMBEDDED_OTP_ROOT);
+    let mut libraries = Vec::new();
     if let Some(source) = otp_source {
         let ebins = match source {
             OtpSource::OnDisk(root) => {
@@ -874,40 +914,42 @@ fn build_core_daemon_code_path(
                 e
             }
         };
-        if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
-            for ebin in &ebins {
-                if !entries.contains(ebin) {
-                    entries.push(ebin.clone());
-                }
-            }
-        } else if let Some(stdlib) = ebins.iter().find(|p| is_app_ebin(p, "stdlib"))
-            && !entries.contains(stdlib)
-        {
-            entries.push(stdlib.clone());
-        }
-        if let Some(erts) = ebins.iter().find(|p| is_app_ebin(p, "erts"))
-            && !entries.contains(erts)
-        {
-            entries.push(erts.clone());
-        }
+        libraries.extend(ebins.into_iter().filter(|ebin| {
+            needs_otp_libs || is_app_ebin(ebin, "stdlib") || is_app_ebin(ebin, "erts")
+        }));
     }
-
     let elixir_present = append_elixir_paths(
-        &mut entries,
+        &mut libraries,
         config.toolchain_elixir_root.as_deref(),
         bundle,
     )?;
 
-    if !entries.iter().any(|p| p.as_os_str() == ".") {
-        entries.push(PathBuf::from("."));
-    }
-    for dir in dirs.pz {
-        if !entries.contains(&dir) {
-            entries.push(dir);
+    sources.mode = mode;
+    sources.pz = dirs.pz;
+    // `init` uses the first `-path`, and an empty one is none.
+    sources.explicit_path = launch
+        .flags
+        .flags_named("-path")
+        .next()
+        .filter(|flag| !flag.args.is_empty())
+        .map(|flag| flag.args.iter().map(PathBuf::from).collect());
+    let erts = libraries
+        .iter()
+        .find(|ebin| is_app_ebin(ebin, "erts"))
+        .cloned();
+    match mode {
+        CodePathMode::Embedded => sources.boot_paths = libraries,
+        CodePathMode::Interactive => {
+            sources.boot_paths = standard_boot_paths(&libraries);
+            sources.otp_lib_paths = libraries;
         }
     }
-
-    path.set_path(entries);
+    let mut path = CodePath::from_sources(&sources);
+    // The modules OTP builds into its emulator are read from here, even under a
+    // `-path` that leaves them out.
+    if let Some(erts) = erts.filter(|erts| !path.get_path().contains(erts)) {
+        path.add_pathz(erts);
+    }
     if let Some(arch) = embedded_otp {
         path.add_embedded_archive(arch);
     }
@@ -1145,13 +1187,14 @@ fn assemble_guest_args(
                 .push(guest_flag("-boot_var", [name.clone(), value]));
         }
     }
-    let mut config_files: Vec<_> = args.sys_config.iter().map(|path| init_path(path)).collect();
-    if config_files.is_empty()
-        && !guest.has("config")
-        && let Some(layout) = release_layout
-    {
-        config_files.push(init_path(&layout.sys_config));
-    }
+    // The order `daemon_sys_config_sources` lists them in.
+    let config_files: Vec<_> = args
+        .sys_config
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(release_default_sys_config(args, release_layout)?)
+        .map(init_path)
+        .collect();
     if !config_files.is_empty() {
         guest.flags.push(guest_flag("-config", config_files));
     }
@@ -1246,34 +1289,23 @@ pub(crate) fn run_boot_args(
     Ok(Some(guest.boot_args()))
 }
 
-/// The `-pa` groups that put `dreamvm.toml` `[project] code_paths` and an assembled executable's
-/// bundled application ebins on OTP's code server path, below the command line's own
-/// paths and above OTP. `init` puts the last `-pa` group first (`init:path_flags/1`),
-/// so these lead the boot arguments: the bundled ebins, and an `elixir` profile's
-/// embedded Elixir applications after them, come last among the `-pa` paths.
+/// The `-pa` flags that put `dreamvm.toml` `[project] code_paths` and then an assembled
+/// executable's bundled application ebins (an `elixir` profile's embedded Elixir
+/// applications last) on OTP's code server path, below the command line's own `-pa`
+/// directories and above OTP.
+///
+/// A later `-pa` flag comes first on the path, so these lead the boot arguments in
+/// reverse. Each directory has its own flag because interactive mode reverses the
+/// directories within one and embedded mode (`init:path_flags/1`) does not.
 fn code_server_path_groups(code_paths: &[PathBuf], bundle: &RuntimeBundle) -> Vec<GuestFlag> {
-    let bundled_ebins: Vec<_> = bundle
-        .applications()
-        .applications()
-        .iter()
-        .map(|application| application.ebin_dir().to_path_buf())
-        .chain(
-            bundle
-                .elixir_archive()
-                .into_iter()
-                .flat_map(|elixir| elixir.lib_ebin_dirs()),
-        )
-        .map(|ebin| init_path(&ebin))
-        .collect();
-    let toml_paths: Vec<_> = code_paths
-        .iter()
-        .filter(|dir| dir.is_dir())
-        .map(|dir| init_path(dir))
-        .collect();
-    [bundled_ebins, toml_paths]
-        .into_iter()
-        .filter(|group| !group.is_empty())
-        .map(|group| guest_flag("-pa", group))
+    let mut dirs = code_paths.to_vec();
+    dirs.extend(bundled_application_ebins(bundle));
+    if let Some(elixir) = bundle.elixir_archive() {
+        dirs.extend(elixir.lib_ebin_dirs());
+    }
+    dirs.iter()
+        .rev()
+        .map(|dir| guest_flag("-pa", [init_path(dir)]))
         .collect()
 }
 
@@ -1483,31 +1515,36 @@ pub(crate) fn append_elixir_paths(
     Ok(true)
 }
 
+/// The search path `dreamvm run` resolves its module on. [`run_boot_args`] gives
+/// OTP's code server the same one.
 #[cfg(feature = "cli")]
-pub(crate) fn augment_run_code_path_with_otp_libs(
-    code_path: &mut CodePath,
-    config_otp_root: Option<&Path>,
+pub(crate) fn run_code_path(
     bundle: &RuntimeBundle,
-) {
-    if code_path
-        .get_path()
-        .iter()
-        .any(|p| is_app_ebin(p, "kernel"))
-    {
-        return;
+    config_otp_root: Option<&Path>,
+    pa: Vec<PathBuf>,
+    code_paths: Vec<PathBuf>,
+    pz: Vec<PathBuf>,
+) -> CodePath {
+    let (otp_lib_paths, embedded) = match resolve_otp_source_opt(None, config_otp_root, bundle) {
+        Ok(OtpSource::OnDisk(root)) => (otp_lib_ebins_on_disk(&root).unwrap_or_default(), None),
+        Ok(OtpSource::Embedded(embedded)) => (embedded.lib_ebin_dirs(), Some(embedded)),
+        Err(_) => (Vec::new(), None),
+    };
+    let mut path = CodePath::from_sources(&CodePathSources {
+        pa,
+        pz,
+        erl_libs: std::env::var_os("ERL_LIBS"),
+        dream_toml_paths: code_paths,
+        bundled_paths: bundled_application_ebins(bundle),
+        boot_paths: standard_boot_paths(&otp_lib_paths),
+        otp_lib_paths,
+        ..CodePathSources::default()
+    });
+    if let Some(embedded) = embedded {
+        path.add_embedded_archive(embedded);
     }
-    match resolve_otp_source_opt(None, config_otp_root, bundle) {
-        Ok(OtpSource::OnDisk(root)) => {
-            if let Some(ebins) = otp_lib_ebins_on_disk(&root) {
-                code_path.add_paths(ebins);
-            }
-        }
-        Ok(OtpSource::Embedded(embedded)) => {
-            code_path.add_paths(embedded.lib_ebin_dirs());
-            code_path.add_embedded_archive(embedded);
-        }
-        Err(_) => {}
-    }
+    bundle.register_archives(&mut path);
+    path
 }
 
 pub(super) fn discover_otp_root_auto() -> Option<PathBuf> {

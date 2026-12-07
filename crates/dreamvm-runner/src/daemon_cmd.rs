@@ -39,8 +39,7 @@ use core_daemon::{
 };
 #[cfg(feature = "cli")]
 pub(crate) use core_daemon::{
-    append_elixir_paths, augment_run_code_path_with_otp_libs, halt_code_for_exit,
-    resolve_run_vm_settings, run_boot_args,
+    append_elixir_paths, halt_code_for_exit, resolve_run_vm_settings, run_boot_args, run_code_path,
 };
 #[cfg(feature = "cli")]
 use core_daemon::{discover_otp_root_auto, resolve_otp_source_opt};
@@ -63,7 +62,7 @@ use signals::{
 pub(crate) use signals::{
     route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
 };
-use sys_config::{ReprovidedConfigFd, collect_daemon_env_tuples, load_daemon_sys_configs};
+use sys_config::{collect_daemon_env_tuples, load_daemon_sys_configs, release_default_sys_config};
 
 const BLOCKING_POOL_SIZE: usize = 512;
 
@@ -136,7 +135,10 @@ pub(crate) struct DaemonLaunchState {
     pub(crate) release_layout: Option<crate::release_layout::ReleaseLayout>,
     pub(crate) epmd_start_command: Option<String>,
     pub(crate) loaded_sys_config: Option<Vec<SysConfig>>,
-    pub(crate) reprovided_config_fds: Vec<ReprovidedConfigFd>,
+    /// What each `-configfd` descriptor held, for the guest to read again.
+    pub(crate) config_descriptors: std::collections::BTreeMap<i32, Vec<u8>>,
+    /// Whether OTP's own sources give a log level other than the resolved one.
+    pub(crate) otp_level_differs: bool,
     pub(crate) prepared_env: Option<Vec<EnvTuple>>,
     pub(crate) erlexec_prepared: bool,
     pub(crate) elixir_cli_startup: bool,
@@ -972,7 +974,7 @@ fn run_inner(
 
     let prepared_sys_configs = load_daemon_sys_configs(&args, release_layout.as_ref(), &bundle)?;
     launch_state.loaded_sys_config = Some(prepared_sys_configs.configs);
-    launch_state.reprovided_config_fds = prepared_sys_configs.reprovided_fds;
+    launch_state.config_descriptors = prepared_sys_configs.descriptors;
 
     launch_state.prepared_env = Some(collect_daemon_env_tuples(
         &args,
@@ -980,7 +982,12 @@ fn run_inner(
         launch_state.loaded_sys_config.as_deref(),
     )?);
 
-    let config = resolve_config(&args, release_layout.as_ref(), Some(&launch_state))?;
+    let config::ResolvedLaunch {
+        config,
+        otp_level_differs,
+        ..
+    } = resolve_config(&args, release_layout.as_ref(), Some(&launch_state))?;
+    launch_state.otp_level_differs = otp_level_differs;
     if let Some(layout) = release_layout.as_ref() {
         apply_resolved_release_environment(&mut args, layout, &config);
     }
@@ -1049,10 +1056,10 @@ fn run_inner(
                 layout.vm_args.display()
             );
         }
-        if args.sys_config.is_empty() {
+        if let Some(sys_config) = release_default_sys_config(&args, Some(layout))? {
             daemon_note!(
                 "dreamvm daemon: sys.config (release default): {}",
-                layout.sys_config.display()
+                sys_config.display()
             );
         }
     }

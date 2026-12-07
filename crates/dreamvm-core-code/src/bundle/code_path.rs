@@ -10,17 +10,21 @@
 //! `<module>.beam` resolves the module. [`CodePath::from_sources`] assembles
 //! the path in this order:
 //!
-//! 1. `-pa` CLI flags (prepended, in given order).
-//! 2. Configured library directories and `ERL_LIBS` (`lib/*/ebin` of each
-//!    entry).
-//! 3. `dreamvm.toml` `[project] code_paths`.
-//! 4. The `.boot` / `.script` `{path, [Dir]}` directives.
-//! 5. `-pz` CLI flags (appended, in given order).
+//! 1. `-pa` directories.
+//! 2. `dreamvm.toml` `[project] code_paths`.
+//! 3. The bundled applications of an assembled executable.
+//! 4. The `.boot` script's `{path, [Dir]}` directories, or the `-path`
+//!    directories that replace them.
+//! 5. Configured library directories, then `ERL_LIBS` (`lib/*/ebin` of each
+//!    entry), then the OTP root's own libraries, then `.`.
+//! 6. `-pz` directories.
 //!
-//! This mirrors OTP's path assembly, whose final shape is `-pa` directories
-//! first, `-pz` directories last, with `ERL_LIBS` and the boot/lib paths in
-//! between. `code:add_patha/1` prepends and `code:add_pathz/1` appends at
-//! runtime; `-pa`/`-pz` map to those at startup.
+//! This is the path OTP's code server builds in interactive mode: DREAM hands
+//! it sources 2 and 3 as `-pa` flags below the command line's own. In embedded
+//! mode the path is what `init` gave the loader, so step 5 is left out, nothing
+//! is checked or merged, and `-path` is the whole path. See [`CodePathMode`].
+//!
+//! `code:add_patha/1` prepends and `code:add_pathz/1` appends at runtime.
 //!
 //! `which` returning the first match mirrors OTP's `code:which/1`, which walks
 //! the path front-to-back through `where_is_file/2` and stops at the first
@@ -508,17 +512,31 @@ impl PartialEq for CodePath {
 
 impl Eq for CodePath {}
 
+/// How OTP's code server forms its path at startup (`code_server:init/3`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodePathMode {
+    /// Merge the library directories in and drop directories that do not exist.
+    #[default]
+    Interactive,
+    /// Use the boot loader's path as it is.
+    Embedded,
+}
+
 /// The set of path sources that feed [`CodePath::from_sources`].
 ///
-/// Each field carries the directories from one source. Precedence between
-/// sources is fixed by the assembly order in `from_sources` (see module
-/// docs); within a source, the given order is preserved.
+/// Each field carries the directories from one source, the one to search first
+/// leading. Precedence between sources is fixed by the assembly order in
+/// `from_sources` (see module docs).
 #[derive(Debug, Clone, Default)]
 pub struct CodePathSources {
-    /// `-pa` CLI directories (prepended to the path, in order).
+    /// Whether the path is formed as for `-mode interactive` or `-mode embedded`.
+    pub mode: CodePathMode,
+    /// `-pa` directories.
     pub pa: Vec<PathBuf>,
-    /// `-pz` CLI directories (appended to the path, in order).
+    /// `-pz` directories.
     pub pz: Vec<PathBuf>,
+    /// The `-path` directories, which replace `boot_paths`.
+    pub explicit_path: Option<Vec<PathBuf>>,
     /// Programmatic OTP-style library directories, in order.
     ///
     /// Each entry contains application directories such as
@@ -530,8 +548,12 @@ pub struct CodePathSources {
     /// added (OTP `get_user_lib_dirs_1/1`). The platform path separator is
     /// used, matching OTP.
     pub erl_libs: Option<OsString>,
+    /// The `ebin` directories under the OTP root's `lib`.
+    pub otp_lib_paths: Vec<PathBuf>,
     /// `dreamvm.toml` `[project] code_paths` (each is an `ebin` directory).
     pub dream_toml_paths: Vec<PathBuf>,
+    /// The virtual `ebin` directories of bundled applications.
+    pub bundled_paths: Vec<PathBuf>,
     /// `.boot` / `.script` `{path, [Dir]}` directives (each is an `ebin` dir).
     pub boot_paths: Vec<PathBuf>,
 }
@@ -561,61 +583,30 @@ impl CodePath {
 
     /// Assemble a code path from the OTP precedence of sources.
     ///
-    /// Order: `-pa` ++ programmatic library directories (`*/ebin`) ++
-    /// `ERL_LIBS` (`*/ebin`) ++ `dreamvm.toml` ++ `.boot {path}` ++ `-pz`.
-    /// See module docs for the precedence rationale.
+    /// See the module docs for the order. `ERL_LIBS` entries are expanded to
+    /// their `<app>/ebin` children that exist on disk, matching OTP's
+    /// `get_user_lib_dirs_1/1`.
     ///
-    /// `ERL_LIBS` entries are expanded to their `<app>/ebin` children that
-    /// exist on disk, matching OTP's `get_user_lib_dirs_1/1`.
-    ///
-    /// Directly supplied directories that do not exist are dropped, matching
-    /// OTP's startup assembly: `code_server:strip_path/2` filters the boot path
-    /// through `check_path/1` in interactive mode, and `-pa` / `-pz` reach the
-    /// path through `code_server:add_path/6`, which returns
-    /// `{error, bad_directory}` without touching the path when `check_path/1`
-    /// rejects the directory. A `.ez` archive entry counts as existing, so
-    /// `-pa /lib/app-1.0.ez/app-1.0/ebin` survives exactly as it does in OTP.
+    /// Interactive mode drops directories that do not exist, as OTP does:
+    /// `code_server:strip_path/2` filters the boot path through `check_path/1`,
+    /// and `-pa` / `-pz` reach the path through `code_server:add_path/6`, which
+    /// returns `{error, bad_directory}` without touching the path when
+    /// `check_path/1` rejects the directory. A `.ez` archive entry counts as
+    /// existing, so `-pa /lib/app-1.0.ez/app-1.0/ebin` survives exactly as it
+    /// does in OTP, and so does a directory of the embedded runtimes, whose
+    /// archives are registered after assembly.
     pub fn from_sources(sources: &CodePathSources) -> Self {
         // One bounded archive cache answers the startup admission probes and
         // the library expansion, then becomes the code path's own cache so
         // runtime lookups reuse the containers already parsed.
         let archives = Arc::new(ez_archive::ArchiveCache::default());
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let push_checked = |dirs: &mut Vec<PathBuf>, candidates: &[PathBuf]| {
-            dirs.extend(
-                candidates
-                    .iter()
-                    .filter(|dir| path_entry_exists_in(dir, &archives))
-                    .cloned(),
-            );
+        let dirs = match sources.mode {
+            CodePathMode::Embedded => embedded_mode_dirs(sources),
+            CodePathMode::Interactive => interactive_mode_dirs(sources, &archives),
         };
-
-        // 1. -pa: prepend (highest precedence), in given order.
-        push_checked(&mut dirs, &sources.pa);
-
-        // 2. Programmatic library roots and ERL_LIBS: each library dir's
-        // <app>/ebin children. These are discovered by probing the filesystem,
-        // so they are already known to exist.
-        dirs.extend(expand_library_dirs(&sources.library_dirs, &archives));
-        if let Some(libs) = &sources.erl_libs {
-            dirs.extend(expand_erl_libs(libs, &archives));
-        }
-
-        // 3. dreamvm.toml [project] code_paths.
-        push_checked(&mut dirs, &sources.dream_toml_paths);
-
-        // 4. .boot / .script {path, [Dir]} directives.
-        push_checked(&mut dirs, &sources.boot_paths);
-
-        // 5. -pz: append (lowest precedence), in given order.
-        push_checked(&mut dirs, &sources.pz);
-
         Self {
-            dirs,
-            primary_archive: None,
-            embedded_archives: Vec::new(),
-            materializations: Arc::new(EmbeddedMaterializationStore::default()),
             archives,
+            ..Self::from_dirs(dirs)
         }
     }
 
@@ -1613,6 +1604,76 @@ fn path_entry_exists_in(dir: &Path, archives: &ez_archive::ArchiveCache) -> bool
     dir.is_dir() || ez_archive::archive_dir_exists(archives, dir)
 }
 
+/// The path `init` hands the loader: `-path` alone, else
+/// `Pa ++ BootPath ++ Pz` (`init:make_path/4`).
+fn embedded_mode_dirs(sources: &CodePathSources) -> Vec<PathBuf> {
+    sources.explicit_path.clone().unwrap_or_else(|| {
+        [
+            sources.pa.as_slice(),
+            &sources.dream_toml_paths,
+            &sources.bundled_paths,
+            &sources.boot_paths,
+            &sources.pz,
+        ]
+        .concat()
+    })
+}
+
+/// The path of `code_server:add_loader_path/2` in interactive mode.
+fn interactive_mode_dirs(
+    sources: &CodePathSources,
+    archives: &ez_archive::ArchiveCache,
+) -> Vec<PathBuf> {
+    let existing = |dirs: &[PathBuf]| -> Vec<PathBuf> {
+        dirs.iter()
+            .filter(|dir| {
+                dir.starts_with(crate::EMBEDDED_OTP_ROOT)
+                    || dir.starts_with(crate::EMBEDDED_ELIXIR_ROOT)
+                    || path_entry_exists_in(dir, archives)
+            })
+            .cloned()
+            .collect()
+    };
+    let mut first = existing(&sources.pa);
+    first.extend(existing(&sources.dream_toml_paths));
+    first.extend_from_slice(&sources.bundled_paths);
+    let last = existing(&sources.pz);
+
+    let mut libraries = expand_library_dirs(&sources.library_dirs, archives);
+    if let Some(libs) = &sources.erl_libs {
+        libraries.extend(expand_erl_libs(libs, archives));
+    }
+    libraries.extend_from_slice(&sources.otp_lib_paths);
+    libraries.push(PathBuf::from("."));
+
+    // `merge_path/3`: a boot directory hides the libraries of the same
+    // application, whatever their version.
+    let mut boot = existing(
+        sources
+            .explicit_path
+            .as_ref()
+            .unwrap_or(&sources.boot_paths),
+    );
+    boot.retain(|dir| !first.contains(dir) && !last.contains(dir));
+    for dir in &boot {
+        let name = entry_app_name(dir);
+        libraries.retain(|library| library != dir && entry_app_name(library) != name);
+    }
+
+    // `add_pa_pz/3`: a directory occurs once, and `-pz` moves one to the end.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in first.into_iter().chain(boot).chain(libraries) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in last {
+        dirs.retain(|known| *known != dir);
+        dirs.push(dir);
+    }
+    dirs
+}
+
 /// One candidate application bundle inside a library directory.
 ///
 /// Mirrors OTP's `code_server:create_bundle/2`: an entry named
@@ -1887,39 +1948,88 @@ mod tests {
         Atom::from_utf8(s.as_bytes()).expect("ascii atom")
     }
 
+    /// The path without the working directory, which follows the libraries.
+    fn libraries(sources: &CodePathSources) -> Vec<PathBuf> {
+        let mut dirs = CodePath::from_sources(sources).get_path().to_vec();
+        assert_eq!(dirs.pop(), Some(PathBuf::from(".")));
+        dirs
+    }
+
     // -----------------------------------------------------------------------
     // Ordering / precedence assembly
     // -----------------------------------------------------------------------
 
+    /// Every mode with and without `-path`. The command-line differentials
+    /// compare the same cells with OTP's `code:get_path/0`.
     #[test]
-    fn from_sources_orders_pa_then_dream_toml_then_boot_then_pz() {
+    fn from_sources_orders_every_source_in_both_modes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let make = |name: &str| {
             let dir = tmp.path().join(name);
             fs::create_dir_all(&dir).expect("create dir");
             dir
         };
-        let (pa1, pa2, dt, boot, pz1) = (
-            make("pa1"),
-            make("pa2"),
-            make("dt"),
-            make("boot"),
-            make("pz1"),
-        );
-        let sources = CodePathSources {
-            pa: vec![pa1.clone(), pa2.clone()],
-            pz: vec![pz1.clone()],
-            library_dirs: Vec::new(),
-            erl_libs: None,
-            dream_toml_paths: vec![dt.clone()],
-            boot_paths: vec![boot.clone()],
+        let names = |path: &CodePath| -> Vec<String> {
+            let relative = |dir: &PathBuf| dir.strip_prefix(tmp.path()).unwrap_or(dir).to_owned();
+            let dirs = path.get_path().iter().map(relative);
+            dirs.map(|dir| dir.display().to_string()).collect()
         };
-        let path = CodePath::from_sources(&sources);
+        make("extra/app-1/ebin");
+        make("users/boot-9/ebin");
+        make("users/user-1/ebin");
+        let sources = CodePathSources {
+            pa: vec![make("pa1"), make("pa2")],
+            pz: vec![make("pz")],
+            library_dirs: vec![make("extra")],
+            erl_libs: Some(make("users").into()),
+            otp_lib_paths: vec![make("otp/boot-1/ebin"), make("otp/ssl-1/ebin")],
+            dream_toml_paths: vec![make("toml1"), make("toml2")],
+            bundled_paths: vec!["/bundled/1".into(), "/bundled/2".into()],
+            boot_paths: vec![make("otp/boot-1/ebin")],
+            ..Default::default()
+        };
+        let explicit = CodePathSources {
+            explicit_path: Some(vec![make("p"), make("pa2"), make("pz"), "/absent".into()]),
+            ..sources.clone()
+        };
+        let in_mode = |mode, sources: &CodePathSources| {
+            names(&CodePath::from_sources(&CodePathSources {
+                mode,
+                ..sources.clone()
+            }))
+        };
+        let first = ["pa1", "pa2", "toml1", "toml2", "/bundled/1", "/bundled/2"];
+
+        // A boot directory hides the libraries of the same application.
+        let rest = [
+            "otp/boot-1/ebin",
+            "extra/app-1/ebin",
+            "users/user-1/ebin",
+            "otp/ssl-1/ebin",
+            ".",
+            "pz",
+        ];
+        let interactive = CodePathMode::Interactive;
+        assert_eq!(in_mode(interactive, &sources), [&first[..], &rest].concat());
+        let rest = [
+            "p",
+            "extra/app-1/ebin",
+            "users/boot-9/ebin",
+            "users/user-1/ebin",
+            "otp/boot-1/ebin",
+            "otp/ssl-1/ebin",
+            ".",
+            "pz",
+        ];
         assert_eq!(
-            path.get_path(),
-            &[pa1, pa2, dt, boot, pz1],
-            "precedence: -pa, then dreamvm.toml, then .boot {{path}}, then -pz"
+            in_mode(interactive, &explicit),
+            [&first[..], &rest].concat()
         );
+
+        let embedded = CodePathMode::Embedded;
+        let rest = ["otp/boot-1/ebin", "pz"];
+        assert_eq!(in_mode(embedded, &sources), [&first[..], &rest].concat());
+        assert_eq!(in_mode(embedded, &explicit), ["p", "pa2", "pz", "/absent"]);
     }
 
     /// OTP strips a non-existent directory during startup assembly:
@@ -1941,7 +2051,10 @@ mod tests {
             boot_paths: vec![absent],
             ..Default::default()
         };
-        assert_eq!(CodePath::from_sources(&sources).get_path(), &[real]);
+        assert_eq!(
+            CodePath::from_sources(&sources).get_path(),
+            &[real, PathBuf::from(".")]
+        );
     }
 
     /// `check_path/1` runs through `erl_prim_loader`, which resolves archives,
@@ -1961,7 +2074,10 @@ mod tests {
             pa: vec![virtual_ebin.clone(), archive.join("pkg-0.1/absent")],
             ..Default::default()
         };
-        assert_eq!(CodePath::from_sources(&sources).get_path(), &[virtual_ebin]);
+        assert_eq!(
+            CodePath::from_sources(&sources).get_path(),
+            &[virtual_ebin, PathBuf::from(".")]
+        );
     }
 
     #[test]
@@ -2545,8 +2661,7 @@ mod tests {
             erl_libs: Some(lib.into_os_string()),
             ..Default::default()
         };
-        let path = CodePath::from_sources(&sources);
-        let got = path.get_path();
+        let got = libraries(&sources);
         // Both ebin dirs present; the non-ebin app contributes nothing.
         assert!(got.contains(&bar_ebin), "appbar/ebin must be on the path");
         assert!(got.contains(&foo_ebin), "appfoo/ebin must be on the path");
@@ -2573,10 +2688,7 @@ mod tests {
             erl_libs: Some(direct_lib.into_os_string()),
             ..Default::default()
         };
-        assert_eq!(
-            CodePath::from_sources(&direct_sources).get_path(),
-            &[app_ebin, direct_ebin]
-        );
+        assert_eq!(libraries(&direct_sources), &[app_ebin, direct_ebin]);
 
         let nested_lib = tmp.path().join("nested");
         let nested_ebin = nested_lib.join("ebin").join("ebin");
@@ -2585,10 +2697,7 @@ mod tests {
             erl_libs: Some(nested_lib.into_os_string()),
             ..Default::default()
         };
-        assert_eq!(
-            CodePath::from_sources(&nested_sources).get_path(),
-            &[nested_ebin]
-        );
+        assert_eq!(libraries(&nested_sources), &[nested_ebin]);
 
         let versioned_lib = tmp.path().join("versioned");
         fs::create_dir_all(versioned_lib.join("ebin-1.0").join("src")).unwrap();
@@ -2596,7 +2705,7 @@ mod tests {
             erl_libs: Some(versioned_lib.into_os_string()),
             ..Default::default()
         };
-        assert!(CodePath::from_sources(&versioned_sources).is_empty());
+        assert!(libraries(&versioned_sources).is_empty());
 
         let file_lib = tmp.path().join("file_only");
         fs::create_dir_all(&file_lib).unwrap();
@@ -2605,7 +2714,7 @@ mod tests {
             erl_libs: Some(file_lib.into_os_string()),
             ..Default::default()
         };
-        assert!(CodePath::from_sources(&file_sources).is_empty());
+        assert!(libraries(&file_sources).is_empty());
     }
 
     /// `code_server:choose_bundles/1` keeps one bundle per application name,
@@ -2627,7 +2736,7 @@ mod tests {
             library_dirs: vec![lib],
             ..Default::default()
         };
-        assert_eq!(CodePath::from_sources(&sources).get_path(), &[other, new]);
+        assert_eq!(libraries(&sources), &[other, new]);
     }
 
     #[test]
@@ -2666,10 +2775,7 @@ mod tests {
             library_dirs: vec![lib],
             ..Default::default()
         };
-        assert_eq!(
-            CodePath::from_sources(&sources).get_path(),
-            &[numeric, tagged]
-        );
+        assert_eq!(libraries(&sources), &[numeric, tagged]);
     }
 
     /// `code_server:make_path/3` falls back to `<lib>/<base>.ez/<app>/ebin`
@@ -2693,10 +2799,7 @@ mod tests {
             library_dirs: vec![lib],
             ..Default::default()
         };
-        assert_eq!(
-            CodePath::from_sources(&sources).get_path(),
-            &[archive.join("pkg-0.1").join("ebin")]
-        );
+        assert_eq!(libraries(&sources), &[archive.join("pkg-0.1").join("ebin")]);
     }
 
     /// The documented tie-break: "the code server first chooses the regular
@@ -2719,7 +2822,7 @@ mod tests {
             library_dirs: vec![lib],
             ..Default::default()
         };
-        assert_eq!(CodePath::from_sources(&sources).get_path(), &[plain]);
+        assert_eq!(libraries(&sources), &[plain]);
     }
 
     /// `is_valid_path_entry` is `code_server:check_path/1`: it accepts every
@@ -2803,10 +2906,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(
-            CodePath::from_sources(&sources).get_path(),
-            &[first_ebin, second_ebin]
-        );
+        assert_eq!(libraries(&sources), &[first_ebin, second_ebin]);
     }
 
     #[test]
@@ -2825,10 +2925,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(
-            CodePath::from_sources(&sources).get_path(),
-            &[first_ebin, second_ebin]
-        );
+        assert_eq!(libraries(&sources), &[first_ebin, second_ebin]);
     }
 
     #[test]
@@ -2838,7 +2935,7 @@ mod tests {
             erl_libs: Some(erl_libs),
             ..Default::default()
         };
-        let path = CodePath::from_sources(&sources);
+        let path = libraries(&sources);
         assert!(
             path.is_empty(),
             "missing ERL_LIBS dirs must be silently skipped (OTP list_dir error -> drop)"
