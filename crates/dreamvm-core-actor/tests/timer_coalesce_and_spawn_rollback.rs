@@ -9,16 +9,21 @@
 //! 2. Released directory slots are reused, a reservation guarded by `DropGuard` is
 //!    released on both the panic and commit paths, and an `ActorTable` entry removed by
 //!    hand is no longer found by its PID.
+//! 3. `SpawnCustody` rolls back everything it holds until the child is queued, and
+//!    nothing afterwards.
 
 use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use dreamvm_core_actor::{
-    Actor, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel, PidSlotDirectory,
-    TimerToken,
+    Actor, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, BirthWatcher, LocalTimerWheel,
+    PendingSpawn, PidReservationGuard, PidSlotDirectory, SpawnCustody, SpawnMemOpts, SpawnTarget,
+    ThreadStartGate, TimerToken,
 };
+use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_word::RawWord;
 
 struct NoopBody;
@@ -216,4 +221,118 @@ fn a_timer_at_the_largest_deadline_is_still_reported() {
     let mut wheel = LocalTimerWheel::new(0);
     wheel.schedule_at(u64::MAX, RawWord::local_pid(0, 1, 1).0);
     assert_eq!(wheel.earliest_active_deadline(), Some(u64::MAX));
+}
+
+struct CancelFlag(Arc<AtomicBool>);
+impl BirthWatcher for CancelFlag {
+    fn cancel(self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn pending_spawn(pid: RawWord, slot_idx: u32) -> PendingSpawn {
+    PendingSpawn {
+        pid,
+        slot_idx,
+        target: SpawnTarget::RustHome(Box::new(NoopBody)),
+        initial_link: None,
+        initial_remote_link: None,
+        initial_monitor: None,
+        young_cap: 16,
+        old_cap: 16,
+        mem_opts: SpawnMemOpts::default(),
+        group_leader: None,
+        dictionary: Vec::new(),
+        trace: Vec::new(),
+        seq_token: None,
+        spawn_reply: None,
+    }
+}
+
+#[test]
+fn uncommitted_spawn_custody_rolls_back_thread_watcher_name_and_pid() {
+    const NAME: u32 = 40;
+    let dir = PidSlotDirectory::new(1, 10, 11, 12);
+    let (_, pid, _) = dir.reserve_pid_on(0);
+    assert!(dir.register_name(NAME, pid));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let body_runs = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+
+    let gate = ThreadStartGate::new();
+    let join = std::thread::spawn({
+        let (gate, body_runs, finished) = (gate.clone(), body_runs.clone(), finished.clone());
+        move || {
+            if gate.wait_to_start() {
+                body_runs.fetch_add(1, Ordering::AcqRel);
+            }
+            finished.store(true, Ordering::Release);
+        }
+    });
+    let mut custody = SpawnCustody::with_birth_watcher(
+        PidReservationGuard::new(&dir, pid),
+        Some(CancelFlag(Arc::clone(&cancelled))),
+    );
+    custody.hold_thread(gate, join, |_| {
+        panic!("an uncommitted thread is not retained")
+    });
+    drop(custody);
+
+    assert!(finished.load(Ordering::Acquire), "the thread was joined");
+    assert_eq!(body_runs.load(Ordering::Acquire), 0);
+    assert!(cancelled.load(Ordering::Acquire));
+    assert_eq!(dir.whereis_name(NAME), None);
+    assert!(!dir.is_alive(pid));
+    assert_eq!(dir.live_actors.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn unwind_after_the_child_is_queued_leaves_it_to_the_scheduler() {
+    let dir = PidSlotDirectory::new(1, 10, 11, 12);
+    dir.shards[0].set_lazy_spawner(Arc::new(|_| panic!("the worker did not start")));
+    let (_, pid, slot_idx) = dir.reserve_pid_on(0);
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let gate = ThreadStartGate::new();
+    let join = std::thread::spawn({
+        let gate = gate.clone();
+        move || assert!(gate.wait_to_start(), "a committed thread runs")
+    });
+    let (retained_tx, retained) = mpsc::channel();
+    let mut custody = SpawnCustody::with_birth_watcher(
+        PidReservationGuard::new(&dir, pid),
+        Some(CancelFlag(Arc::clone(&cancelled))),
+    );
+    custody.hold_thread(gate, join, move |join| retained_tx.send(join).unwrap());
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        dir.shards[0].enqueue_spawn_with_custody(pending_spawn(pid, slot_idx), custody);
+    }));
+
+    assert!(unwound.is_err());
+    assert!(dir.is_alive(pid));
+    assert!(!cancelled.load(Ordering::Acquire));
+    retained
+        .try_recv()
+        .expect("handle retained")
+        .join()
+        .unwrap();
+    let mut queued = Vec::new_in(OriginAlloc::new());
+    dir.shards[0].drain_spawns(&mut queued);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].pid, pid);
+}
+
+#[test]
+fn committed_spawn_custody_returns_the_watcher() {
+    let dir = PidSlotDirectory::new(1, 10, 11, 12);
+    let (_, pid, slot_idx) = dir.reserve_pid_on(0);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let custody = SpawnCustody::with_birth_watcher(
+        PidReservationGuard::new(&dir, pid),
+        Some(CancelFlag(Arc::clone(&cancelled))),
+    );
+    let watcher = dir.shards[0].enqueue_spawn_with_custody(pending_spawn(pid, slot_idx), custody);
+    assert!(watcher.is_some());
+    assert!(!cancelled.load(Ordering::Acquire));
+    assert!(dir.is_alive(pid));
 }

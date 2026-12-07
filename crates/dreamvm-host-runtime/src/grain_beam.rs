@@ -2224,6 +2224,7 @@ fn start_beam_process(
         dictionary: Vec::new(),
         trace: Vec::new(),
         seq_token: None,
+        spawn_reply: None,
     });
 }
 

@@ -820,17 +820,7 @@ struct LocalRemoteMonitor {
 }
 
 /// Caller-side reply delivery mode for an outbound `DOP_SPAWN_REQUEST`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutboundSpawnReplyMode {
-    /// `{reply, yes}` (default): deliver both `ok` and `error` spawn replies.
-    Yes,
-    /// `{reply, no}`: suppress all `{spawn_reply, ...}` messages.
-    No,
-    /// `{reply, error_only}`: deliver `{spawn_reply, ..., error, Reason}` only (`erpc:call`).
-    ErrorOnly,
-    /// `{reply, success_only}`: deliver `{spawn_reply, ..., ok, Pid}` only.
-    SuccessOnly,
-}
+pub use dreamvm_core_actor::SpawnReplyMode as OutboundSpawnReplyMode;
 
 #[derive(Clone, Debug)]
 struct PendingOutboundSpawnReq {

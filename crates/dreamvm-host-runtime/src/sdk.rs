@@ -5525,6 +5525,7 @@ where
         dictionary,
         trace: Vec::new(),
         seq_token: None,
+        spawn_reply: None,
     });
     if initial_link.is_none() {
         node.shutdown_track.record_standalone(raw_pid);
@@ -5724,6 +5725,7 @@ where
         dictionary,
         trace: Vec::new(),
         seq_token: None,
+        spawn_reply: None,
     });
     // A linked service stops with its parent; VM stop retires only the rest.
     if initial_link.is_none() {
@@ -6835,6 +6837,7 @@ where
         dictionary,
         trace: Vec::new(),
         seq_token: None,
+        spawn_reply: None,
     });
     if initial_link.is_none() {
         node.shutdown_track.record_standalone(raw_pid);

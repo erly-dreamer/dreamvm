@@ -4292,6 +4292,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 dictionary: Vec::new(),
                 trace,
                 seq_token: None,
+                spawn_reply: None,
             });
             Some(Ok(child_pid))
         }
@@ -5049,6 +5050,7 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 dictionary: Vec::new(),
                 trace,
                 seq_token: None,
+                spawn_reply: None,
             });
             env.saved_words.push(reply_tag);
             let ref_w = alloc_local_ref_gc(env, req_ref_id);
@@ -6438,6 +6440,7 @@ fn spawn_fun_with_opts(
         dictionary: Vec::new(),
         trace,
         seq_token: None,
+        spawn_reply: None,
     });
     if let Some(atoms) = env.atoms
         && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
@@ -6680,6 +6683,7 @@ fn spawn_mfa_with_opts(
         dictionary: Vec::new(),
         trace,
         seq_token: None,
+        spawn_reply: None,
     });
     if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
         || env
@@ -15002,6 +15006,7 @@ impl SimCluster {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -15023,6 +15028,7 @@ impl SimCluster {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -15049,6 +15055,7 @@ impl SimCluster {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -15071,6 +15078,7 @@ impl SimCluster {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -15092,6 +15100,7 @@ impl SimCluster {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -16818,6 +16827,7 @@ impl MultiSchedulerPool {
                             dictionary: Vec::new(),
                             trace: Vec::new(),
                             seq_token: None,
+                            spawn_reply: None,
                         });
                         Some(owner_pid)
                     }
@@ -16970,6 +16980,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -16991,6 +17002,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         pid
     }
@@ -17020,6 +17032,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         Ok(pid)
     }
@@ -17045,6 +17058,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         Ok(pid)
     }
@@ -17069,6 +17083,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         Ok(pid)
     }
@@ -17123,6 +17138,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
 
         let bridge_thread = Arc::clone(&bridge);
@@ -17176,6 +17192,7 @@ impl MultiSchedulerPool {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         (pid, handle)
     }
@@ -17622,6 +17639,7 @@ fn pool_service_code_traps(
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
     }
 

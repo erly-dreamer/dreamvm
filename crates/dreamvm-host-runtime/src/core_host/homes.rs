@@ -6347,6 +6347,7 @@ impl CoreNode {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         Ok((
             dreamvm_core_actor::MonitorEntry::pid(mon_ref, obs_pid),
@@ -6560,6 +6561,7 @@ impl CoreNode {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
 
         Ok(CoreProcessHandle {
@@ -6712,23 +6714,7 @@ impl CoreNode {
             .dir
             .try_reserve_pid_round_robin()
             .ok_or(CoreSpawnError::ProcessLimitReached)?;
-        struct PidRollbackGuard<'a> {
-            dir: &'a PidSlotDirectory,
-            pid: RawWord,
-            armed: bool,
-        }
-        impl Drop for PidRollbackGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.dir.release_pid(self.pid);
-                }
-            }
-        }
-        let mut pid_guard = PidRollbackGuard {
-            dir: &self.inner.dir,
-            pid: raw_pid,
-            armed: true,
-        };
+        let pid_guard = dreamvm_core_actor::PidReservationGuard::new(&self.inner.dir, raw_pid);
         let cohort = self.inner.atoms.intern("dreamvm_native_service");
         let (origin_slot, account) = self.inner.lease_native_account(raw_pid, cohort);
         let cpid = CorePid::from_raw(raw_pid).unwrap_or_else(|| CorePid::new(0, 1));
@@ -6850,7 +6836,7 @@ impl CoreNode {
                 1,
             );
         }
-        self.inner.dir.shards[sched_id as usize].enqueue_spawn(dreamvm_core_actor::PendingSpawn {
+        let spawn = dreamvm_core_actor::PendingSpawn {
             pid: raw_pid,
             slot_idx,
             target: dreamvm_core_actor::SpawnTarget::RustService(svc_box),
@@ -6864,8 +6850,10 @@ impl CoreNode {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
-        });
-        pid_guard.armed = false;
+            spawn_reply: None,
+        };
+        self.inner.dir.shards[sched_id as usize]
+            .enqueue_spawn_with_custody(spawn, dreamvm_core_actor::SpawnCustody::new(pid_guard));
 
         Ok(CoreProcessHandle {
             raw_pid,
@@ -6927,6 +6915,7 @@ impl CoreNode {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         let ctx = CoreAsyncCtx {
             handle: handle.clone(),

@@ -7678,6 +7678,7 @@ fn handle_inbound_beam_spawn_request(
         dictionary: Vec::new(),
         trace: Vec::new(),
         seq_token: child_seq.map(|(_, init)| init),
+        spawn_reply: None,
     });
 }
 

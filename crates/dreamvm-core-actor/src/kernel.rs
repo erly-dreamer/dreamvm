@@ -16,6 +16,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
@@ -38,7 +39,7 @@ use crate::io_port_driver::{PortCmdResult, PortControlStart, PortNotice};
 use crate::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use crate::{
     Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
-    MonitorEntry, apply_trace_flags, gate_bits,
+    MonitorEntry, ThreadStartGate, apply_trace_flags, gate_bits,
 };
 
 /// High-bit marker distinguishing process-alias `HDR_LOCAL_REF` IDs from ordinary `make_ref/0`
@@ -1780,6 +1781,154 @@ pub struct PendingSpawn {
     /// The `seq_trace` token the child starts holding, with its clock and
     /// last count, as a distributed spawn hands the requester's token over.
     pub seq_token: Option<(u64, u64, DetachedSeqTraceToken)>,
+    /// The `spawn_request` answer owed once the child exists, or `None` when the
+    /// spawner answers for itself or nobody asked.
+    pub spawn_reply: Option<PendingSpawnReply>,
+}
+
+/// Which `spawn_request` outcomes the requester asked to hear about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnReplyMode {
+    /// `{reply, yes}` (default): deliver both `ok` and `error` spawn replies.
+    Yes,
+    /// `{reply, no}`: suppress all `{spawn_reply, ...}` messages.
+    No,
+    /// `{reply, error_only}`: deliver `{spawn_reply, ..., error, Reason}` only (`erpc:call`).
+    ErrorOnly,
+    /// `{reply, success_only}`: deliver `{spawn_reply, ..., ok, Pid}` only.
+    SuccessOnly,
+}
+
+/// The `{ReplyTag, ReqRef, ok, Child}` message a [`PendingSpawn`] owes its requester.
+#[derive(Clone, Debug)]
+pub struct PendingSpawnReply {
+    pub requester_pid: RawWord,
+    /// `spawn_reply`, or the term `{reply_tag, Tag}` chose.
+    pub reply_tag: DetachedTerm,
+    pub req_ref_id: u64,
+    pub reply_mode: SpawnReplyMode,
+    /// The `seq_trace` token the reply carries when the requester's was active.
+    pub reply_seq_token: Option<DetachedSeqTraceToken>,
+}
+
+/// Releases a reserved pid, and the name registered to it, unless the spawn commits.
+#[must_use = "dropping the guard releases the pid"]
+pub struct PidReservationGuard<'a> {
+    dir: &'a PidSlotDirectory,
+    pid: RawWord,
+    armed: bool,
+}
+
+impl<'a> PidReservationGuard<'a> {
+    pub fn new(dir: &'a PidSlotDirectory, pid: RawWord) -> Self {
+        Self {
+            dir,
+            pid,
+            armed: true,
+        }
+    }
+}
+
+impl Drop for PidReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dir.release_pid(self.pid);
+        }
+    }
+}
+
+/// An observer installed before its child exists, which must be told when the
+/// child never will.
+pub trait BirthWatcher {
+    fn cancel(self);
+}
+
+/// [`SpawnCustody`] without a birth watcher.
+impl BirthWatcher for core::convert::Infallible {
+    fn cancel(self) {
+        match self {}
+    }
+}
+
+struct GatedThread<'a> {
+    gate: ThreadStartGate,
+    join: JoinHandle<()>,
+    retain: Box<dyn FnOnce(JoinHandle<()>) + Send + 'a>,
+}
+
+/// Everything a spawner holds for a child that is not queued yet.
+///
+/// [`SchedulerShardDir::enqueue_spawn_with_custody`] hands it over in the same
+/// critical section that queues the child. Dropped before that, it aborts and
+/// joins the waiting thread, cancels the watcher, and releases the pid.
+#[must_use = "dropping the custody rolls the spawn back"]
+pub struct SpawnCustody<'a, W: BirthWatcher = core::convert::Infallible> {
+    pid_guard: PidReservationGuard<'a>,
+    birth_watcher: Option<W>,
+    thread: Option<GatedThread<'a>>,
+}
+
+impl<'a> SpawnCustody<'a> {
+    pub fn new(pid_guard: PidReservationGuard<'a>) -> Self {
+        Self::with_birth_watcher(pid_guard, None)
+    }
+}
+
+impl<'a, W: BirthWatcher> SpawnCustody<'a, W> {
+    pub fn with_birth_watcher(
+        pid_guard: PidReservationGuard<'a>,
+        birth_watcher: Option<W>,
+    ) -> Self {
+        Self {
+            pid_guard,
+            birth_watcher,
+            thread: None,
+        }
+    }
+
+    /// Adds the child's OS thread, which must run nothing of the child's until
+    /// [`ThreadStartGate::wait_to_start`] returns `true`. `retain` receives the
+    /// join handle once the gate opens, before the child's scheduler is woken.
+    pub fn hold_thread(
+        &mut self,
+        gate: ThreadStartGate,
+        join: JoinHandle<()>,
+        retain: impl FnOnce(JoinHandle<()>) + Send + 'a,
+    ) {
+        debug_assert!(self.thread.is_none(), "a child has one thread");
+        self.thread = Some(GatedThread {
+            gate,
+            join,
+            retain: Box::new(retain),
+        });
+    }
+
+    /// Runs under the spawn inbox lock, so it only flips a flag.
+    fn commit_in_lock(&mut self) {
+        self.pid_guard.armed = false;
+    }
+
+    fn start_thread(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            thread.gate.release_go();
+            (thread.retain)(thread.join);
+        }
+    }
+}
+
+impl<W: BirthWatcher> Drop for SpawnCustody<'_, W> {
+    fn drop(&mut self) {
+        if !self.pid_guard.armed {
+            return;
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.gate.abort();
+            let _ = thread.join.join();
+        }
+        if let Some(watcher) = self.birth_watcher.take() {
+            watcher.cancel();
+        }
+    }
 }
 
 const SLOT_GEN_MASK: u32 = 0x3FFF;
@@ -3216,23 +3365,54 @@ impl SchedulerShardDir {
         if next_gen == 0 {
             next_gen = 1;
         }
-        self.free_slots.lock().unwrap().push((slot_idx, next_gen));
+        self.free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((slot_idx, next_gen));
         Some(residual)
     }
 
     #[inline]
     pub fn slot_arc(&self, slot_idx: u32) -> Option<Arc<PidSlot>> {
-        self.slots.read().unwrap().get(slot_idx as usize).cloned()
+        self.slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slot_idx as usize)
+            .cloned()
     }
 
     pub fn enqueue_spawn(&self, req: PendingSpawn) {
-        {
-            let mut guard = self.spawn_inbox.lock().unwrap();
-            guard.push(req);
-            self.has_spawns.store(true, Ordering::Release);
-        }
+        self.push_spawn(req, || {});
         self.ensure_worker_started();
         self.doorbell.notify();
+    }
+
+    /// [`Self::enqueue_spawn`] for a spawner that still holds `custody` of the
+    /// child. The scheduler takes over as the child is queued, so no unwind can
+    /// release a pid the scheduler may already run. Returns the birth watcher.
+    pub fn enqueue_spawn_with_custody<W: BirthWatcher>(
+        &self,
+        req: PendingSpawn,
+        mut custody: SpawnCustody<'_, W>,
+    ) -> Option<W> {
+        debug_assert_eq!(req.pid, custody.pid_guard.pid);
+        self.push_spawn(req, || custody.commit_in_lock());
+        custody.start_thread();
+        self.ensure_worker_started();
+        self.doorbell.notify();
+        custody.birth_watcher.take()
+    }
+
+    /// Queues `req` and runs `committed`, which must not fail, lock or drop
+    /// anything, before a worker can take it.
+    fn push_spawn(&self, req: PendingSpawn, committed: impl FnOnce()) {
+        let mut guard = self
+            .spawn_inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.push(req);
+        committed();
+        self.has_spawns.store(true, Ordering::Release);
     }
 
     #[inline(always)]
@@ -3281,7 +3461,10 @@ impl SchedulerShardDir {
         if !self.has_spawns.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.spawn_inbox.lock().unwrap();
+        let mut guard = self
+            .spawn_inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.has_spawns.store(false, Ordering::Release);
         core::mem::swap(&mut *guard, out);
     }
@@ -5575,7 +5758,10 @@ impl PidSlotDirectory {
     /// before its exit signals go out, as OTP's `erts_do_exit_process` unregisters
     /// before handling links, so a supervisor restarting on `EXIT` can reuse it.
     pub fn unregister_pid(&self, pid: RawWord) {
-        let mut reg = self.reg_names.lock().unwrap();
+        let mut reg = self
+            .reg_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(name_atom) = reg.1.remove(&pid.0) {
             reg.0.remove(&name_atom);
         }

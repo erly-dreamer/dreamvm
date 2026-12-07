@@ -1794,6 +1794,7 @@ impl CoreSubsystemHooks for SimNodeHooks {
             dictionary: Vec::new(),
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
 
         if want_link {

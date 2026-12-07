@@ -605,6 +605,7 @@ fn start_native_child<'call>(
             dictionary: parentage.dictionary,
             trace: Vec::new(),
             seq_token: None,
+            spawn_reply: None,
         });
         let child = env.ctx.brand_raw(child);
         return ok_tuple(env, child);
