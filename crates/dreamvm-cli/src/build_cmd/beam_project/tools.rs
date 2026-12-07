@@ -224,7 +224,7 @@ pub(super) fn resolve_pinned_tool(
         )));
     };
 
-    let snapshot = match ToolSnapshot::read(tool, candidate) {
+    let snapshot = match ToolSnapshot::read(tool, candidate, cache_root) {
         Ok(snapshot) => snapshot,
         Err(error) if allow_download => {
             return acquire_remote_tool(cache_root, tool, &version, &reference, producer_path)
@@ -355,6 +355,8 @@ fn acquire_remote_tool(
         executable,
         remote_tool_mode(),
         PathBuf::from(&artifact.url),
+        std::env::consts::EXE_SUFFIX.to_owned(),
+        cache_root,
     )
     .map_err(|error| error.to_string())?;
     verify_tool_version(tool, version, &snapshot, producer_path)
@@ -373,11 +375,31 @@ fn remote_tool_mode() -> Option<u32> {
     None
 }
 
+/// The file-name suffix a tool keeps when copied: its own extension (so a `.cmd` or `.bat`
+/// wrapper is not run as another file type), else the platform's executable suffix.
+fn executable_suffix(source: &Path) -> String {
+    source
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|extension| {
+            !extension.is_empty() && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+        })
+        .map_or_else(
+            || std::env::consts::EXE_SUFFIX.to_owned(),
+            |extension| format!(".{extension}"),
+        )
+}
+
 /// One private copy of a tool's bytes. The version check runs the staged copy
 /// and publication stores these same bytes, so what was verified is exactly
-/// what is cached even if the source path changes in between.
+/// what is cached even if the source path changes in between. The copy is staged inside the
+/// cache, beside where the tool is finally kept: the system temporary directory may be mounted
+/// without permission to execute, and a tool that cannot run there could still run from the
+/// cache.
 struct ToolSnapshot {
     bytes: Vec<u8>,
+    /// The file-name suffix the staged and cached copies carry, see [`executable_suffix`].
+    suffix: String,
     /// The source's permission bits (Unix); the cached object keeps them.
     mode: Option<u32>,
     /// Where the bytes came from, for diagnostics.
@@ -387,7 +409,7 @@ struct ToolSnapshot {
 }
 
 impl ToolSnapshot {
-    fn read(tool: &PinnedTool, source: &Path) -> Result<Self, BuildError> {
+    fn read(tool: &PinnedTool, source: &Path, cache_root: &Path) -> Result<Self, BuildError> {
         let unreadable = |error: &dyn std::fmt::Display| {
             BuildError::BadProducer(format!(
                 "cannot read {} candidate {}: {error}",
@@ -396,10 +418,10 @@ impl ToolSnapshot {
             ))
         };
         let file = std::fs::File::open(source).map_err(|error| unreadable(&error))?;
-        let metadata = file.metadata().map_err(|error| unreadable(&error))?;
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt as _;
+            let metadata = file.metadata().map_err(|error| unreadable(&error))?;
             Some(metadata.permissions().mode())
         };
         #[cfg(not(unix))]
@@ -413,7 +435,14 @@ impl ToolSnapshot {
                 "it exceeds the {MAX_REMOTE_TOOL_EXECUTABLE_BYTES} byte limit"
             )));
         }
-        Self::stage(tool, bytes, mode, source.to_path_buf())
+        Self::stage(
+            tool,
+            bytes,
+            mode,
+            source.to_path_buf(),
+            executable_suffix(source),
+            cache_root,
+        )
     }
 
     fn stage(
@@ -421,18 +450,23 @@ impl ToolSnapshot {
         bytes: Vec<u8>,
         mode: Option<u32>,
         origin: PathBuf,
+        suffix: String,
+        cache_root: &Path,
     ) -> Result<Self, BuildError> {
-        let directory = tempfile::Builder::new()
-            .prefix("dreamvm-tool-")
-            .tempdir()
+        let staging = cache_root.join("staging");
+        let directory = std::fs::create_dir_all(&staging)
+            .and_then(|()| {
+                tempfile::Builder::new()
+                    .prefix("dreamvm-tool-")
+                    .tempdir_in(&staging)
+            })
             .map_err(|error| {
                 BuildError::BadProducer(format!(
-                    "cannot create a temporary tool directory: {error}"
+                    "cannot create a staging directory in {}: {error}",
+                    staging.display()
                 ))
             })?;
-        let mut file_name = std::ffi::OsString::from(tool.name);
-        file_name.push(std::env::consts::EXE_SUFFIX);
-        let staged = directory.path().join(file_name);
+        let staged = directory.path().join(format!("{}{suffix}", tool.name));
         let stage_error = |action: &str, error: std::io::Error| {
             BuildError::BadProducer(format!("cannot {action} {}: {error}", staged.display()))
         };
@@ -445,6 +479,7 @@ impl ToolSnapshot {
         }
         Ok(Self {
             bytes,
+            suffix,
             mode,
             origin,
             staged,
@@ -587,17 +622,32 @@ fn cached_tool(
             reference.display()
         ));
     }
-    let digest = std::fs::read_to_string(reference)
-        .map_err(|error| format!("cannot read {}: {error}", reference.display()))?
+    let recorded = std::fs::read_to_string(reference)
+        .map_err(|error| format!("cannot read {}: {error}", reference.display()))?;
+    // The digest, then the file-name suffix when it is not the platform's executable suffix.
+    let (digest, suffix) = recorded
         .trim()
-        .to_string();
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        .split_at_checked(64)
+        .unwrap_or((recorded.trim(), ""));
+    let suffix_is_valid = suffix.is_empty()
+        || suffix
+            .strip_prefix('.')
+            .is_some_and(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()));
+    if digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !suffix_is_valid
+    {
         return Err(format!(
             "{} does not contain a SHA-256 digest",
             reference.display()
         ));
     }
-    let object = tool_object_path(cache_root, tool.name, &digest);
+    let suffix = if suffix.is_empty() {
+        std::env::consts::EXE_SUFFIX
+    } else {
+        suffix
+    };
+    let object = tool_object_path(cache_root, tool.name, digest, suffix);
     let object_type = std::fs::symlink_metadata(&object)
         .map_err(|error| format!("cannot inspect {}: {error}", object.display()))?
         .file_type();
@@ -671,7 +721,7 @@ fn import_tool(
     reference: &Path,
 ) -> Result<PathBuf, BuildError> {
     let digest = sha256_hex(&snapshot.bytes);
-    let object = tool_object_path(cache_root, tool.name, &digest);
+    let object = tool_object_path(cache_root, tool.name, &digest, &snapshot.suffix);
     write_cached_executable(&object, &snapshot.bytes, snapshot.mode).map_err(|error| {
         BuildError::BadProducer(format!(
             "cannot cache pinned {} {version} at {}: {error}",
@@ -679,7 +729,19 @@ fn import_tool(
             object.display()
         ))
     })?;
-    write_atomic(reference, format!("{digest}\n").as_bytes(), None).map_err(|error| {
+    // The suffix is recorded only when it differs from the platform default, as older entries
+    // have it.
+    let recorded_suffix = if snapshot.suffix == std::env::consts::EXE_SUFFIX {
+        ""
+    } else {
+        snapshot.suffix.as_str()
+    };
+    write_atomic(
+        reference,
+        format!("{digest}{recorded_suffix}\n").as_bytes(),
+        None,
+    )
+    .map_err(|error| {
         BuildError::BadProducer(format!(
             "cannot record pinned {} {version} provenance at {}: {error}",
             tool.label,
@@ -689,13 +751,11 @@ fn import_tool(
     Ok(object)
 }
 
-fn tool_object_path(cache_root: &Path, name: &str, digest: &str) -> PathBuf {
-    let mut executable = std::ffi::OsString::from(name);
-    executable.push(std::env::consts::EXE_SUFFIX);
+fn tool_object_path(cache_root: &Path, name: &str, digest: &str, suffix: &str) -> PathBuf {
     cache_root
         .join("objects/sha256")
         .join(digest)
-        .join(executable)
+        .join(format!("{name}{suffix}"))
 }
 
 /// Digest a file without holding its contents in memory.
@@ -865,7 +925,7 @@ mod tests {
         let verified = std::fs::read(&source).unwrap();
         let path = std::env::join_paths([host.path()]).unwrap();
 
-        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source).unwrap();
+        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source, cache.path()).unwrap();
         verify_tool_version(&GLEAM_TOOL, "1.19.2", &snapshot, &path).unwrap();
         write_gleam(&source, "9.9.9", 0o755);
         let reference = cache.path().join("gleam.ref");
@@ -887,7 +947,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let source = host.path().join("gleam");
         write_gleam(&source, "1.19.2", 0o640);
-        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source).unwrap();
+        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source, cache.path()).unwrap();
         let reference = cache.path().join("gleam.ref");
         let object =
             import_tool(cache.path(), &GLEAM_TOOL, "1.19.2", &snapshot, &reference).unwrap();
@@ -901,10 +961,48 @@ mod tests {
         assert_eq!(names, [std::ffi::OsString::from("gleam")]);
     }
 
+    /// Verification runs a copy staged inside the cache, not in the system temporary directory,
+    /// and a wrapper keeps the extension it was found with through staging and caching.
+    #[test]
+    fn staging_is_inside_the_cache_and_keeps_the_candidates_extension() {
+        let host = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let source = host.path().join("gleam.cmd");
+        write_gleam(&source, "1.19.2", 0o755);
+        let path = std::env::join_paths([host.path()]).unwrap();
+
+        let snapshot = ToolSnapshot::read(&GLEAM_TOOL, &source, cache.path()).unwrap();
+        assert!(
+            snapshot.staged.starts_with(cache.path()),
+            "{:?}",
+            snapshot.staged
+        );
+        assert_eq!(snapshot.staged.file_name().unwrap(), "gleam.cmd");
+        verify_tool_version(&GLEAM_TOOL, "1.19.2", &snapshot, &path).unwrap();
+
+        let reference = cache.path().join("tools/gleam/ref.sha256");
+        let object =
+            import_tool(cache.path(), &GLEAM_TOOL, "1.19.2", &snapshot, &reference).unwrap();
+        assert_eq!(object.file_name().unwrap(), "gleam.cmd");
+        assert_eq!(
+            cached_tool(cache.path(), &GLEAM_TOOL, &reference),
+            Ok(Some(object)),
+            "a later build finds the wrapper under the extension it was cached with"
+        );
+        drop(snapshot);
+        assert_eq!(
+            std::fs::read_dir(cache.path().join("staging"))
+                .unwrap()
+                .count(),
+            0,
+            "the staged copy is removed with its snapshot"
+        );
+    }
+
     #[test]
     fn unreadable_candidate_is_reported_before_any_cache_write() {
         let host = tempfile::tempdir().unwrap();
-        let error = ToolSnapshot::read(&GLEAM_TOOL, &host.path().join("missing"))
+        let error = ToolSnapshot::read(&GLEAM_TOOL, &host.path().join("missing"), host.path())
             .err()
             .expect("a missing candidate cannot be snapshotted")
             .to_string();

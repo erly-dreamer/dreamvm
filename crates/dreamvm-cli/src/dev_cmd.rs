@@ -1955,6 +1955,10 @@ fn application_load_ok(reply: &OwnedTerm) -> bool {
 /// code path untouched. A later failure names the phase and what was already published; the
 /// directory stays mounted, and mounting it again is safe. `app` is the application the
 /// directory's resource file names; `None` mounts a library without starting anything.
+///
+/// # Errors
+///
+/// Names the phase that failed and what the failed mount left in place.
 pub fn hot_mount_dep_ebin_on_node(
     node: &Node,
     code_path: Option<&Arc<std::sync::RwLock<CodePath>>>,
@@ -1962,6 +1966,44 @@ pub fn hot_mount_dep_ebin_on_node(
     app: Option<&str>,
     ebin: &Path,
 ) -> Result<DepMount, String> {
+    hot_mount_dep_ebins_on_node(node, code_path, code_view, &[(app, ebin)])
+        .pop()
+        .unwrap_or_else(|| Err("no dependency was mounted".to_owned()))
+}
+
+/// Mounts a batch of dependency directories, as [`hot_mount_dep_ebin_on_node`] does for one.
+///
+/// Every directory is published before any application starts, so an application that needs
+/// another one from the same batch finds its directory on the code path whatever order they
+/// are listed in. The results are in the order of `deps`.
+pub fn hot_mount_dep_ebins_on_node(
+    node: &Node,
+    code_path: Option<&Arc<std::sync::RwLock<CodePath>>>,
+    code_view: Option<&dreamvm_core_exec::CodeServerView>,
+    deps: &[(Option<&str>, &Path)],
+) -> Vec<Result<DepMount, String>> {
+    let published: Vec<Result<Option<OwnedTerm>, String>> = deps
+        .iter()
+        .map(|&(app, ebin)| publish_dep_ebin(node, code_path, code_view, app, ebin))
+        .collect();
+    deps.iter()
+        .zip(published)
+        .map(|(&(app, _), published)| match published? {
+            None => Ok(DepMount::Library),
+            Some(app_term) => start_dep_application(node, app.unwrap_or_default(), &app_term),
+        })
+        .collect()
+}
+
+/// Loads the modules of `ebin` and puts it on the code path. The application term is returned
+/// for the caller to start once the whole batch is published.
+fn publish_dep_ebin(
+    node: &Node,
+    code_path: Option<&Arc<std::sync::RwLock<CodePath>>>,
+    code_view: Option<&dreamvm_core_exec::CodeServerView>,
+    app: Option<&str>,
+    ebin: &Path,
+) -> Result<Option<OwnedTerm>, String> {
     let app_term = app
         .map(|name| {
             Atom::from_utf8(name.as_bytes())
@@ -2024,16 +2066,18 @@ pub fn hot_mount_dep_ebin_on_node(
             ebin.display()
         ));
     }
+    Ok(app_term)
+}
 
-    let Some(app_term) = app_term else {
-        return Ok(DepMount::Library);
-    };
-    let app = app.unwrap_or_default();
+/// Loads and starts `app`. A start that fails unloads the descriptor this attempt loaded, so a
+/// corrected resource file loads afresh on the next attempt instead of reporting
+/// `already_loaded` and starting from the old one.
+fn start_dep_application(node: &Node, app: &str, app_term: &OwnedTerm) -> Result<DepMount, String> {
     let reply = node
         .eval_blocking::<OwnedTerm, OwnedTerm>(
             "application",
             "load",
-            std::slice::from_ref(&app_term),
+            std::slice::from_ref(app_term),
             Duration::from_secs(3),
         )
         .map_err(|err| {
@@ -2046,8 +2090,22 @@ pub fn hot_mount_dep_ebin_on_node(
             "application:load/1 rejected `{app}`: {reply:?} (modules and code path are in place)"
         ));
     }
-    eval_ensure_all_started(node, &app_term, Duration::from_secs(5)).map_err(|err| {
-        format!("cannot start `{app}`: {err} (modules and code path are in place)")
+    let loaded_here = reply.as_atom().is_some();
+    eval_ensure_all_started(node, app_term, Duration::from_secs(5)).map_err(|err| {
+        let unloaded = if loaded_here {
+            match node.eval_blocking::<OwnedTerm, OwnedTerm>(
+                "application",
+                "unload",
+                std::slice::from_ref(app_term),
+                Duration::from_secs(3),
+            ) {
+                Ok(_) => "; its descriptor is unloaded".to_owned(),
+                Err(unload_err) => format!("; unloading its descriptor failed: {unload_err}"),
+            }
+        } else {
+            String::new()
+        };
+        format!("cannot start `{app}`: {err} (modules and code path are in place{unloaded})")
     })?;
     Ok(DepMount::Started)
 }
@@ -2059,34 +2117,63 @@ pub fn hot_mount_dep_ebin_on_node(
 /// A dependency `ebin` directory found under the build output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredDep {
-    /// The application its resource file names, or `None` for a directory without one (a plain
-    /// library), which is mounted but never started.
-    pub app: Option<String>,
+    /// The application its resource file names, `None` for a directory without one (a plain
+    /// library, which is mounted but never started), or why the directory's resource files
+    /// cannot say.
+    pub app: Result<Option<String>, String>,
     pub ebin: PathBuf,
 }
 
 /// The application an `ebin` directory holds: the stem of its only `*.app` resource file, or,
 /// among several, the one named like the directory (ignoring a `-version` suffix). OTP loads
 /// an application by that file name, not by the directory's name.
-fn application_in_ebin(ebin: &Path) -> Option<String> {
-    let mut stems: Vec<String> = std::fs::read_dir(ebin)
-        .ok()?
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension()? == "app").then(|| path.file_stem()?.to_str().map(str::to_owned))?
-        })
-        .collect();
+///
+/// No resource file is `Ok(None)`, a plain library. A directory that cannot be read, a resource
+/// that is not a regular file, or several resources none of which names the directory are
+/// errors, so the dependency is reported rather than mounted as a library.
+fn application_in_ebin(ebin: &Path) -> Result<Option<String>, String> {
+    let read_error = |err: std::io::Error| format!("cannot read {}: {err}", ebin.display());
+    let mut stems = Vec::new();
+    for entry in std::fs::read_dir(ebin).map_err(read_error)? {
+        let path = entry.map_err(read_error)?.path();
+        if path.extension().is_none_or(|ext| ext != "app") {
+            continue;
+        }
+        let kind = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?
+            .file_type();
+        if !kind.is_file() {
+            return Err(format!(
+                "{} is not a regular file, so the application it names cannot be started",
+                path.display()
+            ));
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("{} is not a UTF-8 file name", path.display()))?;
+        stems.push(stem.to_owned());
+    }
     stems.sort();
     if stems.len() <= 1 {
-        return stems.pop();
+        return Ok(stems.pop());
     }
-    let directory = ebin.parent()?.file_name()?.to_str()?;
+    let directory = ebin
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
     let directory = directory
         .rsplit_once('-')
         .map_or(directory, |(name, _)| name);
-    stems.into_iter().find(|stem| stem == directory)
+    if stems.iter().any(|stem| stem == directory) {
+        return Ok(Some(directory.to_owned()));
+    }
+    Err(format!(
+        "{} holds several application resources ({}) and none is named `{directory}`",
+        ebin.display(),
+        stems.join(", ")
+    ))
 }
 
 /// Discovers newly compiled `_build/<env>/lib/*/ebin` or `build/dev/erlang/*/ebin` directories
@@ -2132,18 +2219,19 @@ fn live_local_pid(
     dreamvm_core_word::erly_bridge::local_raw_word_to_erly_pid(word, &node, creation).ok()
 }
 
-/// Which build of a dependency's `ebin` was mounted: the directory itself and the `.beam` files
-/// in it. A producer that deletes and recreates the directory changes the identity, and one
+/// Which build of a dependency's `ebin` was mounted: the directory itself and the `.beam` and
+/// `.app` files in it. A producer that deletes and recreates the directory changes the identity, and one
 /// that rewrites it in place changes the files, so a rebuilt generation at the same path is
 /// told apart from the one already mounted. Each file carries a hash of its bytes, because a
-/// same-size rewrite can keep its modification time.
+/// same-size rewrite can keep its modification time. The resource file counts, so correcting
+/// only the descriptor of an application that failed to start is a new build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct EbinStamp {
     dir: DirIdentity,
-    beams: Vec<BeamStamp>,
+    files: Vec<FileStamp>,
 }
 
-type BeamStamp = (std::ffi::OsString, u64, Option<std::time::SystemTime>, u64);
+type FileStamp = (std::ffi::OsString, u64, Option<std::time::SystemTime>, u64);
 
 #[cfg(unix)]
 type DirIdentity = (u64, u64);
@@ -2160,11 +2248,16 @@ impl EbinStamp {
         });
         #[cfg(not(unix))]
         let dir = dir.and_then(|meta| meta.modified().ok());
-        let mut beams: Vec<_> = std::fs::read_dir(ebin)
+        let mut files: Vec<_> = std::fs::read_dir(ebin)
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "beam"))
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "beam" || ext == "app")
+            })
             .filter_map(|entry| {
                 let meta = entry.metadata().ok()?;
                 let bytes = std::fs::read(entry.path()).unwrap_or_default();
@@ -2176,8 +2269,8 @@ impl EbinStamp {
                 ))
             })
             .collect();
-        beams.sort();
-        Self { dir, beams }
+        files.sort();
+        Self { dir, files }
     }
 }
 
@@ -2191,7 +2284,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// A dependency `ebin` that has to be mounted, with the stamp to record once it is.
 #[derive(Debug, PartialEq, Eq)]
 struct DepEbin {
-    app: Option<String>,
+    app: Result<Option<String>, String>,
     ebin: PathBuf,
     stamp: EbinStamp,
 }
@@ -2348,8 +2441,14 @@ fn html_escape(input: &str) -> String {
     out
 }
 
+/// Longest the overlay worker spends reading one request before it answers with what arrived.
+const OVERLAY_REQUEST_DEADLINE: Duration = Duration::from_millis(250);
+
 /// Longest the overlay worker spends delivering one response before it gives the client up.
 const OVERLAY_RESPONSE_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Longest a single socket call waits, so the stop flag is seen between slices.
+const OVERLAY_IO_SLICE: Duration = Duration::from_millis(50);
 
 /// What the overlay's worker thread reports about itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2374,45 +2473,103 @@ pub struct DevOverlayServer {
 }
 
 /// Whether an `accept` error concerns one connection rather than the listener.
-fn accept_error_is_recoverable(kind: std::io::ErrorKind) -> bool {
-    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, TimedOut};
+///
+/// Linux reports errors already pending on the new connection from `accept` itself (see
+/// accept(2)): the client went away or its network failed, and the listener is fine.
+fn accept_error_is_recoverable(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{
+        ConnectionAborted, ConnectionReset, Interrupted, TimedOut, WouldBlock,
+    };
+    if matches!(
+        err.kind(),
+        Interrupted | ConnectionAborted | ConnectionReset | TimedOut | WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(raw) = err.raw_os_error() {
+        use rustix::io::Errno;
+        return [
+            Errno::PROTO,
+            Errno::NOPROTOOPT,
+            Errno::HOSTDOWN,
+            Errno::NONET,
+            Errno::HOSTUNREACH,
+            Errno::OPNOTSUPP,
+            Errno::NETUNREACH,
+            Errno::NETDOWN,
+        ]
+        .iter()
+        .any(|errno| errno.raw_os_error() == raw);
+    }
+    false
+}
+
+/// Whether a socket error is the call timing out rather than failing.
+fn is_retryable(err: &std::io::Error) -> bool {
     matches!(
-        kind,
-        Interrupted | ConnectionAborted | ConnectionReset | TimedOut
+        err.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
     )
 }
 
-/// Writes all of `bytes` to `writer`, giving up once `deadline` passes. `writer` is expected to
-/// time out its own calls (a socket with a write timeout), so the deadline is checked between
-/// attempts rather than interrupting one.
+/// Writes all of `bytes` to `writer`, giving up once `deadline` passes. Before each attempt
+/// `before_each` receives the time that is left and arms the writer's own timeout with it (and
+/// may refuse to continue), so a stalled peer costs at most one slice past the deadline.
 fn write_before(
     writer: &mut impl Write,
     mut bytes: &[u8],
     deadline: Instant,
+    before_each: &mut dyn FnMut(Duration) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        before_each(remaining)?;
         match writer.write(bytes) {
             Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
             Ok(written) => bytes = &bytes[written..],
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::Interrupted
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(std::io::ErrorKind::TimedOut.into());
-                }
-            }
+            Err(err) if is_retryable(&err) => {}
             Err(err) => return Err(err),
-        }
-        if !bytes.is_empty() && Instant::now() >= deadline {
-            return Err(std::io::ErrorKind::TimedOut.into());
         }
     }
     Ok(())
+}
+
+/// Reads into `buf` until the end of the request header, a full buffer, end of input, or
+/// `deadline`, whichever comes first, and returns how many bytes arrived. `before_each` is as in
+/// [`write_before`]. The deadline covers the whole request, so a client that sends a byte at a
+/// time cannot hold the worker past it.
+fn read_request_before(
+    reader: &mut impl Read,
+    buf: &mut [u8],
+    deadline: Instant,
+    before_each: &mut dyn FnMut(Duration) -> std::io::Result<()>,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        before_each(remaining)?;
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(err) if is_retryable(&err) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(total)
 }
 
 impl DevOverlayServer {
@@ -2516,25 +2673,43 @@ fn serve_overlay(
 ) {
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                let mut req_buf = [0u8; 1024];
-                let mut total = 0usize;
-                while total < req_buf.len() {
-                    match stream.read(&mut req_buf[total..]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total += n;
-                            if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
+            Ok((stream, _)) => {
+                let record = |what: &str, err: &std::io::Error| {
+                    if !stop.load(Ordering::Acquire) {
+                        health
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .last_response_error = Some(format!("{what}: {err}"));
                     }
+                };
+                // Every socket call is armed with the time left and checks the stop flag, so
+                // neither a trickling nor a stalled client delays teardown by more than a slice.
+                let armed = |remaining: Duration, set: &dyn Fn(Duration) -> std::io::Result<()>| {
+                    if stop.load(Ordering::Acquire) {
+                        return Err(std::io::Error::other("the overlay is stopping"));
+                    }
+                    set(remaining.min(OVERLAY_IO_SLICE))
+                };
+                if let Err(err) = stream.set_nonblocking(false) {
+                    record("connection setup", &err);
+                    continue;
                 }
+                let mut req_buf = [0u8; 1024];
+                let mut socket = &stream;
+                let total = match read_request_before(
+                    &mut socket,
+                    &mut req_buf,
+                    Instant::now() + OVERLAY_REQUEST_DEADLINE,
+                    &mut |remaining| {
+                        armed(remaining, &|slice| stream.set_read_timeout(Some(slice)))
+                    },
+                ) {
+                    Ok(total) => total,
+                    Err(err) => {
+                        record("request", &err);
+                        continue;
+                    }
+                };
                 let req = String::from_utf8_lossy(&req_buf[..total]);
                 let path = req
                     .lines()
@@ -2569,23 +2744,23 @@ fn serve_overlay(
                     body.len()
                 );
                 let delivered = write_before(
-                    &mut stream,
+                    &mut socket,
                     resp.as_bytes(),
                     Instant::now() + OVERLAY_RESPONSE_DEADLINE,
+                    &mut |remaining| {
+                        armed(remaining, &|slice| stream.set_write_timeout(Some(slice)))
+                    },
                 )
-                .and_then(|()| stream.flush());
+                .and_then(|()| socket.flush());
                 if let Err(err) = delivered {
-                    health
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .last_response_error = Some(format!("{path}: {err}"));
+                    record(path, &err);
                 }
                 let _ = stream.shutdown(std::net::Shutdown::Write);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(e) if accept_error_is_recoverable(e.kind()) => {}
+            Err(e) if accept_error_is_recoverable(&e) => {}
             Err(e) => {
                 eprintln!("[dreamvm dev] error overlay listener stopped: {e}");
                 health.lock().unwrap_or_else(PoisonError::into_inner).ended = Some(e.to_string());
@@ -3952,6 +4127,9 @@ fn beam_outer_watch_loop(
     }
     // Dependencies built while no VM was live are mounted once one is.
     let mut dep_mounts_pending = false;
+    // Mounts that failed, with the build each failed on, and when to look for a corrected one.
+    let mut failed_mounts: BTreeMap<PathBuf, EbinStamp> = BTreeMap::new();
+    let mut dep_mount_retry_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(200));
@@ -4222,29 +4400,86 @@ fn beam_outer_watch_loop(
             };
             dep_mounts_pending |= ok;
         }
-        if dep_mounts_pending && let Some(live) = session.live_vm_handle() {
-            dep_mounts_pending = false;
-            for dep in refresh_dep_ebins(root, &mut mounted_ebins) {
-                let label = dep.app.as_deref().unwrap_or("library");
-                match hot_mount_dep_ebin_on_node(
-                    &live.node,
-                    live.code_path.as_ref(),
-                    live.code_view.as_ref(),
-                    dep.app.as_deref(),
-                    &dep.ebin,
-                ) {
-                    Ok(_) => {
-                        eprintln!(
-                            "[dreamvm dev] hot-mounted dependency `{label}` ({})",
-                            dep.ebin.display()
-                        );
-                        mounted_ebins.insert(dep.ebin, dep.stamp);
-                    }
-                    Err(err) => eprintln!(
-                        "[dreamvm dev] cannot mount dependency `{label}` ({}): {err}; the next dependency change tries again",
-                        dep.ebin.display()
-                    ),
-                }
+        // A mount that failed is offered again once its files change (a corrected `.app`), or
+        // whenever a dependency build finishes.
+        let retry_due = dep_mount_retry_at.is_some_and(|at| Instant::now() >= at);
+        if (dep_mounts_pending || retry_due)
+            && let Some(live) = session.live_vm_handle()
+        {
+            let after_build = std::mem::take(&mut dep_mounts_pending);
+            dep_mount_retry_at = None;
+            failed_mounts.retain(|ebin, _| ebin.is_dir());
+            let batch: Vec<DepEbin> = refresh_dep_ebins(root, &mut mounted_ebins)
+                .into_iter()
+                .filter(|dep| after_build || failed_mounts.get(&dep.ebin) != Some(&dep.stamp))
+                .collect();
+            mount_dep_batch(&live, batch, &mut mounted_ebins, &mut failed_mounts);
+            if !failed_mounts.is_empty() {
+                dep_mount_retry_at = Some(Instant::now() + RUST_RELOAD_RETRY);
+            }
+        }
+    }
+}
+
+/// Mounts `batch` on the live VM, recording each directory that mounted in `mounted` and each
+/// that did not in `failed` with the build it failed on.
+fn mount_dep_batch(
+    live: &LiveVmDevHandle,
+    batch: Vec<DepEbin>,
+    mounted: &mut BTreeMap<PathBuf, EbinStamp>,
+    failed: &mut BTreeMap<PathBuf, EbinStamp>,
+) {
+    let mut mountable = Vec::new();
+    for dep in batch {
+        match &dep.app {
+            Err(err) => {
+                eprintln!(
+                    "[dreamvm dev] cannot mount dependency ({}): {err}; fix it and the mount is tried again",
+                    dep.ebin.display()
+                );
+                failed.insert(dep.ebin, dep.stamp);
+            }
+            Ok(_) => mountable.push(dep),
+        }
+    }
+    let targets: Vec<(Option<&str>, &Path)> = mountable
+        .iter()
+        .map(|dep| {
+            (
+                dep.app.as_ref().ok().and_then(|app| app.as_deref()),
+                dep.ebin.as_path(),
+            )
+        })
+        .collect();
+    let results = hot_mount_dep_ebins_on_node(
+        &live.node,
+        live.code_path.as_ref(),
+        live.code_view.as_ref(),
+        &targets,
+    );
+    for (dep, result) in mountable.into_iter().zip(results) {
+        let label = dep
+            .app
+            .as_ref()
+            .ok()
+            .and_then(|app| app.as_deref())
+            .unwrap_or("library")
+            .to_owned();
+        match result {
+            Ok(_) => {
+                eprintln!(
+                    "[dreamvm dev] hot-mounted dependency `{label}` ({})",
+                    dep.ebin.display()
+                );
+                failed.remove(&dep.ebin);
+                mounted.insert(dep.ebin, dep.stamp);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[dreamvm dev] cannot mount dependency `{label}` ({}): {err}; the next dependency change tries again",
+                    dep.ebin.display()
+                );
+                failed.insert(dep.ebin, dep.stamp);
             }
         }
     }
@@ -7270,6 +7505,7 @@ mod watcher_and_project_tests {
             &mut StalledWriter,
             b"response",
             Instant::now() + Duration::from_millis(50),
+            &mut |_| Ok(()),
         )
         .expect_err("a stalled client cannot take the response");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
@@ -7280,6 +7516,7 @@ mod watcher_and_project_tests {
             &mut trickle,
             b"response",
             Instant::now() + Duration::from_secs(5),
+            &mut |_| Ok(()),
         )
         .expect("progress completes the response");
         assert_eq!(trickle.0, b"response");
@@ -7289,14 +7526,103 @@ mod watcher_and_project_tests {
     fn only_per_connection_accept_errors_keep_the_overlay_listener_serving() {
         use std::io::ErrorKind::{
             ConnectionAborted, ConnectionReset, Interrupted, InvalidInput, OutOfMemory,
-            PermissionDenied, TimedOut,
+            PermissionDenied, TimedOut, WouldBlock,
         };
-        for kind in [Interrupted, ConnectionAborted, ConnectionReset, TimedOut] {
-            assert!(accept_error_is_recoverable(kind), "{kind:?}");
+        for kind in [
+            Interrupted,
+            ConnectionAborted,
+            ConnectionReset,
+            TimedOut,
+            WouldBlock,
+        ] {
+            assert!(accept_error_is_recoverable(&kind.into()), "{kind:?}");
         }
         for kind in [InvalidInput, OutOfMemory, PermissionDenied] {
-            assert!(!accept_error_is_recoverable(kind), "{kind:?}");
+            assert!(!accept_error_is_recoverable(&kind.into()), "{kind:?}");
         }
+    }
+
+    /// Linux hands the network errors already pending on a new connection to `accept`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_connection_errors_from_accept_keep_the_overlay_listener_serving() {
+        use rustix::io::Errno;
+        for errno in [
+            Errno::PROTO,
+            Errno::NOPROTOOPT,
+            Errno::HOSTDOWN,
+            Errno::NONET,
+            Errno::HOSTUNREACH,
+            Errno::OPNOTSUPP,
+            Errno::NETUNREACH,
+            Errno::NETDOWN,
+        ] {
+            let err = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(accept_error_is_recoverable(&err), "{err}");
+        }
+        for errno in [Errno::MFILE, Errno::NOMEM, Errno::BADF, Errno::INVAL] {
+            let err = std::io::Error::from_raw_os_error(errno.raw_os_error());
+            assert!(!accept_error_is_recoverable(&err), "{err}");
+        }
+    }
+
+    /// A reader that yields one byte of a request header per call, slowly.
+    struct TrickleReader;
+
+    impl Read for TrickleReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(5));
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn an_overlay_request_trickled_past_its_deadline_is_cut_off() {
+        let started = Instant::now();
+        let mut buf = [0u8; 1024];
+        let total = read_request_before(
+            &mut TrickleReader,
+            &mut buf,
+            Instant::now() + Duration::from_millis(50),
+            &mut |_| Ok(()),
+        )
+        .expect("the deadline ends the request, it is not an error");
+        assert!(0 < total && total < buf.len(), "{total}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let refused = read_request_before(
+            &mut TrickleReader,
+            &mut buf,
+            Instant::now() + Duration::from_secs(5),
+            &mut |_| Err(std::io::Error::other("stopping")),
+        )
+        .expect_err("a refusal from the caller ends the read");
+        assert_eq!(refused.to_string(), "stopping");
+    }
+
+    #[test]
+    fn dropping_the_overlay_does_not_wait_for_a_client_trickling_its_request() {
+        let server = DevOverlayServer::start(0).expect("start overlay");
+        let mut client = std::net::TcpStream::connect(server.local_addr()).expect("connect");
+        // One byte every 40 ms never completes a header, and each byte beats a per-read timeout.
+        let trickler = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if client.write_all(b"G").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "drop took {:?}",
+            started.elapsed()
+        );
+        trickler.join().unwrap();
     }
 
     #[test]
@@ -7419,9 +7745,77 @@ mod watcher_and_project_tests {
         let fresh = mount_all(&mut mounted);
         assert_eq!(fresh.len(), 1);
         assert_eq!(
-            (fresh[0].app.as_deref(), &fresh[0].ebin),
-            (Some("jason"), &ebin)
+            (&fresh[0].app, &fresh[0].ebin),
+            (&Ok(Some("jason".to_owned())), &ebin)
         );
+    }
+
+    #[test]
+    fn an_application_resource_that_cannot_be_read_is_an_error_not_a_library() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ebin = root.path().join("dep/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+
+        // No resource file is a plain library; one names the application.
+        assert_eq!(application_in_ebin(&ebin), Ok(None));
+        std::fs::write(ebin.join("dep.app"), b"{application, dep, []}.\n").unwrap();
+        assert_eq!(application_in_ebin(&ebin), Ok(Some("dep".to_owned())));
+
+        // Several resources and none named like the directory.
+        std::fs::write(ebin.join("other.app"), b"{application, other, []}.\n").unwrap();
+        assert_eq!(application_in_ebin(&ebin), Ok(Some("dep".to_owned())));
+        std::fs::rename(root.path().join("dep"), root.path().join("renamed")).unwrap();
+        let error = application_in_ebin(&root.path().join("renamed/ebin")).unwrap_err();
+        assert!(
+            error.contains("dep, other") && error.contains("none is named"),
+            "{error}"
+        );
+
+        // A directory that cannot be read.
+        let error = application_in_ebin(&root.path().join("absent/ebin")).unwrap_err();
+        assert!(error.starts_with("cannot read"), "{error}");
+
+        // A resource that is not a regular file.
+        #[cfg(unix)]
+        {
+            let linked = root.path().join("linked/ebin");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::fs::write(
+                root.path().join("real.app"),
+                b"{application, linked, []}.\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(root.path().join("real.app"), linked.join("linked.app"))
+                .unwrap();
+            let error = application_in_ebin(&linked).unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+    }
+
+    #[test]
+    fn correcting_only_the_application_resource_is_a_new_build() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ebin = root.path().join("_build/default/lib/dep/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        std::fs::write(ebin.join("dep.beam"), b"beam").unwrap();
+        let app = ebin.join("dep.app");
+        std::fs::write(&app, b"{application, dep, [{mod, {broken, []}}]}.\n").unwrap();
+        let modified = std::fs::metadata(&app).unwrap().modified().unwrap();
+        let mut mounted = BTreeMap::new();
+        for dep in refresh_dep_ebins(root.path(), &mut mounted) {
+            mounted.insert(dep.ebin, dep.stamp);
+        }
+        assert!(refresh_dep_ebins(root.path(), &mut mounted).is_empty());
+
+        // The same size and modification time, with different bytes.
+        std::fs::write(&app, b"{application, dep, [{mod, {fixed_, []}}]}.\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&app)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(refresh_dep_ebins(root.path(), &mut mounted).len(), 1);
     }
 
     #[test]

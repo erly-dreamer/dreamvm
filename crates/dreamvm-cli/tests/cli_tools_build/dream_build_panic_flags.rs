@@ -64,7 +64,10 @@ fn an_abort_in_the_manifest_is_refused_and_names_the_manifest() {
 
 #[test]
 fn a_later_manifest_unwind_overrides_an_environment_abort() {
-    let (stderr, refused) = build(&[("RUSTFLAGS", "-C panic=abort")], "\"-C panic=unwind\"");
+    let (stderr, refused) = build(
+        &[("RUSTFLAGS", "-C panic=abort")],
+        "\"-C\", \"panic=unwind\"",
+    );
     assert!(!refused, "{stderr}");
 }
 

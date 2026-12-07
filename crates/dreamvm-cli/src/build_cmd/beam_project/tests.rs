@@ -318,7 +318,18 @@ fn offline_acquisition_rejects_a_host_tool_that_does_not_match_the_pin() {
         .to_string();
     assert!(error.contains("pinned version 1.19.2"), "{error}");
     assert!(error.contains("gleam 1.15.0"), "{error}");
-    assert!(std::fs::read_dir(cache.path()).unwrap().next().is_none());
+    // Nothing is published; only the empty directory the candidate was staged in remains.
+    let entries: Vec<_> = std::fs::read_dir(cache.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [std::ffi::OsString::from("staging")]);
+    assert!(
+        std::fs::read_dir(cache.path().join("staging"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }
 
 #[test]

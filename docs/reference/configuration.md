@@ -179,7 +179,7 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 | `default_features` | boolean | `true` | Passed as `--no-default-features` when `false`. |
 | `cargo_profile` | string | `"release"` | Cargo build profile (`"release"` or custom `[profile.<name>]`). |
 | `build_tool` | `"cargo" \| "zigbuild" \| "cross"` | `"cargo"` | Cargo driver used by `dreamvm build`. |
-| `rustflags` | array of strings | `[]` | Extra `RUSTFLAGS` tokens (`panic = "abort"` is refused). |
+| `rustflags` | array of strings | `[]` | Extra compiler arguments, one per entry and never split on spaces (`panic = "abort"` is refused). |
 | `companion_modules` | array of strings | `[]` | Pure-Rust `#[bif]` module names for `.beam` discovery stubs. |
 
 ### `[build]`

@@ -117,6 +117,34 @@ fn check_specs_reports_a_declared_code_path_that_is_missing() {
     assert!(!stderr.contains("present_ebin"), "{stderr}");
 }
 
+/// A declared `[[project.applications]]` entry without an `ebin` directory is reported, even
+/// when nothing needs compiling, instead of being filtered out of the roots and passing.
+#[test]
+fn check_specs_reports_a_declared_application_whose_ebin_is_missing() {
+    let tmp = support::tempdir("stage5-check-missing-app-ebin");
+    fs::create_dir_all(tmp.join("vendor/present/ebin")).unwrap();
+    fs::create_dir_all(tmp.join("vendor/absent")).unwrap();
+    fs::write(
+        tmp.join("dreamvm.toml"),
+        "[project]\nruntime = \"minimal\"\napplications = [\
+         { name = \"present\", version = \"1\", path = \"vendor/present\" }, \
+         { name = \"absent\", version = \"1\", path = \"vendor/absent\" }]\n",
+    )
+    .unwrap();
+    let mut check = Command::new(support::dream_bin());
+    check
+        .args(["check", "--specs", "--no-compile"])
+        .current_dir(&tmp);
+    let out = output_bounded(&mut check, Duration::from_secs(30));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("declared application `absent`") && stderr.contains("vendor/absent"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("`present`"), "{stderr}");
+}
+
 /// A manifest that does not parse is reported, not replaced by default discovery.
 #[test]
 fn check_reports_a_manifest_that_does_not_parse() {

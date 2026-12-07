@@ -205,8 +205,12 @@ fn prepare_mixed_rust_sdk(path: &Path) -> Result<(), String> {
     }
     crate::build_cmd::materialize_runtime_source(path)
         .map_err(|error| format!("cannot prepare the DREAM SDK: {error}"))?;
+    // `native_cargo` declares a standalone `[workspace]`, so the crate is its own workspace root
+    // and Cargo is not needed to find it.
+    let service = path.join("native/service");
     crate::init_cmd::ensure_cargo_sdk_patch_config(
-        &path.join("native/service"),
+        &service,
+        &service,
         &crate::init_cmd::bundled_source_root(2),
         &path.join(".dreamvm/source/dreamvm/Cargo.lock"),
         // The template depends on `dreamvm` alone.

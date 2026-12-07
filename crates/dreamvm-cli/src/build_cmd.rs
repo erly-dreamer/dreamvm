@@ -944,8 +944,9 @@ pub(crate) type RustFlag = (&'static str, String);
 
 /// The rustc flags Cargo will see for a build: the environment's (Cargo reads
 /// `CARGO_ENCODED_RUSTFLAGS`, else `RUSTFLAGS`, else `CARGO_BUILD_RUSTFLAGS`,
-/// and only the first one present) followed by the manifest's `rust.rustflags`.
-/// Flags from Cargo configuration files are not visible here.
+/// and only the first one present) followed by the manifest's `rust.rustflags`. Each manifest
+/// entry is one compiler argument, as in a Cargo configuration array, so `link-arg=/a b/c.ld`
+/// keeps its space. Flags from Cargo configuration files are not visible here.
 pub(crate) fn effective_rustflags(manifest_flags: &[String]) -> Vec<RustFlag> {
     let words = |source: &'static str, text: &str, separator: fn(char) -> bool| {
         text.split(separator)
@@ -963,13 +964,12 @@ pub(crate) fn effective_rustflags(manifest_flags: &[String]) -> Vec<RustFlag> {
     } else {
         Vec::new()
     };
-    for entry in manifest_flags {
-        flags.extend(words(
-            "rust.rustflags in dreamvm.toml",
-            entry,
-            char::is_whitespace,
-        ));
-    }
+    flags.extend(
+        manifest_flags
+            .iter()
+            .filter(|entry| !entry.trim().is_empty())
+            .map(|entry| ("rust.rustflags in dreamvm.toml", entry.clone())),
+    );
     flags
 }
 
@@ -5166,6 +5166,10 @@ fn run_cargo_build_in_target(
         .args(cargo_build_args(target, locked, target_dir, rust))
         .current_dir(dir)
         .stdout(Stdio::piped());
+    // Cargo leads its own process group, so stopping it can stop the compilers and build
+    // scripts it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     apply_manifest_rustflags(&mut command, &rust.rustflags);
     let mut child = command.spawn().map_err(|error| {
         eprintln!(
@@ -5194,8 +5198,9 @@ fn run_cargo_build_in_target(
 /// Stream Cargo's JSON messages from `child`'s piped stdout, forwarding
 /// diagnostics, and return the generated executable it reported.
 ///
-/// A read error stops and reaps the child before returning, so no output
-/// termination path leaves Cargo running unowned.
+/// A read error stops Cargo and what it started, and reaps it, before returning, so no output
+/// termination path leaves a compiler or build script writing into a build that is being
+/// rolled back.
 fn read_cargo_messages(
     child: &mut std::process::Child,
     driver: &str,
@@ -5203,8 +5208,7 @@ fn read_cargo_messages(
     use std::io::BufRead as _;
 
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_cargo(child);
         eprintln!("dreamvm build: `{driver}` output pipe was not available");
         return Err(EXIT_BUILD_FAILED);
     };
@@ -5213,8 +5217,7 @@ fn read_cargo_messages(
         let line = match line {
             Ok(line) => line,
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_cargo(child);
                 eprintln!("dreamvm build: cannot read `{driver}` output: {error}");
                 return Err(EXIT_BUILD_FAILED);
             }
@@ -5243,6 +5246,18 @@ fn read_cargo_messages(
         }
     }
     Ok(executable)
+}
+
+/// Kills Cargo's process group (Cargo leads it, see [`run_cargo_build_in_target`]) and reaps
+/// Cargo itself. The child is reaped only afterwards, so its group id cannot have been reused.
+fn stop_cargo(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    let _ = rustix::process::kill_process_group(
+        rustix::process::Pid::from_child(child),
+        rustix::process::Signal::KILL,
+    );
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn is_generated_binary_artifact(message: &serde_json::Value) -> bool {
@@ -5612,11 +5627,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cargo_output_read_error_stops_and_reaps_the_child() {
+    fn cargo_output_read_error_stops_and_reaps_the_child_and_its_descendants() {
+        use std::os::unix::process::CommandExt as _;
         use std::process::Stdio;
+        let scratch = tempfile::tempdir().unwrap();
+        let pid_file = scratch.path().join("descendant.pid");
+        // The descendant outlives a kill of the shell alone, as a build script outlives Cargo.
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; printf '\\377\\n'; wait",
+            pid_file.display()
+        );
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "printf '\\377\\n'; sleep 30"])
+            .args(["-c", &script])
             .stdout(Stdio::piped())
+            .process_group(0)
             .spawn()
             .unwrap();
         let started = std::time::Instant::now();
@@ -5629,6 +5653,23 @@ mod tests {
             child.try_wait().unwrap().is_some(),
             "the child must be reaped before the read error is reported"
         );
+
+        let descendant = std::fs::read_to_string(&pid_file).unwrap();
+        let descendant = descendant.trim();
+        // A killed process is gone, or a zombie until its new parent reaps it.
+        let gone = || {
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", descendant])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&stat.stdout).trim().is_empty()
+                || String::from_utf8_lossy(&stat.stdout).starts_with('Z')
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gone() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(gone(), "descendant {descendant} outlived the read error");
     }
 
     #[test]
@@ -6561,6 +6602,49 @@ mod tests {
             ),
         ];
         assert!(refuse_panic_abort(&cleared).is_ok());
+    }
+
+    #[test]
+    fn a_manifest_flag_entry_keeps_the_spaces_inside_it() {
+        let manifest = [
+            "-C",
+            "link-arg=/path with spaces/script.ld",
+            "  ",
+            "-Copt-level=2",
+        ]
+        .map(str::to_owned);
+        let words: Vec<String> = effective_rustflags(&manifest)
+            .into_iter()
+            .map(|(_, word)| word)
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "-C",
+                "link-arg=/path with spaces/script.ld",
+                "-Copt-level=2"
+            ]
+        );
+
+        let mut command = std::process::Command::new("cargo");
+        apply_manifest_rustflags(&mut command, &manifest);
+        let encoded = command
+            .get_envs()
+            .find(|(name, _)| *name == "CARGO_ENCODED_RUSTFLAGS")
+            .and_then(|(_, value)| value)
+            .expect("the manifest flags are encoded");
+        assert_eq!(
+            encoded
+                .to_str()
+                .unwrap()
+                .split('\u{1f}')
+                .collect::<Vec<_>>(),
+            [
+                "-C",
+                "link-arg=/path with spaces/script.ld",
+                "-Copt-level=2"
+            ]
+        );
     }
 
     #[test]

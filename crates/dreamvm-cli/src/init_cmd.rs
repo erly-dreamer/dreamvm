@@ -96,27 +96,37 @@ pub fn run(args: InitArgs) -> ExitCode {
 /// Materialize `<project_root>/.dreamvm/source` and write `.cargo/config.toml` `[patch.crates-io]`
 /// entries for `<cargo_dir>` (`native/` or project root) so `rust-analyzer`, `cargo check`,
 /// `cargo clippy`, and `cargo test` work out of the box without running `dreamvm build` first.
+///
+/// Cargo is asked about every manifest first, so one it cannot read fails the command before
+/// anything is written.
 pub(crate) fn materialize_sdk_patches_for_existing_cargo(
     project_root: &Path,
     layout: &DetectedProjectLayout,
 ) -> Result<(), String> {
+    let mut plans = Vec::new();
+    for (present, cargo_dir, depth) in [
+        (layout.has_native_cargo, project_root.join("native"), 1),
+        (layout.has_root_cargo, project_root.to_path_buf(), 0),
+    ] {
+        if present {
+            plans.push((
+                cargo_workspace_root(&cargo_dir)?,
+                sdk_patches_needed(&cargo_dir)?,
+                cargo_dir,
+                depth,
+            ));
+        }
+    }
+
     crate::build_cmd::materialize_runtime_source(project_root)?;
     ensure_gitignore_line(project_root, "/.dreamvm/")?;
-
-    if layout.has_native_cargo {
+    for (lock_dir, wanted, cargo_dir, depth) in plans {
         ensure_cargo_sdk_patch_config(
-            &project_root.join("native"),
-            &bundled_source_root(1),
+            &cargo_dir,
+            &lock_dir,
+            &bundled_source_root(depth),
             &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
-            &sdk_patches_needed(&project_root.join("native"))?,
-        )?;
-    }
-    if layout.has_root_cargo {
-        ensure_cargo_sdk_patch_config(
-            project_root,
-            &bundled_source_root(0),
-            &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
-            &sdk_patches_needed(project_root)?,
+            &wanted,
         )?;
     }
     Ok(())
@@ -142,15 +152,18 @@ pub(crate) const SDK_CRATES: [(&str, &str); 4] = [
 ];
 
 /// Adds `[patch.crates-io]` entries for `wanted` to `<cargo_dir>/.cargo/config.toml`, pointing at
-/// `<source_root>/crates/...`, and seeds `Cargo.lock` from `bundled_lock` when the Cargo workspace
-/// that contains `cargo_dir` has none. A member directory seeds the workspace root's lock, where Cargo
-/// reads and writes it, never a lock of its own.
+/// `<source_root>/crates/...`, and seeds `Cargo.lock` in `workspace_root` from `bundled_lock` when
+/// the Cargo workspace that contains `cargo_dir` has none. A member directory seeds the workspace
+/// root's lock, where Cargo reads and writes it, never a lock of its own. The caller names the
+/// root (see `cargo_workspace_root`, or the directory itself when its manifest declares a
+/// standalone `[workspace]`), so nothing here depends on Cargo running.
 ///
 /// An entry the config already has is the project's and is left as written. The config is edited
 /// in place, so its comments and layout survive, and replaced in one rename. A lock another writer
 /// publishes first is kept.
 pub(crate) fn ensure_cargo_sdk_patch_config(
     cargo_dir: &Path,
+    workspace_root: &Path,
     source_root: &Path,
     bundled_lock: &Path,
     wanted: &[(&str, &str)],
@@ -159,10 +172,9 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         write_patch_entries(cargo_dir, source_root, wanted)?;
     }
 
-    let lock_dir = cargo_workspace_root(cargo_dir)?;
-    let lock_path = lock_dir.join("Cargo.lock");
+    let lock_path = workspace_root.join("Cargo.lock");
     if !lock_path.exists() {
-        let mut seed = tempfile::NamedTempFile::new_in(&lock_dir)
+        let mut seed = tempfile::NamedTempFile::new_in(workspace_root)
             .map_err(|e| format!("cannot stage {}: {e}", lock_path.display()))?;
         let bundled = std::fs::read(bundled_lock)
             .map_err(|e| format!("cannot read {}: {e}", bundled_lock.display()))?;
@@ -171,21 +183,14 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         match seed.persist_noclobber(&lock_path) {
             Ok(_) => {}
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock_path)
-                {
-                    Ok(mut file) => {
-                        file.write_all(&bundled)
-                            .and_then(|()| file.sync_all())
-                            .map_err(|e| format!("cannot write {}: {e}", lock_path.display()))?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(format!("cannot write {}: {e}", lock_path.display())),
-                }
+            // The filesystem cannot link the staged file into place. Renaming it is the same
+            // all-or-nothing publication, so a failure leaves no partial lock behind.
+            Err(e) if !lock_path.exists() => {
+                e.file
+                    .persist(&lock_path)
+                    .map_err(|e| format!("cannot write {}: {}", lock_path.display(), e.error))?;
             }
+            Err(_) => {}
         }
     }
     Ok(())
@@ -366,9 +371,11 @@ fn sdk_patches_needed(cargo_dir: &Path) -> Result<Vec<(&'static str, &'static st
 
 /// Makes sure `.gitignore` ignores the project-root directory `entry` (written `/name/`).
 ///
-/// The directory counts as ignored when the last `.gitignore` line that names it (as `name`,
-/// `name/`, `/name` or `/name/`) is not a `!` negation, because the last matching rule decides.
-/// Otherwise `entry` is appended, which also overrides an earlier negation.
+/// The directory counts as ignored when the last `.gitignore` line that matches it is not a `!`
+/// negation, because the last matching rule decides. Lines match as `gitignore(5)` describes
+/// for a one-component path at the root: wildcards, character classes and escapes work, and
+/// leading spaces are part of the pattern. Otherwise `entry` is appended, which also overrides
+/// an earlier negation.
 pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<(), String> {
     let gitignore_path = project_root.join(".gitignore");
     let existing = if gitignore_path.exists() {
@@ -378,17 +385,7 @@ pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<
         String::new()
     };
     let name = entry.trim_matches('/');
-    let present = existing
-        .lines()
-        .map(str::trim)
-        .filter_map(|line| match line.strip_prefix('!') {
-            Some(pattern) => Some((true, pattern)),
-            None => (!line.starts_with('#')).then_some((false, line)),
-        })
-        // A slash inside the pattern names a nested path, not this directory.
-        .rfind(|(_, pattern)| pattern.trim_matches('/') == name)
-        .is_some_and(|(negated, _)| !negated);
-    if !present {
+    if !gitignore_ignores_root_dir(&existing, name) {
         let mut updated = existing;
         if !updated.is_empty() && !updated.ends_with('\n') {
             updated.push('\n');
@@ -399,6 +396,125 @@ pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<
             .map_err(|e| format!("cannot write {}: {e}", gitignore_path.display()))?;
     }
     Ok(())
+}
+
+/// Whether the `.gitignore` text `rules` ignores the directory `name` at the project root.
+fn gitignore_ignores_root_dir(rules: &str, name: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    rules
+        .lines()
+        .filter_map(|line| {
+            let line = strip_unescaped_trailing_spaces(line);
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (negated, pattern) = line
+                .strip_prefix('!')
+                .map_or((false, line), |pattern| (true, pattern));
+            root_dir_matches(pattern, &name).then_some(negated)
+        })
+        .next_back()
+        .is_some_and(|negated| !negated)
+}
+
+/// `line` without the trailing spaces `gitignore(5)` ignores; a space after a backslash stays.
+fn strip_unescaped_trailing_spaces(line: &str) -> &str {
+    let mut end = line.len();
+    while line[..end].ends_with(' ') {
+        let backslashes = line[..end - 1]
+            .bytes()
+            .rev()
+            .take_while(|&byte| byte == b'\\')
+            .count();
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &line[..end]
+}
+
+/// Whether the rule `pattern` (without `!`) matches the root directory `name`: a trailing slash
+/// only restricts a rule to directories, a leading `/` or `**/` leaves a single component, and
+/// any other slash names a path with more components than a root directory has.
+fn root_dir_matches(pattern: &str, name: &[char]) -> bool {
+    let pattern = pattern.trim_end_matches('/');
+    let pattern = pattern
+        .strip_prefix("**/")
+        .or_else(|| pattern.strip_prefix('/'))
+        .unwrap_or(pattern);
+    let pattern: Vec<char> = pattern.chars().collect();
+    let mut escaped = false;
+    for &ch in &pattern {
+        if ch == '/' && !escaped {
+            return false;
+        }
+        escaped = ch == '\\' && !escaped;
+    }
+    glob_matches(&pattern, name)
+}
+
+/// `gitignore(5)` wildcards within one path component: `*` any run, `?` any character,
+/// `[...]` a class (`!` or `^` negates, `a-z` ranges), and `\` takes the next character
+/// literally.
+fn glob_matches(pattern: &[char], text: &[char]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some(('*', rest)) => (0..=text.len()).any(|skip| glob_matches(rest, &text[skip..])),
+        Some(('?', rest)) => text
+            .split_first()
+            .is_some_and(|(_, tail)| glob_matches(rest, tail)),
+        Some(('\\', rest)) => match (rest.split_first(), text.split_first()) {
+            (Some((literal, rest)), Some((ch, tail))) => literal == ch && glob_matches(rest, tail),
+            _ => false,
+        },
+        Some(('[', rest)) => {
+            let Some((&ch, tail)) = text.split_first() else {
+                return false;
+            };
+            match char_class(rest, ch) {
+                Some((matched, after)) => matched && glob_matches(after, tail),
+                // No closing bracket: the `[` is an ordinary character.
+                None => ch == '[' && glob_matches(rest, tail),
+            }
+        }
+        Some((literal, rest)) => text
+            .split_first()
+            .is_some_and(|(ch, tail)| ch == literal && glob_matches(rest, tail)),
+    }
+}
+
+/// Whether `ch` is in the class whose body starts `class` (just after `[`), and the pattern
+/// after its closing `]`; `None` when the class never closes.
+fn char_class(class: &[char], ch: char) -> Option<(bool, &[char])> {
+    let (negated, mut rest) = match class.first() {
+        Some('!' | '^') => (true, &class[1..]),
+        _ => (false, class),
+    };
+    let mut matched = false;
+    let mut first = true;
+    loop {
+        let (&open, tail) = rest.split_first()?;
+        if open == ']' && !first {
+            return Some((matched != negated, tail));
+        }
+        first = false;
+        let (low, tail) = if open == '\\' {
+            tail.split_first().map(|(&c, t)| (c, t))?
+        } else {
+            (open, tail)
+        };
+        rest = tail;
+        let high = match rest {
+            ['-', high, ..] if *high != ']' => {
+                let high = *high;
+                rest = &rest[2..];
+                high
+            }
+            _ => low,
+        };
+        matched |= (low..=high).contains(&ch);
+    }
 }
 
 #[cfg(test)]
@@ -445,7 +561,7 @@ mod tests {
         let (_dir, native, lock) = project(&package("[dependencies]\ndreamvm = \"=0.1.0-dev\"\n"));
         let root = bundled_source_root(1);
         assert_eq!(root, Path::new("../.dreamvm/source/dreamvm"));
-        ensure_cargo_sdk_patch_config(&native, &root, &lock, &DREAMVM).unwrap();
+        ensure_cargo_sdk_patch_config(&native, &native, &root, &lock, &DREAMVM).unwrap();
         assert_eq!(
             patches(&native)["dreamvm"]["path"].as_str(),
             Some(
@@ -468,7 +584,8 @@ mod tests {
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
         let mine = "# my config\n[patch.crates-io]\ndreamvm = { path = \"/mine\" }\n";
         std::fs::write(native.join(".cargo/config.toml"), mine).unwrap();
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
+        ensure_cargo_sdk_patch_config(&native, &native, &bundled_source_root(1), &lock, &DREAMVM)
+            .unwrap();
         assert_eq!(config(&native), mine);
     }
 
@@ -478,8 +595,14 @@ mod tests {
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
         let mine = "# keep me\n[patch.crates-io]\ndreamvm = { path = \"/mine\" }\n";
         std::fs::write(native.join(".cargo/config.toml"), mine).unwrap();
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &SDK_CRATES)
-            .unwrap();
+        ensure_cargo_sdk_patch_config(
+            &native,
+            &native,
+            &bundled_source_root(1),
+            &lock,
+            &SDK_CRATES,
+        )
+        .unwrap();
         assert!(config(&native).starts_with(mine), "{}", config(&native));
         let table = patches(&native);
         assert_eq!(table["dreamvm"]["path"].as_str(), Some("/mine"));
@@ -497,8 +620,14 @@ mod tests {
             let (_dir, native, lock) = project(&package(""));
             std::fs::create_dir_all(native.join(".cargo")).unwrap();
             std::fs::write(native.join(".cargo/config.toml"), existing).unwrap();
-            ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM)
-                .unwrap_or_else(|e| panic!("{existing:?}: {e}"));
+            ensure_cargo_sdk_patch_config(
+                &native,
+                &native,
+                &bundled_source_root(1),
+                &lock,
+                &DREAMVM,
+            )
+            .unwrap_or_else(|e| panic!("{existing:?}: {e}"));
             assert!(
                 patches(&native)["dreamvm"]["path"].as_str().is_some(),
                 "{existing:?} -> {}",
@@ -512,9 +641,14 @@ mod tests {
         let (_dir, native, lock) = project(&package(""));
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
         std::fs::write(native.join(".cargo/config.toml"), "patch = 1\n").unwrap();
-        let error =
-            ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM)
-                .unwrap_err();
+        let error = ensure_cargo_sdk_patch_config(
+            &native,
+            &native,
+            &bundled_source_root(1),
+            &lock,
+            &DREAMVM,
+        )
+        .unwrap_err();
         assert!(error.contains("`patch`"), "{error}");
         assert_eq!(config(&native), "patch = 1\n");
     }
@@ -523,7 +657,8 @@ mod tests {
     fn a_lock_another_writer_published_is_kept() {
         let (_dir, native, lock) = project(&package(""));
         std::fs::write(native.join("Cargo.lock"), "# theirs\n").unwrap();
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &[]).unwrap();
+        ensure_cargo_sdk_patch_config(&native, &native, &bundled_source_root(1), &lock, &[])
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(native.join("Cargo.lock")).unwrap(),
             "# theirs\n"
@@ -534,6 +669,7 @@ mod tests {
     fn a_missing_bundled_lock_is_an_error() {
         let (dir, native, _lock) = project(&package(""));
         let error = ensure_cargo_sdk_patch_config(
+            &native,
             &native,
             &bundled_source_root(1),
             &dir.path().join("absent.lock"),
@@ -649,7 +785,8 @@ mod tests {
         let (_dir, native, lock) = project(&package(""));
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
         std::fs::write(native.join(".cargo/config"), "").unwrap();
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
+        ensure_cargo_sdk_patch_config(&native, &native, &bundled_source_root(1), &lock, &DREAMVM)
+            .unwrap();
         assert!(patches(&native).contains_key("dreamvm"));
     }
 
@@ -672,7 +809,9 @@ mod tests {
         let lock = dir.path().join("bundled.lock");
         std::fs::write(&lock, "# lock\n").unwrap();
 
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
+        let root = cargo_workspace_root(&native).unwrap();
+        ensure_cargo_sdk_patch_config(&native, &root, &bundled_source_root(1), &lock, &DREAMVM)
+            .unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("Cargo.lock")).unwrap(),
             "# lock\n"
@@ -711,5 +850,88 @@ mod tests {
         assert_eq!(ignored("# /.dreamvm/\n"), "# /.dreamvm/\n/.dreamvm/\n");
         assert_eq!(ignored("docs/.dreamvm/\n"), "docs/.dreamvm/\n/.dreamvm/\n");
         assert_eq!(ignored(""), "/.dreamvm/\n");
+    }
+
+    #[test]
+    fn gitignore_wildcards_escapes_and_spaces_follow_git() {
+        let ignores = |rules: &str| gitignore_ignores_root_dir(rules, ".dreamvm");
+        // A wildcard negation later in the file un-ignores the directory.
+        assert!(!ignores("/.dreamvm/\n!/.dream*/\n"));
+        assert!(ignores("/.dreamvm/\n!/.dream*/\n/.dreamvm/\n"));
+        // Wildcards and classes ignore it too, and `**/` leaves a single component.
+        for rule in [
+            ".dream*",
+            "/.dream?m",
+            ".d[a-z]eamvm/",
+            ".dr[!x]amvm",
+            "**/.dreamvm",
+            ".*",
+        ] {
+            assert!(ignores(rule), "{rule}");
+        }
+        for rule in [
+            ".dream",
+            ".dreamvm/*",
+            "dreamvm",
+            "[xyz]dreamvm",
+            "a/**/.dreamvm",
+            "\\.dreamvm2",
+        ] {
+            assert!(!ignores(rule), "{rule}");
+        }
+        // Leading spaces belong to the pattern, so these name another file; trailing spaces do
+        // not, unless escaped.
+        assert!(!ignores(" /.dreamvm/\n"));
+        assert!(!ignores("  .dreamvm\n"));
+        assert!(ignores("/.dreamvm/   \r\n"));
+        assert!(!ignores("/.dreamvm\\ \n"));
+        // An escaped `#` or `!` is a pattern, not a comment or negation.
+        assert!(!ignores("\\#.dreamvm\n"));
+        assert!(ignores(".dreamvm\n\\!.dreamvm\n"));
+    }
+
+    #[test]
+    fn an_unreadable_workspace_fails_init_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("native/src")).unwrap();
+        std::fs::write(dir.path().join("native/src/lib.rs"), "").unwrap();
+        std::fs::write(dir.path().join("native/Cargo.toml"), "[package\n").unwrap();
+        let layout = DetectedProjectLayout {
+            name: "unreadable".to_owned(),
+            runtime: dreamvm_host_runtime::config::unified::ProjectRuntime::Minimal,
+            beam_kind: None,
+            has_native_cargo: true,
+            has_root_cargo: false,
+        };
+
+        let error = materialize_sdk_patches_for_existing_cargo(dir.path(), &layout).unwrap_err();
+        assert!(error.contains("native"), "{error}");
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["native"], "no source tree, ignore file or config");
+        assert!(!dir.path().join("native/.cargo").exists());
+    }
+
+    #[test]
+    fn a_named_workspace_root_needs_no_cargo_and_leaves_only_the_lock_behind() {
+        // Cargo could not read this manifest, so any attempt to ask it fails.
+        let (_dir, native, lock) = project("[workspace]\n[package\n");
+        assert!(cargo_workspace_root(&native).is_err());
+
+        ensure_cargo_sdk_patch_config(&native, &native, &bundled_source_root(1), &lock, &DREAMVM)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(native.join("Cargo.lock")).unwrap(),
+            "# lock\n"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&native)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [".cargo", "Cargo.lock", "Cargo.toml", "src"]);
     }
 }

@@ -20,8 +20,8 @@ use dreamvm_cli::dev_cmd::{
     DevOverlayServer, DevOverlayState, DevTopology, DiscoveredDep, TerminalShortcut,
     apply_three_rung_config_plan_on_node, compute_three_rung_config_plan, detect_project_topology,
     discover_live_config_metadata, discover_new_dep_ebins, execute_terminal_shortcut,
-    hot_mount_dep_ebin_on_node, parse_erlang_config_snapshot, parse_terminal_shortcut,
-    read_live_config_on_node, render_dev_error_overlay_html,
+    hot_mount_dep_ebin_on_node, hot_mount_dep_ebins_on_node, parse_erlang_config_snapshot,
+    parse_terminal_shortcut, read_live_config_on_node, render_dev_error_overlay_html,
 };
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::DevCompileDiagnostic;
@@ -273,7 +273,7 @@ fn discover_new_dep_ebins_and_terminal_shortcuts_cover_all_actions() {
     assert_eq!(
         newly_mounted,
         vec![DiscoveredDep {
-            app: None,
+            app: Ok(None),
             ebin: finch_ebin
         }],
         "a directory without an application resource is a library, not a startup identity"
@@ -468,7 +468,7 @@ fn dependency_discovery_names_the_application_its_resource_declares() {
     std::fs::create_dir_all(&many).unwrap();
     std::fs::write(many.join("main_app.app"), "{application, main_app, []}.").unwrap();
     std::fs::write(many.join("other.app"), "{application, other, []}.").unwrap();
-    // Several resources and none matches: nothing is guessed.
+    // Several resources and none matches: nothing is guessed, and the directory is not a library.
     let ambiguous = lib.join("ambiguous/ebin");
     std::fs::create_dir_all(&ambiguous).unwrap();
     std::fs::write(ambiguous.join("one.app"), "{application, one, []}.").unwrap();
@@ -489,12 +489,22 @@ fn dependency_discovery_names_the_application_its_resource_declares() {
             )
         })
         .collect();
+    let ambiguous_error = apps[0]
+        .1
+        .clone()
+        .expect_err("an ambiguous resource is an error");
+    assert!(
+        ambiguous_error.contains("one, two") && ambiguous_error.contains("none is named"),
+        "{ambiguous_error}"
+    );
     assert_eq!(
-        apps,
+        apps[1..],
         vec![
-            ("ambiguous".to_owned(), None),
-            ("main_app-0.1.0".to_owned(), Some("main_app".to_owned())),
-            ("renamed-1.2.0".to_owned(), Some("actual_name".to_owned())),
+            ("main_app-0.1.0".to_owned(), Ok(Some("main_app".to_owned()))),
+            (
+                "renamed-1.2.0".to_owned(),
+                Ok(Some("actual_name".to_owned()))
+            ),
         ]
     );
 }
@@ -849,6 +859,122 @@ stop(_State) ->
         Ok(DepMount::Library)
     );
 
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Writes `<lib>/<name>/ebin/<name>.app` with `body` as the application's extra options.
+fn write_app_resource(
+    lib: &Path,
+    name: &str,
+    applications: &str,
+    extra: &str,
+) -> std::path::PathBuf {
+    let ebin = lib.join(name).join("ebin");
+    std::fs::create_dir_all(&ebin).unwrap();
+    std::fs::write(
+        ebin.join(format!("{name}.app")),
+        format!(
+            "{{application, {name}, [{{vsn, \"0.1.0\"}}, {{modules, []}}, {{registered, []}}, \
+             {{applications, [kernel, stdlib{applications}]}}{extra}]}}.\n"
+        ),
+    )
+    .unwrap();
+    ebin
+}
+
+#[test]
+fn a_dependency_batch_starts_an_application_whose_dependency_sorts_after_it() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib = tmp.path().join("_build/dev/lib");
+    // `batch_a` sorts before the `batch_b` it needs, and neither is on the code path yet.
+    let a_ebin = write_app_resource(&lib, "batch_a", ", batch_b", "");
+    let b_ebin = write_app_resource(&lib, "batch_b", "", "");
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
+            .library_dir(tmp.path())
+            .start_application("stdlib"),
+    )
+    .expect("start VM");
+    let node = vm.node();
+
+    let results = hot_mount_dep_ebins_on_node(
+        node,
+        None,
+        None,
+        &[
+            (Some("batch_a"), a_ebin.as_path()),
+            (Some("batch_b"), b_ebin.as_path()),
+        ],
+    );
+    assert_eq!(results, vec![Ok(DepMount::Started), Ok(DepMount::Started)]);
+    for app in ["batch_a", "batch_b"] {
+        let (tag, newly_started): (Atom, Vec<Atom>) = node
+            .eval_blocking(
+                "application",
+                "ensure_all_started",
+                &[OwnedTerm::from_atom(
+                    Atom::from_utf8(app.as_bytes()).unwrap(),
+                )],
+                Duration::from_secs(5),
+            )
+            .expect("ensure_all_started");
+        assert_eq!(
+            (tag.as_str(), newly_started.len()),
+            ("ok", 0),
+            "`{app}` was already running after the batch"
+        );
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn a_failed_application_start_unloads_its_descriptor_so_a_corrected_one_mounts() {
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => {
+            eprintln!("skip: requires mise-pinned OTP ({e})");
+            return;
+        }
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib = tmp.path().join("_build/dev/lib");
+    let ebin = write_app_resource(&lib, "retried_app", "", ", {mod, {missing_retried_cb, []}}");
+
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
+            .library_dir(tmp.path())
+            .start_application("stdlib"),
+    )
+    .expect("start VM");
+    let node = vm.node();
+
+    let error = hot_mount_dep_ebin_on_node(node, None, None, Some("retried_app"), &ebin)
+        .expect_err("a missing callback module cannot start");
+    assert!(error.contains("cannot start `retried_app`"), "{error}");
+    assert!(error.contains("its descriptor is unloaded"), "{error}");
+
+    // The corrected resource loads afresh instead of reporting `already_loaded` with the old one.
+    write_app_resource(&lib, "retried_app", "", "");
+    assert_eq!(
+        hot_mount_dep_ebin_on_node(node, None, None, Some("retried_app"), &ebin),
+        Ok(DepMount::Started)
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

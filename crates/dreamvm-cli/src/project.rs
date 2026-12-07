@@ -289,6 +289,17 @@ impl Project {
             .collect()
     }
 
+    /// Declared `[[project.applications]]` entries whose `ebin` directory is absent, as
+    /// `(application name, expected ebin)`.
+    pub(crate) fn missing_application_ebins(&self) -> Vec<(String, PathBuf)> {
+        self.config()
+            .applications
+            .iter()
+            .map(|app| (app.name.clone(), self.dir.join(&app.path).join("ebin")))
+            .filter(|(_, ebin)| !ebin.is_dir())
+            .collect()
+    }
+
     /// Fetch dependencies when needed and compile every BEAM subproject.
     ///
     /// # Errors
@@ -790,7 +801,9 @@ pub(crate) fn run_with_beam_shims(
 }
 
 /// Find `tool` on `PATH`, skipping entries that resolve to this executable and files that are
-/// not launchable (like `execvp`, the search goes on past a non-executable regular file).
+/// not launchable (like `execvp`, the search goes on past a file this process cannot execute).
+/// The result is absolute even when `PATH` names a relative directory, so a command that runs
+/// from another directory still finds it.
 pub(crate) fn find_on_path(tool: &str) -> Option<PathBuf> {
     let this = std::env::current_exe()
         .ok()
@@ -803,19 +816,48 @@ fn find_executable_in(
     search_path: &std::ffi::OsStr,
     this: Option<&Path>,
 ) -> Option<PathBuf> {
-    let exe_name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let names = executable_names(tool, std::env::var("PATHEXT").ok().as_deref());
+    let cwd = std::env::current_dir().ok();
     std::env::split_paths(search_path)
-        .map(|dir| dir.join(&exe_name))
+        .filter_map(|dir| {
+            if dir.is_absolute() {
+                Some(dir)
+            } else {
+                Some(cwd.as_ref()?.join(dir))
+            }
+        })
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .filter(|candidate| is_launchable_file(candidate))
         .find(|candidate| this.is_none() || candidate.canonicalize().ok().as_deref() != this)
 }
 
-/// A regular file that, on Unix, carries an execute permission bit.
+/// The file names `tool` can have on disk, in lookup order: the name itself on Unix, and on
+/// Windows the name with each `PATHEXT` extension (so a `.cmd` or `.bat` wrapper is found, not
+/// only a `.exe`).
+#[cfg(unix)]
+fn executable_names(tool: &str, _pathext: Option<&str>) -> Vec<String> {
+    vec![tool.to_owned()]
+}
+
+#[cfg(not(unix))]
+fn executable_names(tool: &str, pathext: Option<&str>) -> Vec<String> {
+    let extensions = pathext
+        .filter(|list| !list.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    extensions
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| extension.starts_with('.') && extension.len() > 1)
+        .map(|extension| format!("{tool}{extension}"))
+        .collect()
+}
+
+/// A regular file this process may execute: the execute permission that applies to its user
+/// and group, not merely any execute bit another user holds.
 #[cfg(unix)]
 fn is_launchable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 #[cfg(not(unix))]
@@ -1013,6 +1055,56 @@ mod tests {
         // With nothing launchable the lookup reports absence, not the blocked file.
         let only_blocked = std::env::join_paths([first.path()]).unwrap();
         assert_eq!(find_executable_in("rebar3", &only_blocked, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_lookup_requires_execute_permission_for_this_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return; // root may execute any file that has an execute bit
+        }
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        // The group and others may execute it; the owner (this user) may not, so `execvp`
+        // would fail with EACCES here.
+        let foreign = first.path().join("rebar3");
+        std::fs::write(&foreign, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o611)).unwrap();
+        let usable = second.path().join("rebar3");
+        std::fs::write(&usable, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&usable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let search = std::env::join_paths([first.path(), second.path()]).unwrap();
+
+        assert_eq!(find_executable_in("rebar3", &search, None), Some(usable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_entry_is_found_as_an_absolute_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cwd = std::env::current_dir().unwrap();
+        let bin = tempfile::tempdir_in(&cwd).unwrap();
+        let tool = bin.path().join("rebar3");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `PATH` names the directory relative to the working directory.
+        let relative = Path::new(bin.path().file_name().unwrap());
+        let search = std::env::join_paths([relative]).unwrap();
+
+        let found = find_executable_in("rebar3", &search, None).expect("found");
+        assert!(found.is_absolute(), "{}", found.display());
+        assert_eq!(found, tool);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lookup_tries_every_pathext_extension() {
+        assert_eq!(
+            executable_names("mix", Some(".EXE; .BAT;.CMD;bogus")),
+            ["mix.EXE", "mix.BAT", "mix.CMD"]
+        );
+        assert_eq!(executable_names("mix", None)[1], "mix.EXE");
     }
 
     fn write(path: &Path, text: &str) {

@@ -334,6 +334,14 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
                     missing.display()
                 ));
             }
+            // So is a declared application whose `ebin` is not there: skipping it would
+            // report a clean check for code that was never examined.
+            if let Some((name, ebin)) = project.missing_application_ebins().first() {
+                return Err(format!(
+                    "declared application `{name}` has no ebin directory at {}",
+                    ebin.display()
+                ));
+            }
             if !project.has_beam_code() {
                 return Ok(EXIT_SUCCESS);
             }
