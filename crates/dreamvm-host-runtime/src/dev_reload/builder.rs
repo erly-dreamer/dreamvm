@@ -197,6 +197,12 @@ pub fn cargo_workspace(manifest_path: &Path) -> Result<CargoWorkspace, String> {
             )
         })?
         .to_path_buf();
+    read_workspace(root)
+}
+
+/// What the root manifest in `root` declares for its members.
+fn read_workspace(root: PathBuf) -> Result<CargoWorkspace, String> {
+    let root_manifest = root.join("Cargo.toml");
     let raw = std::fs::read_to_string(&root_manifest)
         .map_err(|e| format!("cannot read {}: {e}", root_manifest.display()))?;
     let mut doc: toml::Table = toml::from_str(&raw)
@@ -322,32 +328,56 @@ impl fmt::Display for DevCompileDiagnostic {
     }
 }
 
+/// The directories of `project_root` that hold Rust crates by convention:
+/// `native`, `crates`, and each directory in them. Symlinks are not followed.
+#[must_use]
+pub fn conventional_crate_dirs(project_root: &Path) -> Vec<PathBuf> {
+    let is_real_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    let mut dirs = Vec::new();
+    for group in ["crates", "native"].map(|name| project_root.join(name)) {
+        if !is_real_dir(&group) {
+            continue;
+        }
+        let mut members: Vec<PathBuf> = std::fs::read_dir(&group)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_real_dir(path))
+            .collect();
+        members.sort();
+        dirs.push(group);
+        dirs.extend(members);
+    }
+    dirs
+}
+
+/// The `Cargo.toml` in `dir`, unless it is a link to a file outside
+/// `project_root`. Only a configured manifest may name a crate elsewhere.
+#[must_use]
+pub fn manifest_inside(project_root: &Path, dir: &Path) -> Option<PathBuf> {
+    let manifest = dir.join("Cargo.toml");
+    let physical = manifest.canonicalize().ok()?;
+    let root = project_root.canonicalize().ok()?;
+    (physical.is_file() && physical.starts_with(root)).then_some(manifest)
+}
+
 /// Discovers zero-config leaf Rust crates under `project_root` (`native/*/Cargo.toml` and
-/// `crates/*/Cargo.toml`). A symlinked crate directory is not followed; name such a crate in
-/// `[rust] manifest` instead.
+/// `crates/*/Cargo.toml`). Symlinks that leave the project, and symlinked directories, are not
+/// followed; name such a crate in `[rust] manifest` instead.
 ///
 /// # Errors
 ///
 /// Returns the first leaf manifest that cannot be read, parsed or placed in a
 /// Cargo workspace, with the reason.
 pub fn discover_leaf_rust_crates(project_root: &Path) -> Result<Vec<DiscoveredLeafCrate>, String> {
-    let mut manifests = Vec::new();
-    for subdir in ["native", "crates"] {
-        let base = project_root.join(subdir);
-        if let Ok(entries) = std::fs::read_dir(base) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("Cargo.toml");
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && candidate.is_file() {
-                    manifests.push(candidate);
-                }
-            }
-        }
-    }
-    manifests.sort();
-
     let mut out = Vec::new();
-    for manifest_path in manifests {
-        out.extend(parse_leaf_manifest(&manifest_path)?);
+    for dir in conventional_crate_dirs(project_root) {
+        if dir.parent() != Some(project_root)
+            && let Some(manifest) = manifest_inside(project_root, &dir)
+        {
+            out.extend(parse_leaf_manifest(&manifest)?);
+        }
     }
     Ok(out)
 }
@@ -358,64 +388,141 @@ pub fn discover_leaf_rust_crates(project_root: &Path) -> Result<Vec<DiscoveredLe
 /// # Errors
 ///
 /// Returns the reason when the manifest cannot be read or parsed, or Cargo
-/// cannot place it in a workspace.
+/// rejects it or its workspace.
 pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeafCrate>, String> {
+    if read_manifest(manifest_path)?.1.contains_key("package") {
+        leaf_in_workspace(manifest_path, &workspace_metadata(manifest_path)?)
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_manifest(manifest_path: &Path) -> Result<(String, toml::Table), String> {
     let raw = std::fs::read_to_string(manifest_path)
         .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
-    let doc: toml::Table = toml::from_str(&raw)
+    let doc = toml::from_str(&raw)
         .map_err(|e| format!("cannot parse {}: {e}", manifest_path.display()))?;
-    let Some(pkg_name) = doc
-        .get("package")
-        .and_then(|package| package.get("name"))
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned)
-    else {
-        return Ok(None);
-    };
+    Ok((raw, doc))
+}
+
+/// The package at `manifest_path` as a leaf crate, when `metadata`, the
+/// [`workspace_metadata`] of its workspace, lists a library target for it.
+/// Cargo decides whether there is one and what it is called, so `autolib` and
+/// `[lib]` mean what they mean to `cargo build`.
+///
+/// # Errors
+///
+/// Returns the reason when the manifest or its workspace's cannot be read.
+pub fn leaf_in_workspace(
+    manifest_path: &Path,
+    metadata: &serde_json::Value,
+) -> Result<Option<DiscoveredLeafCrate>, String> {
     let Some(crate_dir) = manifest_path.parent().map(Path::to_path_buf) else {
         return Ok(None);
     };
-
-    // Skip pure binary crates that have `src/main.rs` and no `src/lib.rs` (those are outer hosts).
-    let lib = doc.get("lib").and_then(toml::Value::as_table);
-    let has_lib = crate_dir.join("src/lib.rs").is_file() || lib.is_some();
-    // A procedural macro runs inside the compiler; there is nothing to link.
-    let proc_macro = lib
-        .and_then(|lib| lib.get("proc-macro"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    if !has_lib || proc_macro {
+    let Some(package) = package_at(metadata, manifest_path) else {
         return Ok(None);
-    }
-    let lib_key = |key| {
-        lib.and_then(|lib| lib.get(key))
-            .and_then(toml::Value::as_str)
     };
-    let crate_ident = lib_key("name").map_or_else(|| pkg_name.replace('-', "_"), str::to_owned);
-    let lib_root = crate_dir.join(lib_key("path").unwrap_or("src/lib.rs"));
+    // A procedural macro runs inside the compiler; there is nothing to link.
+    let library = package["targets"].as_array().and_then(|targets| {
+        targets.iter().find(|target| {
+            ["lib", "rlib", "cdylib", "dylib", "staticlib"]
+                .iter()
+                .any(|kind| lists(&target["kind"], kind))
+        })
+    });
+    let (Some(library), Some(package_name)) = (library, package["name"].as_str()) else {
+        return Ok(None);
+    };
+    let (Some(target_name), Some(source)) =
+        (library["name"].as_str(), library["src_path"].as_str())
+    else {
+        return Ok(None);
+    };
+    // Cargo reports absolute paths; keep the caller's spelling of the crate.
+    let lib_root = package["manifest_path"]
+        .as_str()
+        .and_then(|manifest| {
+            Path::new(source)
+                .strip_prefix(Path::new(manifest).parent()?)
+                .ok()
+        })
+        .map_or_else(|| PathBuf::from(source), |inside| crate_dir.join(inside));
 
-    let workspace = cargo_workspace(manifest_path)?;
+    let (raw, doc) = read_manifest(manifest_path)?;
+    let root = metadata["workspace_root"]
+        .as_str()
+        .map_or_else(|| crate_dir.clone(), PathBuf::from);
+    let workspace = read_workspace(root)?;
     let deps = sdk_dependencies(&doc, &crate_dir, &workspace.dependencies, &workspace.root);
+    let linkable = ["lib", "rlib"]
+        .iter()
+        .any(|kind| lists(&library["crate_types"], kind));
 
     Ok(Some(DiscoveredLeafCrate {
-        crate_ident,
-        package_name: pkg_name,
+        // Older Cargo versions report the package's hyphens.
+        crate_ident: target_name.replace('-', "_"),
+        package_name: package_name.to_owned(),
         manifest_path: manifest_path.to_path_buf(),
         crate_dir,
         lib_root,
         uses_rustler: deps.rustler,
         uses_dream_sdk: deps.sdk,
-        crate_type_without_rlib: missing_rlib_crate_type(&raw),
+        crate_type_without_rlib: (!linkable).then(|| missing_rlib_crate_type(&raw).unwrap_or(1)),
         sdk_path_deps: deps.sdk_path_deps,
         sdk_git_deps: deps.sdk_git_deps,
     }))
 }
 
-/// What Cargo resolves for `manifest_path` and all its dependencies.
-fn cargo_metadata(manifest_path: &Path) -> Result<serde_json::Value, String> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
+/// Whether the JSON array `list` holds `value`.
+fn lists(list: &serde_json::Value, value: &str) -> bool {
+    list.as_array()
+        .is_some_and(|items| items.iter().any(|item| item == value))
+}
+
+/// The package of `metadata` whose manifest is `manifest_path`.
+fn package_at<'a>(
+    metadata: &'a serde_json::Value,
+    manifest_path: &Path,
+) -> Option<&'a serde_json::Value> {
+    let manifest = manifest_path.canonicalize().ok()?;
+    metadata["packages"].as_array()?.iter().find(|package| {
+        package["manifest_path"]
+            .as_str()
+            .and_then(|path| Path::new(path).canonicalize().ok())
+            .is_some_and(|path| path == manifest)
+    })
+}
+
+/// `cargo metadata --no-deps`: the members of the workspace `manifest_path`
+/// belongs to, with their targets. It resolves no dependencies.
+///
+/// # Errors
+///
+/// Returns Cargo's message when it cannot read the workspace.
+pub fn workspace_metadata(manifest_path: &Path) -> Result<serde_json::Value, String> {
+    cargo_metadata(manifest_path, &["--no-deps"])
+}
+
+/// `cargo metadata` for `manifest_path`. Without `--no-deps` it resolves every
+/// dependency.
+fn cargo_metadata(manifest_path: &Path, options: &[&str]) -> Result<serde_json::Value, String> {
+    run_cargo_metadata(manifest_path, options, &mut cargo_command())
+}
+
+fn cargo_command() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// [`cargo_metadata`] with the directory and environment of `cargo`.
+fn run_cargo_metadata(
+    manifest_path: &Path,
+    options: &[&str],
+    cargo: &mut Command,
+) -> Result<serde_json::Value, String> {
+    let output = cargo
         .args(["metadata", "--format-version", "1"])
+        .args(options)
         .arg("--manifest-path")
         .arg(manifest_path)
         .stdin(std::process::Stdio::null())
@@ -723,6 +830,165 @@ fn foreign_sdk_package(
     })
 }
 
+/// The Git revision of the DREAM checkout `checkout`, or `None` for sources
+/// that are not a Git checkout of their own, such as the ones an installed
+/// `dreamvm` unpacks inside a user's project.
+fn checkout_revision(checkout: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "--show-toplevel", "HEAD"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let (toplevel, revision) = text.trim_end().rsplit_once('\n')?;
+    (Path::new(toplevel).canonicalize().ok()? == checkout.canonicalize().ok()?)
+        .then(|| revision.to_owned())
+}
+
+/// Whether `name` is a package of the DREAM checkout with `dream_crates_dir`.
+fn is_dream_package(name: &str, dream_crates_dir: &Path) -> bool {
+    dream_crates_dir.join(name).join("Cargo.toml").is_file()
+}
+
+/// Whether a `[patch]` in `patches` takes an SDK package from Git.
+fn patches_sdk_from_git(patches: &toml::Table, dream_crates_dir: &Path) -> bool {
+    patches
+        .values()
+        .filter_map(toml::Value::as_table)
+        .flatten()
+        .any(|(name, spec)| {
+            let package = spec.get("package").and_then(toml::Value::as_str);
+            spec.get("git").is_some() && is_dream_package(package.unwrap_or(name), dream_crates_dir)
+        })
+}
+
+/// Refuse a leaf whose own workspace resolves an SDK package from Git at a
+/// revision other than the host's, whether a dependency or a `[patch]` names
+/// the repository.
+///
+/// Cargo runs in the leaf's directory, so its `.cargo/config.toml` counts as it
+/// does for the user. A workspace that Cargo cannot resolve is refused only
+/// when it names a Git SDK: one that names a version which is not on crates.io
+/// resolves once the wrapper supplies it.
+fn check_git_sdk(
+    leaf: &DiscoveredLeafCrate,
+    workspace: &CargoWorkspace,
+    dream_crates_dir: &Path,
+) -> Result<(), String> {
+    let names_git =
+        !leaf.sdk_git_deps.is_empty() || patches_sdk_from_git(&workspace.patches, dream_crates_dir);
+    let manifest = std::path::absolute(&leaf.manifest_path)
+        .map_err(|e| format!("cannot resolve {}: {e}", leaf.manifest_path.display()))?;
+    let mut cargo = cargo_command();
+    cargo.current_dir(&leaf.crate_dir);
+    if !names_git {
+        // Working offline should not delay every build.
+        cargo.env("CARGO_NET_RETRY", "0");
+    }
+    let metadata = match run_cargo_metadata(&manifest, &[], &mut cargo) {
+        Ok(metadata) => metadata,
+        Err(message) if names_git => return Err(message),
+        Err(_) => return Ok(()),
+    };
+    let host_revision = dream_crates_dir.parent().and_then(checkout_revision);
+    match foreign_git_sdk(&metadata, leaf, dream_crates_dir, host_revision.as_deref()) {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
+/// Why a leaf that takes the SDK from Git did not ask for the SDK this host
+/// supplies. `metadata` is Cargo's resolution of the leaf's own manifest: the
+/// wrapper replaces every SDK package, so only here are the requested sources
+/// and revisions still visible. A leaf with no SDK package from Git asks for
+/// none in particular.
+fn foreign_git_sdk(
+    metadata: &serde_json::Value,
+    leaf: &DiscoveredLeafCrate,
+    dream_crates_dir: &Path,
+    host_revision: Option<&str>,
+) -> Option<String> {
+    let by_id = |list: &'static str, key: &str, id: &str| {
+        metadata
+            .pointer(list)?
+            .as_array()?
+            .iter()
+            .find(|item| item[key] == id)
+    };
+    // The leaf's own dependencies, not those of its workspace neighbours.
+    let mut pending: Vec<&str> = package_at(metadata, &leaf.manifest_path)
+        .and_then(|package| package["id"].as_str())
+        .into_iter()
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut requested = std::collections::BTreeMap::new();
+    let mut from_git = false;
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Some(package) = by_id("/packages", "id", id)
+            && let Some(name) = package["name"].as_str()
+        {
+            let source = package["source"].as_str();
+            let (url, revision) = source
+                .and_then(|source| source.strip_prefix("git+"))
+                .and_then(|source| source.rsplit_once('#'))
+                .map_or((None, None), |(url, revision)| {
+                    (url.split('?').next(), Some(revision))
+                });
+            let from_dream = url.is_some_and(is_dream_repository);
+            let is_host_path = source.is_none()
+                && package["manifest_path"].as_str().is_some_and(|manifest| {
+                    dream_crates_dir.canonicalize().is_ok_and(|host| {
+                        Path::new(manifest)
+                            .canonicalize()
+                            .is_ok_and(|manifest| manifest.starts_with(host))
+                    })
+                });
+            let is_sdk = from_dream || is_dream_package(name, dream_crates_dir);
+            from_git |= is_sdk && url.is_some();
+            let matches_host =
+                is_host_path || (from_dream && revision.is_some() && revision == host_revision);
+            if is_sdk && !matches_host {
+                let shown = source.or(package["manifest_path"].as_str()).unwrap_or("?");
+                requested.entry(shown).or_insert(name);
+            }
+        }
+        let dependencies =
+            by_id("/resolve/nodes", "id", id).and_then(|node| node["deps"].as_array());
+        pending.extend(dependencies.into_iter().flatten().filter_map(|dependency| {
+            let linked = dependency["dep_kinds"]
+                .as_array()
+                .is_none_or(|kinds| kinds.iter().any(|kind| kind["kind"] != "dev"));
+            dependency["pkg"].as_str().filter(|_| linked)
+        }));
+    }
+    if !from_git || requested.is_empty() {
+        return None;
+    }
+    let requested: Vec<String> = requested
+        .iter()
+        .map(|(source, name)| format!("`{name}` from {source}"))
+        .collect();
+    let host = host_revision.map_or_else(
+        || "has no Git revision to compare with".to_owned(),
+        |revision| format!("was built from revision {revision}"),
+    );
+    Some(format!(
+        "Rust crate {:?} resolves {}, but this `dreamvm` {host}; depend on the SDK by version \
+         instead (for example `dreamvm = \"={}\"`), and `dreamvm` supplies it",
+        leaf.package_name,
+        requested.join(" and "),
+        env!("CARGO_PKG_VERSION"),
+    ))
+}
+
 /// Builds a synthetic `dreamvm_dev_reload` wrapper `cdylib` around `leaf` inside `work_dir`
 /// (`$CARGO_TARGET_DIR/dream-dev-rustler/`), patching `rustler` to `dream_workspace_crates_dir`
 /// without requiring any `unsafe` inside the user's crate (`#![forbid(unsafe_code)]` stays intact!).
@@ -738,6 +1004,30 @@ pub fn build_dev_leaf_cdylib(
     work_dir: &Path,
     cargo_target_dir: &Path,
 ) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
+    build_dev_leaf_cdylib_with(
+        leaf,
+        dream_crates_dir,
+        work_dir,
+        cargo_target_dir,
+        |cdylib| Ok(cdylib.to_path_buf()),
+    )
+}
+
+/// [`build_dev_leaf_cdylib`], handing the library to `capture` before another
+/// process may rebuild it. The next build of the same leaf replaces the file,
+/// so a caller that shares its Cargo target with others links or copies it
+/// there.
+///
+/// # Errors
+///
+/// As [`build_dev_leaf_cdylib`], and the message `capture` returns.
+pub fn build_dev_leaf_cdylib_with<T>(
+    leaf: &DiscoveredLeafCrate,
+    dream_crates_dir: &Path,
+    work_dir: &Path,
+    cargo_target_dir: &Path,
+    capture: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, Vec<DevCompileDiagnostic>> {
     if let Some(line) = leaf.crate_type_without_rlib {
         return Err(vec![DevCompileDiagnostic {
             file: leaf.manifest_path.display().to_string(),
@@ -779,6 +1069,10 @@ pub fn build_dev_leaf_cdylib(
             ),
         ));
     }
+    // A workspace Cargo cannot read fails the build below with Cargo's reason.
+    let workspace = cargo_workspace(&leaf.manifest_path).unwrap_or_default();
+    check_git_sdk(leaf, &workspace, dream_crates_dir)
+        .map_err(|message| manifest_diagnostic(leaf, message))?;
     let wrapper_pkg = wrapper_package_name(leaf);
     let wrapper_ident = wrapper_pkg.replace('-', "_");
     let wrapper_dir = work_dir.join(&wrapper_pkg);
@@ -792,6 +1086,11 @@ pub fn build_dev_leaf_cdylib(
             rendered: String::new(),
         }]);
     }
+    // Another `dreamvm` may be building the same leaf with other features or
+    // sources. It waits until this build's library has been captured.
+    let _wrapper_lock = lock_wrapper(&wrapper_dir).map_err(|e| {
+        manifest_diagnostic(leaf, format!("cannot lock {}: {e}", wrapper_dir.display()))
+    })?;
 
     // The leaf's `.dreamvm_abi_stamp` must carry the host's exact profile and
     // optimization flags, including custom Cargo profiles (`release-fast`, `bench`, etc.).
@@ -799,8 +1098,6 @@ pub fn build_dev_leaf_cdylib(
         env!("DREAMVM_DEV_PROFILE_FLAGS"),
         cfg!(debug_assertions),
     );
-    // A workspace Cargo cannot read fails the build below with Cargo's reason.
-    let workspace = cargo_workspace(&leaf.manifest_path).unwrap_or_default();
     let cargo_toml = wrapper_manifest(
         leaf,
         workspace,
@@ -979,7 +1276,7 @@ pub extern "C" fn __dreamvm_dev_register(
     // Cargo's own resolution decides what the leaf links, including crates it
     // reaches indirectly, so it is checked before anything is compiled.
     let wrapper_toml = wrapper_dir.join("Cargo.toml");
-    let metadata = cargo_metadata(&wrapper_toml).map_err(|message| {
+    let metadata = cargo_metadata(&wrapper_toml, &[]).map_err(|message| {
         manifest_diagnostic(
             leaf,
             format!(
@@ -1106,7 +1403,7 @@ pub extern "C" fn __dreamvm_dev_register(
     if output.status.success()
         && let Some(path) = built_artifact
     {
-        return Ok(path);
+        return capture(&path).map_err(|message| manifest_diagnostic(leaf, message));
     }
 
     if diagnostics.is_empty() {
@@ -1119,6 +1416,16 @@ pub extern "C" fn __dreamvm_dev_register(
         });
     }
     Err(diagnostics)
+}
+
+/// Waits for exclusive use of a wrapper directory, until the returned file is
+/// dropped. A filesystem without locks gives none.
+fn lock_wrapper(wrapper_dir: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::create(wrapper_dir.join(".lock"))?;
+    match file.lock() {
+        Err(error) if error.kind() != std::io::ErrorKind::Unsupported => Err(error),
+        _ => Ok(file),
+    }
 }
 
 /// A diagnostic about the leaf's `Cargo.toml` as a whole.
@@ -1407,6 +1714,14 @@ mod tests {
             dir.path().join("Cargo.toml"),
             "[workspace]\nmembers = [\"native/*\"]\n[workspace.dependencies]\n\
              dreamvm = { path = \"sdk/crates/dreamvm\" }\n",
+        )
+        .unwrap();
+        let sdk = dir.path().join("sdk/crates/dreamvm");
+        std::fs::create_dir_all(sdk.join("src")).unwrap();
+        std::fs::write(sdk.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            sdk.join("Cargo.toml"),
+            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         let leaf = |name: &str, deps: &str| {
@@ -1702,16 +2017,16 @@ mod tests {
         assert!(!work.exists(), "a refused leaf writes no wrapper");
     }
 
-    #[test]
-    fn an_sdk_copy_reached_through_another_crate_is_refused_before_building() {
-        let dir = tempfile::tempdir().unwrap();
-        let package = |path: &Path, name: &str, deps: &str| {
-            library_leaf(
-                path,
-                &format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n{deps}"),
-            )
-        };
-        let crates = dir.path().join("host/crates");
+    fn package(path: &Path, name: &str, deps: &str) -> DiscoveredLeafCrate {
+        library_leaf(
+            path,
+            &format!("[package]\nname = {name:?}\nversion = \"0.1.0\"\n{deps}"),
+        )
+    }
+
+    /// Empty stand-ins for the crates a wrapper links: they resolve, and do
+    /// not compile with it.
+    fn empty_host_crates(crates: &Path) {
         for (name, supplied) in SUPPLIED_PACKAGES {
             package(&crates.join(supplied), name, "");
         }
@@ -1728,6 +2043,202 @@ mod tests {
             "dreamvm-host-runtime",
             &format!("[features]\n{features}"),
         );
+    }
+
+    #[test]
+    fn concurrent_builds_of_one_leaf_each_use_their_own_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = package(&dir.path().join("leaf"), "leaf", "");
+        let (work, target) = (dir.path().join("work"), dir.path().join("target"));
+        let hosts = ["one", "two"].map(|name| dir.path().join(name).join("crates"));
+        hosts.iter().for_each(|crates| empty_host_crates(crates));
+        let start = std::sync::Barrier::new(hosts.len());
+        let build = |crates: &Path| {
+            start.wait();
+            (0..4)
+                .flat_map(|_| build_dev_leaf_cdylib(&leaf, crates, &work, &target).unwrap_err())
+                .collect::<Vec<_>>()
+        };
+        let diagnostics: Vec<_> = std::thread::scope(|scope| {
+            let builds = hosts.each_ref().map(|crates| scope.spawn(|| build(crates)));
+            builds.into_iter().flat_map(|b| b.join().unwrap()).collect()
+        });
+        // The other host's manifest would resolve its SDK, and a half-written
+        // one would not parse. Both are reported against the leaf's manifest.
+        let manifest = leaf.manifest_path.display().to_string();
+        assert!(
+            diagnostics.iter().all(|found| found.file != manifest),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_git_sdk_must_resolve_to_the_revision_the_host_was_built_from() {
+        const URL: &str = "https://github.com/erly-dreamer/dreamvm";
+        let dir = tempfile::tempdir().unwrap();
+        let crates = dir.path().join("host/crates");
+        empty_host_crates(&crates);
+        let leaf = package(&dir.path().join("leaf"), "leaf", "");
+        let git = |revision: &str| format!("git+{URL}?branch=main#{revision}");
+        // The leaf uses `dreamvm`, which uses `dreamvm-core-bif`; a workspace
+        // neighbour and a dev-dependency use other revisions.
+        let check = |sdk: &str, core: &str, host: Option<&str>| {
+            let package = |id: &str, name: &str, source: Option<&str>| {
+                serde_json::json!({"id": id, "name": name, "source": source,
+                    "manifest_path": leaf.crate_dir.join(id).join("Cargo.toml")})
+            };
+            let needs = |pkg: &str, kind: Option<&str>| serde_json::json!({"pkg": pkg, "dep_kinds": [{"kind": kind}]});
+            let mut metadata = serde_json::json!({
+                "packages": [
+                    package("leaf", "leaf", None),
+                    package("sdk", "dreamvm", Some(sdk)),
+                    package("core", "dreamvm-core-bif", Some(core)),
+                    package("other", "dreamvm", Some(&git("ccc"))),
+                    package("rustler", "rustler", Some("registry+https://example.com/index")),
+                ],
+                "resolve": {"nodes": [
+                    {"id": "leaf", "deps": [
+                        needs("sdk", None), needs("rustler", None), needs("other", Some("dev"))]},
+                    {"id": "sdk", "deps": [needs("core", None)]},
+                    {"id": "neighbour", "deps": [needs("other", None)]},
+                ]},
+            });
+            metadata["packages"][0]["manifest_path"] = leaf.manifest_path.to_str().into();
+            foreign_git_sdk(&metadata, &leaf, &crates, host)
+        };
+        assert_eq!(check(&git("aaa"), &git("aaa"), Some("aaa")), None);
+
+        let mismatched = check(&git("bbb"), &git("bbb"), Some("aaa")).unwrap();
+        assert!(
+            mismatched.contains("`dreamvm`") || mismatched.contains("`dreamvm-core-bif`"),
+            "{mismatched}"
+        );
+        assert!(
+            mismatched.contains("#bbb") && mismatched.contains("built from revision aaa"),
+            "{mismatched}"
+        );
+        let mixed = check(&git("aaa"), &git("bbb"), Some("aaa")).unwrap();
+        assert!(mixed.contains("`dreamvm-core-bif` from git+"), "{mixed}");
+        let registry = "registry+https://github.com/rust-lang/crates.io-index";
+        let mixed = check(&git("aaa"), registry, Some("aaa")).unwrap();
+        assert!(mixed.contains(registry), "{mixed}");
+        let unknown = check(&git("aaa"), &git("aaa"), None).unwrap();
+        assert!(unknown.contains("no Git revision"), "{unknown}");
+        // The wrapper replaces registry packages, whatever their version.
+        assert_eq!(check(registry, registry, Some("aaa")), None);
+    }
+
+    /// A versioned dependency that `[patch.crates-io]`, in the manifest or in
+    /// Cargo's configuration, sends to a Git repository.
+    #[test]
+    fn a_patch_that_takes_the_sdk_from_git_is_refused_before_the_wrapper_hides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let crates = dir.path().join("host/crates");
+        empty_host_crates(&crates);
+        let fork = dir.path().join("fork");
+        package(&fork, "dreamvm", "");
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&fork)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "fork"]);
+        let revision = git(&["rev-parse", "HEAD"]);
+        let url = format!("file://{}", fork.display());
+        let patch = format!("[patch.crates-io]\ndreamvm = {{ git = {url:?} }}\n");
+
+        for in_manifest in [true, false] {
+            let root = dir.path().join(format!("leaf-{in_manifest}"));
+            let manifest_patch = if in_manifest { patch.as_str() } else { "" };
+            let leaf = package(
+                &root,
+                "leaf",
+                &format!("[dependencies]\ndreamvm = \"0.1\"\n{manifest_patch}"),
+            );
+            assert!(leaf.sdk_git_deps.is_empty());
+            if !in_manifest {
+                std::fs::create_dir(root.join(".cargo")).unwrap();
+                std::fs::write(root.join(".cargo/config.toml"), &patch).unwrap();
+            }
+            // With a lock, Cargo does not ask crates.io about `dreamvm`.
+            std::fs::write(
+                root.join("Cargo.lock"),
+                format!(
+                    "version = 4\n\n[[package]]\nname = \"dreamvm\"\nversion = \"0.1.0\"\n\
+                     source = \"git+{url}#{revision}\"\n\n[[package]]\nname = \"leaf\"\n\
+                     version = \"0.1.0\"\ndependencies = [\n \"dreamvm\",\n]\n"
+                ),
+            )
+            .unwrap();
+            let work = dir.path().join("work");
+            let diagnostics =
+                build_dev_leaf_cdylib(&leaf, &crates, &work, &dir.path().join("target"))
+                    .unwrap_err();
+            assert!(
+                diagnostics[0]
+                    .message
+                    .contains(&format!("resolves `dreamvm` from git+{url}"))
+                    && diagnostics[0].message.contains(&revision),
+                "{diagnostics:?}"
+            );
+            assert!(!work.exists(), "a refused leaf writes no wrapper");
+        }
+    }
+
+    #[test]
+    fn only_a_checkout_of_its_own_has_a_revision() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if repository.join(".git").exists() {
+            let revision = checkout_revision(&repository).expect("this checkout's revision");
+            assert!(revision.len() >= 40, "{revision}");
+        }
+        // Sources unpacked inside a user's repository are not that repository.
+        assert_eq!(
+            checkout_revision(Path::new(env!("CARGO_MANIFEST_DIR"))),
+            None
+        );
+    }
+
+    #[test]
+    fn cargo_decides_whether_a_package_has_a_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |manifest: &str| {
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+            std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+            let path = dir.path().join("Cargo.toml");
+            std::fs::write(
+                &path,
+                format!("[package]\nname = \"my-tool\"\nversion = \"0.1.0\"\n{manifest}"),
+            )
+            .unwrap();
+            parse_leaf_manifest(&path).unwrap()
+        };
+        // A leftover `src/lib.rs` is not a target.
+        assert_eq!(write("autolib = false\n"), None);
+        assert_eq!(write("[lib]\nproc-macro = true\n"), None);
+
+        let renamed = write("[lib]\nname = \"tool_core\"\npath = \"src/main.rs\"\n").unwrap();
+        assert_eq!(renamed.crate_ident, "tool_core");
+        assert_eq!(renamed.lib_root, dir.path().join("src/main.rs"));
+        let shared = write("[lib]\ncrate-type = [\"staticlib\"]\n").unwrap();
+        assert_eq!(shared.crate_type_without_rlib, Some(5));
+    }
+
+    #[test]
+    fn an_sdk_copy_reached_through_another_crate_is_refused_before_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let crates = dir.path().join("host/crates");
+        empty_host_crates(&crates);
         package(&dir.path().join("other/dreamvm"), "dreamvm", "");
         package(
             &dir.path().join("helper"),
@@ -1798,6 +2309,37 @@ mod tests {
             discover_leaf_rust_crates(&dir.path().join("app")).unwrap(),
             [own]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_that_leave_the_project_are_not_crates() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        package(&outside.join("whole_group"), "whole_group", "");
+        package(&outside.join("manifest"), "manifest", "");
+        let app = dir.path().join("app");
+        let linked = app.join("native/linked_manifest");
+        std::fs::create_dir_all(linked.join("src")).unwrap();
+        std::fs::write(linked.join("src/lib.rs"), "").unwrap();
+        for (target, link) in [
+            (outside.clone(), app.join("crates")),
+            (
+                outside.join("manifest/Cargo.toml"),
+                linked.join("Cargo.toml"),
+            ),
+        ] {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        assert_eq!(discover_leaf_rust_crates(&app).unwrap(), []);
+
+        // A project reached through a link of its own is still inside itself.
+        let own = package(&app.join("native/own"), "own", "");
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&app, &alias).unwrap();
+        let found = discover_leaf_rust_crates(&alias).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].package_name, own.package_name);
     }
 
     #[test]
