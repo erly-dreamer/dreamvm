@@ -2,10 +2,11 @@
 //! backed by `CoreBifEnv`, `SharedColdResourceTable` (`HDR_COLD_HANDLE`),
 //! and the crate's pure-Rust cryptographic engines.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_core_bif::term_ops::{ListItem, MAX_BINARY_BYTES};
+use dreamvm_core_bif::term_ops::MAX_BINARY_BYTES;
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw, raise_nif_error_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::binary::{read_binary, try_alloc_binary_raw};
@@ -31,11 +32,11 @@ use crate::mac::{MacFailure, compute_mac};
 use crate::mlkem::{KemFailure, Variant as MlKemVariant, decapsulate, encapsulate};
 use crate::pbkdf2::{Digest as Pbkdf2Digest, WorkError as Pbkdf2WorkError, derive_key};
 use crate::pkey_selected::{
-    PkeyFailure, RsaOptions, RsaPadding, SignInput, backend_failure, check_algorithm, check_digest,
-    check_prehashed_size, digest_len, ecdsa_sign, ecdsa_verify, eddsa_sign, eddsa_verify,
-    mldsa_failure, resolve_input, rsa_private_from_parts, rsa_sign_pkcs1, rsa_sign_pss,
-    rsa_sign_pss_custom, rsa_sign_unpadded, rsa_verify_pkcs1, rsa_verify_pss,
-    rsa_verify_pss_custom, rsa_verify_unpadded,
+    PkeyFailure, PssSalt, RsaOptions, RsaPadding, SignInput, backend_failure, check_algorithm,
+    check_digest, check_prehashed_size, digest_len, ecdsa_sign, ecdsa_verify, eddsa_sign,
+    eddsa_verify, mldsa_failure, resolve_input, rsa_private_from_parts, rsa_sign_pkcs1,
+    rsa_sign_pss, rsa_sign_unpadded, rsa_verify_pkcs1, rsa_verify_pss, rsa_verify_pss_custom,
+    rsa_verify_unpadded,
 };
 use crate::rand_selected::{bn_bytes, rand_below, unsigned_mpint};
 use crate::rsa_crypt_selected::{
@@ -113,6 +114,28 @@ struct CoreHashRes {
 
 struct CoreCipherRes {
     state: Mutex<StreamState>,
+    /// Counts the changes made to `state`, always under its lock, so an update
+    /// that ran in slices can tell whether another call changed the context
+    /// while it was parked.
+    epoch: AtomicU64,
+}
+
+impl CoreCipherRes {
+    fn new(state: StreamState) -> Self {
+        Self {
+            state: Mutex::new(state),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, StreamState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records that the caller, holding the lock, changed the state.
+    fn changed(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 struct CoreAeadRes {
@@ -549,9 +572,7 @@ fn impl_ng_crypto_init_nif<'call>(
     if let Some(cipher_name) = env.atom_str(arg0.raw()) {
         return match init_cipher_from_args(env, args, Some(&cipher_name), 3) {
             Ok(state) => {
-                let res = env.alloc_resource(CoreCipherRes {
-                    state: Mutex::new(state),
-                });
+                let res = env.alloc_resource(CoreCipherRes::new(state));
                 env.ret_raw(res)
             }
             Err(f) => raise_cipher(env, f),
@@ -574,21 +595,21 @@ fn impl_ng_crypto_init_nif<'call>(
         }
         return raise_cipher(env, api_badarg(695, 3, "Expected true or false"));
     };
-    let reset_ok = env.with_resource::<CoreCipherRes, _>(arg0.raw(), |res| {
-        let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.reset_direction(encrypt);
-    });
-    if reset_ok.is_some() {
-        BifRet::ok(*arg0)
-    } else {
-        raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"))
-    }
+    // Take the context, not the resource table's shard lock, before waiting
+    // on the context's own mutex.
+    let Some(res) = env.get_resource_arc::<CoreCipherRes>(arg0.raw()) else {
+        return raise_cipher(env, api_badarg(707, 0, "Expected cipher name atom"));
+    };
+    res.lock().reset_direction(encrypt);
+    res.changed();
+    BifRet::ok(*arg0)
 }
 
 fn run_cipher_state_and_publish<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     state_raw: RawWord,
     bad_state_line: i64,
+    input_len: usize,
     op: impl FnOnce(&mut StreamState) -> Result<Vec<u8>, CipherFailure>,
 ) -> BifRet<'call> {
     // Hold the context itself, not the resource table's shard lock, while the
@@ -598,22 +619,25 @@ fn run_cipher_state_and_publish<'call>(
     let Some(res) = env.get_resource_arc::<CoreCipherRes>(state_raw) else {
         return raise_cipher(env, api_badarg(bad_state_line, 0, "Bad State"));
     };
-    let mut guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = res.lock();
+    // Refuse an output that cannot be published before producing any of it.
+    if let Err(e) = admit_binary_result(guard.max_output_len(input_len)) {
+        return BifRet::err(e);
+    }
     let mut next = guard.clone();
     let output = match op(&mut next) {
         Ok(bytes) => bytes,
         Err(f) => {
             guard.keep_failure_metadata(&next);
+            res.changed();
             return raise_cipher(env, f);
         }
     };
-    if output.len() > MAX_BINARY_BYTES {
-        return BifRet::err(BifErr::SystemLimit);
-    }
     let Ok(word) = try_alloc_binary_raw(&mut env.ctx.heap, &output) else {
         return BifRet::err(BifErr::SystemLimit);
     };
     *guard = next;
+    res.changed();
     env.ret_raw(word)
 }
 
@@ -623,6 +647,115 @@ fn check_update_input_len(len: usize) -> Result<(), CipherFailure> {
     } else {
         Ok(())
     }
+}
+
+/// An update of more bytes than this runs in slices that yield to other
+/// processes between them. OTP hands such updates to a dirty CPU scheduler
+/// (`api_ng.c`); this runtime keeps the work on the calling process's own turns.
+const CIPHER_UPDATE_SLICE_THRESHOLD: usize = 20_000;
+/// Input bytes one reduction of a sliced update covers.
+const CIPHER_BYTES_PER_REDUCTION: usize = 64;
+
+/// A cipher update running in slices. It works on a copy of the context's
+/// state taken when the call started, and publishes the output and that state
+/// together after the last slice, so a failure or refusal anywhere leaves the
+/// context as it was. A call that changed the context meanwhile makes the
+/// update fail rather than lose that change.
+struct SlicedCipherUpdate {
+    context: dreamvm_core_heap::cold_resources::ResourceArc<CoreCipherRes>,
+    epoch: u64,
+    next: Option<StreamState>,
+    input: Vec<u8>,
+    consumed: usize,
+    output: Vec<u8>,
+}
+
+impl dreamvm_core_bif::yielding::CoreYieldingBif for SlicedCipherUpdate {
+    fn step(
+        &mut self,
+        ctx: &mut dreamvm_core_bif::BifCtx<'_>,
+        _atoms: &dreamvm_core_word::AtomTable,
+        _resources: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+        _roots: &mut dreamvm_core_heap::ProcWordVec,
+        reductions_budget: u32,
+    ) -> dreamvm_core_bif::yielding::CoreYieldStep {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
+
+        let failed = |err| CoreYieldStep::Failed {
+            err,
+            culprit: RawWord::nil(),
+            reductions: 1,
+        };
+        let Some(next) = self.next.as_mut() else {
+            return failed(BifErr::BadArg);
+        };
+        let start = self.consumed;
+        let end = (reductions_budget.max(1) as usize)
+            .saturating_mul(CIPHER_BYTES_PER_REDUCTION)
+            .saturating_add(start)
+            .min(self.input.len());
+        match next.update(&self.input[start..end]) {
+            Ok(bytes) => self.output.extend_from_slice(&bytes),
+            // An update fails only for state it cannot rebuild or memory.
+            Err(CipherFailure::Allocation) => return failed(BifErr::SystemLimit),
+            Err(_) => return failed(BifErr::BadArg),
+        }
+        self.consumed = end;
+        let reductions = u32::try_from((end - start).div_ceil(CIPHER_BYTES_PER_REDUCTION))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        if end < self.input.len() {
+            return CoreYieldStep::BudgetExhausted { reductions };
+        }
+
+        let mut guard = self.context.lock();
+        if self.context.epoch.load(Ordering::Relaxed) != self.epoch {
+            return failed(BifErr::BadArg);
+        }
+        let Ok(result) = try_alloc_binary_raw(&mut ctx.heap, &self.output) else {
+            return failed(BifErr::SystemLimit);
+        };
+        *guard = self.next.take().expect("state present until published");
+        self.context.changed();
+        CoreYieldStep::Complete { result, reductions }
+    }
+}
+
+/// Starts an update of more than [`CIPHER_UPDATE_SLICE_THRESHOLD`] bytes. It
+/// changes nothing itself: the work and its publication happen in the slices.
+fn start_sliced_cipher_update<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    state_raw: RawWord,
+    input: Vec<u8>,
+) -> BifRet<'call> {
+    let Some(context) = env.get_resource_arc::<CoreCipherRes>(state_raw) else {
+        return raise_cipher(env, api_badarg(729, 0, "Bad State"));
+    };
+    let (next, epoch) = {
+        let guard = context.lock();
+        if let Err(e) = admit_binary_result(guard.max_output_len(input.len())) {
+            return BifRet::err(e);
+        }
+        (guard.clone(), context.epoch.load(Ordering::Relaxed))
+    };
+    let mut output = Vec::new();
+    if output
+        .try_reserve_exact(next.max_output_len(input.len()))
+        .is_err()
+    {
+        return BifRet::err(BifErr::SystemLimit);
+    }
+    dreamvm_core_bif::yielding::yield_core_bif(
+        Box::new(SlicedCipherUpdate {
+            context,
+            epoch,
+            next: Some(next),
+            input,
+            consumed: 0,
+            output,
+        }),
+        dreamvm_core_heap::ProcWordVec::new_in(dreamvm_core_heap::OriginAlloc::new()),
+    )
 }
 
 fn impl_ng_crypto_update_nif<'call>(
@@ -638,7 +771,12 @@ fn impl_ng_crypto_update_nif<'call>(
     let Some(state_v) = args.first() else {
         return raise_cipher(env, api_badarg(729, 0, "Bad State"));
     };
-    run_cipher_state_and_publish(env, state_v.raw(), 729, |next| next.update(&data))
+    if data.len() > CIPHER_UPDATE_SLICE_THRESHOLD {
+        return start_sliced_cipher_update(env, state_v.raw(), data);
+    }
+    run_cipher_state_and_publish(env, state_v.raw(), 729, data.len(), |next| {
+        next.update(&data)
+    })
 }
 
 fn impl_ng_crypto_final_nif<'call>(
@@ -648,19 +786,18 @@ fn impl_ng_crypto_final_nif<'call>(
     let Some(state_v) = args.first() else {
         return raise_cipher(env, api_badarg(771, 0, "Bad State"));
     };
-    run_cipher_state_and_publish(env, state_v.raw(), 771, StreamState::finalize)
+    run_cipher_state_and_publish(env, state_v.raw(), 771, 0, StreamState::finalize)
 }
 
 fn impl_ng_crypto_get_data_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(data) = args.first().and_then(|v| {
-        env.with_resource::<CoreCipherRes, _>(v.raw(), |res| {
-            let guard = res.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.data()
-        })
-    }) else {
+    let Some(data) = args
+        .first()
+        .and_then(|v| env.get_resource_arc::<CoreCipherRes>(v.raw()))
+        .map(|res| res.lock().data())
+    else {
         return raise_cipher(env, api_badarg(882, 0, "Bad State"));
     };
     let k_enc = RawWord::atom(env.atoms.intern("encrypt"));
@@ -1056,6 +1193,16 @@ fn impl_strong_rand_bytes_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    strong_rand_bytes(env, args, crate::rand_selected::fill_random_bytes)
+}
+
+/// `crypto:strong_rand_bytes/1`, drawing the bytes from `fill` only once the
+/// result is known to be publishable.
+fn strong_rand_bytes<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    fill: impl FnOnce(&mut [u8]) -> Result<(), ()>,
+) -> BifRet<'call> {
     let Some(count) = args.first().and_then(|v| env.as_i64(v.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1071,7 +1218,7 @@ fn impl_strong_rand_bytes_nif<'call>(
         return env.ret_raw(RawWord::atom(ATOM_FALSE));
     }
     bytes.resize(count, 0);
-    if crate::rand_selected::fill_random_bytes(&mut bytes).is_err() {
+    if fill(&mut bytes).is_err() {
         return env.ret_raw(RawWord::atom(ATOM_FALSE));
     }
     env.ret_bytes(&bytes)
@@ -1216,6 +1363,25 @@ fn impl_pbkdf2_hmac_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    pbkdf2_hmac(env, args, |digest, password, salt, iterations, out_len| {
+        derive_key(
+            digest,
+            password,
+            salt,
+            iterations,
+            out_len,
+            &CancelToken::never(),
+        )
+    })
+}
+
+/// `crypto:pbkdf2_hmac/5`, running `derive` only once the arguments are valid
+/// and the result is known to be publishable.
+fn pbkdf2_hmac<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    derive: impl FnOnce(Pbkdf2Digest, &[u8], &[u8], u64, u64) -> Result<Vec<u8>, Pbkdf2WorkError>,
+) -> BifRet<'call> {
     let iter_count = match args.get(3).map(|v| read_u64_positive(env, v.raw())) {
         Some(Ok(v)) => v,
         Some(Err(true)) => {
@@ -1279,14 +1445,7 @@ fn impl_pbkdf2_hmac_nif<'call>(
     {
         return BifRet::err(e);
     }
-    match derive_key(
-        digest,
-        &pw,
-        &salt,
-        iter_count,
-        out_len,
-        &CancelToken::never(),
-    ) {
+    match derive(digest, &pw, &salt, iter_count, out_len) {
         Ok(bytes) => env.ret_bytes(&bytes),
         Err(Pbkdf2WorkError::LowLevel) => raise_crypto_nif_error(
             env,
@@ -1327,11 +1486,17 @@ fn raise_key_failure<'call>(
             "evp.c",
             "error",
             273,
-            -1,
+            1,
             "Can't EVP_PKEY_new_raw_private_key",
         ),
+        KeyFailure::PrivateKeyNotBinary => {
+            raise_crypto_nif_error(env, "evp.c", "error", 271, 1, "Can't get max size")
+        }
         KeyFailure::UnknownKeyType => {
             raise_crypto_nif_error(env, "evp.c", "badarg", 259, 0, "Bad key type")
+        }
+        KeyFailure::DhPrivateKey => {
+            raise_crypto_nif_error(env, "dh.c", "badarg", 63, 0, "PrivKeyIn")
         }
         KeyFailure::GenerateCurveDefinition => raise_crypto_nif_error(
             env,
@@ -1439,17 +1604,17 @@ fn impl_dh_generate_key_nif<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    // OTP admits the supplied private key (a binary or `undefined`, else
-    // badarg) but hands it only to the provider's parameter import; the key
-    // pair it returns is always freshly generated (`dh.c`'s EVP_PKEY_generate,
-    // observable on the pinned OTP: the returned private key never equals the
-    // supplied one). So the value is validated here and then not used.
-    if let Err(f) = args
-        .first()
-        .ok_or(KeyFailure::Badarg)
-        .and_then(|v| read_opt_bin_key(env, v.raw()))
+    // OTP admits the supplied private key (a binary or `undefined`, else the
+    // `dh.c` "PrivKeyIn" error) but hands it only to the provider's parameter
+    // import; the key pair it returns is always freshly generated (`dh.c`'s
+    // EVP_PKEY_generate, observable on the pinned OTP: the returned private key
+    // never equals the supplied one). So the term is validated here, without
+    // copying it, and then not used.
+    if let Some(private) = args.first()
+        && !env.is_binary(private.raw())
+        && !env.is_atom_str(private.raw(), "undefined")
     {
-        return raise_key_failure(env, f);
+        return raise_key_failure(env, KeyFailure::DhPrivateKey);
     }
     let (prime, generator) = match args
         .get(1)
@@ -1470,12 +1635,18 @@ fn impl_dh_generate_key_nif<'call>(
     }
     let private = {
         use rand::RngCore as _;
-        let width = if length == 0 {
-            prime.to_bytes_be().len()
-        } else {
-            (length as usize).div_ceil(8)
+        // As in OTP, a requested private-key length is clamped below the
+        // modulus size before anything is generated.
+        let bits = match u64::from(length) {
+            0 => prime.bits(),
+            wanted => wanted.min(prime.bits() - 1),
         };
-        let mut bytes = vec![0; width];
+        let width = bits.div_ceil(8) as usize;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(width).is_err() {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+        bytes.resize(width, 0);
         if rand::rngs::OsRng.try_fill_bytes(&mut bytes).is_err() {
             return raise_key_failure(env, KeyFailure::Error);
         }
@@ -1613,6 +1784,8 @@ fn impl_evp_generate_key_nif<'call>(
         .and_then(|v| read_opt_bin_key(env, v.raw()))
     {
         Ok(v) => v,
+        // OTP reads the private key as a binary for every `evp.c` key type.
+        Err(KeyFailure::Badarg) => return raise_key_failure(env, KeyFailure::PrivateKeyNotBinary),
         Err(f) => return raise_key_failure(env, f),
     };
     match generate_evp_key(&curve, private.as_deref()) {
@@ -1716,6 +1889,9 @@ fn raise_pkey<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, failure: PkeyFailure) 
         ),
         PkeyFailure::Notsup => raise_error_name(env, "notsup"),
         PkeyFailure::Provider => raise_error_name(env, "error"),
+        PkeyFailure::Nif { line, message } => {
+            raise_crypto_nif_error(env, "pkey.c", "error", line, -1, message)
+        }
         PkeyFailure::Allocation => BifRet::err(BifErr::SystemLimit),
     }
 }
@@ -1781,7 +1957,6 @@ fn read_pkey_options(
     index: usize,
     algorithm: &str,
     digest: &str,
-    for_verify: bool,
 ) -> Result<RsaOptions, PkeyFailure> {
     let Some(elems) = env.try_fold_list(root, Vec::new(), |mut acc, elem| {
         acc.push(elem);
@@ -1851,19 +2026,15 @@ fn read_pkey_options(
         Padding::X931 => RsaPadding::X931,
         Padding::None => RsaPadding::None,
         Padding::Pss => {
-            let size = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
-            // OTP's default salt length is -2: unset, left to the provider
-            // (the digest length when signing, detected when verifying), so
-            // omitting the option and passing -2 mean the same thing.
-            let salt_len = match salt {
-                None | Some(-2) => (!for_verify).then_some(size),
-                Some(-1) => Some(size),
-                Some(v) => Some(v as usize),
+            digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+            // OTP leaves the salt length unset for an omitted option and for
+            // -2, which differs from -1 until the provider knows the modulus.
+            let salt = match salt {
+                None | Some(-2) => PssSalt::Unset,
+                Some(-1) => PssSalt::Digest,
+                Some(v) => PssSalt::Explicit(v as usize),
             };
-            RsaPadding::Pss {
-                salt_len,
-                mgf1_digest,
-            }
+            RsaPadding::Pss { salt, mgf1_digest }
         }
     };
     Ok(RsaOptions { padding })
@@ -1963,7 +2134,6 @@ fn run_pkey_sign(
         4,
         &algorithm,
         &digest,
-        false,
     )?;
     check_algorithm(&algorithm)?;
     let key_ref = args.get(3).map(|v| v.raw()).ok_or(PkeyFailure::Badarg)?;
@@ -1972,15 +2142,9 @@ fn run_pkey_sign(
             let key = rsa_private_from_parts(&read_bin_list(env, key_ref, 16)?)?;
             match options.padding {
                 RsaPadding::Pkcs1 => rsa_sign_pkcs1(&digest, &input, key),
-                RsaPadding::Pss {
-                    salt_len: Some(salt_len),
-                    mgf1_digest,
-                } => match mgf1_digest {
-                    None => rsa_sign_pss(&digest, &input, key, salt_len),
-                    Some(mgf) if mgf == digest => rsa_sign_pss(&digest, &input, key, salt_len),
-                    Some(mgf) => rsa_sign_pss_custom(&digest, &mgf, &input, &key, salt_len),
-                },
-                RsaPadding::Pss { salt_len: None, .. } => Err(PkeyFailure::Notsup),
+                RsaPadding::Pss { salt, mgf1_digest } => {
+                    rsa_sign_pss(&digest, mgf1_digest.as_deref(), &input, &key, salt)
+                }
                 RsaPadding::None => rsa_sign_unpadded(&digest, &input, &key),
                 RsaPadding::X931 => {
                     use rsa::pkcs1::EncodeRsaPrivateKey as _;
@@ -2053,7 +2217,6 @@ fn run_pkey_verify(
         5,
         &algorithm,
         &digest,
-        true,
     )?;
     let signature = args
         .get(3)
@@ -2072,34 +2235,17 @@ fn run_pkey_verify(
             let key = rsa::RsaPublicKey::new(n, e).map_err(|_| PkeyFailure::Badarg)?;
             match options.padding {
                 RsaPadding::Pkcs1 => rsa_verify_pkcs1(&digest, &input, &signature, key),
-                RsaPadding::Pss {
-                    salt_len: Some(salt_len),
-                    mgf1_digest,
-                } => match mgf1_digest {
-                    None => rsa_verify_pss(&digest, &input, &signature, key, salt_len),
-                    Some(mgf) if mgf == digest => {
-                        rsa_verify_pss(&digest, &input, &signature, key, salt_len)
+                RsaPadding::Pss { salt, mgf1_digest } => {
+                    match (mgf1_digest, salt.expected(&digest)) {
+                        (Some(mgf), expected) if mgf != digest => {
+                            rsa_verify_pss_custom(&digest, &mgf, &input, &signature, &key, expected)
+                        }
+                        (_, Some(len)) => rsa_verify_pss(&digest, &input, &signature, key, len),
+                        (_, None) => {
+                            rsa_verify_pss_custom(&digest, &digest, &input, &signature, &key, None)
+                        }
                     }
-                    Some(mgf) => rsa_verify_pss_custom(
-                        &digest,
-                        &mgf,
-                        &input,
-                        &signature,
-                        &key,
-                        Some(salt_len),
-                    ),
-                },
-                RsaPadding::Pss {
-                    salt_len: None,
-                    mgf1_digest,
-                } => rsa_verify_pss_custom(
-                    &digest,
-                    mgf1_digest.as_deref().unwrap_or(&digest),
-                    &input,
-                    &signature,
-                    &key,
-                    None,
-                ),
+                }
                 RsaPadding::None => rsa_verify_unpadded(&digest, &input, &signature, &key),
                 RsaPadding::X931 => {
                     use rsa::pkcs1::EncodeRsaPublicKey as _;
@@ -2222,26 +2368,18 @@ fn read_rsa_crypt_options(
         Oaep,
         None,
         X931,
-        Sslv23,
     }
     let mut padding = Padding::Pkcs1;
     let mut digest = None;
     let mut mgf_digest = None;
     let mut label = Vec::new();
-    let mut items = Vec::new();
-    let mut cur = root;
-    while !cur.is_nil() && items.len() < 1024 {
-        let Some((head, tail)) = env.as_cons(cur) else {
-            break;
-        };
-        items.push(ListItem::Element(head));
-        cur = tail;
-    }
     let mut signature_md = None;
-    for item in items {
-        let ListItem::Element(value) = item else {
-            continue;
-        };
+    // Each element is checked as the walk reaches it, as `pkey.c` does, so an
+    // unsupported option cannot be masked by a later one; an improper tail
+    // ends the walk.
+    let mut rest = root;
+    while let Some((value, tail)) = env.as_cons(rest) {
+        rest = tail;
         if env.tuple_len(value) != Some(2) {
             return Err(rsa_nif_badarg(
                 1214,
@@ -2258,13 +2396,13 @@ fn read_rsa_crypt_options(
             .ok_or_else(|| rsa_nif_badarg(1287, 3, "Unknown option"))?;
         match option_name.as_str() {
             "rsa_padding" | "rsa_pad" => {
-                // Checked at its own position in the option walk, as OTP does.
+                // The pinned provider lacks `rsa_sslv23_padding`, which OTP
+                // rejects here like any unknown padding.
                 padding = match env.atom_str(opt_val).as_deref() {
                     Some("rsa_pkcs1_padding") => Padding::Pkcs1,
                     Some("rsa_pkcs1_oaep_padding") => Padding::Oaep,
                     Some("rsa_no_padding") => Padding::None,
                     Some("rsa_x931_padding") => Padding::X931,
-                    Some("rsa_sslv23_padding") => Padding::Sslv23,
                     _ => {
                         return Err(rsa_nif_badarg(
                             1239,
@@ -2317,7 +2455,6 @@ fn read_rsa_crypt_options(
         }
         Padding::None => RsaCryptPadding::None,
         Padding::X931 => RsaCryptPadding::X931,
-        Padding::Sslv23 => return Err(CryptFailure::Notsup),
     };
     Ok(CryptOptions {
         padding,
@@ -4117,77 +4254,346 @@ mod bif_contract_tests {
     }
 
     /// Random bytes and PBKDF2 output apply the absolute binary cap and the
-    /// isolate quota to the requested length up front.
+    /// isolate quota to the requested length up front: a refused request never
+    /// draws from the generator or starts the derivation.
     #[test]
     fn rand_and_pbkdf2_refuse_unpublishable_lengths() {
+        use std::cell::Cell;
         with_env(|env, atoms| {
             let over_cap = (MAX_BINARY_BYTES + 1) as i64;
-            assert_eq!(
-                call(
-                    env,
-                    cbif_strong_rand_bytes_nif_1,
-                    &[RawWord::small(over_cap)]
-                ),
-                Err(BifErr::SystemLimit)
-            );
             let sha = RawWord::atom(atoms.intern("sha"));
             let password = alloc_binary_raw(&mut env.ctx.heap, b"password");
             let salt = alloc_binary_raw(&mut env.ctx.heap, b"salt");
-            let pbkdf2 = |env: &mut CoreBifEnv<'_, '_, '_>, len: i64| {
-                call(
-                    env,
-                    cbif_pbkdf2_hmac_nif_5,
-                    &[sha, password, salt, RawWord::small(1), RawWord::small(len)],
-                )
+            let fills = Cell::new(0_u32);
+            let derivations = Cell::new(0_u32);
+            let rand = |env: &mut CoreBifEnv<'_, '_, '_>, len: i64| {
+                let args = [BifVal::from_raw_unchecked_call(RawWord::small(len))];
+                strong_rand_bytes(env, &args, |bytes| {
+                    fills.set(fills.get() + 1);
+                    bytes.fill(7);
+                    Ok(())
+                })
+                .into_result()
+                .map(|v| v.raw())
             };
+            let pbkdf2 = |env: &mut CoreBifEnv<'_, '_, '_>, len: i64| {
+                let args = [sha, password, salt, RawWord::small(1), RawWord::small(len)]
+                    .map(BifVal::from_raw_unchecked_call);
+                pbkdf2_hmac(env, &args, |_, _, _, _, out_len| {
+                    derivations.set(derivations.get() + 1);
+                    Ok(vec![0; out_len as usize])
+                })
+                .into_result()
+                .map(|v| v.raw())
+            };
+
+            assert_eq!(rand(env, over_cap), Err(BifErr::SystemLimit));
             assert_eq!(pbkdf2(env, over_cap), Err(BifErr::SystemLimit));
 
             let quota = small_quota();
             dreamvm_core_heap::quota::with_isolate_quota(Some(&quota), || {
-                assert_eq!(
-                    call(env, cbif_strong_rand_bytes_nif_1, &[RawWord::small(4096)]),
-                    Err(BifErr::SystemLimit)
-                );
+                assert_eq!(rand(env, 4096), Err(BifErr::SystemLimit));
                 assert_eq!(pbkdf2(env, 4096), Err(BifErr::SystemLimit));
+            });
+            assert_eq!(
+                (fills.get(), derivations.get()),
+                (0, 0),
+                "a refused request ran its generator or derivation"
+            );
+
+            // The same closures do run for a request that fits.
+            dreamvm_core_heap::quota::with_isolate_quota(Some(&quota), || {
+                assert!(rand(env, 16).is_ok());
                 assert!(pbkdf2(env, 20).is_ok());
             });
+            assert_eq!((fills.get(), derivations.get()), (1, 1));
         });
     }
 
-    /// The cipher runs while holding the context, not the resource table's
-    /// shard lock: other processes keep creating and looking up resources.
+    /// `crypto:crypto_update/2` over `bytes`: the output, or the error it raised.
+    fn update_output(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        state: RawWord,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, BifErr> {
+        let data = alloc_binary_raw(&mut env.ctx.heap, bytes);
+        let ret = call(env, cbif_ng_crypto_update_nif_2, &[state, data])?;
+        Ok(bytes_of(env, ret))
+    }
+
+    fn final_output(env: &mut CoreBifEnv<'_, '_, '_>, state: RawWord) -> Vec<u8> {
+        let ret = call(env, cbif_ng_crypto_final_nif_1, &[state]).unwrap();
+        bytes_of(env, ret)
+    }
+
+    type ParkedUpdate = (
+        Box<dyn dreamvm_core_bif::yielding::CoreYieldingBif>,
+        dreamvm_core_heap::ProcWordVec,
+    );
+
+    /// Starts `crypto:crypto_update/2` over `bytes` and takes the parked work
+    /// it yields to; `Err` when the call finished or failed without yielding.
+    fn start_update(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        state: RawWord,
+        bytes: &[u8],
+    ) -> Result<ParkedUpdate, BifErr> {
+        use dreamvm_core_bif::yielding::BifColdOutcome;
+        let data = alloc_binary_raw(&mut env.ctx.heap, bytes);
+        let args = [state, data].map(BifVal::from_raw_unchecked_call);
+        let ret = cbif_ng_crypto_update_nif_2(env, &args);
+        if !ret.is_cold_outcome() {
+            return match ret.into_result() {
+                Err(error) => Err(error),
+                Ok(_) => panic!("the update ran inline"),
+            };
+        }
+        match take_pending_cold_outcome().map(|outcome| *outcome) {
+            Some(BifColdOutcome::Yield { work, roots }) => Ok((work, roots)),
+            _ => panic!("the update raised instead of yielding"),
+        }
+    }
+
+    fn run_slice(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        atoms: &AtomTable,
+        parked: &mut ParkedUpdate,
+        reductions: u32,
+    ) -> dreamvm_core_bif::yielding::CoreYieldStep {
+        let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
+        parked
+            .0
+            .step(env.ctx, atoms, &mut resources, &mut parked.1, reductions)
+    }
+
+    /// Runs slices of `reductions` until the update stops pausing.
+    fn run_to_end(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        atoms: &AtomTable,
+        parked: &mut ParkedUpdate,
+        reductions: u32,
+    ) -> dreamvm_core_bif::yielding::CoreYieldStep {
+        loop {
+            match run_slice(env, atoms, parked, reductions) {
+                dreamvm_core_bif::yielding::CoreYieldStep::BudgetExhausted { .. } => {}
+                step => return step,
+            }
+        }
+    }
+
+    fn input_of(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// An update over the slicing threshold yields instead of running to the
+    /// end on the scheduler: the call itself does nothing, each slice is a
+    /// bounded amount of work, other calls see the context unchanged until
+    /// the last slice publishes, and the result is what the inline updates
+    /// of the same bytes produce.
     #[test]
-    fn cipher_update_does_not_hold_the_resource_table_lock() {
+    fn large_cipher_update_runs_in_slices_and_publishes_at_the_end() {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
+
+        with_env(|env, atoms| {
+            let state = init(env, atoms, "aes_128_cbc", true, "pkcs_padding");
+            let reference = init(env, atoms, "aes_128_cbc", true, "pkcs_padding");
+            let input = input_of(2 * CIPHER_UPDATE_SLICE_THRESHOLD + 17);
+            let mut expected = Vec::new();
+            for chunk in input.chunks(CIPHER_UPDATE_SLICE_THRESHOLD) {
+                expected.extend(update_output(env, reference, chunk).unwrap());
+            }
+            expected.extend(final_output(env, reference));
+
+            let mut parked = start_update(env, state, &input).expect("yields");
+            assert_eq!(metadata(env, atoms, state, "size"), RawWord::small(0));
+            let mut slices = 0;
+            let output = loop {
+                slices += 1;
+                match run_slice(env, atoms, &mut parked, 16) {
+                    CoreYieldStep::BudgetExhausted { reductions } => {
+                        assert_eq!(reductions, 16);
+                        assert_eq!(metadata(env, atoms, state, "size"), RawWord::small(0));
+                    }
+                    CoreYieldStep::Complete { result, .. } => break bytes_of(env, result),
+                    _ => panic!("an update only pauses or completes"),
+                }
+            };
+            assert_eq!(
+                slices,
+                input.len().div_ceil(16 * CIPHER_BYTES_PER_REDUCTION)
+            );
+            assert_eq!(
+                metadata(env, atoms, state, "size"),
+                RawWord::small(input.len() as i64)
+            );
+            let mut actual = output;
+            actual.extend(final_output(env, state));
+            assert_eq!(actual, expected);
+        });
+    }
+
+    /// Another call that changes the context while an update is parked makes
+    /// the update fail, rather than the update overwriting that call's change.
+    #[test]
+    fn sliced_cipher_update_fails_if_the_context_changed_meanwhile() {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
+
+        with_env(|env, atoms| {
+            let state = init(env, atoms, "aes_128_ctr", true, "undefined");
+            let mut parked =
+                start_update(env, state, &input_of(CIPHER_UPDATE_SLICE_THRESHOLD + 1)).unwrap();
+            assert!(matches!(
+                run_slice(env, atoms, &mut parked, 4),
+                CoreYieldStep::BudgetExhausted { .. }
+            ));
+            update_output(env, state, b"abc").unwrap();
+            let step = run_to_end(env, atoms, &mut parked, 4000);
+            assert!(matches!(
+                step,
+                CoreYieldStep::Failed {
+                    err: BifErr::BadArg,
+                    ..
+                }
+            ));
+            assert_eq!(metadata(env, atoms, state, "size"), RawWord::small(3));
+        });
+    }
+
+    /// An output the isolate would refuse to publish is refused before any
+    /// cipher work, inline or sliced, and the context is left untouched.
+    #[test]
+    fn cipher_update_refuses_an_unpublishable_output_before_working() {
+        with_env(|env, atoms| {
+            let state = init(env, atoms, "aes_128_ctr", true, "undefined");
+            let fresh = init(env, atoms, "aes_128_ctr", true, "undefined");
+            let over_cap = vec![0; MAX_BINARY_BYTES + 1];
+            dreamvm_core_heap::quota::with_isolate_quota(Some(&small_quota()), || {
+                for len in [4096, CIPHER_UPDATE_SLICE_THRESHOLD + 1] {
+                    assert!(
+                        matches!(
+                            start_update(env, state, &input_of(len)),
+                            Err(BifErr::SystemLimit)
+                        ),
+                        "{len} bytes"
+                    );
+                }
+            });
+            assert!(matches!(
+                start_update(env, state, &over_cap),
+                Err(BifErr::SystemLimit)
+            ));
+            assert_eq!(metadata(env, atoms, state, "size"), RawWord::small(0));
+            // The keystream did not advance.
+            assert_eq!(
+                update_output(env, state, b"abc"),
+                update_output(env, fresh, b"abc")
+            );
+        });
+    }
+
+    /// If the last slice cannot publish its output, the context keeps its old
+    /// state, and the same update can be run again.
+    #[test]
+    fn sliced_cipher_update_rolls_back_when_publication_fails() {
+        use dreamvm_core_bif::yielding::CoreYieldStep;
+
+        with_env(|env, atoms| {
+            let state = init(env, atoms, "aes_128_ctr", true, "undefined");
+            let fresh = init(env, atoms, "aes_128_ctr", true, "undefined");
+            let input = input_of(CIPHER_UPDATE_SLICE_THRESHOLD + 1);
+
+            let mut parked = start_update(env, state, &input).unwrap();
+            let step = dreamvm_core_heap::quota::with_isolate_quota(Some(&small_quota()), || {
+                run_to_end(env, atoms, &mut parked, 4000)
+            });
+            assert!(matches!(
+                step,
+                CoreYieldStep::Failed {
+                    err: BifErr::SystemLimit,
+                    ..
+                }
+            ));
+            assert_eq!(metadata(env, atoms, state, "size"), RawWord::small(0));
+
+            let mut parked = start_update(env, state, &input).unwrap();
+            let CoreYieldStep::Complete { result, .. } = run_to_end(env, atoms, &mut parked, 4000)
+            else {
+                panic!("the retried update completes");
+            };
+            let published = bytes_of(env, result);
+            assert_eq!(published.len(), input.len());
+            // Same bytes as a context that never saw the failed attempt.
+            let mut expected = update_output(env, fresh, &input[..input.len() - 1]).unwrap();
+            expected.extend(update_output(env, fresh, &input[input.len() - 1..]).unwrap());
+            assert_eq!(published, expected);
+        });
+    }
+
+    /// A call waiting for a busy context holds the context, not the resource
+    /// table's shard lock: other processes keep creating resources, which need
+    /// the write lock of the shard the context lives in.
+    #[test]
+    fn cipher_callers_waiting_on_a_context_do_not_stall_shard_writers() {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        with_env(|env, atoms| {
-            let state = init(env, atoms, "aes_128_cbc", true, "none");
-            let resources = env.resources.clone();
-            let (done, finished) = mpsc::channel();
-            let mut allocator = None;
-            let ret = run_cipher_state_and_publish(env, state, 729, |_| {
-                allocator = Some(std::thread::spawn(move || {
-                    // Allocation rotates through every shard, so one of these
-                    // needs the write lock of the context's shard.
+        for caller in ["get_data", "reset", "update", "final"] {
+            with_env(|env, atoms| {
+                let state = init(env, atoms, "aes_128_cbc", true, "none");
+                let context = env
+                    .get_resource_arc::<CoreCipherRes>(state)
+                    .expect("cipher context");
+                let resources = env.resources.clone();
+                let (held, holder_ready) = mpsc::channel();
+                let (written, writers_done) = mpsc::channel();
+                // Plays a long update: owns the context until the writers
+                // finish, or gives up waiting for them.
+                let holder = std::thread::spawn(move || {
+                    let guard = context.lock();
+                    held.send(()).unwrap();
+                    let writers_finished =
+                        writers_done.recv_timeout(Duration::from_secs(5)).is_ok();
+                    drop(guard);
+                    writers_finished
+                });
+                holder_ready.recv().unwrap();
+                let writer = std::thread::spawn(move || {
+                    // Let the caller reach the busy context first. Allocation
+                    // rotates through every shard, so one of these needs the
+                    // write lock of the context's shard.
+                    std::thread::sleep(Duration::from_millis(300));
                     for _ in 0..64 {
                         resources.alloc_resource(0_u8);
                     }
-                    done.send(()).unwrap();
-                }));
-                // The thread is joined only after this call returns and any
-                // lock it holds is released, so a regression fails here
-                // rather than deadlocking.
-                let progressed = finished.recv_timeout(Duration::from_secs(5)).is_ok();
+                    written.send(()).unwrap();
+                });
+                match caller {
+                    "get_data" => {
+                        metadata(env, atoms, state, "size");
+                    }
+                    "reset" => {
+                        let args = [
+                            state,
+                            atom(atoms, "undefined"),
+                            atom(atoms, "undefined"),
+                            atom(atoms, "false"),
+                        ];
+                        call(env, cbif_ng_crypto_init_nif_4, &args).unwrap();
+                    }
+                    "update" => {
+                        update_output(env, state, b"abc").unwrap();
+                    }
+                    _ => {
+                        final_output(env, state);
+                    }
+                }
+                writer.join().unwrap();
                 assert!(
-                    progressed,
-                    "resource allocation blocked behind a running cipher update"
+                    holder.join().unwrap(),
+                    "{caller}: a resource allocation stalled behind a caller waiting on the context"
                 );
-                Ok(Vec::new())
             });
-            allocator.expect("allocator thread started").join().unwrap();
-            assert!(ret.into_result().is_ok());
-        });
+        }
     }
 
     fn atom(atoms: &AtomTable, name: &str) -> RawWord {
@@ -4239,15 +4645,61 @@ mod bif_contract_tests {
         key.components[..3].to_vec()
     }
 
+    /// Describes a raised exception: `file:line message` for a structured
+    /// `crypto.c` error, otherwise the bare reason.
+    fn describe_raised(env: &mut CoreBifEnv<'_, '_, '_>, atoms: &AtomTable) -> String {
+        use dreamvm_core_bif::yielding::BifColdOutcome;
+        use dreamvm_core_word::TAG_CONS;
+        let Some(outcome) = take_pending_cold_outcome() else {
+            return "no pending exception".to_string();
+        };
+        let BifColdOutcome::Exception { reason_raw, .. } = *outcome else {
+            return "not an exception".to_string();
+        };
+        let text = |env: &CoreBifEnv<'_, '_, '_>, mut list: RawWord| {
+            let mut text = String::new();
+            while let Some(&[head, tail]) = env
+                .ctx
+                .heap
+                .object_tail(list, TAG_CONS)
+                .and_then(|cell| cell.get(..2))
+            {
+                text.push(char::from(head.as_small().unwrap() as u8));
+                list = tail;
+            }
+            text
+        };
+        if let Some(&[_nif_error, kind, meta, message]) =
+            env.ctx.heap.object_tail(reason_raw, TAG_TUPLE)
+        {
+            let get = |name: &str| {
+                flatmap_or_hamt_get_in_heap(&env.ctx.heap, None, meta, atom(atoms, name)).unwrap()
+            };
+            let kind = atoms.resolve(kind.as_atom().unwrap()).unwrap();
+            let (file, line) = (get("c_file_name"), get("c_file_line_num"));
+            let argument = get("c_function_arg_num").as_small().unwrap();
+            return format!(
+                "{kind} {}:{} arg {argument}: {}",
+                text(env, file),
+                line.as_small().unwrap(),
+                text(env, message)
+            );
+        }
+        match reason_raw.as_atom() {
+            Some(name) => atoms.resolve(name).unwrap(),
+            None => "unrecognised exception".to_string(),
+        }
+    }
+
     /// Calls `crypto:sign/5`'s native leaf with `options`; the signature, or
-    /// `None` when it raised.
+    /// a description of the exception it raised.
     fn sign(
         env: &mut CoreBifEnv<'_, '_, '_>,
         atoms: &AtomTable,
         (digest, message): (&str, &[u8]),
         key: &[Vec<u8>],
         options: RawWord,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, String> {
         let message = alloc_binary_raw(&mut env.ctx.heap, message);
         let key = binaries(env, &[&key[0], &key[1], &key[2]]);
         let args = [
@@ -4257,20 +4709,29 @@ mod bif_contract_tests {
             key,
             options,
         ];
-        let signed = call(env, cbif_pkey_sign_nif_5, &args);
-        // A raised exception leaves its details pending; clear them.
-        let _ = take_pending_cold_outcome();
-        signed.ok().map(|signature| bytes_of(env, signature))
+        let args: Vec<_> = args
+            .iter()
+            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .collect();
+        let ret = cbif_pkey_sign_nif_5(env, &args);
+        if ret.is_cold_outcome() {
+            return Err(describe_raised(env, atoms));
+        }
+        match ret.into_result() {
+            Ok(signature) => Ok(bytes_of(env, signature.raw())),
+            Err(error) => Err(format!("{error:?}")),
+        }
     }
 
-    fn verify(
+    /// `crypto:verify/6`'s native leaf; the verdict, or the exception it raised.
+    fn try_verify(
         env: &mut CoreBifEnv<'_, '_, '_>,
         atoms: &AtomTable,
         (digest, message): (&str, &[u8]),
         signature: &[u8],
         key: &[Vec<u8>],
         options: RawWord,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let message = alloc_binary_raw(&mut env.ctx.heap, message);
         let signature = alloc_binary_raw(&mut env.ctx.heap, signature);
         let key = binaries(env, &[&key[0], &key[1]]);
@@ -4282,8 +4743,29 @@ mod bif_contract_tests {
             key,
             options,
         ];
-        let verdict = call(env, cbif_pkey_verify_nif_6, &args).expect("verify must not raise");
-        verdict == RawWord::atom(ATOM_TRUE)
+        let args: Vec<_> = args
+            .iter()
+            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .collect();
+        let ret = cbif_pkey_verify_nif_6(env, &args);
+        if ret.is_cold_outcome() {
+            return Err(describe_raised(env, atoms));
+        }
+        match ret.into_result() {
+            Ok(verdict) => Ok(verdict.raw() == RawWord::atom(ATOM_TRUE)),
+            Err(error) => Err(format!("{error:?}")),
+        }
+    }
+
+    fn verify(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        atoms: &AtomTable,
+        message: (&str, &[u8]),
+        signature: &[u8],
+        key: &[Vec<u8>],
+        options: RawWord,
+    ) -> bool {
+        try_verify(env, atoms, message, signature, key, options).expect("verify must not raise")
     }
 
     /// In the pinned OTP an omitted `rsa_pss_saltlen` and an explicit `-2` are
@@ -4376,9 +4858,122 @@ mod bif_contract_tests {
                 opts
             ));
 
-            assert!(sign(env, atoms, ("none", b"short"), &key, opts).is_none());
-            assert!(sign(env, atoms, ("none", &[0xff; 128]), &key, opts).is_none());
-            assert!(sign(env, atoms, ("sha256", &message), &key, opts).is_none());
+            // OTP's `pkey.c` reports a refused message at the signing call
+            // and a digest at the padding option, each as a structured error.
+            let signing = "error pkey.c:884 arg -1: Can't EVP_PKEY_sign";
+            let padding = "error pkey.c:854 arg -1: Can't EVP_PKEY_CTX_set_rsa_padding";
+            assert_eq!(
+                sign(env, atoms, ("none", b"short"), &key, opts),
+                Err(signing.to_string())
+            );
+            assert_eq!(
+                sign(env, atoms, ("none", &[0xff; 128]), &key, opts),
+                Err(signing.to_string())
+            );
+            assert_eq!(
+                sign(env, atoms, ("none", &[1; 129]), &key, opts),
+                Err(signing.to_string())
+            );
+            assert_eq!(
+                sign(env, atoms, ("sha256", &message), &key, opts),
+                Err(padding.to_string())
+            );
+            assert_eq!(
+                try_verify(env, atoms, ("sha256", &message), &signature, &key, opts),
+                Err("error pkey.c:1088 arg -1: Can't EVP_PKEY_CTX_set_rsa_padding".to_string())
+            );
+        });
+    }
+
+    /// OpenSSL's raw public operation left-pads a signature whose leading
+    /// zero bytes were dropped. The vector is a raw signature from the pinned
+    /// OTP whose first byte is zero.
+    #[test]
+    fn rsa_no_padding_verifies_a_signature_with_dropped_leading_zeroes() {
+        with_env(|env, atoms| {
+            let key = [
+                hex::decode("010001").unwrap(),
+                hex::decode(
+                    "DDE230CAC1BABE0128A34720914B29C895AF5861BE9D32D56FAD59D9598156D7CB73074B\
+                     0F404FD74026ACDB12A353278A329075BD01479A44274B3568D1BD4211DDD1D07EB67909\
+                     093BF5E2EF135603C11985400010F4A819219B85ED4BB4106BF9C79479BCB69D7A35FB33\
+                     E8515D4021B959450D243E20559BAC5849C27183",
+                )
+                .unwrap(),
+            ];
+            let message = hex::decode(
+                "00BC32457E091E640D89A96E6EC60B1F1150704B512317BECD70EAC3C5D17BE9FB08F0E2\
+                 89E06D4C1949C66E4B26472F6F8D0A946B924E51FBDED5189BA7121BADAB550A57142C7F\
+                 160CDCF7D99B8000C5EE78EB582728673168543A3703870F2D5C6EF4C0F0C0F964085B9F\
+                 950DA64051CF82D8FF9822FA49427B1807176ABD",
+            )
+            .unwrap();
+            let signature = hex::decode(
+                "007A7F84A74AA56BEB29648D9D86CB5936761E2F1BFB1C81FB1E9985FE4F012C59527952\
+                 D3EBAFF1AE2703EFFEF8F01A7955DFC1BCAA8F023627268E61C0AB809C00E9838232892D\
+                 331BBE6389A948F5F14A39E773E371CBABF8A8EDAC9947E63E731A4594C0764DA6A1D619\
+                 C17BCEEC0448A8511D064DB46D25CD0E32A2C12D",
+            )
+            .unwrap();
+            assert_eq!(
+                (message.len(), signature.len(), signature[0]),
+                (128, 128, 0)
+            );
+            let none = atom(atoms, "rsa_no_padding");
+            let opts = options(env, atoms, &[("rsa_padding", none)]);
+            let check = |env: &mut CoreBifEnv<'_, '_, '_>, signature: &[u8]| {
+                verify(env, atoms, ("none", &message), signature, &key, opts)
+            };
+            assert!(check(env, &signature));
+            assert!(check(env, &signature[1..]), "leading zero dropped");
+            assert!(!check(env, &signature[2..]), "a significant byte dropped");
+            assert!(!check(env, &[]));
+            assert!(!check(env, &[&[0][..], &signature].concat()), "over-long");
+            let mut wrong = signature.clone();
+            wrong[127] ^= 1;
+            assert!(!check(env, &wrong));
+        });
+    }
+
+    /// With `rsa_pss_saltlen` omitted or `-2` the provider signs with
+    /// `min(hLen, emLen - hLen - 2)`, so SHA-512 under a 1024-bit key uses a
+    /// 62-byte salt; `-1` and larger explicit lengths do not fit and are
+    /// refused with OTP's signing error, whatever their size.
+    #[test]
+    fn pss_signing_default_salt_fits_a_tight_modulus() {
+        with_env(|env, atoms| {
+            let key = rsa_key();
+            let pss = atom(atoms, "rsa_pkcs1_pss_padding");
+            let salted = |env: &mut CoreBifEnv<'_, '_, '_>, len: Option<i64>| {
+                let mut pairs = vec![("rsa_padding", pss)];
+                if let Some(len) = len {
+                    pairs.push(("rsa_pss_saltlen", RawWord::small(len)));
+                }
+                options(env, atoms, &pairs)
+            };
+            let msg = ("sha512", &b"message"[..]);
+            for unset in [None, Some(-2)] {
+                let opts = salted(env, unset);
+                let signature = sign(env, atoms, msg, &key, opts).unwrap();
+                for (len, expected) in [(None, true), (Some(62), true), (Some(-1), false)] {
+                    let opts = salted(env, len);
+                    assert_eq!(
+                        verify(env, atoms, msg, &signature, &key, opts),
+                        expected,
+                        "signed with {unset:?}, verified with {len:?}"
+                    );
+                }
+            }
+            for len in [-1, 63, 64, i64::from(i32::MAX)] {
+                let opts = salted(env, Some(len));
+                assert_eq!(
+                    sign(env, atoms, msg, &key, opts),
+                    Err("error pkey.c:884 arg -1: Can't EVP_PKEY_sign".to_string()),
+                    "saltlen {len}"
+                );
+            }
+            let opts = salted(env, Some(62));
+            assert!(sign(env, atoms, msg, &key, opts).is_ok());
         });
     }
 
@@ -4408,9 +5003,227 @@ mod bif_contract_tests {
                 &[("rsa_padding", bogus), ("rsa_mgf1_md", bogus)],
             );
             assert!(matches!(
-                read_pkey_options(env, list, 4, "rsa", "sha256", false),
+                read_pkey_options(env, list, 4, "rsa", "sha256"),
                 Err(PkeyFailure::Badarg)
             ));
+        });
+    }
+
+    /// `crypto:generate_key(Curve, [], Private)`'s native leaf: the key pair's
+    /// sizes, or a description of the exception it raised.
+    fn evp_generate_key(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        atoms: &AtomTable,
+        curve: &str,
+        private: Option<RawWord>,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let private = private.unwrap_or_else(|| atom(atoms, "undefined"));
+        let args = [atom(atoms, curve), private].map(BifVal::from_raw_unchecked_call);
+        let ret = cbif_evp_generate_key_nif_2(env, &args);
+        if ret.is_cold_outcome() {
+            return Err(describe_raised(env, atoms));
+        }
+        let pair = ret
+            .into_result()
+            .map_err(|error| format!("{error:?}"))?
+            .raw();
+        let tuple = env.ctx.heap.object_tail(pair, TAG_TUPLE).unwrap();
+        Ok((bytes_of(env, tuple[1]), bytes_of(env, tuple[2])))
+    }
+
+    /// Importing a private key for `crypto:generate_key/3` reports OTP's
+    /// `evp.c` errors: a term that is not a binary, and a key the provider
+    /// refuses, both attributed to argument 1; and a malformed ML-DSA key is
+    /// refused to sign with at `pkey.c`.
+    #[test]
+    fn post_quantum_key_import_reports_otp_diagnostics() {
+        with_env(|env, atoms| {
+            let not_binary = "error evp.c:271 arg 1: Can't get max size";
+            let refused = "error evp.c:273 arg 1: Can't EVP_PKEY_new_raw_private_key";
+            for curve in [
+                "mlkem512",
+                "mlkem768",
+                "mlkem1024",
+                "mldsa44",
+                "mldsa65",
+                "mldsa87",
+                "x25519",
+            ] {
+                for bogus in [
+                    atom(atoms, "not_a_binary"),
+                    RawWord::small(1),
+                    RawWord::nil(),
+                ] {
+                    assert_eq!(
+                        evp_generate_key(env, atoms, curve, Some(bogus)),
+                        Err(not_binary.to_string()),
+                        "{curve}"
+                    );
+                }
+            }
+
+            for curve in [
+                "mlkem512",
+                "mlkem768",
+                "mlkem1024",
+                "mldsa44",
+                "mldsa65",
+                "mldsa87",
+            ] {
+                let (public, private) = evp_generate_key(env, atoms, curve, None).unwrap();
+                let supplied = alloc_binary_raw(&mut env.ctx.heap, &private);
+                assert_eq!(
+                    evp_generate_key(env, atoms, curve, Some(supplied)),
+                    Ok((public, private.clone())),
+                    "{curve}"
+                );
+                // Corrupt `rho` (ML-DSA) or the embedded key hash (ML-KEM).
+                let mut tampered = private;
+                let at = if curve.starts_with("mldsa") {
+                    0
+                } else {
+                    tampered.len() - 33
+                };
+                tampered[at] ^= 0x80;
+                let supplied = alloc_binary_raw(&mut env.ctx.heap, &tampered);
+                assert_eq!(
+                    evp_generate_key(env, atoms, curve, Some(supplied)),
+                    Err(refused.to_string()),
+                    "{curve}"
+                );
+            }
+        });
+    }
+
+    /// An ML-DSA key whose range or `t0` is off is refused when signing, as
+    /// OTP refuses it, instead of being signed with.
+    #[test]
+    fn mldsa_signing_refuses_a_malformed_expanded_key() {
+        with_env(|env, atoms| {
+            let (_, private) = evp_generate_key(env, atoms, "mldsa44", None).unwrap();
+            let sign = |env: &mut CoreBifEnv<'_, '_, '_>, key: &[u8]| {
+                let message = alloc_binary_raw(&mut env.ctx.heap, b"message");
+                let key = alloc_binary_raw(&mut env.ctx.heap, key);
+                let args = [
+                    atom(atoms, "mldsa44"),
+                    atom(atoms, "none"),
+                    message,
+                    key,
+                    RawWord::nil(),
+                ]
+                .map(BifVal::from_raw_unchecked_call);
+                let ret = cbif_pkey_sign_nif_5(env, &args);
+                if ret.is_cold_outcome() {
+                    return Err(describe_raised(env, atoms));
+                }
+                Ok(bytes_of(env, ret.into_result().unwrap().raw()).len())
+            };
+            assert_eq!(sign(env, &private), Ok(2420));
+            let refused = "error pkey.c:649 arg -1: Can't create PKEY fromdata";
+            let mut out_of_range = private.clone();
+            out_of_range[131] = 0xff;
+            let mut wrong_t0 = private.clone();
+            wrong_t0[private.len() - 1] ^= 1;
+            for key in [&out_of_range, &wrong_t0, &private[..100].to_vec()] {
+                assert_eq!(sign(env, key), Err(refused.to_string()));
+            }
+        });
+    }
+
+    /// `crypto:public_encrypt(rsa, ...)`'s native leaf with `options`: the
+    /// ciphertext length, or a description of the exception it raised.
+    fn rsa_public_encrypt(
+        env: &mut CoreBifEnv<'_, '_, '_>,
+        atoms: &AtomTable,
+        key: &[Vec<u8>],
+        options: RawWord,
+    ) -> Result<usize, String> {
+        let input = alloc_binary_raw(&mut env.ctx.heap, b"input");
+        let parts = binaries(env, &[&key[0], &key[1]]);
+        let args = [
+            atom(atoms, "rsa"),
+            input,
+            parts,
+            options,
+            atom(atoms, "false"),
+            atom(atoms, "true"),
+        ];
+        let args: Vec<_> = args
+            .iter()
+            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .collect();
+        let ret = cbif_pkey_crypt_nif_6(env, &args);
+        if ret.is_cold_outcome() {
+            return Err(describe_raised(env, atoms));
+        }
+        match ret.into_result() {
+            Ok(ciphertext) => Ok(bytes_of(env, ciphertext.raw()).len()),
+            Err(error) => Err(format!("{error:?}")),
+        }
+    }
+
+    /// The registered RSA crypt BIF rejects an unsupported padding selector
+    /// where the option walk reaches it, so neither a later padding option nor
+    /// a later error can mask it, and a long list is walked to its end.
+    #[test]
+    fn rsa_crypt_reports_the_first_option_error() {
+        with_env(|env, atoms| {
+            let key = rsa_key();
+            let pkcs1 = atom(atoms, "rsa_pkcs1_padding");
+            let sslv23 = atom(atoms, "rsa_sslv23_padding");
+            let bogus = atom(atoms, "bogus");
+            let one = RawWord::small(1);
+            let padding = "badarg pkey.c:1239 arg 3: Bad padding type in option rsa_padding";
+            let unknown = "badarg pkey.c:1287 arg 3: Unknown option";
+
+            type Case<'a> = (&'a str, &'a [(&'a str, RawWord)], &'a str);
+            let cases: [Case<'_>; 5] = [
+                ("sslv23", &[("rsa_padding", sslv23)], padding),
+                (
+                    "sslv23, then a valid padding",
+                    &[("rsa_padding", sslv23), ("rsa_padding", pkcs1)],
+                    padding,
+                ),
+                (
+                    "a valid padding, then sslv23",
+                    &[("rsa_padding", pkcs1), ("rsa_padding", sslv23)],
+                    padding,
+                ),
+                (
+                    "sslv23, then an unknown option",
+                    &[("rsa_padding", sslv23), ("bogus", one)],
+                    padding,
+                ),
+                (
+                    "an unknown option, then sslv23",
+                    &[("bogus", one), ("rsa_padding", sslv23)],
+                    unknown,
+                ),
+            ];
+            for (name, pairs, expected) in cases {
+                let opts = options(env, atoms, pairs);
+                assert_eq!(
+                    rsa_public_encrypt(env, atoms, &key, opts),
+                    Err(expected.to_string()),
+                    "{name}"
+                );
+            }
+
+            // An unsupported option past 1024 elements is still found.
+            let valid = alloc_tuple2_on_heap(&mut env.ctx.heap, atom(atoms, "rsa_padding"), pkcs1);
+            for (last, expected) in [(("bogus", one), unknown), (("rsa_padding", bogus), padding)] {
+                let tail = options(env, atoms, &[last]);
+                let opts = (0..1100).fold(tail, |tail, _| env.ctx.heap.alloc_cons(valid, tail));
+                assert_eq!(
+                    rsa_public_encrypt(env, atoms, &key, opts),
+                    Err(expected.to_string())
+                );
+            }
+
+            // An improper tail ends the walk without an error, as in OTP.
+            let tuple = alloc_tuple2_on_heap(&mut env.ctx.heap, atom(atoms, "rsa_padding"), pkcs1);
+            let improper = env.ctx.heap.alloc_cons(tuple, atom(atoms, "tail"));
+            assert_eq!(rsa_public_encrypt(env, atoms, &key, improper), Ok(128));
         });
     }
 
@@ -4450,7 +5263,41 @@ mod bif_contract_tests {
                 BigUint::from_bytes_be(&public)
             );
             assert!(dh(env, atom(atoms, "undefined")).is_ok());
-            assert_eq!(dh(env, atom(atoms, "not_a_binary")), Err(BifErr::BadArg));
+
+            // A supplied private key that is not a binary is OTP's `dh.c` error.
+            for bogus in [
+                atom(atoms, "not_a_binary"),
+                RawWord::small(7),
+                RawWord::nil(),
+            ] {
+                let args = [bogus, params, RawWord::small(0), RawWord::small(0)]
+                    .map(BifVal::from_raw_unchecked_call);
+                let ret = cbif_dh_generate_key_nif_4(env, &args);
+                assert!(ret.is_cold_outcome());
+                assert_eq!(
+                    describe_raised(env, atoms),
+                    "badarg dh.c:63 arg 0: PrivKeyIn"
+                );
+            }
+
+            // A requested private-key length beyond the modulus is clamped to
+            // it, not allocated: the key still fits below the prime.
+            for length in [1, 100, 767, 768, 100_000, u32::MAX] {
+                let args = [
+                    atom(atoms, "undefined"),
+                    params,
+                    RawWord::small(0),
+                    env.alloc_i64(i64::from(length)),
+                ]
+                .map(BifVal::from_raw_unchecked_call);
+                let pair = cbif_dh_generate_key_nif_4(env, &args)
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                let tuple = env.ctx.heap.object_tail(pair, TAG_TUPLE).unwrap();
+                let private = BigUint::from_bytes_be(&bytes_of(env, tuple[2]));
+                assert!(private < p, "length {length}");
+            }
         });
     }
 }

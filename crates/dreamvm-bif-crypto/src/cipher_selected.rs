@@ -1799,6 +1799,17 @@ impl StreamState {
         }
     }
 
+    /// An upper bound on the bytes one `update` of `input_len` bytes, or the
+    /// `finalize` after it, can produce: the input, what the state has
+    /// buffered, and room for the final padded block.
+    pub(crate) fn max_output_len(&self, input_len: usize) -> usize {
+        const MAX_BLOCK_BYTES: usize = 16;
+        input_len
+            .saturating_add(self.residual.len())
+            .saturating_add(self.rejected_pkcs_plaintext.len())
+            .saturating_add(MAX_BLOCK_BYTES)
+    }
+
     pub(crate) fn data(&self) -> CipherData {
         CipherData {
             size: (self.size as i32) as i64,

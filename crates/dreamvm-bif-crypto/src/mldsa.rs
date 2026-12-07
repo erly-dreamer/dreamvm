@@ -4,7 +4,7 @@
 //! NIFs share an MFA with RSA, DSS, ECDSA, and EdDSA, so this module supplies
 //! only the algorithm operation selected by the shared lexical provider.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+mod expanded_key;
 
 use ml_dsa::signature::{Keypair, Signer, Verifier};
 use ml_dsa::{
@@ -47,9 +47,6 @@ pub(crate) type KeyPair = (Vec<u8>, Vec<u8>);
 
 pub(crate) const SEED_LEN: usize = 32;
 
-/// Message signed and verified to prove an imported expanded key is consistent.
-const IMPORT_PROBE: &[u8] = b"dreamvm ml-dsa key import";
-
 fn key_pair_from_seed_for<P: MlDsaParams>(seed: &[u8; SEED_LEN]) -> KeyPair {
     let key = SigningKey::<P>::from_seed(&ml_dsa::Seed::from(*seed));
     #[expect(
@@ -60,25 +57,36 @@ fn key_pair_from_seed_for<P: MlDsaParams>(seed: &[u8; SEED_LEN]) -> KeyPair {
     (key.verifying_key().encode().to_vec(), private)
 }
 
-/// The RustCrypto expanded decoder neither validates the key nor refrains from
-/// panicking on malformed bytes, so the import contains panics and requires
-/// the decoded key to sign what its derived public key verifies, which fails
-/// for a mismatched `tr` or `t0`; OpenSSL refuses such keys.
-fn key_pair_from_expanded_for<P: MlDsaParams>(private: &[u8]) -> Result<KeyPair, MldsaFailure> {
+/// Decodes an expanded private key the `ml-dsa` decoder can take without
+/// panicking: one that [`expanded_key::is_valid`] accepts, as OpenSSL does.
+fn decode_expanded<P: MlDsaParams>(
+    variant: Variant,
+    private: &[u8],
+) -> Result<ExpandedSigningKey<P>, MldsaFailure> {
+    if !expanded_key::is_valid(variant, private) {
+        return Err(MldsaFailure::InvalidKey);
+    }
     let bytes =
         ExpandedSigningKeyBytes::<P>::try_from(private).map_err(|_| MldsaFailure::InvalidKey)?;
     #[expect(
         deprecated,
-        reason = "OTP generate_key/3 imports expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded decoder"
+        reason = "OTP crypto imports expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded decoder"
     )]
-    let pair = catch_unwind(AssertUnwindSafe(|| {
-        let key = ExpandedSigningKey::<P>::from_expanded(&bytes);
-        let public = key.verifying_key();
-        let probe: Signature<P> = key.try_sign(IMPORT_PROBE).ok()?;
-        public.verify(IMPORT_PROBE, &probe).ok()?;
-        Some((public.encode().to_vec(), key.to_expanded().to_vec()))
-    }));
-    pair.ok().flatten().ok_or(MldsaFailure::InvalidKey)
+    let key = ExpandedSigningKey::<P>::from_expanded(&bytes);
+    Ok(key)
+}
+
+fn key_pair_from_expanded_for<P: MlDsaParams>(
+    variant: Variant,
+    private: &[u8],
+) -> Result<KeyPair, MldsaFailure> {
+    let key = decode_expanded::<P>(variant, private)?;
+    #[expect(
+        deprecated,
+        reason = "OTP crypto:generate_key returns FIPS 204 expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded encoder"
+    )]
+    let expanded = key.to_expanded().to_vec();
+    Ok((key.verifying_key().encode().to_vec(), expanded))
 }
 
 /// Derives the key pair FIPS 204 defines for a caller-drawn 32-byte seed.
@@ -96,13 +104,14 @@ pub(crate) fn key_pair_from_expanded(
     private: &[u8],
 ) -> Result<KeyPair, MldsaFailure> {
     match variant {
-        Variant::MlDsa44 => key_pair_from_expanded_for::<MlDsa44>(private),
-        Variant::MlDsa65 => key_pair_from_expanded_for::<MlDsa65>(private),
-        Variant::MlDsa87 => key_pair_from_expanded_for::<MlDsa87>(private),
+        Variant::MlDsa44 => key_pair_from_expanded_for::<MlDsa44>(variant, private),
+        Variant::MlDsa65 => key_pair_from_expanded_for::<MlDsa65>(variant, private),
+        Variant::MlDsa87 => key_pair_from_expanded_for::<MlDsa87>(variant, private),
     }
 }
 
 fn sign_for<P: MlDsaParams>(
+    variant: Variant,
     message: &[u8],
     private: &[u8],
     encoding: PrivateEncoding,
@@ -115,22 +124,10 @@ fn sign_for<P: MlDsaParams>(
             Ok(signature.encode().to_vec())
         }
         PrivateEncoding::Expanded => {
-            let bytes = ExpandedSigningKeyBytes::<P>::try_from(private)
-                .map_err(|_| MldsaFailure::InvalidKey)?;
-            // The RustCrypto expanded decoder can panic on structurally bad
-            // caller bytes. Contain that failure at the native argument edge.
-            #[expect(
-                deprecated,
-                reason = "OTP crypto supports {expandedkey, Bin} and raw expanded ML-DSA private keys; ml-dsa 0.1 has no non-deprecated expanded decoder"
-            )]
-            let signature = catch_unwind(AssertUnwindSafe(|| {
-                ExpandedSigningKey::<P>::from_expanded(&bytes)
-                    .try_sign(message)
-                    .map(|signature: Signature<P>| signature.encode().to_vec())
-            }))
-            .map_err(|_| MldsaFailure::InvalidKey)?
-            .map_err(|_| MldsaFailure::Sign)?;
-            Ok(signature)
+            let signature: Signature<P> = decode_expanded::<P>(variant, private)?
+                .try_sign(message)
+                .map_err(|_| MldsaFailure::Sign)?;
+            Ok(signature.encode().to_vec())
         }
     }
 }
@@ -158,9 +155,9 @@ pub(crate) fn sign(
     encoding: PrivateEncoding,
 ) -> Result<Vec<u8>, MldsaFailure> {
     match variant {
-        Variant::MlDsa44 => sign_for::<MlDsa44>(message, private, encoding),
-        Variant::MlDsa65 => sign_for::<MlDsa65>(message, private, encoding),
-        Variant::MlDsa87 => sign_for::<MlDsa87>(message, private, encoding),
+        Variant::MlDsa44 => sign_for::<MlDsa44>(variant, message, private, encoding),
+        Variant::MlDsa65 => sign_for::<MlDsa65>(variant, message, private, encoding),
+        Variant::MlDsa87 => sign_for::<MlDsa87>(variant, message, private, encoding),
     }
 }
 

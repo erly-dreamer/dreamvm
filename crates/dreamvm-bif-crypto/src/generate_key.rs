@@ -14,6 +14,11 @@ pub(crate) enum KeyFailure {
     /// (`evp.c`'s `EVP_PKEY_new_raw_private_key` failure).
     ImportPrivateKey,
     UnknownKeyType,
+    /// `evp.c` refuses a supplied private key that is not a binary.
+    PrivateKeyNotBinary,
+    /// `dh.c` refuses a supplied private key that is neither a binary nor
+    /// `undefined`.
+    DhPrivateKey,
     GenerateCurveDefinition,
     ComputeCurveDefinition,
 }
@@ -567,6 +572,174 @@ mod tests {
                     Err(KeyFailure::ImportPrivateKey)
                 ),
                 "{curve}"
+            );
+        }
+    }
+
+    /// Deterministic private-key mutations: `(name, bytes)`, with the
+    /// unmodified key first.
+    fn pq_import_mutations(curve: &str, private: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let mutate = |name, edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = private.to_vec();
+            edit(&mut bytes);
+            (name, bytes)
+        };
+        let mut cases = vec![mutate("unchanged", &|_| {})];
+        if let Some(k) = match curve {
+            "mlkem512" => Some(2),
+            "mlkem768" => Some(3),
+            "mlkem1024" => Some(4),
+            _ => None,
+        } {
+            // dk = ByteEncode12(s) | ek | H(ek) | z, with 12-bit coefficients.
+            let secret = k * 384;
+            cases.extend([
+                mutate("first coefficient is q", &|b| {
+                    b[0] = 0x01;
+                    b[1] = (b[1] & 0xf0) | 0x0d;
+                }),
+                mutate("first coefficient is 4095", &|b| {
+                    b[0] = 0xff;
+                    b[1] |= 0x0f;
+                }),
+                mutate("second coefficient is q", &|b| {
+                    b[1] = (b[1] & 0x0f) | 0x10;
+                    b[2] = 0xd0;
+                }),
+                mutate("last coefficient is q", &|b| {
+                    b[secret - 2] = (b[secret - 2] & 0x0f) | 0x10;
+                    b[secret - 1] = 0xd0;
+                }),
+                mutate("coefficient bit flipped", &|b| b[7] ^= 1),
+                mutate("coefficient incremented", &|b| {
+                    b[150] = b[150].wrapping_add(1)
+                }),
+                mutate("last coefficient incremented", &|b| {
+                    b[secret - 3] = b[secret - 3].wrapping_add(1);
+                }),
+                mutate("public key flipped", &|b| b[secret + 10] ^= 1),
+                mutate("hash flipped", &|b| {
+                    let n = b.len();
+                    b[n - 33] ^= 0x80;
+                }),
+                mutate("implicit rejection secret flipped", &|b| {
+                    let n = b.len();
+                    b[n - 1] ^= 1;
+                }),
+            ]);
+        } else {
+            // sk = rho | K | tr | s1 | s2 | t0.
+            let (columns, rows, poly) = match curve {
+                "mldsa44" => (4, 4, 96),
+                "mldsa65" => (5, 6, 128),
+                _ => (7, 8, 96),
+            };
+            let s1 = 128;
+            let s2 = s1 + columns * poly;
+            let t0 = s2 + rows * poly;
+            cases.extend([
+                mutate("rho flipped", &|b| b[0] ^= 1),
+                mutate("K flipped", &|b| b[32] ^= 1),
+                mutate("tr flipped", &|b| b[64] ^= 1),
+                mutate("s1 coefficient out of range", &|b| b[s1 + 3] = 0xff),
+                mutate("s2 coefficient out of range", &|b| b[s2 + 3] = 0xff),
+                mutate("s1 flipped within range", &|b| b[s1] ^= 1),
+                mutate("s2 flipped within range", &|b| b[s2 + 40] ^= 1),
+                mutate("first t0 coefficient flipped", &|b| b[t0] ^= 1),
+                mutate("last t0 coefficient flipped", &|b| {
+                    let n = b.len();
+                    b[n - 1] ^= 1;
+                }),
+                mutate("middle t0 bit flipped", &|b| b[t0 + 700] ^= 0x10),
+            ]);
+        }
+        cases
+    }
+
+    /// ML-KEM secret coefficients must be below q, and ML-DSA keys must be
+    /// consistent in range, `t0` and `tr`, with `K` free: the same decisions as
+    /// the differential test below, without needing OTP installed.
+    #[test]
+    fn pq_generation_refuses_non_canonical_and_inconsistent_keys() {
+        const FREE: [&str; 2] = ["unchanged", "implicit rejection secret flipped"];
+        for (curve, ..) in PQ_CURVES {
+            let (_, private) = generate_evp_key(curve, None).unwrap();
+            for (name, bytes) in pq_import_mutations(curve, &private) {
+                let accepted = generate_evp_key(curve, Some(&bytes)).is_ok();
+                let expected = FREE.contains(&name) || name == "K flipped";
+                assert_eq!(accepted, expected, "{curve}: {name}");
+            }
+        }
+    }
+
+    /// The pinned OTP and this crate accept and refuse the same private keys:
+    /// canonical ML-KEM secret coefficients, and ML-DSA coefficient ranges,
+    /// `t0` and `tr`, with `K` unchecked.
+    #[cfg(unix)]
+    #[test]
+    fn pq_private_key_import_agrees_with_pinned_otp() {
+        use dreamvm_test_toolchain::OtpInstallation;
+        use std::fmt::Write as _;
+        use std::process::Command;
+
+        let mut input = String::new();
+        let mut expected = Vec::new();
+        for (curve, ..) in PQ_CURVES {
+            let (_, private) = generate_evp_key(curve, None).unwrap();
+            for (name, bytes) in pq_import_mutations(curve, &private) {
+                let hex = bytes.iter().fold(String::new(), |mut hex, byte| {
+                    write!(hex, "{byte:02x}").unwrap();
+                    hex
+                });
+                writeln!(input, "{curve} {hex}").unwrap();
+                expected.push((curve, name, generate_evp_key(curve, Some(&bytes)).is_ok()));
+            }
+        }
+        let scratch =
+            std::env::temp_dir().join(format!("dreamvm-pq-import-{}", std::process::id()));
+        std::fs::write(&scratch, input).unwrap();
+
+        let otp = OtpInstallation::discover().expect("pinned OTP installation");
+        otp.require_pinned_version().unwrap();
+        let eval = format!(
+            "{{ok, File}} = file:read_file(\"{}\"), \
+             lists:foreach(fun(Line) -> \
+               [Curve, Hex] = binary:split(Line, <<\" \">>), \
+               Key = binary:decode_hex(Hex), \
+               Verdict = try crypto:generate_key(binary_to_atom(Curve), [], Key) of \
+                 {{_, _}} -> accepted catch _:_ -> refused end, \
+               io:format(\"~s~n\", [Verdict]) \
+             end, binary:split(File, <<\"\\n\">>, [global, trim])), halt().",
+            scratch.display()
+        );
+        let mut command = Command::new(otp.executable("erl").unwrap());
+        command.args([
+            "+S",
+            "1",
+            "-noshell",
+            "-boot",
+            "no_dot_erlang",
+            "-eval",
+            &eval,
+        ]);
+        let output = dreamvm_test_toolchain::output_bounded(
+            &mut command,
+            std::time::Duration::from_secs(60),
+        );
+        let _ = std::fs::remove_file(&scratch);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = String::from_utf8(output.stdout).unwrap();
+        let verdicts: Vec<_> = output.lines().collect();
+        assert_eq!(verdicts.len(), expected.len(), "{output}");
+        for ((curve, name, ours), theirs) in expected.into_iter().zip(verdicts) {
+            assert_eq!(
+                if ours { "accepted" } else { "refused" },
+                theirs,
+                "{curve}: {name}"
             );
         }
     }

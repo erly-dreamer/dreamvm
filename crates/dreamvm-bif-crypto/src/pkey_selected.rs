@@ -15,7 +15,29 @@ pub(crate) enum PkeyFailure {
     UnknownAlgorithm,
     Notsup,
     Provider,
+    /// A structured `crypto.c` NIF error: `{error, {"pkey.c", Line}, Message}`.
+    Nif {
+        line: i64,
+        message: &'static str,
+    },
     Allocation,
+}
+
+impl PkeyFailure {
+    /// `EVP_PKEY_sign` refused the input, or failed while signing.
+    pub(crate) const SIGN: Self = Self::Nif {
+        line: 884,
+        message: "Can't EVP_PKEY_sign",
+    };
+    /// The signature digest and the RSA padding cannot be used together.
+    const SIGN_PADDING: Self = Self::Nif {
+        line: 854,
+        message: "Can't EVP_PKEY_CTX_set_rsa_padding",
+    };
+    const VERIFY_PADDING: Self = Self::Nif {
+        line: 1088,
+        message: "Can't EVP_PKEY_CTX_set_rsa_padding",
+    };
 }
 
 pub(crate) fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
@@ -317,11 +339,35 @@ pub(crate) fn ecdsa_verify(
     }
 }
 
+/// `rsa_pss_saltlen`, kept as OTP hands it to the provider: omitted and `-2`
+/// leave the length unset, which is not the same as an explicit `-1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PssSalt {
+    /// The provider's default: the digest length, or the most the modulus
+    /// leaves room for when signing, and whatever the signature carries when
+    /// verifying.
+    Unset,
+    /// `-1`: the digest length.
+    Digest,
+    Explicit(usize),
+}
+
+impl PssSalt {
+    /// The salt length a verifier must find, or `None` to accept any.
+    pub(crate) fn expected(self, digest: &str) -> Option<usize> {
+        match self {
+            Self::Unset => None,
+            Self::Digest => digest_len(digest),
+            Self::Explicit(len) => Some(len),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum RsaPadding {
     Pkcs1,
     Pss {
-        salt_len: Option<usize>,
+        salt: PssSalt,
         mgf1_digest: Option<String>,
     },
     X931,
@@ -334,26 +380,97 @@ pub(crate) struct RsaOptions {
     pub(crate) padding: RsaPadding,
 }
 
+/// An entropy source for `rsa`'s private-key blinding. Blinding draws through
+/// the infallible interface (`Rng::fill` panics on a failed `try_fill_bytes`),
+/// which `OsRng` answers with a panic when the system has no entropy. This
+/// records the failure and supplies zeros so the draw still ends; the caller
+/// discards the result and reports the failure.
+struct FallibleRng<R> {
+    inner: R,
+    failed: bool,
+}
+
+impl<R: rand::RngCore> rand::RngCore for FallibleRng<R> {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        if self.failed || self.inner.try_fill_bytes(dest).is_err() {
+            self.failed = true;
+            dest.fill(0);
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl<R: rand::CryptoRng> rand::CryptoRng for FallibleRng<R> {}
+
+/// The RSA private-key operation behind raw and PSS signing: blinded, and
+/// checked against the public key so a faulty CRT result is never released.
+/// Entropy exhaustion and a failed check are both OTP's `EVP_PKEY_sign` error.
+fn rsa_private_op(
+    key: &rsa::RsaPrivateKey,
+    value: &rsa::BigUint,
+) -> Result<rsa::BigUint, PkeyFailure> {
+    rsa_private_op_with(rand::rngs::OsRng, key, value)
+}
+
+fn rsa_private_op_with<R: rand::RngCore + rand::CryptoRng>(
+    rng: R,
+    key: &rsa::RsaPrivateKey,
+    value: &rsa::BigUint,
+) -> Result<rsa::BigUint, PkeyFailure> {
+    let mut rng = FallibleRng {
+        inner: rng,
+        failed: false,
+    };
+    let result = rsa::hazmat::rsa_decrypt_and_check(key, Some(&mut rng), value);
+    match result {
+        Ok(signature) if !rng.failed => Ok(signature),
+        _ => Err(PkeyFailure::SIGN),
+    }
+}
+
 /// `rsa_no_padding` signing. OpenSSL accepts it only without a signature
-/// digest and for a message exactly the modulus size, below the modulus.
+/// digest and for a message exactly the modulus size, below the modulus; both
+/// are checked before the message becomes a big integer.
 pub(crate) fn rsa_sign_unpadded(
     digest: &str,
     message: &[u8],
     key: &rsa::RsaPrivateKey,
 ) -> Result<Vec<u8>, PkeyFailure> {
     use rsa::traits::PublicKeyParts;
-    let value = rsa::BigUint::from_bytes_be(message);
-    if digest != "none" || message.len() != key.size() || &value >= key.n() {
-        return Err(PkeyFailure::Provider);
+    if digest != "none" {
+        return Err(PkeyFailure::SIGN_PADDING);
     }
-    let signature = rsa::hazmat::rsa_decrypt(Option::<&mut rand::rngs::OsRng>::None, key, &value)
-        .map_err(|_| PkeyFailure::Provider)?;
-    pad_scalar(&signature.to_bytes_be(), key.size())
+    if message.len() != key.size() {
+        return Err(PkeyFailure::SIGN);
+    }
+    let value = rsa::BigUint::from_bytes_be(message);
+    if &value >= key.n() {
+        return Err(PkeyFailure::SIGN);
+    }
+    pad_scalar(&rsa_private_op(key, &value)?.to_bytes_be(), key.size())
 }
 
 /// `rsa_no_padding` verification: the signature's public-key image must equal
-/// the message. A digest is refused as for signing; any size or range
-/// mismatch is a failed verification rather than an error.
+/// the message. A digest is refused as for signing. OpenSSL left-pads a
+/// signature shorter than the modulus, as when its leading zero bytes were
+/// dropped, so only an empty, over-long or out-of-range signature, or a
+/// message of the wrong size, fails verification.
 pub(crate) fn rsa_verify_unpadded(
     digest: &str,
     message: &[u8],
@@ -362,39 +479,17 @@ pub(crate) fn rsa_verify_unpadded(
 ) -> Result<bool, PkeyFailure> {
     use rsa::traits::PublicKeyParts;
     if digest != "none" {
-        return Err(PkeyFailure::Provider);
+        return Err(PkeyFailure::VERIFY_PADDING);
+    }
+    if signature.is_empty() || signature.len() > key.size() || message.len() != key.size() {
+        return Ok(false);
     }
     let value = rsa::BigUint::from_bytes_be(signature);
-    if signature.len() != key.size() || message.len() != key.size() || &value >= key.n() {
+    if &value >= key.n() {
         return Ok(false);
     }
     let image = pad_scalar(&value.modpow(key.e(), key.n()).to_bytes_be(), key.size())?;
     Ok(image == message)
-}
-
-pub(crate) fn rsa_sign_pss(
-    digest: &str,
-    hashed: &[u8],
-    key: rsa::RsaPrivateKey,
-    salt_len: usize,
-) -> Result<Vec<u8>, PkeyFailure> {
-    use rsa::signature::SignatureEncoding;
-    use rsa::signature::hazmat::RandomizedPrehashSigner;
-    macro_rules! sign {
-        ($digest:ty) => {{
-            rsa::pss::SigningKey::<$digest>::new_with_salt_len(key, salt_len)
-                .sign_prehash_with_rng(&mut rand::rngs::OsRng, hashed)
-                .map(|signature: rsa::pss::Signature| signature.to_bytes().to_vec())
-                .map_err(|_| PkeyFailure::Badarg)
-        }};
-    }
-    match digest {
-        "sha" => sign!(sha1::Sha1),
-        "sha256" => sign!(sha2::Sha256),
-        "sha384" => sign!(sha2::Sha384),
-        "sha512" => sign!(sha2::Sha512),
-        _ => Err(PkeyFailure::Notsup),
-    }
 }
 
 pub(crate) fn rsa_verify_pss(
@@ -440,42 +535,63 @@ fn mgf1(name: &str, seed: &[u8], wanted: usize) -> Result<Vec<u8>, PkeyFailure> 
     output
         .try_reserve_exact(wanted)
         .map_err(|_| PkeyFailure::Allocation)?;
+    mgf1_append(&mut output, name, seed, wanted)?;
+    Ok(output)
+}
+
+/// Appends mask bytes until `output` holds `wanted`. It takes only what is
+/// still wanted from the last digest, so a reservation of `wanted` covers
+/// every append.
+fn mgf1_append(
+    output: &mut Vec<u8>,
+    name: &str,
+    seed: &[u8],
+    wanted: usize,
+) -> Result<(), PkeyFailure> {
     let mut counter = 0_u32;
     while output.len() < wanted {
         let mut block = Vec::with_capacity(seed.len() + 4);
         block.extend_from_slice(seed);
         block.extend_from_slice(&counter.to_be_bytes());
         let digest = hash_digest(name, &block)?;
-        // Take only what is still wanted so the reservation covers every append.
         let take = digest.len().min(wanted - output.len());
         output.extend_from_slice(&digest[..take]);
         counter = counter.checked_add(1).ok_or(PkeyFailure::Badarg)?;
     }
-    Ok(output)
+    Ok(())
 }
 
 fn fill_pss_salt(dst: &mut [u8], rng: &mut impl rand::RngCore) -> Result<(), PkeyFailure> {
-    rng.try_fill_bytes(dst).map_err(|_| PkeyFailure::Provider)
+    rng.try_fill_bytes(dst).map_err(|_| PkeyFailure::SIGN)
 }
 
-pub(crate) fn rsa_sign_pss_custom(
+/// RSASSA-PSS signing of a digest, with `mgf_digest` for MGF1 (the signing
+/// digest when `None`).
+///
+/// An unset salt length is the digest length, or less when the modulus has no
+/// room for it (`min(hLen, emLen - hLen - 2)`, as OpenSSL's provider default).
+/// An explicit length is checked against the modulus before any salt is
+/// allocated or drawn.
+pub(crate) fn rsa_sign_pss(
     digest: &str,
-    mgf_digest: &str,
+    mgf_digest: Option<&str>,
     hashed: &[u8],
     key: &rsa::RsaPrivateKey,
-    salt_len: usize,
+    salt: PssSalt,
 ) -> Result<Vec<u8>, PkeyFailure> {
     use rsa::traits::PublicKeyParts;
     let n = key.n();
     let em_bits = n.bits() - 1;
     let em_len = em_bits.div_ceil(8);
-    let h_len = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
-    if h_len
-        .checked_add(salt_len)
-        .and_then(|needed| needed.checked_add(2))
-        .is_none_or(|needed| needed > em_len)
-    {
-        return Err(PkeyFailure::Badarg);
+    let h_len = digest_len(digest).ok_or(PkeyFailure::SIGN)?;
+    let room = em_len.checked_sub(h_len + 2).ok_or(PkeyFailure::SIGN)?;
+    let salt_len = match salt {
+        PssSalt::Unset => h_len.min(room),
+        PssSalt::Digest => h_len,
+        PssSalt::Explicit(len) => len,
+    };
+    if salt_len > room {
+        return Err(PkeyFailure::SIGN);
     }
     let mut salt = vec![0; salt_len];
     fill_pss_salt(&mut salt, &mut rand::rngs::OsRng)?;
@@ -484,11 +600,10 @@ pub(crate) fn rsa_sign_pss_custom(
     m_prime.extend_from_slice(hashed);
     m_prime.extend_from_slice(&salt);
     let h = hash_digest(digest, &m_prime)?;
-    let ps_len = em_len - salt_len - h_len - 2;
-    let mut db = vec![0; ps_len];
+    let mut db = vec![0; room - salt_len];
     db.push(1);
     db.extend_from_slice(&salt);
-    let mask = mgf1(mgf_digest, &h, db.len())?;
+    let mask = mgf1(mgf_digest.unwrap_or(digest), &h, db.len())?;
     for (byte, mask) in db.iter_mut().zip(mask) {
         *byte ^= mask;
     }
@@ -500,18 +615,9 @@ pub(crate) fn rsa_sign_pss_custom(
     db.push(0xbc);
     let value = rsa::BigUint::from_bytes_be(&db);
     if &value >= n {
-        return Err(PkeyFailure::Badarg);
+        return Err(PkeyFailure::SIGN);
     }
-    let signature = rsa::hazmat::rsa_decrypt(Option::<&mut rand::rngs::OsRng>::None, key, &value)
-        .map_err(|_| PkeyFailure::Badarg)?
-        .to_bytes_be();
-    let mut output = vec![0; key.size()];
-    if signature.len() > output.len() {
-        return Err(PkeyFailure::Badarg);
-    }
-    let offset = output.len() - signature.len();
-    output[offset..].copy_from_slice(&signature);
-    Ok(output)
+    pad_scalar(&rsa_private_op(key, &value)?.to_bytes_be(), key.size())
 }
 
 pub(crate) fn rsa_verify_pss_custom(
@@ -573,7 +679,10 @@ pub(crate) fn rsa_verify_pss_custom(
 
 pub(crate) fn mldsa_failure(failure: crate::mldsa::MldsaFailure) -> PkeyFailure {
     match failure {
-        crate::mldsa::MldsaFailure::InvalidKey => PkeyFailure::Badarg,
+        crate::mldsa::MldsaFailure::InvalidKey => PkeyFailure::Nif {
+            line: 649,
+            message: "Can't create PKEY fromdata",
+        },
         crate::mldsa::MldsaFailure::Sign => PkeyFailure::Provider,
     }
 }
@@ -627,16 +736,20 @@ mod rsa_private_key_tests {
         ));
     }
 
-    /// The one fallible reservation covers every append: only the wanted
-    /// bytes of the last digest are taken, so the buffer never regrows.
+    /// The reservation covers every append: the buffer never regrows, and the
+    /// bytes are the same MGF1 stream whatever length is asked for.
     #[test]
     fn mgf1_appends_only_within_its_reservation() {
         assert_eq!(mgf1("sha", b"foo", 3).unwrap(), [0x1a, 0xc9, 0x07]);
         let long = mgf1("sha256", b"seed", 70).unwrap();
         for wanted in [0, 1, 31, 32, 33, 50, 64, 70] {
-            let mask = mgf1("sha256", b"seed", wanted).unwrap();
+            let mut mask = Vec::new();
+            mask.try_reserve_exact(wanted).unwrap();
+            let reserved = mask.capacity();
+            mgf1_append(&mut mask, "sha256", b"seed", wanted).unwrap();
             assert_eq!(mask, long[..wanted]);
-            assert_eq!(mask.capacity(), wanted, "{wanted}");
+            assert_eq!(mask.capacity(), reserved, "{wanted}");
+            assert_eq!(mgf1("sha256", b"seed", wanted).unwrap(), long[..wanted]);
         }
     }
 
@@ -663,7 +776,85 @@ mod rsa_private_key_tests {
         let mut salt = [0_u8; 32];
         assert!(matches!(
             fill_pss_salt(&mut salt, &mut FailingRng),
-            Err(PkeyFailure::Provider)
+            Err(PkeyFailure::Nif { line: 884, .. })
         ));
+    }
+
+    /// An RNG that cannot supply entropy and panics if asked the infallible way.
+    struct NoEntropy;
+
+    impl rand::RngCore for NoEntropy {
+        fn next_u32(&mut self) -> u32 {
+            panic!("must not call panicking next_u32")
+        }
+        fn next_u64(&mut self) -> u64 {
+            panic!("must not call panicking next_u64")
+        }
+        fn fill_bytes(&mut self, _dest: &mut [u8]) {
+            panic!("must not call panicking fill_bytes")
+        }
+        fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
+            Err(rand::Error::from(
+                std::num::NonZeroU32::new(1).expect("non-zero error code"),
+            ))
+        }
+    }
+
+    impl rand::CryptoRng for NoEntropy {}
+
+    /// Blinding draws its factor through the infallible interface; losing
+    /// entropy there must come back as the signing error, not a panic or a
+    /// signature made with an unblinded (zero) factor.
+    #[test]
+    fn private_operation_reports_lost_entropy_without_panicking() {
+        use rsa::traits::PublicKeyParts;
+        let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).unwrap();
+        let value = rsa::BigUint::from(0x1234_5678_u32);
+        assert!(matches!(
+            rsa_private_op_with(NoEntropy, &key, &value),
+            Err(PkeyFailure::Nif { line: 884, .. })
+        ));
+        let signature = rsa_private_op(&key, &value).unwrap();
+        assert_eq!(signature.modpow(key.e(), key.n()), value);
+    }
+
+    /// OpenSSL signs with `min(hLen, emLen - hLen - 2)` when the salt length
+    /// is unset, so a 1024-bit key and SHA-512 leave 62 bytes where the
+    /// explicit digest length (64) cannot fit. Salts that do not fit are
+    /// refused before any is allocated.
+    #[test]
+    fn pss_unset_salt_shrinks_to_the_modulus_and_explicit_salt_must_fit() {
+        let key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024).unwrap();
+        let public = key.to_public_key();
+        let hashed = hash_digest("sha512", b"message").unwrap();
+
+        let signature = rsa_sign_pss("sha512", None, &hashed, &key, PssSalt::Unset).unwrap();
+        assert!(rsa_verify_pss("sha512", &hashed, &signature, public.clone(), 62).unwrap());
+        assert!(!rsa_verify_pss("sha512", &hashed, &signature, public.clone(), 61).unwrap());
+        let custom = rsa_sign_pss("sha512", Some("sha256"), &hashed, &key, PssSalt::Unset).unwrap();
+        assert!(
+            rsa_verify_pss_custom("sha512", "sha256", &hashed, &custom, &public, Some(62)).unwrap()
+        );
+
+        for salt in [
+            PssSalt::Digest,
+            PssSalt::Explicit(63),
+            PssSalt::Explicit(i32::MAX as usize),
+        ] {
+            assert!(
+                matches!(
+                    rsa_sign_pss("sha512", None, &hashed, &key, salt),
+                    Err(PkeyFailure::Nif { line: 884, .. })
+                ),
+                "{salt:?}"
+            );
+        }
+        let fitting = rsa_sign_pss("sha512", None, &hashed, &key, PssSalt::Explicit(62)).unwrap();
+        assert!(rsa_verify_pss("sha512", &hashed, &fitting, public, 62).unwrap());
+
+        // A digest with room to spare keeps its own length.
+        let short = hash_digest("sha256", b"message").unwrap();
+        let signature = rsa_sign_pss("sha256", None, &short, &key, PssSalt::Unset).unwrap();
+        assert!(rsa_verify_pss("sha256", &short, &signature, key.to_public_key(), 32).unwrap());
     }
 }

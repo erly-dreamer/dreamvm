@@ -55,9 +55,15 @@
 //! exponentiation, RSA encrypt/decrypt, ordinary signing, verification, and
 //! every ML-KEM/ML-DSA operation direct; DREAM does the same. ML-DSA is not
 //! OTP's heavy signing case: that separate entry is selected only for
-//! SLH-DSA. The crate owns no async runtime of its own.
+//! SLH-DSA. OTP also moves large cipher updates to a dirty scheduler; this
+//! crate has no dirty path, so an update over a size threshold runs in
+//! reduction-budgeted slices that yield between chunks and publish the output
+//! only when the last slice completes. The crate owns no async runtime of its
+//! own.
 //!
-//! The crate forbids unsafe Rust. The default build links no C and needs no C
+//! The crate denies unsafe Rust (`unsafe_code = "deny"`); its one exception
+//! is the Zstandard frame-header call in `zstd/backend.rs`, which crosses the
+//! `zstd-sys` FFI boundary. The default build links no C and needs no C
 //! toolchain: every algorithm it advertises is backed by `ring` or a
 //! RustCrypto crate. The optional `c-openssl` feature turns on an additive
 //! OpenSSL backend for the exotic tail named above. It is purely additive:

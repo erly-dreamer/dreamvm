@@ -36,8 +36,30 @@ pub(crate) type KeyPair = (Vec<u8>, Vec<u8>);
 
 pub(crate) const SEED_LEN: usize = 64;
 
+/// Bytes of one encoded secret-vector polynomial: 256 coefficients of 12 bits.
+const SECRET_POLY_BYTES: usize = 384;
+/// The ML-KEM modulus.
+const Q: u16 = 3329;
+
+/// The expanded key opens with `ByteEncode12(s)`, and FIPS 203 decodes it
+/// only when every coefficient is below `q`, as OpenSSL does when it imports
+/// a private key; the `ml-kem` decoder would silently reduce a larger one.
+fn check_secret_vector(private: &[u8], secret_len: usize) -> Result<(), KemFailure> {
+    let secret = private.get(..secret_len).ok_or(KemFailure::Provider)?;
+    let canonical = secret.as_chunks::<3>().0.iter().all(|pair| {
+        let first = u16::from(pair[0]) | (u16::from(pair[1] & 0x0f) << 8);
+        let second = u16::from(pair[1] >> 4) | (u16::from(pair[2]) << 4);
+        first < Q && second < Q
+    });
+    if canonical {
+        Ok(())
+    } else {
+        Err(KemFailure::Provider)
+    }
+}
+
 macro_rules! mlkem_ops {
-    ($module:ident, $kem:ty) => {{
+    ($module:ident, $kem:ty, $secret_len:expr) => {{
         use ml_kem::$module::{DecapsulationKey, EncapsulationKey};
 
         fn key_pair(key: &DecapsulationKey) -> KeyPair {
@@ -53,16 +75,33 @@ macro_rules! mlkem_ops {
             key_pair(&DecapsulationKey::from_seed(ml_kem::Seed::from(*seed)))
         }
 
-        fn from_expanded(private: &[u8]) -> Result<KeyPair, KemFailure> {
+        /// Imports an expanded private key as OpenSSL does: canonical secret
+        /// coefficients, the embedded public key and its hash, and a
+        /// pairwise-consistency round trip, which the `ml-kem` decoder leaves
+        /// unchecked (it reduces a coefficient above `q` and never relates
+        /// the secret vector to the public key).
+        fn import(private: &[u8]) -> Result<DecapsulationKey, KemFailure> {
+            check_secret_vector(private, $secret_len)?;
             let bytes: ml_kem::ExpandedDecapsulationKey<$kem> =
                 Array::try_from(private).map_err(|_| KemFailure::Provider)?;
             #[expect(
                 deprecated,
-                reason = "OTP generate_key/3 imports an expanded FIPS 203 decapsulation key"
+                reason = "OTP imports an expanded FIPS 203 decapsulation key"
             )]
             let key =
                 DecapsulationKey::from_expanded_bytes(&bytes).map_err(|_| KemFailure::Provider)?;
-            Ok(key_pair(&key))
+            let (ciphertext, secret) = key
+                .encapsulation_key()
+                .encapsulate_deterministic(&ml_kem::B32::default());
+            if key.decapsulate(&ciphertext) == secret {
+                Ok(key)
+            } else {
+                Err(KemFailure::Provider)
+            }
+        }
+
+        fn from_expanded(private: &[u8]) -> Result<KeyPair, KemFailure> {
+            Ok(key_pair(&import(private)?))
         }
 
         fn encapsulate(public: &[u8]) -> KemResult<Encapsulation> {
@@ -74,14 +113,7 @@ macro_rules! mlkem_ops {
         }
 
         fn decapsulate(private: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, KemFailure> {
-            let bytes: ml_kem::ExpandedDecapsulationKey<$kem> =
-                Array::try_from(private).map_err(|_| KemFailure::Provider)?;
-            #[expect(
-                deprecated,
-                reason = "OTP decapsulate_key/3 supplies expanded FIPS 203 decapsulation keys"
-            )]
-            let key =
-                DecapsulationKey::from_expanded_bytes(&bytes).map_err(|_| KemFailure::Provider)?;
+            let key = import(private)?;
             // FIPS 203 implicit rejection returns a deterministic secret.
             key.decapsulate_slice(ciphertext)
                 .map(|secret| secret.to_vec())
@@ -111,9 +143,9 @@ struct Ops {
 
 fn ops_for(variant: Variant) -> Ops {
     match variant {
-        Variant::MlKem512 => mlkem_ops!(ml_kem_512, ml_kem::MlKem512),
-        Variant::MlKem768 => mlkem_ops!(ml_kem_768, ml_kem::MlKem768),
-        Variant::MlKem1024 => mlkem_ops!(ml_kem_1024, ml_kem::MlKem1024),
+        Variant::MlKem512 => mlkem_ops!(ml_kem_512, ml_kem::MlKem512, 2 * SECRET_POLY_BYTES),
+        Variant::MlKem768 => mlkem_ops!(ml_kem_768, ml_kem::MlKem768, 3 * SECRET_POLY_BYTES),
+        Variant::MlKem1024 => mlkem_ops!(ml_kem_1024, ml_kem::MlKem1024, 4 * SECRET_POLY_BYTES),
     }
 }
 
