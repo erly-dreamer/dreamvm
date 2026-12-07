@@ -36,9 +36,11 @@ fn atoi_prefix(s: &str) -> i64 {
 ///
 /// Mirrors OTP's `os_version`: three successive `get_number` calls over
 /// `utsname.release` (e.g. `"7.0.12-arch1-1"` -> `(7, 0, 12)`; `atoi` stops
-/// at the `-`). On a non-unix host (or when the release cannot be read) every
-/// component is 0, matching OTP's `get_number` returning 0 on a non-numeric
-/// release string.
+/// at the `-`). When a Unix release cannot be read every component is 0, as OTP's
+/// `get_number` gives 0 for a non-numeric release string. A non-Unix target
+/// currently always returns `(0, 0, 0)`: OTP's Windows build reports the native
+/// major, minor and build numbers, which this does not query until a Windows
+/// version provider is wired.
 pub fn os_version_triple() -> (i64, i64, i64) {
     let release = uname_release().unwrap_or_default();
     let (major, rest) = get_number(&release);

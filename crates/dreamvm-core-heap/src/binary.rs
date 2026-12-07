@@ -106,6 +106,42 @@ pub fn try_alloc_binary_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> Result<RawW
     Ok(alloc_binary_raw(heap, bytes))
 }
 
+/// Allocates a binary of at most `capacity` bytes whose contents `fill` writes in place, and
+/// returns it holding the `fill`-reported prefix.
+///
+/// The storage is taken, and the isolate binary quota enforced for `capacity`, *before* `fill`
+/// runs. A caller that consumes input to produce the bytes (a `read` from a descriptor, a drain
+/// of a queue) therefore never loses it to a refusal: on `Err` `fill` has not been called.
+/// `fill` receives `capacity` zeroed bytes and returns how many it wrote; the result is never
+/// longer than `capacity`.
+pub fn try_alloc_binary_filled(
+    heap: &mut HeapMut<'_>,
+    capacity: usize,
+    fill: impl FnOnce(&mut [u8]) -> usize,
+) -> Result<RawWord, HeapErr> {
+    if capacity <= ON_HEAP_BIN_LIMIT {
+        let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
+        let written = fill(&mut inline[..capacity]).min(capacity);
+        return Ok(alloc_binary_raw(heap, &inline[..written]));
+    }
+    check_offheap_binary_quota(capacity)?;
+    let mut storage: TrackedBinVec = Vec::new_in(OriginAlloc::new());
+    storage
+        .try_reserve_exact(capacity)
+        .map_err(|_| HeapErr::SystemLimit)?;
+    storage.resize(capacity, 0);
+    let written = fill(&mut storage).min(capacity);
+    storage.truncate(written);
+    if written <= ON_HEAP_BIN_LIMIT {
+        return Ok(alloc_binary_raw(heap, &storage));
+    }
+    // `into` releases the unused tail of the capacity.
+    Ok(alloc_shared_refc_bin_raw(
+        heap,
+        Arc::new(TrackedBinBox::from(storage)),
+    ))
+}
+
 /// Allocates a binary from `bytes`: inline `HeapBin` when `<= 64B`, or shared `RefcBin`
 /// (`Arc<TrackedBinBox>` under `OriginAlloc<Binary>`) when `> 64B`.
 pub fn alloc_binary_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
@@ -1415,6 +1451,48 @@ mod tests {
                 let bw0 = read.brand(b0);
                 assert_eq!(read_binary(read, bw0).unwrap().as_slice(), b"hello");
                 assert_eq!(read_binary(read, bw1).unwrap().as_slice(), b"hello world");
+            })
+            .unwrap();
+    }
+
+    /// A refused result never runs `fill`, so the input it would consume stays where it was;
+    /// an admitted one keeps only the prefix `fill` wrote, inline or off-heap.
+    #[test]
+    fn filled_binary_admits_storage_before_filling_and_keeps_the_written_prefix() {
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_binary_bytes: 400,
+            ..IsolateMemoryQuota::default()
+        });
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let ((refused, filled), _) = with_isolate_quota(Some(&quota), || {
+            owner
+                .with_heap_mut(|heap| {
+                    let mut ran = false;
+                    let refused = try_alloc_binary_filled(heap, 1024, |_| {
+                        ran = true;
+                        0
+                    });
+                    assert!(!ran, "storage is admitted before the fill");
+                    let large = try_alloc_binary_filled(heap, 150, |dst| {
+                        dst[..100].fill(7);
+                        100
+                    })
+                    .unwrap();
+                    let small = try_alloc_binary_filled(heap, 150, |dst| {
+                        dst[..3].copy_from_slice(b"abc");
+                        3
+                    })
+                    .unwrap();
+                    (refused, (large, small))
+                })
+                .unwrap()
+        });
+        assert_eq!(refused, Err(HeapErr::SystemLimit));
+        owner
+            .with_turn_read(filled.0, |read, large| {
+                let small = read.brand(filled.1);
+                assert_eq!(read_binary(read, large).unwrap().as_slice(), [7; 100]);
+                assert_eq!(read_binary(read, small).unwrap().as_slice(), b"abc");
             })
             .unwrap();
     }

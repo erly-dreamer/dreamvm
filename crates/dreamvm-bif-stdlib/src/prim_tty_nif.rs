@@ -18,13 +18,9 @@ use dreamvm_core_bif::registry::CoreBifEnv;
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::cold_resources::{ColdRef, ResourceArc};
 use dreamvm_core_word::RawWord;
-use rustix::termios::{
-    self, InputModes, LocalModes, OptionalActions, OutputModes, SpecialCodeIndex, Termios,
-};
+use rustix::termios::{self, InputModes, LocalModes, OutputModes, SpecialCodeIndex, Termios};
 
-use crate::prim_tty::{
-    StdStream, break_active, save_initial_tty_mode, set_raw_tty_active, stdin_read_gate,
-};
+use crate::prim_tty::{StdStream, break_active, enter_raw_mode, leave_raw_mode, stdin_read_gate};
 
 // ---------------------------------------------------------------------------
 // The tty resource
@@ -42,9 +38,8 @@ enum TtyMode {
 
 struct TtyState {
     mode: TtyMode,
-    /// The mode found at `tty_create/1` (`tty_rmode`).
-    original: Option<Termios>,
-    /// Whether `tty_init/2` installed a mode other than `original`.
+    /// Whether `tty_init/2` put the terminal in raw mode. The terminal's original mode is
+    /// kept per terminal, not per resource, by [`crate::prim_tty`].
     modified: bool,
 }
 
@@ -52,6 +47,23 @@ struct TtyState {
 pub struct TtyResource {
     out: StdStream,
     state: Mutex<TtyState>,
+}
+
+impl TtyResource {
+    fn new(out: StdStream) -> Self {
+        let mode = if termios::tcgetattr(out.borrowed()).is_ok() {
+            TtyMode::Disabled
+        } else {
+            TtyMode::Unavailable
+        };
+        Self {
+            out,
+            state: Mutex::new(TtyState {
+                mode,
+                modified: false,
+            }),
+        }
+    }
 }
 
 pub(crate) fn try_capture_tty_resource(
@@ -73,21 +85,8 @@ pub(crate) fn rehydrate_tty_resource(
         1 => StdStream::Err,
         _ => return None,
     };
-    let original = termios::tcgetattr(out.borrowed()).ok();
-    let mode = if original.is_some() {
-        TtyMode::Disabled
-    } else {
-        TtyMode::Unavailable
-    };
     Some((
-        Arc::new(TtyResource {
-            out,
-            state: Mutex::new(TtyState {
-                mode,
-                original,
-                modified: false,
-            }),
-        }),
+        Arc::new(TtyResource::new(out)),
         core::mem::size_of::<TtyResource>(),
         core::any::type_name::<TtyResource>(),
     ))
@@ -205,21 +204,7 @@ pub(crate) fn impl_tty_create_1<'call>(
     let Some(Some(out)) = std_stream(env, args.first().map(|v| v.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let original = termios::tcgetattr(out.borrowed()).ok();
-    let mode = if original.is_some() {
-        TtyMode::Disabled
-    } else {
-        TtyMode::Unavailable
-    };
-    let resource = TtyResource {
-        out,
-        state: Mutex::new(TtyState {
-            mode,
-            original,
-            modified: false,
-        }),
-    };
-    let tty = env.alloc_resource(resource);
+    let tty = env.alloc_resource(TtyResource::new(out));
     env.ret_ok_tuple(tty)
 }
 
@@ -290,27 +275,18 @@ pub(crate) fn impl_tty_init_2<'call>(
     } else {
         TtyMode::Disabled
     };
-    let Some(original) = state.original.clone() else {
-        drop(state);
-        return env.ret_atom_str("ok");
+    let changed = if raw {
+        enter_raw_mode(tty.out, raw_mode)
+    } else if state.modified {
+        leave_raw_mode(tty.out)
+    } else {
+        Ok(())
     };
-    if raw || state.modified {
-        let wanted = if raw {
-            raw_mode(&original)
-        } else {
-            original.clone()
-        };
-        if let Err(errno) = termios::tcsetattr(tty.out.borrowed(), OptionalActions::Now, &wanted) {
-            drop(state);
-            return errno_error(env, "tcsetattr", errno);
-        }
-        state.modified = raw;
-        if raw {
-            save_initial_tty_mode(tty.out == StdStream::Err, original);
-        } else if tty.out == StdStream::Out {
-            set_raw_tty_active(false);
-        }
+    if let Err((function, errno)) = changed {
+        drop(state);
+        return errno_error(env, function, errno);
     }
+    state.modified = raw;
     drop(state);
     env.ret_atom_str("ok")
 }
@@ -492,43 +468,59 @@ pub(crate) fn impl_read_nif_3<'call>(
         Err(e) => return BifRet::err(e),
     };
 
-    let mut buf = vec![0u8; limit];
-    let read = {
-        let _gate = stdin_read_gate();
-        if break_active() || !stdin_ready(Duration::ZERO) {
-            Ok(0)
-        } else {
-            ready_read_outcome(rustix::io::read(rustix::stdio::stdin(), &mut buf))
-        }
-    };
-    let n = match read {
-        Ok(n) => n,
-        Err(None) => return env.ret_error_atom("closed"),
-        Err(Some(errno)) => return errno_error(env, "read", errno),
-    };
-    publish_read(env, &buf[..n], || {
-        waiter.arm(TtySelect {
-            target_pid,
-            tty,
-            select_ref,
-        });
-    })
-}
-
-/// Hands `bytes` to the reader as `{ok, Bytes}` and then asks for the next readiness message.
-/// A reader that gets `system_limit` instead has no use for that message, so it is not asked.
-fn publish_read<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    bytes: &[u8],
-    arm_next_read: impl FnOnce(),
-) -> BifRet<'call> {
-    match env.alloc_bytes(bytes) {
-        Ok(bin) => {
-            arm_next_read();
+    match read_ready_input(env, rustix::stdio::stdin(), limit) {
+        Err(e) => BifRet::err(e),
+        Ok(ReadInput::Closed) => env.ret_error_atom("closed"),
+        Ok(ReadInput::Failed(errno)) => errno_error(env, "read", errno),
+        Ok(ReadInput::Bytes(bin)) => {
+            // A reader that got `system_limit` instead has no use for this message.
+            waiter.arm(TtySelect {
+                target_pid,
+                tty,
+                select_ref,
+            });
             env.ret_ok_tuple(bin)
         }
-        Err(e) => BifRet::err(e),
     }
+}
+
+/// What one `read_nif/3` read of `input` produced.
+#[derive(Debug)]
+enum ReadInput {
+    /// A binary of the bytes read, possibly none.
+    Bytes(RawWord),
+    /// End of input.
+    Closed,
+    /// The `read` failed.
+    Failed(rustix::io::Errno),
+}
+
+/// Reads up to `limit` bytes of `input` that are ready into a binary, as `prim_tty_nif.c` does
+/// on Unix: the binary's storage is taken first (`system_limit` when the isolate has no room),
+/// so a refusal returns before the descriptor is touched and no input is consumed and lost.
+fn read_ready_input(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    input: BorrowedFd<'_>,
+    limit: usize,
+) -> Result<ReadInput, BifErr> {
+    let mut ended = None;
+    let bin = env.alloc_bytes_filled(limit, |buf| {
+        let _gate = stdin_read_gate();
+        let read = if break_active() || !fd_ready(input, Duration::ZERO) {
+            Ok(0)
+        } else {
+            ready_read_outcome(rustix::io::read(input, buf))
+        };
+        read.unwrap_or_else(|end| {
+            ended = Some(end);
+            0
+        })
+    })?;
+    Ok(match ended {
+        None => ReadInput::Bytes(bin),
+        Some(None) => ReadInput::Closed,
+        Some(Some(errno)) => ReadInput::Failed(errno),
+    })
 }
 
 pub(crate) fn impl_tty_select_2<'call>(
@@ -964,10 +956,9 @@ fn input_waiter() -> Result<&'static InputWaiter, BifErr> {
     Ok(&WAITER)
 }
 
-fn stdin_ready(timeout: Duration) -> bool {
-    let stdin = rustix::stdio::stdin();
+fn fd_ready(fd: BorrowedFd<'_>, timeout: Duration) -> bool {
     let mut fds = [rustix::event::PollFd::new(
-        &stdin,
+        &fd,
         rustix::event::PollFlags::IN
             | rustix::event::PollFlags::HUP
             | rustix::event::PollFlags::ERR,
@@ -989,7 +980,7 @@ fn input_thread(waiter: &'static InputWaiter) {
             }
         }
         // While the break menu owns the keyboard, input belongs to it.
-        if break_active() || !stdin_ready(POLL) {
+        if break_active() || !fd_ready(rustix::stdio::stdin(), POLL) {
             if break_active() {
                 std::thread::sleep(POLL);
             }
@@ -1052,9 +1043,10 @@ mod tests {
         assert_eq!(strip_padding(&pathological), pathological);
     }
 
-    /// A read whose result cannot be allocated leaves no readiness request behind.
+    /// A read whose result cannot be allocated returns before it touches the descriptor, so
+    /// the terminal input it would have consumed is still there for the next read.
     #[test]
-    fn read_arms_the_next_readiness_request_only_once_its_result_exists() {
+    fn a_refused_read_leaves_the_terminal_input_unread() {
         use dreamvm_core_bif::RegionOwnerBifExt;
         use dreamvm_core_heap::ets::EtsRegistry;
         use dreamvm_core_heap::quota::{
@@ -1062,6 +1054,12 @@ mod tests {
         };
         use dreamvm_core_heap::region::RegionOwner;
         use dreamvm_core_word::AtomTable;
+        use std::os::fd::AsFd;
+
+        let (master, slave) = crate::prim_tty::open_pty();
+        // A canonical-mode terminal hands its input over once a line is complete.
+        let input = format!("{}\n", "x".repeat(200));
+        rustix::io::write(&master, input.as_bytes()).expect("type into the terminal");
 
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
@@ -1069,24 +1067,30 @@ mod tests {
         owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-                let bytes = [b'x'; 1024];
-                let mut armed = 0;
                 let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
                     max_binary_bytes: 100,
                     max_total_bytes: 8192,
                     ..IsolateMemoryQuota::default()
                 }));
                 let refused = with_isolate_quota(Some(&tight), || {
-                    publish_read(&mut env, &bytes, || armed += 1).into_result()
+                    read_ready_input(&mut env, slave.as_fd(), 1024)
                 });
                 assert_eq!(refused.map(|_| ()), Err(BifErr::SystemLimit));
-                assert_eq!(armed, 0);
-                assert!(
-                    publish_read(&mut env, &bytes, || armed += 1)
-                        .into_result()
-                        .is_ok()
-                );
-                assert_eq!(armed, 1);
+
+                // Reading again, with room, returns every byte of the first line.
+                let Ok(ReadInput::Bytes(bin)) = read_ready_input(&mut env, slave.as_fd(), 1024)
+                else {
+                    panic!("the retried read should return the input");
+                };
+                let bytes = env.copy_aligned_bitstring_bytes(bin).expect("a binary");
+                assert_eq!(bytes, input.as_bytes());
+
+                // With nothing more typed, a read is ready-less and returns no bytes.
+                let Ok(ReadInput::Bytes(none)) = read_ready_input(&mut env, slave.as_fd(), 1024)
+                else {
+                    panic!("an idle terminal reads as an empty binary");
+                };
+                assert_eq!(env.copy_aligned_bitstring_bytes(none).unwrap(), b"");
             })
             .unwrap();
     }

@@ -5,9 +5,9 @@
 //! restores the initial cooked `termios` snapshot on every VM exit path
 //! (including `erlang:halt`, break-menu abort, signal handlers, and panics).
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use rustix::termios::{self, OptionalActions, Termios};
 
@@ -29,57 +29,131 @@ impl StdStream {
     }
 }
 
-/// The cooked `termios` of each output stream that entered raw mode, kept from the first time
-/// it did so. Each stream is its own terminal as far as its restore is concerned.
-#[derive(Default)]
-struct InitialModes {
-    out: Option<Termios>,
-    err: Option<Termios>,
+/// The terminal behind a descriptor: file descriptors that reach one terminal share its device
+/// and inode, so `stdout` and `stderr` on one PTY are one key and two PTYs are two.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TerminalKey {
+    dev: u64,
+    ino: u64,
 }
 
-impl InitialModes {
-    fn slot(&mut self, stream: StdStream) -> &mut Option<Termios> {
-        match stream {
-            StdStream::Out => &mut self.out,
-            StdStream::Err => &mut self.err,
+// `st_dev` and `st_ino` are not `u64` on every Unix target.
+#[allow(clippy::useless_conversion)]
+fn terminal_key(fd: BorrowedFd<'_>) -> Option<TerminalKey> {
+    let stat = rustix::fs::fstat(fd).ok()?;
+    Some(TerminalKey {
+        dev: u64::from(stat.st_dev),
+        ino: u64::from(stat.st_ino),
+    })
+}
+
+/// A terminal that entered raw mode: a descriptor that reaches it, and the mode it had before
+/// anything here changed it.
+struct RawTerminal {
+    key: TerminalKey,
+    fd: OwnedFd,
+    cooked: Termios,
+}
+
+/// A failed terminal mode change: the call that failed and its errno.
+pub(crate) type TtyModeError = (&'static str, rustix::io::Errno);
+
+/// Every terminal that entered raw mode, each with the mode it had before its first change.
+/// Mode changes and these records happen under one lock (see [`raw_terminals`]), so a record
+/// is always the mode found before this process changed it, whichever descriptor or resource
+/// reached the terminal first.
+#[derive(Default)]
+struct RawTerminals(Vec<RawTerminal>);
+
+impl RawTerminals {
+    fn cooked(&self, key: TerminalKey) -> Option<&Termios> {
+        self.0
+            .iter()
+            .find(|terminal| terminal.key == key)
+            .map(|terminal| &terminal.cooked)
+    }
+
+    /// Puts the terminal behind `fd` into the mode `raw_of` derives from its cooked mode. That
+    /// mode is the terminal's own, read the first time the terminal is changed and kept, so a
+    /// descriptor reaching an already-raw terminal (`stderr` after `stdout`) never mistakes
+    /// its raw mode for the original.
+    fn enter(
+        &mut self,
+        fd: BorrowedFd<'_>,
+        raw_of: impl FnOnce(&Termios) -> Termios,
+    ) -> Result<(), TtyModeError> {
+        let key = terminal_key(fd);
+        let known = key.and_then(|key| self.cooked(key)).cloned();
+        let cooked = match known {
+            Some(cooked) => cooked,
+            None => termios::tcgetattr(fd).map_err(|errno| ("tcgetattr", errno))?,
+        };
+        termios::tcsetattr(fd, OptionalActions::Now, &raw_of(&cooked))
+            .map_err(|errno| ("tcsetattr", errno))?;
+        if let Some(key) = key
+            && self.cooked(key).is_none()
+            && let Ok(fd) = rustix::io::dup(fd)
+        {
+            self.0.push(RawTerminal { key, fd, cooked });
+        }
+        Ok(())
+    }
+
+    /// Puts the terminal behind `fd` back into the mode it had before it first entered raw
+    /// mode. A terminal that never did is left alone.
+    fn leave(&self, fd: BorrowedFd<'_>) -> Result<(), TtyModeError> {
+        let Some(cooked) = terminal_key(fd).and_then(|key| self.cooked(key)) else {
+            return Ok(());
+        };
+        termios::tcsetattr(fd, OptionalActions::Now, cooked).map_err(|errno| ("tcsetattr", errno))
+    }
+
+    fn restore_all(&self) {
+        for terminal in &self.0 {
+            let _ = termios::tcsetattr(&terminal.fd, OptionalActions::Drain, &terminal.cooked);
         }
     }
-
-    /// Keeps `cooked` for `stream` unless it has one; whether this was the first of any stream.
-    fn record(&mut self, stream: StdStream, cooked: Termios) -> bool {
-        let first = self.out.is_none() && self.err.is_none();
-        self.slot(stream).get_or_insert(cooked);
-        first
-    }
-
-    fn saved(&self) -> impl Iterator<Item = (StdStream, &Termios)> {
-        [(StdStream::Out, &self.out), (StdStream::Err, &self.err)]
-            .into_iter()
-            .filter_map(|(stream, cooked)| Some((stream, cooked.as_ref()?)))
-    }
 }
 
-static INITIAL_TTY_MODES: OnceLock<Mutex<InitialModes>> = OnceLock::new();
+static RAW_TERMINALS: OnceLock<Mutex<RawTerminals>> = OnceLock::new();
 
-fn initial_tty_modes() -> &'static Mutex<InitialModes> {
-    INITIAL_TTY_MODES.get_or_init(|| Mutex::new(InitialModes::default()))
-}
-
-/// Record the initial cooked `termios` snapshot the first time each output
-/// terminal enters raw mode, and mark `TTY_RAW_OUTPUT` active for `stdout`.
-pub fn save_initial_tty_mode(stderr: bool, cooked: Termios) {
-    let stream = if stderr {
-        StdStream::Err
-    } else {
-        TTY_RAW_OUTPUT.store(true, Ordering::Relaxed);
-        StdStream::Out
-    };
-    let first = initial_tty_modes()
+fn raw_terminals() -> MutexGuard<'static, RawTerminals> {
+    RAW_TERMINALS
+        .get_or_init(|| Mutex::new(RawTerminals::default()))
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .record(stream, cooked);
-    if first {
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Puts the terminal behind `stream` into raw mode, as [`RawTerminals::enter`] describes.
+pub(crate) fn enter_raw_mode(
+    stream: StdStream,
+    raw_of: impl FnOnce(&Termios) -> Termios,
+) -> Result<(), TtyModeError> {
+    let mut terminals = raw_terminals();
+    let first_terminal = terminals.0.is_empty();
+    terminals.enter(stream.borrowed(), raw_of)?;
+    note_raw_output(stream, true);
+    drop(terminals);
+    if first_terminal {
         register_exit_restore();
+    }
+    Ok(())
+}
+
+/// Puts the terminal behind `stream` back into its pre-raw mode, as [`RawTerminals::leave`]
+/// describes.
+pub(crate) fn leave_raw_mode(stream: StdStream) -> Result<(), TtyModeError> {
+    raw_terminals().leave(stream.borrowed())?;
+    note_raw_output(stream, false);
+    Ok(())
+}
+
+/// Tracks whether the output terminal (`stdout`'s) has `OPOST` cleared, which any stream
+/// sharing that terminal changes.
+fn note_raw_output(stream: StdStream, raw: bool) {
+    let key = terminal_key(stream.borrowed());
+    if key.is_some() && key == terminal_key(StdStream::Out.borrowed()) {
+        TTY_RAW_OUTPUT.store(raw, Ordering::Relaxed);
     }
 }
 
@@ -99,24 +173,12 @@ fn register_exit_restore() {
     dreamvm_resources::process_exit::register(restore);
 }
 
-/// Update whether the output terminal (`stdout`) currently has `OPOST` cleared.
-pub fn set_raw_tty_active(active: bool) {
-    TTY_RAW_OUTPUT.store(active, Ordering::Relaxed);
-}
-
-/// Restore every terminal that entered raw mode to the cooked `termios` mode captured when
-/// it did. Idempotent and a no-op when no interactive TTY was raised.
+/// Restore every terminal that entered raw mode to the cooked `termios` mode it had before it
+/// did. Idempotent and a no-op when no interactive TTY was raised.
 pub fn force_restore_tty() {
-    let modes: Vec<(StdStream, Termios)> = initial_tty_modes()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .saved()
-        .map(|(stream, cooked)| (stream, cooked.clone()))
-        .collect();
-    for (stream, cooked) in &modes {
-        let _ = termios::tcsetattr(stream.borrowed(), OptionalActions::Drain, cooked);
-    }
-    if !modes.is_empty() {
+    let terminals = raw_terminals();
+    terminals.restore_all();
+    if !terminals.0.is_empty() {
         TTY_RAW_OUTPUT.store(false, Ordering::Relaxed);
     }
 }
@@ -173,8 +235,31 @@ fn onlcr(bytes: &[u8], raw: bool) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
+/// A pseudo-terminal's master and slave ends, for tests that need a real terminal.
+#[cfg(test)]
+pub(crate) fn open_pty() -> (OwnedFd, OwnedFd) {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("pty master");
+    grantpt(&master).expect("grant the pty slave");
+    unlockpt(&master).expect("unlock the pty slave");
+    let name = ptsname(&master, Vec::new()).expect("pty slave name");
+    let slave = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .expect("open the pty slave");
+    (master, slave)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd;
+
+    use rustix::termios::LocalModes;
+
     use super::*;
 
     #[test]
@@ -185,48 +270,76 @@ mod tests {
 
     #[test]
     fn force_restore_tty_is_noop_without_raw_tty() {
-        assert_eq!(
-            initial_tty_modes()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .saved()
-                .count(),
-            0
-        );
+        assert!(raw_terminals().0.is_empty());
         force_restore_tty();
         force_restore_tty();
     }
 
-    fn vmin(mode: &Termios) -> u8 {
-        mode.special_codes[termios::SpecialCodeIndex::VMIN]
+    fn cooked(fd: &OwnedFd) -> bool {
+        let modes = termios::tcgetattr(fd).expect("pty termios").local_modes;
+        modes.contains(LocalModes::ICANON) && modes.contains(LocalModes::ECHO)
     }
 
-    fn cooked_termios() -> Termios {
-        let master =
-            rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
-                .expect("pty master");
-        termios::tcgetattr(&master).expect("pty termios")
+    fn raw_of(cooked: &Termios) -> Termios {
+        let mut raw = cooked.clone();
+        raw.local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO);
+        raw
     }
 
-    /// Standard output and standard error are restored separately: the second stream to enter
-    /// raw mode has its own saved mode, and neither stream's later entry replaces its first.
+    /// `stdout` and `stderr` on one terminal are one terminal: whichever enters raw mode second
+    /// finds the first one's raw mode and must not take it for the original.
     #[test]
-    fn each_output_stream_keeps_its_own_cooked_mode() {
-        let mut cooked = cooked_termios();
-        let mut other = cooked.clone();
-        other.special_codes[termios::SpecialCodeIndex::VMIN] = 9;
-        cooked.special_codes[termios::SpecialCodeIndex::VMIN] = 1;
+    fn aliased_descriptors_restore_the_mode_their_terminal_first_had() {
+        let (_master, out) = open_pty();
+        let err = rustix::io::dup(&out).expect("dup the pty slave");
+        assert!(cooked(&out));
 
-        let mut modes = InitialModes::default();
-        assert!(modes.record(StdStream::Out, cooked.clone()));
-        assert!(!modes.record(StdStream::Err, other.clone()));
-        // A repeat entry keeps the mode saved first.
-        assert!(!modes.record(StdStream::Out, other.clone()));
-        let saved: Vec<_> = modes.saved().collect();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[0].0, StdStream::Out);
-        assert_eq!(vmin(saved[0].1), 1);
-        assert_eq!(saved[1].0, StdStream::Err);
-        assert_eq!(vmin(saved[1].1), 9);
+        let mut terminals = RawTerminals::default();
+        terminals.enter(out.as_fd(), raw_of).expect("stdout raw");
+        assert!(!cooked(&out));
+        terminals.enter(err.as_fd(), raw_of).expect("stderr raw");
+        assert_eq!(terminals.0.len(), 1);
+
+        terminals.restore_all();
+        assert!(cooked(&out), "the shared terminal is cooked again");
+    }
+
+    /// Leaving raw mode through either alias restores the one recorded mode, and a terminal
+    /// that never entered raw mode is left alone.
+    #[test]
+    fn leaving_raw_mode_restores_the_terminals_first_mode_only() {
+        let (_master, out) = open_pty();
+        let err = rustix::io::dup(&out).expect("dup the pty slave");
+        let (_other_master, other) = open_pty();
+
+        let mut terminals = RawTerminals::default();
+        terminals.enter(out.as_fd(), raw_of).expect("stdout raw");
+        terminals.enter(err.as_fd(), raw_of).expect("stderr raw");
+        terminals.leave(err.as_fd()).expect("leave through stderr");
+        assert!(cooked(&out));
+
+        terminals.leave(other.as_fd()).expect("never raw");
+        assert!(cooked(&other));
+        assert_eq!(terminals.0.len(), 1);
+    }
+
+    /// Two terminals keep separate records and are both restored.
+    #[test]
+    fn independent_terminals_are_each_restored() {
+        let (_first_master, first) = open_pty();
+        let (_second_master, second) = open_pty();
+
+        let mut terminals = RawTerminals::default();
+        terminals.enter(first.as_fd(), raw_of).expect("first raw");
+        terminals.enter(second.as_fd(), raw_of).expect("second raw");
+        assert_eq!(terminals.0.len(), 2);
+        assert!(!cooked(&first) && !cooked(&second));
+
+        terminals.leave(first.as_fd()).expect("leave first");
+        assert!(cooked(&first));
+        assert!(!cooked(&second));
+        terminals.restore_all();
+        assert!(cooked(&first) && cooked(&second));
     }
 }

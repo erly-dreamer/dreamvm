@@ -55,7 +55,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -2532,8 +2532,9 @@ fn encode_cold_descriptor(out: &mut Vec<u8>, desc: &BootColdDescriptor) {
             out.push(3);
             write_bytes(out, spec_bytes);
         }
-        BootColdDescriptor::PrimBuffer { bytes } => {
+        BootColdDescriptor::PrimBuffer { bytes, locked } => {
             out.push(4);
+            write_bool(out, *locked);
             write_bytes(out, bytes);
         }
         BootColdDescriptor::Tty { spec_bytes } => {
@@ -2596,9 +2597,13 @@ fn decode_cold_descriptor(
         3 => Ok(BootColdDescriptor::CompiledRegex {
             spec_bytes: cur.read_bytes()?,
         }),
-        4 => Ok(BootColdDescriptor::PrimBuffer {
-            bytes: cur.read_bytes()?,
-        }),
+        4 => {
+            let locked = cur.read_bool()?;
+            Ok(BootColdDescriptor::PrimBuffer {
+                locked,
+                bytes: cur.read_bytes()?,
+            })
+        }
         5 => Ok(BootColdDescriptor::Tty {
             spec_bytes: cur.read_bytes()?,
         }),
@@ -3761,6 +3766,75 @@ mod tests {
                 .push(actor_with(Vec::new(), vec![missing_cold]))
         });
         assert!(reason.contains("has no descriptor"), "{reason}");
+    }
+
+    /// A `prim_buffer` image carries its queued bytes and its `try_lock/1` state as separate
+    /// fields, through both the self-contained byte image and the generated static envelope.
+    #[test]
+    fn snapshot_round_trips_prim_buffer_bytes_and_lock_state() {
+        use dreamvm_core_heap::cold_resources::ColdKind;
+
+        let buffers = [
+            (b"abc".to_vec(), false),
+            (b"abc".to_vec(), true),
+            (Vec::new(), true),
+            (vec![0, 1, 0], false),
+        ];
+        let mut captured = small_capture();
+        captured.cold_descriptors = buffers
+            .iter()
+            .enumerate()
+            .map(|(slot_idx, (bytes, locked))| {
+                let id = ColdHandleId {
+                    slot_idx: slot_idx as u32,
+                    generation: 0,
+                    kind: ColdKind::Resource,
+                };
+                let desc = BootColdDescriptor::PrimBuffer {
+                    bytes: bytes.clone(),
+                    locked: *locked,
+                };
+                (id, desc)
+            })
+            .collect();
+
+        let from_bytes = PrevalidatedBootImage::from_bytes(&captured.to_bytes()).unwrap();
+        assert_eq!(from_bytes.cold_descriptors, captured.cold_descriptors);
+
+        let mut envelope = Vec::new();
+        captured.encode_envelope_into(&mut envelope);
+        let from_envelope = PrevalidatedBootImage::decode_envelope_only(&envelope).unwrap();
+        assert_eq!(from_envelope.cold_descriptors, captured.cold_descriptors);
+    }
+
+    /// The previous format stored a `prim_buffer`'s lock state in the last payload byte, which a
+    /// current reader would take for queue data, so that image is refused by version.
+    #[test]
+    fn a_snapshot_from_the_untyped_prim_buffer_format_is_rejected() {
+        let mut bytes = small_capture().to_bytes();
+        bytes[12..16].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(
+            PrevalidatedBootImage::from_bytes(&bytes).err(),
+            Some(SnapshotDecodeError::UnsupportedVersion {
+                found: 10,
+                expected: SNAPSHOT_FORMAT_VERSION,
+            })
+        );
+        let spec = StaticBootImageSpec {
+            format_version: 10,
+            envelope_bytes: &[],
+            literal_words: &[],
+            modules: &[],
+            actor_old_slices: &[],
+            boot_bins: &[],
+        };
+        assert_eq!(
+            PrevalidatedBootImage::from_static_rodata(spec).err(),
+            Some(SnapshotDecodeError::UnsupportedVersion {
+                found: 10,
+                expected: SNAPSHOT_FORMAT_VERSION,
+            })
+        );
     }
 
     #[test]

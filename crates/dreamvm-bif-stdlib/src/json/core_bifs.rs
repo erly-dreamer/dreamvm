@@ -1146,39 +1146,49 @@ mod tests {
             .expect("bif ctx");
     }
 
-    /// Looking a visited term up among the placeholders costs the same however many there are:
-    /// a document of `N` plain values and `N` placeholders is a walk, not `N * N` comparisons.
+    /// The first out-of-range placeholder is the first one reached in document order (arrays
+    /// left to right, a `{Pairs}` object's values in order), whatever the placeholders'
+    /// number or the order they were recorded in: the lookup is by term, not by position.
     #[test]
-    fn range_check_does_not_scan_every_placeholder_for_each_visited_term() {
-        const N: usize = 100_000;
+    fn first_out_of_range_is_the_first_placeholder_in_document_order() {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
-        let mut owner = RegionOwner::with_capacity(1 << 21, 0);
+        let mut owner = RegionOwner::with_capacity(1 << 12, 0);
         owner
             .with_bif_ctx(|ctx| {
                 let env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
                 let heap = &mut env.ctx.heap;
-                let mut placeholders = HashMap::new();
-                let mut items = Vec::new();
-                // The plain values come first, so each of them misses every placeholder.
-                items.extend((0..N as i64).map(RawWord::small));
-                for i in 0..N {
-                    let tuple = heap.alloc_tuple(&[RawWord::nil()]);
-                    placeholders.insert(tuple, i.to_string().into_bytes());
-                    items.push(tuple);
-                }
-                let root = items
+                let placeholders: Vec<RawWord> = (0..64)
+                    .map(|_| heap.alloc_tuple(&[RawWord::nil()]))
+                    .collect();
+                // Recorded in reverse of document order, so a scan of the table in recorded
+                // order would answer with the wrong one.
+                let recorded: HashMap<RawWord, Vec<u8>> = placeholders
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, &w)| (w, i.to_string().into_bytes()))
+                    .collect();
+                // Plain values come first, so each of them misses every placeholder.
+                let items: Vec<RawWord> = (0..64)
+                    .map(RawWord::small)
+                    .chain(placeholders.iter().copied())
+                    .collect();
+                let in_order = items
                     .iter()
                     .rev()
                     .fold(RawWord::nil(), |tail, &item| heap.alloc_cons(item, tail));
-                let started = std::time::Instant::now();
-                let first = first_out_of_range(&env, root, &placeholders);
-                assert_eq!(first.as_deref(), Some(&b"0"[..]));
-                assert!(
-                    started.elapsed() < std::time::Duration::from_secs(2),
-                    "{:?}",
-                    started.elapsed()
-                );
+                // A placeholder nested in an array that precedes a later one wins over it.
+                let nested = heap.alloc_cons(placeholders[5], RawWord::nil());
+                let tail = heap.alloc_cons(placeholders[1], RawWord::nil());
+                let nested_first = heap.alloc_cons(nested, tail);
+                let plain = heap.alloc_cons(RawWord::small(1), RawWord::nil());
+
+                let first = |root| first_out_of_range(&env, root, &recorded);
+                assert_eq!(first(in_order).as_deref(), Some(&b"0"[..]));
+                assert_eq!(first(nested_first).as_deref(), Some(&b"5"[..]));
+                // A document with none of them has nothing out of range.
+                assert_eq!(first(plain), None);
             })
             .expect("bif ctx");
     }

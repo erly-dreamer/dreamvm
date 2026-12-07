@@ -96,16 +96,17 @@ impl Queue {
         }
     }
 
-    fn copy_front(&self, count: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(count);
+    /// Copies the first `dst.len()` queued bytes into `dst`; the caller has checked they exist.
+    fn copy_front_into(&self, dst: &mut [u8]) {
+        let mut copied = 0;
         for segment in &self.segments {
-            let take = (count - out.len()).min(segment.window.len());
-            out.extend_from_slice(&segment.bytes()[..take]);
-            if out.len() == count {
+            let take = (dst.len() - copied).min(segment.window.len());
+            dst[copied..copied + take].copy_from_slice(&segment.bytes()[..take]);
+            copied += take;
+            if copied == dst.len() {
                 break;
             }
         }
-        out
     }
 
     fn find(&self, needle: u8) -> Option<usize> {
@@ -131,29 +132,24 @@ impl PrimBuffer {
     }
 }
 
-/// A boot-snapshot image of a buffer: its queued bytes, then one byte that is `1` while the
-/// `try_lock/1` lock is held, so a restored buffer answers `busy` exactly as the captured one.
-pub(crate) fn try_capture_prim_buffer(any: &(dyn core::any::Any + Send + Sync)) -> Option<Vec<u8>> {
+/// A boot-snapshot image of a buffer: its queued bytes, and whether the `try_lock/1` lock is
+/// held, so a restored buffer answers `busy` exactly as the captured one.
+pub(crate) fn try_capture_prim_buffer(
+    any: &(dyn core::any::Any + Send + Sync),
+) -> Option<(Vec<u8>, bool)> {
     let pb = any.downcast_ref::<PrimBuffer>()?;
     let q = pb.queue();
-    let mut out = Vec::with_capacity(q.size() + 1);
-    for seg in &q.segments {
-        out.extend_from_slice(seg.bytes());
-    }
-    out.extend_from_slice(&q.accumulator);
-    out.push(u8::from(pb.external_lock.load(Ordering::Acquire)));
-    Some(out)
+    let mut bytes = vec![0; q.queued];
+    q.copy_front_into(&mut bytes);
+    bytes.extend_from_slice(&q.accumulator);
+    Some((bytes, pb.external_lock.load(Ordering::Acquire)))
 }
 
-/// The buffer a `try_capture_prim_buffer` image describes, with its byte count; an image with
-/// no lock byte is an empty, unlocked buffer.
+/// The buffer a `try_capture_prim_buffer` image describes, with its byte count.
 pub(crate) fn rehydrate_prim_buffer(
-    image: &[u8],
+    bytes: &[u8],
+    locked: bool,
 ) -> (Arc<dyn core::any::Any + Send + Sync>, usize, &'static str) {
-    let (bytes, locked) = match image.split_last() {
-        Some((&lock, bytes)) => (bytes, lock != 0),
-        None => (image, false),
-    };
     let mut q = Queue::default();
     if !bytes.is_empty() {
         let backing = Arc::new(alloc_tracked_bin_box(bytes));
@@ -296,9 +292,14 @@ pub(crate) fn impl_prim_buffer_copying_read_2<'call>(
     if count > queue.queued {
         return BifRet::err(BifErr::BadArg);
     }
-    // The bytes leave the queue only once the caller owns them, as in OTP: a result that
-    // cannot be allocated (`system_limit`) leaves the buffer as it was.
-    let result = match env.alloc_bytes(&queue.copy_front(count)) {
+    // As in OTP, the result's storage is admitted before the queue is touched and the bytes
+    // are copied straight into it: a result that cannot be allocated (`system_limit`) leaves
+    // the buffer as it was and copies nothing. The bytes leave the queue once the caller owns
+    // them, under the same guard.
+    let result = match env.alloc_bytes_filled(count, |dst| {
+        queue.copy_front_into(dst);
+        count
+    }) {
         Ok(result) => result,
         Err(err) => return BifRet::err(err),
     };
@@ -492,6 +493,12 @@ mod tests {
         });
     }
 
+    fn front(queue: &Queue, count: usize) -> Vec<u8> {
+        let mut out = vec![0; count];
+        queue.copy_front_into(&mut out);
+        out
+    }
+
     #[test]
     fn boot_image_keeps_queued_bytes_and_lock_state() {
         for locked in [false, true] {
@@ -500,19 +507,36 @@ mod tests {
                 external_lock: AtomicBool::new(locked),
             };
             buffer.queue().write(iovec(&[b"ab", b"cd"]));
-            let image = try_capture_prim_buffer(&buffer).expect("a prim_buffer");
-            let (restored, len, _) = rehydrate_prim_buffer(&image);
+            let (image, captured_lock) = try_capture_prim_buffer(&buffer).expect("a prim_buffer");
+            assert_eq!(image, b"abcd");
+            assert_eq!(captured_lock, locked);
+            let (restored, len, _) = rehydrate_prim_buffer(&image, captured_lock);
             let restored = restored
                 .downcast_ref::<PrimBuffer>()
                 .expect("a prim_buffer");
             assert_eq!(len, 4);
             assert_eq!(restored.external_lock.load(Ordering::Acquire), locked);
-            let mut queue = restored.queue();
-            queue.flush_accumulator();
-            assert_eq!(queue.copy_front(4), b"abcd");
+            assert_eq!(front(&restored.queue(), 4), b"abcd");
         }
-        // An image with no lock byte is an empty, unlocked buffer.
-        let (empty, len, _) = rehydrate_prim_buffer(&[]);
+        // Bytes spread over a flushed segment and the coalescing buffer keep their order, and
+        // a trailing byte of the data is data, not the lock.
+        let buffer = PrimBuffer {
+            queue: Mutex::new(Queue::default()),
+            external_lock: AtomicBool::new(false),
+        };
+        buffer.queue().write(iovec(&[&[7; 5000]]));
+        buffer.queue().write(iovec(&[&[1]]));
+        let (image, locked) = try_capture_prim_buffer(&buffer).expect("a prim_buffer");
+        assert_eq!(
+            (image.len(), image.last().copied(), locked),
+            (5001, Some(1), false)
+        );
+        let (restored, len, _) = rehydrate_prim_buffer(&image, locked);
+        let restored = restored.downcast_ref::<PrimBuffer>().unwrap();
+        assert_eq!(len, 5001);
+        assert!(!restored.external_lock.load(Ordering::Acquire));
+        assert_eq!(front(&restored.queue(), 5001), image);
+        let (empty, len, _) = rehydrate_prim_buffer(&[], false);
         let empty = empty.downcast_ref::<PrimBuffer>().unwrap();
         assert_eq!(len, 0);
         assert!(!empty.external_lock.load(Ordering::Acquire));
@@ -527,12 +551,12 @@ mod tests {
         queue.write(iovec(&[&[3; 900]]));
         assert_eq!(queue.size(), 2700);
         queue.flush_accumulator();
-        assert_eq!(queue.copy_front(3), [1, 1, 1]);
+        assert_eq!(front(&queue, 3), [1, 1, 1]);
         assert_eq!(queue.find(2), Some(900));
         assert_eq!(queue.find(3), Some(1800));
         queue.dequeue(1800);
         assert_eq!(queue.size(), 900);
-        assert_eq!(queue.copy_front(3), [3, 3, 3]);
+        assert_eq!(front(&queue, 3), [3, 3, 3]);
     }
 
     #[test]
@@ -542,11 +566,11 @@ mod tests {
         queue.write(iovec(&[&[3; 2500], &[], &[4; 2500]]));
         assert_eq!(queue.size(), 5002);
         queue.flush_accumulator();
-        assert_eq!(queue.copy_front(4), [b'a', b'b', 3, 3]);
+        assert_eq!(front(&queue, 4), [b'a', b'b', 3, 3]);
         assert_eq!(queue.find(4), Some(2502));
         queue.dequeue(2600);
         assert_eq!(queue.size(), 2402);
-        assert_eq!(queue.copy_front(3), [4, 4, 4]);
+        assert_eq!(front(&queue, 3), [4, 4, 4]);
         assert_eq!(queue.find(4), Some(0));
         assert_eq!(queue.find(3), None);
     }

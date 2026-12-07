@@ -19,6 +19,7 @@ use dreamvm_core_heap::cold_resources::{
 };
 use dreamvm_core_heap::region::{HeapMut, TrackedBinBox, TrackedBinVec, TurnRead};
 use dreamvm_core_heap::term_size::{TermWords, dream_term_words};
+use dreamvm_core_heap::{OriginAlloc, Processes};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLOAT, HDR_SUBTAG_MASK,
     HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
@@ -1581,6 +1582,51 @@ fn cbif_string_list_to_integer_1<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
+/// The float token `string:list_to_float/1` reads from a list of characters, collected as it
+/// is scanned in storage the process owns, so a token the process has no room for is
+/// `system_limit` rather than an abort. `rest` is the list after the last character taken.
+struct FloatScan<'h, 'a> {
+    heap: &'h HeapMut<'a>,
+    rest: RawWord,
+    token: Vec<u8, OriginAlloc<Processes>>,
+}
+
+impl FloatScan<'_, '_> {
+    /// Takes the next character into the token when it is one `accept` admits.
+    fn take(&mut self, accept: impl Fn(u8) -> bool) -> Result<bool, BifErr> {
+        if (self.rest.0 & TAG_MASK) != TAG_CONS {
+            return Ok(false);
+        }
+        let Some(&[head, tail]) = self
+            .heap
+            .object_tail(self.rest, TAG_CONS)
+            .and_then(|cell| cell.get(..2))
+        else {
+            return Ok(false);
+        };
+        let Some(ch) = head
+            .as_small()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&ch| accept(ch))
+        else {
+            return Ok(false);
+        };
+        self.token.try_reserve(1).map_err(|_| BifErr::SystemLimit)?;
+        self.token.push(ch);
+        self.rest = tail;
+        Ok(true)
+    }
+
+    /// Takes a run of decimal digits, returning how many.
+    fn digits(&mut self) -> Result<usize, BifErr> {
+        let mut count = 0;
+        while self.take(|c| c.is_ascii_digit())? {
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
 fn cbif_string_list_to_float_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -1598,75 +1644,43 @@ fn cbif_string_list_to_float_1<'call>(
         return err_tup(env, "not_a_list");
     }
 
-    // Only the float token is collected, each character with the list after it: the first
-    // character no float contains ends the token, whatever its length, as in OTP.
-    let mut ascii: Vec<(u8, RawWord)> = Vec::new();
-    let mut cur = start;
-    while (cur.0 & TAG_MASK) == TAG_CONS {
-        let Some(pair) = env
-            .ctx
-            .heap
-            .object_tail(cur, TAG_CONS)
-            .and_then(|s| s.get(..2))
-        else {
-            break;
-        };
-        let Some(ch) = pair[0]
-            .as_small()
-            .and_then(|v| u8::try_from(v).ok())
-            .filter(|ch| matches!(ch, b'0'..=b'9' | b'+' | b'-' | b'.' | b',' | b'e' | b'E'))
-        else {
-            break;
-        };
-        if ascii.try_reserve(1).is_err() {
-            return BifRet::err(BifErr::SystemLimit);
+    // One pass over the grammar `[+-]? D+ [.,] D+ ([eE] [+-]? D+)?` reads exactly the
+    // float token and stops at its first character that continues no float, however long
+    // the list after it is. An exponent mark with no digits after it is given back.
+    let mut scan = FloatScan {
+        heap: &env.ctx.heap,
+        rest: start,
+        token: Vec::new_in(OriginAlloc::new()),
+    };
+    let scanned = (|| -> Result<Option<()>, BifErr> {
+        scan.take(|c| matches!(c, b'+' | b'-'))?;
+        if scan.digits()? == 0 || !scan.take(|c| matches!(c, b'.' | b','))? {
+            return Ok(None);
         }
-        ascii.push((ch, pair[1]));
-        cur = pair[1];
-    }
-    env.ctx.charge_items(ascii.len());
-
-    let mut idx = 0usize;
-    if matches!(ascii.first().map(|x| x.0), Some(b'+' | b'-')) {
-        idx += 1;
-    }
-    let int_start = idx;
-    while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
-        idx += 1;
-    }
-    // `IS_DOT`: the radix is a dot or a comma.
-    if idx == int_start || !matches!(ascii.get(idx).map(|x| x.0), Some(b'.' | b',')) {
-        return err_tup(env, "no_float");
-    }
-    let radix = idx;
-    idx += 1;
-    let frac_start = idx;
-    while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
-        idx += 1;
-    }
-    if idx == frac_start {
-        return err_tup(env, "no_float");
-    }
-
-    let mut end_idx = idx;
-    if matches!(ascii.get(idx).map(|x| x.0), Some(b'e' | b'E')) {
-        let mut exp_i = idx + 1;
-        if matches!(ascii.get(exp_i).map(|x| x.0), Some(b'+' | b'-')) {
-            exp_i += 1;
+        let radix = scan.token.len() - 1;
+        scan.token[radix] = b'.';
+        if scan.digits()? == 0 {
+            return Ok(None);
         }
-        let exp_digits_start = exp_i;
-        while exp_i < ascii.len() && ascii[exp_i].0.is_ascii_digit() {
-            exp_i += 1;
+        let (before_exponent, token_len) = (scan.rest, scan.token.len());
+        if scan.take(|c| matches!(c, b'e' | b'E'))? {
+            scan.take(|c| matches!(c, b'+' | b'-'))?;
+            if scan.digits()? == 0 {
+                scan.rest = before_exponent;
+                scan.token.truncate(token_len);
+            }
         }
-        if exp_i > exp_digits_start {
-            end_idx = exp_i;
-        }
+        Ok(Some(()))
+    })();
+    let FloatScan { rest, token, .. } = scan;
+    env.ctx.charge_items(token.len());
+    match scanned {
+        Err(err) => return BifRet::err(err),
+        Ok(None) => return err_tup(env, "no_float"),
+        Ok(Some(())) => {}
     }
-
-    let rest_word = ascii[end_idx - 1].1;
-    let mut bytes: Vec<u8> = ascii[..end_idx].iter().map(|x| x.0).collect();
-    bytes[radix] = b'.';
-    let Ok(s) = core::str::from_utf8(&bytes) else {
+    let rest_word = rest;
+    let Ok(s) = core::str::from_utf8(&token) else {
         return err_tup(env, "no_float");
     };
     let Ok(f) = s.parse::<f64>() else {
@@ -4689,6 +4703,61 @@ mod otp_argument_order_tests {
             let parts = env.tuple_elements(result).unwrap().to_vec();
             assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(200.0));
             assert_eq!(parts[1], tail);
+        });
+    }
+
+    /// The token ends at the first character that continues no float, so the list after it is
+    /// never walked: `"1.0"` before a long run of `+` reads three characters and charges no
+    /// work for the run (OTP's `string:list_to_float/1` stops there too), and an exponent mark
+    /// with no digits is given back.
+    #[test]
+    fn list_to_float_stops_at_the_end_of_its_token() {
+        with_env_of(1 << 20, |env| {
+            let text = |env: &mut CoreBifEnv<'_, '_, '_>, token: &[u8], suffix: &[u8], n: usize| {
+                let tail = (0..n).fold(RawWord::nil(), |acc, _| {
+                    env.ctx
+                        .heap
+                        .alloc_cons(RawWord::small(i64::from(suffix[0])), acc)
+                });
+                let list = token.iter().rev().fold(tail, |acc, &c| {
+                    env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
+                });
+                (list, tail)
+            };
+            let read = |env: &mut CoreBifEnv<'_, '_, '_>, list: RawWord| {
+                let reds = env.ctx.extra_reds;
+                let result =
+                    cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
+                        .into_result()
+                        .unwrap()
+                        .raw();
+                (
+                    env.tuple_elements(result).unwrap().to_vec(),
+                    env.ctx.extra_reds - reds,
+                )
+            };
+
+            let (list, tail) = text(env, b"1.0", b"+", 200_000);
+            let (parts, charged) = read(env, list);
+            assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(1.0));
+            assert_eq!(
+                charged, 0,
+                "no work is charged for the list after the token"
+            );
+            // The rest begins at the first `+`, not at the end of the run.
+            assert_eq!(parts[1], tail);
+
+            // `1.0e+` has no exponent digits: the float is `1.0` and `e+...` is the rest.
+            let (list, _) = text(env, b"1.5e+", b"+", 3);
+            let (parts, _) = read(env, list);
+            assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(1.5));
+            let mut rest = parts[1];
+            let mut chars = Vec::new();
+            while let Some(cell) = env.ctx.heap.object_tail(rest, TAG_CONS) {
+                chars.push(cell[0].as_small().unwrap() as u8);
+                rest = cell[1];
+            }
+            assert_eq!(chars, b"e++++");
         });
     }
 

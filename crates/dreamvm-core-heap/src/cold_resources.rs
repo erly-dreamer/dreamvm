@@ -1131,8 +1131,9 @@ pub enum BootColdDescriptor {
     MagicAtomics { signed: bool, words: Vec<u64> },
     /// Compiled `re:mp()` regular expression (`pattern`, `caseless`/`multiline`/etc. serialized spec).
     CompiledRegex { spec_bytes: Vec<u8> },
-    /// `prim_buffer` byte queue snapshot.
-    PrimBuffer { bytes: Vec<u8> },
+    /// `prim_buffer` byte queue snapshot: the queued bytes and whether the `try_lock/1` lock is
+    /// held, so a restored buffer answers `busy` exactly as the captured one.
+    PrimBuffer { bytes: Vec<u8>, locked: bool },
     /// `prim_tty` terminal state (`unicode` mode, dimensions).
     Tty { spec_bytes: Vec<u8> },
     /// `binary:compile_pattern/1` (`bm` or `ac`) magic reference.

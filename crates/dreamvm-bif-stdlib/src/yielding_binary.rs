@@ -8,7 +8,7 @@ use dreamvm_core_heap::binary::{
     BinView, extract_otp_bitstring_raw, read_binary_any_offset_in_heap,
 };
 use dreamvm_core_heap::cold_resources::ColdResourceTable;
-use dreamvm_core_heap::{OriginAlloc, ProcWordVec};
+use dreamvm_core_heap::{OriginAlloc, ProcWordVec, Processes};
 use dreamvm_core_word::{AtomTable, RawWord};
 
 use dreamvm_core_bif::yielding::{CoreYieldStep, CoreYieldingBif, yield_core_bif};
@@ -39,13 +39,97 @@ pub enum SearchKind {
     },
 }
 
+/// Entries of one [`Matches`] chunk (`64 KiB`): the most any one slice allocates, moves or
+/// releases of the match table.
+const MATCH_CHUNK: usize = 4096;
+
+type MatchChunk = Vec<(usize, usize), OriginAlloc<Processes>>;
+
+/// The `(start, length)` of each match found so far, in subject order, in the process's own
+/// storage. The table is a list of fixed-size chunks: growing it never relocates what it
+/// holds, and the build, which consumes matches from the last, frees each chunk as it empties.
+struct Matches {
+    chunks: Vec<MatchChunk, OriginAlloc<Processes>>,
+    len: usize,
+}
+
+impl Matches {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new_in(OriginAlloc::new()),
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Appends a match, or reports that the process may not have room for it.
+    fn push(&mut self, found: (usize, usize)) -> Result<(), BifErr> {
+        if self
+            .chunks
+            .last()
+            .is_none_or(|chunk| chunk.len() == MATCH_CHUNK)
+        {
+            self.chunks
+                .try_reserve(1)
+                .map_err(|_| BifErr::SystemLimit)?;
+            self.chunks.push(Vec::new_in(OriginAlloc::new()));
+        }
+        let Some(chunk) = self.chunks.last_mut() else {
+            return Err(BifErr::SystemLimit);
+        };
+        // A chunk grows by doubling up to `MATCH_CHUNK`, so a short table stays small.
+        chunk.try_reserve(1).map_err(|_| BifErr::SystemLimit)?;
+        chunk.push(found);
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Match `index`; every chunk but the last is full, so it is found by arithmetic.
+    fn get(&self, index: usize) -> Option<(usize, usize)> {
+        self.chunks
+            .get(index / MATCH_CHUNK)?
+            .get(index % MATCH_CHUNK)
+            .copied()
+    }
+
+    /// Removes and returns the last match, freeing its chunk when that was the chunk's last.
+    fn pop(&mut self) -> Option<(usize, usize)> {
+        let chunk = self.chunks.last_mut()?;
+        let found = chunk.pop();
+        if chunk.is_empty() {
+            self.chunks.pop();
+        }
+        self.len -= usize::from(found.is_some());
+        found
+    }
+
+    /// Drops the matches from `len` on.
+    fn truncate(&mut self, len: usize) {
+        while self.len > len {
+            self.pop();
+        }
+    }
+}
+
+/// A subject copied out of its parent, which a long search keeps across slices.
+type SubjectCopy = Vec<u8, OriginAlloc<Processes>>;
+
+/// The subject a slice searches: borrowed from the heap, or the copy the search keeps.
+enum Subject<'a> {
+    Heap(BinView<'a>),
+    Copy(SubjectCopy),
+}
+
 /// A binary search and result build in slices.
 pub struct BinarySearch {
     pats: Vec<Vec<u8>>,
     kind: SearchKind,
     cursor: usize,
     end: usize,
-    found: Vec<(usize, usize)>,
+    found: Matches,
     searching: bool,
     /// For a build: the subject's length, which ends the last split part.
     subject_len: usize,
@@ -56,11 +140,20 @@ pub struct BinarySearch {
     trimming: bool,
     /// A subject the aligned view cannot borrow, held as owned bytes across
     /// slices so a long search stays linear in the subject size.
-    subject_bytes: Option<Vec<u8>>,
+    subject_bytes: Option<SubjectCopy>,
 }
 
 const SUBJECT: usize = 0;
 const ACC: usize = 1;
+
+/// `bytes` copied into storage the process owns, or `system_limit` when it has no room.
+fn subject_copy(bytes: &[u8]) -> Result<SubjectCopy, BifErr> {
+    let mut copy = Vec::new_in(OriginAlloc::new());
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| BifErr::SystemLimit)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}
 
 /// The earliest match starting in `subj[from..start_limit]`, longest first
 /// at one position, of a pattern ending by `end`.
@@ -111,7 +204,7 @@ impl BinarySearch {
             kind,
             cursor: start,
             end,
-            found: Vec::new(),
+            found: Matches::new(),
             searching: true,
             subject_len: 0,
             remaining: 0,
@@ -141,6 +234,7 @@ impl BinarySearch {
                     | CoreYieldStep::BudgetExhausted { reductions: r } => {
                         reductions = reductions.saturating_add(r);
                     }
+                    CoreYieldStep::Failed { err, .. } => return BifRet::err(err),
                     _ => return BifRet::err(BifErr::BadArg),
                 }
             }
@@ -149,7 +243,7 @@ impl BinarySearch {
     }
 
     /// Searches a slice's worth of the subject; `(done, reductions)`.
-    fn search(&mut self, subj: &[u8], budget: u32) -> (bool, u32) {
+    fn search(&mut self, subj: &[u8], budget: u32) -> Result<(bool, u32), BifErr> {
         let longest = self.pats.iter().map(Vec::len).max().unwrap_or(1);
         let max_bytes = (budget.max(1) as usize).saturating_mul(BYTES_PER_RED);
         let start_cursor = self.cursor;
@@ -175,14 +269,14 @@ impl BinarySearch {
                 match finder.find(haystack) {
                     Some(rel) => {
                         let pos = self.cursor + rel;
-                        self.found.push((pos, p.len()));
+                        self.found.push((pos, p.len()))?;
                         self.cursor = pos + p.len();
                         if once || self.cursor >= self.end {
                             let scanned = self.cursor.saturating_sub(start_cursor);
-                            return (
+                            return Ok((
                                 true,
                                 u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX),
-                            );
+                            ));
                         }
                     }
                     None => {
@@ -193,20 +287,20 @@ impl BinarySearch {
             }
             let scanned = self.cursor.saturating_sub(start_cursor);
             let reds = u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX);
-            return (self.cursor >= self.end, reds);
+            return Ok((self.cursor >= self.end, reds));
         }
 
         while self.cursor < limit {
             match find(subj, self.cursor, limit, window_end, &self.pats) {
                 Some((pos, len)) => {
-                    self.found.push((pos, len));
+                    self.found.push((pos, len))?;
                     self.cursor = pos + len;
                     if once || self.cursor >= self.end {
                         let scanned = self.cursor.saturating_sub(start_cursor);
-                        return (
+                        return Ok((
                             true,
                             u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX),
-                        );
+                        ));
                     }
                 }
                 None => {
@@ -217,7 +311,7 @@ impl BinarySearch {
         }
         let scanned = self.cursor.saturating_sub(start_cursor);
         let reds = u32::try_from(scanned >> BYTES_PER_RED_SHIFT).unwrap_or(u32::MAX);
-        (self.cursor >= self.end, reds)
+        Ok((self.cursor >= self.end, reds))
     }
 
     /// The `(offset, length)` of split part `index`: between the end of match `index - 1` and
@@ -225,9 +319,10 @@ impl BinarySearch {
     fn split_part(&self, index: usize) -> (usize, usize) {
         let start = index
             .checked_sub(1)
-            .map_or(0, |prev| self.found[prev].0 + self.found[prev].1);
+            .and_then(|prev| self.found.get(prev))
+            .map_or(0, |(pos, len)| pos + len);
         let end = self.found.get(index).map_or(self.subject_len, |m| m.0);
-        (start, end - start)
+        (start, end.saturating_sub(start))
     }
 }
 
@@ -254,26 +349,38 @@ impl BinarySearch {
     ) -> CoreYieldStep {
         let subject = roots[SUBJECT];
         if self.searching {
-            let view = match self.subject_bytes.take() {
-                Some(b) => Some(BinView::Owned(b)),
+            let fail = |err| CoreYieldStep::Failed {
+                err,
+                culprit: RawWord::nil(),
+                reductions: 1,
+            };
+            let subject_view = match self.subject_bytes.take() {
+                Some(copy) => Subject::Copy(copy),
                 // A whole-byte window shifted inside its parent (a binary
                 // extracted after a non-byte-aligned prefix) is a valid subject.
-                None => read_binary_any_offset_in_heap(&ctx.heap, subject),
+                None => match read_binary_any_offset_in_heap(&ctx.heap, subject) {
+                    None => return fail(BifErr::BadArg),
+                    // The copy a long search keeps belongs to the process, which is charged for it.
+                    Some(BinView::Owned(bytes)) => match subject_copy(&bytes) {
+                        Ok(copy) => Subject::Copy(copy),
+                        Err(err) => return fail(err),
+                    },
+                    Some(view) => Subject::Heap(view),
+                },
             };
-            let Some(view) = view else {
-                return CoreYieldStep::Failed {
-                    err: BifErr::BadArg,
-                    culprit: RawWord::nil(),
-                    reductions: 1,
-                };
+            let subj = match &subject_view {
+                Subject::Heap(view) => view.as_slice(),
+                Subject::Copy(copy) => copy.as_slice(),
             };
-            let subj = view.as_slice();
             let len = subj.len();
-            let (done, reductions) = self.search(subj, reductions_budget);
+            let (done, reductions) = match self.search(subj, reductions_budget) {
+                Ok(slice) => slice,
+                Err(err) => return fail(err),
+            };
             // A long subject that had to be copied stays owned by the search
             // while it continues, so the remaining slices do not recopy it.
-            if let (false, BinView::Owned(b)) = (done, view) {
-                self.subject_bytes = Some(b);
+            if let (false, Subject::Copy(copy)) = (done, subject_view) {
+                self.subject_bytes = Some(copy);
             }
             if !done {
                 return CoreYieldStep::BudgetExhausted {
@@ -325,10 +432,6 @@ impl BinarySearch {
             };
             acc = ctx.heap.alloc_cons(item, acc);
         }
-        // Give back the consumed matches once they are most of what the list holds.
-        if self.found.capacity() > 2 * self.found.len() + 1024 {
-            self.found.shrink_to(self.found.len());
-        }
         roots[ACC] = acc;
         let reductions = u32::try_from(considered >> PARTS_PER_RED_SHIFT).unwrap_or(u32::MAX);
         if self.remaining == 0 {
@@ -363,43 +466,69 @@ mod tests {
 
     /// Searches `subject` for `pat`, a one-reduction budget per slice, and reads the result.
     fn drive(subject: &[u8], pat: &[u8], kind: SearchKind) -> Outcome {
+        drive_with(|heap| alloc_binary_raw(heap, subject), pat, kind, false)
+    }
+
+    /// `drive` over the subject `make_subject` builds, collecting garbage between slices when
+    /// `collect` is set, so the search and the build must keep every term they hold rooted.
+    fn drive_with(
+        make_subject: impl FnOnce(&mut dreamvm_core_heap::region::HeapMut<'_>) -> RawWord,
+        pat: &[u8],
+        kind: SearchKind,
+        collect: bool,
+    ) -> Outcome {
         let mut owner = RegionOwner::with_capacity(1 << 22, 0);
-        let mut outcome = None;
-        owner
+        let ((bin, end), _) = owner
             .with_bif_ctx(|ctx| {
-                let bin = alloc_binary_raw(&mut ctx.heap, subject);
-                let mut search = BinarySearch {
-                    pats: vec![pat.to_vec()],
-                    kind,
-                    cursor: 0,
-                    end: subject.len(),
-                    found: Vec::new(),
-                    searching: true,
-                    subject_len: 0,
-                    remaining: 0,
-                    trimming: false,
-                    subject_bytes: None,
-                };
-                let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
-                roots.push(bin);
-                roots.push(RawWord::nil());
-                let (mut built_by_search_slice, mut widest_build) = (0, 0);
-                let result = loop {
+                let bin = make_subject(&mut ctx.heap);
+                let end = read_binary_any_offset_in_heap(&ctx.heap, bin)
+                    .expect("a binary subject")
+                    .as_slice()
+                    .len();
+                (bin, end)
+            })
+            .unwrap();
+        let mut search = BinarySearch {
+            pats: vec![pat.to_vec()],
+            kind,
+            cursor: 0,
+            end,
+            found: Matches::new(),
+            searching: true,
+            subject_len: 0,
+            remaining: 0,
+            trimming: false,
+            subject_bytes: None,
+        };
+        let mut roots = ProcWordVec::with_capacity_in(2, OriginAlloc::new());
+        roots.push(bin);
+        roots.push(RawWord::nil());
+        let (mut built_by_search_slice, mut widest_build) = (0, 0);
+        let result = loop {
+            let was_searching = search.searching;
+            let ((step, consed), _) = owner
+                .with_bif_ctx(|ctx| {
                     let before = ctx.heap.young_top;
-                    let was_searching = search.searching;
                     let step = search.run(ctx, &mut roots, 1);
-                    let consed = ctx.heap.young_top - before;
-                    if was_searching {
-                        if !search.searching {
-                            built_by_search_slice = consed;
-                        }
-                    } else {
-                        widest_build = widest_build.max(consed);
-                    }
-                    if let CoreYieldStep::Complete { result, .. } = step {
-                        break result;
-                    }
-                };
+                    (step, ctx.heap.young_top - before)
+                })
+                .unwrap();
+            if was_searching {
+                if !search.searching {
+                    built_by_search_slice = consed;
+                }
+            } else {
+                widest_build = widest_build.max(consed);
+            }
+            if let CoreYieldStep::Complete { result, .. } = step {
+                break result;
+            }
+            if collect {
+                owner.collect_full(&mut roots, None, false);
+            }
+        };
+        let (sizes, _) = owner
+            .with_bif_ctx(|ctx| {
                 let mut sizes = Vec::new();
                 let mut list = result;
                 while let Some(&[head, tail]) = ctx
@@ -421,14 +550,14 @@ mod tests {
                     });
                     list = tail;
                 }
-                outcome = Some(Outcome {
-                    sizes,
-                    built_by_search_slice,
-                    widest_build,
-                });
+                sizes
             })
             .unwrap();
-        outcome.unwrap()
+        Outcome {
+            sizes,
+            built_by_search_slice,
+            widest_build,
+        }
     }
 
     fn split(global: bool, trim: bool, trim_all: bool) -> SearchKind {
@@ -484,5 +613,75 @@ mod tests {
                 outcome.widest_build
             );
         }
+    }
+
+    /// A `trim` split drops trailing empty parts across as many build slices as they take, and
+    /// the parts before them survive, with garbage collected between every slice.
+    #[test]
+    fn trim_boundary_crosses_build_slices_across_collections() {
+        let mut subject = b"a,b".to_vec();
+        subject.extend(std::iter::repeat_n(b',', 10 * PARTS_PER_RED));
+        for (kind, expected) in [
+            (split(true, true, false), vec![1, 1]),
+            (split(true, true, true), vec![1, 1]),
+            (split(true, false, true), vec![1, 1]),
+        ] {
+            let outcome = drive_with(|heap| alloc_binary_raw(heap, &subject), b",", kind, true);
+            assert_eq!(outcome.sizes, expected);
+        }
+        // Without `trim` the empty parts stay: `a`, `b` and `10 * PARTS_PER_RED` empties.
+        let kept = drive_with(
+            |heap| alloc_binary_raw(heap, &subject),
+            b",",
+            split(true, false, false),
+            true,
+        );
+        assert_eq!(kept.sizes.len(), 10 * PARTS_PER_RED + 2);
+    }
+
+    /// A subject that starts mid-byte is copied once into the process's storage and searched
+    /// from that copy across slices, with its parts cut from the shifted original after a
+    /// collection has moved it.
+    #[test]
+    fn shifted_subject_is_searched_and_split_across_collections() {
+        let text: Vec<u8> = b"ab,".repeat(30_000);
+        // The same bytes `text` holds, three bits into a parent binary.
+        let mut parent = vec![text[0] >> 3];
+        parent.extend(text.windows(2).map(|w| (w[0] << 5) | (w[1] >> 3)));
+        parent.push(text[text.len() - 1] << 5);
+        let shifted = |heap: &mut dreamvm_core_heap::region::HeapMut<'_>| {
+            let bin = alloc_binary_raw(heap, &parent);
+            extract_otp_bitstring_raw(heap, bin, 3, text.len() * 8).expect("a shifted window")
+        };
+        let parts = drive_with(shifted, b",", split(true, false, false), true);
+        assert_eq!(parts.sizes.len(), 30_001);
+        assert!(parts.sizes[..30_000].iter().all(|&size| size == 2));
+        let matches = drive_with(shifted, b",", SearchKind::Matches, true);
+        assert_eq!(matches.sizes.len(), 30_000);
+        assert_eq!(matches.sizes[0], 2_001);
+        assert_eq!(matches.sizes[29_999], 89_999 * 1000 + 1);
+    }
+
+    /// The match table is chunked: it keeps subject order across chunks and frees a chunk as
+    /// soon as the build has consumed it.
+    #[test]
+    fn match_table_pops_in_reverse_and_frees_emptied_chunks() {
+        let mut matches = Matches::new();
+        let total = 2 * MATCH_CHUNK + 5;
+        for i in 0..total {
+            matches.push((i, 1)).unwrap();
+        }
+        assert_eq!(matches.len(), total);
+        assert_eq!(matches.chunks.len(), 3);
+        assert_eq!(matches.get(MATCH_CHUNK + 1), Some((MATCH_CHUNK + 1, 1)));
+        assert_eq!(matches.get(total), None);
+
+        assert_eq!(matches.pop(), Some((total - 1, 1)));
+        matches.truncate(2 * MATCH_CHUNK);
+        assert_eq!(matches.chunks.len(), 2, "the emptied chunk is released");
+        matches.truncate(0);
+        assert_eq!(matches.len(), 0);
+        assert!(matches.chunks.is_empty());
+        assert_eq!(matches.pop(), None);
     }
 }

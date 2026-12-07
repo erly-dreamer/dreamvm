@@ -17,7 +17,8 @@ use dreamvm_core_heap::bigint::{
 };
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
-    extract_otp_bitstring_raw, read_root_window_in_heap, try_alloc_binary_raw,
+    extract_otp_bitstring_raw, read_root_window_in_heap, try_alloc_binary_filled,
+    try_alloc_binary_raw,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ResourceArc, ResourceDtor, alloc_cold_handle_in_heap,
@@ -787,6 +788,21 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             return Err(BifErr::SystemLimit);
         }
         try_alloc_binary_raw(&mut self.ctx.heap, data).map_err(|_| BifErr::SystemLimit)
+    }
+
+    /// A binary of at most `capacity` bytes that `fill` writes in place; `fill` returns the
+    /// byte count it produced. Its storage is admitted (binary size limit and isolate quota)
+    /// before `fill` runs, so a refusal (`system_limit`) leaves whatever `fill` would have
+    /// consumed untouched.
+    pub fn alloc_bytes_filled(
+        &mut self,
+        capacity: usize,
+        fill: impl FnOnce(&mut [u8]) -> usize,
+    ) -> Result<RawWord, BifErr> {
+        if capacity > MAX_BINARY_BYTES {
+            return Err(BifErr::SystemLimit);
+        }
+        try_alloc_binary_filled(&mut self.ctx.heap, capacity, fill).map_err(BifErr::from_heap_err)
     }
 
     pub fn alloc_shared_binary_window(
