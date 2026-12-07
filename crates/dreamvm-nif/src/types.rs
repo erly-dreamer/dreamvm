@@ -155,6 +155,46 @@ impl Bytes {
     }
 }
 
+/// Any [serde](https://serde.rs) value, encoded as a BEAM binary of UTF-8 JSON text.
+///
+/// Elixir reads the binary with `JSON.decode!/1` and Erlang with `json:decode/1`. Use it
+/// for a type that already implements serde's traits. Derive `Encode` and `Decode` instead
+/// when BEAM code should receive a map it can match on.
+///
+/// ```
+/// use dreamvm_nif::Json;
+///
+/// let mut scores = Json(vec![1, 2]);
+/// scores.push(3);
+/// assert_eq!(scores.0, [1, 2, 3]);
+/// ```
+#[cfg(feature = "serde")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Json<T>(pub T);
+
+#[cfg(feature = "serde")]
+impl<T> std::ops::Deref for Json<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<T> std::ops::DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<T> From<T> for Json<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
 impl From<Vec<u8>> for Bytes {
     fn from(value: Vec<u8>) -> Self {
         Self(value)

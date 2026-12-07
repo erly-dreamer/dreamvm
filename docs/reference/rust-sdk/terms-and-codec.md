@@ -56,6 +56,7 @@ enums, and request protocols, start with
 | `HashMap<K, V, S>`, `BTreeMap<K, V>` | map (`Encode` and `Decode`) |
 | `Resource<T>` | VM-local opaque resource reference |
 | `OwnedTerm` | any detached BEAM term |
+| `Json<T>` (`serde` feature) | UTF-8 binary of JSON text |
 | `erly_etf::Term` | stack-safe external term representation without byte-wire framing |
 
 When inspecting `erly_etf::Term` values directly, `Term::SmallInteger(u8)`,
@@ -100,6 +101,41 @@ at a bit offset inside another binary (such as `B` after
 `<<_:1, B:3/binary, _:7>> = Bin`), are copied once into storage that lasts for
 the current turn. Every one of these types accepts any binary, wherever it
 starts.
+
+## Serde types as JSON text (`Json<T>`)
+
+A type that already implements [serde](https://serde.rs)'s traits can cross the
+boundary as JSON. Turn on the `serde` feature of `dreamvm`, which is off by
+default, and wrap the value in `dreamvm::codec::Json`:
+
+```rust,ignore
+use dreamvm::bif::bif;
+use dreamvm::codec::Json;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    theme: String,
+    volume: u8,
+}
+
+#[bif(module = "settings", typed)]
+fn louder(mut settings: Json<Settings>) -> Json<Settings> {
+    settings.volume = settings.volume.saturating_add(1);
+    settings
+}
+```
+
+BEAM code sees one binary, such as `<<"{\"theme\":\"dark\",\"volume\":4}">>`,
+and reads it with `json:decode/1` in Erlang or `JSON.decode!/1` in Elixir.
+Derive `Encode` and `Decode` instead when BEAM code should get a map it can
+match on.
+
+Decoding returns `DecodeError::WrongType` for a term that is not a binary and
+`DecodeError::InvalidJson` for a binary that is not JSON of the expected shape.
+Encoding returns `EncodeError::JsonEncode` for a value JSON cannot express, such
+as a map keyed by lists, and `EncodeError::SystemLimit` when the sandbox's memory
+quota has no room for the text.
 
 ## Detached arbitrary terms (`OwnedTerm`)
 

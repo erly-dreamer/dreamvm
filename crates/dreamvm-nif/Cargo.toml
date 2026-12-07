@@ -10,6 +10,8 @@ description = "Typed owned and turn-borrowed value codec for the native BEAM bou
 [features]
 default = ["derive"]
 derive = ["dep:dreamvm-nif-derive"]
+# `Json<T>`: any serde type as a binary of JSON text
+serde = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 dreamvm-core-word = { workspace = true }
@@ -21,6 +23,8 @@ erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 inventory = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }

@@ -16,9 +16,9 @@ use dreamvm_core_heap::bigint::{
     to_i64_in_heap,
 };
 use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw, alloc_sub_bin_raw,
-    extract_otp_bitstring_raw, read_root_window_in_heap, try_alloc_binary_filled,
-    try_alloc_binary_raw,
+    BinBytes, BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_shared_refc_bin_raw,
+    alloc_sub_bin_raw, extract_otp_bitstring_raw, read_root_window_in_heap,
+    sub_bitstring_slice_raw, try_alloc_binary_filled, try_alloc_binary_raw,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ResourceArc, ResourceDtor, alloc_cold_handle_in_heap,
@@ -30,7 +30,9 @@ use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_with_atoms_raw,
     alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_hamt_from_pairs, dream_map_hash64, hamt_head_size};
+use dreamvm_core_heap::hamt::{
+    alloc_hamt_from_pairs, dream_map_hash64, hamt_head_size, hamt_words_bound,
+};
 use dreamvm_core_heap::region::{
     BinBacking, HeapMut, OffHeapBinTable, TrackedBinBox, compute_flatmap_flags,
 };
@@ -38,7 +40,7 @@ use dreamvm_core_word::{
     ATOM_ERROR, ATOM_OK, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_EXTERNAL_ID, HDR_FLATMAP,
     HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN,
     HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, RawWord, SMALL_MAX,
-    SMALL_MIN, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    SMALL_MIN, SPACE_OLD, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::CoreBifEnv;
@@ -239,15 +241,25 @@ pub fn alloc_tuple_in_heap(heap: &mut HeapMut<'_>, elems: &[RawWord]) -> RawWord
     if elems.is_empty() {
         return RawWord::EMPTY_TUPLE;
     }
-    let need = 1 + elems.len();
-    let top = heap.young_top;
-    if let Some(dst) = heap.young.get_mut(top..top + need) {
-        dst[0] = RawWord::tuple_header(elems.len());
-        dst[1..].copy_from_slice(elems);
-        heap.young_top = top + need;
-        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
+    heap.alloc_tuple(elems)
+}
+
+/// Makes room for `words` words of terms that hold `elems`: free young words, or overflow
+/// space the isolate's memory quota admits. A term that holds a spilled element spills too.
+pub(crate) fn admit_words(
+    heap: &mut HeapMut<'_>,
+    words: usize,
+    elems: &[RawWord],
+) -> Result<(), BifErr> {
+    let admitted = if elems.iter().any(|e| e.tag() == TAG_OVERFLOW) {
+        heap.try_reserve_overflow(words)
     } else {
-        heap.overflow_mut().alloc_tuple(elems)
+        heap.try_reserve_words(words)
+    };
+    if admitted {
+        Ok(())
+    } else {
+        Err(BifErr::SystemLimit)
     }
 }
 
@@ -954,10 +966,23 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
             .map_err(BifErr::from_heap_err);
         }
 
-        // `O(N)` expected last-wins dedup via `dream_map_hash64`.
+        let unique = self.last_wins_pairs(pairs);
+        build_map_from_unique_pairs(&mut self.ctx.heap, self.atoms, unique)
+    }
+
+    fn try_last_wins_pairs(
+        &self,
+        pairs: &[(RawWord, RawWord)],
+    ) -> Result<Vec<(RawWord, RawWord)>, BifErr> {
+        let atoms_opt = Some(self.atoms);
         let funs = self.atoms.fun_table();
-        let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(n);
-        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(n);
+        let mut unique: Vec<(RawWord, RawWord)> = Vec::new();
+        unique
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| BifErr::SystemLimit)?;
+        let mut seen: HashMap<u64, usize> = HashMap::new();
+        seen.try_reserve(pairs.len())
+            .map_err(|_| BifErr::SystemLimit)?;
         let mut collisions: Vec<(u64, usize)> = Vec::new();
         for &(kr, vr) in pairs {
             let h = dream_map_hash64(&self.ctx.heap, kr, funs);
@@ -979,6 +1004,7 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
                 if !replaced {
                     let idx = unique.len();
                     unique.push((kr, vr));
+                    collisions.try_reserve(1).map_err(|_| BifErr::SystemLimit)?;
                     collisions.push((h, idx));
                 }
             } else {
@@ -987,7 +1013,16 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
                 seen.insert(h, idx);
             }
         }
-        build_map_from_unique_pairs(&mut self.ctx.heap, self.atoms, unique)
+        Ok(unique)
+    }
+
+    /// `pairs` with one entry per distinct key, holding the last value given for it, in
+    /// `O(N)` expected time via `dream_map_hash64`.
+    fn last_wins_pairs(&self, pairs: &[(RawWord, RawWord)]) -> Vec<(RawWord, RawWord)> {
+        self.try_last_wins_pairs(pairs).unwrap_or_else(|_| {
+            // Unreachable for callers bounded by `MAX_CONTAINER_LEN` unless host RAM is exhausted.
+            Vec::new()
+        })
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&mut self, value: T) -> RawWord {
@@ -1022,6 +1057,141 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
     ) -> (RawWord, ResourceArc<T>) {
         let (cold, holder) = self.resources.alloc_resource_arc(arc, dtor);
         (alloc_cold_handle_in_heap(&mut self.ctx.heap, &cold), holder)
+    }
+
+    // --- Checked constructors over `BifVal` ---
+
+    /// Builds a binary holding a copy of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::SystemLimit`] for more than [`MAX_BINARY_BYTES`] bytes, or when the heap
+    /// or the isolate's memory quota has no room.
+    pub fn alloc_binary(&mut self, bytes: &[u8]) -> Result<BifVal<'call>, BifErr> {
+        self.ctx.try_binary(bytes)
+    }
+
+    /// Takes `len` bytes of the binary `bin` from byte `offset`, without copying them. The
+    /// part shares `bin`'s storage, so it keeps all of `bin` alive; copy a small part you
+    /// mean to store for a long time with [`Self::alloc_binary`].
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::BadArg`] when `bin` is not a binary or the range reaches past its end.
+    /// [`BifErr::SystemLimit`] when the heap or the isolate's memory quota has no room.
+    pub fn alloc_sub_binary(
+        &mut self,
+        bin: BifVal<'call>,
+        offset: usize,
+        len: usize,
+    ) -> Result<BifVal<'call>, BifErr> {
+        // A bad argument is `BadArg` however little room is left, so check before admitting.
+        let heap = &mut self.ctx.heap;
+        let whole = BinBytes::in_heap(heap, bin.raw()).ok_or(BifErr::BadArg)?;
+        if offset.checked_add(len).is_none_or(|end| end > whole.len()) {
+            return Err(BifErr::BadArg);
+        }
+        admit_words(heap, 4, &[bin.raw()])?;
+        sub_bitstring_slice_raw(heap, bin.raw(), offset * 8, len * 8)
+            .map(BifVal::from_raw_unchecked_call)
+            .map_err(BifErr::from_heap_err)
+    }
+
+    /// Builds a float.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::BadArg`] for NaN and the infinities, which BEAM floats cannot hold.
+    /// [`BifErr::SystemLimit`] when the heap or the isolate's memory quota has no room.
+    pub fn alloc_float(&mut self, value: f64) -> Result<BifVal<'call>, BifErr> {
+        self.ctx.try_float(value)
+    }
+
+    /// The atom `name`, created if the VM has none by that name. Atoms are never freed, so
+    /// do not create them from untrusted input.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::BadArg`] for more than [`MAX_ATOM_CHARS`] characters.
+    /// [`BifErr::SystemLimit`] when the atom table is full or the isolate's memory quota has
+    /// no room.
+    pub fn intern_atom_val(&mut self, name: &str) -> Result<BifVal<'call>, BifErr> {
+        if exceeds_atom_char_limit(name) {
+            return Err(BifErr::BadArg);
+        }
+        self.intern_atom(name).map(BifVal::from_raw_unchecked_call)
+    }
+
+    /// Builds a tuple.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::SystemLimit`] for more than [`MAX_TUPLE_ARITY`] elements, or when the heap
+    /// or the isolate's memory quota has no room.
+    pub fn alloc_tuple_val(&mut self, elems: &[BifVal<'call>]) -> Result<BifVal<'call>, BifErr> {
+        self.ctx.try_tuple(elems)
+    }
+
+    /// Builds a proper list.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::SystemLimit`] for more than [`MAX_CONTAINER_LEN`] elements, or when the
+    /// heap or the isolate's memory quota has no room.
+    pub fn alloc_list_val(&mut self, elems: &[BifVal<'call>]) -> Result<BifVal<'call>, BifErr> {
+        self.ctx.try_list(elems)
+    }
+
+    /// Builds a map, as `maps:from_list/1` does: keys compare with `=:=`, so `1` and `1.0`
+    /// are two keys, and the last value given for a key wins.
+    ///
+    /// # Errors
+    ///
+    /// [`BifErr::SystemLimit`] for more than [`MAX_CONTAINER_LEN`] pairs, or when the heap
+    /// or the isolate's memory quota has no room.
+    pub fn alloc_map_from_pairs_val(
+        &mut self,
+        pairs: &[(BifVal<'call>, BifVal<'call>)],
+    ) -> Result<BifVal<'call>, BifErr> {
+        if pairs.len() > MAX_CONTAINER_LEN {
+            return Err(BifErr::SystemLimit);
+        }
+        let large = pairs.len() > MAX_FLATMAP_ARITY;
+        let mut words: Vec<(RawWord, RawWord)> = Vec::new();
+        words
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| BifErr::SystemLimit)?;
+        words.extend(pairs.iter().map(|(k, v)| (k.raw(), v.raw())));
+        if large {
+            words = self.try_last_wins_pairs(&words)?;
+        }
+        let heap = &mut self.ctx.heap;
+        let need = if words.len() > MAX_FLATMAP_ARITY {
+            let funs = self.atoms.fun_table();
+            let mut hashes: Vec<u64> = Vec::new();
+            hashes
+                .try_reserve_exact(words.len())
+                .map_err(|_| BifErr::SystemLimit)?;
+            hashes.extend(
+                words
+                    .iter()
+                    .map(|&(key, _)| dream_map_hash64(heap, key, funs)),
+            );
+            hamt_words_bound(&mut hashes)
+        } else {
+            3 + 2 * words.len()
+        };
+        let spilled = words
+            .iter()
+            .flat_map(|&(k, v)| [k, v])
+            .find(|w| w.tag() == TAG_OVERFLOW);
+        admit_words(heap, need, spilled.as_slice())?;
+        if large {
+            build_map_from_unique_pairs(heap, self.atoms, words)
+        } else {
+            self.alloc_map_from_pairs(&words)
+        }
+        .map(BifVal::from_raw_unchecked_call)
     }
 
     #[inline(always)]

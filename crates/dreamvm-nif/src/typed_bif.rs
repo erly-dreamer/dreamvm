@@ -108,7 +108,9 @@ impl TypedBifRaiseError for CoreEncodeError {
     #[inline(always)]
     fn into_bif_err(self) -> BifErr {
         match self {
-            Self::NonFiniteFloat | Self::AtomTooLong | Self::MapDuplicateKey => BifErr::BadArg,
+            Self::NonFiniteFloat | Self::AtomTooLong | Self::MapDuplicateKey | Self::JsonEncode => {
+                BifErr::BadArg
+            }
             Self::InlineCapacityExceeded | Self::MissingResourceTable | Self::SystemLimit => {
                 BifErr::SystemLimit
             }

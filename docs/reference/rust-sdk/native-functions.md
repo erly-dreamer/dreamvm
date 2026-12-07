@@ -302,6 +302,123 @@ any owned
 `SystemLimit`, or `BadArith`). A panic is caught and raises `error:rust_panic`
 in the caller while keeping the VM alive.
 
+#### Look at a term without converting it
+
+`env.decode::<T>` converts a whole argument to a Rust value. To branch on a
+term's type, or to read one field of a large map, look at the term in place with
+`env.view(val)`. It returns a `TermView` to match on:
+
+```rust
+use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, TermView, bif};
+
+/// `shapes:size(Term)` answers `{Kind, Size}`: the bytes of a binary, the
+/// entries of a map, or the elements of a list.
+#[bif(module = "shapes", arity = 1)]
+fn size<'ctx, 'call, 'vm>(
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    match measure(env, args[0]) {
+        Ok(term) => BifRet::ok(term),
+        Err(err) => BifRet::err(err),
+    }
+}
+
+fn measure<'call>(
+    env: &mut BifEnv<'_, 'call, '_>,
+    term: BifVal<'call>,
+) -> Result<BifVal<'call>, BifErr> {
+    let (kind, size) = match env.view(term) {
+        TermView::Bytes(bytes) => ("binary", bytes.len()),
+        TermView::Map(map) => ("map", map.len()),
+        TermView::List(list) => {
+            let mut items = list.iter();
+            let count = items.by_ref().count();
+            // `[1 | 2]` has no length: what follows its last element is not `[]`.
+            if !items.tail().is_nil() {
+                return Err(BifErr::BadArg);
+            }
+            ("list", count)
+        }
+        _ => return Err(BifErr::BadArg),
+    };
+    let kind = env.intern_atom_val(kind)?;
+    env.alloc_tuple_val(&[kind, BifVal::small(size as i64)])
+}
+# fn main() {}
+```
+
+`shapes:size(<<"abc">>)` returns `{binary,3}`. `shapes:size(42)` raises
+`error:badarg`, and so does `shapes:size([1 | 2])`, as `length([1 | 2])` does.
+
+| View | What it offers |
+| --- | --- |
+| `AtomView` | `is_str("ok")`, `as_bool()`, `to_atom()`, `resolve()` |
+| `IntView` | `to_i64()` and `to_i128()` (`None` when the value does not fit), `to_bigint()`, `write_decimal(&mut string)` |
+| `BytesView` | `get(index)` and `iter()` read any binary in place; `as_slice()` and `as_str()` copy only a binary of 64 bytes or fewer, one in a literal, or one that starts at a bit offset |
+| `TupleView` | `get(index)` from zero, `iter()` |
+| `ListView` | `iter()`, `uncons()`, `to_vec()` (`None` for an improper list) |
+| `MapView` | `get(key)`, `get_atom("name")`, `try_for_each(...)`; keys compare with `=:=` |
+
+A view borrows `env`, so finish with it before you build a term. The compiler
+enforces this. The `BifVal`s you read out of a view stay valid until the
+function returns.
+
+These builders return `Err(BifErr::SystemLimit)` when the heap or the
+[sandbox's memory quota](sandbox.md) has no room: `alloc_binary`,
+`alloc_sub_binary`, `alloc_float`, `alloc_tuple_val`, `alloc_list_val` and
+`alloc_map_from_pairs_val`. `intern_atom_val` does so when the atom table is
+full. A value that can never be built is `Err(BifErr::BadArg)`: NaN, an infinity,
+a range outside the binary, or an atom name over 255 characters.
+
+`alloc_sub_binary` does not copy. The part shares the original's storage and
+keeps all of it alive, so use `alloc_binary` for a small part you mean to keep.
+
+#### Read and build maps with a fixed set of keys
+
+When a function handles many maps with the same atom keys, such as rows or
+structs, register the keys once as an `AtomMapSchema`. Every map built from it
+shares one stored copy of the keys, and DREAM recognises such a map with a
+single comparison:
+
+```rust
+use dreamvm::bif::{AtomMapSchema, BifEnv, BifErr, BifVal};
+use dreamvm::prelude::*;
+
+fn point_schema(env: &mut BifEnv<'_, '_, '_>) -> Result<AtomMapSchema, BifErr> {
+    env.pin_atom_map_schema(&[atom("x"), atom("y")])
+}
+
+/// Swaps the coordinates of `#{x => X, y => Y}`.
+fn swap<'call>(
+    env: &mut BifEnv<'_, 'call, '_>,
+    schema: &AtomMapSchema,
+    point: BifVal<'call>,
+) -> Result<BifVal<'call>, BifErr> {
+    let mut values = [None; 2];
+    env.extract_schema_values(point, schema, &mut values)?;
+    let [Some(x), Some(y)] = values else {
+        return Err(BifErr::BadArg);
+    };
+    env.alloc_map_with_schema_input_order(schema, &[y, x])
+}
+# fn main() {}
+```
+
+- `extract_schema_values` accepts any map whose keys are exactly the schema's,
+  however it was built, and fills `values` in the order you listed the keys. It
+  returns `Ok(false)` and leaves every value `None` when a key is missing or
+  extra.
+- `match_map_descriptor` and `MapView::values_for_descriptor` skip that search.
+  They recognise only maps that share the schema's stored keys, and they return
+  values in the VM's own order. `schema.slot(i)` is the position of the key you
+  listed at `i`.
+- A schema holds 1 to 32 distinct keys and belongs to the VM that made it.
+  Another VM returns `Err(BifErr::BadArg)`.
+- The VM keeps the keys until it stops, and keeps at most 512 KiB of them.
+  Register schemas for key sets your program knows in advance, never for keys
+  taken from input.
+
 When keeping an unchanged NIF wrapper module, pass the generated `*_BIF`
 constants to `register_nif_interception`; the VM validates the exact function
 set before the wrapper loads. See

@@ -74,6 +74,8 @@ config = ["dreamvm-host-runtime/config"]
 grains = ["dreamvm-host-runtime/grains", "dreamvm-cluster?/grains", "dreamvm-runner?/grains"]
 rustler-compat = ["beam-core", "dreamvm-host-runtime/rustler-compat", "dreamvm-runner?/rustler-compat"]
 dev-reload = ["dreamvm-host-runtime/dev-reload"]
+# `dreamvm::codec::Json<T>`: any serde type as a binary of JSON text
+serde = ["dreamvm-nif/serde"]
 
 beam-std = [
     "beam-core",

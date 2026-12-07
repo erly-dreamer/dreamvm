@@ -684,7 +684,8 @@ const fn encode_err_to_bif_err(err: EncodeError) -> BifErr {
         EncodeError::AtomTooLong
         | EncodeError::NonFiniteFloat
         | EncodeError::MissingResourceTable
-        | EncodeError::MapDuplicateKey => BifErr::BadArg,
+        | EncodeError::MapDuplicateKey
+        | EncodeError::JsonEncode => BifErr::BadArg,
     }
 }
 

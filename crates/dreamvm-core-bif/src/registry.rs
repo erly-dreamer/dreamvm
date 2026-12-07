@@ -98,12 +98,11 @@ impl<'ctx, 'call, 'vm> CoreBifEnv<'ctx, 'call, 'vm> {
         }
     }
 
+    /// A reader for every term this call can name, including one that spilled to overflow
+    /// and a literal newer than the scope's snapshot.
     #[inline(always)]
     pub fn turn_read<'a>(&'a self) -> TurnRead<'a, 'call> {
-        let young_ro = &self.ctx.heap.young[..self.ctx.heap.young_top];
-        let old_ro = self.ctx.heap.old;
-        let lit_ro = self.ctx.heap.lit;
-        TurnRead::new([young_ro, old_ro, lit_ro, &[]], self.ctx.heap.bins)
+        self.ctx.heap.turn_read()
     }
 
     /// Returns the calling actor's live remaining reduction budget for the current turn.

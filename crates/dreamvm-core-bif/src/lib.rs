@@ -23,6 +23,7 @@ pub mod sandbox;
 #[doc(hidden)]
 pub mod scheduler_thread;
 pub mod term_ops;
+pub mod term_view;
 pub mod turn_signals;
 pub mod yielding;
 pub use declaration::BifDeclaration;
@@ -40,11 +41,16 @@ pub use sandbox::{
     required_surface_for_mfa, required_surface_for_module,
 };
 
+pub use term_view::{
+    AtomMapSchema, AtomView, BigIntRef, BytesView, FlatMapValues, IntView, ListIter, ListView,
+    MapView, TermView, TupleView,
+};
+
 pub mod nif_rustler_bridge;
 
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw,
-    bs_append_bytes_raw, sub_binary_slice_raw,
+    bs_append_bytes_raw, sub_binary_slice_raw, try_alloc_binary_raw,
 };
 use dreamvm_core_heap::bs_match::{
     bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
@@ -59,7 +65,10 @@ use dreamvm_core_word::{
     TAG_TUPLE,
 };
 
-/// Lifetime-branded value handle valid only within an active `'call` BIF scope.
+use term_ops::admit_words;
+
+/// A handle to a BEAM term, valid until the native function that received or built it
+/// returns. Allocating on the heap does not invalidate it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
 pub struct BifVal<'call> {
@@ -68,6 +77,9 @@ pub struct BifVal<'call> {
 }
 
 impl<'call> BifVal<'call> {
+    /// For the VM's own crates. The compiler cannot check that `raw` belongs to this call:
+    /// a word kept from another call names whatever now sits at that address.
+    #[doc(hidden)]
     #[inline(always)]
     pub const fn from_raw_unchecked_call(raw: RawWord) -> Self {
         Self {
@@ -76,6 +88,7 @@ impl<'call> BifVal<'call> {
         }
     }
 
+    #[doc(hidden)]
     #[inline(always)]
     pub const fn raw(self) -> RawWord {
         self.raw
@@ -107,6 +120,13 @@ impl<'call> BifVal<'call> {
     #[inline(always)]
     pub const fn nil() -> Self {
         Self::from_raw_unchecked_call(RawWord::nil())
+    }
+
+    /// Whether this is the empty list, which ends every proper list.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_nil(self) -> bool {
+        self.raw.is_nil()
     }
 
     #[inline(always)]
@@ -367,6 +387,7 @@ impl RegionOwnerBifExt for RegionOwner {
 }
 
 impl<'call> BifCtx<'call> {
+    #[doc(hidden)]
     #[inline(always)]
     pub fn brand_raw(&self, raw: RawWord) -> BifVal<'call> {
         BifVal::from_raw_unchecked_call(raw)
@@ -428,7 +449,7 @@ impl<'call> BifCtx<'call> {
         let read = SplitBifRead {
             young_ro,
             old: self.heap.old,
-            lit: self.heap.lit,
+            lit: self.heap.lit.newest(self.heap.lit_upgrade.as_ref()),
             bins: self.heap.bins,
         };
         Some((read, young_free, top))
@@ -472,6 +493,65 @@ impl<'call> BifCtx<'call> {
     pub fn binary(&mut self, bytes: &[u8]) -> BifVal<'call> {
         BifVal::from_raw_unchecked_call(alloc_binary_raw(&mut self.heap, bytes))
     }
+
+    /// [`Self::binary`], or [`BifErr::SystemLimit`] for more than
+    /// [`MAX_BINARY_BYTES`](term_ops::MAX_BINARY_BYTES) bytes or when the heap or the
+    /// isolate's memory quota has no room.
+    pub fn try_binary(&mut self, bytes: &[u8]) -> Result<BifVal<'call>, BifErr> {
+        if bytes.len() > term_ops::MAX_BINARY_BYTES {
+            return Err(BifErr::SystemLimit);
+        }
+        try_alloc_binary_raw(&mut self.heap, bytes)
+            .map(BifVal::from_raw_unchecked_call)
+            .map_err(BifErr::from_heap_err)
+    }
+
+    /// [`Self::tuple`], or [`BifErr::SystemLimit`] for more than
+    /// [`MAX_TUPLE_ARITY`](term_ops::MAX_TUPLE_ARITY) elements or when the heap or the
+    /// isolate's memory quota has no room.
+    pub fn try_tuple(&mut self, elems: &[BifVal<'call>]) -> Result<BifVal<'call>, BifErr> {
+        if elems.is_empty() {
+            return Ok(BifVal::from_raw_unchecked_call(RawWord::EMPTY_TUPLE));
+        }
+        if elems.len() > term_ops::MAX_TUPLE_ARITY {
+            return Err(BifErr::SystemLimit);
+        }
+        let words: Vec<RawWord> = elems.iter().map(|e| e.raw).collect();
+        admit_words(&mut self.heap, 1 + words.len(), &words)?;
+        Ok(BifVal::from_raw_unchecked_call(
+            self.heap.alloc_tuple(&words),
+        ))
+    }
+
+    /// Builds a proper list, or [`BifErr::SystemLimit`] for more than
+    /// [`MAX_CONTAINER_LEN`](term_ops::MAX_CONTAINER_LEN) elements or when the heap or the
+    /// isolate's memory quota has no room.
+    pub fn try_list(&mut self, elems: &[BifVal<'call>]) -> Result<BifVal<'call>, BifErr> {
+        if elems.is_empty() {
+            return Ok(BifVal::from_raw_unchecked_call(RawWord::NIL));
+        }
+        if elems.len() > term_ops::MAX_CONTAINER_LEN {
+            return Err(BifErr::SystemLimit);
+        }
+        let words: Vec<RawWord> = elems.iter().map(|e| e.raw).collect();
+        admit_words(&mut self.heap, 2 * words.len(), &words)?;
+        Ok(BifVal::from_raw_unchecked_call(
+            self.heap.alloc_word_list(&words),
+        ))
+    }
+
+    /// Builds a float. [`BifErr::BadArg`] for NaN and the infinities, which BEAM floats
+    /// cannot hold; [`BifErr::SystemLimit`] when the heap or the isolate's memory quota
+    /// has no room.
+    pub fn try_float(&mut self, value: f64) -> Result<BifVal<'call>, BifErr> {
+        if !value.is_finite() {
+            return Err(BifErr::BadArg);
+        }
+        admit_words(&mut self.heap, 2, &[])?;
+        Ok(BifVal::from_raw_unchecked_call(
+            self.heap.alloc_float(value),
+        ))
+    }
 }
 
 // ============================================================================
@@ -485,7 +565,7 @@ fn direct_cons_cell<'h>(ctx: &'h BifCtx<'_>, w: u64) -> Option<&'h [RawWord; 2]>
     let space: &[RawWord] = match ((w >> 3) as usize) & 0b11 {
         SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top)?,
         SPACE_OLD => ctx.heap.old,
-        SPACE_LITERAL => ctx.heap.lit,
+        SPACE_LITERAL => ctx.heap.effective_lit(),
         _ => return None,
     };
     space.get((w >> 5) as usize..)?.first_chunk::<2>()

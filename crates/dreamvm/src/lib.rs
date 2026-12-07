@@ -335,7 +335,8 @@ pub mod codec {
     //! with named fields is a map. `Vec<u8>` follows generic list encoding;
     //! use [`Bytes`] when the protocol expects a binary. [`OwnedTerm`] carries
     //! an arbitrary detached term across threads or suspension. [`BigInt`]
-    //! represents integers outside Rust's primitive ranges.
+    //! represents integers outside Rust's primitive ranges. With the `serde`
+    //! feature, `Json<T>` carries any serde type as a binary of JSON text.
     //!
     //! [`Encode`] writes a value directly into a [`raw::TermSink`] and returns
     //! the root [`raw::RawWord`]. [`Decode`] reads a value from a
@@ -356,6 +357,8 @@ pub mod codec {
     //! }
     //! # let _ = Upload { name: String::new(), body: Bytes::from(vec![1, 2, 3]) };
     //! ```
+    #[cfg(feature = "serde")]
+    pub use dreamvm_nif::Json;
     pub use dreamvm_nif::core_codec::{
         BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
         CoreEncodeError as EncodeError, DecodeFailure,
@@ -530,12 +533,20 @@ pub mod bif {
     //! # assert_eq!(call_sum_pair(i64::MIN, -1, 0), Err(BifErr::BadArith as u8));
     //! ```
     //!
+    //! To branch on a term's type or read part of it without converting the
+    //! whole, look at it with `env.view(args[0])`, which returns a [`TermView`].
+    //! An [`AtomMapSchema`] speeds up reading and building maps that share one
+    //! set of atom keys.
+    //!
     //! When keeping an unchanged NIF wrapper module, pass the generated
     //! `*_BIF` constants to [`register_nif_interception`]. The declaration is
     //! checked as an exact function set when the VM starts, so a mistyped
     //! module or omitted native function fails before the wrapper is loaded.
     pub use dreamvm_bif_macro::{bif, bif_module};
-    pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
+    pub use dreamvm_core_bif::{
+        AtomMapSchema, AtomView, BifCtx, BifErr, BifRet, BifVal, BytesView, FlatMapValues, IntView,
+        ListIter, ListView, MapView, TermView, TupleView,
+    };
     pub use dreamvm_core_code::register_nif_interception;
     #[cfg(feature = "fiber")]
     pub use dreamvm_host_runtime::reentrant_bif::BifFiberCtx;

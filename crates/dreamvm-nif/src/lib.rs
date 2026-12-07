@@ -47,6 +47,10 @@ macro_rules! mfa {
 #[doc(hidden)]
 pub use inventory;
 
+pub use dreamvm_core_bif::{
+    AtomMapSchema, AtomView, BytesView, FlatMapValues, IntView, ListIter, ListView, MapView,
+    TermView, TupleView,
+};
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{
     BeamDecode, BeamEncode, Decode, Encode, Inspect, Request, beam_module, resource,

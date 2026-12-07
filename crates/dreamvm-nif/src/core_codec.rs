@@ -43,8 +43,8 @@ use dreamvm_core_heap::bigint::{
     from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
 };
 use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, read_binary,
-    read_binary_bytes_any_offset,
+    BinBytes, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, read_binary,
+    read_binary_bytes_any_offset, try_alloc_binary_raw,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
@@ -57,14 +57,13 @@ use dreamvm_core_heap::flatmap::{
     alloc_flatmap_with_descriptor_raw, find_atom_key_fast,
 };
 use dreamvm_core_heap::hamt::{
-    alloc_empty_hamt_raw, alloc_hamt_from_pairs, dream_map_hash64, hamt_insert_raw,
+    alloc_empty_hamt_raw, alloc_hamt_from_pairs, dream_map_hash64, hamt_get, hamt_insert_raw,
 };
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
     TurnRead, alloc_tracked_bin_box, compute_flatmap_flags, decode_header_layout,
 };
-use dreamvm_core_heap::term_cmp::map_get_general;
 use dreamvm_core_word::erly_bridge::{
     BridgeError, EXT_ID_KIND_PID, EXT_ID_KIND_PORT, EXT_ID_KIND_REF, erly_pid_to_identity,
     erly_port_to_identity, erly_ref_to_identity, external_ref_parts, external_ref_words,
@@ -121,6 +120,9 @@ pub enum CoreEncodeError {
     MissingResourceTable,
     /// Map construction encountered duplicate keys under exact BEAM equality.
     MapDuplicateKey,
+    /// serde could not write the value as JSON, for example a map whose keys are not
+    /// strings or numbers.
+    JsonEncode,
 }
 
 impl fmt::Display for CoreEncodeError {
@@ -134,6 +136,7 @@ impl fmt::Display for CoreEncodeError {
                 f.write_str("encoding a resource requires a ColdResourceTable")
             }
             Self::MapDuplicateKey => f.write_str("duplicate map key"),
+            Self::JsonEncode => f.write_str("value cannot be written as JSON"),
         }
     }
 }
@@ -167,6 +170,8 @@ pub enum CoreDecodeError {
     },
     /// Binary bytes were not valid UTF-8 for `&str` / `String`.
     InvalidUtf8,
+    /// Binary bytes were not JSON text, or not JSON of the shape the target type expects.
+    InvalidJson,
     /// Resource handle was closed, retired, or had a mismatched Rust type.
     Resource(ResourceError),
     /// The decoder has no resource table to look a resource handle up in, so the
@@ -184,6 +189,7 @@ impl fmt::Display for CoreDecodeError {
             Self::DuplicateField { field } => write!(f, "duplicate map field `{field}`"),
             Self::OutOfRange { target } => write!(f, "integer out of range for `{target}`"),
             Self::InvalidUtf8 => f.write_str("binary is not valid UTF-8"),
+            Self::InvalidJson => f.write_str("binary is not JSON of the expected shape"),
             Self::Resource(err) => fmt::Display::fmt(err, f),
             Self::MissingResourceTable => {
                 f.write_str("decoding a resource requires a ColdResourceTable")
@@ -388,16 +394,13 @@ impl FlatMapFieldCache {
         map_word: BrandWord<'turn>,
         field_atom: u32,
     ) -> Result<Option<BrandWord<'turn>>, CoreDecodeError> {
-        let raw = map_word.raw();
-        if (raw.0 & TAG_MASK) != TAG_BOXED {
+        let Some(map) = read.object_slice(map_word.raw(), TAG_BOXED) else {
             return Err(CoreDecodeError::WrongType {
                 expected: "map",
                 actual: describe_word_kind(read, map_word),
             });
-        }
-        let s = read.space_slice(raw.0);
-        let idx = raw.ptr_index();
-        let Some(&hdr_word) = s.get(idx) else {
+        };
+        let Some(&hdr_word) = map.first() else {
             return Err(CoreDecodeError::WrongType {
                 expected: "map",
                 actual: "invalid boxed pointer",
@@ -409,15 +412,16 @@ impl FlatMapFieldCache {
             if arity == 0 {
                 return Ok(None);
             }
-            let Some(&kt) = s.get(idx + 1) else {
+            let Some(&kt) = map.get(1) else {
                 return Err(CoreDecodeError::WrongType {
                     expected: "map",
                     actual: "truncated flatmap",
                 });
             };
-            let ks = read.space_slice(kt.0);
-            let kt_idx = kt.ptr_index();
-            let Some(&kt_hdr) = ks.get(kt_idx).filter(|_| kt.tag() == TAG_TUPLE) else {
+            let Some((&kt_hdr, keys)) = read
+                .object_slice(kt, TAG_TUPLE)
+                .and_then(<[RawWord]>::split_first)
+            else {
                 return Err(CoreDecodeError::WrongType {
                     expected: "map",
                     actual: "invalid key tuple",
@@ -439,22 +443,17 @@ impl FlatMapFieldCache {
             if cached != 0 && (cached >> 16) == (kt.0 & 0xFFFF_FFFF_FFFF) {
                 let slot = (cached & 0xFFFF) as usize;
                 if slot < arity
-                    && ks.get(kt_idx + 1 + slot) == Some(&target_key)
-                    && let Some(&val) = s.get(idx + 2 + slot)
+                    && keys.get(slot) == Some(&target_key)
+                    && let Some(&val) = map.get(2 + slot)
                 {
                     return Ok(Some(BrandWord::from_raw_unchecked_brand(val)));
                 }
             }
-            return self.get_flatmap_slow(read, raw, arity, kt, target_key);
+            return self.get_flatmap_slow(map, arity, kt, keys, target_key);
         }
         if subtag == HDR_HAMT_NODE {
-            let target_key = RawWord::atom(field_atom);
-            return map_get_general(read, None, raw, target_key, None)
-                .map(|opt| opt.map(BrandWord::from_raw_unchecked_brand))
-                .map_err(|_| CoreDecodeError::WrongType {
-                    expected: "map",
-                    actual: "corrupt hamt",
-                });
+            let key = BrandWord::from_raw_unchecked_brand(RawWord::atom(field_atom));
+            return Ok(hamt_get(read, None, map_word, key));
         }
         Err(CoreDecodeError::WrongType {
             expected: "map",
@@ -464,27 +463,23 @@ impl FlatMapFieldCache {
 
     #[inline(never)]
     #[cold]
-    fn get_flatmap_slow<'a, 'turn>(
+    fn get_flatmap_slow<'turn>(
         &self,
-        read: &'a TurnRead<'a, 'turn>,
-        raw: RawWord,
+        map: &[RawWord],
         arity: usize,
         kt: RawWord,
+        keys: &[RawWord],
         target_key: RawWord,
     ) -> Result<Option<BrandWord<'turn>>, CoreDecodeError> {
         const TRUNCATED: CoreDecodeError = CoreDecodeError::WrongType {
             expected: "map",
             actual: "truncated flatmap",
         };
-        let s = read.space_slice(raw.0);
-        let idx = raw.ptr_index();
-        let ks = read.space_slice(kt.0);
-        let kt_idx = kt.ptr_index();
-        let keys = ks.get(kt_idx + 1..kt_idx + 1 + arity).ok_or(TRUNCATED)?;
+        let keys = keys.get(..arity).ok_or(TRUNCATED)?;
         let Some(slot) = find_atom_key_fast(keys, target_key) else {
             return Ok(None);
         };
-        let val = *s.get(idx + 2 + slot).ok_or(TRUNCATED)?;
+        let val = *map.get(2 + slot).ok_or(TRUNCATED)?;
         let new_packed = ((kt.0 & 0xFFFF_FFFF_FFFF) << 16) | ((slot as u64) & 0xFFFF);
         self.packed.store(new_packed, Ordering::Relaxed);
         Ok(Some(BrandWord::from_raw_unchecked_brand(val)))
@@ -745,33 +740,29 @@ impl TurnByteScratch {
         }
     }
 
-    /// Pin `bytes` for the lifetime of `&self`: an inline `<= 64`-byte buffer is
-    /// copied into the small page arena, while a larger slice is copied into the
-    /// large page arena (whose pages allocate on first use).
+    /// Pin a copy of `bytes` for the lifetime of `&self`.
     pub fn pin_inline(&self, bytes: &[u8]) -> &[u8] {
-        if bytes.is_empty() {
-            return &[];
-        }
-        if bytes.len() > ON_HEAP_BIN_LIMIT {
-            return self.pin_large(bytes);
-        }
-        let len = bytes.len();
-        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-        if let Some(dst) = buf.get_mut(..len) {
-            dst.copy_from_slice(bytes);
-        }
-        let slot = self.small.next_slot(SCRATCH_SMALL_FIRST_SLOTS);
-        let stored = slot.get_or_init(|| buf);
-        &stored[..len]
+        self.pin_filled(bytes.len(), |dst| dst.copy_from_slice(bytes))
     }
 
-    fn pin_large(&self, bytes: &[u8]) -> &[u8] {
-        let mut vec: Vec<u8, OriginAlloc<Binary>> =
-            Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
-        vec.extend_from_slice(bytes);
-        let boxed = vec.into_boxed_slice();
+    /// Pin `len` bytes written by `fill` for the lifetime of `&self`: up to 64 go in the
+    /// small page arena, and more get an allocation of their own in the large one.
+    fn pin_filled(&self, len: usize, fill: impl FnOnce(&mut [u8])) -> &[u8] {
+        if len == 0 {
+            return &[];
+        }
+        if len <= ON_HEAP_BIN_LIMIT {
+            let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+            fill(&mut buf[..len]);
+            let slot = self.small.next_slot(SCRATCH_SMALL_FIRST_SLOTS);
+            return &slot.get_or_init(|| buf)[..len];
+        }
+        let mut bytes: Vec<u8, OriginAlloc<Binary>> =
+            Vec::with_capacity_in(len, OriginAlloc::new());
+        bytes.resize(len, 0);
+        fill(&mut bytes);
         let slot = self.large.next_slot(SCRATCH_LARGE_FIRST_SLOTS);
-        slot.get_or_init(|| boxed).as_ref()
+        slot.get_or_init(|| bytes.into_boxed_slice())
     }
 }
 
@@ -967,18 +958,18 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
     /// bitstring whose length is a whole number of bytes).
     #[inline]
     pub fn decode_bytes(&self, word: BrandWord<'turn>) -> Result<&'a [u8], CoreDecodeError> {
-        match read_binary(self.read, word) {
-            Some(BinView::Borrowed(slice)) => Ok(slice),
-            Some(BinView::Inline { buf, len }) => Ok(self.scratch.pin_inline(&buf[..len as usize])),
-            Some(BinView::Owned(vec)) => Ok(self.scratch.pin_inline(&vec)),
-            None => match read_binary_bytes_any_offset(self.read, word) {
-                Some(bytes) => Ok(self.scratch.pin_inline(&bytes)),
-                None => Err(CoreDecodeError::WrongType {
-                    expected: "binary",
-                    actual: describe_word_kind(self.read, word),
-                }),
-            },
-        }
+        let Some(bytes) = BinBytes::in_turn(self.read, word) else {
+            return Err(CoreDecodeError::WrongType {
+                expected: "binary",
+                actual: describe_word_kind(self.read, word),
+            });
+        };
+        Ok(match bytes.borrowed() {
+            Some(slice) => slice,
+            None => self
+                .scratch
+                .pin_filled(bytes.len(), |dst| bytes.copy_to(dst)),
+        })
     }
 
     /// Reject `word` unless it is a BEAM map (`HDR_FLATMAP` or `HDR_HAMT_NODE`).
@@ -1140,25 +1131,31 @@ fn checked_map_pairs(
     read: &TurnRead<'_, '_>,
     map: RawWord,
 ) -> Result<Vec<(RawWord, RawWord)>, CoreDecodeError> {
-    collect_map_pairs_iter(read, map).ok_or(CoreDecodeError::WrongType {
+    collect_map_pairs_iter(&read.objects(), map).ok_or(CoreDecodeError::WrongType {
         expected: "map",
         actual: "corrupt map storage",
     })
+}
+
+/// The pointer tag of a term that has an object, wherever the object lives. `None` for an
+/// immediate.
+#[inline(always)]
+fn pointer_tag(w: RawWord) -> Option<u64> {
+    if w.is_direct_ptr() {
+        Some(w.tag())
+    } else {
+        w.as_overflow_ref().map(|(tag, _)| tag)
+    }
 }
 
 pub(crate) fn ensure_is_map<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
 ) -> Result<(), CoreDecodeError> {
-    let raw = word.raw();
-    if (raw.0 & TAG_MASK) == TAG_BOXED {
-        let s = read.space_slice(raw.0);
-        if let Some(&hdr) = s.get(raw.ptr_index()) {
-            let sub = hdr.0 & HDR_SUBTAG_MASK;
-            if sub == HDR_FLATMAP || sub == HDR_HAMT_NODE {
-                return Ok(());
-            }
-        }
+    if let Some([hdr, ..]) = read.object_slice(word.raw(), TAG_BOXED)
+        && matches!(hdr.0 & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE)
+    {
+        return Ok(());
     }
     Err(CoreDecodeError::WrongType {
         expected: "map",
@@ -1180,10 +1177,11 @@ fn describe_word_kind<'a, 'turn>(
     if raw.is_nil() {
         return "empty list";
     }
-    if raw.0 == EMPTY_TUPLE_RAW || (raw.0 & TAG_MASK) == TAG_TUPLE {
+    let tag = pointer_tag(raw);
+    if raw.0 == EMPTY_TUPLE_RAW || tag == Some(TAG_TUPLE) {
         return "tuple";
     }
-    if (raw.0 & TAG_MASK) == TAG_CONS {
+    if tag == Some(TAG_CONS) {
         return "list";
     }
     if raw.as_pid().is_some() {
@@ -1192,9 +1190,7 @@ fn describe_word_kind<'a, 'turn>(
     if raw.as_port().is_some() {
         return "port";
     }
-    if (raw.0 & TAG_MASK) == TAG_BOXED
-        && let Some(&hdr) = read.space_slice(raw.0).get(raw.ptr_index())
-    {
+    if let Some([hdr, ..]) = read.object_slice(raw, TAG_BOXED) {
         match hdr.0 & HDR_SUBTAG_MASK {
             HDR_FLATMAP | HDR_HAMT_NODE => return "map",
             HDR_LOCAL_REF | HDR_COLD_HANDLE => return "reference",
@@ -1517,7 +1513,7 @@ fn write_bitstring_in_heap(
 ) -> Result<RawWord, CoreEncodeError> {
     if bytes.is_empty() {
         return if bits_in_last_byte == 0 {
-            Ok(alloc_binary_raw(heap, &[]))
+            try_alloc_binary_raw(heap, &[]).map_err(|_| CoreEncodeError::SystemLimit)
         } else {
             Err(CoreEncodeError::SystemLimit)
         };
@@ -1526,13 +1522,13 @@ fn write_bitstring_in_heap(
         return Err(CoreEncodeError::SystemLimit);
     }
     if bits_in_last_byte == 8 {
-        return Ok(alloc_binary_raw(heap, bytes));
+        return try_alloc_binary_raw(heap, bytes).map_err(|_| CoreEncodeError::SystemLimit);
     }
     let mut masked = bytes.to_vec();
     if let Some(last) = masked.last_mut() {
         *last &= 0xFFu8 << (8 - bits_in_last_byte);
     }
-    let orig = alloc_binary_raw(heap, &masked);
+    let orig = try_alloc_binary_raw(heap, &masked).map_err(|_| CoreEncodeError::SystemLimit)?;
     alloc_sub_bin_raw(heap, bits_in_last_byte, 0, orig, 0, bytes.len() - 1)
         .map_err(|_| CoreEncodeError::SystemLimit)
 }
@@ -2183,7 +2179,7 @@ impl TermSink for BifCtxSink<'_, '_> {
 
     #[inline]
     fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
-        Ok(alloc_binary_raw(&mut self.ctx.heap, bytes))
+        try_alloc_binary_raw(&mut self.ctx.heap, bytes).map_err(|_| CoreEncodeError::SystemLimit)
     }
 
     #[inline(always)]
@@ -2357,23 +2353,34 @@ fn env_local_node_info(atoms: &AtomTable) -> Option<(Atom, u32)> {
     })
 }
 
+fn decode_in_env<'turn, T>(
+    env: &CoreBifEnv<'_, '_, '_>,
+    read: &TurnRead<'_, 'turn>,
+    word: BrandWord<'turn>,
+) -> Result<T, CoreDecodeError>
+where
+    T: for<'a> BeamDecode<'a>,
+{
+    let scratch = TurnByteScratch::new();
+    let local_info = env_local_node_info(env.atoms);
+    let mut decoder =
+        TurnDecoder::new(read, env.atoms, &scratch).with_shared_cold_table(env.resources);
+    if let Some(nodes) = env.atoms.node_table() {
+        decoder = decoder.with_node_table(nodes);
+    }
+    if let Some((ref local_atom, creation)) = local_info {
+        decoder = decoder.with_local_node(local_atom, creation);
+    }
+    decoder.decode(word)
+}
+
 impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
     fn decode<T>(&self, val: BifVal<'call>) -> Result<T, CoreDecodeError>
     where
         T: for<'a> BeamDecode<'a>,
     {
-        let read = self.turn_read();
-        let scratch = TurnByteScratch::new();
-        let local_info = env_local_node_info(self.atoms);
-        let mut decoder =
-            TurnDecoder::new(&read, self.atoms, &scratch).with_shared_cold_table(self.resources);
-        if let Some(nodes) = self.atoms.node_table() {
-            decoder = decoder.with_node_table(nodes);
-        }
-        if let Some((ref local_atom, creation)) = local_info {
-            decoder = decoder.with_local_node(local_atom, creation);
-        }
-        decoder.decode(read.brand(val.raw()))
+        let read = self.ctx.heap.turn_read();
+        decode_in_env(self, &read, read.brand(val.raw()))
     }
 
     fn encode<T>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError>
@@ -3126,6 +3133,26 @@ impl<'a> BeamDecode<'a> for Bytes {
     }
 }
 
+#[cfg(feature = "serde")]
+impl<T: serde::Serialize> BeamEncode for crate::types::Json<T> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let text = serde_json::to_vec(&self.0).map_err(|_| CoreEncodeError::JsonEncode)?;
+        sink.write_binary(&text)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'a, T: serde::de::DeserializeOwned> BeamDecode<'a> for crate::types::Json<T> {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        serde_json::from_slice(dec.decode_bytes(word)?)
+            .map(Self)
+            .map_err(|_| CoreDecodeError::InvalidJson)
+    }
+}
+
 impl BeamEncode for Atom {
     #[inline]
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
@@ -3217,14 +3244,11 @@ impl<'a> BeamDecode<'a> for ErlyPid {
                     actual: describe_word_kind(dec.read, word),
                 });
         }
-        if (raw.0 & TAG_MASK) == TAG_BOXED {
-            let slice = dec.read.space_slice(raw.0);
-            if let Some(words) = slice.get(raw.ptr_index()..)
-                && let Ok(pid) =
-                    identity_to_erly_pid(dec.effective_nodes(), local_node, creation, words)
-            {
-                return Ok(pid);
-            }
+        if let Some(words) = dec.read.object_slice(raw, TAG_BOXED)
+            && let Ok(pid) =
+                identity_to_erly_pid(dec.effective_nodes(), local_node, creation, words)
+        {
+            return Ok(pid);
         }
         Err(CoreDecodeError::WrongType {
             expected: "pid",
@@ -3265,14 +3289,11 @@ impl<'a> BeamDecode<'a> for ErlyPort {
                     actual: describe_word_kind(dec.read, word),
                 });
         }
-        if (raw.0 & TAG_MASK) == TAG_BOXED {
-            let slice = dec.read.space_slice(raw.0);
-            if let Some(words) = slice.get(raw.ptr_index()..)
-                && let Ok(port) =
-                    identity_to_erly_port(dec.effective_nodes(), local_node, creation, words)
-            {
-                return Ok(port);
-            }
+        if let Some(words) = dec.read.object_slice(raw, TAG_BOXED)
+            && let Ok(port) =
+                identity_to_erly_port(dec.effective_nodes(), local_node, creation, words)
+        {
+            return Ok(port);
         }
         Err(CoreDecodeError::WrongType {
             expected: "port",
@@ -3303,14 +3324,10 @@ impl<'a> BeamDecode<'a> for ErlyRef {
     ) -> Result<Self, CoreDecodeError> {
         let (local_node, creation) = dec.effective_local_node();
         let raw = word.raw();
-        if (raw.0 & TAG_MASK) == TAG_BOXED {
-            let slice = dec.read.space_slice(raw.0);
-            if let Some(words) = slice.get(raw.ptr_index()..)
-                && let Ok(r) =
-                    identity_to_erly_ref(dec.effective_nodes(), local_node, creation, words)
-            {
-                return Ok(r);
-            }
+        if let Some(words) = dec.read.object_slice(raw, TAG_BOXED)
+            && let Ok(r) = identity_to_erly_ref(dec.effective_nodes(), local_node, creation, words)
+        {
+            return Ok(r);
         }
         Err(CoreDecodeError::WrongType {
             expected: "reference",
@@ -3713,7 +3730,8 @@ impl<'a> BeamDecode<'a> for erly_etf::Term {
                         vals.push(erly_etf::Term::Port(ErlyPort::decode_beam(dec, bw)?));
                         continue;
                     }
-                    if (raw.0 & TAG_MASK) == TAG_CONS {
+                    let tag = pointer_tag(raw);
+                    if tag == Some(TAG_CONS) {
                         let mut spine = Vec::new();
                         let mut cur = bw;
                         while let Some((h, t)) = dec.read.as_cons(cur) {
@@ -3727,7 +3745,7 @@ impl<'a> BeamDecode<'a> for erly_etf::Term {
                         }
                         continue;
                     }
-                    if (raw.0 & TAG_MASK) == TAG_TUPLE {
+                    if tag == Some(TAG_TUPLE) {
                         let arity = dec.read.tuple_arity(bw).ok_or(CoreDecodeError::WrongType {
                             expected: "tuple",
                             actual: "corrupt tuple header",
@@ -3780,13 +3798,13 @@ impl<'a> BeamDecode<'a> for erly_etf::Term {
                         vals.push(erly_etf::Term::Binary(bin_view.as_slice().to_vec()));
                         continue;
                     }
-                    if (raw.0 & TAG_MASK) == TAG_BOXED {
-                        let slice = dec.read.space_slice(raw.0);
-                        let idx = raw.ptr_index();
-                        let tail = slice.get(idx..).ok_or(CoreDecodeError::WrongType {
-                            expected: "term",
-                            actual: "out-of-bounds boxed pointer",
-                        })?;
+                    if tag == Some(TAG_BOXED) {
+                        let tail = dec.read.object_slice(raw, TAG_BOXED).ok_or(
+                            CoreDecodeError::WrongType {
+                                expected: "term",
+                                actual: "out-of-bounds boxed pointer",
+                            },
+                        )?;
                         let hdr = tail
                             .first()
                             .ok_or(CoreDecodeError::WrongType {
@@ -4881,22 +4899,19 @@ fn remap_boxed_metadata(
     Ok(())
 }
 
+/// `src` is the pointer being copied, which the memo is keyed by.
 enum RemapStep {
     Copy(RawWord),
     FinishCons {
-        space: u8,
-        idx: usize,
+        src: RawWord,
     },
     FinishBoxed {
-        raw_src: RawWord,
-        space: u8,
-        idx: usize,
+        src: RawWord,
         tag: u64,
         layout: HeaderLayout,
     },
     FinishHamt {
-        space: u8,
-        idx: usize,
+        src: RawWord,
         pair_count: usize,
     },
 }
@@ -4908,7 +4923,7 @@ fn copy_turn_read_to_slab_remapped(
     remap: &mut dyn TermRemap,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
     let mut owner = RegionOwner::with_capacity(32, 8);
-    let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
+    let mut memo: HashMap<u64, RawWord> = HashMap::new();
     let mut vals: Vec<RawWord> = Vec::with_capacity(32);
     let mut work: Vec<RemapStep> = Vec::with_capacity(32);
     work.push(RemapStep::Copy(root));
@@ -4921,17 +4936,16 @@ fn copy_turn_read_to_slab_remapped(
         RawWord::direct(TAG_BOXED, SPACE_YOUNG, dst)
     };
 
-    let copy_boxed_words = |raw_src: RawWord,
-                            idx: usize,
+    let copy_boxed_words = |src: RawWord,
                             tag: u64,
                             layout: HeaderLayout,
                             traced_override: Option<&[RawWord]>,
                             owner: &mut RegionOwner,
                             remap: &mut dyn TermRemap|
      -> Result<RawWord, CoreEncodeError> {
-        let src_slice = read.space_slice(raw_src.0);
-        let obj = src_slice
-            .get(idx..idx + layout.total_words)
+        let obj = read
+            .object_slice(src, tag)
+            .and_then(|words| words.get(..layout.total_words))
             .ok_or(CoreEncodeError::SystemLimit)?;
         let hdr = obj[0].0;
         let subtag = hdr & HDR_SUBTAG_MASK;
@@ -5052,7 +5066,7 @@ fn copy_turn_read_to_slab_remapped(
     while let Some(step) = work.pop() {
         match step {
             RemapStep::Copy(w) => {
-                if !w.is_direct_ptr() {
+                let Some(tag) = pointer_tag(w) else {
                     let out = if let Some(atom_id) = w.as_atom() {
                         remap.atom(atom_id)?
                     } else if let Some(parts) = raw_word_to_local_pid(w) {
@@ -5097,31 +5111,27 @@ fn copy_turn_read_to_slab_remapped(
                     };
                     vals.push(out);
                     continue;
-                }
-                let tag = w.tag();
-                let space = ((w.0 >> 3) & 3) as u8;
-                let idx = w.ptr_index();
-                if let Some(&existing) = memo.get(&(space, idx)) {
+                };
+                if let Some(&existing) = memo.get(&w.0) {
                     vals.push(existing);
                     continue;
                 }
-                let src_slice = read.space_slice(w.0);
                 if tag == TAG_CONS {
-                    let pair = src_slice
-                        .get(idx..idx + 2)
-                        .ok_or(CoreEncodeError::SystemLimit)?;
-                    work.push(RemapStep::FinishCons { space, idx });
-                    work.push(RemapStep::Copy(pair[1]));
-                    work.push(RemapStep::Copy(pair[0]));
+                    let [head, tail] = read.cons_pair(w).ok_or(CoreEncodeError::SystemLimit)?;
+                    work.push(RemapStep::FinishCons { src: w });
+                    work.push(RemapStep::Copy(tail));
+                    work.push(RemapStep::Copy(head));
                     continue;
                 }
-                let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
+                let obj = read
+                    .object_slice(w, tag)
+                    .ok_or(CoreEncodeError::SystemLimit)?;
+                let hdr = obj.first().ok_or(CoreEncodeError::SystemLimit)?.0;
                 if matches!(hdr & HDR_SUBTAG_MASK, HDR_FLATMAP | HDR_HAMT_NODE) {
-                    let pairs =
-                        collect_map_pairs_iter(read, w).ok_or(CoreEncodeError::SystemLimit)?;
+                    let pairs = collect_map_pairs_iter(&read.objects(), w)
+                        .ok_or(CoreEncodeError::SystemLimit)?;
                     work.push(RemapStep::FinishHamt {
-                        space,
-                        idx,
+                        src: w,
                         pair_count: pairs.len(),
                     });
                     for &(k, v) in pairs.iter().rev() {
@@ -5132,17 +5142,15 @@ fn copy_turn_read_to_slab_remapped(
                 }
                 let layout = decode_header_layout(hdr).ok_or(CoreEncodeError::SystemLimit)?;
                 if layout.traced_end == layout.traced_start {
-                    let new_w = copy_boxed_words(w, idx, tag, layout, None, &mut owner, remap)?;
-                    memo.insert((space, idx), new_w);
+                    let new_w = copy_boxed_words(w, tag, layout, None, &mut owner, remap)?;
+                    memo.insert(w.0, new_w);
                     vals.push(new_w);
                 } else {
-                    let children = src_slice
-                        .get(idx + layout.traced_start..idx + layout.traced_end)
+                    let children = obj
+                        .get(layout.traced_start..layout.traced_end)
                         .ok_or(CoreEncodeError::SystemLimit)?;
                     work.push(RemapStep::FinishBoxed {
-                        raw_src: w,
-                        space,
-                        idx,
+                        src: w,
                         tag,
                         layout,
                     });
@@ -5151,7 +5159,7 @@ fn copy_turn_read_to_slab_remapped(
                     }
                 }
             }
-            RemapStep::FinishCons { space, idx } => {
+            RemapStep::FinishCons { src } => {
                 let tl = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
                 let hd = vals.pop().ok_or(CoreEncodeError::SystemLimit)?;
                 owner.reserve_young(2);
@@ -5160,39 +5168,22 @@ fn copy_turn_read_to_slab_remapped(
                 owner.young[dst + 1] = tl;
                 owner.young_top = dst + 2;
                 let new_w = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst);
-                memo.insert((space, idx), new_w);
+                memo.insert(src.0, new_w);
                 vals.push(new_w);
             }
-            RemapStep::FinishBoxed {
-                raw_src,
-                space,
-                idx,
-                tag,
-                layout,
-            } => {
+            RemapStep::FinishBoxed { src, tag, layout } => {
                 let count = layout.traced_end - layout.traced_start;
                 let base = vals
                     .len()
                     .checked_sub(count)
                     .ok_or(CoreEncodeError::SystemLimit)?;
-                let new_w = copy_boxed_words(
-                    raw_src,
-                    idx,
-                    tag,
-                    layout,
-                    Some(&vals[base..]),
-                    &mut owner,
-                    remap,
-                )?;
+                let new_w =
+                    copy_boxed_words(src, tag, layout, Some(&vals[base..]), &mut owner, remap)?;
                 vals.truncate(base);
-                memo.insert((space, idx), new_w);
+                memo.insert(src.0, new_w);
                 vals.push(new_w);
             }
-            RemapStep::FinishHamt {
-                space,
-                idx,
-                pair_count,
-            } => {
+            RemapStep::FinishHamt { src, pair_count } => {
                 let word_count = pair_count
                     .checked_mul(2)
                     .ok_or(CoreEncodeError::SystemLimit)?;
@@ -5226,7 +5217,7 @@ fn copy_turn_read_to_slab_remapped(
                 if let Some(overflow) = ov {
                     owner.absorb_overflow(overflow, from, core::slice::from_mut(&mut new_w));
                 }
-                memo.insert((space, idx), new_w);
+                memo.insert(src.0, new_w);
                 vals.push(new_w);
             }
         }
@@ -5244,7 +5235,7 @@ fn copy_turn_read_to_slab(
     cold_table: Option<&SharedColdResourceTable>,
     mut remap: Option<&mut dyn TermRemap>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
-    if !root.is_direct_ptr() {
+    if pointer_tag(root).is_none() {
         if let Some(remap) = remap.as_mut()
             && (raw_word_to_local_pid(root).is_some() || raw_word_to_local_port(root).is_some())
             && remap.foreign_local_node()?.is_some()
@@ -5267,42 +5258,39 @@ fn copy_turn_read_to_slab(
     }
 
     let mut owner = RegionOwner::with_capacity(32, 8);
-    let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
+    let mut memo: HashMap<u64, RawWord> = HashMap::new();
     let mut fixup_ranges: Vec<(usize, usize)> = Vec::new();
 
     let alloc_shallow = |w: RawWord,
                          owner: &mut RegionOwner,
-                         memo: &mut HashMap<(u8, usize), RawWord>,
+                         memo: &mut HashMap<u64, RawWord>,
                          fixup_ranges: &mut Vec<(usize, usize)>|
      -> Result<RawWord, CoreEncodeError> {
-        if !w.is_direct_ptr() {
+        let Some(tag) = pointer_tag(w) else {
             return Ok(w);
-        }
-        let tag = w.tag();
-        let space = ((w.0 >> 3) & 3) as u8;
-        let idx = w.ptr_index();
-        if let Some(&existing) = memo.get(&(space, idx)) {
+        };
+        if let Some(&existing) = memo.get(&w.0) {
             return Ok(existing);
         }
-        let src_slice = read.space_slice(w.0);
         if tag == TAG_CONS {
-            let pair = src_slice
-                .get(idx..idx + 2)
-                .ok_or(CoreEncodeError::SystemLimit)?;
+            let pair = read.cons_pair(w).ok_or(CoreEncodeError::SystemLimit)?;
             owner.reserve_young(2);
             let dst = owner.young_top;
             owner.young[dst] = pair[0];
             owner.young[dst + 1] = pair[1];
             owner.young_top = dst + 2;
             let new_w = RawWord::direct(TAG_CONS, dreamvm_core_word::SPACE_YOUNG, dst);
-            memo.insert((space, idx), new_w);
+            memo.insert(w.0, new_w);
             fixup_ranges.push((dst, 2));
             Ok(new_w)
         } else {
-            let hdr = src_slice.get(idx).ok_or(CoreEncodeError::SystemLimit)?.0;
+            let obj = read
+                .object_slice(w, tag)
+                .ok_or(CoreEncodeError::SystemLimit)?;
+            let hdr = obj.first().ok_or(CoreEncodeError::SystemLimit)?.0;
             let layout = decode_header_layout(hdr).ok_or(CoreEncodeError::SystemLimit)?;
-            let obj = src_slice
-                .get(idx..idx + layout.total_words)
+            let obj = obj
+                .get(..layout.total_words)
                 .ok_or(CoreEncodeError::SystemLimit)?;
             if let Some(table) = cold_table
                 && let Some(cold) = decode_cold_handle(obj).and_then(|id| table.custody(id))
@@ -5329,7 +5317,7 @@ fn copy_turn_read_to_slab(
                 owner.young[dst + 1] = RawWord(u64::from(new_bin_id));
             }
             let new_w = RawWord::direct(tag, dreamvm_core_word::SPACE_YOUNG, dst);
-            memo.insert((space, idx), new_w);
+            memo.insert(w.0, new_w);
             if layout.traced_end > layout.traced_start {
                 fixup_ranges.push((
                     dst + layout.traced_start,
@@ -5347,9 +5335,7 @@ fn copy_turn_read_to_slab(
         cursor += 1;
         for pos in start..start + count {
             let child = owner.young[pos];
-            if child.is_direct_ptr() {
-                owner.young[pos] = alloc_shallow(child, &mut owner, &mut memo, &mut fixup_ranges)?;
-            }
+            owner.young[pos] = alloc_shallow(child, &mut owner, &mut memo, &mut fixup_ranges)?;
         }
     }
 
@@ -5704,12 +5690,14 @@ impl<'a, T: ResourceState> BeamDecode<'a> for CoreResource<T> {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word).ok_or_else(
-            || CoreDecodeError::WrongType {
+        let id = dec
+            .read
+            .object_slice(word.raw(), TAG_BOXED)
+            .and_then(decode_cold_handle)
+            .ok_or_else(|| CoreDecodeError::WrongType {
                 expected: "resource",
                 actual: describe_word_kind(dec.read, word),
-            },
-        )?;
+            })?;
         match dec.resources {
             ColdTableRef::Borrowed(tbl) => Ok(CoreResource::<T>::from_cold_table(tbl, id)?),
             ColdTableRef::Shared(tbl) => Ok(CoreResource::<T>::from_shared_cold_table(tbl, id)?),

@@ -5,14 +5,17 @@
 
 #![cfg(feature = "derive")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dreamvm_core_bif::registry::{CoreBifEnv, fallback_ets_registry};
 use dreamvm_core_bif::{BifVal, RegionOwnerBifExt};
 use dreamvm_core_heap::region::RegionOwner;
-use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_core_word::{AtomTable, RawWord, TAG_OVERFLOW};
 use dreamvm_nif::core_codec::BifEnvDecode;
-use dreamvm_nif::{BeamDecode, BeamEncode, CoreDecodeError, encode_to_bif_ctx};
+use dreamvm_nif::{
+    Atom, BeamDecode, BeamEncode, CoreDecodeError, OwnedTerm, Pid, Ref, Resource,
+    encode_to_bif_ctx, resource,
+};
 
 #[derive(Debug, PartialEq, Eq, BeamEncode, BeamDecode)]
 #[term(tuple)]
@@ -70,4 +73,72 @@ fn nested_tuples_and_derived_structs_decode_from_a_bif_argument() {
         matches!(wrong_range, Err(CoreDecodeError::WrongType { .. })),
         "{wrong_range:?}"
     );
+}
+
+#[derive(Debug, Clone, PartialEq, BeamEncode, BeamDecode)]
+struct Account {
+    name: String,
+    balance: i64,
+}
+
+#[resource]
+struct Counter(u64);
+
+/// Terms a call has just built can sit in the overflow area, when the heap was full, and
+/// every decoder reads them there.
+#[test]
+fn terms_that_spilled_in_this_call_decode_in_place() {
+    fn check<T>(env: &mut CoreBifEnv<'_, '_, '_>, value: T)
+    where
+        T: BeamEncode + for<'a> BeamDecode<'a> + PartialEq + std::fmt::Debug,
+    {
+        let val = env.encode(&value).unwrap();
+        assert_eq!(val.raw().tag(), TAG_OVERFLOW);
+        assert_eq!(env.decode::<T>(val).unwrap(), value);
+
+        // A copy that outlives the call reads the same.
+        let owned = env.decode::<OwnedTerm>(val).unwrap();
+        let copy = env.encode(&owned).unwrap();
+        assert_eq!(env.decode::<T>(copy).unwrap(), value);
+        // And so does a conversion through the external term type.
+        let etf = env.decode::<erly_etf::Term>(val).unwrap();
+        let copy = env.encode(&etf).unwrap();
+        assert_eq!(env.decode::<T>(copy).unwrap(), value);
+    }
+
+    let atoms = AtomTable::with_bootstrap();
+    let mut region = RegionOwner::with_capacity(1, 0);
+    region
+        .with_bif_ctx(|ctx| {
+            let env = &mut CoreBifEnv::with_defaults(
+                ctx,
+                RawWord::nil(),
+                &atoms,
+                fallback_ets_registry(),
+            );
+            let account = Account {
+                name: "a".repeat(100),
+                balance: 1 << 62,
+            };
+            check(env, account.clone());
+            check(env, vec![account.clone(), account.clone()]);
+            check(env, (1.5f64, "short".to_owned(), u128::MAX));
+            let many = |n: i64| (0..n).map(|i| (i, vec![i])).collect::<HashMap<_, _>>();
+            check(env, many(3));
+            check(env, many(500));
+            let node = Atom::known("other@host");
+            check(env, Pid::new(node.clone(), 7, 1, 3));
+            check(env, Ref::new(node, 3, &[1, 2, 3]).unwrap());
+
+            let counter = env.encode(&Resource::new(Counter(9))).unwrap();
+            assert_eq!(counter.raw().tag(), TAG_OVERFLOW);
+            let counter = env.decode::<Resource<Counter>>(counter).unwrap();
+            assert_eq!(counter.with_value(|state| state.0), Ok(9));
+
+            // The error names what it found, not the space it found it in.
+            let map = env.encode(&account).unwrap();
+            let wrong = env.decode::<(i64, i64)>(map).unwrap_err();
+            assert!(wrong.to_string().ends_with("got map"), "{wrong}");
+        })
+        .unwrap();
 }

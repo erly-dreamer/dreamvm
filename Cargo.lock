@@ -1740,6 +1740,8 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "num-bigint",
+ "serde",
+ "serde_json",
  "trybuild",
 ]
 
