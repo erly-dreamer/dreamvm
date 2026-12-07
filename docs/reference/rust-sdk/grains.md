@@ -160,7 +160,10 @@ Available when `features = ["grains", "tokio"]` are active.
 - `state<R>(&self, f: impl FnOnce(&G::State) -> R) -> R`: synchronous shared
   borrow of actor state.
 - `update<R>(&self, f: impl FnOnce(&mut G::State) -> R) -> R`: synchronous
-  mutable borrow of actor state; increments `state_rev`.
+  mutable borrow of actor state; increments `state_rev`. Other turns see the
+  change at once. If the turn fails, the state from before it is put back, unless
+  another turn changed the state since. `state` and `update` panic when called
+  inside a `state` or `update` closure of the same grain.
 - `call_grain<Target, Req>(&self, target_key: &<Target::Key as GrainId>::Ref<'_>, req: Req) -> Result<Req::Reply, GrainError>` (`async`):
   calls `Target` propagating `chain_id`, with a `RequestId` unique to the call,
   and logs the reply or error as an `EffectCompletion` in
@@ -176,7 +179,7 @@ Available when `features = ["grains", "tokio"]` are active.
 - `cast_dynamic_grain<K: GrainId, Msg: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
   sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain
   while propagating `chain_id`.
-- `effect<T: GrainCodec, F: FnOnce() -> Result<T, GrainError>>(&self, op_fn: F) -> Result<T, GrainError>`:
+- `effect<T: GrainCodec, F: FnOnce() -> Result<T, GrainError> + Send>(&self, op_fn: F) -> Result<T, GrainError>` (`async`):
   executes `op_fn` once when live, logs its value or error as an
   `EffectCompletion` in `Journal` mode, and returns the logged outcome without
   re-running `op_fn` during crash replay. In `Journal` mode a live effect first
@@ -185,20 +188,31 @@ Available when `features = ["grains", "tokio"]` are active.
   fails. If that write fails without saying whether it was stored (an `Io` error,
   for example), the turn cannot run another effect, call another grain, commit,
   or abort: the call fails, the activation stops, and the next activation resumes
-  the turn from the journal.
-- `now_ms(&self) -> Result<u64, GrainError>`: reads epoch milliseconds via
+  the turn from the journal. A journaled turn runs one effect or call at a time
+  and refuses one started while another runs.
+- `effect_async<T, F, Fut>(&self, op_fn: F) -> Result<T, GrainError>` (`async`,
+  with `F: FnOnce() -> Fut + Send` and
+  `Fut: Future<Output = Result<T, GrainError>> + Send`): `effect` for an async
+  operation. Effects and calls the operation makes on the same context are part
+  of it: they are not recorded on their own and may run concurrently. Dropping
+  the future while the operation runs cancels the effect; dropping it while its
+  result is being written stops the activation.
+- `now_ms(&self) -> Result<u64, GrainError>` (`async`): reads epoch milliseconds via
   `self.effect(...)` so crash replay observes the original timestamp.
-- `persist(&self) -> Result<(), GrainError>`: does nothing in
+- `persist(&self) -> Result<(), GrainError>` (`async`): does nothing in
   `DurabilityMode::None`, writes an immediate fenced snapshot in
   `DurabilityMode::Snapshot`, or logs an effect step and schedules snapshot +
   WAL compaction at turn commit in `DurabilityMode::Journal` (preventing
   double-application if a crash occurs mid-turn after `persist()`). In a branch
   turn it writes the state to the branch instead.
-- `schedule_reminder(&self, name: impl Into<String>, schedule: ReminderSchedule, payload: Vec<u8>) -> Result<ReminderId, GrainError>`:
+- `schedule_reminder(&self, name: impl Into<String>, schedule: ReminderSchedule, payload: Vec<u8>) -> Result<ReminderId, GrainError>` (`async`):
   persists and arms a durable reminder via `self.effect(...)`.
-- `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>`: cancels
+- `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>` (`async`): cancels
   a scheduled reminder via `self.effect(...)`. Reminders belong to the main
-  copy, so in a branch turn both return `GrainError::MinorityPartition`.
+  copy, so in a branch turn both return `GrainError::MinorityPartition`, and a
+  reminder due on a cut-off node is delivered once it is back in the majority.
+  Storage I/O of every method here runs off the Tokio worker that polls the grain
+  when the adapter's `is_blocking_io` is `true`.
 - `deactivate_on_idle(&self)`: marks the activation for cooperative passivation
   once the current turn ends, whether it commits or fails, and no messages
   remain queued.
@@ -246,7 +260,7 @@ configurations without Tokio:
 - `SyncGrainCtx<G>`: provides `key`, `id`, `epoch`, `chain_id`, `is_replaying`,
   `state`, `update` (mutating guarded state synchronously without reentrancy
   interleaving), `now_ms`, `effect`, `persist`, `schedule_reminder`,
-  `cancel_reminder`, and `deactivate_on_idle`.
+  `cancel_reminder`, and `deactivate_on_idle`, none of them `async`.
 - `SyncGrainRef<G>`: provides `key`, `call_blocking(req, timeout)`,
   `call_blocking_with_id(req_id, req, timeout)`, and `cast(msg)`.
 
@@ -298,12 +312,15 @@ configurations without Tokio:
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
   `limit` active single-activation grains (stateless worker pools are not
   listed) sorted by `(turns, mailbox_len, memory_bytes,
-  reductions)`, each descending. Each
+  execution_us)`, each descending. Each
   `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
   `"rust_async"`, or `"rust_sync"`), `epoch: u64`, `mailbox_len: u64`,
-  `turns: u64`, `reductions: u64`, and `memory_bytes: u64`. Every grain reports
-  its completed `turns`; `mailbox_len`, `reductions`, and `memory_bytes` are
-  measured for BEAM grains and are `0` for Rust grains. BEAM code reads the
+  `turns: u64`, `execution_us: u64`, `reductions: Option<u64>`, and
+  `memory_bytes: u64`. Every grain reports its completed `turns`; `mailbox_len`,
+  `execution_us` (microseconds its process has spent executing), and
+  `memory_bytes` are measured for BEAM grains and are `0` for Rust grains.
+  `reductions` is `None` (`undefined` in `dreamvm_grain:info/0`) because they are
+  not counted per grain. BEAM code reads the
   backing process of a BEAM grain from the `pid` field of
   `dreamvm_grain:info/0`'s `hot_grains` entries.
 - `call_dynamic_grain<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
@@ -314,7 +331,10 @@ configurations without Tokio:
 - `rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError>`:
   compacts stored old-schema snapshots and journals for a registered grain type
   to its current code schema on the calling thread, returning the number of
-  rewritten grain keys once every stored key has been visited. On an error, keys rewritten before it stay rewritten and a rerun skips them, so
+  rewritten grain keys once every stored key has been visited. Only grains that
+  need a rewrite are fenced. A grain being rewritten starts only once its rewrite
+  is done, so an upcast must not call grains of the type being rewritten. A stored
+  schema newer than the code fails with `GrainError::NewerSchema`. On an error, keys rewritten before it stay rewritten and a rerun skips them, so
   retry once the cause is fixed.
 - `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
   and `semaphore(&self) -> &Arc<ActivationSemaphore>`. Activation admission
@@ -389,7 +409,10 @@ configurations without Tokio:
    tail turn crashed before either record, logged effects `0..=k` replay from
    storage and execution resumes live at step `k + 1`. If the commit or abort
    record cannot be written, the activation stops, and the next activation
-   resumes the turn.
+   resumes the turn. A compaction snapshot is written after the commit record and
+   carries the turn's dedup entry, and a reminder is acknowledged last. Reentrant
+   turns that overlap are each written as one batch when they commit; recovery
+   replays them in commit order, and a snapshot is written once none is running.
 3. **Wake and schema upcast order:** on wake, `GrainHost` compares stored
    `snap.schema` against `options.schema`. If `stored > code`, activation fails
    with `GrainError::NewerSchema { stored, code }`. If `stored < code`,

@@ -184,13 +184,13 @@ impl GrainSpec for WalletGrain {
                 // crash happens before the journal write commits.
                 let idempotency_key = format!("withdraw:{withdrawal_id}:{cents}");
                 let receipt_tag: String =
-                    ctx.effect(|| Ok(format!("rcpt:{idempotency_key}")))?;
+                    ctx.effect(|| Ok(format!("rcpt:{idempotency_key}"))).await?;
 
-                let _rem_id = ctx.schedule_reminder(
-                    "monthly_statement",
-                    ReminderSchedule::OneShot { due_epoch_ms: statement_due_ms },
-                    receipt_tag.as_bytes().to_vec(),
-                )?;
+                let schedule = ReminderSchedule::OneShot { due_epoch_ms: statement_due_ms };
+                let payload = receipt_tag.as_bytes().to_vec();
+                let _rem_id = ctx
+                    .schedule_reminder("monthly_statement", schedule, payload)
+                    .await?;
 
                 // Change local state last, once every step that can fail has run.
                 Ok(Some(ctx.update(|s| {
@@ -236,46 +236,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A turn that returns `Err` is not committed, and recovery skips it. Rust grains
-do not roll back the live state, though: changes already made with
-`ctx.update` stay in the running grain, and later turns build on them, until
-the grain is reactivated from storage without them. The caller gets the
-`GrainError`, and a call retried with the same `RequestId` runs again. Do every
-step that can fail first and change local state last, as `Withdraw` does above.
-(Erlang and Elixir grains differ here: a failed turn's state changes are
-dropped at once; see [failed BEAM turns](#failed-beam-turns).)
+A turn that returns `Err` is not committed: recovery skips it, the running
+grain goes back to the state it had before the turn, and the caller gets the
+`GrainError`. A call retried with the same `RequestId` runs again. Only the
+grain's own state is put back, so do every step that can fail first and change
+local state last, as `Withdraw` does above. (An Erlang or Elixir grain keeps the
+error reply for such a retry instead; see
+[failed BEAM turns](#failed-beam-turns).)
+
+With `ReentrancyPolicy::CallChain` or `Interleave`, another turn can run while
+one waits on an outbound call:
+
+- `ctx.update` is visible to the other turn at once. If the turn that made the
+  change then fails, its change is undone only when no other turn has changed
+  the state since. Otherwise the newer state, which was built on it, stays.
+- In `Journal` mode, turns that overlap are journaled in the order they commit,
+  and recovery replays them one after another in that order. To keep that replay
+  short, the grain writes a snapshot as soon as no turn is running. After a crash
+  before that snapshot, a turn that read another turn's uncommitted change can
+  replay to a different state, so use interleaving where the order of turns does
+  not change the result.
 
 ### Key `GrainCtx` operations
 
 - `ctx.state(|s| ...)` and `ctx.update(|s| ...)`: synchronous closures for
   reading and mutating state safely without holding a borrow across `.await`.
+  Using `ctx.state`, `ctx.update`, or `ctx.persist` inside one of these closures
+  panics.
 - `ctx.call_grain::<Target, _>(&id, req).await`: calls another grain while
   forwarding the active call chain for deadlock-free `A -> B -> A` reentrancy,
   with a `RequestId` unique to the call, and recording the reply or error in
   `Journal` mode. An error from the target, even `StaleEpoch` or
   `MinorityPartition`, is only that call's result; it does not stop the caller.
-- `ctx.effect(|| -> Result<T, GrainError> { ... })` and `ctx.now_ms()`: run a
-  synchronous external side effect or read epoch milliseconds, persist the
-  returned value or error in the journal, and replay that recorded outcome
+- `ctx.effect(|| -> Result<T, GrainError> { ... }).await`,
+  `ctx.effect_async(|| async { ... }).await`, and `ctx.now_ms().await`: run a
+  synchronous or async external side effect or read epoch milliseconds, persist
+  the returned value or error in the journal, and replay that recorded outcome
   verbatim across subsequent wakes and crash recoveries. If the process or host crashes before
   the journal write commits, the callback runs again on recovery, so external
   side effects (such as charging a card or issuing a payment) should carry a
   deterministic idempotency key. If a turn diverges from recorded effects
   during replay, activation fails with
-  `GrainError::Storage(StorageError::CorruptData(..))`.
-- `ctx.persist()`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
+  `GrainError::Storage(StorageError::CorruptData(..))`. Run a journaled turn's
+  effects and calls one at a time: a second one started while the first runs
+  (with `join!`, for example) is refused, because replay could not tell them
+  apart. To run work concurrently, do it inside one `effect_async`, whose inner
+  effects and calls are part of it. Put a timeout inside the effect as well:
+  dropping the effect while its result is being written stops the activation.
+- `ctx.persist().await`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
   or compacts the journal into a fresh snapshot when the current turn commits
   (`DurabilityMode::Journal`). The journaled turn is durable once it commits, so
   a failed compaction does not fail it: the call keeps its reply and the next
-  committed turn writes the snapshot. The same holds when the turn is replayed
+  turn to finish writes the snapshot. The same holds when the turn is replayed
   as the grain wakes: the activation still starts. A turn that fails drops its
   request.
-- `ctx.schedule_reminder(name, schedule, payload)` and
-  `ctx.cancel_reminder(reminder_id)`: manage durable `OneShot` and `Repeating`
+- `ctx.schedule_reminder(name, schedule, payload).await` and
+  `ctx.cancel_reminder(reminder_id).await`: manage durable `OneShot` and `Repeating`
   timers. Journal replay passes the original reminder metadata and firing time,
   and committed deliveries retry storage acknowledgements without re-running
   the handler. Reminders belong to the main copy: a turn running on a branch
-  (while its node is cut off) gets `GrainError::MinorityPartition` instead.
+  (while its node is cut off) gets `GrainError::MinorityPartition` instead, and
+  a reminder due on a cut-off node waits for the majority. Reminders are stored
+  whatever the grain's durability. With `DurabilityMode::None` or `Snapshot`,
+  each one is acknowledged as soon as its handler succeeds, so a crash right
+  after that keeps the acknowledgement and loses the handler's unsaved state
+  changes.
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
   ends, whether it commits or fails, and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
@@ -284,6 +309,9 @@ dropped at once; see [failed BEAM turns](#failed-beam-turns).)
 - `const MERGE: Option<MergeFn<Self::State>>`: required when
   `PartitionPolicy::Availability` is selected (`register_grain` rejects missing
   handlers at startup with `GrainError::MissingMergeHandler`).
+
+`SyncGrainCtx` has the same operations without `.await`, except `effect_async`
+and calls to other grains.
 
 ## Write a synchronous `SyncGrainSpec` in Rust
 
@@ -460,15 +488,18 @@ handle_cast(passivate_now, Count) ->
   `{error, {invalid_key, Reason}}`.
 - `call({GrainType, GrainId}, Request)` and `call({GrainType, GrainId}, Request, TimeoutOrOpts)`:
   invoke a grain by identity (accepting optional `request_id` for deduplication).
+  A `handle_call/3` that returns `noreply` or `{noreply, NewState}` answers its
+  caller with `ok`; there is no later reply to send.
 - `cast({GrainType, GrainId}, Message)`: send an asynchronous cast, waking the
   grain if cold.
 - `state()` and `put_state(NewState)`: read or update the actor-owned state cell
   during a turn; `put_state` applies immediately and the updated state persists
   when the turn commits.
 - `persist()` and `persist(NewState)`: write a fenced snapshot mid-turn with
-  `durability => snapshot`. With `durability => journal` they compact the
+  `durability => snapshot`. If that write fails, they return `{error, Reason}`
+  and `state()` is unchanged. With `durability => journal` they compact the
   journal into a snapshot when the turn commits; as in Rust, a failed
-  compaction leaves the turn's reply standing and the next committed turn
+  compaction leaves the turn's reply standing and the next turn to finish
   writes the snapshot.
 - `effect(Label, Fun)`: run `Fun`, journal its return value, and replay the
   recorded result during `journal` crash recovery (pass a deterministic
@@ -490,7 +521,8 @@ handle_cast(passivate_now, Count) ->
   activation resumes the turn.
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
   manage durable timers from inside a grain turn. A turn running on a branch
-  (while its node is cut off) gets `{error, minority_partition}` instead.
+  (while its node is cut off) gets `{error, minority_partition}` instead, and a
+  reminder due there waits until the node is back in the majority.
 - `passivate()`: request cooperative passivation once the current turn ends,
   whether it commits or fails.
   If the optional `passivate/1` callback returns `{error, Reason}` or raises,
@@ -504,10 +536,20 @@ handle_cast(passivate_now, Count) ->
   current code schema in bounded batches in the calling process, returning
   `{ok, RewrittenKeys}` once every stored key has been visited. A grain stored
   only as a journal is rewritten through `upcast_entry/2` alone and keeps having
-  no snapshot, so `activate/2` is not called. On `{error, Reason}`, keys rewritten before the error
+  no snapshot, so `activate/2` is not called. A grain being rewritten starts
+  only once its rewrite is done, so `upcast/2` and `upcast_entry/2` must not call
+  grains of the type being rewritten. A stored schema newer than the code fails
+  with `{error, {newer_schema, Stored, Code}}`. On `{error, Reason}`, keys
+  rewritten before the error
   stay rewritten and a rerun skips them, so retry once the cause is fixed.
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
-  stale-epoch fencing counts, reminder backlogs, and hot grains.
+  stale-epoch fencing counts, reminder backlogs, and hot grains. Each
+  `hot_grains` entry gives `execution_us`, the microseconds the grain's process
+  has spent executing; `reductions` is `undefined`, as they are not counted per
+  grain.
+
+With `partition => consistency` or `{consistency, TtlMs}`, a `lease_ttl` option
+sets the lease and wins over `TtlMs`.
 
 **Avoiding lost updates during reentrant BEAM calls:** under
 `reentrancy => none`, only one turn runs at a time, so returning
@@ -536,10 +578,9 @@ meanwhile. Recovery skips the failed turn, and a call retried with the same
 `request_id` gets the same error reply without running again. A call whose
 reply or error reply is too large for the grain store fails with
 `{error, reply_too_large}`, for the caller and for retries, and its state
-changes are dropped. A failed reminder occurrence is delivered again. Rust
-grains keep a failed turn's live
-changes until they are reactivated instead; see the
-[Rust `GrainSpec` section](#write-an-async-grainspec-in-rust).
+changes are dropped. A reply that cannot be stored or sent, such as a fun, also
+fails the call and drops the turn's changes; the activation stops, and the next
+call starts a new one. A failed reminder occurrence is delivered again.
 
 ### Call BEAM grains from Rust (`call_dynamic_grain` and `cast_dynamic_grain`)
 
@@ -583,14 +624,21 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
   VM share an adapter automatically when their `storage_dir` resolves to the
   same directory).
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
-  `append_journal`, `replace_snapshot_and_journal`, reminder persistence, and
-  branch persistence against SQLite, PostgreSQL, or FoundationDB while
+  `append_journal`, `replace_snapshot_and_journal`, the conditional fences
+  `fence_bump_and_load_if_rewrite_needed` and `fence_bump_and_snapshot_if_epoch`,
+  reminder persistence, and branch persistence against SQLite, PostgreSQL, or
+  FoundationDB while
   preserving DREAM's epoch-fencing contract. `merge_branches` must be one
   transaction: check the branches are unchanged, write the snapshot, delete the
   branches, and remember their IDs so a later `put_branch` for one of them
   fails. `replace_snapshot_and_journal` must also be one transaction: schema
   rewrite replaces a key's snapshot and its whole retained journal with it, so
-  a failure must leave the old records in place. `store_id` names the stored
+  a failure must leave the old records in place.
+  `fence_bump_and_load_if_rewrite_needed` must not fence a grain that needs no
+  rewrite, and `ack_or_advance_reminder` must change nothing unless the stored
+  deadline is the one being acknowledged; the
+  [adapter contract](../reference/rust-sdk/grains.md#storage-adapter-contract-grainstorageadapter)
+  gives each method's rules. `store_id` names the stored
   records: create a random 128-bit ID (a UUID, for example) once, when the
   adapter first initializes its database, keep it there, and return it as
   `StoreId::Shared(id)` from then on, so every node that reaches the same
@@ -757,7 +805,8 @@ Running `dreamvm top --grains` without `--node` boots an ephemeral local VM
 instead of attaching to an existing daemon. `--grains` reports registered grain
 types, active resident and forwarder counts, total activations and
 passivations, active durable reminders, stale-epoch and quorum-lease fencing
-events, and hot grains ranked by turns, mailbox depth, reductions, and memory
-(Rust grains report turns only; the other three are measured for BEAM grains).
+events, and hot grains ranked by turns, mailbox depth, memory, and execution
+time (Rust grains report turns only; the other three are measured for BEAM
+grains).
 For storage layout, fast-lane transfer frames, and admission internals, see the
 [grains Rust SDK contract](../reference/rust-sdk/grains.md).
