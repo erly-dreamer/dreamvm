@@ -1838,37 +1838,34 @@ fn resolve_vm_config(
     slice_reductions: Option<String>,
 ) -> Result<dreamvm_host_runtime::config::VmConfig, String> {
     use dreamvm_host_runtime::config::{
-        CliOverrides, EnvOverrides, SlicePolicyConfig, VmFlags, resolve_from_unified,
+        ManifestSearch, SlicePolicyConfig, SubcommandKind, UnifiedCliOverrides,
+        UnifiedEnvOverrides, VmFlags, load_and_resolve_unified,
     };
 
-    let slice_policy = slice_reductions
-        .as_deref()
-        .map(SlicePolicyConfig::parse)
-        .transpose()
-        .map_err(|e| format!("--slice-reductions: {e}"))?;
-
-    let (manifest_dir, unified) = daemon_cmd::config::load_unified_for_runtime(
-        manifest,
-        config,
-        profile,
-        dreamvm_host_runtime::config::unified::SubcommandKind::Run,
-    )
-    .map_err(|e| e.to_string())?;
-    let cli = CliOverrides {
+    let cli = UnifiedCliOverrides {
+        profile: profile.map(str::to_owned),
+        manifest_path: manifest.map(Path::to_path_buf),
+        config_path: config.map(Path::to_path_buf),
         log_level,
-        slice_reductions: slice_policy,
-        ..CliOverrides::default()
+        slice_reductions: slice_reductions
+            .as_deref()
+            .map(SlicePolicyConfig::parse)
+            .transpose()
+            .map_err(|e| format!("--slice-reductions: {e}"))?,
+        ..UnifiedCliOverrides::default()
     };
-    let env = EnvOverrides::from_env().map_err(|error| error.to_string())?;
-    let cfg = resolve_from_unified(
+    let env = UnifiedEnvOverrides::from_process_env().map_err(|error| error.to_string())?;
+    let loaded = load_and_resolve_unified(
+        Path::new("."),
+        ManifestSearch::StartDirOnly,
+        SubcommandKind::Run,
         &cli,
         &env,
-        Some((&unified, manifest_dir.as_path())),
-        false,
-        None,
-        &VmFlags::default(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|error| error.to_string())?;
+    let cfg = loaded
+        .resolved
+        .to_vm_config(&loaded.dir, &VmFlags::default(), None);
     if let Some(raw_otp) = std::env::var_os("DREAMVM_OTP_ROOT").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(&raw_otp);
         if !p.is_dir() {

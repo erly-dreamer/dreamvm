@@ -77,28 +77,30 @@ pub use seed::{
 pub use unified::{
     BeamBuildSpec, BeamProjectKind, BuildAllocator, BuildCodegen, BuildTable, ByteSize,
     ClusterTopology, ConfigOverlay, ConfigRung, DetectedProjectLayout, DevTable, DistTransport,
-    DurationSpec, EffectiveDreamConfig, EffectiveJsonValue, EffectiveSettingEntry, LimitsTable,
-    LoadedConfig, ManifestSearch, MixBuild, NodeTable, NodeTlsTable, ObservabilityTable,
-    ProjectApplicationSpec, ProjectRoot, ProjectRuntime, ProjectTable, ResolvedDreamConfig,
-    RustBuildTool, RustTable, SubcommandKind, TestSimScenarioSpec, TestTable, ToolchainTable,
-    TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedCrashdumpTable,
+    DurationSpec, EffectiveDreamConfig, EffectiveJsonValue, EffectiveSettingEntry, LaunchContext,
+    LaunchOverrides, LimitsTable, LoadedConfig, ManifestSearch, MixBuild, NodeTable, NodeTlsTable,
+    ObservabilityTable, ProjectApplicationSpec, ProjectRoot, ProjectRuntime, ProjectTable,
+    RedactedTomlError, ReleaseConfigDefaults, ReleaseDistribution, ResolvedDreamConfig,
+    RustBuildTool, RustTable, SubcommandKind, TestSimScenarioSpec, TestTable, TomlErrorClass,
+    ToolchainTable, TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedCrashdumpTable,
     UnifiedDreamToml, UnifiedEnvOverrides, UnifiedEpmdMode, UnifiedLoggingTable,
     UnifiedResolveInputs, VmRuntimeTable, detect_project_layout, discover_project_root,
-    generate_starter_dream_toml, host_target_triple, init_dreamvm_toml_in_dir,
-    load_and_resolve_unified, render_starter_dream_toml, resolve_unified, target_key_specificity,
+    generate_starter_dream_toml, host_target_triple, init_dreamvm_toml_in_dir, is_sensitive_field,
+    load_and_resolve_launch, load_and_resolve_unified, render_starter_dream_toml, resolve_launch,
+    resolve_unified, target_key_specificity,
 };
 pub use vm_args::{
     parse_scheduler_arg, parse_scheduler_percentage_arg, parse_vm_flags, parse_vm_flags_checked,
-    report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag, vm_arg_value,
+    project_launch_stream, report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag,
+    vm_arg_value,
 };
 pub use vm_config::{
-    BareNameHostError, BootConfig, BootMode, BreakMode, CliOverrides, ConfigError, CookieMode,
+    BareNameHostError, BootConfig, BootMode, BreakMode, ConfigError, CookieMode, CookieSource,
     CrashdumpConfig, CrashdumpFormat, DEFAULT_SLICE_REDUCTIONS, DistConfig, DistTlsParams,
-    DistTlsVerify, EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode, HealthConfig,
-    LoggingConfig, NodeNameMode, NodeTableGcDelay, PrintableRange, SchedulerBindType,
+    DistTlsVerify, EpmdMode, FilenameEncoding, FilenameWarningMode, HealthConfig, LoggingConfig,
+    NodeNameMode, NodeTableGcDelay, PrintableRange, ReleaseConfig, SchedulerBindType,
     SchedulerConfig, SecurityConfig, SlicePolicyConfig, TimeWarpMode, VmConfig, VmCoverageMode,
-    VmFlags, WarningMap, bare_name_host_part, node_name_contradicts_domain, resolve_from_unified,
-    substitute_env_vars,
+    VmFlags, WarningMap, bare_name_host_part, node_name_contradicts_domain, substitute_env_vars,
 };
 
 pub use crate::config_pins::*;
@@ -118,15 +120,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let cfg = resolve_from_unified(
-            &CliOverrides::default(),
-            &EnvOverrides::default(),
-            Some((&resolved, Path::new("."))),
-            false,
-            None,
-            &VmFlags::default(),
-        )
-        .unwrap();
+        let cfg = resolved.to_vm_config(Path::new("."), &VmFlags::default(), None);
         assert_eq!(cfg.logging.level, "info");
     }
 }

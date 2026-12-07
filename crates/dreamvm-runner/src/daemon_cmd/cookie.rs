@@ -100,6 +100,65 @@ pub(super) fn resolve_bad_perm_cookie(
     }
 }
 
+/// Read the cookie file the configuration selected, if it selected one.
+///
+/// `[node] cookie_file` must be readable and owner-only. `releases/COOKIE` may
+/// be absent, which leaves OTP's home-directory search in charge; Mix writes it
+/// with ordinary permissions, so only its content is checked. No diagnostic
+/// repeats file content.
+pub(super) fn read_selected_cookie(
+    resolved: &mut ResolvedDreamConfig,
+    manifest_dir: &Path,
+) -> Result<(), DaemonError> {
+    use erly_epmd::cookie::CookieError;
+
+    let cookie = match &resolved.effective.cookie_source {
+        CookieSource::CookieFile => {
+            let configured = resolved
+                .effective
+                .cookie_file
+                .as_deref()
+                .unwrap_or(Path::new(""));
+            let path = resolved.anchor_path("node.cookie_file", configured, manifest_dir);
+            let cookie = erly_epmd::cookie::read_from_path(&path).map_err(|error| {
+                let problem = match error {
+                    CookieError::NotFound => "the file does not exist".to_owned(),
+                    CookieError::Io { source } => format!("cannot read the file: {source}"),
+                    CookieError::NotRegularFile { .. } => "it is not a regular file".to_owned(),
+                    CookieError::BadPermissions { mode } => format!(
+                        "other users can access it (mode {mode:#o}); fix with: chmod 0600 <file>"
+                    ),
+                    CookieError::EmptyCookie => "the file is empty".to_owned(),
+                    _ => "the content is not a valid cookie (redacted)".to_owned(),
+                };
+                DaemonError::usage(format!("[node] cookie_file {}: {problem}", path.display()))
+            })?;
+            Some(cookie.as_atom().as_str().to_owned())
+        }
+        CookieSource::ReleaseFile(path) => {
+            let failed = |problem: &dyn std::fmt::Display| {
+                DaemonError::usage(format!("release cookie {}: {problem}", path.display()))
+            };
+            match std::fs::read(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(failed(&format_args!("cannot read the file: {error}"))),
+                Ok(bytes) => {
+                    let text = std::str::from_utf8(&bytes)
+                        .map_err(|_| failed(&"the content is not UTF-8 (redacted)"))?
+                        .trim();
+                    if text.is_empty() {
+                        return Err(failed(&"the file is empty"));
+                    }
+                    Some(text.to_owned())
+                }
+            }
+        }
+        _ => return Ok(()),
+    };
+    resolved.set_cookie_from_file(cookie);
+    Ok(())
+}
+
 /// Print the startup banner: node name, version, OTP-compat line.
 pub(super) fn print_banner(config: &VmConfig) {
     let node = config.node.as_deref().unwrap_or("nonode@nohost");
@@ -173,4 +232,82 @@ pub(super) fn resolve_configured_cookie(config: &VmConfig) -> Result<String, Dae
         },
     };
     Ok(cookie)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use dreamvm_host_runtime::config::{
+        LaunchContext, ReleaseConfigDefaults, UnifiedDreamToml, UnifiedResolveInputs,
+        resolve_launch, resolve_unified,
+    };
+
+    use super::*;
+
+    fn write(path: &Path, bytes: &[u8], mode: u32) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_configured_cookie_file_is_read_or_refused_without_showing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret");
+        let read = || {
+            let toml = UnifiedDreamToml::parse("[node]\ncookie_file = \"secret\"\n").unwrap();
+            let mut resolved = resolve_unified(&UnifiedResolveInputs {
+                base_file: Some(toml),
+                ..Default::default()
+            })
+            .unwrap();
+            read_selected_cookie(&mut resolved, dir.path())
+                .map(|()| resolved.effective.cookie)
+                .map_err(|error| format!("{error} {error:?}"))
+        };
+        assert!(read().unwrap_err().contains("does not exist"));
+        write(&path, b"hunter2\n", 0o600);
+        assert_eq!(read().unwrap().as_deref(), Some("hunter2"));
+        for (bytes, mode) in [
+            (&b"hunter2"[..], 0o644),
+            (b"", 0o600),
+            (b"hunter2\xff", 0o600),
+        ] {
+            std::fs::remove_file(&path).unwrap();
+            write(&path, bytes, mode);
+            let error = read().unwrap_err();
+            assert!(error.contains("cookie_file"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_a_missing_release_cookie_falls_through_to_the_home_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("COOKIE");
+        let read = || {
+            let release = LaunchContext {
+                release: Some(ReleaseConfigDefaults {
+                    cookie_path: path.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut resolved = resolve_launch(&UnifiedResolveInputs::default(), &release).unwrap();
+            read_selected_cookie(&mut resolved, dir.path())
+                .map(|()| (resolved.effective.cookie, resolved.effective.cookie_source))
+                .map_err(|error| format!("{error} {error:?}"))
+        };
+        assert_eq!(read().unwrap(), (None, CookieSource::HomeFile));
+        write(&path, b"hunter2\n", 0o644);
+        assert_eq!(read().unwrap().0.as_deref(), Some("hunter2"));
+        for bytes in [&b"\n"[..], b"hunter2\xff"] {
+            write(&path, bytes, 0o644);
+            let error = read().unwrap_err();
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read().unwrap_err().contains("cannot read the file"));
+    }
 }

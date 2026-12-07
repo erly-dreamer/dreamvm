@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! `vm.args` projection into [`super::CliOverrides`].
+//! `erl` flag parsing and projection.
 //!
 //! `vm.args` is OTP's release-time argument file: the lines in it are exactly
 //! the flags `erl` would otherwise take on its command line (`erl -args_file
@@ -11,7 +11,7 @@
 //! `--name` flag. The `-pa`/`-pz` entries are projected to code-path
 //! directories through the same code-server resolver; this module projects the
 //! remaining VM knobs. When both an explicit CLI flag and a `vm.args` entry
-//! are present, the explicit flag wins (see [`CliOverrides::merge_over`]).
+//! are present, the explicit flag wins.
 //!
 //! OTP's `erl` consults `vm.args` via `-args_file`; `-name`/`-sname` set the
 //! node name and `-setcookie` the distribution cookie. Generic `-Name Value`
@@ -21,7 +21,7 @@
 use erly_release::config::{VmArgs, VmFlag};
 
 use super::{
-    BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, NodeNameMode,
+    BootMode, BreakMode, ConfigError, FilenameEncoding, LaunchOverrides, NodeNameMode,
     NodeTableGcDelay, PrintableRange, SchedulerBindType, TimeWarpMode, VmCoverageMode, VmFlags,
     WarningMap, substitute_env_vars,
 };
@@ -74,105 +74,49 @@ fn our_cookie(args: &VmArgs) -> Option<String> {
     first.args.first().cloned().or_else(no_cookie)
 }
 
-impl CliOverrides {
-    /// Project a parsed `vm.args` into CLI-rung overrides.
-    ///
-    /// Recognised flags:
-    /// - `-name` / `-sname` -> [`CliOverrides::node`]. When both forms are
-    ///   present, `-sname` wins regardless of source order, matching OTP's
-    ///   `inet_config:erl_dist_mode/0`; the first value of that form wins.
-    ///   `${VAR}` references in the value are substituted against the process
-    ///   environment (k8s downward-API pattern; unknown vars are left as the
-    ///   literal `${VAR}`).
-    /// - `-setcookie` -> [`CliOverrides::cookie`], under OTP's multiplicity
-    ///   rule rather than first-wins: a single arity-1 occurrence sets the
-    ///   cookie and any other combination behaves as though the flag were
-    ///   absent, exactly as `auth:init_setcookie/3` does.
-    /// - `-mode interactive | embedded` -> [`CliOverrides::boot_mode`]. Unknown
-    ///   values are stored as `None` (the resolver will use the default); the
-    ///   caller is responsible for surfacing the error if needed (the raw
-    ///   string is available via [`vm_arg_value`] for diagnostic purposes).
-    ///   An empty first occurrence selects interactive mode, even when a later
-    ///   occurrence says embedded. Multiple values fail startup validation.
-    ///
-    /// Code-path flags (`-pa`/`-pz`) and the log level are NOT projected here:
-    /// `-pa`/`-pz` feed the code-server resolver directly, while the CLI layer
-    /// resolves logging from OTP's `kernel` application environment (`sys.config`
-    /// and `-kernel logger_level LEVEL`). Unrecognised flags are available via
-    /// [`vm_arg_value`].
-    pub fn from_vm_args(args: &VmArgs) -> Self {
-        let first_value = |name: &str| {
-            args.flags_named(name)
-                .find_map(|f| f.args.first().cloned())
-                .filter(|s| !s.is_empty())
-        };
-        // Apply ${VAR} substitution to the node name so vm.args entries like
-        // `-name myapp-${POD_IP}@cluster.local` work with the k8s downward API.
-        let (node_raw, node_name_mode) = if let Some(node) = first_value("-sname") {
-            (Some(node), Some(NodeNameMode::Short))
-        } else if let Some(node) = first_value("-name") {
-            (Some(node), Some(NodeNameMode::Long))
-        } else {
-            (None, None)
-        };
-        // `-mode interactive | embedded` -- first occurrence wins (OTP takes the
-        // first `-mode` flag, `erl` does not stack them).
-        let boot_mode =
-            args.flags_named("-mode")
-                .next()
-                .and_then(|flag| match flag.args.as_slice() {
-                    [value] => BootMode::parse(value),
-                    _ => Some(BootMode::Interactive),
-                });
-        CliOverrides {
-            node: node_raw
-                .map(|v| substitute_env_vars(&v))
-                .filter(|v| !v.is_empty()),
-            node_name_mode,
-            cookie: our_cookie(args),
-            log_level: None,
-            // No `vm.args` flag projects to the EPMD address (OTP carries it as
-            // the `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT` environment, not a `-flag`);
-            // the daemon's `--epmd-address` is the explicit CLI rung.
-            epmd_address: None,
-            // No `vm.args` flag projects to the EPMD mode; the daemon's
-            // `--epmd-mode` is the explicit CLI rung (and `DREAMVM_EPMD_MODE` the
-            // env rung).
-            epmd_mode: None,
-            boot_mode,
-            // No `vm.args` flag projects to the health probe bind address; it
-            // is a DREAM-only knob (no OTP equivalent). The daemon's
-            // `--healthz-addr` is the explicit CLI rung.
-            health_bind: None,
-            // No `vm.args` flag for crashdump format; the daemon's
-            // `--crashdump-format` is the explicit CLI rung.
-            crashdump_format: None,
-            slice_reductions: None,
-        }
-    }
-
-    /// Merge `self` over `lower`: a field set in `self` wins; an unset field
-    /// falls through to `lower`. Used to layer explicit CLI flags (`self`)
-    /// over a `vm.args` projection (`lower`) at the same precedence rung,
-    /// with the explicit flag taking priority.
-    pub fn merge_over(self, lower: CliOverrides) -> CliOverrides {
-        let (node, node_name_mode) = if self.node.is_some() {
-            (self.node, self.node_name_mode)
-        } else {
-            (lower.node, lower.node_name_mode)
-        };
-        CliOverrides {
-            node,
-            node_name_mode,
-            cookie: self.cookie.or(lower.cookie),
-            log_level: self.log_level.or(lower.log_level),
-            epmd_address: self.epmd_address.or(lower.epmd_address),
-            epmd_mode: self.epmd_mode.or(lower.epmd_mode),
-            boot_mode: self.boot_mode.or(lower.boot_mode),
-            health_bind: self.health_bind.or(lower.health_bind),
-            crashdump_format: self.crashdump_format.or(lower.crashdump_format),
-            slice_reductions: self.slice_reductions.or(lower.slice_reductions),
-        }
+/// Project the node settings of a complete `erl` flag stream.
+///
+/// `args` must hold every source of the launch in order (`vm.args`,
+/// environment flags, command line): OTP counts `-setcookie` across all of
+/// them, so projecting the sources separately would honour a cookie OTP
+/// cancels.
+///
+/// - `-sname` beats `-name` regardless of order, as in
+///   `inet_config:erl_dist_mode/0`, and the first non-empty value of the
+///   winning form is the node name. `${VAR}` references in it are substituted
+///   from the process environment.
+/// - `-setcookie` follows OTP's multiplicity rule: one occurrence with one
+///   value sets this node's cookie, and any other combination acts as though
+///   the flag were absent.
+/// - The first `-mode` selects the boot mode. An empty one selects
+///   interactive mode; an unknown value is left unset for
+///   [`validate_mode_flag`] to report.
+///
+/// Code paths (`-pa`, `-pz`) feed the code server directly, and the log level
+/// comes from the `kernel` application environment, so neither appears here.
+pub fn project_launch_stream(args: &VmArgs) -> LaunchOverrides {
+    let node = [
+        ("-sname", NodeNameMode::Short),
+        ("-name", NodeNameMode::Long),
+    ]
+    .into_iter()
+    .find_map(|(flag, mode)| {
+        args.flags_named(flag)
+            .find_map(|f| f.args.first().filter(|name| !name.is_empty()))
+            .map(|name| (substitute_env_vars(name), mode))
+    })
+    .filter(|(name, _)| !name.is_empty());
+    let boot_mode = args
+        .flags_named("-mode")
+        .next()
+        .and_then(|flag| match flag.args.as_slice() {
+            [value] => BootMode::parse(value),
+            _ => Some(BootMode::Interactive),
+        });
+    LaunchOverrides {
+        node,
+        cookie: our_cookie(args),
+        boot_mode,
     }
 }
 
@@ -759,9 +703,9 @@ fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Opt
 /// `minimal`). Returns [`ConfigError::BadBootMode`] for an unrecognised value
 /// or multiple values.
 ///
-/// Call this after [`CliOverrides::from_vm_args`] on the startup path whenever
+/// Call this beside [`project_launch_stream`] on the startup path whenever
 /// an unrecognised `-mode` should be a hard error rather than a silent default.
-/// The validation is split out from `from_vm_args` so that callers that
+/// The validation is split out from the projection so that callers that
 /// intentionally accept unknown values (test harnesses, advisory defaults) are
 /// not forced to handle the error.
 ///
@@ -824,7 +768,7 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
 ///   should be specified, not both"}`.
 ///
 /// Like [`validate_mode_flag`], this is split out of the infallible
-/// [`CliOverrides::from_vm_args`] projection so the startup path can surface the
+/// [`project_launch_stream`] projection so the startup path can surface the
 /// conflict as a hard error while quiet paths ignore it. The boot path stores
 /// the `Ok(Some(_))` / `Ok(None)` result into
 /// [`super::DistConfig::epmd_module`].
@@ -905,13 +849,13 @@ mod tests {
     fn empty_first_mode_occurrence_remains_interactive() {
         let args = parse("-mode\n-mode embedded\n");
         assert_eq!(
-            CliOverrides::from_vm_args(&args).boot_mode,
+            project_launch_stream(&args).boot_mode,
             Some(BootMode::Interactive)
         );
         assert!(validate_mode_flag(&args).is_ok());
         let args = parse("-mode embedded extra\n");
         assert_ne!(
-            CliOverrides::from_vm_args(&args).boot_mode,
+            project_launch_stream(&args).boot_mode,
             Some(BootMode::Embedded)
         );
         assert!(validate_mode_flag(&args).is_err());
@@ -920,9 +864,11 @@ mod tests {
     #[test]
     fn name_and_setcookie_project_to_overrides() {
         let args = parse("-name dream@host\n-setcookie s3cret\n");
-        let cli = CliOverrides::from_vm_args(&args);
-        assert_eq!(cli.node.as_deref(), Some("dream@host"));
-        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Long));
+        let cli = project_launch_stream(&args);
+        assert_eq!(
+            cli.node,
+            Some(("dream@host".to_owned(), NodeNameMode::Long))
+        );
         assert_eq!(cli.cookie.as_deref(), Some("s3cret"));
     }
 
@@ -937,22 +883,19 @@ mod tests {
     #[test]
     fn duplicate_setcookie_cancels_like_otp() {
         let args = parse("-setcookie dream_corpus_cookie\n-setcookie dream_corpus_cookie\n");
-        assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
+        assert_eq!(project_launch_stream(&args).cookie, None);
     }
 
     #[test]
     fn differing_duplicate_setcookie_also_cancels() {
         let args = parse("-setcookie first\n-setcookie second\n");
-        assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
+        assert_eq!(project_launch_stream(&args).cookie, None);
     }
 
     #[test]
     fn explicit_empty_cookie_is_not_an_absent_argument() {
         let args = parse("-setcookie \"\"\n");
-        assert_eq!(
-            CliOverrides::from_vm_args(&args).cookie.as_deref(),
-            Some("")
-        );
+        assert_eq!(project_launch_stream(&args).cookie.as_deref(), Some(""));
     }
 
     #[test]
@@ -963,12 +906,12 @@ mod tests {
             "-nocookie\n-setcookie first\n-setcookie second\n",
         ] {
             assert_eq!(
-                CliOverrides::from_vm_args(&parse(text)).cookie.as_deref(),
+                project_launch_stream(&parse(text)).cookie.as_deref(),
                 Some("nocookie")
             );
         }
         assert_eq!(
-            CliOverrides::from_vm_args(&parse("-nocookie\n-setcookie \"\"\n"))
+            project_launch_stream(&parse("-nocookie\n-setcookie \"\"\n"))
                 .cookie
                 .as_deref(),
             Some("")
@@ -981,10 +924,7 @@ mod tests {
     #[test]
     fn per_node_setcookie_does_not_cancel_our_own() {
         let args = parse("-setcookie ours\n-setcookie other@host theirs\n");
-        assert_eq!(
-            CliOverrides::from_vm_args(&args).cookie.as_deref(),
-            Some("ours")
-        );
+        assert_eq!(project_launch_stream(&args).cookie.as_deref(), Some("ours"));
     }
 
     /// A bare `-setcookie` with no value is an arity-0 occurrence: OTP counts
@@ -992,50 +932,47 @@ mod tests {
     #[test]
     fn bare_setcookie_cancels_a_real_one() {
         let args = parse("-setcookie\n-setcookie ours\n");
-        assert_eq!(CliOverrides::from_vm_args(&args).cookie, None);
+        assert_eq!(project_launch_stream(&args).cookie, None);
     }
 
     #[test]
     fn sname_is_accepted_as_node() {
         let args = parse("-sname dream\n");
-        let cli = CliOverrides::from_vm_args(&args);
-        assert_eq!(cli.node.as_deref(), Some("dream"));
-        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Short));
+        let cli = project_launch_stream(&args);
+        assert_eq!(cli.node, Some(("dream".to_owned(), NodeNameMode::Short)));
     }
 
     #[test]
     fn sname_takes_precedence_over_name_when_name_appears_first() {
         let args = parse("-name long@host\n-sname short\n");
-        let cli = CliOverrides::from_vm_args(&args);
-        assert_eq!(cli.node.as_deref(), Some("short"));
-        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Short));
+        let cli = project_launch_stream(&args);
+        assert_eq!(cli.node, Some(("short".to_owned(), NodeNameMode::Short)));
     }
 
     #[test]
     fn sname_takes_precedence_over_name_when_sname_appears_first() {
         let args = parse("-sname short\n-name long@host\n");
-        let cli = CliOverrides::from_vm_args(&args);
-        assert_eq!(cli.node.as_deref(), Some("short"));
-        assert_eq!(cli.node_name_mode, Some(NodeNameMode::Short));
+        let cli = project_launch_stream(&args);
+        assert_eq!(cli.node, Some(("short".to_owned(), NodeNameMode::Short)));
     }
 
     #[test]
     fn first_value_of_the_selected_node_name_form_wins() {
-        let sname = CliOverrides::from_vm_args(&parse("-sname first\n-sname second\n"));
-        assert_eq!(sname.node.as_deref(), Some("first"));
-        assert_eq!(sname.node_name_mode, Some(NodeNameMode::Short));
+        let sname = project_launch_stream(&parse("-sname first\n-sname second\n"));
+        assert_eq!(sname.node, Some(("first".to_owned(), NodeNameMode::Short)));
 
-        let name = CliOverrides::from_vm_args(&parse("-name first@host\n-name second@host\n"));
-        assert_eq!(name.node.as_deref(), Some("first@host"));
-        assert_eq!(name.node_name_mode, Some(NodeNameMode::Long));
+        let name = project_launch_stream(&parse("-name first@host\n-name second@host\n"));
+        assert_eq!(
+            name.node,
+            Some(("first@host".to_owned(), NodeNameMode::Long))
+        );
     }
 
     #[test]
     fn absent_flags_yield_none() {
         let args = parse("-noshell\n+P 1048576\n");
-        let cli = CliOverrides::from_vm_args(&args);
+        let cli = project_launch_stream(&args);
         assert_eq!(cli.node, None);
-        assert_eq!(cli.node_name_mode, None);
         assert_eq!(cli.cookie, None);
     }
 
@@ -1044,19 +981,6 @@ mod tests {
         let args = parse("-proto_dist inet_tls\n");
         assert_eq!(vm_arg_value(&args, "-proto_dist"), Some("inet_tls"));
         assert_eq!(vm_arg_value(&args, "-missing"), None);
-    }
-
-    #[test]
-    fn explicit_cli_flag_wins_over_vm_args_projection() {
-        let from_args = CliOverrides::from_vm_args(&parse("-name args@host\n-setcookie c1\n"));
-        let explicit = CliOverrides {
-            node: Some("flag@host".into()),
-            ..CliOverrides::default()
-        };
-        let merged = explicit.merge_over(from_args);
-        // node: explicit flag wins; cookie: falls through to vm.args.
-        assert_eq!(merged.node.as_deref(), Some("flag@host"));
-        assert_eq!(merged.cookie.as_deref(), Some("c1"));
     }
 
     // -- parse_vm_flags --
@@ -1861,32 +1785,30 @@ mod tests {
     // -- -mode interactive|embedded (#104) ------------------------------------
 
     #[test]
-    fn mode_interactive_projects_to_cli_overrides() {
+    fn mode_interactive_projects_to_launch_overrides() {
         let args = parse("-name n@h\n-mode interactive\n");
-        let cli = CliOverrides::from_vm_args(&args);
+        let cli = project_launch_stream(&args);
         assert_eq!(cli.boot_mode, Some(BootMode::Interactive));
     }
 
     #[test]
-    fn mode_embedded_projects_to_cli_overrides() {
+    fn mode_embedded_projects_to_launch_overrides() {
         let args = parse("-mode embedded\n");
-        let cli = CliOverrides::from_vm_args(&args);
+        let cli = project_launch_stream(&args);
         assert_eq!(cli.boot_mode, Some(BootMode::Embedded));
     }
 
     #[test]
     fn mode_absent_leaves_boot_mode_none() {
         let args = parse("-name n@h\n-setcookie c\n");
-        let cli = CliOverrides::from_vm_args(&args);
+        let cli = project_launch_stream(&args);
         assert_eq!(cli.boot_mode, None);
     }
 
     #[test]
-    fn mode_unknown_value_is_none_in_from_vm_args() {
-        // from_vm_args silently treats unknown -mode as None; validation is
-        // done separately via validate_mode_flag.
+    fn mode_unknown_value_is_left_for_validation() {
         let args = parse("-mode blastoff\n");
-        let cli = CliOverrides::from_vm_args(&args);
+        let cli = project_launch_stream(&args);
         assert_eq!(cli.boot_mode, None);
     }
 
@@ -1911,9 +1833,9 @@ mod tests {
     }
 
     #[test]
-    fn minimal_projects_to_cli_overrides() {
+    fn minimal_projects_to_launch_overrides() {
         let args = parse("-mode minimal\n");
-        let cli = CliOverrides::from_vm_args(&args);
+        let cli = project_launch_stream(&args);
         assert_eq!(cli.boot_mode, Some(BootMode::Minimal));
     }
 

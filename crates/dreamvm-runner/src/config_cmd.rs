@@ -1,13 +1,10 @@
 //! `dreamvm config`: validate `dreamvm.toml` and show each setting and where its value came from.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use dreamvm_host_runtime::config::unified::{
-    ManifestSearch, ResolvedDreamConfig, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
-    load_and_resolve_unified,
-};
+use dreamvm_host_runtime::config::unified::{ResolvedDreamConfig, UnifiedCliOverrides};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
@@ -58,7 +55,9 @@ pub enum ConfigSubcommand {
     /// Show each setting and where its value came from.
     ///
     /// Resolution uses the daemon policy: the default profile is `prod`
-    /// unless `--profile` or `DREAMVM_PROFILE` selects another.
+    /// unless `--profile` or `DREAMVM_PROFILE` selects another. An OTP release
+    /// found as `dreamvm daemon` finds it (`DREAMVM_RELEASE_ROOT`, or the tree
+    /// around this executable) supplies its `vm.args`, `sys.config`, and cookie.
     Effective {
         /// Configuration file and resolution options.
         #[command(flatten)]
@@ -69,13 +68,12 @@ pub enum ConfigSubcommand {
     },
 }
 
-/// Resolve the selected configuration, returning the checked file name and the result.
-fn resolve(selection: ConfigSelection) -> Result<(String, ResolvedDreamConfig), ExitCode> {
-    let usage_error = |err: &dyn std::fmt::Display| {
-        eprintln!("error: {err}");
-        ExitCode::from(EXIT_USAGE)
-    };
-    let env = UnifiedEnvOverrides::from_process_env().map_err(|e| usage_error(&e))?;
+/// Resolve the selected configuration, returning the checked file name and the
+/// result. `read_cookie` also reads a configured cookie file.
+fn resolve(
+    selection: ConfigSelection,
+    read_cookie: bool,
+) -> Result<(String, ResolvedDreamConfig), ExitCode> {
     let cli = UnifiedCliOverrides {
         profile: selection.profile,
         target: selection.target,
@@ -84,14 +82,11 @@ fn resolve(selection: ConfigSelection) -> Result<(String, ResolvedDreamConfig), 
         locked: selection.locked,
         ..UnifiedCliOverrides::default()
     };
-    let loaded = load_and_resolve_unified(
-        Path::new("."),
-        ManifestSearch::Upward,
-        SubcommandKind::Daemon,
-        &cli,
-        &env,
-    )
-    .map_err(|e| usage_error(&e))?;
+    let loaded =
+        crate::daemon_cmd::config::resolve_for_inspection(cli, read_cookie).map_err(|err| {
+            eprintln!("error: {err}");
+            ExitCode::from(EXIT_USAGE)
+        })?;
     let Some(file) = loaded.file else {
         eprintln!(
             "error: no dreamvm.toml found in the current directory or any parent directory (run `dreamvm init` to create one, or pass --manifest FILE)"
@@ -109,7 +104,7 @@ fn resolve(selection: ConfigSelection) -> Result<(String, ResolvedDreamConfig), 
 /// Dispatches `dreamvm config {check, effective}`.
 pub fn run(args: ConfigArgs) -> ExitCode {
     match args.command {
-        ConfigSubcommand::Check { selection } => match resolve(selection) {
+        ConfigSubcommand::Check { selection } => match resolve(selection, false) {
             Ok((checked, res)) => {
                 let proj = res.effective.project_name.as_deref().unwrap_or("<unnamed>");
                 println!(
@@ -122,7 +117,7 @@ pub fn run(args: ConfigArgs) -> ExitCode {
             }
             Err(code) => code,
         },
-        ConfigSubcommand::Effective { selection, json } => match resolve(selection) {
+        ConfigSubcommand::Effective { selection, json } => match resolve(selection, true) {
             Ok((_, res)) => {
                 if json {
                     println!("{}", res.format_json());

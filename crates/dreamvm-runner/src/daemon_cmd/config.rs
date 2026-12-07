@@ -1,5 +1,15 @@
 //! Release layout, configuration resolution, logging levels and `vm.args`.
 
+use dreamvm_host_runtime::config::{
+    ConfigRung, CrashdumpFormat, LaunchContext, LoadedConfig, ManifestSearch, ReleaseConfig,
+    ReleaseConfigDefaults, SlicePolicyConfig, SubcommandKind, UnifiedCliOverrides,
+    UnifiedEnvOverrides, UnifiedEpmdMode, load_and_resolve_launch, load_and_resolve_unified,
+    project_launch_stream,
+};
+
+use super::cookie::read_selected_cookie;
+#[cfg(feature = "cli")]
+use super::sys_config::{SysConfigSource, daemon_sys_config_sources, parse_loaded_sys_config};
 use super::*;
 
 /// Resolve the active OTP release root and discover the release layout.
@@ -308,7 +318,9 @@ pub(super) fn apply_resolved_release_environment(
         ("RELEASE_NODE", node),
         ("RELEASE_DISTRIBUTION", distribution),
     ];
-    if let Some(cookie) = config.cookie.clone() {
+    if config.cookie_source != CookieSource::Disabled
+        && let Some(cookie) = config.cookie.clone()
+    {
         defaults.push(("RELEASE_COOKIE", cookie));
     }
 
@@ -339,25 +351,22 @@ pub(super) fn prepend_missing_beam_environment_defaults(
 /// `dreamvm.toml`, and the forward-compat `vm.args`-style flags.
 ///
 /// Precedence (highest first): explicit `--name`/`--cookie`/`--log-level`
-/// flags, then the projected `vm.args` flags (same CLI rung, explicit wins via
-/// `merge_over`), then environment, then `dreamvm.toml`, then defaults.
-/// `resolve_from_unified` owns the fold; this only assembles the override
-/// structs.
+/// flags, then the `erl` flags of `vm.args` and the command line, then
+/// environment, then `dreamvm.toml`, then the release, then defaults.
+/// `resolve_unified` owns the fold; this only assembles its inputs.
 ///
 /// Release layout: when an OTP release tree is detected (via `--release-root`,
 /// `DREAMVM_RELEASE_ROOT`, or auto-detect), the discovered `sys.config` and
 /// `vm.args` are inserted as *defaults* below any explicit CLI flags, and the
 /// `RELEASE_SYS_CONFIG` / `RELEASE_VM_ARGS` environment selections fill the
-/// gap between an empty CLI field and those defaults (`RELEASE_NODE` and
-/// `RELEASE_COOKIE` are consulted only when the environment rung and the
-/// config file are both silent for their setting). The full precedence
-/// for those two sources is therefore:
+/// gap between an empty CLI field and those defaults. The full precedence for
+/// those two sources is therefore:
 ///
 ///   CLI `--sys-config` / `--vm-args` > `RELEASE_SYS_CONFIG` / `RELEASE_VM_ARGS`
 ///   environment > release-discovered defaults > nothing
 ///
 /// The `+P`/`+e`/`+S`/`+K`/`+stbt` capacity flags from `vm.args` are parsed
-/// here and threaded into `resolve` so `VmConfig::scheduler` reflects the
+/// here and threaded into `to_vm_config` so `VmConfig::scheduler` reflects the
 /// operator's intent even before the scheduler subsystem is live. The live
 /// wiring (calling `set_max_processes`, `set_max_tables`, etc.) still happens
 /// later in `configure_vm_flags` once the scheduler is constructed.
@@ -375,187 +384,54 @@ pub(super) fn resolve_config(
         .as_deref()
         .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
 
-    let is_erlexec = launch_state.is_some_and(|ls| ls.erlexec_prepared);
-    let (manifest_dir, unified) = load_unified_for_runtime(
-        args.manifest.as_deref(),
-        args.config.as_deref(),
-        args.profile.as_deref(),
-        if is_erlexec {
-            dreamvm_host_runtime::config::unified::SubcommandKind::Run
-        } else {
-            dreamvm_host_runtime::config::unified::SubcommandKind::Daemon
-        },
-    )?;
-    let erlexec_tool_defaults = is_erlexec && args.manifest.is_none() && args.config.is_none();
-
-    // Validate an explicit `--epmd-address` up front so a typo'd `ip:port` is
-    // a loud usage error here, not a silent fall-back to the file/default at
-    // resolve time (dreamvm.toml's own `[node] epmd` is validated by `parse`).
-    // Parsing requires a numeric IPv4/IPv6 address and port: hostnames are
-    // never resolved here, matching the `-epmd_address` kernel setting.
-    if let Some(addr) = &args.epmd_address
-        && addr.parse::<SocketAddr>().is_err()
-    {
-        return Err(DaemonError::usage(format!(
-            "--epmd-address must be a numeric ip:port socket address (no hostname \
-             resolution), got {addr:?}"
-        )));
-    }
-
-    // Validate an explicit `--epmd-mode` up front: an unrecognised value is a
-    // loud usage error (never a silent fall-back to the file/default mode, so
-    // an operator asking for `external` is not silently given `auto`).
-    let epmd_mode = match &args.epmd_mode {
-        Some(s) => match dreamvm_host_runtime::config::EpmdMode::parse_mode(s) {
-            Some(mode) => Some(mode),
-            None => {
-                return Err(DaemonError::usage(format!(
-                    "--epmd-mode must be auto|embedded|external|private|none, got {s:?}"
-                )));
-            }
-        },
-        None => None,
-    };
-
-    // The explicit flags (highest precedence at the CLI rung).
-    // boot_mode has no explicit CLI flag (`--mode` is not a daemon flag);
-    // it flows in from the forward-compat erl_flags / vm.args via projected_vm_args.
-    let crashdump_format = args.crashdump_format.as_deref().and_then(|s| {
-        let fmt = dreamvm_host_runtime::config::CrashdumpFormat::parse(s);
-        if fmt.is_none() {
-            eprintln!(
-                "warning: unknown --crashdump-format value {s:?}; \
-                 expected text|cbor|both; falling back to lower-precedence \
-                 configuration (default: both)"
-            );
-        }
-        fmt
-    });
-    let slice_reductions = args
-        .slice_reductions
-        .as_deref()
-        .map(dreamvm_host_runtime::config::SlicePolicyConfig::parse)
-        .transpose()
-        .map_err(|e| DaemonError::usage(format!("--slice-reductions: {e}")))?;
-    let explicit = CliOverrides {
-        node: args.name.clone().or_else(|| args.sname.clone()),
-        node_name_mode: match (&args.name, &args.sname) {
-            (Some(_), _) => Some(NodeNameMode::Long),
-            (None, Some(_)) => Some(NodeNameMode::Short),
-            (None, None) => None,
-        },
-        cookie: args.cookie.clone(),
-        log_level: args.log_level.clone(),
-        epmd_address: args.epmd_address.clone(),
-        epmd_mode,
-        boot_mode: None,
-        health_bind: args.healthz_addr.clone(),
-        crashdump_format,
-        slice_reductions,
-    };
-
-    // The forward-compat OTP flags, projected into CLI-rung overrides via
-    // `CliOverrides::from_vm_args`.
-    // Two sources, merged in this order (explicit wins): an `--vm-args` file
-    // (the `-args_file` mechanism) and any inline `-- -name ...` trailing flags.
-    // `effective_vm_args` carries the release-discovered path when no explicit
-    // `--vm-args` was given.
-    let from_args = projected_vm_args(args, effective_vm_args)?;
-    let cli = explicit.merge_over(from_args);
-
-    // Parse the +P/+e/+S/+K/+stbt capacity flags from vm.args so VmConfig
-    // reflects the operator's intent. `collect_vm_args` expands -args_file
-    // chains; `parse_vm_flags` pulls the +flags out.
+    let erl_tool = launch_state.is_some_and(|ls| ls.erlexec_prepared);
+    let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
     let vm_flags = collect_vm_args_flags(args, effective_vm_args)?;
-
-    let mut env =
-        EnvOverrides::from_env().map_err(|error| DaemonError::usage(error.to_string()))?;
-    let is_file_rung = |key: &str| -> bool {
-        use dreamvm_host_runtime::config::unified::ConfigRung;
-        unified
-            .provenance_of(key)
-            .is_some_and(|rung| !matches!(rung, ConfigRung::Default | ConfigRung::Env(_)))
-    };
-    if let Some(layout) = release_layout {
-        // A release tree defaults the domain to `sname`, matching the generated
-        // launcher verbatim: Elixir's `mix release` writes
-        // `RELEASE_DISTRIBUTION="${RELEASE_DISTRIBUTION:-"sname"}"` into
-        // `releases/<vsn>/env.sh` (`Mix.Tasks.Release.Init`) and then passes
-        // `--sname "$RELEASE_NODE"`. Keeping the default is what makes a release
-        // whose `RELEASE_NODE` is dotted fail here the way it fails on OTP --
-        // `net_kernel:create_hostpart/2` refuses the pair, and `run_node`
-        // reproduces that refusal. Deriving `name` from the dotted node instead
-        // would boot a node the upstream launcher never could.
-        env.release_distribution
-            .get_or_insert_with(|| "sname".to_owned());
-        if env.node.is_none() && !is_file_rung("node.name") {
-            env.node = std::env::var("RELEASE_NODE")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .or_else(|| Some(layout.release_name.clone()));
-        }
-        if env.cookie.is_none() && !is_file_rung("node.cookie") {
-            env.cookie = std::env::var("RELEASE_COOKIE")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .or_else(|| {
-                    std::fs::read_to_string(layout.release_root.join("releases/COOKIE"))
-                        .ok()
-                        .map(|value| value.trim().to_owned())
-                        .filter(|value| !value.is_empty())
-                });
-        }
-        env.release_vsn
-            .get_or_insert_with(|| layout.release_vsn.clone());
-        env.release_root
-            .get_or_insert_with(|| layout.release_root.to_string_lossy().into_owned());
-        env.release_tmp.get_or_insert_with(|| {
-            layout
-                .release_root
-                .join("tmp")
-                .to_string_lossy()
-                .into_owned()
-        });
-    }
+    let launch_flags = args
+        .effective_flags(effective_vm_args)?
+        .combined_runtime_vm_args();
+    let cli = daemon_cli_overrides(args, &launch_flags)?;
+    let env = UnifiedEnvOverrides::from_process_env().map_err(|e| usage(&e))?;
+    let LoadedConfig {
+        dir, mut resolved, ..
+    } = load_and_resolve_launch(
+        Path::new("."),
+        ManifestSearch::StartDirOnly,
+        if erl_tool {
+            SubcommandKind::Run
+        } else {
+            SubcommandKind::Daemon
+        },
+        &cli,
+        &env,
+        LaunchContext {
+            erl_tool,
+            release: release_layout.map(release_config_defaults),
+        },
+    )
+    .map_err(|e| usage(&e))?;
+    read_selected_cookie(&mut resolved, &dir)?;
 
     // `kernel.logger_level` is OTP's conventional startup source. Keep it as
     // the compatibility fallback when DREAM's CLI, environment, and config
     // file are all silent. An explicit DREAM setting wins and is written back
     // into the application environment later, so the BEAM logger and native
     // backend start from one value.
-    let file_has_log_level = !erlexec_tool_defaults && is_file_rung("logging.level");
-    let fallback_log_level =
-        if cli.log_level.is_none() && env.log_level.is_none() && !file_has_log_level {
-            effective_otp_logger_level(
-                args,
-                release_layout,
-                effective_vm_args,
-                launch_state.and_then(|s| s.loaded_sys_config.as_deref()),
-            )?
-        } else {
-            None
-        };
-
-    let mut config = resolve_from_unified(
-        &cli,
-        &env,
-        Some((&unified, manifest_dir.as_path())),
-        erlexec_tool_defaults,
-        fallback_log_level,
-        &vm_flags,
-    )
-    .map_err(|e| DaemonError::usage(e.to_string()))?;
-    // `epmd_module` is an OTP vm.args/init argument rather than a DREAM config
-    // rung. Preserve the complete source order (vm.args first, inline flags
-    // second) and resolve its two accepted spellings exactly once here so both
-    // ordinary distribution and the early `-master` boundary see the same
-    // effective module.
-    let flags = args.effective_flags(effective_vm_args)?;
-    let mut epmd_args = erly_release::config::VmArgs { flags: Vec::new() };
-    if let Some(vm_args) = &flags.vm_args {
-        epmd_args.flags.extend(vm_args.flags.clone());
+    if resolved.provenance_of("logging.level") == Some(&ConfigRung::Default)
+        && let Some(level) = effective_otp_logger_level(
+            args,
+            release_layout,
+            effective_vm_args,
+            launch_state.and_then(|s| s.loaded_sys_config.as_deref()),
+        )?
+    {
+        resolved.set_otp_log_level(&level, OTP_LOG_LEVEL_SOURCE);
     }
-    epmd_args.flags.extend(flags.inline.flags.clone());
+
+    // `epmd_module` is an OTP init argument or `kernel` setting rather than a
+    // DREAM config rung. Resolve its two accepted spellings exactly once here
+    // so both ordinary distribution and the early `-master` boundary see the
+    // same effective module.
     let fallback;
     let env = if let Some(env) = launch_state.and_then(|s| s.prepared_env.as_deref()) {
         env
@@ -568,14 +444,14 @@ pub(super) fn resolve_config(
         &fallback
     };
     let kernel_module = dreamvm_host_runtime::config::kernel_env_value(env, "epmd_module");
-    config.dist.epmd_module = if config.node.is_some() {
-        dreamvm_host_runtime::config::resolve_epmd_module(&epmd_args, kernel_module)
-            .map_err(|error| DaemonError::usage(error.to_string()))?
+    let epmd_module = if resolved.effective.node_name.is_some() {
+        dreamvm_host_runtime::config::resolve_epmd_module(&launch_flags, kernel_module)
+            .map_err(|e| usage(&e))?
     } else {
         // An unnamed boot does not consume registrar configuration. Preserve
         // that inert environment even when its registrar value is invalid.
         // Native on-demand startup has a separate validation/lifecycle gap.
-        epmd_args
+        launch_flags
             .flags_named("-epmd_module")
             .find_map(|flag| flag.args.first().cloned())
             .or_else(|| match kernel_module {
@@ -583,8 +459,176 @@ pub(super) fn resolve_config(
                 _ => None,
             })
     };
+    let config = resolved.to_vm_config(&dir, &vm_flags, epmd_module);
     validate_logging_level(&config.logging.level)?;
     Ok(config)
+}
+
+/// How `dreamvm config effective` names OTP's log level setting.
+const OTP_LOG_LEVEL_SOURCE: &str = "kernel logger_level";
+
+/// What an OTP release tree supplies below `dreamvm.toml`.
+fn release_config_defaults(layout: &crate::release_layout::ReleaseLayout) -> ReleaseConfigDefaults {
+    ReleaseConfigDefaults {
+        node_name: layout.release_name.clone(),
+        cookie_path: layout.release_root.join("releases/COOKIE"),
+        release: ReleaseConfig {
+            vsn: Some(layout.release_vsn.clone().into()),
+            root: Some(layout.release_root.clone().into()),
+            tmp: Some(layout.release_root.join("tmp").into()),
+            prog: None,
+        },
+    }
+}
+
+/// The command-line rung: `dreamvm daemon` options over `launch_flags`.
+///
+/// A malformed option is an error here rather than a silent fall-back to a
+/// lower rung.
+fn daemon_cli_overrides(
+    args: &DaemonArgs,
+    launch_flags: &erly_release::config::VmArgs,
+) -> Result<UnifiedCliOverrides, DaemonError> {
+    fn option<T>(
+        flag: &str,
+        value: Option<&String>,
+        expected: &str,
+        parse: impl Fn(&str) -> Option<T>,
+    ) -> Result<Option<T>, DaemonError> {
+        value
+            .map(|raw| {
+                parse(raw).ok_or_else(|| {
+                    DaemonError::usage(format!("{flag} must be {expected}, got {raw:?}"))
+                })
+            })
+            .transpose()
+    }
+    let socket = |raw: &str| raw.parse::<SocketAddr>().ok();
+
+    validate_mode_flag(launch_flags).map_err(|e| DaemonError::usage(e.to_string()))?;
+    Ok(UnifiedCliOverrides {
+        profile: args.profile.clone(),
+        manifest_path: args.manifest.clone(),
+        config_path: args.config.clone(),
+        node_name: args.name.clone().or_else(|| args.sname.clone()),
+        node_name_mode: match (&args.name, &args.sname) {
+            (Some(_), _) => Some(NodeNameMode::Long),
+            (None, Some(_)) => Some(NodeNameMode::Short),
+            (None, None) => None,
+        },
+        cookie: args.cookie.clone(),
+        epmd_mode: option(
+            "--epmd-mode",
+            args.epmd_mode.as_ref(),
+            "auto|embedded|external|private|none",
+            UnifiedEpmdMode::parse_mode,
+        )?,
+        epmd: option(
+            "--epmd-address",
+            args.epmd_address.as_ref(),
+            "a numeric ip:port socket address (no hostname resolution)",
+            socket,
+        )?,
+        log_level: args.log_level.clone(),
+        health_bind: option(
+            "--healthz-addr",
+            args.healthz_addr.as_ref(),
+            "a numeric ip:port socket address (no hostname resolution)",
+            socket,
+        )?,
+        crashdump_format: option(
+            "--crashdump-format",
+            args.crashdump_format.as_ref(),
+            "text|cbor|both",
+            CrashdumpFormat::parse,
+        )?,
+        slice_reductions: args
+            .slice_reductions
+            .as_deref()
+            .map(SlicePolicyConfig::parse)
+            .transpose()
+            .map_err(|e| DaemonError::usage(format!("--slice-reductions: {e}")))?,
+        launch: project_launch_stream(launch_flags),
+        ..UnifiedCliOverrides::default()
+    })
+}
+
+/// Resolve what `dreamvm daemon` would use, for `dreamvm config`.
+///
+/// Reads configuration, release and cookie files only. It never reads an
+/// inherited `-configfd` descriptor, stages a Mix runtime configuration, or
+/// creates `~/.erlang.cookie`. `read_cookie` is false for `config check`, so a
+/// build machine can check a file whose deployment secret it does not hold.
+#[cfg(feature = "cli")]
+pub(crate) fn resolve_for_inspection(
+    mut cli: UnifiedCliOverrides,
+    read_cookie: bool,
+) -> Result<LoadedConfig, DaemonError> {
+    let usage = |error: &dyn std::fmt::Display| DaemonError::usage(error.to_string());
+    let env = UnifiedEnvOverrides::from_process_env().map_err(|e| usage(&e))?;
+    let mut args = DaemonArgs::default();
+    let layout = resolve_release_layout(&args);
+    if let Some(layout) = &layout {
+        apply_release_layout_defaults(&mut args, layout);
+        args.vm_args.get_or_insert_with(|| layout.vm_args.clone());
+    }
+    let flags = EffectiveFlags::load(&args, args.vm_args.as_deref())?;
+    let launch_flags = flags.combined_runtime_vm_args();
+    args.effective_flags = Some(flags);
+    validate_mode_flag(&launch_flags).map_err(|e| usage(&e))?;
+    cli.launch = project_launch_stream(&launch_flags);
+
+    let mut loaded = load_and_resolve_launch(
+        Path::new("."),
+        ManifestSearch::Upward,
+        SubcommandKind::Daemon,
+        &cli,
+        &env,
+        LaunchContext {
+            erl_tool: false,
+            release: layout.as_ref().map(release_config_defaults),
+        },
+    )
+    .map_err(|e| usage(&e))?;
+    if read_cookie {
+        read_selected_cookie(&mut loaded.resolved, &loaded.dir)?;
+    }
+    if loaded.resolved.provenance_of("logging.level") == Some(&ConfigRung::Default) {
+        let files = load_disk_sys_configs(&args, layout.as_ref())?;
+        if let Some(level) = effective_otp_logger_level(
+            &args,
+            layout.as_ref(),
+            args.vm_args.as_deref(),
+            Some(&files),
+        )? {
+            loaded
+                .resolved
+                .set_otp_log_level(&level, OTP_LOG_LEVEL_SOURCE);
+        }
+    }
+    Ok(loaded)
+}
+
+/// The `sys.config` sources that are files, skipping `-configfd` descriptors.
+#[cfg(feature = "cli")]
+fn load_disk_sys_configs(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<Vec<LoadedSysConfig>, DaemonError> {
+    daemon_sys_config_sources(args, release_layout)?
+        .into_iter()
+        .filter_map(|source| match source {
+            SysConfigSource::File(path) => Some(path),
+            SysConfigSource::ConfigFd { .. } => None,
+        })
+        .map(|path| {
+            let bytes = std::fs::read(&path).map_err(|error| {
+                DaemonError::usage(format!("cannot read {}: {error}", path.display()))
+            })?;
+            let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
+            parse_loaded_sys_config(&bytes, path.display().to_string(), include_dir, None, None)
+        })
+        .collect()
 }
 
 pub(super) const LOGGING_LEVELS: &str =
@@ -869,18 +913,8 @@ pub(crate) fn load_unified_for_runtime(
     manifest: Option<&Path>,
     config: Option<&Path>,
     profile: Option<&str>,
-    subcommand: dreamvm_host_runtime::config::unified::SubcommandKind,
-) -> Result<
-    (
-        PathBuf,
-        dreamvm_host_runtime::config::unified::ResolvedDreamConfig,
-    ),
-    DaemonError,
-> {
-    use dreamvm_host_runtime::config::unified::{
-        ManifestSearch, UnifiedCliOverrides, UnifiedEnvOverrides, load_and_resolve_unified,
-    };
-
+    subcommand: SubcommandKind,
+) -> Result<(PathBuf, ResolvedDreamConfig), DaemonError> {
     let env =
         UnifiedEnvOverrides::from_process_env().map_err(|e| DaemonError::usage(e.to_string()))?;
     let cli = UnifiedCliOverrides {
@@ -898,36 +932,6 @@ pub(crate) fn load_unified_for_runtime(
     )
     .map(|loaded| (loaded.dir, loaded.resolved))
     .map_err(|e| DaemonError::usage(e.to_string()))
-}
-
-/// Parse the forward-compat OTP flags (a `--vm-args` file plus any inline
-/// trailing `-- -name ...` tokens) and project them through
-/// `CliOverrides::from_vm_args`. The inline flags layer over the file (inline
-/// wins) at the same CLI precedence rung.
-///
-/// `vm_args_path` is the effective vm.args path: `args.vm_args` (CLI explicit)
-/// or a release-discovered fallback, computed by the caller. Passing `None`
-/// means no vm.args file (inline erl_flags only).
-pub(super) fn projected_vm_args(
-    args: &DaemonArgs,
-    vm_args_path: Option<&Path>,
-) -> Result<CliOverrides, DaemonError> {
-    let mut overrides = CliOverrides::default();
-    let flags = args.effective_flags(vm_args_path)?;
-
-    if let Some(loaded) = &flags.vm_args {
-        validate_mode_flag(loaded)
-            .map_err(|e| DaemonError::usage(format!("vm.args -mode: {e}")))?;
-        overrides = CliOverrides::from_vm_args(loaded);
-    }
-
-    if !flags.inline.flags.is_empty() {
-        validate_mode_flag(&flags.inline)
-            .map_err(|e| DaemonError::usage(format!("erl flags -mode: {e}")))?;
-        overrides = CliOverrides::from_vm_args(&flags.inline).merge_over(overrides);
-    }
-
-    Ok(overrides)
 }
 
 /// Parse a `vm.args` file with recursive `-args_file` chaining and cycle

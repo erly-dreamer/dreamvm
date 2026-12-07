@@ -19,14 +19,11 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
 use unicode_width::UnicodeWidthStr as _;
 
-#[cfg(test)]
 use super::vm_config::{
-    BootConfig, ClusterConfig, DistConfig, HealthConfig, LoggingConfig, NativeConfig,
-    SchedulerConfig, SecurityConfig, VmConfig, VmFlags,
-};
-use super::vm_config::{
-    BootMode, CookieMode, CrashdumpConfig, CrashdumpFormat, DistTlsParams, DistTlsVerify, EpmdMode,
-    LogRotation, NodeNameMode, SlicePolicyConfig, substitute_env_vars,
+    BootConfig, BootMode, ClusterConfig, CookieMode, CookieSource, CrashdumpConfig,
+    CrashdumpFormat, DistConfig, DistTlsParams, DistTlsVerify, EpmdMode, HealthConfig, LogRotation,
+    LoggingConfig, NodeNameMode, ReleaseConfig, SchedulerConfig, SecurityConfig, SlicePolicyConfig,
+    VmConfig, VmFlags, name_domain_forced_by, substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -54,6 +51,7 @@ const DEFAULT_ASYNC_THREADS: usize = 4;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_NET_TICKTIME_MS: u64 = 60_000;
 const DEFAULT_LOG_RING_CAPACITY: usize = 1_024;
+const DEFAULT_EPMD_PORT: u16 = 4_369;
 const MAX_LOG_RING_CAPACITY: usize = 1 << 20;
 
 const VALID_LOG_LEVELS: &[&str] = &[
@@ -1073,12 +1071,267 @@ pub struct UnifiedDreamToml {
     pub targets: BTreeMap<String, ConfigOverlay>,
 }
 
+/// Whether a setting, flag, or environment variable name identifies a secret.
+///
+/// Diagnostics, `Debug` output, and `dreamvm config effective` replace the
+/// value of a sensitive name with `<redacted>`. Matching ignores case, so
+/// `node.cookie`, `-setcookie`, and `RELEASE_COOKIE` all qualify.
+#[must_use]
+pub fn is_sensitive_field(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "cookie",
+        "password",
+        "secret",
+        "token",
+        "private_key",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+/// What kind of mistake a [`RedactedTomlError`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TomlErrorClass {
+    /// The text is not valid TOML.
+    Syntax,
+    /// A key is defined twice in one table.
+    DuplicateKey,
+    /// A value has the wrong TOML type.
+    TypeMismatch {
+        /// The accepted type.
+        expected: &'static str,
+    },
+    /// A key is not part of the `dreamvm.toml` schema.
+    UnknownField,
+    /// A required key is missing from a table.
+    MissingField,
+    /// A value has the right type but is not accepted.
+    InvalidValue,
+}
+
+/// Location and class of a `dreamvm.toml` mistake, without any file content.
+///
+/// The TOML parser's own error quotes the offending line, which may hold a
+/// cookie, so it is dropped here: no message, `Debug` output, or
+/// [`source`](std::error::Error::source) carries text from the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactedTomlError {
+    /// File that failed, when the text came from one.
+    pub path: Option<PathBuf>,
+    /// 1-based line.
+    pub line: usize,
+    /// 1-based column, counted in characters.
+    pub col: usize,
+    /// Kind of mistake.
+    pub kind: TomlErrorClass,
+    /// Schema key at the location, when it is one `dreamvm.toml` defines.
+    pub classified_field: Option<&'static str>,
+}
+
+/// Schema keys a TOML diagnostic may name, with their accepted values when a
+/// type name alone would not say.
+const DIAGNOSTIC_FIELDS: &[(&str, Option<&str>)] = &[
+    ("name", None),
+    (
+        "runtime",
+        Some("\"none\", \"minimal\", \"otp\", or \"elixir\""),
+    ),
+    ("entry", None),
+    ("beam", None),
+    ("beam_projects", None),
+    ("kind", Some("\"mix\", \"gleam\", or \"rebar3\"")),
+    ("applications", None),
+    ("start_apps", None),
+    ("code_paths", None),
+    ("manifest", None),
+    ("bin", None),
+    ("packages", None),
+    ("features", None),
+    ("default_features", None),
+    ("cargo_profile", None),
+    ("build_tool", Some("\"cargo\", \"zigbuild\", or \"cross\"")),
+    ("rustflags", None),
+    ("output", None),
+    ("target", None),
+    (
+        "codegen",
+        Some("\"jit\", \"aot\", \"aot-only\", or \"aot-closed\""),
+    ),
+    ("snapshot", None),
+    ("shake", Some("\"none\", \"modules\", or \"deep\"")),
+    (
+        "allocator",
+        Some("\"jemalloc\", \"mimalloc\", or \"system\""),
+    ),
+    ("runtime_features", None),
+    ("schedulers", None),
+    ("dirty_cpu_schedulers", None),
+    ("dirty_io_schedulers", None),
+    ("async_threads", None),
+    (
+        "shutdown_timeout",
+        Some("a duration such as \"10s\" or \"500ms\""),
+    ),
+    (
+        "slice_reductions",
+        Some("an integer >= 1 or \"cooperative\""),
+    ),
+    ("max_memory", Some("a byte size such as \"2GiB\"")),
+    ("max_processes", None),
+    ("max_atoms", None),
+    ("max_ets_tables", None),
+    ("max_ports", None),
+    ("default_max_heap_words", None),
+    ("cookie", None),
+    ("cookie_file", None),
+    ("cookie_mode", None),
+    (
+        "epmd_mode",
+        Some("\"auto\", \"embedded\", \"external\", \"private\", or \"none\""),
+    ),
+    ("epmd", None),
+    ("transport", Some("\"tcp\", \"tls\", or \"quic\"")),
+    ("topology", Some("\"full_mesh\" or \"hub_tier\"")),
+    ("seed_nodes", None),
+    (
+        "net_ticktime",
+        Some("a duration such as \"60s\" or \"500ms\""),
+    ),
+    ("port_range", Some("[min, max]")),
+    ("cert", None),
+    ("key", None),
+    ("ca", None),
+    ("verify", None),
+    ("level", None),
+    ("format", None),
+    ("ring_capacity", None),
+    ("file", None),
+    ("rotate_bytes", Some("a byte size such as \"50MiB\"")),
+    ("rotate_files", None),
+    ("health_bind", None),
+    ("crashdump", None),
+    ("enabled", None),
+    ("path", None),
+    ("timeout", Some("a duration such as \"30s\"")),
+    ("otp_root", None),
+    ("elixir_root", None),
+];
+
+impl RedactedTomlError {
+    fn new(src: &str, error: &toml::de::Error) -> Self {
+        let start = error.span().map_or(0, |span| span.start).min(src.len());
+        // A span always starts on a character boundary; fall back to the line
+        // rather than trusting that for a diagnostic.
+        let before = src.get(..start).unwrap_or("");
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        Self {
+            path: None,
+            line: before.matches('\n').count() + 1,
+            col: before[line_start..].chars().count() + 1,
+            kind: Self::classify(src, error.message()),
+            classified_field: Self::schema_field(
+                &before[line_start..],
+                src.get(start..).unwrap_or(""),
+            ),
+        }
+    }
+
+    /// Reads only the fixed words the parser puts around user text.
+    fn classify(src: &str, message: &str) -> TomlErrorClass {
+        if message.starts_with("duplicate key") {
+            return TomlErrorClass::DuplicateKey;
+        }
+        if toml::from_str::<toml::Table>(src).is_err() {
+            return TomlErrorClass::Syntax;
+        }
+        if message.starts_with("unknown field") {
+            TomlErrorClass::UnknownField
+        } else if message.starts_with("missing field") {
+            TomlErrorClass::MissingField
+        } else if message.starts_with("invalid type") {
+            let expected = match message
+                .rsplit_once("expected ")
+                .map(|(_, tail)| tail.trim())
+            {
+                Some("a string" | "path string") => "a string",
+                Some("a boolean") => "true or false",
+                Some("a sequence") => "an array",
+                Some("usize" | "u16" | "u32" | "u64") => "a non-negative integer",
+                Some("a map") => "a table",
+                Some(tail) if tail.starts_with("struct ") => "a table",
+                _ => "a different type",
+            };
+            TomlErrorClass::TypeMismatch { expected }
+        } else {
+            TomlErrorClass::InvalidValue
+        }
+    }
+
+    /// The schema key whose value starts here (`key = ` precedes the location)
+    /// or the key at the location itself.
+    fn schema_field(before: &str, after: &str) -> Option<&'static str> {
+        let is_key = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let word = match before.trim_end().strip_suffix('=') {
+            Some(key) => {
+                let key = key.trim_end();
+                &key[key.trim_end_matches(is_key).len()..]
+            }
+            None => &after[..after.find(|c| !is_key(c)).unwrap_or(after.len())],
+        };
+        DIAGNOSTIC_FIELDS
+            .iter()
+            .map(|(name, _)| *name)
+            .find(|name| *name == word)
+    }
+}
+
+impl fmt::Display for RedactedTomlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.path {
+            Some(path) => write!(f, "dreamvm.toml parse error ({}): ", path.display())?,
+            None => f.write_str("invalid dreamvm.toml: ")?,
+        }
+        write!(f, "line {}, column {}: ", self.line, self.col)?;
+        f.write_str(match self.kind {
+            TomlErrorClass::Syntax => "invalid TOML syntax",
+            TomlErrorClass::DuplicateKey => "duplicate key",
+            TomlErrorClass::TypeMismatch { .. } => "wrong value type",
+            TomlErrorClass::UnknownField => "unknown field",
+            TomlErrorClass::MissingField => "missing required field",
+            TomlErrorClass::InvalidValue => "invalid value",
+        })?;
+        if let Some(field) = self.classified_field {
+            write!(f, " at `{field}`")?;
+        }
+        let accepted = self.classified_field.and_then(|field| {
+            DIAGNOSTIC_FIELDS
+                .iter()
+                .find(|(name, _)| *name == field)
+                .and_then(|(_, accepted)| *accepted)
+        });
+        match (self.kind, accepted) {
+            (
+                TomlErrorClass::TypeMismatch { .. } | TomlErrorClass::InvalidValue,
+                Some(accepted),
+            ) => {
+                write!(f, ": expected {accepted}")
+            }
+            (TomlErrorClass::TypeMismatch { expected }, None) => write!(f, ": expected {expected}"),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for RedactedTomlError {}
+
 /// Typed errors produced while parsing, loading, initializing, or validating unified `dreamvm.toml`.
 #[derive(Debug, thiserror::Error)]
 pub enum UnifiedConfigError {
-    /// Underlying TOML syntax or `deny_unknown_fields` schema error.
-    #[error("invalid dreamvm.toml: {0}")]
-    Toml(#[from] toml::de::Error),
+    /// TOML syntax or schema error, reported without file content.
+    #[error("{0}")]
+    Toml(RedactedTomlError),
     /// A configuration file failed to parse or validate.
     #[error("dreamvm.toml parse error ({}): {source}", path.display())]
     InvalidFile {
@@ -1138,6 +1391,29 @@ pub enum UnifiedConfigError {
     IncompleteLogRotation,
 }
 
+impl UnifiedConfigError {
+    /// An [`InvalidSetting`](Self::InvalidSetting) error whose value is replaced
+    /// by `<redacted>` when [`is_sensitive_field`] matches `field`.
+    #[must_use]
+    pub fn invalid_setting(
+        field: impl Into<String>,
+        value: impl Into<String>,
+        expected: &'static str,
+    ) -> Self {
+        let field = field.into();
+        let value = if is_sensitive_field(&field) {
+            "<redacted>".to_owned()
+        } else {
+            value.into()
+        };
+        Self::InvalidSetting {
+            field,
+            value,
+            expected,
+        }
+    }
+}
+
 impl UnifiedDreamToml {
     /// Parse and validate a unified `dreamvm.toml` text document.
     ///
@@ -1146,7 +1422,8 @@ impl UnifiedDreamToml {
     /// Returns [`UnifiedConfigError`] if TOML syntax is invalid, an unknown key is present, or a
     /// setting value violates schema invariants.
     pub fn parse(src: &str) -> Result<Self, UnifiedConfigError> {
-        let doc: Self = toml::from_str(src)?;
+        let doc: Self = toml::from_str(src)
+            .map_err(|error| UnifiedConfigError::Toml(RedactedTomlError::new(src, &error)))?;
         doc.validate()?;
         Ok(doc)
     }
@@ -1202,36 +1479,36 @@ fn validate_beam_build_spec(spec: &BeamBuildSpec, prefix: &str) -> Result<(), Un
     if let Some(proj) = &spec.project
         && proj.as_os_str().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: format!("{prefix}.project"),
-            value: String::new(),
-            expected: "a non-empty directory path",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            format!("{prefix}.project"),
+            String::new(),
+            "a non-empty directory path",
+        ));
     }
     if let Some(tool) = &spec.tool
         && tool.as_os_str().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: format!("{prefix}.tool"),
-            value: String::new(),
-            expected: "a non-empty producer tool executable",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            format!("{prefix}.tool"),
+            String::new(),
+            "a non-empty producer tool executable",
+        ));
     }
     if let Some(profile) = &spec.profile
         && !valid_app_or_profile_ident(profile)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: format!("{prefix}.profile"),
-            value: profile.clone(),
-            expected: "a simple profile name such as `default` or `prod`",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            format!("{prefix}.profile"),
+            profile.clone(),
+            "a simple profile name such as `default` or `prod`",
+        ));
     }
     if spec.timeout_seconds == Some(0) {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: format!("{prefix}.timeout_seconds"),
-            value: "0".to_owned(),
-            expected: "at least 1 second",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            format!("{prefix}.timeout_seconds"),
+            "0".to_owned(),
+            "at least 1 second",
+        ));
     }
     Ok(())
 }
@@ -1240,115 +1517,115 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
     if let Some(name) = &ov.project.name
         && name.trim().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "project.name".to_owned(),
-            value: name.clone(),
-            expected: "a non-empty project name",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "project.name",
+            name.clone(),
+            "a non-empty project name",
+        ));
     }
     if let Some(entry) = &ov.project.entry
         && entry.trim().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "project.entry".to_owned(),
-            value: entry.clone(),
-            expected: "a non-empty MFA or Mix task entrypoint",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "project.entry",
+            entry.clone(),
+            "a non-empty MFA or Mix task entrypoint",
+        ));
     }
     if let Some(bin) = &ov.rust.bin
         && bin.trim().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "rust.bin".to_owned(),
-            value: bin.clone(),
-            expected: "a non-empty Cargo binary target name",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "rust.bin",
+            bin.clone(),
+            "a non-empty Cargo binary target name",
+        ));
     }
     if let Some(output) = &ov.build.output
         && output.as_os_str().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "build.output".to_owned(),
-            value: String::new(),
-            expected: "a non-empty output path",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "build.output",
+            String::new(),
+            "a non-empty output path",
+        ));
     }
     if let Some(otp_root) = &ov.toolchain.otp_root
         && otp_root.as_os_str().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "toolchain.otp_root".to_owned(),
-            value: String::new(),
-            expected: "a non-empty OTP root directory path",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "toolchain.otp_root",
+            String::new(),
+            "a non-empty OTP root directory path",
+        ));
     }
     if let Some(elixir_root) = &ov.toolchain.elixir_root
         && elixir_root.as_os_str().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "toolchain.elixir_root".to_owned(),
-            value: String::new(),
-            expected: "a non-empty Elixir root directory path",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "toolchain.elixir_root",
+            String::new(),
+            "a non-empty Elixir root directory path",
+        ));
     }
     if let Some(scenarios) = &ov.test.sim {
         for scenario in scenarios {
             if scenario.module.trim().is_empty() {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "test.sim.module".to_owned(),
-                    value: scenario.module.clone(),
-                    expected: "a non-empty BEAM module name",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "test.sim.module",
+                    scenario.module.clone(),
+                    "a non-empty BEAM module name",
+                ));
             }
             if let Some(func) = &scenario.function
                 && func.trim().is_empty()
             {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "test.sim.function".to_owned(),
-                    value: func.clone(),
-                    expected: "a non-empty function name",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "test.sim.function",
+                    func.clone(),
+                    "a non-empty function name",
+                ));
             }
             if scenario.seeds == Some(0) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "test.sim.seeds".to_owned(),
-                    value: "0".to_owned(),
-                    expected: "at least 1 seed",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "test.sim.seeds",
+                    "0".to_owned(),
+                    "at least 1 seed",
+                ));
             }
             if scenario.nodes == Some(0) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "test.sim.nodes".to_owned(),
-                    value: "0".to_owned(),
-                    expected: "at least 1 node",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "test.sim.nodes",
+                    "0".to_owned(),
+                    "at least 1 node",
+                ));
             }
             if let Some(scheds) = scenario.schedulers
                 && !(1..=MAX_SCHEDULER_THREADS).contains(&scheds)
             {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "test.sim.schedulers".to_owned(),
-                    value: scheds.to_string(),
-                    expected: "1..=1024",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "test.sim.schedulers",
+                    scheds.to_string(),
+                    "1..=1024",
+                ));
             }
             if scenario.max_turns == Some(0) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "test.sim.max_turns".to_owned(),
-                    value: "0".to_owned(),
-                    expected: "at least 1 turn",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "test.sim.max_turns",
+                    "0".to_owned(),
+                    "at least 1 turn",
+                ));
             }
         }
     }
     // One spelling per table, even `beam_projects = []`: the pair would be
     // ambiguous when layers resolve them as one setting.
     if ov.project.beam.is_some() && ov.project.beam_projects.is_some() {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "project.beam_projects".to_owned(),
-            value: "both `beam` and `beam_projects`".to_owned(),
-            expected: "either `project.beam` or `[[project.beam_projects]]`, not both",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "project.beam_projects",
+            "both `beam` and `beam_projects`".to_owned(),
+            "either `project.beam` or `[[project.beam_projects]]`, not both",
+        ));
     }
     if let Some(beam) = &ov.project.beam {
         validate_beam_build_spec(beam, "project.beam")?;
@@ -1362,45 +1639,45 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
         let mut seen = std::collections::BTreeSet::new();
         for app in apps {
             if !valid_app_or_profile_ident(&app.name) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "project.applications.name".to_owned(),
-                    value: app.name.clone(),
-                    expected: "a valid OTP application name",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "project.applications.name",
+                    app.name.clone(),
+                    "a valid OTP application name",
+                ));
             }
             if let Some(vsn) = &app.version
                 && !valid_app_or_profile_ident(vsn)
             {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "project.applications.version".to_owned(),
-                    value: vsn.clone(),
-                    expected: "a valid literal application version",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "project.applications.version",
+                    vsn.clone(),
+                    "a valid literal application version",
+                ));
             }
             if app.path.as_os_str().is_empty() {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "project.applications.path".to_owned(),
-                    value: String::new(),
-                    expected: "a non-empty directory path",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "project.applications.path",
+                    String::new(),
+                    "a non-empty directory path",
+                ));
             }
             if !seen.insert(app.name.as_str()) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "project.applications.name".to_owned(),
-                    value: app.name.clone(),
-                    expected: "unique application names (declared more than once)",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "project.applications.name",
+                    app.name.clone(),
+                    "unique application names (declared more than once)",
+                ));
             }
         }
     }
     if let Some(profile) = &ov.rust.cargo_profile
         && profile.trim().is_empty()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "rust.cargo_profile".to_owned(),
-            value: profile.clone(),
-            expected: "a non-empty Cargo profile name",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "rust.cargo_profile",
+            profile.clone(),
+            "a non-empty Cargo profile name",
+        ));
     }
     for (field, val) in [
         ("vm.schedulers", ov.vm.schedulers),
@@ -1411,131 +1688,131 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
         if let Some(n) = val
             && !(1..=MAX_SCHEDULER_THREADS).contains(&n)
         {
-            return Err(UnifiedConfigError::InvalidSetting {
-                field: field.to_owned(),
-                value: n.to_string(),
-                expected: "1..=1024",
-            });
+            return Err(UnifiedConfigError::invalid_setting(
+                field,
+                n.to_string(),
+                "1..=1024",
+            ));
         }
     }
     if let Some(n) = ov.limits.max_processes
         && !(MIN_PROCESS_LIMIT..=MAX_PROCESS_LIMIT).contains(&n)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "limits.max_processes".to_owned(),
-            value: n.to_string(),
-            expected: "1024..=134217727",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "limits.max_processes",
+            n.to_string(),
+            "1024..=134217727",
+        ));
     }
     if let Some(n) = ov.limits.max_atoms
         && !(MIN_ATOM_LIMIT..=MAX_ATOM_LIMIT).contains(&n)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "limits.max_atoms".to_owned(),
-            value: n.to_string(),
-            expected: "8192..=2147483647",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "limits.max_atoms",
+            n.to_string(),
+            "8192..=2147483647",
+        ));
     }
     if let Some(n) = ov.limits.max_ets_tables
         && !(1..=MAX_ETS_LIMIT).contains(&n)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "limits.max_ets_tables".to_owned(),
-            value: n.to_string(),
-            expected: "1..=2147483647",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "limits.max_ets_tables",
+            n.to_string(),
+            "1..=2147483647",
+        ));
     }
     if let Some(n) = ov.limits.max_ports
         && !(MIN_PORT_LIMIT..=MAX_PORT_LIMIT).contains(&n)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "limits.max_ports".to_owned(),
-            value: n.to_string(),
-            expected: "1024..=134217727",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "limits.max_ports",
+            n.to_string(),
+            "1024..=134217727",
+        ));
     }
     if let Some(cm) = &ov.node.cookie_mode
         && parse_cookie_mode(cm).is_none()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "node.cookie_mode".to_owned(),
-            value: cm.clone(),
-            expected: "\"auto-mint\", \"warn-if-missing\", or \"fail-if-missing\"",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "node.cookie_mode",
+            cm.clone(),
+            "\"auto-mint\", \"warn-if-missing\", or \"fail-if-missing\"",
+        ));
     }
     if let Some(epmd) = &ov.node.epmd
         && epmd.parse::<SocketAddr>().is_err()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "node.epmd".to_owned(),
-            value: epmd.clone(),
-            expected: "an IP:port socket address such as \"127.0.0.1:4369\" or \"[::1]:4369\"",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "node.epmd",
+            epmd.clone(),
+            "an IP:port socket address such as \"127.0.0.1:4369\" or \"[::1]:4369\"",
+        ));
     }
     if let Some([lo, hi]) = ov.node.port_range
         && (lo == 0 || lo > hi)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "node.port_range".to_owned(),
-            value: format!("[{lo}, {hi}]"),
-            expected: "[min, max] with 1 <= min <= max",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "node.port_range",
+            format!("[{lo}, {hi}]"),
+            "[min, max] with 1 <= min <= max",
+        ));
     }
     if let Some(tls) = &ov.node.tls
         && let Some(verify) = &tls.verify
         && parse_dist_tls_verify(verify).is_none()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "node.tls.verify".to_owned(),
-            value: verify.clone(),
-            expected: "\"mutual\" or \"server\"",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "node.tls.verify",
+            verify.clone(),
+            "\"mutual\" or \"server\"",
+        ));
     }
     if let Some(level) = &ov.logging.level
         && !VALID_LOG_LEVELS.contains(&level.as_str())
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "logging.level".to_owned(),
-            value: level.clone(),
-            expected: "an OTP log level (emergency..debug, all, or none)",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "logging.level",
+            level.clone(),
+            "an OTP log level (emergency..debug, all, or none)",
+        ));
     }
     if let Some(fmt_str) = &ov.logging.format
         && !matches!(fmt_str.as_str(), "text" | "json")
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "logging.format".to_owned(),
-            value: fmt_str.clone(),
-            expected: "\"text\" or \"json\"",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "logging.format",
+            fmt_str.clone(),
+            "\"text\" or \"json\"",
+        ));
     }
     if let Some(cap) = ov.logging.ring_capacity
         && !(1..=MAX_LOG_RING_CAPACITY).contains(&cap)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "logging.ring_capacity".to_owned(),
-            value: cap.to_string(),
-            expected: "1..=1048576",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "logging.ring_capacity",
+            cap.to_string(),
+            "1..=1048576",
+        ));
     }
     if let Some(bind) = &ov.observability.health_bind
         && bind.parse::<SocketAddr>().is_err()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "observability.health_bind".to_owned(),
-            value: bind.clone(),
-            expected: "an IP:port socket address such as \"127.0.0.1:8080\" or \"[::1]:8080\"",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "observability.health_bind",
+            bind.clone(),
+            "an IP:port socket address such as \"127.0.0.1:8080\" or \"[::1]:8080\"",
+        ));
     }
     if let Some(cd) = &ov.observability.crashdump
         && let Some(fmt_str) = &cd.format
         && CrashdumpFormat::parse(fmt_str).is_none()
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "observability.crashdump.format".to_owned(),
-            value: fmt_str.clone(),
-            expected: "\"both\", \"cbor\", or \"text\"",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "observability.crashdump.format",
+            fmt_str.clone(),
+            "\"both\", \"cbor\", or \"text\"",
+        ));
     }
     // The dump budget is whole seconds, like `ERL_CRASH_DUMP_SECONDS`, and 0
     // turns dumps off, so a subsecond remainder would truncate silently.
@@ -1543,11 +1820,11 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
         && let Some(timeout) = cd.timeout
         && !timeout.as_millis().is_multiple_of(1_000)
     {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "observability.crashdump.timeout".to_owned(),
-            value: timeout.to_string(),
-            expected: "a whole number of seconds such as \"30s\" (\"0s\" disables crashdumps)",
-        });
+        return Err(UnifiedConfigError::invalid_setting(
+            "observability.crashdump.timeout",
+            timeout.to_string(),
+            "a whole number of seconds such as \"30s\" (\"0s\" disables crashdumps)",
+        ));
     }
     Ok(())
 }
@@ -1660,6 +1937,9 @@ pub fn target_key_specificity(key: &str, active_target: &str) -> Option<u8> {
 pub enum ConfigRung {
     /// Rung 1: CLI flags (`--schedulers`, `--log-level`, `--name`, ...).
     Cli,
+    /// Rung 1, below DREAM's own flags: an `erl` flag such as `-sname` or
+    /// `-setcookie` from the command line, `ERL_FLAGS`, or `vm.args`.
+    LaunchFlags,
     /// Rung 2: Specific environment variable (`DREAMVM_LOG_LEVEL`, `DREAMVM_MAX_MEMORY`, ...).
     Env(&'static str),
     /// Rung 3: External operator file (`--config <path>` or `DREAMVM_CONFIG=<path>`).
@@ -1672,6 +1952,9 @@ pub enum ConfigRung {
     Profile(String),
     /// Rung 7: Base tables in `dreamvm.toml`.
     BaseFile,
+    /// Between rungs 7 and 8: a file of the OTP release or application
+    /// configuration being launched, such as `releases/COOKIE`.
+    Discovered(&'static str),
     /// Rung 8: Built-in VM default.
     Default,
 }
@@ -1682,6 +1965,8 @@ impl ConfigRung {
     pub fn label(&self) -> String {
         match self {
             Self::Cli => "cli".to_owned(),
+            Self::LaunchFlags => "erl-flags".to_owned(),
+            Self::Discovered(source) => format!("discovered:{source}"),
             Self::Env(var) => format!("env:{var}"),
             Self::RuntimeFile(p) => {
                 if p.as_os_str().is_empty() {
@@ -1702,6 +1987,36 @@ impl ConfigRung {
 impl fmt::Display for ConfigRung {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.label())
+    }
+}
+
+/// Settings an `erl` flag stream selects, ranked directly below DREAM's own
+/// command-line flags. [`project_launch_stream`](super::project_launch_stream)
+/// builds one.
+///
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct LaunchOverrides {
+    /// Node name and domain from `-sname`, else `-name`.
+    pub node: Option<(String, NodeNameMode)>,
+    /// This node's cookie from `-setcookie`, or `nocookie` from `-nocookie`.
+    pub cookie: Option<String>,
+    /// `-mode interactive|embedded|minimal`.
+    pub boot_mode: Option<BootMode>,
+}
+
+impl fmt::Debug for LaunchOverrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            node,
+            cookie,
+            boot_mode,
+        } = self;
+        f.debug_struct("LaunchOverrides")
+            .field("node", node)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("boot_mode", boot_mode)
+            .finish()
     }
 }
 
@@ -1758,10 +2073,10 @@ pub struct UnifiedCliOverrides {
     pub snapshot: Option<bool>,
     /// `--shake <none|modules|deep>`.
     pub shake: Option<TreeShakeMode>,
-    /// `-mode interactive|embedded|minimal`.
-    pub boot_mode: Option<BootMode>,
     /// `--slice-reductions <N|cooperative>`.
     pub slice_reductions: Option<SlicePolicyConfig>,
+    /// Settings from `erl` flags, below every explicit flag above.
+    pub launch: LaunchOverrides,
 }
 
 impl fmt::Debug for UnifiedCliOverrides {
@@ -1790,8 +2105,8 @@ impl fmt::Debug for UnifiedCliOverrides {
             codegen,
             snapshot,
             shake,
-            boot_mode,
             slice_reductions,
+            launch,
         } = self;
         f.debug_struct("UnifiedCliOverrides")
             .field("profile", profile)
@@ -1817,13 +2132,27 @@ impl fmt::Debug for UnifiedCliOverrides {
             .field("codegen", codegen)
             .field("snapshot", snapshot)
             .field("shake", shake)
-            .field("boot_mode", boot_mode)
             .field("slice_reductions", slice_reductions)
+            .field("launch", launch)
             .finish()
     }
 }
 
+/// `RELEASE_DISTRIBUTION`, as Mix release launchers export it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseDistribution {
+    /// `name`: a long node name.
+    Name,
+    /// `sname`: a short node name.
+    Sname,
+    /// `none`: no distribution.
+    None,
+}
+
 /// Rung 2: Recognized `DREAMVM_*`, `ERL_*`, and `RELEASE_*` environment variables with source var names.
+///
+/// An empty variable counts as unset, except `DREAMVM_COOKIE`, where an empty
+/// value disables the configured cookie as `erl -nocookie` does.
 ///
 /// Its `Debug` output redacts the distribution cookie.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1854,15 +2183,27 @@ pub struct UnifiedEnvOverrides {
     pub max_ets_tables: Option<(usize, &'static str)>,
     /// `DREAMVM_MAX_PORTS`.
     pub max_ports: Option<(usize, &'static str)>,
-    /// `DREAMVM_NODE` / `RELEASE_NODE` (or disabled by `RELEASE_DISTRIBUTION=none`).
-    pub node_name: Option<(Option<String>, &'static str)>,
-    /// `DREAMVM_COOKIE` / `RELEASE_COOKIE`.
-    pub cookie: Option<(String, &'static str)>,
+    /// `DREAMVM_NODE`.
+    pub node_name: Option<(String, &'static str)>,
+    /// `RELEASE_NODE`, below `DREAMVM_NODE`.
+    pub release_node: Option<String>,
+    /// `RELEASE_DISTRIBUTION`: the node name domain, or no distribution.
+    pub release_distribution: Option<ReleaseDistribution>,
+    /// `DREAMVM_COOKIE`, else `ERL_COOKIE`. `None` in the pair is
+    /// `DREAMVM_COOKIE=""`, which disables the cookie.
+    pub cookie: Option<(Option<String>, &'static str)>,
+    /// `RELEASE_COOKIE`, a release default that ranks below `dreamvm.toml`.
+    pub release_cookie: Option<String>,
     /// `DREAMVM_COOKIE_MODE`.
     pub cookie_mode: Option<(CookieMode, &'static str)>,
     /// `DREAMVM_EPMD_MODE`.
     pub epmd_mode: Option<(UnifiedEpmdMode, &'static str)>,
-    /// `DREAMVM_EPMD_ADDRESS`.
+    /// `DREAMVM_EPMD_ADDRESS`, else `DREAMVM_EPMD_PORT` or `ERL_EPMD_PORT`
+    /// (default 4369) at the first IP address in `ERL_EPMD_ADDRESS` (default
+    /// `127.0.0.1`).
+    ///
+    /// `ERL_EPMD_ADDRESS` lists the addresses the `epmd` daemon listens on.
+    /// Connecting to the first of them is DREAM's policy, not an OTP rule.
     pub epmd: Option<(SocketAddr, &'static str)>,
     /// `ERL_DIST_PORT`.
     pub erl_dist_port: Option<(u16, &'static str)>,
@@ -1874,6 +2215,8 @@ pub struct UnifiedEnvOverrides {
     pub log_file: Option<(PathBuf, &'static str)>,
     /// `DREAMVM_HEALTH_BIND`.
     pub health_bind: Option<(SocketAddr, &'static str)>,
+    /// `DREAMVM_CRASHDUMP_FORMAT`.
+    pub crashdump_format: Option<(CrashdumpFormat, &'static str)>,
     /// `ERL_CRASH_DUMP`.
     pub crashdump_path: Option<(PathBuf, &'static str)>,
     /// `ERL_CRASH_DUMP_SECONDS`.
@@ -1890,6 +2233,10 @@ pub struct UnifiedEnvOverrides {
     pub otp_root: Option<(PathBuf, &'static str)>,
     /// `DREAMVM_ELIXIR_ROOT`.
     pub elixir_root: Option<(PathBuf, &'static str)>,
+    /// `HEART_COMMAND`.
+    pub heart_command: Option<OsString>,
+    /// `RELEASE_VSN`, `RELEASE_ROOT`, `RELEASE_TMP`, and `RELEASE_PROG`.
+    pub release: ReleaseConfig,
 }
 
 impl fmt::Debug for UnifiedEnvOverrides {
@@ -1909,7 +2256,10 @@ impl fmt::Debug for UnifiedEnvOverrides {
             max_ets_tables,
             max_ports,
             node_name,
+            release_node,
+            release_distribution,
             cookie,
+            release_cookie,
             cookie_mode,
             epmd_mode,
             epmd,
@@ -1918,6 +2268,7 @@ impl fmt::Debug for UnifiedEnvOverrides {
             log_format,
             log_file,
             health_bind,
+            crashdump_format,
             crashdump_path,
             crashdump_timeout,
             slice_reductions,
@@ -1926,6 +2277,8 @@ impl fmt::Debug for UnifiedEnvOverrides {
             tls_ca,
             otp_root,
             elixir_root,
+            heart_command,
+            release,
         } = self;
         f.debug_struct("UnifiedEnvOverrides")
             .field("profile", profile)
@@ -1942,9 +2295,15 @@ impl fmt::Debug for UnifiedEnvOverrides {
             .field("max_ets_tables", max_ets_tables)
             .field("max_ports", max_ports)
             .field("node_name", node_name)
+            .field("release_node", release_node)
+            .field("release_distribution", release_distribution)
             .field(
                 "cookie",
                 &cookie.as_ref().map(|(_, src)| ("<redacted>", *src)),
+            )
+            .field(
+                "release_cookie",
+                &release_cookie.as_ref().map(|_| "<redacted>"),
             )
             .field("cookie_mode", cookie_mode)
             .field("epmd_mode", epmd_mode)
@@ -1954,6 +2313,7 @@ impl fmt::Debug for UnifiedEnvOverrides {
             .field("log_format", log_format)
             .field("log_file", log_file)
             .field("health_bind", health_bind)
+            .field("crashdump_format", crashdump_format)
             .field("crashdump_path", crashdump_path)
             .field("crashdump_timeout", crashdump_timeout)
             .field("slice_reductions", slice_reductions)
@@ -1962,6 +2322,8 @@ impl fmt::Debug for UnifiedEnvOverrides {
             .field("tls_ca", tls_ca)
             .field("otp_root", otp_root)
             .field("elixir_root", elixir_root)
+            .field("heart_command", heart_command)
+            .field("release", release)
             .finish()
     }
 }
@@ -1989,20 +2351,22 @@ impl UnifiedEnvOverrides {
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let text =
-            |var: &'static str| -> Result<Option<String>, UnifiedConfigError> {
-                match get(var) {
-                    None => Ok(None),
-                    Some(v) if v.is_empty() => Ok(None),
-                    Some(v) => v.into_string().map(Some).map_err(|bad| {
-                        UnifiedConfigError::InvalidSetting {
-                            field: var.to_owned(),
-                            value: bad.to_string_lossy().into_owned(),
-                            expected: "valid UTF-8 text",
-                        }
-                    }),
-                }
+        let env_text =
+            |var: &'static str, keep_empty: bool| -> Result<Option<String>, UnifiedConfigError> {
+                get(var)
+                    .filter(|value| keep_empty || !value.is_empty())
+                    .map(|value| {
+                        value.into_string().map_err(|bad| {
+                            UnifiedConfigError::invalid_setting(
+                                var,
+                                bad.to_string_lossy(),
+                                "valid UTF-8 text",
+                            )
+                        })
+                    })
+                    .transpose()
             };
+        let text = |var: &'static str| env_text(var, false);
 
         let parse_bounded_usize =
             |var: &'static str,
@@ -2017,11 +2381,7 @@ impl UnifiedEnvOverrides {
                     .parse()
                     .ok()
                     .filter(|&n| (min..=max).contains(&n))
-                    .ok_or_else(|| UnifiedConfigError::InvalidSetting {
-                        field: var.to_owned(),
-                        value: raw,
-                        expected,
-                    })?;
+                    .ok_or_else(|| UnifiedConfigError::invalid_setting(var, raw, expected))?;
                 Ok(Some((n, var)))
             };
 
@@ -2102,45 +2462,41 @@ impl UnifiedEnvOverrides {
             })
         };
 
-        let release_dist = text("RELEASE_DISTRIBUTION")?;
-        let node_name = if release_dist.as_deref() == Some("none") {
-            Some((None, "RELEASE_DISTRIBUTION"))
-        } else if let Some(n) = text("DREAMVM_NODE")? {
-            Some((Some(subst_from_lookup(&n)), "DREAMVM_NODE"))
-        } else {
-            text("RELEASE_NODE")?.map(|n| (Some(subst_from_lookup(&n)), "RELEASE_NODE"))
+        let release_distribution = text("RELEASE_DISTRIBUTION")?
+            .map(|raw| match raw.as_str() {
+                "name" => Ok(ReleaseDistribution::Name),
+                "sname" => Ok(ReleaseDistribution::Sname),
+                "none" => Ok(ReleaseDistribution::None),
+                _ => Err(UnifiedConfigError::invalid_setting(
+                    "RELEASE_DISTRIBUTION",
+                    raw,
+                    "name, sname, or none",
+                )),
+            })
+            .transpose()?;
+        let node_text = |var: &'static str| -> Result<Option<String>, UnifiedConfigError> {
+            Ok(text(var)?
+                .map(|raw| subst_from_lookup(&raw))
+                .filter(|name| !name.is_empty()))
         };
+        let node_name = node_text("DREAMVM_NODE")?.map(|name| (name, "DREAMVM_NODE"));
+        let release_node = node_text("RELEASE_NODE")?;
 
-        let cookie_text =
-            |var: &'static str, allow_empty: bool| -> Result<Option<String>, UnifiedConfigError> {
-                match get(var) {
-                    None => Ok(None),
-                    Some(v) if !allow_empty && v.is_empty() => Ok(None),
-                    Some(v) => {
-                        v.into_string()
-                            .map(Some)
-                            .map_err(|_| UnifiedConfigError::InvalidSetting {
-                                field: var.to_owned(),
-                                value: "<redacted>".to_owned(),
-                                expected: "valid UTF-8 text",
-                            })
-                    }
-                }
-            };
-        let cookie = if let Some(raw) = cookie_text("DREAMVM_COOKIE", true)? {
-            Some((subst_from_lookup(&raw), "DREAMVM_COOKIE"))
-        } else if let Some(c) = cookie_text("RELEASE_COOKIE", false)? {
-            Some((subst_from_lookup(&c), "RELEASE_COOKIE"))
-        } else {
-            cookie_text("ERL_COOKIE", false)?.map(|c| (subst_from_lookup(&c), "ERL_COOKIE"))
+        let cookie = match env_text("DREAMVM_COOKIE", true)? {
+            Some(raw) => Some((
+                (!raw.is_empty()).then(|| subst_from_lookup(&raw)),
+                "DREAMVM_COOKIE",
+            )),
+            None => text("ERL_COOKIE")?.map(|raw| (Some(subst_from_lookup(&raw)), "ERL_COOKIE")),
         };
+        let release_cookie = text("RELEASE_COOKIE")?.map(|raw| subst_from_lookup(&raw));
 
         let cookie_mode = if let Some(raw) = text("DREAMVM_COOKIE_MODE")? {
-            let mode = parse_cookie_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
-                field: "DREAMVM_COOKIE_MODE".to_owned(),
-                value: raw,
-                expected: "auto-mint, warn-if-missing, or fail-if-missing",
-            })?;
+            let mode = parse_cookie_mode(&raw).ok_or(UnifiedConfigError::invalid_setting(
+                "DREAMVM_COOKIE_MODE",
+                raw,
+                "auto-mint, warn-if-missing, or fail-if-missing",
+            ))?;
             Some((mode, "DREAMVM_COOKIE_MODE"))
         } else {
             None
@@ -2148,57 +2504,68 @@ impl UnifiedEnvOverrides {
 
         let epmd_mode = if let Some(raw) = text("DREAMVM_EPMD_MODE")? {
             let mode =
-                UnifiedEpmdMode::parse_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
-                    field: "DREAMVM_EPMD_MODE".to_owned(),
-                    value: raw,
-                    expected: "auto, embedded, external, private, or none",
-                })?;
+                UnifiedEpmdMode::parse_mode(&raw).ok_or(UnifiedConfigError::invalid_setting(
+                    "DREAMVM_EPMD_MODE",
+                    raw,
+                    "auto, embedded, external, private, or none",
+                ))?;
             Some((mode, "DREAMVM_EPMD_MODE"))
         } else {
             None
         };
 
         let epmd = if let Some(raw) = text("DREAMVM_EPMD_ADDRESS")? {
-            let addr =
-                raw.parse::<SocketAddr>()
-                    .map_err(|_| UnifiedConfigError::InvalidSetting {
-                        field: "DREAMVM_EPMD_ADDRESS".to_owned(),
-                        value: raw,
-                        expected: "an IP:port socket address such as \"127.0.0.1:4369\" or \"[::1]:4369\"",
-                    })?;
+            let addr = raw.parse::<SocketAddr>().map_err(|_| {
+                UnifiedConfigError::invalid_setting(
+                    "DREAMVM_EPMD_ADDRESS",
+                    raw,
+                    "an IP:port socket address such as \"127.0.0.1:4369\" or \"[::1]:4369\"",
+                )
+            })?;
             Some((addr, "DREAMVM_EPMD_ADDRESS"))
-        } else if let Some(raw_port) = text("DREAMVM_EPMD_PORT")? {
-            let port = raw_port.parse::<u16>().ok().filter(|&p| p > 0).ok_or(
-                UnifiedConfigError::InvalidSetting {
-                    field: "DREAMVM_EPMD_PORT".to_owned(),
-                    value: raw_port,
-                    expected: "a TCP port in 1..=65535",
-                },
-            )?;
-            let host = text("ERL_EPMD_ADDRESS")?;
-            let ip: IpAddr =
-                match host.as_deref() {
-                    Some(raw_host) => raw_host.parse::<IpAddr>().map_err(|_| {
-                        UnifiedConfigError::InvalidSetting {
-                            field: "ERL_EPMD_ADDRESS".to_owned(),
-                            value: raw_host.to_owned(),
-                            expected: "an IPv4 or IPv6 address",
-                        }
-                    })?,
-                    None => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                };
-            Some((SocketAddr::new(ip, port), "DREAMVM_EPMD_PORT"))
         } else {
-            None
+            let mut port = None;
+            for var in ["DREAMVM_EPMD_PORT", "ERL_EPMD_PORT"] {
+                if let Some(raw) = text(var)? {
+                    let parsed = raw.parse::<u16>().ok().filter(|&port| port > 0);
+                    let parsed = parsed.ok_or_else(|| {
+                        UnifiedConfigError::invalid_setting(var, raw, "a TCP port in 1..=65535")
+                    })?;
+                    port = port.or(Some((parsed, var)));
+                }
+            }
+            let host = text("ERL_EPMD_ADDRESS")?
+                .map(|list| {
+                    list.split(',')
+                        .find_map(|entry| entry.trim().parse::<IpAddr>().ok())
+                        .ok_or_else(|| {
+                            UnifiedConfigError::invalid_setting(
+                                "ERL_EPMD_ADDRESS",
+                                list.clone(),
+                                "a comma-separated list with at least one IPv4 or IPv6 address",
+                            )
+                        })
+                })
+                .transpose()?;
+            let localhost = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            match (port, host) {
+                (Some((port, var)), host) => {
+                    Some((SocketAddr::new(host.unwrap_or(localhost), port), var))
+                }
+                (None, Some(host)) => {
+                    Some((SocketAddr::new(host, DEFAULT_EPMD_PORT), "ERL_EPMD_ADDRESS"))
+                }
+                (None, None) => None,
+            }
         };
 
         let erl_dist_port = if let Some(raw) = text("ERL_DIST_PORT")? {
             let p = raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or(
-                UnifiedConfigError::InvalidSetting {
-                    field: "ERL_DIST_PORT".to_owned(),
-                    value: raw,
-                    expected: "a TCP port in 1..=65535",
-                },
+                UnifiedConfigError::invalid_setting(
+                    "ERL_DIST_PORT",
+                    raw,
+                    "a TCP port in 1..=65535",
+                ),
             )?;
             Some((p, "ERL_DIST_PORT"))
         } else {
@@ -2207,11 +2574,11 @@ impl UnifiedEnvOverrides {
 
         let log_level = if let Some(raw) = text("DREAMVM_LOG_LEVEL")? {
             if !VALID_LOG_LEVELS.contains(&raw.as_str()) {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "DREAMVM_LOG_LEVEL".to_owned(),
-                    value: raw,
-                    expected: "an OTP log level (emergency..debug, all, or none)",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "DREAMVM_LOG_LEVEL",
+                    raw,
+                    "an OTP log level (emergency..debug, all, or none)",
+                ));
             }
             Some((raw, "DREAMVM_LOG_LEVEL"))
         } else {
@@ -2220,11 +2587,11 @@ impl UnifiedEnvOverrides {
 
         let log_format = if let Some(raw) = text("DREAMVM_LOG_FORMAT")? {
             if !matches!(raw.as_str(), "text" | "json") {
-                return Err(UnifiedConfigError::InvalidSetting {
-                    field: "DREAMVM_LOG_FORMAT".to_owned(),
-                    value: raw,
-                    expected: "\"text\" or \"json\"",
-                });
+                return Err(UnifiedConfigError::invalid_setting(
+                    "DREAMVM_LOG_FORMAT",
+                    raw,
+                    "\"text\" or \"json\"",
+                ));
             }
             Some((raw, "DREAMVM_LOG_FORMAT"))
         } else {
@@ -2234,28 +2601,41 @@ impl UnifiedEnvOverrides {
         let log_file = path_var("DREAMVM_LOG_FILE");
 
         let health_bind = if let Some(raw) = text("DREAMVM_HEALTH_BIND")? {
-            let addr =
-                raw.parse::<SocketAddr>()
-                    .map_err(|_| UnifiedConfigError::InvalidSetting {
-                        field: "DREAMVM_HEALTH_BIND".to_owned(),
-                        value: raw,
-                        expected: "an IP:port socket address such as \"127.0.0.1:8080\" or \"[::1]:8080\"",
-                    })?;
+            let addr = raw.parse::<SocketAddr>().map_err(|_| {
+                UnifiedConfigError::invalid_setting(
+                    "DREAMVM_HEALTH_BIND",
+                    raw,
+                    "an IP:port socket address such as \"127.0.0.1:8080\" or \"[::1]:8080\"",
+                )
+            })?;
             Some((addr, "DREAMVM_HEALTH_BIND"))
         } else {
             None
         };
 
+        let crashdump_format = text("DREAMVM_CRASHDUMP_FORMAT")?
+            .map(|raw| {
+                CrashdumpFormat::parse(&raw)
+                    .map(|format| (format, "DREAMVM_CRASHDUMP_FORMAT"))
+                    .ok_or_else(|| {
+                        UnifiedConfigError::invalid_setting(
+                            "DREAMVM_CRASHDUMP_FORMAT",
+                            raw,
+                            "\"both\", \"cbor\", or \"text\"",
+                        )
+                    })
+            })
+            .transpose()?;
         // Filesystem paths are OS strings, so non-UTF-8 paths are preserved verbatim.
         let crashdump_path = path_var("ERL_CRASH_DUMP");
         let crashdump_timeout = if let Some(raw) = text("ERL_CRASH_DUMP_SECONDS")? {
-            let secs: u64 = raw
-                .parse()
-                .map_err(|_| UnifiedConfigError::InvalidSetting {
-                    field: "ERL_CRASH_DUMP_SECONDS".to_owned(),
-                    value: raw,
-                    expected: "a non-negative integer number of seconds",
-                })?;
+            let secs: u64 = raw.parse().map_err(|_| {
+                UnifiedConfigError::invalid_setting(
+                    "ERL_CRASH_DUMP_SECONDS",
+                    raw,
+                    "a non-negative integer number of seconds",
+                )
+            })?;
             Some((
                 DurationSpec::from_millis(secs.saturating_mul(1_000)),
                 "ERL_CRASH_DUMP_SECONDS",
@@ -2264,12 +2644,13 @@ impl UnifiedEnvOverrides {
             None
         };
         let slice_reductions = if let Some(raw) = text("DREAMVM_SLICE_REDUCTIONS")? {
-            let policy =
-                SlicePolicyConfig::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
-                    field: "DREAMVM_SLICE_REDUCTIONS".to_owned(),
-                    value: raw,
-                    expected: "an integer >= 1 or \"cooperative\"",
-                })?;
+            let policy = SlicePolicyConfig::parse(&raw).map_err(|_| {
+                UnifiedConfigError::invalid_setting(
+                    "DREAMVM_SLICE_REDUCTIONS",
+                    raw,
+                    "an integer >= 1 or \"cooperative\"",
+                )
+            })?;
             Some((policy, "DREAMVM_SLICE_REDUCTIONS"))
         } else {
             None
@@ -2280,6 +2661,14 @@ impl UnifiedEnvOverrides {
         let tls_ca = path_var("DREAMVM_TLS_CA");
         let otp_root = path_var("DREAMVM_OTP_ROOT");
         let elixir_root = path_var("DREAMVM_ELIXIR_ROOT");
+        let os_var = |var: &str| get(var).filter(|value| !value.is_empty());
+        let heart_command = os_var("HEART_COMMAND");
+        let release = ReleaseConfig {
+            vsn: os_var("RELEASE_VSN"),
+            root: os_var("RELEASE_ROOT"),
+            tmp: os_var("RELEASE_TMP"),
+            prog: os_var("RELEASE_PROG"),
+        };
 
         Ok(Self {
             profile,
@@ -2296,7 +2685,10 @@ impl UnifiedEnvOverrides {
             max_ets_tables,
             max_ports,
             node_name,
+            release_node,
+            release_distribution,
             cookie,
+            release_cookie,
             cookie_mode,
             epmd_mode,
             epmd,
@@ -2305,6 +2697,7 @@ impl UnifiedEnvOverrides {
             log_format,
             log_file,
             health_bind,
+            crashdump_format,
             crashdump_path,
             crashdump_timeout,
             slice_reductions,
@@ -2313,6 +2706,8 @@ impl UnifiedEnvOverrides {
             tls_ca,
             otp_root,
             elixir_root,
+            heart_command,
+            release,
         })
     }
 }
@@ -2426,8 +2821,10 @@ pub struct EffectiveDreamConfig {
     pub node_name: Option<String>,
     /// Short vs long node qualification mode.
     pub node_name_mode: NodeNameMode,
-    /// Distribution cookie.
+    /// Distribution cookie text. `None` until a selected cookie file is read.
     pub cookie: Option<String>,
+    /// Which step of the cookie search won.
+    pub cookie_source: CookieSource,
     /// Explicit cookie file path.
     pub cookie_file: Option<PathBuf>,
     /// Missing-cookie policy.
@@ -2528,6 +2925,7 @@ impl fmt::Debug for EffectiveDreamConfig {
             node_name,
             node_name_mode,
             cookie,
+            cookie_source,
             cookie_file,
             cookie_mode,
             epmd_mode,
@@ -2595,6 +2993,7 @@ impl fmt::Debug for EffectiveDreamConfig {
             .field("node_name", node_name)
             .field("node_name_mode", node_name_mode)
             .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("cookie_source", cookie_source)
             .field("cookie_file", cookie_file)
             .field("cookie_mode", cookie_mode)
             .field("epmd_mode", epmd_mode)
@@ -2923,6 +3322,10 @@ pub struct ResolvedDreamConfig {
     /// Absolute path of the explicit Rung 3 runtime configuration overlay
     /// (`--config` / `DREAMVM_CONFIG`), when one was applied.
     pub runtime_config_path: Option<PathBuf>,
+    /// `HEART_COMMAND` from the host environment.
+    pub heart_command: Option<OsString>,
+    /// Release metadata from `RELEASE_*`, else the release being launched.
+    pub release: ReleaseConfig,
 }
 
 impl ResolvedDreamConfig {
@@ -2933,6 +3336,43 @@ impl ResolvedDreamConfig {
             .iter()
             .find(|e| e.key == key)
             .map(|e| &e.provenance)
+    }
+
+    /// Use `level`, OTP's `kernel` `logger_level`, unless a DREAM setting
+    /// already chose the log level. `source` names where it came from.
+    pub fn set_otp_log_level(&mut self, level: &str, source: &'static str) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == "logging.level" && entry.provenance == ConfigRung::Default)
+        {
+            level.clone_into(&mut self.effective.log_level);
+            level.clone_into(&mut entry.display);
+            entry.json = EffectiveJsonValue::Str(level.to_owned());
+            entry.provenance = ConfigRung::Discovered(source);
+        }
+    }
+
+    /// Record the text read from the cookie file this resolution selected
+    /// ([`CookieSource::CookieFile`] or [`CookieSource::ReleaseFile`]), or
+    /// `None` when `releases/COOKIE` does not exist, which leaves the home
+    /// directory's cookie file in charge.
+    pub fn set_cookie_from_file(&mut self, cookie: Option<String>) {
+        if cookie.is_none() {
+            self.effective.cookie_source = CookieSource::HomeFile;
+        }
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == "node.cookie")
+        {
+            let cleared = cookie_entry(cookie.as_ref(), &self.effective.cookie_source);
+            (entry.display, entry.json) = cleared;
+            if cookie.is_none() {
+                entry.provenance = ConfigRung::Default;
+            }
+        }
+        self.effective.cookie = cookie;
     }
 
     /// Format a clean aligned table for `dreamvm config effective`.
@@ -3040,87 +3480,104 @@ impl ResolvedDreamConfig {
         }
     }
 
-    /// Bridge [`EffectiveDreamConfig`] into [`VmConfig`] so unit tests can inspect
-    /// layered projections directly.
-    #[cfg(test)]
+    /// Build the [`VmConfig`] a VM boots with.
+    ///
+    /// `manifest_dir` anchors relative `dreamvm.toml` paths. `vm_flags` holds
+    /// the `+` emulator flags, which outrank every other source of the settings
+    /// they carry, and `epmd_module` is OTP's resolved registrar module.
+    ///
+    /// A limit or scheduler count nobody configured stays `None` rather than
+    /// taking the default [`EffectiveDreamConfig`] displays, so `ERL_MAX_PORTS`
+    /// and similar runtime fallbacks, and the boot cache, still apply.
     #[must_use]
-    pub fn to_vm_config(&self, vm_flags: &VmFlags) -> VmConfig {
+    pub fn to_vm_config(
+        &self,
+        manifest_dir: &Path,
+        vm_flags: &VmFlags,
+        epmd_module: Option<String>,
+    ) -> VmConfig {
         let e = &self.effective;
-        let cwd_base = Path::new(".");
-        let sched_count = vm_flags
-            .schedulers
-            .or_else(|| e.schedulers.and_then(|n| i32::try_from(n).ok()));
-        let dirty_cpu = vm_flags
-            .dirty_cpu_schedulers
-            .or_else(|| e.dirty_cpu_schedulers.and_then(|n| i32::try_from(n).ok()));
-        let max_procs = vm_flags.max_processes.unwrap_or(e.max_processes as u64);
-        let max_ets = vm_flags
-            .max_tables
-            .unwrap_or_else(|| u32::try_from(e.max_ets_tables).unwrap_or(u32::MAX));
-        let dirty_io = vm_flags
-            .dirty_io_schedulers
-            .unwrap_or(e.dirty_io_schedulers);
-        let mut crashdump = e.crashdump.clone();
-        crashdump.path = crashdump
-            .path
-            .as_deref()
-            .map(|p| self.anchor_path("observability.crashdump.path", p, cwd_base));
-        let node_tls = e.node_tls.as_ref().map(|tls| DistTlsParams {
-            cert: self.anchor_path("node.tls.cert", &tls.cert, cwd_base),
-            key: self.anchor_path("node.tls.key", &tls.key, cwd_base),
-            ca: self.anchor_path("node.tls.ca", &tls.ca, cwd_base),
-            verify: tls.verify,
-        });
+        let configured = |key: &str| {
+            self.provenance_of(key)
+                .is_some_and(|rung| *rung != ConfigRung::Default)
+        };
+        let from_file = |key: &str| {
+            configured(key) && !matches!(self.provenance_of(key), Some(ConfigRung::Env(_)))
+        };
+        let anchor = |key: &str, path: &Path| self.anchor_path(key, path, manifest_dir);
+        let count = |key: &str, value: Option<usize>| {
+            value
+                .filter(|_| configured(key))
+                .and_then(|n| i32::try_from(n).ok())
+        };
+        let max_ets_tables = configured("limits.max_ets_tables")
+            .then(|| u32::try_from(e.max_ets_tables).unwrap_or(u32::MAX));
 
         VmConfig {
             node: e.node_name.clone(),
             node_name_mode: e.node_name_mode,
-            cookie: e.cookie.clone(),
+            cookie: match e.cookie_source {
+                CookieSource::Disabled => Some("nocookie".to_owned()),
+                _ => e.cookie.clone(),
+            },
+            cookie_source: e.cookie_source.clone(),
             code_paths: e
                 .code_paths
                 .iter()
-                .map(|p| self.anchor_path("project.code_paths", p, cwd_base))
+                .map(|p| anchor("project.code_paths", p))
                 .collect(),
             logging: LoggingConfig {
-                level: e.log_level.clone(),
+                // `dreamvm dev` and `run` display `info` as their default; a VM
+                // nobody configured starts at OTP's own.
+                level: if configured("logging.level") {
+                    e.log_level.clone()
+                } else {
+                    LoggingConfig::default().level
+                },
                 ring_capacity: e.log_ring_capacity,
                 format: e.log_format.clone(),
-                file: e
-                    .log_file
-                    .as_deref()
-                    .map(|p| self.anchor_path("logging.file", p, cwd_base)),
+                file: e.log_file.as_deref().map(|p| anchor("logging.file", p)),
                 rotation: e.log_rotation,
             },
-            crashdump,
+            crashdump: CrashdumpConfig {
+                path: e
+                    .crashdump
+                    .path
+                    .as_deref()
+                    .map(|p| anchor("observability.crashdump.path", p)),
+                ..e.crashdump.clone()
+            },
             scheduler: SchedulerConfig {
                 schedulers: e.schedulers,
-                max_processes: Some(max_procs),
-                max_atoms: Some(vm_flags.atom_table_size.unwrap_or(e.max_atoms as u64)),
-                max_ets_tables: Some(max_ets),
-                max_ets_tables_quota: self
-                    .provenance_of("limits.max_ets_tables")
-                    .is_some_and(|r| !matches!(r, ConfigRung::Default))
-                    .then(|| u32::try_from(e.max_ets_tables).unwrap_or(u32::MAX)),
-                max_ports: Some(
-                    vm_flags
-                        .max_ports
-                        .map(|n| {
-                            n.clamp(1024, (1 << 27) - 1)
-                                .next_power_of_two()
-                                .min(1 << 27)
-                        })
-                        .unwrap_or(e.max_ports as u64),
-                ),
+                max_processes: vm_flags.max_processes.or_else(|| {
+                    configured("limits.max_processes").then_some(e.max_processes as u64)
+                }),
+                max_atoms: vm_flags
+                    .atom_table_size
+                    .or_else(|| configured("limits.max_atoms").then_some(e.max_atoms as u64)),
+                max_ets_tables: vm_flags.max_tables.or(max_ets_tables),
+                max_ets_tables_quota: max_ets_tables,
+                max_ports: vm_flags
+                    .max_ports
+                    .map(|n| {
+                        n.clamp(1024, (1 << 27) - 1)
+                            .next_power_of_two()
+                            .min(1 << 27)
+                    })
+                    .or_else(|| configured("limits.max_ports").then_some(e.max_ports as u64)),
                 max_memory: e.max_memory.map(|b| b.as_bytes()),
-                async_threads: Some(
-                    vm_flags
-                        .async_threads
-                        .unwrap_or_else(|| u32::try_from(e.async_threads).unwrap_or(1024)),
-                ),
-                scheduler_count: sched_count,
+                async_threads: vm_flags.async_threads.or_else(|| {
+                    configured("vm.async_threads")
+                        .then(|| u32::try_from(e.async_threads).unwrap_or(1024))
+                }),
+                scheduler_count: vm_flags
+                    .schedulers
+                    .or_else(|| count("vm.schedulers", e.schedulers)),
                 scheduler_online_count: vm_flags.schedulers_online,
                 scheduler_percentages: vm_flags.scheduler_percentages,
-                dirty_cpu_schedulers: dirty_cpu,
+                dirty_cpu_schedulers: vm_flags
+                    .dirty_cpu_schedulers
+                    .or_else(|| count("vm.dirty_cpu_schedulers", e.dirty_cpu_schedulers)),
                 dirty_cpu_schedulers_online: vm_flags.dirty_cpu_schedulers_online,
                 dirty_cpu_percentages: vm_flags.dirty_cpu_percentages,
                 kernel_poll: vm_flags.kernel_poll,
@@ -3129,11 +3586,16 @@ impl ResolvedDreamConfig {
             },
             dist: DistConfig {
                 port_range: e.port_range,
-                tls: node_tls,
+                tls: e.node_tls.as_ref().map(|tls| DistTlsParams {
+                    cert: anchor("node.tls.cert", &tls.cert),
+                    key: anchor("node.tls.key", &tls.key),
+                    ca: anchor("node.tls.ca", &tls.ca),
+                    verify: tls.verify,
+                }),
                 epmd: e.epmd,
                 epmd_mode: e.epmd_mode.to_legacy_epmd_mode(),
                 erl_dist_port: e.erl_dist_port,
-                epmd_module: None,
+                epmd_module,
             },
             cluster: ClusterConfig {
                 seed_nodes: e.seed_nodes.clone(),
@@ -3142,7 +3604,7 @@ impl ResolvedDreamConfig {
                 start_apps: e.start_apps.clone(),
                 boot_mode: e.boot_mode,
             },
-            heart_command: None,
+            heart_command: self.heart_command.clone(),
             health: HealthConfig {
                 enabled: e.health_bind.is_some(),
                 bind: e.health_bind,
@@ -3150,24 +3612,61 @@ impl ResolvedDreamConfig {
             security: SecurityConfig {
                 cookie_mode: e.cookie_mode,
             },
-            release: Default::default(),
-            native: NativeConfig::default(),
-            dirty_io_schedulers: dirty_io,
+            release: self.release.clone(),
+            dirty_io_schedulers: vm_flags
+                .dirty_io_schedulers
+                .unwrap_or(e.dirty_io_schedulers),
+            // `DREAMVM_OTP_ROOT` and `DREAMVM_ELIXIR_ROOT` have their own,
+            // higher step in runtime discovery.
             toolchain_otp_root: e
                 .toolchain_otp_root
                 .as_deref()
-                .map(|p| self.anchor_path("toolchain.otp_root", p, cwd_base)),
+                .filter(|_| from_file("toolchain.otp_root"))
+                .map(|p| anchor("toolchain.otp_root", p)),
             toolchain_elixir_root: e
                 .toolchain_elixir_root
                 .as_deref()
-                .map(|p| self.anchor_path("toolchain.elixir_root", p, cwd_base)),
+                .filter(|_| from_file("toolchain.elixir_root"))
+                .map(|p| anchor("toolchain.elixir_root", p)),
         }
     }
+}
+
+/// `node.cookie` as reports show it: whether a cookie is set, never its text.
+fn cookie_entry(cookie: Option<&String>, source: &CookieSource) -> (String, EffectiveJsonValue) {
+    let shown = match (cookie, source) {
+        (Some(_), _) | (None, CookieSource::CookieFile) => "<redacted>",
+        (None, CookieSource::Disabled) => "disabled",
+        (None, _) => return ("none".to_owned(), EffectiveJsonValue::Null),
+    };
+    (shown.to_owned(), EffectiveJsonValue::Str(shown.to_owned()))
 }
 
 // ---------------------------------------------------------------------------
 // Deterministic 8-Rung Resolver
 // ---------------------------------------------------------------------------
+
+/// Defaults an OTP release tree supplies below `dreamvm.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseConfigDefaults {
+    /// Node name used when nothing else names the node.
+    pub node_name: String,
+    /// `releases/COOKIE`, read only when nothing above it supplies a cookie.
+    pub cookie_path: PathBuf,
+    /// Metadata for `RELEASE_*` variables the environment leaves unset.
+    pub release: ReleaseConfig,
+}
+
+/// How a VM launch differs from inspecting a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchContext {
+    /// An `erl`-family tool is starting. Without an explicit `--manifest` or
+    /// `--config` (or their variables), a `dreamvm.toml` that happens to be in
+    /// the current directory then starts no applications and sets no log level.
+    pub erl_tool: bool,
+    /// The OTP release being launched.
+    pub release: Option<ReleaseConfigDefaults>,
+}
 
 /// Sans-I/O inputs to [`resolve_unified`].
 #[derive(Debug, Clone, Default)]
@@ -3186,6 +3685,18 @@ pub struct UnifiedResolveInputs {
     pub base_file: Option<UnifiedDreamToml>,
     /// Host target triple fallback when no `--target` / `DREAMVM_TARGET` / `build.target` is set.
     pub host_target: Option<String>,
+}
+
+impl UnifiedResolveInputs {
+    /// Whether the command line or environment named a configuration file.
+    #[must_use]
+    pub fn has_explicit_config(&self) -> bool {
+        self.runtime_file.is_some()
+            || self.cli.manifest_path.is_some()
+            || self.cli.config_path.is_some()
+            || self.env.manifest_path.is_some()
+            || self.env.config_path.is_some()
+    }
 }
 
 struct ScopedLayer {
@@ -3285,6 +3796,18 @@ pub(crate) fn substitute_env_vars_with(
 /// Returns [`UnifiedConfigError`] if cross-layer TLS or log-rotation settings are incomplete.
 pub fn resolve_unified(
     inputs: &UnifiedResolveInputs,
+) -> Result<ResolvedDreamConfig, UnifiedConfigError> {
+    resolve_launch(inputs, &LaunchContext::default())
+}
+
+/// [`resolve_unified`] for a VM launch, which may add a release's defaults.
+///
+/// # Errors
+///
+/// As [`resolve_unified`].
+pub fn resolve_launch(
+    inputs: &UnifiedResolveInputs,
+    launch: &LaunchContext,
 ) -> Result<ResolvedDreamConfig, UnifiedConfigError> {
     let active_profile = inputs
         .cli
@@ -3418,6 +3941,7 @@ pub fn resolve_unified(
     }
 
     let cli = &inputs.cli;
+    let ignore_stray_manifest = launch.erl_tool && !inputs.has_explicit_config();
     let env = &inputs.env;
 
     // -- [project] --
@@ -3469,7 +3993,12 @@ pub fn resolve_unified(
         None,
         None,
         &layers,
-        |o| o.project.start_apps.clone(),
+        |o| {
+            o.project
+                .start_apps
+                .clone()
+                .filter(|_| !ignore_stray_manifest)
+        },
         Vec::new(),
     );
     let (code_paths, r_code_paths) = pick_layered(
@@ -3630,7 +4159,7 @@ pub fn resolve_unified(
         |o| o.vm.slice_reductions,
         SlicePolicyConfig::default(),
     );
-    let boot_mode = cli.boot_mode.unwrap_or_default();
+    let boot_mode = cli.launch.boot_mode.unwrap_or_default();
 
     // -- [limits] --
     let (raw_max_mem, r_max_mem) = pick_layered(
@@ -3674,42 +4203,59 @@ pub fn resolve_unified(
         pick_layered(None, None, &layers, |o| o.limits.default_max_heap_words, 0);
 
     // -- [node] --
-    let (node_name, r_node_name) = if let Some(n) = &cli.node_name {
-        (Some(substitute_env_vars(n)), ConfigRung::Cli)
-    } else if let Some((opt_n, var)) = &env.node_name {
-        (opt_n.clone(), ConfigRung::Env(var))
+    // `erl` ignores `RELEASE_NODE` and `RELEASE_COOKIE`, which a release passes
+    // down to every command it runs: an `erl` started from one must not take
+    // over the release's node name.
+    let release = launch.release.as_ref();
+    let release_env = release.is_some() || !launch.erl_tool;
+    let release_node = env.release_node.as_ref().filter(|_| release_env);
+    let release_cookie = env.release_cookie.as_ref().filter(|_| release_env);
+
+    // A source that picks a node name may also pick its domain; otherwise the
+    // name decides (`name_domain_forced_by`).
+    let env_domain = match env.release_distribution {
+        Some(ReleaseDistribution::Name) => Some(NodeNameMode::Long),
+        Some(ReleaseDistribution::Sname) => Some(NodeNameMode::Short),
+        Some(ReleaseDistribution::None) => None,
+        // `mix release` writes `RELEASE_DISTRIBUTION:-"sname"` into `env.sh`, so
+        // a dotted release node fails here as it does under its own launcher.
+        None => release.map(|_| NodeNameMode::Short),
+    };
+    let (node_name, r_node_name, selected_domain) = if let Some(n) = &cli.node_name {
+        (
+            Some(substitute_env_vars(n)),
+            ConfigRung::Cli,
+            cli.node_name_mode,
+        )
+    } else if let Some((n, mode)) = &cli.launch.node {
+        (Some(n.clone()), ConfigRung::LaunchFlags, Some(*mode))
+    } else if env.release_distribution == Some(ReleaseDistribution::None) {
+        (None, ConfigRung::Env("RELEASE_DISTRIBUTION"), None)
+    } else if let Some((n, var)) = &env.node_name {
+        (Some(n.clone()), ConfigRung::Env(var), env_domain)
+    } else if let Some(n) = release_node {
+        (Some(n.clone()), ConfigRung::Env("RELEASE_NODE"), env_domain)
     } else {
-        pick_layered(
+        let (name, rung) = pick_layered(
             None,
             None,
             &layers,
             |o| o.node.name.as_deref().map(|n| Some(substitute_env_vars(n))),
             None,
-        )
-    };
-
-    let node_name_mode = cli.node_name_mode.unwrap_or_else(|| {
-        if let Some(n) = &node_name
-            && let Some((_, host)) = n.split_once('@')
-            && host.contains('.')
-        {
-            return NodeNameMode::Long;
+        );
+        match (name, release) {
+            (None, Some(release)) => (
+                Some(release.node_name.clone()),
+                ConfigRung::Discovered("release name"),
+                env_domain,
+            ),
+            (name, _) => (name, rung, env_domain),
         }
-        NodeNameMode::Short
-    });
+    };
+    let node_name_mode = selected_domain
+        .or_else(|| node_name.as_deref().and_then(name_domain_forced_by))
+        .unwrap_or_default();
 
-    let (cookie, r_cookie) = pick_layered(
-        cli.cookie.as_deref().map(|c| Some(substitute_env_vars(c))),
-        env.cookie.as_ref().map(|(c, v)| (Some(c.clone()), *v)),
-        &layers,
-        |o| {
-            o.node
-                .cookie
-                .as_deref()
-                .map(|c| Some(substitute_env_vars(c)))
-        },
-        None,
-    );
     let (cookie_file, r_cookie_file) = pick_layered(
         None,
         None,
@@ -3717,6 +4263,50 @@ pub fn resolve_unified(
         |o| o.node.cookie_file.clone().map(Some),
         None,
     );
+    let file_cookie = layers.iter().find_map(|layer| {
+        let cookie = layer.overlay.node.cookie.as_deref()?;
+        Some((substitute_env_vars(cookie), layer.rung.clone()))
+    });
+    // Highest first. A configured cookie file ends the search even before it
+    // is read: an unreadable one is an error, not a reason to use a weaker
+    // source.
+    let (cookie, cookie_source, r_cookie) = if let Some(cookie) = &cli.cookie {
+        (
+            Some(substitute_env_vars(cookie)),
+            CookieSource::Configured,
+            ConfigRung::Cli,
+        )
+    } else if let Some(cookie) = &cli.launch.cookie {
+        (
+            Some(cookie.clone()),
+            CookieSource::LaunchFlags,
+            ConfigRung::LaunchFlags,
+        )
+    } else if let Some((cookie, var)) = &env.cookie {
+        let source = match cookie {
+            Some(_) => CookieSource::Configured,
+            None => CookieSource::Disabled,
+        };
+        (cookie.clone(), source, ConfigRung::Env(var))
+    } else if let Some((cookie, rung)) = file_cookie {
+        (Some(cookie), CookieSource::Configured, rung)
+    } else if cookie_file.is_some() {
+        (None, CookieSource::CookieFile, r_cookie_file.clone())
+    } else if let Some(cookie) = release_cookie {
+        (
+            Some(cookie.clone()),
+            CookieSource::Configured,
+            ConfigRung::Env("RELEASE_COOKIE"),
+        )
+    } else if let Some(release) = release {
+        (
+            None,
+            CookieSource::ReleaseFile(release.cookie_path.clone()),
+            ConfigRung::Discovered("releases/COOKIE"),
+        )
+    } else {
+        (None, CookieSource::HomeFile, ConfigRung::Default)
+    };
     let (cookie_mode, r_cookie_mode) = pick_layered(
         None,
         env.cookie_mode,
@@ -3866,7 +4456,7 @@ pub fn resolve_unified(
         cli.log_level.clone(),
         env.log_level.clone(),
         &layers,
-        |o| o.logging.level.clone(),
+        |o| o.logging.level.clone().filter(|_| !ignore_stray_manifest),
         default_log_level.to_owned(),
     );
     let (log_format, r_log_format) = pick_layered(
@@ -3936,7 +4526,7 @@ pub fn resolve_unified(
     );
     let (cd_format, r_cd_format) = pick_layered(
         cli.crashdump_format,
-        None,
+        env.crashdump_format,
         &layers,
         |o| {
             o.observability
@@ -4055,6 +4645,7 @@ pub fn resolve_unified(
         node_name: node_name.clone(),
         node_name_mode,
         cookie: cookie.clone(),
+        cookie_source: cookie_source.clone(),
         cookie_file: cookie_file.clone(),
         cookie_mode,
         epmd_mode,
@@ -4234,11 +4825,15 @@ pub fn resolve_unified(
             r_max_heap,
         ),
         opt_str_entry("node.name", node_name, r_node_name),
-        opt_str_entry(
-            "node.cookie",
-            cookie.map(|_| "<redacted>".to_owned()),
-            r_cookie,
-        ),
+        {
+            let (display, json) = cookie_entry(cookie.as_ref(), &cookie_source);
+            EffectiveSettingEntry {
+                key: "node.cookie",
+                display,
+                json,
+                provenance: r_cookie,
+            }
+        },
         opt_str_entry(
             "node.cookie_file",
             cookie_file.map(|p| p.display().to_string()),
@@ -4362,6 +4957,11 @@ pub fn resolve_unified(
         effective,
         entries,
         runtime_config_path: inputs.runtime_file.as_ref().map(|(p, _)| p.clone()),
+        heart_command: env.heart_command.clone(),
+        release: env
+            .release
+            .clone()
+            .or(release.map(|release| release.release.clone())),
     })
 }
 
@@ -4498,9 +5098,15 @@ fn read_config_file(path: &Path) -> Result<UnifiedDreamToml, UnifiedConfigError>
 }
 
 fn parse_config_file(path: &Path, raw: &str) -> Result<UnifiedDreamToml, UnifiedConfigError> {
-    UnifiedDreamToml::parse(raw).map_err(|source| UnifiedConfigError::InvalidFile {
-        path: path.to_path_buf(),
-        source: Box::new(source),
+    UnifiedDreamToml::parse(raw).map_err(|source| match source {
+        UnifiedConfigError::Toml(error) => UnifiedConfigError::Toml(RedactedTomlError {
+            path: Some(path.to_path_buf()),
+            ..error
+        }),
+        source => UnifiedConfigError::InvalidFile {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        },
     })
 }
 
@@ -4543,6 +5149,30 @@ pub fn load_and_resolve_unified(
     subcommand: SubcommandKind,
     cli: &UnifiedCliOverrides,
     env: &UnifiedEnvOverrides,
+) -> Result<LoadedConfig, UnifiedConfigError> {
+    load_and_resolve_launch(
+        start_dir,
+        search,
+        subcommand,
+        cli,
+        env,
+        LaunchContext::default(),
+    )
+}
+
+/// [`load_and_resolve_unified`] for a VM launch described by `launch`.
+///
+/// # Errors
+///
+/// Returns [`UnifiedConfigError`] for the same reasons as
+/// [`load_and_resolve_unified`].
+pub fn load_and_resolve_launch(
+    start_dir: &Path,
+    search: ManifestSearch,
+    subcommand: SubcommandKind,
+    cli: &UnifiedCliOverrides,
+    env: &UnifiedEnvOverrides,
+    launch: LaunchContext,
 ) -> Result<LoadedConfig, UnifiedConfigError> {
     let explicit_manifest = cli.manifest_path.as_ref().or(env.manifest_path.as_ref());
     let (base_path, base_dir, base_file) = if let Some(path) = explicit_manifest {
@@ -4609,15 +5239,18 @@ pub fn load_and_resolve_unified(
         None
     };
 
-    let resolved = resolve_unified(&UnifiedResolveInputs {
-        subcommand,
-        cli: cli.clone(),
-        env: env.clone(),
-        runtime_file,
-        local_file,
-        base_file,
-        host_target: None,
-    })?;
+    let resolved = resolve_launch(
+        &UnifiedResolveInputs {
+            subcommand,
+            cli: cli.clone(),
+            env: env.clone(),
+            runtime_file,
+            local_file,
+            base_file,
+            host_target: None,
+        },
+        &launch,
+    )?;
     Ok(LoadedConfig {
         file,
         dir: manifest_dir,
@@ -4763,11 +5396,14 @@ pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
     );
 
     let _ = writeln!(out, "[project]");
-    let _ = writeln!(out, "name = {:?}", layout.name);
-    let _ = writeln!(out, "runtime = {:?}", layout.runtime.as_str());
+    // TOML escapes differ from Rust's: `{:?}` would write `\u{301}`.
+    let toml_str = |text: &str| toml::Value::String(text.to_owned());
+    let name = toml_str(&layout.name);
+    let _ = writeln!(out, "name = {name}");
+    let _ = writeln!(out, "runtime = {}", toml_str(layout.runtime.as_str()));
     if let Some(beam_kind) = layout.beam_kind {
-        let _ = writeln!(out, "beam = {{ kind = {:?} }}", beam_kind.as_str());
-        let _ = writeln!(out, "start_apps = [{:?}]", layout.name);
+        let _ = writeln!(out, "beam = {{ kind = {} }}", toml_str(beam_kind.as_str()));
+        let _ = writeln!(out, "start_apps = [{name}]");
     }
 
     let _ = writeln!(out, "\n[rust]");
@@ -5296,7 +5932,7 @@ mod tests {
             serde_json::json!({ "value": 262144, "source": "runtime-file:/etc/dream/runtime.toml" })
         );
 
-        let vm_cfg = resolved.to_vm_config(&VmFlags::default());
+        let vm_cfg = resolved.to_vm_config(Path::new("."), &VmFlags::default(), None);
         assert_eq!(vm_cfg.scheduler.schedulers, Some(16));
         assert_eq!(vm_cfg.logging.format, "json");
         assert_eq!(vm_cfg.security.cookie_mode, CookieMode::FailIfMissing);
@@ -5658,7 +6294,7 @@ mod tests {
             runtime_file: Some((custom_cfg, rt_doc)),
             local_file: None,
             base_file: Some(base_doc),
-            host_target: None,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(
@@ -5847,8 +6483,9 @@ mod tests {
             resolved.effective.test_sim[0].chaos.as_deref(),
             Some("net,vfs")
         );
-        // Explicit empty DREAMVM_COOKIE="" beats RELEASE_COOKIE.
-        assert_eq!(resolved.effective.cookie.as_deref(), Some(""));
+        // An empty DREAMVM_COOKIE disables the cookie, and beats RELEASE_COOKIE.
+        assert_eq!(resolved.effective.cookie, None);
+        assert_eq!(resolved.effective.cookie_source, CookieSource::Disabled);
         assert_eq!(
             resolved.provenance_of("node.cookie"),
             Some(&ConfigRung::Env("DREAMVM_COOKIE"))
@@ -5878,11 +6515,11 @@ mod tests {
         let env = UnifiedEnvOverrides::from_lookup(|k| vars.get(k).map(OsString::from)).unwrap();
         assert_eq!(
             env.node_name,
-            Some((Some("edge@10.42.0.9".to_owned()), "DREAMVM_NODE"))
+            Some(("edge@10.42.0.9".to_owned(), "DREAMVM_NODE"))
         );
         assert_eq!(
             env.cookie,
-            Some(("ck-staging-${UNSET_VAR}".to_owned(), "DREAMVM_COOKIE"))
+            Some((Some("ck-staging-${UNSET_VAR}".to_owned()), "DREAMVM_COOKIE"))
         );
     }
 
@@ -6103,16 +6740,16 @@ mod tests {
         );
 
         // Reject 0 and unknown strings, naming the rejected setting:
-        let zero = UnifiedDreamToml::parse("[vm]\nslice_reductions = 0\n").unwrap_err();
-        assert!(zero.to_string().contains("slice_reductions"), "{zero}");
-        assert!(zero.to_string().contains("cannot be 0"), "{zero}");
-        let unknown = UnifiedDreamToml::parse("[vm]\nslice_reductions = \"fast\"\n").unwrap_err();
-        assert!(
-            unknown
-                .to_string()
-                .contains("invalid slice_reductions value"),
-            "{unknown}"
-        );
+        for value in ["0", "\"fast\""] {
+            let error = UnifiedDreamToml::parse(&format!("[vm]\nslice_reductions = {value}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error
+                    .contains("at `slice_reductions`: expected an integer >= 1 or \"cooperative\""),
+                "{error}"
+            );
+        }
         let env_err = UnifiedEnvOverrides::from_lookup(|k| {
             (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
         })
@@ -6405,6 +7042,443 @@ mod tests {
             unknown_unit, overflow,
             "the two failures must stay distinguishable"
         );
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> UnifiedEnvOverrides {
+        UnifiedEnvOverrides::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(value))
+        })
+        .unwrap()
+    }
+
+    fn vm_config(inputs: &UnifiedResolveInputs, flags: &VmFlags) -> VmConfig {
+        launch_config(inputs, &LaunchContext::default(), flags)
+    }
+
+    fn launch_config(
+        inputs: &UnifiedResolveInputs,
+        launch: &LaunchContext,
+        flags: &VmFlags,
+    ) -> VmConfig {
+        resolve_launch(inputs, launch)
+            .unwrap()
+            .to_vm_config(Path::new("/proj"), flags, None)
+    }
+
+    /// Removes the winning source one rung at a time; the next must take over.
+    #[test]
+    fn the_cookie_ladder_has_one_winner_at_every_step() {
+        let toml = |text: &str| Some(UnifiedDreamToml::parse(text).unwrap());
+        let release_path = PathBuf::from("/rel/releases/COOKIE");
+        let release = LaunchContext {
+            release: Some(ReleaseConfigDefaults {
+                cookie_path: release_path.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut inputs = UnifiedResolveInputs {
+            cli: UnifiedCliOverrides {
+                cookie: Some("cli".to_owned()),
+                launch: LaunchOverrides {
+                    cookie: Some("flag".to_owned()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            env: env_of(&[
+                ("DREAMVM_COOKIE", "dream"),
+                ("ERL_COOKIE", "erl"),
+                ("RELEASE_COOKIE", "release"),
+            ]),
+            base_file: toml("[node]\ncookie = \"toml\"\ncookie_file = \"secret\"\n"),
+            ..Default::default()
+        };
+        let winner = |inputs: &UnifiedResolveInputs| {
+            let effective = resolve_launch(inputs, &release).unwrap().effective;
+            (effective.cookie, effective.cookie_source)
+        };
+        let configured = |text: &str| (Some(text.to_owned()), CookieSource::Configured);
+
+        assert_eq!(winner(&inputs), configured("cli"));
+        inputs.cli.cookie = None;
+        assert_eq!(
+            winner(&inputs),
+            (Some("flag".to_owned()), CookieSource::LaunchFlags)
+        );
+        inputs.cli.launch.cookie = None;
+        assert_eq!(winner(&inputs), configured("dream"));
+        inputs.env = env_of(&[
+            ("DREAMVM_COOKIE", ""),
+            ("ERL_COOKIE", "erl"),
+            ("RELEASE_COOKIE", "release"),
+        ]);
+        assert_eq!(winner(&inputs), (None, CookieSource::Disabled));
+        assert_eq!(
+            vm_config(&inputs, &VmFlags::default()).cookie.as_deref(),
+            Some("nocookie")
+        );
+        inputs.env = env_of(&[("ERL_COOKIE", "erl"), ("RELEASE_COOKIE", "release")]);
+        assert_eq!(winner(&inputs), configured("erl"));
+        // Only DREAMVM_COOKIE gives the empty string a meaning.
+        inputs.env = env_of(&[("ERL_COOKIE", ""), ("RELEASE_COOKIE", "release")]);
+        assert_eq!(winner(&inputs), configured("toml"));
+        inputs.base_file = toml("[node]\ncookie_file = \"secret\"\n");
+        assert_eq!(winner(&inputs), (None, CookieSource::CookieFile));
+        inputs.base_file = None;
+        assert_eq!(winner(&inputs), configured("release"));
+        inputs.env = UnifiedEnvOverrides::default();
+        assert_eq!(
+            winner(&inputs),
+            (None, CookieSource::ReleaseFile(release_path))
+        );
+        let effective = resolve_unified(&inputs).unwrap().effective;
+        assert_eq!(
+            (effective.cookie, effective.cookie_source),
+            (None, CookieSource::HomeFile)
+        );
+    }
+
+    /// Every way an error can print, including the causes it exposes.
+    fn rendered(error: &dyn std::error::Error) -> String {
+        let mut text = String::new();
+        let mut next = Some(error);
+        while let Some(error) = next {
+            text.push_str(&format!("{error}\n{error:?}\n{error:#?}\n"));
+            next = error.source();
+        }
+        text
+    }
+
+    #[test]
+    fn toml_errors_locate_the_problem_without_repeating_file_content() {
+        let secret = "hunter2-s3cr3t";
+        for (text, line, kind) in [
+            (
+                format!("[node]\ncookie = \"{secret}\n"),
+                2,
+                TomlErrorClass::Syntax,
+            ),
+            (
+                format!("[node]\ncookie = {secret}\n"),
+                2,
+                TomlErrorClass::Syntax,
+            ),
+            // The parser gives up on a later line than the secret's, or on a
+            // line that names no known setting.
+            (
+                format!("[node]\ncookie = \"\"\"\n{secret}\n\n"),
+                0,
+                TomlErrorClass::Syntax,
+            ),
+            (
+                format!("[node]\ncookie = \"ok\"\n{secret} {secret}\n"),
+                3,
+                TomlErrorClass::Syntax,
+            ),
+            (
+                format!("[node]\n\"{secret}\" = 1\n"),
+                2,
+                TomlErrorClass::UnknownField,
+            ),
+            (
+                format!("[vm]\nslice_reductions = \"{secret}\"\n"),
+                2,
+                TomlErrorClass::InvalidValue,
+            ),
+            (
+                format!("[node]\nport_range = \"{secret}\"\n"),
+                2,
+                TomlErrorClass::TypeMismatch { expected: "" },
+            ),
+            (
+                format!("[node]\n\"{secret}\" = 1\n\"{secret}\" = 2\n"),
+                3,
+                TomlErrorClass::DuplicateKey,
+            ),
+        ] {
+            let error = UnifiedDreamToml::parse(&text).expect_err(&text);
+            let shown = rendered(&error);
+            assert!(!shown.contains("hunter2"), "{text}\n{shown}");
+            let UnifiedConfigError::Toml(error) = error else {
+                panic!("{text}: {error:?}");
+            };
+            assert_eq!(
+                std::mem::discriminant(&error.kind),
+                std::mem::discriminant(&kind),
+                "{text}\n{error}"
+            );
+            if line != 0 {
+                assert_eq!(error.line, line, "{text}");
+            }
+        }
+
+        let error = UnifiedDreamToml::parse("[logging]\nlevel = 3\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid dreamvm.toml: line 2, column 9: wrong value type at `level`: \
+             expected a string"
+        );
+    }
+
+    #[test]
+    fn sensitive_settings_are_redacted_before_a_diagnostic_is_built() {
+        for field in [
+            "DREAMVM_COOKIE",
+            "node.cookie_file",
+            "API_TOKEN",
+            "db_password",
+            "CLIENT_SECRET",
+        ] {
+            assert!(is_sensitive_field(field), "{field}");
+            let error = UnifiedConfigError::invalid_setting(field, "hunter2", "something else");
+            assert!(!rendered(&error).contains("hunter2"), "{field}");
+        }
+        for field in ["vm.schedulers", "DREAMVM_NODE", "logging.level"] {
+            assert!(!is_sensitive_field(field), "{field}");
+        }
+    }
+
+    /// `boot_cache` accepts a launch only while nobody configured a limit, so a
+    /// built-in default must not look like a configured value.
+    #[test]
+    fn built_in_limits_stay_unset_in_the_vm_configuration() {
+        let config = vm_config(&UnifiedResolveInputs::default(), &VmFlags::default());
+        assert_eq!(config, VmConfig::default());
+
+        let limits = UnifiedDreamToml::parse(
+            "[limits]\nmax_processes = 5000\nmax_ets_tables = 600\n[vm]\nschedulers = 3\n",
+        )
+        .unwrap();
+        let inputs = UnifiedResolveInputs {
+            base_file: Some(limits),
+            ..Default::default()
+        };
+        let scheduler = vm_config(&inputs, &VmFlags::default()).scheduler;
+        assert_eq!(scheduler.max_processes, Some(5000));
+        assert_eq!(scheduler.max_ets_tables, Some(600));
+        assert_eq!(scheduler.scheduler_count, Some(3));
+        assert_eq!(scheduler.max_ports, None);
+
+        // `erl` flags outrank the file.
+        let flags = VmFlags {
+            max_processes: Some(9000),
+            max_tables: Some(700),
+            schedulers: Some(5),
+            kernel_poll: Some(true),
+            ..Default::default()
+        };
+        let scheduler = vm_config(&inputs, &flags).scheduler;
+        assert_eq!(scheduler.max_processes, Some(9000));
+        assert_eq!(scheduler.max_ets_tables, Some(700));
+        assert_eq!(scheduler.max_ets_tables_quota, Some(600));
+        assert_eq!(scheduler.scheduler_count, Some(5));
+        assert_eq!(scheduler.kernel_poll, Some(true));
+    }
+
+    #[test]
+    fn node_names_and_their_domain_resolve_from_each_source() {
+        let resolve = |cli: UnifiedCliOverrides, vars: &[(&str, &str)]| {
+            let effective = resolve_unified(&UnifiedResolveInputs {
+                cli,
+                env: env_of(vars),
+                ..Default::default()
+            })
+            .unwrap()
+            .effective;
+            (effective.node_name, effective.node_name_mode)
+        };
+        let named = |name: &str, mode| (Some(name.to_owned()), mode);
+        let none = UnifiedCliOverrides::default;
+        let release = |distribution| {
+            [
+                ("RELEASE_NODE", "a@h"),
+                ("RELEASE_DISTRIBUTION", distribution),
+            ]
+        };
+
+        assert_eq!(
+            resolve(none(), &release("name")),
+            named("a@h", NodeNameMode::Long)
+        );
+        assert_eq!(
+            resolve(none(), &release("sname")),
+            named("a@h", NodeNameMode::Short)
+        );
+        assert_eq!(resolve(none(), &release("none")).0, None);
+        assert!(
+            UnifiedEnvOverrides::from_lookup(|key| {
+                (key == "RELEASE_DISTRIBUTION").then(|| OsString::from("longnames"))
+            })
+            .is_err()
+        );
+
+        // A dotted host implies long names unless the source says otherwise.
+        for (name, mode) in [
+            ("a@h.example", NodeNameMode::Long),
+            ("a@h", NodeNameMode::Short),
+            ("a", NodeNameMode::Short),
+        ] {
+            assert_eq!(
+                resolve(none(), &[("DREAMVM_NODE", name)]),
+                named(name, mode)
+            );
+        }
+
+        // Naming the node on the command line asks for distribution.
+        let option = UnifiedCliOverrides {
+            node_name: Some("cli@h".to_owned()),
+            node_name_mode: Some(NodeNameMode::Short),
+            ..none()
+        };
+        assert_eq!(
+            resolve(option, &release("none")),
+            named("cli@h", NodeNameMode::Short)
+        );
+        let flag = UnifiedCliOverrides {
+            launch: LaunchOverrides {
+                node: Some(("flag@h".to_owned(), NodeNameMode::Long)),
+                ..Default::default()
+            },
+            ..none()
+        };
+        assert_eq!(
+            resolve(flag, &release("none")),
+            named("flag@h", NodeNameMode::Long)
+        );
+    }
+
+    /// A release exports these to every program it runs; OTP's `erl` ignores them.
+    #[test]
+    fn an_erl_tool_outside_a_release_ignores_the_release_identity() {
+        let inputs = UnifiedResolveInputs {
+            env: env_of(&[("RELEASE_NODE", "a@h"), ("RELEASE_COOKIE", "c")]),
+            ..Default::default()
+        };
+        let erl = LaunchContext {
+            erl_tool: true,
+            release: None,
+        };
+        let effective = resolve_launch(&inputs, &erl).unwrap().effective;
+        assert_eq!((effective.node_name, effective.cookie), (None, None));
+        let effective = resolve_unified(&inputs).unwrap().effective;
+        assert_eq!(effective.node_name.as_deref(), Some("a@h"));
+        assert_eq!(effective.cookie.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn an_erl_tool_takes_apps_and_log_level_only_from_an_explicit_config() {
+        let file = || {
+            UnifiedDreamToml::parse(
+                "[project]\nstart_apps = [\"orders\"]\n[logging]\nlevel = \"debug\"\n",
+            )
+            .unwrap()
+        };
+        let launch = LaunchContext {
+            erl_tool: true,
+            release: None,
+        };
+        let found = launch_config(
+            &UnifiedResolveInputs {
+                base_file: Some(file()),
+                ..Default::default()
+            },
+            &launch,
+            &VmFlags::default(),
+        );
+        assert!(found.boot.start_apps.is_empty());
+        assert_eq!(found.logging.level, "notice");
+        let named = launch_config(
+            &UnifiedResolveInputs {
+                runtime_file: Some((PathBuf::from("/etc/app.toml"), file())),
+                ..Default::default()
+            },
+            &launch,
+            &VmFlags::default(),
+        );
+        assert_eq!(named.boot.start_apps, ["orders"]);
+        assert_eq!(named.logging.level, "debug");
+    }
+
+    #[test]
+    fn epmd_environment_sets_the_address_and_port_independently() {
+        let epmd = |vars: &[(&str, &str)]| {
+            resolve_unified(&UnifiedResolveInputs {
+                env: env_of(vars),
+                ..Default::default()
+            })
+            .unwrap()
+            .effective
+            .epmd
+            .map(|addr| addr.to_string())
+        };
+        assert_eq!(epmd(&[]), None);
+        assert_eq!(
+            epmd(&[("ERL_EPMD_PORT", "5000")]).as_deref(),
+            Some("127.0.0.1:5000")
+        );
+        assert_eq!(
+            epmd(&[("ERL_EPMD_ADDRESS", "::1"), ("ERL_EPMD_PORT", "5000")]).as_deref(),
+            Some("[::1]:5000")
+        );
+        assert_eq!(
+            epmd(&[("ERL_EPMD_ADDRESS", "10.0.0.1,10.0.0.2")]).as_deref(),
+            Some("10.0.0.1:4369")
+        );
+        for (name, value) in [
+            ("ERL_EPMD_PORT", "0"),
+            ("ERL_EPMD_PORT", "70000"),
+            ("ERL_EPMD_ADDRESS", "localhost"),
+        ] {
+            assert!(
+                UnifiedEnvOverrides::from_lookup(|key| (key == name).then(|| value.into()))
+                    .is_err(),
+                "{name}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn heart_and_release_metadata_reach_the_vm_configuration() {
+        let config = launch_config(
+            &UnifiedResolveInputs {
+                env: env_of(&[("HEART_COMMAND", "restart-me"), ("RELEASE_VSN", "2.0")]),
+                ..Default::default()
+            },
+            &LaunchContext {
+                release: Some(ReleaseConfigDefaults {
+                    release: ReleaseConfig {
+                        vsn: Some("1.0".into()),
+                        root: Some("/rel".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &VmFlags::default(),
+        );
+        assert_eq!(config.heart_command.as_deref(), Some("restart-me".as_ref()));
+        // The environment wins per variable.
+        assert_eq!(config.release.vsn.as_deref(), Some("2.0".as_ref()));
+        assert_eq!(config.release.root.as_deref(), Some("/rel".as_ref()));
+    }
+
+    #[test]
+    fn starter_toml_quotes_any_project_name() {
+        for name in [
+            "caf\u{e9}-\u{1f980}",
+            "quote\"back\\slash",
+            "e\u{301}\tline\u{1b}",
+        ] {
+            let mut layout = detect_project_layout(Path::new("/nonexistent"));
+            layout.name = name.to_owned();
+            let starter = render_starter_dream_toml(&layout);
+            let parsed = UnifiedDreamToml::parse(&starter).expect(&starter);
+            assert_eq!(parsed.project.name.as_deref(), Some(name));
+        }
     }
 
     #[cfg(unix)]

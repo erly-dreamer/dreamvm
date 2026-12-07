@@ -11,13 +11,13 @@ use dreamvm_cluster::{EpmdLease, EpmdStrategy};
 #[cfg(feature = "cli")]
 use dreamvm_core_code::EmbeddedArchive;
 use dreamvm_core_code::RuntimeBundle;
-use dreamvm_host_runtime::config::{
-    CliOverrides, EnvOverrides, EnvTuple, NodeNameMode, VmConfig, VmFlags,
-    collect_env_tuples_from_app, collect_env_tuples_from_sys_config, resolve_from_unified,
-    validate_mode_flag,
-};
 #[cfg(feature = "distribution")]
 use dreamvm_host_runtime::config::{CookieMode, EpmdMode};
+use dreamvm_host_runtime::config::{
+    CookieSource, EnvTuple, NodeNameMode, ResolvedDreamConfig, VmConfig, VmFlags,
+    collect_env_tuples_from_app, collect_env_tuples_from_sys_config, is_sensitive_field,
+    validate_mode_flag,
+};
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
@@ -211,7 +211,9 @@ impl ErlCommand {
 }
 
 /// Options shared by `dreamvm daemon` and `dreamvm erl`.
-#[derive(Debug, Default)]
+///
+/// Its `Debug` output redacts cookies and other secrets in flags and variables.
+#[derive(Default)]
 #[cfg_attr(feature = "cli", derive(Args))]
 pub struct DaemonArgs {
     /// Path to a project `dreamvm.toml` manifest (Rung 7 base file; replaces
@@ -249,8 +251,9 @@ pub struct DaemonArgs {
     #[cfg_attr(feature = "cli", arg(long = "sname", value_name = "NODE"))]
     pub sname: Option<String>,
 
-    /// Distribution cookie. This overrides `DREAMVM_COOKIE`, `ERL_COOKIE`,
-    /// `dreamvm.toml`, and `-setcookie` in the trailing Erlang flags.
+    /// Distribution cookie. This overrides `-setcookie` in the trailing Erlang
+    /// flags, `DREAMVM_COOKIE`, `ERL_COOKIE`, `dreamvm.toml`, and the release's
+    /// own cookie.
     #[cfg_attr(feature = "cli", arg(long = "cookie", value_name = "COOKIE"))]
     pub cookie: Option<String>,
 
@@ -364,10 +367,134 @@ pub struct DaemonArgs {
     pub(crate) effective_flags: Option<EffectiveFlags>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for DaemonArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            manifest,
+            config,
+            profile,
+            name,
+            sname,
+            cookie,
+            log_level,
+            beam_env,
+            beam_env_set,
+            release_root,
+            otp_root,
+            vm_args,
+            sys_config,
+            boot_app,
+            boot,
+            boot_var,
+            start,
+            listen_port,
+            epmd_address,
+            epmd_mode,
+            shutdown_time,
+            healthz_addr,
+            check,
+            shell,
+            crashdump_format,
+            slice_reductions,
+            erl_flags,
+            effective_flags,
+        } = self;
+        f.debug_struct("DaemonArgs")
+            .field("manifest", manifest)
+            .field("config", config)
+            .field("profile", profile)
+            .field("name", name)
+            .field("sname", sname)
+            .field("cookie", &cookie.as_ref().map(|_| REDACTED))
+            .field("log_level", log_level)
+            .field("beam_env", beam_env)
+            .field("beam_env_set", &redacted_assignments(beam_env_set))
+            .field("release_root", release_root)
+            .field("otp_root", otp_root)
+            .field("vm_args", vm_args)
+            .field("sys_config", sys_config)
+            .field("boot_app", boot_app)
+            .field("boot", boot)
+            .field("boot_var", boot_var)
+            .field("start", start)
+            .field("listen_port", listen_port)
+            .field("epmd_address", epmd_address)
+            .field("epmd_mode", epmd_mode)
+            .field("shutdown_time", shutdown_time)
+            .field("healthz_addr", healthz_addr)
+            .field("check", check)
+            .field("shell", shell)
+            .field("crashdump_format", crashdump_format)
+            .field("slice_reductions", slice_reductions)
+            .field("erl_flags", &redacted_tokens(erl_flags))
+            .field("effective_flags", effective_flags)
+            .finish()
+    }
+}
+
+const REDACTED: &str = "<redacted>";
+
+/// `NAME=VALUE` assignments with the values of sensitive names hidden.
+fn redacted_assignments(assignments: &[String]) -> Vec<String> {
+    assignments
+        .iter()
+        .map(|assignment| match assignment.split_once('=') {
+            Some((name, _)) if is_sensitive_field(name) => format!("{name}={REDACTED}"),
+            Some(_) => assignment.clone(),
+            None => REDACTED.to_owned(),
+        })
+        .collect()
+}
+
+/// `erl` flag tokens for `Debug` output, with anything that may be a secret
+/// hidden: every operand of a sensitive flag (`-setcookie`), the operand after
+/// a sensitive name (`-env API_TOKEN x`), and text that mentions one
+/// (`-eval "erlang:set_cookie(x)"`).
+fn redacted_tokens<T: AsRef<str>>(tokens: &[T]) -> Vec<String> {
+    let mut secret_flag = false;
+    let mut secret_name = false;
+    tokens
+        .iter()
+        .map(|token| {
+            let token = token.as_ref();
+            let sensitive = is_sensitive_field(token);
+            let is_name = token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_'));
+            let is_flag = token.starts_with(['-', '+']);
+            let hide = (sensitive && !is_name) || (!is_flag && (secret_flag || secret_name));
+            if is_flag {
+                secret_flag = sensitive;
+            }
+            secret_name = sensitive && is_name && !is_flag;
+            if hide { REDACTED } else { token }.to_owned()
+        })
+        .collect()
+}
+
+/// Parsed `vm.args` and command-line `erl` flags. Its `Debug` output redacts
+/// secrets as [`DaemonArgs`] does.
+#[derive(Clone)]
 pub(crate) struct EffectiveFlags {
     pub(super) vm_args: Option<erly_release::config::VmArgs>,
     pub(super) inline: erly_release::config::VmArgs,
+}
+
+impl std::fmt::Debug for EffectiveFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tokens = |args: &erly_release::config::VmArgs| {
+            let tokens: Vec<&String> = args
+                .flags
+                .iter()
+                .flat_map(|flag| std::iter::once(&flag.name).chain(&flag.args))
+                .collect();
+            redacted_tokens(&tokens)
+        };
+        f.debug_struct("EffectiveFlags")
+            .field("vm_args", &self.vm_args.as_ref().map(tokens))
+            .field("inline", &tokens(&self.inline))
+            .finish()
+    }
 }
 
 impl EffectiveFlags {
@@ -875,6 +1002,26 @@ fn install_fatal_panic_hook(crashdump: &dreamvm_host_runtime::config::CrashdumpC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_args_debug_hides_secrets_in_options_flags_and_variables() {
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let mut args = DaemonArgs {
+            cookie: Some("hunter2".to_owned()),
+            beam_env_set: words("API_TOKEN=hunter2 MODE=visible-mode"),
+            erl_flags: words(
+                "-setcookie hunter2 -setcookie peer@h hunter2 -env DB_PASSWORD hunter2 \
+                 -noshell -eval erlang:set_cookie(hunter2) -pa visible-path",
+            ),
+            ..DaemonArgs::default()
+        };
+        args.effective_flags = Some(EffectiveFlags::load(&args, None).unwrap());
+        let shown = format!("{args:?}\n{args:#?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        for visible in ["visible-mode", "visible-path", "-setcookie", "DB_PASSWORD"] {
+            assert!(shown.contains(visible), "{visible}: {shown}");
+        }
+    }
 
     /// A selected root whose `lib` is reachable but which cannot itself be
     /// listed is a load error naming the root, not a partial inventory.

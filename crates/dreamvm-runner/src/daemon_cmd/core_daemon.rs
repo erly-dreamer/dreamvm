@@ -264,6 +264,7 @@ fn run_core_node_inner(
         release_layout.as_ref(),
         daemon && !args.shell,
         &default_progname,
+        &config,
     )?;
 
     let otp_level = super::config::effective_otp_logger_level(
@@ -597,17 +598,6 @@ fn run_core_node_inner(
     ];
     flag.extend(start_apps.iter().cloned());
     insert_before_start_flags(&mut boot_args, &flag);
-    // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
-    // cookie configured another way (`DREAMVM_COOKIE`, `ERL_COOKIE`, `dreamvm.toml`)
-    // reaches it as that flag.
-    if let Some(cookie) = &config.cookie
-        && !init_flag_groups(&boot_args)
-            .0
-            .iter()
-            .any(|(key, values)| key == "setcookie" && values.iter().any(|v| v.len() == 1))
-    {
-        insert_before_start_flags(&mut boot_args, &["-setcookie".to_owned(), cookie.clone()]);
-    }
     boot_args.splice(0..0, code_server_path_groups(&config.code_paths, &bundle));
 
     let seeds: Vec<NodeName> = config
@@ -1094,6 +1084,26 @@ struct CoreInitArgs {
     is_hidden: bool,
 }
 
+/// Give OTP's `auth` the cookie the host resolved.
+///
+/// `auth:init_cookie/0` reads only the flags and the home cookie file. When the
+/// cookie came from anywhere else, its flag replaces every flag that sets this
+/// node's own cookie. `-setcookie Node Cookie` names a peer's cookie and stays.
+fn select_guest_cookie(pairs: &mut Vec<(String, Vec<String>)>, config: &VmConfig) {
+    let winner = match (&config.cookie_source, &config.cookie) {
+        (CookieSource::HomeFile | CookieSource::LaunchFlags, _) => return,
+        (CookieSource::Disabled, _) => ("-nocookie".to_owned(), Vec::new()),
+        (_, Some(cookie)) => ("-setcookie".to_owned(), vec![cookie.clone()]),
+        (_, None) => return,
+    };
+    pairs.retain(|(name, values)| match name.as_str() {
+        "-setcookie" => values.len() > 1,
+        name => name != "-nocookie",
+    });
+    pairs.insert(0, winner);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_core_init_args(
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
@@ -1102,6 +1112,7 @@ fn assemble_core_init_args(
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
     headless: bool,
     default_progname: &str,
+    config: &VmConfig,
 ) -> Result<CoreInitArgs, DaemonError> {
     let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
     let mut plain_args: Vec<String> = Vec::new();
@@ -1133,6 +1144,8 @@ fn assemble_core_init_args(
             }
         }
     }
+
+    select_guest_cookie(&mut pairs, config);
 
     let has_flag = |pairs: &[(String, Vec<String>)], key: &str| {
         pairs
@@ -2653,6 +2666,50 @@ mod tests {
     impl Drop for DropFlag {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn the_guest_receives_one_local_cookie_and_every_peer_cookie() {
+        let flags = [
+            ("-setcookie", &["old"][..]),
+            ("-setcookie", &["peer@h", "theirs"]),
+            ("-setcookie", &[]),
+            ("-nocookie", &[]),
+            ("-noshell", &[]),
+        ]
+        .map(|(name, values)| {
+            let values: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+            (name.to_owned(), values)
+        });
+        let select = |cookie_source, cookie: Option<&str>| {
+            let mut pairs = flags.to_vec();
+            let config = VmConfig {
+                cookie_source,
+                cookie: cookie.map(str::to_owned),
+                ..VmConfig::default()
+            };
+            select_guest_cookie(&mut pairs, &config);
+            let words: Vec<String> = pairs
+                .into_iter()
+                .flat_map(|(name, values)| std::iter::once(name).chain(values))
+                .collect();
+            words.join(" ")
+        };
+        assert_eq!(
+            select(CookieSource::Configured, Some("new")),
+            "-setcookie new -setcookie peer@h theirs -noshell"
+        );
+        assert_eq!(
+            select(CookieSource::Disabled, Some("nocookie")),
+            "-nocookie -setcookie peer@h theirs -noshell"
+        );
+        // OTP applies its own rule to the flags as written.
+        for source in [CookieSource::LaunchFlags, CookieSource::HomeFile] {
+            assert_eq!(
+                select(source, None),
+                "-setcookie old -setcookie peer@h theirs -setcookie -nocookie -noshell"
+            );
         }
     }
 
