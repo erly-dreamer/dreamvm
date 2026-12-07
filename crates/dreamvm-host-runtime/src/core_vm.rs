@@ -2460,10 +2460,13 @@ impl VmIsolate {
                 .ets_registry
                 .shutdown_owner_without_heir(table.owner_pid());
         }
-        {
-            use dreamvm_core_actor::CoreSubsystemHooks as _;
-            for raw in self.dir.all_live_pids() {
-                self.subsystems.on_exit_owner_resources(raw, &shutdown_det);
+        // Sweep any remaining registered PIDs (for example queued spawns never admitted to a
+        // shard) via the idempotent owner registry without re-firing external subsystem hooks.
+        for raw in self.dir.all_live_pids() {
+            if let Some(cpid) = dreamvm_resources::core_resource::CorePid::from_raw(raw) {
+                let _ = self
+                    .owners
+                    .fire_owner_down_with_reason(cpid, Some("shutdown"));
             }
         }
         self.owners.stop_vm();

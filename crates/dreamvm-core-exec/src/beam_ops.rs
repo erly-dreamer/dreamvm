@@ -8453,14 +8453,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     *env.reductions_left = *reds;
                     return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                 }
-                ensure_cold_state(env.cold_suspended).hibernated =
-                    Some(dreamvm_core_actor::Hibernation::KeepStack);
                 let ok_val = RawWord::atom(dreamvm_core_word::ATOM_OK);
                 let resume_pc = match finish_bif_call_return(env, pc, reds, ok_val, is_tail, kctx) {
                     Ok(Some(npc)) => npc as u32,
                     Ok(None) => (pc + 1) as u32,
                     Err(done) => return Err(done),
                 };
+                ensure_cold_state(env.cold_suspended).hibernated =
+                    Some(dreamvm_core_actor::Hibernation::KeepStack);
                 compact_turn_env_slack(env);
                 *env.pc = resume_pc;
                 *env.reductions_left = *reds;

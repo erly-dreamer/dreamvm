@@ -25,9 +25,7 @@ use dreamvm_core_actor::{
     SlabCustody, ThreadCtx,
 };
 #[cfg(feature = "fiber")]
-use dreamvm_core_actor::{
-    BoundaryOutcome, FiberCoroutine, FiberCtx, FiberStep, SentTo, SignalEnvelope,
-};
+use dreamvm_core_actor::{BoundaryOutcome, FiberCoroutine, FiberCtx, FiberStep, SentTo};
 use dreamvm_core_bif::dev_abi::{
     DEV_ABI_SCHEMA_VERSION, DevBinView, DevColdEntry, DevDropFn, DevHostOps, DevOwnedSlab,
     DevReentrantBifRegistration, DevResumeFn, DevResumeIn, DevResumeKind, DevSlabView, DevStartEnv,
@@ -1710,6 +1708,7 @@ enum HostOpsMode<'a> {
     #[cfg(feature = "fiber")]
     Fiber {
         self_pid: RawWord,
+        outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
         traced_sends: Option<&'a mut Vec<(SentTo, DetachedTerm)>>,
         host: &'a Arc<ReentrantBifHost>,
         owner: &'a CoreResourceOwner,
@@ -1995,6 +1994,7 @@ extern "C" fn host_send_sync_cb(tok: *mut c_void, dest: DevOwnedSlab, msg: DevOw
                     #[cfg(feature = "fiber")]
                     HostOpsMode::Fiber {
                         self_pid,
+                        outbound,
                         traced_sends,
                         ..
                     } => match route {
@@ -2002,13 +2002,7 @@ extern "C" fn host_send_sync_cb(tok: *mut c_void, dest: DevOwnedSlab, msg: DevOw
                             if let Some(traced) = traced_sends.as_deref_mut() {
                                 traced.push((to, payload.clone()));
                             }
-                            let _ = host.dir.send_signal(
-                                local_pid(to),
-                                SignalEnvelope::Message {
-                                    from: *self_pid,
-                                    payload,
-                                },
-                            );
+                            outbound.push((local_pid(to), payload));
                         }
                         SendRoute::Remote(remote) => host.send_remote(*self_pid, &remote, &payload),
                         SendRoute::Dropped => {}
@@ -3058,6 +3052,7 @@ impl FiberCoroutine for DevFiberCoro {
                     caller_pid: raw_ctx.self_pid.0,
                     mode: HostOpsMode::Fiber {
                         self_pid: raw_ctx.self_pid,
+                        outbound: raw_ctx.outbound,
                         traced_sends: raw_ctx.traced_sends.as_deref_mut(),
                         host: &self.host,
                         owner: &self.owner,

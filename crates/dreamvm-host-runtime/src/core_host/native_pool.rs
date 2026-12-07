@@ -707,6 +707,11 @@ impl NativeShardState {
                     }
                 }
             }
+            if let Some(core_pid) = dreamvm_resources::core_resource::CorePid::from_raw(pid) {
+                let _ = self
+                    .owners
+                    .fire_owner_down_with_reason(core_pid, Some("shutdown"));
+            }
             drop_actor_contained(actor);
             self.dir.release_pid(pid);
         }

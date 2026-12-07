@@ -1396,13 +1396,7 @@ impl FiberCoroutine for ReentrantFiberCoro {
                                     if let Some(traced) = raw_ctx.traced_sends.as_deref_mut() {
                                         traced.push((to, det.clone()));
                                     }
-                                    let _ = self.host.dir.send_signal(
-                                        local_pid(to),
-                                        SignalEnvelope::Message {
-                                            from: raw_ctx.self_pid,
-                                            payload: det,
-                                        },
-                                    );
+                                    raw_ctx.outbound.push((local_pid(to), det));
                                     Ok(())
                                 }
                                 None => Err(FiberSendError::VmStopped),
