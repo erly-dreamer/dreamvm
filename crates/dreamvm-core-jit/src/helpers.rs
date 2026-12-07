@@ -11,8 +11,9 @@ use dreamvm_core_actor::{
 use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportIC,
     ExportLookup, FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
-    FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET, FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP,
-    Insn, NO_FAIL_PC, NUM_F_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
+    FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET, FAULT_BAD_TUPLE_ELEM, FAULT_MAX_HEAP_KILLED,
+    FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, Opcode, Reg16, TypeTestKind,
+    pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
     BifSiteOutcome, CoreBifFailure, alloc_float_gc, alloc_tuple_gc, build_stacktrace, cmp_terms,
@@ -966,20 +967,8 @@ pub extern "C" fn rt_allocate_stack_heap(
             }
             gc_turn_roots(env, None, hn);
         }
-        if sn > 0
-            && !dreamvm_core_exec::interp::has_isolate_quota_refusal(env)
-            && dreamvm_core_heap::quota::has_active_isolate_quota()
-            && env.saved_words.len() + sn > env.saved_words.capacity()
-        {
-            let extra_bytes = sn.saturating_mul(8);
-            let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                acct.check_total_bytes(extra_bytes)
-            })
-            .unwrap_or(true);
-            if !ok {
-                dreamvm_core_exec::beam_ops::ensure_cold_state(env.cold_suspended)
-                    .isolate_quota_refused = true;
-            }
+        if sn > 0 && !dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
+            dreamvm_core_exec::interp::reserve_stack_words(env, sn);
         }
         if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
             let reds = *env.reductions_left;
@@ -1036,7 +1025,7 @@ pub extern "C" fn rt_pop_beam_frame(
     actor: &mut ActorHot,
     ctx: &mut JitTurnCtx<'_, '_>,
     ret_val_raw: u64,
-    _current_pc: u64,
+    current_pc: u64,
 ) -> u64 {
     ctx.rust_env.callout_count = ctx.rust_env.callout_count.wrapping_add(1);
     ctx.sync_native_depths_into_exec(actor);
@@ -1085,11 +1074,18 @@ pub extern "C" fn rt_pop_beam_frame(
         ctx.refresh_raw_views();
         sentinel_jump_local(frame.ret_pc)
     } else {
-        if let Some(cs) = ctx.rust_env.code_server
-            && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
-        {
-            ctx.rust_env.module = caller_mod;
-        }
+        // The caller's image is resolved before any of its identity is published, so a
+        // return address into an image this process no longer has faults in place beside
+        // the callee's image instead of pairing the caller's id and pc with it.
+        let Some(caller_mod) = ctx
+            .rust_env
+            .code_server
+            .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
+        else {
+            actor.pc = current_pc as u32;
+            return ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_CALL_FRAME));
+        };
+        ctx.rust_env.module = caller_mod;
         ctx.rust_env.active_mod_id = frame.caller_mod_id;
         ctx.active_mod_id = frame.caller_mod_id;
         if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
@@ -1383,15 +1379,17 @@ pub extern "C" fn rt_call_ext(
                 } else if let Some((target_id, entry_pc)) =
                     cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                 {
-                    let rx_ptr = cs
-                        .get_by_id(target_id)
-                        .map(|m| {
+                    let target = cs.get_by_id(target_id);
+                    // The cache is fresh while `ext.mod_atom`'s epoch holds. A redirected
+                    // export lives in another module, whose reload that epoch misses.
+                    if target.is_some_and(|m| m.name_atom == ext.mod_atom) {
+                        let rx_ptr = target.map_or(0, |m| {
                             tagged_export_rx_for_pc(m, entry_pc, ext.arity, cs.sandbox_surface())
-                        })
-                        .unwrap_or(0);
-                    crate::safe_aot_entry::populate_export_ic(
-                        ic, mod_ep, target_id, entry_pc, rx_ptr,
-                    );
+                        });
+                        crate::safe_aot_entry::populate_export_ic(
+                            ic, mod_ep, target_id, entry_pc, rx_ptr,
+                        );
+                    }
                     Some((target_id, entry_pc))
                 } else {
                     None
@@ -1405,6 +1403,20 @@ pub extern "C" fn rt_call_ext(
             };
 
             if let Some((target_mod_id, entry_pc)) = resolved_target {
+                // Pick the callee's image before anything records the call, so a module
+                // that is gone leaves the caller where it was.
+                let next_mod = if target_mod_id != *env.active_mod_id {
+                    env.code_server.and_then(|cs| cs.get_by_id(target_mod_id))
+                } else {
+                    None
+                };
+                if next_mod.is_none()
+                    && target_mod_id != *env.active_mod_id
+                    && env.code_server.is_some()
+                {
+                    *env.pc = pc as u32;
+                    return Err(TurnOutcome::fault(FAULT_BAD_CALL_FRAME));
+                }
                 if !is_tail {
                     env.call_frames.push(CallFrame {
                         caller_mod_id: *env.active_mod_id,
@@ -1414,10 +1426,7 @@ pub extern "C" fn rt_call_ext(
                         saved_count: 0,
                     });
                 }
-                if target_mod_id != *env.active_mod_id
-                    && let Some(cs) = env.code_server
-                    && let Some(next_mod) = cs.get_by_id(target_mod_id)
-                {
+                if let Some(next_mod) = next_mod {
                     env.enter_module(next_mod);
                     *env.active_mod_id = target_mod_id;
                 }
@@ -1503,6 +1512,20 @@ fn finish_fast_tail_bif_return(
         if let Some(frame) = frame_opt
             && frame.ret_dst == CALL_FRAME_BEAM_MARKER
         {
+            let caller_mod = if frame.caller_mod_id == entry_mod_id {
+                None
+            } else {
+                let Some(caller_mod) = ctx
+                    .rust_env
+                    .code_server
+                    .and_then(|cs| cs.get_by_id(frame.caller_mod_id))
+                else {
+                    // Nothing of the caller is published: fault beside the callee's image.
+                    actor.pc = current_pc as u32;
+                    return ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_CALL_FRAME));
+                };
+                Some(caller_mod)
+            };
             ctx.call_depth -= 1;
             if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
                 let frame_base = if ctx.call_depth > 0 {
@@ -1517,18 +1540,14 @@ fn finish_fast_tail_bif_return(
                     beam.active_mod_id = frame.caller_mod_id;
                 }
             }
-            if frame.caller_mod_id == entry_mod_id {
+            let Some(caller_mod) = caller_mod else {
                 if actor.reds == 0 {
                     actor.pc = frame.ret_pc;
                     return ctx.set_exit_outcome(TurnOutcome::YIELD);
                 }
                 return sentinel_jump_local(frame.ret_pc);
-            }
-            if let Some(cs) = ctx.rust_env.code_server
-                && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
-            {
-                ctx.rust_env.module = caller_mod;
-            }
+            };
+            ctx.rust_env.module = caller_mod;
             ctx.rust_env.active_mod_id = frame.caller_mod_id;
             ctx.active_mod_id = frame.caller_mod_id;
             ctx.refresh_raw_views();
@@ -1790,6 +1809,9 @@ pub extern "C" fn rt_body_binop(
                     return Err(Err(TurnOutcome::YIELD));
                 }
                 let reds = *env.reductions_left;
+                // Read again: evaluating may have collected, which moved the operands.
+                let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
+                let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
                 Err(raise_arith_op_error(
                     env,
                     pc,
@@ -1834,6 +1856,8 @@ pub extern "C" fn rt_body_unop(
                     return Err(Err(TurnOutcome::YIELD));
                 }
                 let reds = *env.reductions_left;
+                // Read again: evaluating may have collected, which moved the operand.
+                let arg = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                 Err(raise_arith_op_error(
                     env,
                     pc,
@@ -1914,15 +1938,30 @@ pub extern "C" fn rt_cmp_or_test(
     u64::from(pass)
 }
 
+/// Packs the `rt_select_jump` selector: jump-table index in bits `0..30`, the
+/// preemption-enabled flag in bit `30`, the tuple-arity flag in bit `31`, and
+/// the selecting instruction's pc in bits `32..64`.
+pub const fn select_jump_arg(jt_idx: usize, pc: usize, tuple_arity: bool, preemptive: bool) -> u64 {
+    (jt_idx as u64 & 0x3FFF_FFFF)
+        | ((preemptive as u64) << 30)
+        | ((tuple_arity as u64) << 31)
+        | ((pc as u64) << 32)
+}
+
+/// Shared callout for `BSelectVal` / `BSelectTupleArity` / `SelectValJump` forms the
+/// compiler does not inline. In preemptive mode, a selected backward edge pays one
+/// reduction like the interpreter and yields at the target once the budget is spent.
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn rt_select_jump(
     actor: &mut ActorHot,
     ctx: &mut JitTurnCtx<'_, '_>,
-    packed_kind_and_idx: u64,
+    packed_selector: u64,
     val_raw: u64,
 ) -> u64 {
-    let is_tuple_arity = (packed_kind_and_idx >> 32) != 0;
-    let jt_idx = (packed_kind_and_idx & 0xFFFF_FFFF) as usize;
+    let jt_idx = (packed_selector & 0x3FFF_FFFF) as usize;
+    let preemptive = (packed_selector >> 30) & 1 != 0;
+    let is_tuple_arity = (packed_selector >> 31) & 1 != 0;
+    let pc = (packed_selector >> 32) as u32;
     let val = RawWord(val_raw);
     let target_opt = with_synced_env(actor, ctx, |env, _| {
         let jt = env.module.jump_tables.get(jt_idx)?;
@@ -1938,7 +1977,16 @@ pub extern "C" fn rt_select_jump(
         }
     });
     match target_opt {
-        Some(target_pc) => sentinel_jump_local(target_pc),
+        Some(target_pc) => {
+            if preemptive && target_pc <= pc {
+                actor.reds = actor.reds.saturating_sub(1);
+                if actor.reds == 0 {
+                    actor.pc = target_pc;
+                    return ctx.set_exit_outcome(TurnOutcome::YIELD);
+                }
+            }
+            sentinel_jump_local(target_pc)
+        }
         None => ctx.set_exit_outcome(TurnOutcome::fault(FAULT_BAD_JUMP_TABLE)),
     }
 }
@@ -2046,12 +2094,9 @@ pub extern "C" fn rt_exec_complex(
                 let Some(mut elems) = orig_elems else {
                     return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
                 };
-                for &(offset_1based, val_op) in &*desc.updates {
-                    if let Some(pos0) = (offset_1based as usize).checked_sub(1)
-                        && let Some(slot) = elems.get_mut(pos0)
-                    {
-                        *slot = read_op16(env.regs, env.saved_words, env.module, val_op);
-                    }
+                if !dreamvm_core_exec::interp::apply_record_updates(env, desc, &mut elems) {
+                    *env.pc = pc as u32;
+                    return Err(TurnOutcome::fault(FAULT_BAD_TUPLE_ELEM));
                 }
                 let updated = alloc_tuple_gc(env, &elems);
                 if dreamvm_core_exec::interp::has_isolate_quota_refusal(env) {
@@ -3392,5 +3437,181 @@ mod remove_message_flight_tests {
             Some(&token),
             "dequeued causal token must be adopted into actor cold state"
         );
+    }
+}
+
+#[cfg(test)]
+mod select_and_return_tests {
+    use super::*;
+    use dreamvm_core_actor::{Actor, LocalTimerWheel, PidSlotDirectory, XRegFile};
+    use dreamvm_core_code::{CodeModule, CodeServer, JumpTableDesc};
+    use dreamvm_core_word::{AtomTable, RawWord};
+    use std::sync::Arc;
+
+    /// Runs `f` over a one-process JIT turn context whose module has `tables` and whose
+    /// call stack holds `frames`. The code server holds no module, so any frame whose caller
+    /// is not the entry image names an image the process no longer has.
+    fn with_ctx(
+        tables: Vec<JumpTableDesc>,
+        frames: &[CallFrame],
+        f: impl FnOnce(&mut ActorHot, &mut JitTurnCtx<'_, '_>),
+    ) {
+        let atoms = AtomTable::with_bootstrap();
+        let cs = CodeServer::new();
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let module = Arc::new(CodeModule::with_tables(
+            1,
+            &[],
+            [RawWord::nil()],
+            &[RawWord::nil()],
+            tables,
+            &[],
+            0,
+        ));
+        let mut actor = Actor::new_beam(RawWord::local_pid(0, 0, 1), Arc::clone(&module), 0, 256);
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.call_frames.extend_from_slice(frames);
+        }
+        let mut wheel = LocalTimerWheel::new(0);
+        let mut outbox = Vec::new();
+        let mut xregs = XRegFile::new();
+        let mut fregs = [0.0f64; dreamvm_core_code::NUM_F_REGS];
+        let mut events = Vec::new();
+        let mut terminate_self = None;
+        let mut ctx = JitTurnCtx::new(JitRustEnv {
+            exec: &mut actor.exec,
+            module: &module,
+            active_mod_id: 0,
+            code_server: Some(&cs),
+            atoms: Some(&atoms),
+            timer_wheel: &mut wheel,
+            outbox: &mut outbox,
+            xregs: &mut xregs,
+            fregs: &mut fregs,
+            kernel: Some(JitKernelHooks {
+                dir: &dir,
+                events: &mut events,
+                terminate_self: &mut terminate_self,
+                default_young_cap: 256,
+                default_old_cap: 0,
+                turn_budget: 4000,
+            }),
+            callout_count: 0,
+        });
+        ctx.call_depth = frames.len() as u32;
+        f(&mut actor.hot, &mut ctx);
+    }
+
+    fn select_zero_to(target: u32) -> Vec<JumpTableDesc> {
+        vec![JumpTableDesc::dense_int(0, &[target], target)]
+    }
+
+    #[test]
+    fn a_backward_select_edge_pays_a_reduction_and_yields_when_it_is_the_last() {
+        with_ctx(select_zero_to(2), &[], |actor, ctx| {
+            actor.reds = 3;
+            let arg = select_jump_arg(0, 5, false, true);
+            assert_eq!(
+                rt_select_jump(actor, ctx, arg, RawWord::small(0).0),
+                sentinel_jump_local(2)
+            );
+            assert_eq!(actor.reds, 2, "the backward edge pays one reduction");
+
+            actor.reds = 1;
+            let rc = rt_select_jump(actor, ctx, arg, RawWord::small(0).0);
+            assert_eq!(rc, SENTINEL_EXIT_TURN);
+            let yielded = TurnOutcome::YIELD;
+            assert_eq!(
+                (ctx.exit_kind, ctx.exit_payload),
+                (yielded.kind as u64, yielded.payload)
+            );
+            assert_eq!(actor.reds, 0);
+            assert_eq!(actor.pc, 2, "the turn resumes at the edge's target");
+        });
+    }
+
+    #[test]
+    fn a_cooperative_backward_select_edge_is_not_billed() {
+        with_ctx(select_zero_to(2), &[], |actor, ctx| {
+            actor.reds = 1;
+            let arg = select_jump_arg(0, 5, false, false);
+            assert_eq!(
+                rt_select_jump(actor, ctx, arg, RawWord::small(0).0),
+                sentinel_jump_local(2)
+            );
+            assert_eq!(actor.reds, 1);
+        });
+    }
+
+    #[test]
+    fn a_backward_tuple_arity_edge_pays_a_reduction_and_yields_when_it_is_the_last() {
+        let table = JumpTableDesc::tuple_arity(vec![(0, 2)], 2);
+        with_ctx(vec![table], &[], |actor, ctx| {
+            actor.reds = 1;
+            let arg = select_jump_arg(0, 5, true, true);
+            let rc = rt_select_jump(actor, ctx, arg, RawWord::NON_VALUE.0);
+            assert_eq!(rc, SENTINEL_EXIT_TURN);
+            assert_eq!(actor.reds, 0);
+            assert_eq!(actor.pc, 2);
+        });
+    }
+
+    #[test]
+    fn a_forward_select_edge_is_free() {
+        with_ctx(select_zero_to(9), &[], |actor, ctx| {
+            actor.reds = 1;
+            let rc = rt_select_jump(
+                actor,
+                ctx,
+                select_jump_arg(0, 5, false, true),
+                RawWord::small(0).0,
+            );
+            assert_eq!(rc, sentinel_jump_local(9));
+            assert_eq!(actor.reds, 1);
+        });
+    }
+
+    fn vanished_caller_frame() -> CallFrame {
+        CallFrame {
+            caller_mod_id: 7,
+            ret_pc: 3,
+            saved_base: 0,
+            ret_dst: CALL_FRAME_BEAM_MARKER,
+            saved_count: 0,
+        }
+    }
+
+    fn assert_faulted_in_place(actor: &ActorHot, ctx: &JitTurnCtx<'_, '_>, rc: u64, pc: u32) {
+        let fault = TurnOutcome::fault(FAULT_BAD_CALL_FRAME);
+        assert_eq!(rc, SENTINEL_EXIT_TURN);
+        assert_eq!(
+            (ctx.exit_kind, ctx.exit_payload),
+            (fault.kind as u64, fault.payload)
+        );
+        assert_eq!(actor.pc, pc, "the fault stays at the returning instruction");
+        assert_eq!(ctx.active_mod_id, 0, "the callee keeps its own id");
+        assert_eq!(ctx.rust_env.active_mod_id, 0);
+    }
+
+    #[test]
+    fn a_native_return_to_a_vanished_caller_image_faults_in_place() {
+        with_ctx(vec![], &[vanished_caller_frame()], |actor, ctx| {
+            let rc = rt_pop_beam_frame(actor, ctx, RawWord::small(1).0, 5);
+            assert_faulted_in_place(actor, ctx, rc, 5);
+        });
+    }
+
+    #[test]
+    fn a_native_tail_bif_return_to_a_vanished_caller_image_faults_in_place() {
+        with_ctx(vec![], &[vanished_caller_frame()], |actor, ctx| {
+            let rc = finish_fast_tail_bif_return(actor, ctx, 0, RawWord::small(1), 5);
+            assert_faulted_in_place(actor, ctx, rc, 5);
+            assert_eq!(ctx.call_depth, 1, "the frame is still on the stack");
+        });
     }
 }

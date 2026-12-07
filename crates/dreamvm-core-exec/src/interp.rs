@@ -22,7 +22,7 @@ use dreamvm_core_code::{
     FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
     FAULT_BAD_JUMP_TABLE, FAULT_BAD_LITERAL, FAULT_BAD_MAP_GET, FAULT_BAD_PC, FAULT_BAD_TUPLE_ELEM,
     FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP, Insn, MAX_X_REGS, NO_FAIL_PC, NUM_F_REGS,
-    Opcode, Reg16, TypeTestKind, WAIT_FOREVER_MS,
+    Opcode, Reg16, TypeTestKind, UpdateRecordDesc, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
@@ -430,6 +430,20 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let target = crate::beam_ops::resolve_select_val_jump(env, jt, val) as usize;
                 if target <= pc {
                     reds = reds.saturating_sub(1);
+                    if backedge_ready_for_osr(
+                        env,
+                        kctx.as_deref(),
+                        target as u32,
+                        reds,
+                        allow_osr,
+                        boot_suppress,
+                        &mut backedge_cache,
+                    ) {
+                        *osr_yielded = true;
+                        *env.pc = target as u32;
+                        *env.reductions_left = reds;
+                        return TurnOutcome::YIELD;
+                    }
                 }
                 pc = target;
             }
@@ -1037,20 +1051,8 @@ pub fn run_turn_with_kernel_osr_tracked(
                     env.clear_x_regs_from(live);
                     gc_turn_roots_billed(env, None, heap_need, &mut reds);
                 }
-                if stack_need > 0
-                    && !has_isolate_quota_refusal(env)
-                    && dreamvm_core_heap::quota::has_active_isolate_quota()
-                    && env.saved_words.len() + stack_need > env.saved_words.capacity()
-                {
-                    let extra_bytes = stack_need.saturating_mul(8);
-                    let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                        acct.check_total_bytes(extra_bytes)
-                    })
-                    .unwrap_or(true);
-                    if !ok {
-                        crate::beam_ops::ensure_cold_state(env.cold_suspended)
-                            .isolate_quota_refused = true;
-                    }
+                if stack_need > 0 && !has_isolate_quota_refusal(env) {
+                    reserve_stack_words(env, stack_need);
                 }
                 if has_isolate_quota_refusal(env) {
                     match handle_isolate_quota_refusal(env, pc, reds) {
@@ -1370,7 +1372,14 @@ pub fn run_turn_with_kernel_osr_tracked(
                         } else if let Some((target_id, entry_pc)) =
                             cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                         {
-                            ic.populate(mod_ep, target_id, entry_pc);
+                            // The cache is fresh while `ext.mod_atom`'s epoch holds. A redirected
+                            // export lives in another module, whose reload that epoch misses.
+                            if cs
+                                .get_by_id(target_id)
+                                .is_some_and(|m| m.name_atom == ext.mod_atom)
+                            {
+                                ic.populate(mod_ep, target_id, entry_pc);
+                            }
                             Some((target_id, entry_pc))
                         } else {
                             None
@@ -1384,6 +1393,29 @@ pub fn run_turn_with_kernel_osr_tracked(
                     };
 
                 if let Some((target_mod_id, entry_pc)) = resolved_target {
+                    let debug_break = kctx.as_deref().is_some_and(|kc| {
+                        (*kc.gates & dreamvm_core_actor::gate_bits::DEBUG_BREAK) != 0
+                    });
+                    // Pick the callee's image before anything records the call, so a
+                    // module that is gone leaves the caller where it was.
+                    let next_mod = env.code_server.and_then(|cs| {
+                        if debug_break {
+                            cs.instrumented_ref_for_mod_id(target_mod_id)
+                                .or_else(|| cs.get_by_id(target_mod_id))
+                        } else if target_mod_id != *env.active_mod_id {
+                            cs.get_by_id(target_mod_id)
+                        } else {
+                            None
+                        }
+                    });
+                    if next_mod.is_none()
+                        && target_mod_id != *env.active_mod_id
+                        && env.code_server.is_some()
+                    {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = reds;
+                        return TurnOutcome::fault(FAULT_BAD_CALL_FRAME);
+                    }
                     if !is_tail {
                         env.call_frames.push(CallFrame {
                             caller_mod_id: *env.active_mod_id,
@@ -1475,19 +1507,8 @@ pub fn run_turn_with_kernel_osr_tracked(
                             continue;
                         }
                     }
-                    let debug_break = kctx.as_deref().is_some_and(|kc| {
-                        (*kc.gates & dreamvm_core_actor::gate_bits::DEBUG_BREAK) != 0
-                    });
-                    if let Some(cs) = env.code_server {
-                        let want_mod = if debug_break {
-                            cs.instrumented_ref_for_mod_id(target_mod_id)
-                                .or_else(|| cs.get_by_id(target_mod_id))
-                        } else if target_mod_id != *env.active_mod_id {
-                            cs.get_by_id(target_mod_id)
-                        } else {
-                            None
-                        };
-                        if let Some(next_mod) = want_mod
+                    if env.code_server.is_some() {
+                        if let Some(next_mod) = next_mod
                             && !core::ptr::eq(env.module, next_mod)
                         {
                             env.enter_module(next_mod);
@@ -1563,10 +1584,15 @@ pub fn run_turn_with_kernel_osr_tracked(
                         } else {
                             cs.get_by_id(frame.caller_mod_id)
                         };
-                        if let Some(caller_mod) = caller_mod_opt {
-                            env.enter_module(caller_mod);
-                            *env.active_mod_id = frame.caller_mod_id;
-                        }
+                        let Some(caller_mod) = caller_mod_opt else {
+                            // The return address belongs to an image this process no longer
+                            // has, so it cannot be paired with the callee's.
+                            *env.pc = pc as u32;
+                            *env.reductions_left = reds;
+                            return TurnOutcome::fault(FAULT_BAD_CALL_FRAME);
+                        };
+                        env.enter_module(caller_mod);
+                        *env.active_mod_id = frame.caller_mod_id;
                     }
                     pc = frame.ret_pc as usize;
                 } else {
@@ -1669,6 +1695,20 @@ pub fn run_turn_with_kernel_osr_tracked(
                 let target = crate::beam_ops::resolve_select_val_jump(env, jt, val) as usize;
                 if target <= pc {
                     reds = reds.saturating_sub(1);
+                    if backedge_ready_for_osr(
+                        env,
+                        kctx.as_deref(),
+                        target as u32,
+                        reds,
+                        allow_osr,
+                        boot_suppress,
+                        &mut backedge_cache,
+                    ) {
+                        *osr_yielded = true;
+                        *env.pc = target as u32;
+                        *env.reductions_left = reds;
+                        return TurnOutcome::YIELD;
+                    }
                 }
                 pc = target;
             }
@@ -1683,6 +1723,20 @@ pub fn run_turn_with_kernel_osr_tracked(
                 };
                 if target <= pc {
                     reds = reds.saturating_sub(1);
+                    if backedge_ready_for_osr(
+                        env,
+                        kctx.as_deref(),
+                        target as u32,
+                        reds,
+                        allow_osr,
+                        boot_suppress,
+                        &mut backedge_cache,
+                    ) {
+                        *osr_yielded = true;
+                        *env.pc = target as u32;
+                        *env.reductions_left = reds;
+                        return TurnOutcome::YIELD;
+                    }
                 }
                 pc = target;
             }
@@ -1852,12 +1906,10 @@ pub fn run_turn_with_kernel_osr_tracked(
                     }
                     continue;
                 };
-                for &(offset_1based, val_op) in &*desc.updates {
-                    if let Some(pos0) = (offset_1based as usize).checked_sub(1)
-                        && let Some(slot) = elems.get_mut(pos0)
-                    {
-                        *slot = read_op16(env.regs, env.saved_words, env.module, val_op);
-                    }
+                if !apply_record_updates(env, desc, &mut elems) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::fault(FAULT_BAD_TUPLE_ELEM);
                 }
                 let updated = alloc_tuple_gc(env, &elems);
                 if has_isolate_quota_refusal(env) {
@@ -1899,6 +1951,9 @@ pub fn run_turn_with_kernel_osr_tracked(
                             *env.reductions_left = 0;
                             return TurnOutcome::YIELD;
                         }
+                        // Read again: evaluating may have collected, which moved the operands.
+                        let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
+                        let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
                         match raise_arith_op_error(env, pc, reds, code, &[lhs, rhs], reason_atom) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
@@ -1925,6 +1980,8 @@ pub fn run_turn_with_kernel_osr_tracked(
                             *env.reductions_left = 0;
                             return TurnOutcome::YIELD;
                         }
+                        // Read again: evaluating may have collected, which moved the operand.
+                        let arg = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
                         match raise_arith_op_error(env, pc, reds, code, &[arg], reason_atom) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
@@ -2698,12 +2755,75 @@ pub fn handle_isolate_quota_refusal(
         crate::beam_ops::raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(sys_lim))
     });
     if let Ok(handler_pc) = res {
-        gc_turn_roots_full(env, 0, true);
+        let cost = gc_turn_roots_impl(env, None, 0, true, true, true, GcCaller::Code);
+        add_gc_reductions(env.gc_reductions, cost);
         let _ = take_isolate_quota_refusal(env);
         Ok(handler_pc)
     } else {
         res
     }
+}
+
+/// Makes room for `stack_need` more saved words, admitting exactly the bytes the stack's
+/// allocation grows by. A refusal by the isolate quota is left on the process for
+/// [`handle_isolate_quota_refusal`], and the stack is not grown.
+///
+/// The new capacity follows the standard vector's amortized growth, but is chosen here so
+/// that the admission and the allocation that follows ask for the same extent.
+#[inline]
+pub fn reserve_stack_words(env: &mut InterpTurnEnv<'_, '_>, stack_need: usize) {
+    let (len, cap) = (env.saved_words.len(), env.saved_words.capacity());
+    if len.checked_add(stack_need).is_some_and(|n| n <= cap) {
+        return;
+    }
+    grow_stack_words(env, stack_need);
+}
+
+#[cold]
+#[inline(never)]
+fn grow_stack_words(env: &mut InterpTurnEnv<'_, '_>, stack_need: usize) {
+    /// The first allocation of a `Vec<RawWord>` is four words, whatever the need.
+    const MIN_STACK_CAPACITY_WORDS: usize = 4;
+    let (len, cap) = (env.saved_words.len(), env.saved_words.capacity());
+    let Some(needed) = len.checked_add(stack_need) else {
+        return;
+    };
+    let new_cap = needed
+        .max(cap.saturating_mul(2))
+        .max(MIN_STACK_CAPACITY_WORDS);
+    if dreamvm_core_heap::quota::has_active_isolate_quota() {
+        let extra_bytes = (new_cap - cap).saturating_mul(core::mem::size_of::<RawWord>());
+        let admitted = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+            acct.check_total_bytes(extra_bytes)
+        })
+        .unwrap_or(true);
+        if !admitted {
+            crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
+            return;
+        }
+    }
+    env.saved_words.reserve_exact(new_cap - len);
+}
+
+/// Applies a `BUpdateRecord`'s updates to the copied tuple `elems`. `false` when an update
+/// names a field the source tuple does not have: the loader checked the offsets against the
+/// declared record size, and the compiler proved the source has that size, so a shorter
+/// tuple means the code is not what was loaded. The tuple is not published then.
+pub fn apply_record_updates(
+    env: &InterpTurnEnv<'_, '_>,
+    desc: &UpdateRecordDesc,
+    elems: &mut [RawWord],
+) -> bool {
+    for &(offset_1based, val_op) in &*desc.updates {
+        let Some(slot) = (offset_1based as usize)
+            .checked_sub(1)
+            .and_then(|pos0| elems.get_mut(pos0))
+        else {
+            return false;
+        };
+        *slot = read_op16(env.regs, env.saved_words, env.module, val_op);
+    }
+    true
 }
 
 /// Who asked for a collection, which decides the stack it sees.
@@ -2787,7 +2907,15 @@ pub fn gc_turn_roots(
     overflow: Option<&OverflowScratch>,
     min_free_after: usize,
 ) {
-    let cost = gc_turn_roots_impl(env, overflow, min_free_after, false, false, GcCaller::Code);
+    let cost = gc_turn_roots_impl(
+        env,
+        overflow,
+        min_free_after,
+        false,
+        false,
+        true,
+        GcCaller::Code,
+    );
     add_gc_reductions(env.gc_reductions, cost);
 }
 
@@ -2806,6 +2934,7 @@ pub fn gc_turn_roots_full(
         min_free_after,
         true,
         shrink_to_live,
+        !shrink_to_live,
         GcCaller::Code,
     );
     add_gc_reductions(env.gc_reductions, cost);
@@ -2817,7 +2946,7 @@ pub fn gc_turn_roots_full(
 #[inline(never)]
 #[cold]
 pub fn gc_on_request(env: &mut InterpTurnEnv<'_, '_>, major: bool) {
-    let cost = gc_turn_roots_impl(env, None, 0, major, false, GcCaller::Signal);
+    let cost = gc_turn_roots_impl(env, None, 0, major, false, true, GcCaller::Signal);
     add_gc_reductions(env.gc_reductions, cost);
 }
 
@@ -2826,7 +2955,7 @@ pub fn gc_on_request(env: &mut InterpTurnEnv<'_, '_>, major: bool) {
 /// erl_process.c), billed to the slice about to start.
 #[cold]
 pub fn gc_on_schedule_in(env: &mut InterpTurnEnv<'_, '_>) {
-    let cost = gc_turn_roots_impl(env, None, 0, false, false, GcCaller::Signal);
+    let cost = gc_turn_roots_impl(env, None, 0, false, false, true, GcCaller::Signal);
     add_gc_reductions(env.gc_reductions, cost);
 }
 
@@ -2870,6 +2999,7 @@ fn gc_turn_roots_impl(
     min_free_after: usize,
     full_gc: bool,
     shrink_to_live: bool,
+    emit_monitor: bool,
     _caller: GcCaller,
 ) -> u32 {
     cold_path();
@@ -2898,6 +3028,8 @@ fn gc_turn_roots_impl(
         cold.collect_when_scheduled = false;
     }
     let monitor = dreamvm_core_actor::system_monitor::gc_watch();
+    // Hibernation-style shrinking is not reported; quota recovery and quota-pressure GCs are.
+    let monitored = emit_monitor && monitor != GcWatch::default();
     let mut shrink_to_live = shrink_to_live;
     let mut quota_pressure = false;
     if dreamvm_core_heap::quota::has_active_isolate_quota() {
@@ -2913,7 +3045,6 @@ fn gc_turn_roots_impl(
             shrink_to_live = true;
         }
     }
-    let monitored = !shrink_to_live && monitor != GcWatch::default();
     let gc_since = (monitored && monitor.long_gc != 0).then(std::time::Instant::now);
     let full_requested =
         full_gc || quota_pressure || env.heap.minor_gc_count as usize >= fullsweep_after(env);
@@ -3109,127 +3240,132 @@ fn gc_turn_roots_impl(
     } else {
         env.heap.young_top + (env.heap.old_top - old_top_before)
     };
-    let cost = if shrink_to_live {
-        if dreamvm_core_heap::quota::has_active_isolate_quota() {
-            let ov_cap_bytes = overflow.map_or(0, |ov| ov.words.capacity().saturating_mul(8));
-            let extra_needed_words = env
-                .heap
-                .young_top
-                .saturating_add(min_free_after)
-                .saturating_sub(env.heap.young.len());
-            let extra_needed_bytes = extra_needed_words.saturating_mul(8);
-            let mut headroom_words = min_free_after;
-            let refused = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                let post_drop_live = acct.total_live_bytes().saturating_sub(ov_cap_bytes);
-                let max_tot = acct.quota().max_total_bytes;
-                if post_drop_live.saturating_add(extra_needed_bytes) > max_tot {
-                    acct.record_total_bytes_refusal(extra_needed_bytes, post_drop_live);
-                    true
-                } else {
-                    headroom_words = max_tot.saturating_sub(post_drop_live) / 8;
-                    false
-                }
-            })
-            .unwrap_or(false);
-            if refused {
-                if !dreamvm_core_heap::quota::is_in_provisional_quota_check() {
-                    crate::beam_ops::ensure_cold_state(env.cold_suspended).isolate_quota_refused =
-                        true;
-                }
-                if min_free_after > 0
-                    && env.heap.young_top.saturating_add(min_free_after) > env.heap.young.len()
-                {
-                    env.heap.young.resize(
-                        env.heap.young_top.saturating_add(min_free_after),
-                        RawWord(0),
-                    );
-                }
-                return dreamvm_core_heap::gc_cost(live_after, 0);
-            }
-            if quota_pressure {
-                let min_needed = env.heap.young_top.saturating_add(min_free_after);
-                let desired = env
+    // Every outcome reports to the tracers, msacc, the monitor and the code server's
+    // statistics below, so the quota branches leave this block with their cost, not the
+    // function.
+    let cost = 'cost: {
+        if shrink_to_live {
+            if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                let ov_cap_bytes = overflow.map_or(0, |ov| ov.words.capacity().saturating_mul(8));
+                let extra_needed_words = env
                     .heap
                     .young_top
-                    .saturating_add(min_free_after.max(env.heap.young_top / 2).max(min_heap));
-                let max_len = env.heap.young.len().saturating_add(headroom_words);
-                let target = desired.min(max_len).max(min_needed);
-                if target > env.heap.young.len() {
-                    env.heap.young.resize(target, RawWord(0));
+                    .saturating_add(min_free_after)
+                    .saturating_sub(env.heap.young.len());
+                let extra_needed_bytes = extra_needed_words.saturating_mul(8);
+                let mut headroom_words = min_free_after;
+                let refused = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                    let post_drop_live = acct.total_live_bytes().saturating_sub(ov_cap_bytes);
+                    let max_tot = acct.quota().max_total_bytes;
+                    if post_drop_live.saturating_add(extra_needed_bytes) > max_tot {
+                        acct.record_total_bytes_refusal(extra_needed_bytes, post_drop_live);
+                        true
+                    } else {
+                        headroom_words = max_tot.saturating_sub(post_drop_live) / 8;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if refused {
+                    if !dreamvm_core_heap::quota::is_in_provisional_quota_check() {
+                        crate::beam_ops::ensure_cold_state(env.cold_suspended)
+                            .isolate_quota_refused = true;
+                    }
+                    if min_free_after > 0
+                        && env.heap.young_top.saturating_add(min_free_after) > env.heap.young.len()
+                    {
+                        env.heap.young.resize(
+                            env.heap.young_top.saturating_add(min_free_after),
+                            RawWord(0),
+                        );
+                    }
+                    break 'cost dreamvm_core_heap::gc_cost(live_after, 0);
                 }
-                return dreamvm_core_heap::gc_cost(live_after, 0);
+                if quota_pressure {
+                    let min_needed = env.heap.young_top.saturating_add(min_free_after);
+                    let desired = env
+                        .heap
+                        .young_top
+                        .saturating_add(min_free_after.max(env.heap.young_top / 2).max(min_heap));
+                    let max_len = env.heap.young.len().saturating_add(headroom_words);
+                    let target = desired.min(max_len).max(min_needed);
+                    if target > env.heap.young.len() {
+                        env.heap.young.resize(target, RawWord(0));
+                    }
+                    break 'cost dreamvm_core_heap::gc_cost(live_after, 0);
+                }
             }
-        }
-        if min_free_after > 0 && env.heap.young_top + min_free_after > env.heap.young.len() {
-            let needed = env.heap.young_top.saturating_add(min_free_after);
-            env.heap.young.resize(needed, RawWord(0));
-        }
-        dreamvm_core_heap::gc_cost(live_after, 0)
-    } else {
-        // Generational nursery headroom (`P7`): keep `young` scaled to
-        // `max(young_top + min_free_after, (young_top + old_top / 4) * 3)` so promoting
-        // mature data to `Old` never collapses `young` back to `64`/`233` words on `gc_churn`.
-        let required = (env.heap.young_top + min_free_after).max(min_heap);
-        let ov_words = overflow.map_or(0, |ov| ov.words.len());
-        let desired = if full_gc {
-            required.max(env.heap.young_top.saturating_mul(2))
+            if min_free_after > 0 && env.heap.young_top + min_free_after > env.heap.young.len() {
+                let needed = env.heap.young_top.saturating_add(min_free_after);
+                env.heap.young.resize(needed, RawWord(0));
+            }
+            dreamvm_core_heap::gc_cost(live_after, 0)
         } else {
-            let floor = if !check_max_heap && !monitored && env.code_server.is_some() {
-                if ov_words > 0 && env.heap.minor_gc_count >= 32 {
-                    (env.heap.young_top + ov_words)
-                        .saturating_mul(8)
-                        .clamp(512, 262_144)
-                } else if env.heap.minor_gc_count >= 16 {
-                    512
+            // Generational nursery headroom (`P7`): keep `young` scaled to
+            // `max(young_top + min_free_after, (young_top + old_top / 4) * 3)` so promoting
+            // mature data to `Old` never collapses `young` back to `64`/`233` words on `gc_churn`.
+            let required = (env.heap.young_top + min_free_after).max(min_heap);
+            let ov_words = overflow.map_or(0, |ov| ov.words.len());
+            let desired = if full_gc {
+                required.max(env.heap.young_top.saturating_mul(2))
+            } else {
+                let floor = if !check_max_heap && !monitored && env.code_server.is_some() {
+                    if ov_words > 0 && env.heap.minor_gc_count >= 32 {
+                        (env.heap.young_top + ov_words)
+                            .saturating_mul(8)
+                            .clamp(512, 262_144)
+                    } else if env.heap.minor_gc_count >= 16 {
+                        512
+                    } else {
+                        0
+                    }
                 } else {
                     0
-                }
-            } else {
-                0
+                };
+                required.max(floor).max(
+                    env.heap
+                        .young_top
+                        .saturating_add(env.heap.old_top / 4)
+                        .saturating_mul(3),
+                )
             };
-            required.max(floor).max(
-                env.heap
-                    .young_top
-                    .saturating_add(env.heap.old_top / 4)
-                    .saturating_mul(3),
-            )
-        };
-        let cur_len = env.heap.young.len();
-        if check_max_heap {
-            let budget = (max_heap.size as usize)
-                .saturating_sub(env.heap.old.len().saturating_add(stack_words));
-            let target = desired
-                .next_power_of_two()
-                .max(desired)
-                .min(budget)
-                .max(required);
-            if target != cur_len {
-                env.heap.resize_young(target, target < cur_len);
+            let cur_len = env.heap.young.len();
+            if check_max_heap {
+                let budget = (max_heap.size as usize)
+                    .saturating_sub(env.heap.old.len().saturating_add(stack_words));
+                let target = desired
+                    .next_power_of_two()
+                    .max(desired)
+                    .min(budget)
+                    .max(required);
+                if target != cur_len {
+                    env.heap.resize_young(target, target < cur_len);
+                }
+            } else if desired > cur_len {
+                let mut grown = desired.next_power_of_two().max(desired);
+                if dreamvm_core_heap::quota::has_active_isolate_quota() {
+                    let max_words = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
+                        let headroom_bytes = acct
+                            .quota()
+                            .max_total_bytes
+                            .saturating_sub(acct.total_live_bytes());
+                        cur_len.saturating_add(headroom_bytes / 8)
+                    })
+                    .unwrap_or(grown);
+                    grown = grown.min(max_words).max(required);
+                }
+                env.heap.resize_young(grown, false);
+            } else if env.heap.young_top < cur_len / 8
+                && cur_len > desired.saturating_mul(2)
+                && cur_len > min_heap.max(512)
+            {
+                let shrunk = desired.max(min_heap).max(512);
+                if shrunk < cur_len {
+                    env.heap.resize_young(shrunk, true);
+                }
             }
-        } else if desired > cur_len {
-            let mut grown = desired.next_power_of_two().max(desired);
-            if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                let max_words = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                    let headroom_bytes = acct
-                        .quota()
-                        .max_total_bytes
-                        .saturating_sub(acct.total_live_bytes());
-                    cur_len.saturating_add(headroom_bytes / 8)
-                })
-                .unwrap_or(grown);
-                grown = grown.min(max_words).max(required);
-            }
-            env.heap.resize_young(grown, false);
-        } else if env.heap.young_top < cur_len / 8
-            && cur_len > desired.saturating_mul(2)
-            && cur_len > min_heap.max(512)
-        {
-            let shrunk = desired.max(min_heap).max(512);
-            if shrunk < cur_len {
-                env.heap.resize_young(shrunk, true);
-            }
+            dreamvm_core_heap::gc_cost(live_after, 0)
         }
-        dreamvm_core_heap::gc_cost(live_after, 0)
     };
     if check_max_heap {
         let reached = MaxHeapReached {
@@ -3385,7 +3521,7 @@ pub fn gc_copy_literal_area(
     env: &mut InterpTurnEnv<'_, '_>,
     area: &ActiveLiteralArea,
 ) -> Option<u32> {
-    let sweep_cost = gc_turn_roots_impl(env, None, 0, true, false, GcCaller::Signal);
+    let sweep_cost = gc_turn_roots_impl(env, None, 0, true, false, true, GcCaller::Signal);
     if env
         .cold_suspended
         .as_ref()

@@ -83,7 +83,7 @@ use crate::helpers::{
     EXPORT_IC_RX_FAST_TAG, EXPORT_IC_RX_SYSV_TAG, EXPORT_IC_RX_TAG_MASK, JitHelperTable,
     JitModView, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_INTERPRET, RAW_KIND_MODULE_SWITCH,
     RAW_KIND_YIELD, SENTINEL_EXIT_TURN, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG,
-    SIZE_JIT_MOD_VIEW, sentinel_jump_local,
+    SIZE_JIT_MOD_VIEW, select_jump_arg, sentinel_jump_local,
 };
 #[cfg(feature = "jit")]
 use crate::helpers::{JitKernelHooks, JitRustEnv};
@@ -13345,7 +13345,10 @@ impl<'m> LowerState<'m> {
                     self.emit_binary_search_tree(bx, val, &pairs, pc, *fail_pc);
                     return true;
                 }
-                let a = bx.ins().iconst(types::I64, jt_idx as i64);
+                let a = bx.ins().iconst(
+                    types::I64,
+                    select_jump_arg(jt_idx, pc, false, self.preemption_enabled) as i64,
+                );
                 let r = self.emit_callout(bx, OFF_H_SELECT_JUMP, a, val);
                 self.emit_check_sentinel(bx, r, None);
                 bx.ins().jump(self.fault_bad_pc_blk, &[]);
@@ -13412,9 +13415,10 @@ impl<'m> LowerState<'m> {
                     self.emit_binary_search_tree(bx, ar, &pairs, pc, fpc);
                     return true;
                 }
-                let a = bx
-                    .ins()
-                    .iconst(types::I64, ((jt_idx as u64) | (1u64 << 32)) as i64);
+                let a = bx.ins().iconst(
+                    types::I64,
+                    select_jump_arg(jt_idx, pc, true, self.preemption_enabled) as i64,
+                );
                 let r = self.emit_callout(bx, OFF_H_SELECT_JUMP, a, val);
                 self.emit_check_sentinel(bx, r, None);
                 bx.ins().jump(self.fault_bad_pc_blk, &[]);

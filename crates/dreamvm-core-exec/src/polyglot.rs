@@ -185,8 +185,11 @@ pub fn poll_polyglot_home_turn(
                 }
                 KernelTurnEvent::AliasSend { alias_ref, .. } => {
                     let aref = *alias_ref;
-                    let dst_pid = dreamvm_core_actor::unpack_alias_ref_id(aref)
-                        .map_or(RawWord::NIL, |(sc, sl, _)| RawWord::local_pid(sc, 0, sl));
+                    // The hop names the live owner `alias_owner_pid` resolves, generation
+                    // included. A dead alias has no destination to record a hop for.
+                    let Some(dst_pid) = dir.alias_owner_pid(aref) else {
+                        continue;
+                    };
                     if let Some(hop) = crate::provenance::prepare_causal_hop(
                         &mut actor.exec.cold_suspended,
                         self_pid,
@@ -1244,6 +1247,7 @@ fn drive_home_turn(
             &fun_name,
             &args,
             catch_exceptions,
+            events,
             flight_ring,
             local_ring,
             local_seq,
@@ -1409,6 +1413,7 @@ fn enter_same_pid_beam_apply(
     fun_name: &str,
     args: &[RawWord],
     catch_exceptions: bool,
+    events: &mut Vec<KernelTurnEvent>,
     flight_ring: &FlightRing,
     local_ring: &FlightRing,
     local_seq: &mut u64,
@@ -1432,7 +1437,7 @@ fn enter_same_pid_beam_apply(
                     reason,
                     stacktrace: RawWord::nil(),
                 },
-                &mut Vec::new(),
+                events,
             );
             return TurnOutcome::YIELD;
         }
@@ -1453,7 +1458,7 @@ fn enter_same_pid_beam_apply(
                     reason,
                     stacktrace: RawWord::nil(),
                 },
-                &mut Vec::new(),
+                events,
             );
             return TurnOutcome::YIELD;
         }
