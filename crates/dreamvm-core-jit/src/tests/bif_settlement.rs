@@ -165,6 +165,14 @@ fn refused<'call>(_: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> Bif
     BifRet::err(BifErr::SystemLimit)
 }
 
+/// Fails with its own error after allocating more than a small nursery holds. Under a quota
+/// that cannot grow the heap to take those words, the refusal outranks the error.
+fn refused_fail<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, _: &[BifVal<'call>]) -> BifRet<'call> {
+    count_call();
+    let _ = env.ctx.heap.alloc_tuple(&[RawWord::small(1); 2_000]);
+    BifRet::err(BifErr::BadArg)
+}
+
 fn refused_yield<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -217,13 +225,14 @@ probes![
     ("erlang", "probe_yield" / 1, yields),
     ("erlang", "probe_refused_once" / 1, refused_once),
     ("erlang", "probe_refused" / 1, refused),
+    ("erlang", "probe_refused_fail" / 1, refused_fail),
     ("erlang", "probe_refused_yield" / 1, refused_yield),
     ("erlang", "probe_refused_trap" / 1, refused_trap),
     ("bif_probe_declined", "now" / 1, decline),
     ("bif_probe_declined", "later" / 1, decline_later),
 ];
 
-const PROBES: [&str; 12] = [
+const PROBES: [&str; 13] = [
     "fail",
     "fail_big",
     "raise",
@@ -236,6 +245,7 @@ const PROBES: [&str; 12] = [
     "trap",
     "await_dirty",
     "yield",
+    "refused_fail",
 ];
 
 /// `body_P(X)` and `guard_P(X)` call `erlang:probe_P/1` by `bif` instructions, which the
@@ -299,7 +309,7 @@ const CALLS_SOURCE: &str = "-module(bif_probe_calls).
 -export([body_throw/1, body_nif_error/1, body_operands/1]).
 -export([declined_now/1, declined_later/1, declined_tail/1, seq/1]).
 -export([trap/1, trapped/1, yield/1]).
--export([refused_once/1, refused/1, refused_yield/1, refused_trap/1]).
+-export([refused_once/1, refused/1, refused_fail/1, refused_yield/1, refused_trap/1]).
 
 -define(CAUGHT(Call), try Call catch C:R:S -> {C, R, hd(S)} end).
 -define(INFO(Cause), [{error_info, #{module => erl_erts_errors, cause => Cause}}]).
@@ -353,6 +363,7 @@ yield(X) -> erlang:probe_yield(X) + 1.
 
 refused_once(X) -> erlang:probe_refused_once(X) + 1.
 refused(X) -> erlang:probe_refused(X) + 1.
+refused_fail(X) -> erlang:probe_refused_fail(X) + 1.
 refused_yield(X) -> erlang:probe_refused_yield(X) + 1.
 refused_trap(X) -> erlang:probe_refused_trap(X) + 1.
 ";
@@ -663,6 +674,48 @@ fn a_memory_quota_refusal_retries_only_failed_bifs() {
                 assert_eq!(run, expected, "{function}: native {native}, {state}");
             }
         }
+    }
+}
+
+/// A BIF that fails while the quota refuses the memory it allocated ends the call as
+/// `system_limit`, not as its own error. A failed guard BIF keeps no memory, so it still
+/// just fails its guard.
+#[test]
+fn a_memory_quota_refusal_outranks_the_error_of_a_failed_bif() {
+    for native in [false, true] {
+        let mut vm = Vm::with_probes();
+        let system_limit = Ended::Raised(
+            RawWord::atom(dreamvm_core_word::ATOM_ERROR),
+            RawWord::atom(vm.atoms.intern("system_limit")),
+        );
+        for (module, function) in [
+            ("bif_probe_calls", "refused_fail"),
+            ("bif_probe_sites", "body_refused_fail"),
+        ] {
+            for state in ["cold", "warm"] {
+                let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_total_bytes: 4096,
+                    ..IsolateMemoryQuota::default()
+                });
+                let (ended, calls) =
+                    with_isolate_quota(Some(&quota), || vm.run(module, function, native));
+                let case = format!("{module}:{function}: native {native}, {state}");
+                assert_eq!(ended, system_limit, "{case}");
+                assert!(calls >= 1, "{case}");
+            }
+        }
+        let quota = IsolateQuotaAccount::new(IsolateMemoryQuota {
+            max_total_bytes: 4096,
+            ..IsolateMemoryQuota::default()
+        });
+        let (ended, _) = with_isolate_quota(Some(&quota), || {
+            vm.run("bif_probe_sites", "guard_refused_fail", native)
+        });
+        let next_clause = Ended::Ok(RawWord::atom(vm.atoms.intern("other_clause")));
+        assert_eq!(
+            ended, next_clause,
+            "a failed guard keeps no memory: native {native}"
+        );
     }
 }
 

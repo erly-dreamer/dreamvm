@@ -3343,6 +3343,9 @@ fn eval_erlang_trace(
     let mut mask: u32 = 0;
     let mut otp_mask: u32 = 0;
     let mut explicit_tracer: Option<RawWord> = None;
+    // `{tracer, erl_tracer, State}` whose state is no process or port. Like any other tracer
+    // option it is replaced by a later one in the list (`erts_trace_flags`).
+    let mut inert_tracer = false;
     for item in flag_items {
         if let Some(a_id) = item.as_atom() {
             let Some(name) = atoms.resolve(a_id) else {
@@ -3404,6 +3407,7 @@ fn eval_erlang_trace(
                     ));
                 }
                 explicit_tracer = Some(v_word);
+                inert_tracer = false;
             }
             (Some("tracer"), 3) => {
                 // `{tracer, Module, State}` (`erts_term_to_tracer`): `erl_tracer`'s
@@ -3417,18 +3421,16 @@ fn eval_erlang_trace(
                     .unwrap_or(RawWord::nil());
                 let module = v_word.as_atom();
                 if module == Some(atoms.intern("erl_tracer")) {
-                    // A state that is neither a process nor a port names no tracer;
-                    // the two-element form rejects it the same way.
+                    // `erts_term_to_tracer` accepts any state for `erl_tracer`; one that is
+                    // neither a process nor a port is a tracer whose `enabled` callback
+                    // never admits an event, so tracing it on changes nothing.
                     if state.as_pid().is_none() && state.as_port().is_none() {
-                        return Err(raise_bif_cause(
-                            env,
-                            pc,
-                            reds,
-                            RawWord::atom(ATOM_BADARG),
-                            Some("badopt"),
-                        ));
+                        inert_tracer = true;
+                        explicit_tracer = None;
+                    } else {
+                        explicit_tracer = Some(state);
+                        inert_tracer = false;
                     }
-                    explicit_tracer = Some(state);
                 } else if let Some(module) = module.filter(|&m| {
                     let include_dev = env.code_server.is_some_and(|cs| cs.is_dev_reload_enabled());
                     crate::tracer_module::is_tracer_module(atoms, include_dev, m)
@@ -3447,6 +3449,7 @@ fn eval_erlang_trace(
                         ));
                     };
                     explicit_tracer = Some(handle);
+                    inert_tracer = false;
                 } else {
                     return Err(raise_bif_cause(
                         env,
@@ -3496,6 +3499,9 @@ fn eval_erlang_trace(
         ));
     }
 
+    // Turning tracing on with an inert tracer leaves every tracee as it was and counts it, once
+    // `start_trace` has accepted it: the port is open and no other tracer holds the tracee.
+    let inert_on = inert_tracer && how;
     // `{tracer, _}` as given: `trace/3` turned off with none leaves the new
     // process and port defaults without a tracer (`erts_change_new_p_tracing`).
     let given_tracer = explicit_tracer;
@@ -3513,14 +3519,17 @@ fn eval_erlang_trace(
             .unwrap_or_else(|e| e.into_inner())
             .tracee(session, target);
         if how
-            && let (Some(new), Some(current)) = (explicit_tracer, current)
+            && let Some(current) = current
             && current.flags != 0
-            && current.tracer != new
+            && (inert_on || explicit_tracer.is_some_and(|new| current.tracer != new))
             && env.code_server.is_some_and(|cs| {
                 crate::tracer_module::in_use(kctx.dir, cs, atoms, current.tracer, target)
             })
         {
             return false;
+        }
+        if inert_on {
+            return true;
         }
         let effective = explicit_tracer
             .or(current.map(|c| c.tracer))
@@ -3557,6 +3566,22 @@ fn eval_erlang_trace(
     // `start_trace` on a port; `trace()` turned on defaults to the caller as tracer.
     let port_tracer = explicit_tracer.unwrap_or(env.self_pid);
     let set_port_trace = |kctx: &mut KernelTurnCtx<'_>, port| {
+        if inert_on {
+            // `None` for a closed port; a live tracer of this session keeps the port. A tracer pid
+            // that died or tracer port that closed no longer does.
+            let tracers = kctx.dir.subsystems()?.port_tracing(port)?;
+            let held = tracers.iter().any(|t| {
+                t.session == session
+                    && t.flags != 0
+                    && (t.tracer.as_pid().is_none() && t.tracer.as_port().is_none()
+                        || kctx.dir.is_alive_or_open(t.tracer))
+            });
+            return Some(if held {
+                Err(dreamvm_core_actor::port_trace::AlreadyTraced)
+            } else {
+                Ok(())
+            });
+        }
         kctx.dir
             .subsystems()
             .and_then(|s| s.set_port_tracing(port, session, how, otp_mask, port_tracer))
@@ -3609,7 +3634,7 @@ fn eval_erlang_trace(
                 RawWord::atom(ATOM_BADARG),
             ));
         }
-        let pending = u32::from(target_w != env.self_pid);
+        let pending = u32::from(target_w != env.self_pid && !inert_on);
         return await_tracees(env, pc, reds, pending, 1);
     }
 
@@ -3654,7 +3679,7 @@ fn eval_erlang_trace(
             for &pid in &pids {
                 if set_trace(env, kctx, pid) {
                     matches += 1;
-                    pending += u32::from(pid != env.self_pid);
+                    pending += u32::from(pid != env.self_pid && !inert_on);
                 }
             }
         }
@@ -3669,8 +3694,9 @@ fn eval_erlang_trace(
                 }
             }
         }
-        let new_ports = new && otp_mask & flags::PORT_TRACEE_FLAGS != 0 && !names_procs;
-        let new_procs = new && mask != 0 && !names_ports;
+        let new_ports =
+            new && !inert_on && otp_mask & flags::PORT_TRACEE_FLAGS != 0 && !names_procs;
+        let new_procs = new && !inert_on && mask != 0 && !names_ports;
         if new_ports || new_procs {
             let mut registry = kctx
                 .dir

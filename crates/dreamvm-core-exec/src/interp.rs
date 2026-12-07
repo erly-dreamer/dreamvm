@@ -30,8 +30,8 @@ use dreamvm_core_heap::region::next_vheap_size;
 use dreamvm_core_heap::{MaxHeapSize, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
-    ATOM_EXIT, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE, AtomTable,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    ATOM_EXIT, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE, AtomTable, RawWord,
+    SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
@@ -2799,16 +2799,14 @@ pub fn copy_record_source(
 ) -> Result<Vec<RawWord>, RawWord> {
     let src = read_op16(env.regs, env.saved_words, env.module, desc.src);
     env.heap
-        .with_turn_read(src, |read, _| {
-            let s = read.space_slice(src.0);
-            let idx = src.ptr_index();
-            let hdr = s.get(idx)?.0;
-            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE
-                || RawWord::header_payload(hdr) != desc.size as usize
-            {
+        .with_turn_read(src, |read, root| {
+            let size = desc.size as usize;
+            if read.tuple_arity(root)? != size {
                 return None;
             }
-            Some(s.get(idx + 1..idx + 1 + desc.size as usize)?.to_vec())
+            (1..=size)
+                .map(|i| read.tuple_element_1based(root, i).map(|e| e.raw()))
+                .collect()
         })
         .flatten()
         .ok_or(src)

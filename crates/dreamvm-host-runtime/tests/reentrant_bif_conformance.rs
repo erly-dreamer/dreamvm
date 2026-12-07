@@ -2773,6 +2773,7 @@ fn test_03a_all_six_call_sites_interp_and_jit() {
         let mut vm = VmIsolate::new();
         vm.enable_real_time_clock();
         vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("ebin")));
+        vm.ensure_kernel_io().expect("kernel io");
         vm.load_bytes(&fx.beam_helper, "reent_conf_beam").unwrap();
         vm.load_bytes(&fx.sites, "reent_conf_sites").unwrap();
         vm.load_bytes(&fx.purge_lambda, "reent_conf_purge_mod")
@@ -2854,20 +2855,22 @@ fn test_03a_all_six_call_sites_interp_and_jit() {
             other => panic!("expected fun term, got {other:?}"),
         };
         // Delete + purge `reent_conf_purge_mod` so `stale_fun` triggers `call_undefined_lambda`!
-        let _ = vm
+        let del = vm
             .run_scheduled_etf(
                 "erlang",
                 "delete_module",
                 &[etf_atom("reent_conf_purge_mod")],
             )
             .expect("delete_module");
-        let _ = vm
+        assert_eq!(del, ExecOutcome::Value(etf_atom("true")));
+        let purged = vm
             .run_scheduled_etf(
                 "erlang",
                 "purge_module",
                 &[etf_atom("reent_conf_purge_mod")],
             )
             .expect("purge_module");
+        assert_eq!(purged, ExecOutcome::Value(etf_atom("true")));
 
         let s6 = vm
             .run_scheduled_etf("reent_conf_sites", "site6_undef_lambda", &[stale_fun])
@@ -2956,6 +2959,7 @@ fn test_03b_guard_rejection_and_tracer_module_rejection() {
     {
         let mut vm = VmIsolate::new();
         vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("ebin")));
+        vm.ensure_kernel_io().expect("kernel io");
         vm.load_bytes(&fx.beam_helper, "reent_conf_beam").unwrap();
         vm.load_bytes(&fx.bad_tracer, "reent_conf_bad_tracer")
             .unwrap();

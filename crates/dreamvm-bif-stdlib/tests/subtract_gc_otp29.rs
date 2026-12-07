@@ -72,12 +72,22 @@ impl Vm {
         &mut self,
         build: impl FnOnce(&mut BifCtx<'_>) -> (RawWord, RawWord),
     ) -> Result<RawWord, Parked> {
+        self.start_as("lists", "subtract", build)
+    }
+
+    /// As [`Self::start`], calling the BIF `module:function/2`.
+    fn start_as(
+        &mut self,
+        module: &str,
+        function: &str,
+        build: impl FnOnce(&mut BifCtx<'_>) -> (RawWord, RawWord),
+    ) -> Result<RawWord, Parked> {
         let atoms = &self.atoms;
         let (outcome, overflow) = self
             .owner
             .with_bif_ctx(|ctx| {
                 let (lhs, rhs) = build(ctx);
-                let slot = CoreBifRegistry::resolve_by_names("lists", "subtract", 2).unwrap();
+                let slot = CoreBifRegistry::resolve_by_names(module, function, 2).unwrap();
                 let ets = EtsRegistry::new();
                 let args = [lhs, rhs].map(BifVal::from_raw_unchecked_call);
                 let ret = CoreBifRegistry::call(
@@ -91,7 +101,7 @@ impl Vm {
                 let Some(BifColdOutcome::Yield { work, roots }) =
                     take_pending_cold_outcome().map(|boxed| *boxed)
                 else {
-                    panic!("lists:subtract/2 neither returned nor yielded");
+                    panic!("{module}:{function}/2 neither returned nor yielded");
                 };
                 Err(Parked { work, roots })
             })
@@ -235,6 +245,39 @@ fn boxed_terms_and_partial_result_survive_collections_while_parked() {
          io:format(\"~s\", [lists:join(\",\", [io_lib:format(\"{~w,~w}\", [trunc(F), B]) \
                                               || [F, <<B>>] <- Lhs -- Rhs])])",
     );
+    assert_eq!(got, want);
+}
+
+/// `Lhs -- Rhs` is the same bounded work as `lists:subtract/2`: a long operand parks the
+/// call, whatever order the elements come in, and every removal takes exactly one equal
+/// element, `1` and `1.0` being different terms.
+#[test]
+fn the_subtraction_operator_yields_across_turns_and_keeps_exact_multiplicity() {
+    let mut vm = Vm::new();
+    const N: i64 = 50_000;
+    let Err(parked) = vm.start_as("erlang", "--", |ctx| {
+        // Every integer twice, then the float `1.0`, which the integer `1` does not remove;
+        // the right-hand side owes each integer once, in the opposite order, and `N`, which
+        // the left-hand side lacks.
+        let mut lhs: Vec<_> = (0..N).flat_map(|i| [i, i]).map(RawWord::small).collect();
+        lhs.push(ctx.heap.alloc_float(1.0));
+        let mut rhs: Vec<_> = (0..N).rev().map(RawWord::small).collect();
+        rhs.push(RawWord::small(N));
+        (list(ctx, &lhs), list(ctx, &rhs))
+    }) else {
+        panic!("this much work is not done inline");
+    };
+    let (result, slices, _) = vm.finish(parked, 4);
+    assert!(slices > 100, "{slices} slices");
+    let got = vm.read(|ctx| {
+        cells(ctx, result)
+            .into_iter()
+            .map(|w| w.as_small())
+            .collect::<Vec<_>>()
+    });
+    // Each integer's first copy is removed; the second copies stay in order, then the float.
+    let mut want: Vec<_> = (0..N).map(Some).collect();
+    want.push(None);
     assert_eq!(got, want);
 }
 

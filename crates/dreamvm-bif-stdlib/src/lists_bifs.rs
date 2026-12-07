@@ -352,6 +352,23 @@ inventory::submit! {
     }
 }
 
+// `Lhs -- Rhs`: the operator is the same work as `lists:subtract/2`, whose slices are bounded.
+inventory::submit! {
+    CoreBifRegistration {
+        module: "erlang",
+        function: "--",
+        arity: 2,
+        base_cost: 4,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: cbif_lists_subtract,
+        reentrant: None,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: concat!(module_path!(), "::cbif_lists_subtract"),
+    }
+}
+
 inventory::submit! {
     CoreBifRegistration {
         module: "lists",

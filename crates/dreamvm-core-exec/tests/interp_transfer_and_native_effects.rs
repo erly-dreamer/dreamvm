@@ -27,8 +27,8 @@ use dreamvm_core_code::{
 };
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::interp::{
-    InterpTurnEnv, gc_turn_roots, gc_turn_roots_full, has_isolate_quota_refusal,
-    reserve_stack_words, run_turn_with_kernel_osr_tracked,
+    InterpTurnEnv, copy_record_source, gc_turn_roots, gc_turn_roots_full,
+    has_isolate_quota_refusal, reserve_stack_words, run_turn_with_kernel_osr_tracked,
 };
 use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
 use dreamvm_core_heap::{Code, OriginAlloc, Processes, RegionOwner};
@@ -59,9 +59,14 @@ struct Rig {
 
 impl Rig {
     fn new(module: CodeModule) -> Self {
+        Self::of(Arc::new(module))
+    }
+
+    /// A process running `module`, which other processes (and the code server) may share.
+    fn of(module: Arc<CodeModule>) -> Self {
         Self {
             ic_table: vec![0; module.ic_count],
-            module: Arc::new(module),
+            module,
             xregs: XRegFile::new(),
             fregs: [0.0; NUM_F_REGS],
             heap: RegionOwner::with_capacity(256, 0),
@@ -258,6 +263,11 @@ fn a_return_to_a_vanished_caller_image_faults_in_place() {
 /// `x0 = {1, 2}`, then `x0 = x0#{offset := 9}` for one update at `offset` of a record
 /// declared to have `size` fields.
 fn update_record_module(size: u32, offset: u32) -> CodeModule {
+    update_record_module_from(size, offset, Op16::x_reg(0))
+}
+
+/// Like [`update_record_module`], but the update reads its source from `src`.
+fn update_record_module_from(size: u32, offset: u32, src: Op16) -> CodeModule {
     let mut updates = Vec::with_capacity_in(1, OriginAlloc::<Code>::new());
     updates.push((offset, Op16::small_imm14(9)));
     let mut module = plain_module(&[
@@ -269,7 +279,7 @@ fn update_record_module(size: u32, offset: u32) -> CodeModule {
     ]);
     module.update_records.push(UpdateRecordDesc {
         size,
-        src: Op16::x_reg(0),
+        src,
         updates: updates.into_boxed_slice(),
     });
     module
@@ -301,6 +311,28 @@ fn a_record_update_past_the_tuple_faults_instead_of_dropping_the_field() {
     let mut rig = Rig::new(update_record_module(2, 3));
     let (out, _) = rig.run_turn(None, false);
     assert_eq!(out, TurnOutcome::fault(FAULT_BAD_TUPLE_ELEM));
+}
+
+#[test]
+fn a_record_update_of_an_integer_is_a_badrecord_even_when_word_zero_is_a_tuple() {
+    // `x0 = {1, 2}` is the first thing on the young heap, so the integer `0`, read as a heap
+    // coordinate, would land on a header of the declared arity. It is not a tuple.
+    let mut rig = Rig::new(update_record_module_from(2, 1, Op16::small_imm14(0)));
+    let (out, _) = rig.run_turn(None, false);
+    assert_eq!(out, TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION));
+    // The JIT's `BUpdateRecord` helper reads its source through `copy_record_source` too, so
+    // the refusal holds for both engines. The heap still holds `{1, 2}` at word zero.
+    let desc = rig.module.update_records[0].clone();
+    let refused = rig.with_env(None, |env| copy_record_source(env, &desc));
+    assert_eq!(refused.err(), Some(RawWord::small(0)));
+    let mut rig = Rig::new(update_record_module(2, 1));
+    rig.run_turn(None, false);
+    let desc = rig.module.update_records[0].clone();
+    let copied = rig.with_env(None, |env| copy_record_source(env, &desc));
+    assert!(
+        copied.is_ok(),
+        "a real tuple of the declared size is copied"
+    );
 }
 
 #[test]
@@ -540,6 +572,102 @@ fn a_redirected_export_is_cached_under_the_answering_modules_epoch() {
         Some((answering_id, 0)),
         "the answering module's reload moves the epoch the cache is fresh under"
     );
+}
+
+fn requested_module() -> CodeModule {
+    let mut requested = CodeModule::new(
+        REQUESTED,
+        &[Insn::ret(0)],
+        [RawWord::nil()],
+        &[RawWord::nil()],
+        0,
+    );
+    requested.exports.insert((FUN, 0), 0);
+    requested
+}
+
+#[test]
+fn installing_a_redirect_retargets_a_call_site_that_was_already_warm() {
+    let mut code_server = CodeServer::new();
+    code_server.register_module(requested_module());
+    code_server.register_module(answering_module());
+    let mut caller = CodeModule::new_ext_call_trampoline(REQUESTED, FUN, 0);
+    caller.name_atom = 43;
+    let caller = code_server.register_module(caller);
+    let (requested_id, _) = code_server.resolve_export(REQUESTED, FUN, 0).unwrap();
+    assert_eq!(
+        code_server.module_epoch_of(REQUESTED),
+        code_server.module_epoch_of(ANSWERING),
+        "the two modules share an epoch value, so the epoch alone cannot tell them apart"
+    );
+
+    let mut rig = Rig::of(caller.clone());
+    rig.active_mod_id = u32::MAX;
+    assert_eq!(
+        rig.run_turn(Some(&code_server), false).0.kind,
+        TurnKind::Completed
+    );
+    assert_eq!(
+        caller.export_ics[0].probe(code_server.module_epoch_of(REQUESTED)),
+        Some((requested_id, 0)),
+        "the site is warm on the requested module's own export"
+    );
+
+    code_server.set_export_redirect(ExportRedirect {
+        module: REQUESTED,
+        functions: vec![(FUN, 0)],
+        target_module: ANSWERING,
+    });
+    let (answering_id, _) = code_server.resolve_export(REQUESTED, FUN, 0).unwrap();
+    assert_ne!(answering_id, requested_id);
+    let mut rig = Rig::of(caller.clone());
+    rig.active_mod_id = u32::MAX;
+    assert_eq!(
+        rig.run_turn(Some(&code_server), false).0.kind,
+        TurnKind::Completed
+    );
+    assert_eq!(
+        rig.active_mod_id, answering_id,
+        "the call entered the answering module"
+    );
+
+    // Reloading the answering module moves the epoch the redirected site is fresh under.
+    code_server.register_module(answering_module());
+    let (reloaded_id, _) = code_server.resolve_export(REQUESTED, FUN, 0).unwrap();
+    assert_ne!(reloaded_id, answering_id);
+    let mut rig = Rig::of(caller.clone());
+    rig.active_mod_id = u32::MAX;
+    assert_eq!(
+        rig.run_turn(Some(&code_server), false).0.kind,
+        TurnKind::Completed
+    );
+    assert_eq!(
+        rig.active_mod_id, reloaded_id,
+        "the site followed the reload"
+    );
+}
+
+#[test]
+fn a_dynamic_apply_redirected_to_a_module_with_a_pending_on_load_parks_on_that_module() {
+    let mut code_server = redirecting_code_server();
+    code_server
+        .stage_on_load(answering_module(), RawWord::local_pid(0, 0, 2))
+        .unwrap();
+    let mut applier = CodeModule::new(
+        43,
+        &[Insn::pack_rrr(Opcode::BApply, 0, 1, 0, 0)],
+        [RawWord::nil()],
+        &[RawWord::nil()],
+        0,
+    );
+    applier.name_atom = 43;
+    let mut rig = Rig::new(applier);
+    rig.active_mod_id = u32::MAX;
+    rig.xregs.regs()[0] = RawWord::atom(REQUESTED);
+    rig.xregs.regs()[1] = RawWord::atom(FUN);
+    let (out, _) = rig.run_turn(Some(&code_server), false);
+    assert_eq!(out.kind, TurnKind::Trap, "{out:?}");
+    assert_eq!(unpack_on_load_trap_payload(out.payload), Some(ANSWERING));
 }
 
 #[test]

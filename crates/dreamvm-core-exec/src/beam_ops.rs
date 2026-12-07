@@ -17,11 +17,11 @@ use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeOpKind,
     CodeOpOutcome, CodeOpReceiptKey, CodeServer, ExportLookup, FAULT_BAD_BS_MATCH,
     FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN, FAULT_MAX_HEAP_KILLED, FAULT_UNCAUGHT_EXCEPTION, Insn,
-    JumpTableDesc, MAX_ARG, MAX_X_REGS, MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NativeRecordOp, Op16,
-    Opcode, PendingCodeOp, PreparedCode, RecordDefDesc, Reg16, TypeTestKind,
+    JumpTableDesc, LoadOrigin, MAX_ARG, MAX_X_REGS, MapOpDesc, NO_FAIL_PC, NUM_F_REGS,
+    NativeRecordOp, Op16, Opcode, PendingCodeOp, PreparedCode, RecordDefDesc, Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::bigint::{
-    bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
+    BigInt, bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
     bigint_bxor, bigint_div, bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64,
     from_sign_and_limbs,
 };
@@ -1880,6 +1880,10 @@ fn eval_core_bif_inner(
             if refused && matches!(failure, CoreBifFailure::Yield(_) | CoreBifFailure::Trap(_)) {
                 collect_full_with_args(env, args_raw);
                 failure = CoreBifFailure::Fast(BifErr::SystemLimit, RawWord::nil());
+            } else if refused {
+                // The failure itself is not the refusal: keep it on the process for the
+                // settlement of the call or instruction, which raises it ahead of the failure.
+                ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
             }
             Some(Err(failure))
         }
@@ -2376,7 +2380,9 @@ pub fn finish_jit_core_bif_failure(
     let mut args = [RawWord::nil(); 6];
     args[..arity_u].copy_from_slice(&env.regs[..arity_u]);
     let args = &mut args[..arity_u];
-    settle_failed_bif_overflow(env, heap_start, overflow, args, &mut failure);
+    if settle_failed_bif_overflow(env, heap_start, overflow, args, &mut failure) {
+        ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
+    }
     save_call(
         env,
         dreamvm_core_actor::SavedCall::Export {
@@ -2423,7 +2429,9 @@ pub fn finish_jit_core_bif_site_failure(
     mut failure: CoreBifFailure,
     overflow: Option<dreamvm_core_heap::OverflowScratch>,
 ) -> BifSiteOutcome {
-    settle_failed_bif_overflow(env, heap_start, overflow, &mut [], &mut failure);
+    if settle_failed_bif_overflow(env, heap_start, overflow, &mut [], &mut failure) {
+        ensure_cold_state(env.cold_suspended).isolate_quota_refused = true;
+    }
     settle_bif_site(env, pc, site, Err(failure))
 }
 
@@ -3013,53 +3021,6 @@ fn eval_is_record3(
     Ok(bool_word(matched))
 }
 
-/// `Lhs -- Rhs`: each element of `rhs` removes the first remaining `=:=`-equal element of
-/// `lhs`, and the rest keep their order. Equal elements are interchangeable, so one pass over
-/// `lhs` against the number of removals still owed per distinct `rhs` value removes the same
-/// elements in time linear in both lists.
-fn list_subtract(
-    heap: &RegionOwner,
-    atoms: Option<&AtomTable>,
-    mut lhs: Vec<RawWord>,
-    rhs: &[RawWord],
-) -> Vec<RawWord> {
-    heap.with_turn_read(RawWord::nil(), |read, _| {
-        let funs = atoms.and_then(AtomTable::fun_table);
-        // Distinct `rhs` values by hash bucket, each with its removals still owed.
-        let mut owed: std::collections::HashMap<u64, Vec<(RawWord, usize)>> = Default::default();
-        for &removal in rhs {
-            let bucket = owed
-                .entry(dreamvm_core_heap::ets_full::hash_term_exact(
-                    read, removal, funs,
-                ))
-                .or_default();
-            match bucket
-                .iter_mut()
-                .find(|(value, _)| beam_eq_exact(*read, atoms, *value, removal))
-            {
-                Some((_, count)) => *count += 1,
-                None => bucket.push((removal, 1)),
-            }
-        }
-        lhs.retain(|&element| {
-            let hash = dreamvm_core_heap::ets_full::hash_term_exact(read, element, funs);
-            let owing = owed.get_mut(&hash).and_then(|bucket| {
-                bucket.iter_mut().find(|(value, count)| {
-                    *count > 0 && beam_eq_exact(*read, atoms, *value, element)
-                })
-            });
-            match owing {
-                Some((_, count)) => {
-                    *count -= 1;
-                    false
-                }
-                None => true,
-            }
-        });
-    });
-    lhs
-}
-
 fn eval_erlang_op_bif(
     env: &mut InterpTurnEnv<'_, '_>,
     f_name: &str,
@@ -3366,62 +3327,6 @@ fn eval_erlang_op_bif(
             let mut acc = env.saved_words[base];
             for i in (0..heads.len()).rev() {
                 let h = env.saved_words[base + 1 + i];
-                acc = alloc_cons_gc(env, h, acc);
-            }
-            env.saved_words.truncate(base);
-            Ok(acc)
-        }
-        ("--", 2) => {
-            let (Some(lhs), Some(rhs)) = (
-                unpack_proper_list(env.heap, a0),
-                unpack_proper_list(env.heap, a1),
-            ) else {
-                return Err(ATOM_BADARG);
-            };
-            let lhs = list_subtract(env.heap, env.atoms, lhs, &rhs);
-            let base = env.saved_words.len();
-            env.saved_words.extend_from_slice(&lhs);
-            let need = lhs.len().saturating_mul(2);
-            if need > 0 && env.heap.young_top.saturating_add(need) > env.heap.young.len() {
-                if dreamvm_core_heap::quota::has_active_isolate_quota() {
-                    let extra_bytes = env
-                        .heap
-                        .young_top
-                        .saturating_add(need)
-                        .saturating_sub(env.heap.young.len())
-                        .saturating_mul(8);
-                    let fits = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                        acct.would_fit_total_bytes(extra_bytes)
-                    })
-                    .unwrap_or(true);
-                    if !fits {
-                        gc_turn_roots_full(env, 0, true);
-                        let _ = crate::interp::take_isolate_quota_refusal(env);
-                        let extra_after = env
-                            .heap
-                            .young_top
-                            .saturating_add(need)
-                            .saturating_sub(env.heap.young.len())
-                            .saturating_mul(8);
-                        let ok = dreamvm_core_heap::quota::with_current_isolate_quota(|acct| {
-                            acct.check_total_bytes(extra_after)
-                        })
-                        .unwrap_or(true);
-                        if !ok {
-                            env.saved_words.truncate(base);
-                            return Err(system_limit_atom(env));
-                        }
-                    }
-                }
-                gc_turn_roots(env, None, need);
-                if crate::interp::take_isolate_quota_refusal(env) {
-                    env.saved_words.truncate(base);
-                    return Err(system_limit_atom(env));
-                }
-            }
-            let mut acc = RawWord::nil();
-            for i in (0..lhs.len()).rev() {
-                let h = env.saved_words[base + i];
                 acc = alloc_cons_gc(env, h, acc);
             }
             env.saved_words.truncate(base);
@@ -6100,7 +6005,9 @@ fn enter_erlang_definition<'code>(
                 *env.reductions_left = 0;
                 return Some(Err(TurnOutcome {
                     kind: dreamvm_core_actor::TurnKind::Trap,
-                    payload: dreamvm_core_code::pack_on_load_trap_payload(mod_atom),
+                    payload: dreamvm_core_code::pack_on_load_trap_payload(
+                        cs.effective_module(mod_atom, fun_atom, arity),
+                    ),
                 }));
             }
             ExportLookup::Undef => None,
@@ -7797,6 +7704,10 @@ fn finish_dispatched_core_bif_result(
                 payload: DIRTY_NIF_WAIT_TRAP,
             })
         }
+        // A quota that refused the failed call's memory outranks the failure it left.
+        Err(_) if crate::interp::has_isolate_quota_refusal(env) => {
+            crate::interp::handle_isolate_quota_refusal(env, pc, *reds).map(Some)
+        }
         Err(failure) => raise_core_bif_failure(
             env, pc, *reds, failure, mod_atom, fun_atom, args_slice, arity_u,
         )
@@ -8445,7 +8356,9 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         *reds = 0;
                         return Err(TurnOutcome {
                             kind: dreamvm_core_actor::TurnKind::Trap,
-                            payload: dreamvm_core_code::pack_on_load_trap_payload(m_atom),
+                            payload: dreamvm_core_code::pack_on_load_trap_payload(
+                                cs.effective_module(m_atom, f_atom, args.len() as u8),
+                            ),
                         });
                     }
                 }
@@ -9679,7 +9592,11 @@ fn call_undefined_function(
                 *reds = 0;
                 return Err(TurnOutcome {
                     kind: dreamvm_core_actor::TurnKind::Trap,
-                    payload: dreamvm_core_code::pack_on_load_trap_payload(eh_atom),
+                    payload: dreamvm_core_code::pack_on_load_trap_payload(cs.effective_module(
+                        eh_atom,
+                        undef_fn_atom,
+                        3,
+                    )),
                 });
             }
         }
@@ -13416,7 +13333,6 @@ const ERLANG_RUNTIME_EXPORTS: &[(&str, u8, u8)] = &[
     (">", 2, 2),
     (">=", 2, 2),
     ("++", 2, 2),
-    ("--", 2, 2),
     ("!", 2, 2),
     ("term_to_binary", 1, 2),
     ("display", 1, 1),
@@ -14830,15 +14746,15 @@ fn resolve_native_callable_from_word(
 }
 
 /// The name of the lambda a wire-form fun defines, from the loaded code of `module` with the
-/// fun's defining digest `uniq_bin`; `-fun-` when no such code is loaded.
+/// fun's defining digest `uniq_bin`; `[]` when no such code is loaded, as OTP reports an
+/// unloaded fun (`fun_info/2` `name`, `fun_info_mfa/1`).
 fn wire_fun_name(
     env: &InterpTurnEnv<'_, '_>,
-    atoms: &AtomTable,
     module: u32,
     index: u32,
     arity: i64,
     uniq_bin: RawWord,
-) -> u32 {
+) -> RawWord {
     read_heap_bin_16(env.heap, uniq_bin)
         .and_then(|uniq| env.code_server?.loaded_wire_fun_code(module, &uniq))
         .and_then(|code| {
@@ -14846,9 +14762,9 @@ fn wire_fun_name(
                 .iter()
                 .rev()
                 .find(|l| l.index == index && i64::from(l.arity) == arity)
-                .map(|l| l.fun_atom)
+                .map(|l| RawWord::atom(l.fun_atom))
         })
-        .unwrap_or_else(|| atoms.intern("-fun-"))
+        .unwrap_or(RawWord::nil())
 }
 
 fn eval_fun_info_or_to_list(
@@ -14938,12 +14854,8 @@ fn eval_fun_info_or_to_list(
             let meta0 = words.first().and_then(|w| w.as_small()).unwrap_or(0);
             let ar = (meta0 >> 32) & 0xFF;
             let uniq = words.get(2).copied().unwrap_or(RawWord::nil());
-            let resolved_name = wire_fun_name(env, atoms, m_atom, new_idx, ar, uniq);
-            (
-                RawWord::atom(m_atom),
-                RawWord::atom(resolved_name),
-                RawWord::small(ar),
-            )
+            let resolved_name = wire_fun_name(env, m_atom, new_idx, ar, uniq);
+            (RawWord::atom(m_atom), resolved_name, RawWord::small(ar))
         } else {
             let lam_idx = (packed >> 32) as usize;
             let tmod = local_fun_code(env.code_server, env.module, flags, packed);
@@ -15087,9 +14999,7 @@ fn eval_fun_info_or_to_list(
                     "uniq" => RawWord::small(i64::from(old_uniq)),
                     "arity" => RawWord::small(ar),
                     "type" => RawWord::atom(atoms.intern("local")),
-                    "name" => {
-                        RawWord::atom(wire_fun_name(env, atoms, m_atom, new_idx, ar, uniq_bin))
-                    }
+                    "name" => wire_fun_name(env, m_atom, new_idx, ar, uniq_bin),
                     "env" => fun_info_root_list(env, (roots + 4).min(pairs)..pairs),
                     _ => {
                         return Err(None);
@@ -15707,6 +15617,35 @@ pub(crate) fn alloc_charlist_gc(env: &mut InterpTurnEnv<'_, '_>, s: &str) -> Raw
     acc
 }
 
+/// A list of integers of any size, in order.
+fn alloc_int_list_gc(env: &mut InterpTurnEnv<'_, '_>, ints: &[BigInt]) -> RawWord {
+    let mut acc = RawWord::nil();
+    for int in ints.iter().rev() {
+        env.saved_words.push(acc);
+        let elem = alloc_bigint_gc(env, int);
+        let tail = env.saved_words.pop().unwrap_or(acc);
+        acc = alloc_cons_gc(env, elem, tail);
+    }
+    acc
+}
+
+fn alloc_bigint_gc(env: &mut InterpTurnEnv<'_, '_>, int: &BigInt) -> RawWord {
+    let negative = *int < BigInt::from(0);
+    let limbs = int.to_u64_digits().1;
+    let Some((mut w, ov)) = env
+        .heap
+        .with_heap_mut(|h| from_sign_and_limbs(h, negative, &limbs))
+    else {
+        return RawWord::small(0);
+    };
+    if let Some(ov_ref) = ov {
+        env.saved_words.push(w);
+        gc_turn_roots(env, Some(&ov_ref), 0);
+        w = env.saved_words.pop().unwrap_or(w);
+    }
+    w
+}
+
 pub(crate) fn alloc_binary_gc(
     env: &mut InterpTurnEnv<'_, '_>,
     bytes: &[u8],
@@ -15810,20 +15749,58 @@ pub(crate) fn collect_iodata_turn(heap: &RegionOwner, w: RawWord) -> Option<Vec<
     Some(out)
 }
 
-/// `code:load_binary/3`'s `Filename`: a charlist, or an atom such as `cover_compiled` that
-/// names no file. `None` for anything else, which OTP's `code:load_binary/3` rejects.
-fn load_binary_origin(
-    heap: &RegionOwner,
-    atoms: &AtomTable,
-    file: RawWord,
-) -> Option<Option<String>> {
-    if file.is_atom() {
-        return Some(None);
+/// Why `code:load_binary/3` refuses its `Filename`.
+enum FilenameFault {
+    /// A list with a non-integer element: `{error, badarg}`, from `code:modp/1`.
+    NotAString,
+    /// Neither a list nor an atom, or a list with a non-list tail: `function_clause` from
+    /// `code:load_binary/3`'s guard or `code:int_list/1`.
+    NoClause,
+}
+
+/// `code:load_binary/3`'s `Filename`: a proper list of integers, or an atom such as
+/// `cover_compiled` that names no file (`code.erl`'s `modp/1`). A list that spells a string is a
+/// file name; any other list of integers is kept as given.
+fn load_binary_origin(heap: &RegionOwner, file: RawWord) -> Result<LoadOrigin, FilenameFault> {
+    if let Some(marker) = file.as_atom() {
+        return Ok(LoadOrigin::Marker(marker));
     }
-    if read_binary_bytes_turn(heap, file).is_some() {
-        return None;
+    let mut ints = Vec::new();
+    let mut cur = file;
+    while !cur.is_nil() {
+        let cell = heap
+            .with_turn_read(cur, |read, bw| {
+                let (head, tail) = read.as_cons(bw)?;
+                Some((head.raw(), tail.raw()))
+            })
+            .flatten();
+        // `int_list/1` has no clause for a non-list tail, so `[$a | b]` and a bare integer both
+        // raise `function_clause`; a non-integer element is caught first, below.
+        let Some((head, tail)) = cell else {
+            return Err(FilenameFault::NoClause);
+        };
+        let int = match head.as_small() {
+            Some(small) => Some(BigInt::from(small)),
+            None => heap
+                .with_turn_read(head, |read, bw| {
+                    dreamvm_core_heap::bigint::read_bigint_view(read, bw).map(|v| v.to_bigint())
+                })
+                .flatten(),
+        };
+        let Some(int) = int else {
+            return Err(FilenameFault::NotAString);
+        };
+        ints.push(int);
+        cur = tail;
     }
-    decode_filename_string(heap, Some(atoms), file).map(Some)
+    let name: Option<String> = ints
+        .iter()
+        .map(|int| u32::try_from(int).ok().and_then(char::from_u32))
+        .collect();
+    Ok(match name {
+        Some(name) => LoadOrigin::File(name),
+        None => LoadOrigin::IntList(ints),
+    })
 }
 
 /// `erlang:load_module/2`, or with `with_file` the `code:load_binary(Mod, File, Bin)` that also
@@ -15842,6 +15819,9 @@ fn eval_load_binary_bif(
         env.atoms,
         env.code_server,
     ) else {
+        if with_file && let Some(atoms) = env.atoms {
+            return Err(raise_load_binary_no_clause(env, pc, *reds, atoms));
+        }
         return Err(raise_beam_error(
             env,
             pc,
@@ -15861,11 +15841,16 @@ fn eval_load_binary_bif(
     };
     // The file operand stays in X1 across the parked re-execution, as this call's own state.
     let origin = if with_file {
-        let Some(origin) = load_binary_origin(env.heap, atoms, env.regs[1]) else {
-            let badarg = RawWord::atom(ATOM_BADARG);
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badarg]));
-        };
-        origin
+        match load_binary_origin(env.heap, env.regs[1]) {
+            Ok(origin) => Some(origin),
+            Err(FilenameFault::NotAString) => {
+                let badarg = RawWord::atom(ATOM_BADARG);
+                return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badarg]));
+            }
+            Err(FilenameFault::NoClause) => {
+                return Err(raise_load_binary_no_clause(env, pc, *reds, atoms));
+            }
+        }
     } else {
         None
     };
@@ -15878,9 +15863,6 @@ fn eval_load_binary_bif(
     if let Some(outcome) = outcome {
         let error = match outcome {
             CodeOpOutcome::Loaded => {
-                if let Some(path) = origin {
-                    cs.set_autoload_path(mod_atom, path);
-                }
                 let module_tag = RawWord::atom(atoms.intern("module"));
                 return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
             }
@@ -15928,6 +15910,10 @@ fn eval_load_binary_bif(
     }
     // The coordinator installs the module decoded here, unless the load options change first.
     let receipt = stage_code_op(env, cs, CodeOpKind::LoadBinary, mod_atom, None);
+    if let Some(origin) = origin {
+        // Published with the generation, by the coordinator, not by this call on resuming.
+        cs.expect_load_origin(receipt, mod_atom, origin);
+    }
     let source = dreamvm_core_code::ImageSource {
         bytes,
         options: load_opts,
@@ -15939,6 +15925,28 @@ fn eval_load_binary_bif(
     );
     *reds = 0;
     Err(Err(await_code_op(env, pc, mod_atom)))
+}
+
+/// Raises `function_clause` from `code:load_binary/3`, whose guard admits an atom module, a
+/// list or atom filename and a binary image.
+fn raise_load_binary_no_clause(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    atoms: &AtomTable,
+) -> Result<usize, TurnOutcome> {
+    let args = [env.regs[0], env.regs[1], env.regs[2]];
+    raise_bif_error_with_info(
+        env,
+        pc,
+        reds,
+        RawWord::atom(dreamvm_core_word::ATOM_FUNCTION_CLAUSE),
+        atoms.intern("code"),
+        atoms.intern("load_binary"),
+        &args,
+        None,
+        None,
+    )
 }
 
 /// The prepared code a handle from `erlang:prepare_loading/2` names.
@@ -16444,6 +16452,12 @@ pub(crate) fn report_emulator_log(
             ),
         ],
     );
+    // An allocation that failed leaves `[]` where a map belongs: drop the event rather than
+    // send one whose metadata is not a map.
+    if error_logger.is_nil() {
+        env.saved_words.truncate(base);
+        return;
+    }
     env.saved_words.push(error_logger);
     let time_w = alloc_i64_gc(env, time_us);
     env.saved_words.push(time_w);
@@ -16468,6 +16482,9 @@ pub(crate) fn report_emulator_log(
     let format = rooted(env, 3);
     let args = rooted(env, 4);
     env.saved_words.truncate(base);
+    if meta.is_nil() {
+        return;
+    }
     let event = alloc_tuple_gc(
         env,
         &[
@@ -16553,7 +16570,7 @@ fn try_eval_host_boot_bif(
             cs.hand_off_autoload();
             let loaded_atoms = cs.loaded_module_atoms();
             let paths = cs.dynamic_code_paths();
-            let mut entries: Vec<(u32, String)> = Vec::new();
+            let mut entries: Vec<(u32, LoadOrigin)> = Vec::new();
             for ma in loaded_atoms {
                 let Some(name) = atoms.resolve(ma) else {
                     continue;
@@ -16561,8 +16578,8 @@ fn try_eval_host_boot_bif(
                 if is_preloaded_module_name(&name) {
                     continue;
                 }
-                if let Some(path) = cs.autoload_path(ma) {
-                    entries.push((ma, path));
+                if let Some(origin) = cs.load_origin(ma) {
+                    entries.push((ma, origin));
                     continue;
                 }
                 let beam_rel = format!("{name}.beam");
@@ -16583,12 +16600,16 @@ fn try_eval_host_boot_bif(
                         }
                     })
                     .unwrap_or(beam_rel);
-                entries.push((ma, resolved_path));
+                entries.push((ma, LoadOrigin::File(resolved_path)));
             }
             let mut list = RawWord::nil();
-            for (ma, path_str) in entries.into_iter().rev() {
+            for (ma, origin) in entries.into_iter().rev() {
                 env.saved_words.push(list);
-                let path_w = alloc_charlist_gc(env, &path_str);
+                let path_w = match origin {
+                    LoadOrigin::File(path) => alloc_charlist_gc(env, &path),
+                    LoadOrigin::Marker(marker) => RawWord::atom(marker),
+                    LoadOrigin::IntList(ints) => alloc_int_list_gc(env, &ints),
+                };
                 let tup = alloc_tuple_gc(env, &[RawWord::atom(ma), path_w]);
                 let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
                 list = alloc_cons_gc(env, tup, prev);

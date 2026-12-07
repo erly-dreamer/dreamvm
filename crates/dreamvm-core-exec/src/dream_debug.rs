@@ -30,6 +30,15 @@ pub fn lease_suspender_word(lease_id: u64) -> RawWord {
     RawWord::small(-1 - (lease_id & SMALL_MAX as u64) as i64)
 }
 
+/// Whether a lease id fits the small integer that `freeze/2,3` hands out and `thaw/1` takes
+/// back, and that [`lease_suspender_word`] keeps whole. A node would have to mint `2^60`
+/// leases to pass it.
+#[inline]
+#[must_use]
+pub fn lease_id_fits(lease_id: u64) -> bool {
+    lease_id <= SMALL_MAX as u64
+}
+
 /// Whether `suspender` is a lease token minted by [`lease_suspender_word`].
 #[inline]
 #[must_use]
@@ -641,6 +650,17 @@ fn freeze_scope(
         now_ms,
         lease_ms,
     );
+    if !lease_id_fits(lease_id) {
+        // Its token would repeat an earlier one and `thaw/1` could not name it.
+        let _ = kctx.dir.debug_freezes.thaw_lease(lease_id);
+        return Ok(alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(ATOM_ERROR),
+                RawWord::atom(atoms.intern("system_limit")),
+            ],
+        ));
+    }
     let suspender = lease_suspender_word(lease_id);
     for &t in &targets {
         kctx.events.push(KernelTurnEvent::TargetRequest {
@@ -1491,6 +1511,20 @@ mod tests {
             ic_table: &mut ic_table,
         };
         check(&mut env);
+    }
+
+    #[test]
+    fn a_lease_id_is_issued_only_while_its_suspender_token_stays_unique() {
+        assert!(lease_id_fits(1));
+        assert!(lease_id_fits((1 << 60) - 1));
+        assert!(!lease_id_fits(1 << 60));
+        assert!(!lease_id_fits(u64::MAX));
+        // The last id that fits still maps to a token of its own and one that is a lease.
+        let last = lease_suspender_word((1 << 60) - 1);
+        assert!(is_lease_suspender(last));
+        assert_ne!(last, lease_suspender_word(1));
+        // Past the bound the token would repeat an earlier one.
+        assert_eq!(lease_suspender_word(1 << 60), lease_suspender_word(0));
     }
 
     #[test]

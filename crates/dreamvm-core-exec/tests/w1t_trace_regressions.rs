@@ -10,7 +10,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use dreamvm_core_actor::DetachedTerm;
+use std::sync::Arc;
+
+use dreamvm_core_actor::port_trace::{PortTracer, flags};
+use dreamvm_core_actor::{CoreSubsystemHooks, DetachedTerm};
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_word::{ATOM_TRUE, RawWord};
@@ -23,7 +26,16 @@ const PROBE_BEAM: &[u8] = include_bytes!("../fixtures/w1t_trace_probe.beam");
 
 /// Runs `MODULE:check()` on `sim` and returns what it returned.
 fn run_check(sim: &mut SimCluster, check: &str) -> Option<DetachedTerm> {
-    let pid = sim.spawn_beam_mfa(MODULE, check, &[]);
+    run_check_with(sim, check, &[])
+}
+
+/// Runs `MODULE:check(args)` on `sim` and returns what it returned.
+fn run_check_with(
+    sim: &mut SimCluster,
+    check: &str,
+    args: &[DetachedTerm],
+) -> Option<DetachedTerm> {
+    let pid = sim.spawn_beam_mfa(MODULE, check, args);
     sim.run_until_quiescent(1_000, 1_000);
     let record = sim.completed_record(pid).expect("the check must finish");
     if let Some((_, DetachedTerm::Immediate(reason))) = &record.uncaught_exception {
@@ -69,7 +81,7 @@ fn run_on_otp(check: &str) -> String {
                 "--",
                 "bash",
                 "-c",
-                "cd \"$1\" && exec erl +S 2 -noshell -pa . -eval \"$2\" < /dev/null",
+                "cd \"$1\" && exec erl +S 2 -noshell -kernel logger_level none -pa . -eval \"$2\" < /dev/null",
                 "erl",
             ])
             .arg(Path::new(CRATE_DIR).join("fixtures"))
@@ -95,11 +107,64 @@ fn rejected_event_pattern_reports_the_entry_points_arguments() {
     assert_holds("event_pattern_error_args");
 }
 
-/// OTP installs an inert tracer for such a state; DREAM refuses it instead of
-/// silently tracing to the caller.
+/// OTP accepts an `erl_tracer` state that is neither a process nor a port and traces
+/// nothing for it, rather than refusing it or tracing to the caller.
 #[test]
-fn erl_tracer_state_that_names_no_tracer_is_refused() {
-    assert_dream_holds("erl_tracer_state_must_name_a_tracer");
+fn erl_tracer_state_that_names_no_tracer_is_inert() {
+    assert_holds("erl_tracer_state_without_a_tracer_is_inert");
+}
+
+/// The last `{tracer, _}` option of a flag list is the one that counts.
+#[test]
+fn last_tracer_option_replaces_an_earlier_inert_or_live_one() {
+    assert_holds("last_tracer_option_wins");
+}
+
+/// An inert tracer is checked like any other: a live tracer already holding the process
+/// refuses it.
+#[test]
+fn inert_tracer_cannot_replace_a_live_tracer() {
+    assert_holds("inert_tracer_keeps_a_live_tracer");
+}
+
+/// Ports as the sandbox's port host reports them: `TRACED` is open and already traced by
+/// `GONE`, which has closed.
+struct ClosedTracerPort;
+
+const TRACED: RawWord = RawWord::port(1, 0);
+const GONE: RawWord = RawWord::port(2, 0);
+
+impl CoreSubsystemHooks for ClosedTracerPort {
+    fn is_port_alive(&self, port: RawWord) -> bool {
+        port == TRACED
+    }
+
+    fn port_tracing(&self, port: RawWord) -> Option<Vec<PortTracer>> {
+        (port == TRACED).then(|| {
+            vec![PortTracer {
+                session: None,
+                flags: flags::SEND,
+                tracer: GONE,
+            }]
+        })
+    }
+}
+
+/// Only a tracer that still exists holds a port: a closed tracer port is replaced by an
+/// inert tracer instead of refusing it (`start_trace` in `erl_bif_trace.c`).
+#[test]
+fn inert_tracer_replaces_a_closed_tracer_port() {
+    let mut sim = new_sim();
+    sim.dir.set_subsystems(Some(Arc::new(ClosedTracerPort)));
+    let result = run_check_with(
+        &mut sim,
+        "inert_tracer_ignores_a_closed_tracer_port",
+        &[DetachedTerm::Immediate(TRACED)],
+    );
+    assert!(
+        is_true(&result),
+        "a closed tracer port must not hold: {result:?}"
+    );
 }
 
 #[test]

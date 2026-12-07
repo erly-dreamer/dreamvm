@@ -1,4 +1,5 @@
 use super::*;
+use dreamvm_core_heap::bigint::BigInt;
 
 fn module(atom: u32) -> CodeModule {
     CodeModule::new(atom, &[Insn::ret(0)], Arc::from([RawWord::nil()]), &[], 0)
@@ -725,6 +726,157 @@ fn code_op_receipts_belong_to_one_operation() {
         cs.take_code_op_outcome(purge),
         Some(result(CodeOpOutcome::Purged))
     );
+}
+
+#[test]
+fn a_load_origin_becomes_the_modules_with_the_generation_its_load_installs() {
+    let mut cs = CodeServer::new();
+    let key = |op_id| CodeOpReceiptKey {
+        caller: u64::MAX,
+        op_id,
+        kind: CodeOpKind::LoadBinary,
+    };
+    let result = |cs: &CodeServer, outcome| CodeOpResult {
+        module: 9,
+        expected_gen: None,
+        published_cs_ver: cs.view_version(),
+        outcome,
+    };
+    // Queues a load of module 9 whose caller says it came from `origin`.
+    let queue = |cs: &CodeServer, receipt, origin| {
+        cs.expect_load_origin(receipt, 9, origin);
+        cs.enqueue_binary_load_for(9, StagedImage::Decoded(Box::new(module(9))), Some(receipt));
+    };
+    let install = |cs: &mut CodeServer| {
+        assert!(cs.pop_staged_binary_load().is_some());
+        cs.soft_purge(9, |_| false);
+        cs.load_together(vec![module(9)]).expect("install");
+    };
+    let (first, second, failed, abandoned) = (key(1), key(2), key(3), key(4));
+
+    queue(&cs, first, LoadOrigin::File("/first.beam".into()));
+    assert_eq!(cs.load_origin(9), None, "a queued load has no origin yet");
+    install(&mut cs);
+    assert_eq!(
+        cs.load_origin(9),
+        Some(LoadOrigin::File("/first.beam".into())),
+        "the origin is visible as soon as the generation is installed, before any answer"
+    );
+
+    // The second origin is a list of integers that is no string.
+    let ints = vec![BigInt::from(-1), BigInt::from(1_114_112)];
+    queue(&cs, second, LoadOrigin::IntList(ints.clone()));
+    install(&mut cs);
+    assert_eq!(cs.load_origin(9), Some(LoadOrigin::IntList(ints.clone())));
+    assert_eq!(cs.autoload_path(9), None, "a list origin names no file");
+    cs.record_code_op_outcome(first, result(&cs, CodeOpOutcome::Loaded));
+    cs.record_code_op_outcome(second, result(&cs, CodeOpOutcome::Loaded));
+    assert_eq!(cs.load_origin(9), Some(LoadOrigin::IntList(ints)));
+
+    // A load that never installs leaves the origin alone.
+    queue(&cs, failed, LoadOrigin::File("/failed.beam".into()));
+    assert!(cs.pop_staged_binary_load().is_some());
+    cs.record_code_op_outcome(failed, result(&cs, CodeOpOutcome::OnLoadFailed));
+    assert!(matches!(cs.load_origin(9), Some(LoadOrigin::IntList(_))));
+
+    // A caller that stops waiting does not take its queued load's origin with it.
+    queue(&cs, abandoned, LoadOrigin::Marker(77));
+    cs.discard_code_op_outcome(abandoned);
+    install(&mut cs);
+    assert_eq!(cs.load_origin(9), Some(LoadOrigin::Marker(77)));
+    cs.record_code_op_outcome(abandoned, result(&cs, CodeOpOutcome::Loaded));
+    assert_eq!(cs.load_origin(9), Some(LoadOrigin::Marker(77)));
+}
+
+#[test]
+fn a_later_autoload_path_replaces_an_atom_or_list_origin() {
+    let mut cs = CodeServer::new();
+    for (earlier, path) in [
+        (LoadOrigin::Marker(77), "/disk/m.beam"),
+        (LoadOrigin::IntList(vec![BigInt::from(-1)]), "/disk/n.beam"),
+    ] {
+        cs.shared
+            .installing_origins
+            .lock()
+            .unwrap()
+            .insert(9, (None, earlier.clone()));
+        cs.soft_purge(9, |_| false);
+        cs.load_together(vec![module(9)]).expect("load");
+        assert_eq!(cs.load_origin(9), Some(earlier));
+
+        cs.set_autoload_path(9, path.into());
+        cs.soft_purge(9, |_| false);
+        cs.load_together(vec![module(9)]).expect("reload");
+        assert_eq!(
+            cs.load_origin(9),
+            Some(LoadOrigin::File(path.into())),
+            "an older atom origin must not shadow the file a later autoload read"
+        );
+    }
+}
+
+#[test]
+fn a_refused_second_load_leaves_the_pending_loads_origin_and_views_alone() {
+    let mut cs = CodeServer::new();
+    let key = |op_id| CodeOpReceiptKey {
+        caller: u64::MAX,
+        op_id,
+        kind: CodeOpKind::LoadBinary,
+    };
+    let queue = |cs: &CodeServer, receipt, origin| {
+        cs.expect_load_origin(receipt, 9, origin);
+        cs.enqueue_binary_load_for(9, StagedImage::Decoded(Box::new(module(9))), Some(receipt));
+        assert!(cs.pop_staged_binary_load().is_some());
+    };
+    let (first, second) = (key(1), key(2));
+
+    // The first load stays pending its `on_load` function.
+    queue(&cs, first, LoadOrigin::File("/first.beam".into()));
+    cs.stage_on_load(module(9), RawWord::nil()).expect("stage");
+    assert_eq!(
+        cs.load_origin(9),
+        None,
+        "a pending generation is not current"
+    );
+
+    // The second is popped while the first is pending, and refused.
+    queue(&cs, second, LoadOrigin::Marker(77));
+    assert_eq!(
+        cs.stage_on_load(module(9), RawWord::nil()).map(|_| ()),
+        Err(CodeLoadError::OnLoadAlreadyPending)
+    );
+    cs.record_code_op_outcome(
+        second,
+        CodeOpResult {
+            module: 9,
+            expected_gen: None,
+            published_cs_ver: cs.view_version(),
+            outcome: CodeOpOutcome::Refused,
+        },
+    );
+
+    // A reader of the view before the commit keeps the origin that view had; the committed
+    // view carries the first load's origin together with its generation.
+    let before = cs.clone();
+    cs.commit_on_load(9).expect("commit");
+    assert_eq!(before.load_origin(9), None);
+    assert_eq!(
+        cs.load_origin(9),
+        Some(LoadOrigin::File("/first.beam".into())),
+        "the refused load neither replaced nor took the pending load's origin"
+    );
+
+    // An aborted `on_load` leaves the origin of the generation that stays current.
+    queue(&cs, key(3), LoadOrigin::Marker(88));
+    cs.soft_purge(9, |_| false);
+    cs.stage_on_load(module(9), RawWord::nil()).expect("stage");
+    let published = cs.clone();
+    assert!(cs.abort_on_load(9));
+    assert_eq!(
+        cs.load_origin(9),
+        Some(LoadOrigin::File("/first.beam".into()))
+    );
+    assert_eq!(published.load_origin(9), cs.load_origin(9));
 }
 
 #[test]

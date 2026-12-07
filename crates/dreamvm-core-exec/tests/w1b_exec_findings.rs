@@ -9,9 +9,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_core_actor::DetachedTerm;
+use dreamvm_core_code::LoadOrigin;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_heap::RegionOwner;
+use dreamvm_core_heap::bigint::BigInt;
 use dreamvm_core_word::{ATOM_TRUE, RawWord};
 use dreamvm_test_toolchain::output_bounded;
 
@@ -24,6 +26,8 @@ const FUN_MOD_ONE: &[u8] = include_bytes!("../fixtures/w1b_fun_mod.beam");
 const FUN_MOD_TWO: &[u8] = include_bytes!("../fixtures/w1b_fun_mod_v2.beam");
 
 fn sim() -> SimCluster {
+    // Links the standard BIFs, which serve `--/2`.
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
     let mut sim = SimCluster::new(1, 7);
     let module = load_beam_module(PROBE_BEAM, &sim.atoms).unwrap();
     sim.load_beam_module(module, 100, 100).unwrap();
@@ -74,11 +78,41 @@ fn code_load_binary_records_the_filename_it_loaded_from() {
 fn code_load_binary_refuses_a_filename_that_is_not_a_string_or_atom() {
     let sim = run_true("load_with_bad_files", &[binary_arg(LOADEE_BEAM)]);
     let module = sim.atoms.intern("w1_apply_probe");
+    let cover_compiled = sim.atoms.intern("cover_compiled");
     assert_eq!(
-        sim.code_server.autoload_path(module),
-        None,
-        "a refused or file-less load records no origin"
+        sim.code_server.load_origin(module),
+        Some(LoadOrigin::Marker(cover_compiled)),
+        "only the atom load, the last of them, recorded an origin"
     );
+    assert_eq!(sim.code_server.autoload_path(module), None);
+}
+
+#[test]
+fn code_load_binary_keeps_a_list_of_integers_that_is_no_string_as_the_filename() {
+    let origins: [&[i128]; 4] = [
+        &[-1],
+        &[1_114_112],
+        &[9_223_372_036_854_775_808],
+        &[97, 55_296, 1_114_112],
+    ];
+    for (case, origin) in (1..).zip(origins) {
+        let sim = run_true(
+            "load_with_integer_list_origin",
+            &[
+                binary_arg(LOADEE_BEAM),
+                DetachedTerm::immediate(RawWord::small(case)),
+            ],
+        );
+        let module = sim.atoms.intern("w1_apply_probe");
+        assert_eq!(
+            sim.code_server.load_origin(module),
+            Some(LoadOrigin::IntList(
+                origin.iter().map(|&int| BigInt::from(int)).collect()
+            )),
+            "case {case}: the origin is a list of integers, not a file"
+        );
+        assert_eq!(sim.code_server.autoload_path(module), None);
+    }
 }
 
 #[test]
@@ -144,4 +178,10 @@ fn a_wire_fun_runs_and_names_its_own_generation_after_a_reload() {
     assert!(sim.send_external(pid, DetachedTerm::immediate(go)));
     sim.run_until_quiescent(4_000, 1_000);
     assert_true(&sim, pid);
+}
+
+/// A fun decoded while none of its code is loaded has `[]` for a name, as on OTP.
+#[test]
+fn a_wire_fun_without_loaded_code_has_no_name() {
+    run_true("wire_fun_unloaded", &[binary_arg(&wire_fun_bytes())]);
 }
