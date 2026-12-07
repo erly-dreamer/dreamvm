@@ -68,6 +68,19 @@ impl JournalTurnKind {
     }
 }
 
+/// The `effect_idx` of a turn's effect at position `idx`. The two highest ordinals are
+/// reserved so an effect's [`JournalRecord::step_order`] never reaches the commit position.
+///
+/// # Errors
+///
+/// Returns [`StorageError::CorruptData`] when `idx` has no free ordinal.
+pub fn checked_effect_ordinal<I: TryInto<u32>>(idx: I) -> Result<u32, StorageError> {
+    idx.try_into()
+        .ok()
+        .filter(|&ordinal| ordinal < u32::MAX - 1)
+        .ok_or_else(|| StorageError::CorruptData("journal effect ordinal exhausted".into()))
+}
+
 /// Durable journal record appended inside an epoch-fenced activation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalRecord {
@@ -187,6 +200,18 @@ pub struct LoadedGrainRecord {
     pub reminders: Vec<ReminderRecord>,
 }
 
+/// Result of [`GrainStorageAdapter::fence_bump_and_load_if_rewrite_needed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewriteLoadOutcome {
+    /// Nothing is stored below the target schema. The fence did not move.
+    UpToDate,
+    /// A stored record has `found_schema`, newer than the target. The fence did not move.
+    NewerSchema { found_schema: u32 },
+    /// A stored record is older than the target: the fence advanced, and these are the
+    /// records to rewrite under the new epoch.
+    FencedForRewrite(LoadedGrainRecord),
+}
+
 /// Bounded page returned by [`GrainStorageAdapter::list_keys_by_type`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListKeysPage {
@@ -252,8 +277,52 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
         min_next_epoch: u64,
     ) -> Result<LoadedGrainRecord, StorageError>;
 
+    /// Atomically check the stored schemas of `key` against `target_schema` and, only when
+    /// one is older, advance the fence as [`Self::fence_bump_and_load`] does and load the
+    /// records. The check covers the snapshot and every retained
+    /// [`JournalRecord::TurnStart`], so a grain with only a journal is rewritten too. A
+    /// newer schema takes precedence over an older one. An absent key is up to date and
+    /// stays absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, leaving the fence in place, when the stored records cannot be read
+    /// or the fence cannot advance.
+    fn fence_bump_and_load_if_rewrite_needed(
+        &self,
+        key: &GrainKey,
+        target_schema: u32,
+        min_next_epoch: u64,
+    ) -> Result<RewriteLoadOutcome, StorageError>;
+
+    /// Atomically advance the fence from `expected_from_epoch` to `new_epoch`, store
+    /// `snapshot`, and prune the journal through `prune_through`. A live handoff uses this
+    /// so a crash leaves either the old owner's records or the new owner's, never a moved
+    /// fence without its snapshot. `new_epoch` is `expected_from_epoch + 1`, and the
+    /// snapshot carries `new_epoch`.
+    ///
+    /// # Errors
+    ///
+    /// Writes nothing and returns `StaleEpoch` if the fence is not at `expected_from_epoch`,
+    /// or `CorruptData` if `new_epoch` or the snapshot's epoch is wrong, the snapshot
+    /// sequence regresses, or `prune_through` exceeds `snapshot.last_turn_seq`.
+    fn fence_bump_and_snapshot_if_epoch(
+        &self,
+        key: &GrainKey,
+        expected_from_epoch: u64,
+        new_epoch: u64,
+        prune_through: u64,
+        snapshot: &SnapshotRecord,
+    ) -> Result<(), StorageError>;
+
     /// Atomically store a snapshot from the current fence, without moving its
     /// turn sequence backward, and prune through `prune_journal_through`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StaleEpoch` if `epoch` is fenced, and `CorruptData`, writing nothing, if
+    /// `prune_journal_through` exceeds `snapshot.last_turn_seq`: that would drop turns the
+    /// snapshot does not hold.
     fn put_snapshot(
         &self,
         key: &GrainKey,
@@ -296,17 +365,28 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
         reminder: &ReminderRecord,
     ) -> Result<(), StorageError>;
 
-    /// Delete the reminder when `next_due_ms` is `None`, or move a repeating
-    /// reminder forward. Repeating the stored deadline succeeds so a caller
-    /// can retry after losing the acknowledgement. Returns `false` if the
-    /// reminder is absent or its stored deadline is later than the supplied
-    /// deadline. The caller owns matching the in-flight delivery.
+    /// Acknowledge the reminder occurrence due at `expected_due_epoch_ms`: delete the
+    /// reminder when `next_due_ms` is `None`, or move a repeating reminder forward.
+    /// Returns `false`, writing nothing, if the reminder is absent, its stored deadline is
+    /// not `expected_due_epoch_ms`, or `next_due_ms` is earlier than that deadline. A late
+    /// acknowledgement therefore never consumes a later occurrence. A caller that lost the
+    /// result of an advance can confirm it by acknowledging from the new deadline to itself.
     fn ack_or_advance_reminder(
         &self,
         key: &GrainKey,
         epoch: u64,
         reminder_id: ReminderId,
+        expected_due_epoch_ms: u64,
         next_due_ms: Option<u64>,
+    ) -> Result<bool, StorageError>;
+
+    /// Delete a reminder under `epoch` fencing, whichever occurrence is stored. Returns
+    /// `false` if it is absent.
+    fn cancel_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        reminder_id: ReminderId,
     ) -> Result<bool, StorageError>;
 
     /// List all pending reminders mapped to shard `shard_idx` out of `shard_count`.
@@ -455,30 +535,82 @@ impl GrainRecordState {
         }
     }
 
+    /// Last turn the stored snapshot covers.
+    pub(super) fn snapshot_seq(&self) -> Option<u64> {
+        self.snapshot.as_ref().map(|s| s.last_turn_seq)
+    }
+
+    /// Check a snapshot written under the `epoch` fence after one covering `stored_seq`.
     pub(super) fn check_snapshot_write(
-        &self,
+        stored_seq: Option<u64>,
         epoch: u64,
         snapshot: &SnapshotRecord,
+        prune_journal_through: u64,
     ) -> Result<(), StorageError> {
         if snapshot.epoch != epoch {
             return Err(StorageError::CorruptData(
                 "snapshot epoch differs from its writer fence".into(),
             ));
         }
-        self.check_snapshot(snapshot)
+        if prune_journal_through > snapshot.last_turn_seq {
+            return Err(StorageError::CorruptData(
+                "journal prune passes the snapshot turn sequence".into(),
+            ));
+        }
+        Self::check_snapshot(stored_seq, snapshot)
     }
 
-    pub(super) fn check_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), StorageError> {
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|prev| prev.last_turn_seq > snapshot.last_turn_seq)
-        {
+    pub(super) fn check_snapshot(
+        stored_seq: Option<u64>,
+        snapshot: &SnapshotRecord,
+    ) -> Result<(), StorageError> {
+        if stored_seq.is_some_and(|seq| seq > snapshot.last_turn_seq) {
             return Err(StorageError::CorruptData(
                 "snapshot turn sequence regresses".into(),
             ));
         }
         Ok(())
+    }
+
+    /// Check a [`GrainStorageAdapter::fence_bump_and_snapshot_if_epoch`] write whose
+    /// `from_epoch` already matched the stored fence.
+    pub(super) fn check_fence_and_snapshot(
+        stored_seq: Option<u64>,
+        from_epoch: u64,
+        new_epoch: u64,
+        prune_through: u64,
+        snapshot: &SnapshotRecord,
+    ) -> Result<(), StorageError> {
+        if from_epoch.checked_add(1) != Some(new_epoch) {
+            return Err(StorageError::CorruptData(
+                "handoff fence does not advance by one".into(),
+            ));
+        }
+        Self::check_snapshot_write(stored_seq, new_epoch, snapshot, prune_through)
+    }
+
+    /// Why stored records need no rewrite to `target_schema`, or `None` when they do.
+    pub(super) fn rewrite_refusal(
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+        target_schema: u32,
+    ) -> Option<RewriteLoadOutcome> {
+        let mut older = false;
+        let mut newest = target_schema;
+        let turn_schemas = journal.iter().filter_map(|rec| match rec {
+            JournalRecord::TurnStart { schema, .. } => Some(*schema),
+            _ => None,
+        });
+        for schema in snapshot.map(|s| s.schema).into_iter().chain(turn_schemas) {
+            older |= schema < target_schema;
+            newest = newest.max(schema);
+        }
+        if newest > target_schema {
+            return Some(RewriteLoadOutcome::NewerSchema {
+                found_schema: newest,
+            });
+        }
+        (!older).then_some(RewriteLoadOutcome::UpToDate)
     }
 
     pub(super) fn apply_put_snapshot(
@@ -500,11 +632,20 @@ impl GrainRecordState {
         snapshot: Option<&SnapshotRecord>,
         journal: &[JournalRecord],
     ) -> Result<(), StorageError> {
+        Self::check_journal_replace_after(self.snapshot_seq(), epoch, snapshot, journal)
+    }
+
+    pub(super) fn check_journal_replace_after(
+        stored_seq: Option<u64>,
+        epoch: u64,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+    ) -> Result<(), StorageError> {
         if let Some(snap) = snapshot {
-            self.check_snapshot_write(epoch, snap)?;
+            Self::check_snapshot_write(stored_seq, epoch, snap, snap.last_turn_seq)?;
         }
-        let base = snapshot.or(self.snapshot.as_ref());
-        Self::check_journal_after(base.map(|s| (s.last_turn_seq, u32::MAX)), journal)
+        let base_seq = snapshot.map(|s| s.last_turn_seq).or(stored_seq);
+        Self::check_journal_after(base_seq.map(|seq| (seq, u32::MAX)), journal)
     }
 
     pub(super) fn apply_journal_replace(
@@ -535,11 +676,8 @@ impl GrainRecordState {
         records: &[JournalRecord],
     ) -> Result<(), StorageError> {
         for rec in records {
-            if matches!(rec, JournalRecord::EffectCompletion { effect_idx, .. } if *effect_idx >= u32::MAX - 1)
-            {
-                return Err(StorageError::CorruptData(
-                    "journal effect ordinal exhausted".into(),
-                ));
+            if let JournalRecord::EffectCompletion { effect_idx, .. } = rec {
+                checked_effect_ordinal(*effect_idx)?;
             }
             let next_pos = (rec.turn_seq(), rec.step_order());
             if let Some((last_seq, last_step)) = cursor
@@ -557,14 +695,27 @@ impl GrainRecordState {
         Ok(())
     }
 
+    /// Whether a [`GrainStorageAdapter::ack_or_advance_reminder`] of the occurrence due at
+    /// `expected_due_epoch_ms` applies to the `stored` reminder.
     pub(super) fn check_reminder_ack(
-        &self,
-        reminder_id: ReminderId,
+        stored: Option<&ReminderRecord>,
+        expected_due_epoch_ms: u64,
         next_due_ms: Option<u64>,
     ) -> Result<bool, StorageError> {
-        let Some(existing) = self.reminders.get(&reminder_id) else {
-            return Ok(false);
-        };
+        match stored {
+            Some(rec) if rec.schedule.next_due_epoch_ms() == expected_due_epoch_ms => {
+                Self::check_reminder_advance(rec, next_due_ms)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `existing` can be deleted or moved to `next_due_ms`. WAL recovery replays
+    /// acknowledgements through this check: their occurrence matched when they were written.
+    pub(super) fn check_reminder_advance(
+        existing: &ReminderRecord,
+        next_due_ms: Option<u64>,
+    ) -> Result<bool, StorageError> {
         match (next_due_ms, existing.schedule) {
             (None, _) => Ok(true),
             (

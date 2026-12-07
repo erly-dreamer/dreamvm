@@ -1,7 +1,7 @@
 //! Single-activation arbiter shard, quorum lease fence, activation backpressure, and stateless worker pool.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
@@ -10,7 +10,7 @@ use super::directory::{GrainDirectory, GrainResidence};
 use super::storage::{GrainStorageAdapter, LoadedGrainRecord};
 use super::types::{
     ActivationMode, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DurabilityMode, GrainEpoch, GrainError,
-    GrainKey, GrainOptions, PartitionPolicy,
+    GrainKey, GrainOptions, PartitionPolicy, StorageError,
 };
 
 /// Bounded per-node concurrent activation limiter preventing reactivation storms.
@@ -250,11 +250,39 @@ pub struct ArbiterActivationResult {
     pub was_existing: bool,
 }
 
-/// Local shard arbiter serializing single-activation wakes, volatile/durable epoch minting,
-/// quorum lease checks, and activation backpressure.
+/// One published membership view. Its fields belong together: a reader holding the view
+/// never pairs one view's ring with another's epoch.
 #[derive(Debug)]
-pub struct ArbiterShard {
-    ring_view_epoch: AtomicU32,
+pub struct PublishedClusterView<R = ()> {
+    /// Placement ring of this view; `()` for a host without a cluster.
+    pub ring: Arc<R>,
+    /// Cluster membership view epoch (`(NodeName, creation)` generation).
+    pub ring_view_epoch: u32,
+    /// Every activation epoch minted under this view is above this one.
+    pub volatile_epoch_base: GrainEpoch,
+}
+
+impl<R> PublishedClusterView<R> {
+    /// The view of `ring` at `ring_view_epoch`.
+    #[must_use]
+    pub const fn new(ring: Arc<R>, ring_view_epoch: u32) -> Self {
+        Self {
+            ring,
+            ring_view_epoch,
+            volatile_epoch_base: GrainEpoch::volatile(ring_view_epoch, 0),
+        }
+    }
+}
+
+/// The view cell arbiter shards share: publishing through one is seen by all.
+pub type SharedClusterView<R = ()> = Arc<RwLock<Arc<PublishedClusterView<R>>>>;
+
+/// Local shard arbiter serializing single-activation wakes, volatile/durable epoch minting,
+/// quorum lease checks, and activation backpressure. `R` is the cluster's placement ring.
+#[derive(Debug)]
+pub struct ArbiterShard<R = ()> {
+    view: SharedClusterView<R>,
+    /// Last minted activation epoch.
     epoch: AtomicU64,
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
@@ -262,7 +290,7 @@ pub struct ArbiterShard {
 }
 
 impl ArbiterShard {
-    /// Construct a new arbiter shard sharing `directory`, `quorum`, and `semaphore`.
+    /// Construct a ringless arbiter shard sharing `directory`, `quorum`, and `semaphore`.
     #[must_use]
     pub fn new(
         ring_view_epoch: u32,
@@ -270,28 +298,85 @@ impl ArbiterShard {
         quorum: Arc<QuorumLease>,
         semaphore: Arc<ActivationSemaphore>,
     ) -> Self {
+        let view = PublishedClusterView::new(Arc::new(()), ring_view_epoch);
+        Self::with_cluster_view(
+            Arc::new(RwLock::new(Arc::new(view))),
+            directory,
+            quorum,
+            semaphore,
+        )
+    }
+
+    /// Advance `ring_view_epoch` when membership view changes or a node rejoins under a new `creation`.
+    pub fn set_ring_view_epoch(&self, view_epoch: u32) {
+        self.publish_cluster_view(Arc::new(()), view_epoch);
+    }
+}
+
+impl<R> ArbiterShard<R> {
+    /// Construct an arbiter shard reading `view`, sharing `directory`, `quorum`, and
+    /// `semaphore`.
+    #[must_use]
+    pub fn with_cluster_view(
+        view: SharedClusterView<R>,
+        directory: Arc<GrainDirectory>,
+        quorum: Arc<QuorumLease>,
+        semaphore: Arc<ActivationSemaphore>,
+    ) -> Self {
         Self {
-            ring_view_epoch: AtomicU32::new(ring_view_epoch),
-            epoch: AtomicU64::new(GrainEpoch::volatile(ring_view_epoch, 0).as_u64()),
+            view,
+            epoch: AtomicU64::new(0),
             quorum,
             semaphore,
             directory,
         }
     }
 
+    /// The current membership view, as one coherent snapshot.
+    #[must_use]
+    pub fn cluster_view(&self) -> Arc<PublishedClusterView<R>> {
+        Arc::clone(&self.view.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The view cell itself, to share with another shard.
+    #[must_use]
+    pub const fn shared_cluster_view(&self) -> &SharedClusterView<R> {
+        &self.view
+    }
+
+    /// Publish `ring` as the view at `ring_view_epoch`. Returns `false`, keeping the current
+    /// view, when that one is newer. The same epoch may carry a ring with refreshed slots.
+    pub fn publish_cluster_view(&self, ring: Arc<R>, ring_view_epoch: u32) -> bool {
+        let mut view = self.view.write().unwrap_or_else(PoisonError::into_inner);
+        if ring_view_epoch < view.ring_view_epoch {
+            return false;
+        }
+        *view = Arc::new(PublishedClusterView::new(ring, ring_view_epoch));
+        true
+    }
+
     /// Current cluster membership view epoch (`(NodeName, creation)` generation).
     #[must_use]
     pub fn ring_view_epoch(&self) -> u32 {
-        self.ring_view_epoch.load(Ordering::Acquire)
+        self.cluster_view().ring_view_epoch
     }
 
-    /// Advance `ring_view_epoch` when membership view changes or a node rejoins under a new `creation`.
-    pub fn set_ring_view_epoch(&self, view_epoch: u32) {
-        self.epoch.fetch_max(
-            GrainEpoch::volatile(view_epoch, 0).as_u64(),
-            Ordering::AcqRel,
-        );
-        self.ring_view_epoch.fetch_max(view_epoch, Ordering::AcqRel);
+    /// Mint an activation epoch above every earlier one from this shard and above the
+    /// current view's base. A volatile activation runs at it; a durable one passes it to the
+    /// store as the lowest epoch to fence at.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::CorruptData`] when no epoch is left.
+    pub fn mint_min_epoch(&self) -> Result<GrainEpoch, GrainError> {
+        let base = self.cluster_view().volatile_epoch_base.as_u64();
+        let next = |last: u64| last.max(base).checked_add(1);
+        self.epoch
+            .try_update(Ordering::AcqRel, Ordering::Acquire, next)
+            .ok()
+            .and_then(next)
+            .map(GrainEpoch)
+            .ok_or_else(|| StorageError::CorruptData("grain epoch exhausted".into()).into())
     }
 
     /// Shared quorum lease tracker.
@@ -319,8 +404,8 @@ impl ArbiterShard {
 
     /// Locate an already-resident grain or atomically fence-bump/mint an epoch and activate it.
     ///
-    /// The store and PID allocator run under the key's directory stripe. Keep
-    /// their operations independent of this directory.
+    /// The store and PID allocator run with the directory unlocked and `key` reserved:
+    /// a concurrent activation of `key` waits for the result, so neither may activate `key`.
     pub fn locate_or_activate<F>(
         &self,
         key: &GrainKey,
@@ -351,32 +436,40 @@ impl ArbiterShard {
             ActivationMode::StatelessWorker { .. } => self.semaphore.try_acquire()?,
         };
 
-        let (residence, activation) = self.directory.locate_or_insert(key, || {
-            let min_epoch = GrainEpoch(self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-
-            let (epoch, loaded) = match options.durability {
-                DurabilityMode::None => (min_epoch, None),
-                DurabilityMode::Snapshot | DurabilityMode::Journal => {
-                    let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
-                    (GrainEpoch(rec.epoch), Some(rec))
-                }
-            };
-
-            let (pid, node_slot, creation) = allocate_pid(epoch);
-            let residence = GrainResidence {
-                pid,
-                node_slot,
-                creation,
-                epoch,
-                schema: options.schema,
-            };
-            Ok::<_, GrainError>((residence, loaded))
-        })?;
-
+        let existing = |residence| ArbiterActivationResult {
+            residence,
+            loaded: None,
+            was_existing: true,
+        };
+        let _reservation = match self.directory.lookup_or_reserve(key) {
+            Ok(residence) => return Ok(existing(residence)),
+            Err(reservation) => reservation,
+        };
+        let min_epoch = self.mint_min_epoch()?;
+        let (epoch, loaded) = match options.durability {
+            DurabilityMode::None => (min_epoch, None),
+            DurabilityMode::Snapshot | DurabilityMode::Journal => {
+                let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
+                (GrainEpoch(rec.epoch), Some(rec))
+            }
+        };
+        let (pid, node_slot, creation) = allocate_pid(epoch);
+        let residence = GrainResidence {
+            pid,
+            node_slot,
+            creation,
+            epoch,
+            schema: options.schema,
+        };
+        // A probe may have adopted a residence at least as new while the store ran.
+        let published = self.directory.insert_or_adopt(key.clone(), residence);
+        if published != residence {
+            return Ok(existing(published));
+        }
         Ok(ArbiterActivationResult {
             residence,
-            was_existing: activation.is_none(),
-            loaded: activation.flatten(),
+            loaded,
+            was_existing: false,
         })
     }
 }

@@ -6,14 +6,14 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, DEFAULT_LEASE_TTL,
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, GrainDirectory, GrainEpoch, GrainError,
     GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
-    PartitionPolicy, QuorumLease,
+    PartitionPolicy, PublishedClusterView, QuorumLease,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::{Atom, NodeName};
@@ -187,7 +187,9 @@ impl TargetHandoffSession {
 pub struct ClusterGrainCoordinator {
     local_member: RingMember,
     configured_voters: HashSet<NodeName>,
-    ring: Mutex<ConsistentHashRing>,
+    /// The ring the arbiter publishes. This lock orders membership changes, lease rounds and
+    /// turn admission.
+    ring: Mutex<Arc<ConsistentHashRing>>,
     // Latest send time and, while its round can renew the lease, its local view.
     // Read and write under the ring lock so a round cannot cross publication.
     lease_round: Mutex<Option<(u64, Option<u32>)>>,
@@ -195,7 +197,7 @@ pub struct ClusterGrainCoordinator {
     directory: Arc<GrainDirectory>,
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
-    arbiter: ArbiterShard,
+    arbiter: ArbiterShard<ConsistentHashRing>,
     next_id: AtomicU64,
     /// Incremented whenever this node regains majority quorum after a partition lapse, so the
     /// host's slot table starts fresh minority branches on the next partition.
@@ -238,14 +240,15 @@ impl ClusterGrainCoordinator {
         let mut voters: HashSet<NodeName> = configured_voters.into_iter().collect();
         voters.insert(local_member.node.clone());
         let voter_count = u32::try_from(voters.len()).unwrap_or(u32::MAX).max(1);
-        let initial_ring = ConsistentHashRing::from_members([local_member.clone()]);
+        let initial_ring = Arc::new(ConsistentHashRing::from_members([local_member.clone()]));
         let initial_view = initial_ring.ring_view_epoch();
         quorum.set_voters(voter_count, 1);
         if voter_count <= 1 {
             quorum.renew(1, now_ms);
         }
-        let arbiter = ArbiterShard::new(
-            initial_view,
+        let view = PublishedClusterView::new(Arc::clone(&initial_ring), initial_view);
+        let arbiter = ArbiterShard::with_cluster_view(
+            Arc::new(RwLock::new(Arc::new(view))),
             Arc::clone(&directory),
             Arc::clone(&quorum),
             Arc::clone(&semaphore),
@@ -308,19 +311,13 @@ impl ClusterGrainCoordinator {
     /// Snapshot the current [`ConsistentHashRing`].
     #[must_use]
     pub fn current_ring(&self) -> ConsistentHashRing {
-        self.ring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        ConsistentHashRing::clone(&self.arbiter.cluster_view().ring)
     }
 
     /// Current `ring_view_epoch`.
     #[must_use]
     pub fn ring_view_epoch(&self) -> u32 {
-        self.ring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ring_view_epoch()
+        self.arbiter.ring_view_epoch()
     }
 
     /// Monotonic counter incremented each time this node regains majority quorum after a
@@ -382,8 +379,8 @@ impl ClusterGrainCoordinator {
             self.quorum.set_voters(configured_count, live_voters);
         }
         let epoch = next_ring.ring_view_epoch();
-        self.arbiter.set_ring_view_epoch(epoch);
-        *ring = next_ring;
+        *ring = Arc::new(next_ring);
+        self.arbiter.publish_cluster_view(Arc::clone(&ring), epoch);
         epoch
     }
 

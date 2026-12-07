@@ -1,7 +1,7 @@
 //! Lock-striped local `GrainDirectory` residence cache (`{GrainType, GrainId} -> Residence`).
 
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use dreamvm_core_word::RawWord;
 
@@ -21,12 +21,43 @@ pub struct GrainResidence {
     pub schema: u32,
 }
 
-type DirectoryShard = CachePadded<Mutex<HashMap<GrainKey, GrainResidence>>>;
+#[derive(Debug, Default)]
+struct StripeState {
+    residences: HashMap<GrainKey, GrainResidence>,
+    /// Keys an activation is provisioning with the stripe unlocked.
+    provisioning: HashSet<GrainKey>,
+}
+
+#[derive(Debug, Default)]
+struct DirectoryStripe {
+    state: Mutex<StripeState>,
+    provisioned: Condvar,
+}
+
+impl DirectoryStripe {
+    fn lock(&self) -> MutexGuard<'_, StripeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reserves one key for the activation provisioning it, until dropped.
+#[derive(Debug)]
+pub(super) struct ProvisioningGuard<'a> {
+    stripe: &'a DirectoryStripe,
+    key: &'a GrainKey,
+}
+
+impl Drop for ProvisioningGuard<'_> {
+    fn drop(&mut self) {
+        self.stripe.lock().provisioning.remove(self.key);
+        self.stripe.provisioned.notify_all();
+    }
+}
 
 /// 64-way cache-line-padded local residence directory separating residence from ring authority.
 #[derive(Debug)]
 pub struct GrainDirectory {
-    shards: Box<[DirectoryShard]>,
+    shards: Box<[CachePadded<DirectoryStripe>]>,
 }
 
 impl Default for GrainDirectory {
@@ -40,79 +71,71 @@ impl GrainDirectory {
     #[must_use]
     pub fn new() -> Self {
         let shards: Vec<_> = (0..DIRECTORY_SHARDS)
-            .map(|_| CachePadded(Mutex::new(HashMap::new())))
+            .map(|_| CachePadded(DirectoryStripe::default()))
             .collect();
         Self {
             shards: shards.into_boxed_slice(),
         }
     }
 
-    fn shard_for(&self, key: &GrainKey) -> &Mutex<HashMap<GrainKey, GrainResidence>> {
+    fn stripe_for(&self, key: &GrainKey) -> &DirectoryStripe {
         &self.shards[key.shard_index(DIRECTORY_SHARDS)].0
     }
 
     /// Look up the cached residence of `key`.
     #[must_use]
     pub fn lookup(&self, key: &GrainKey) -> Option<GrainResidence> {
-        let guard = self
-            .shard_for(key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.get(key).copied()
+        self.stripe_for(key).lock().residences.get(key).copied()
     }
 
-    pub(super) fn locate_or_insert<T, E>(
-        &self,
-        key: &GrainKey,
-        provision: impl FnOnce() -> Result<(GrainResidence, T), E>,
-    ) -> Result<(GrainResidence, Option<T>), E> {
-        let mut guard = self
-            .shard_for(key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(residence) = guard.get(key).copied() {
-            return Ok((residence, None));
+    /// Look up `key`, or reserve it for the caller to provision with the stripe unlocked.
+    /// Waits while another activation holds the reservation, so one residence wins.
+    pub(super) fn lookup_or_reserve<'a>(
+        &'a self,
+        key: &'a GrainKey,
+    ) -> Result<GrainResidence, ProvisioningGuard<'a>> {
+        let stripe = self.stripe_for(key);
+        let mut state = stripe.lock();
+        loop {
+            if let Some(residence) = state.residences.get(key).copied() {
+                return Ok(residence);
+            }
+            if !state.provisioning.contains(key) {
+                state.provisioning.insert(key.clone());
+                return Err(ProvisioningGuard { stripe, key });
+            }
+            state = stripe
+                .provisioned
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        let (residence, loaded) = provision()?;
-        guard.insert(key.clone(), residence);
-        Ok((residence, Some(loaded)))
     }
 
     /// Insert `residence` if empty or strictly newer in [`GrainEpoch`].
     /// An equal or older epoch leaves the existing residence in place and returns it.
     pub fn insert_or_adopt(&self, key: GrainKey, residence: GrainResidence) -> GrainResidence {
-        let mut guard = self
-            .shard_for(&key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = guard.get(&key).copied()
+        let residences = &mut self.stripe_for(&key).lock().residences;
+        if let Some(existing) = residences.get(&key).copied()
             && existing.epoch >= residence.epoch
         {
             return existing;
         }
-        guard.insert(key, residence);
+        residences.insert(key, residence);
         residence
     }
 
     /// Remove `key` unconditionally from the local cache.
     pub fn invalidate(&self, key: &GrainKey) -> Option<GrainResidence> {
-        let mut guard = self
-            .shard_for(key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.remove(key)
+        self.stripe_for(key).lock().residences.remove(key)
     }
 
     /// Remove `key` only if cached epoch is `<= max_epoch`.
     pub fn invalidate_if_epoch_at_most(&self, key: &GrainKey, max_epoch: GrainEpoch) -> bool {
-        let mut guard = self
-            .shard_for(key)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = guard.get(key)
+        let residences = &mut self.stripe_for(key).lock().residences;
+        if let Some(existing) = residences.get(key)
             && existing.epoch <= max_epoch
         {
-            guard.remove(key);
+            residences.remove(key);
             return true;
         }
         false
@@ -125,9 +148,9 @@ impl GrainDirectory {
     pub fn invalidate_node(&self, node_slot: u32, creation: Option<u32>) -> usize {
         let mut removed = 0usize;
         for shard in &self.shards {
-            let mut guard = shard.0.lock().unwrap_or_else(PoisonError::into_inner);
-            let before = guard.len();
-            guard.retain(|_, res| {
+            let residences = &mut shard.0.lock().residences;
+            let before = residences.len();
+            residences.retain(|_, res| {
                 if res.node_slot != node_slot {
                     return true;
                 }
@@ -136,7 +159,7 @@ impl GrainDirectory {
                     None => false,
                 }
             });
-            removed += before.saturating_sub(guard.len());
+            removed += before.saturating_sub(residences.len());
         }
         removed
     }
@@ -149,7 +172,7 @@ impl GrainDirectory {
     pub fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.0.lock().unwrap_or_else(PoisonError::into_inner).len())
+            .map(|s| s.0.lock().residences.len())
             .sum()
     }
 

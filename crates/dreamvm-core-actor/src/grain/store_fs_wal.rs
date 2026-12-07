@@ -17,7 +17,7 @@ use super::dedup::{DedupEntry, DedupKey};
 use super::storage::{
     BranchMeta, BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord,
     JournalTurnKind, ListKeysPage, LoadedGrainRecord, ReminderRecord, ReminderSchedule,
-    SnapshotPayloadKind, SnapshotRecord, StoreId, list_keys_by_type_kway,
+    RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord, StoreId, list_keys_by_type_kway,
 };
 use super::store_mem::CachePadded;
 use super::types::{BranchId, GrainKey, ReminderId, RequestId, StaleEpoch, StorageError};
@@ -26,7 +26,10 @@ pub const FS_WAL_SHARDS: usize = 64;
 const WAL_MAGIC: [u8; 4] = *b"GWAL";
 /// Layout version of a frame's payload, written after the magic. It changes whenever the
 /// payload encoding does, so a log written in another layout is refused, not misread.
-const WAL_FORMAT_VERSION: u32 = 3;
+const WAL_FORMAT_VERSION: u32 = 4;
+/// Oldest layout recovery reads. Version 4 only added [`WalTag::FenceAndSnapshot`], so a log
+/// may hold frames of both versions until compaction rewrites it.
+const MIN_READ_WAL_FORMAT_VERSION: u32 = 3;
 const WAL_HEADER_LEN: usize = 16; // 4B magic + 4B format version + 4B payload len + 4B crc32
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const MIN_JOURNAL_RECORD_LEN: usize = 1 + 8 + 4; // Commit tag, sequence, reply length
@@ -43,6 +46,7 @@ enum WalTag {
     GrainPurge = 9,
     BranchMerge = 10,
     JournalReplace = 11,
+    FenceAndSnapshot = 12,
 }
 
 impl WalTag {
@@ -57,6 +61,7 @@ impl WalTag {
             9 => Ok(Self::GrainPurge),
             10 => Ok(Self::BranchMerge),
             11 => Ok(Self::JournalReplace),
+            12 => Ok(Self::FenceAndSnapshot),
             other => Err(StorageError::CorruptData(format!(
                 "unknown WAL record tag {other}"
             ))),
@@ -122,73 +127,16 @@ impl FsRecordMeta {
         Ok(rec)
     }
 
-    fn check_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), StorageError> {
-        if self
-            .snapshot
-            .is_some_and(|prev| prev.last_turn_seq > snapshot.last_turn_seq)
-        {
-            return Err(StorageError::CorruptData(
-                "snapshot turn sequence regresses".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_snapshot_write(
-        &self,
-        epoch: u64,
-        snapshot: &SnapshotRecord,
-    ) -> Result<(), StorageError> {
-        if snapshot.epoch != epoch {
-            return Err(StorageError::CorruptData(
-                "snapshot epoch differs from its writer fence".into(),
-            ));
-        }
-        self.check_snapshot(snapshot)
+    /// Last turn the stored snapshot covers.
+    fn snapshot_seq(&self) -> Option<u64> {
+        self.snapshot.map(|s| s.last_turn_seq)
     }
 
     fn check_journal_append(&self, records: &[JournalRecord]) -> Result<(), StorageError> {
         let cursor = self
             .journal_last_pos
-            .or_else(|| self.snapshot.map(|s| (s.last_turn_seq, u32::MAX)));
+            .or_else(|| self.snapshot_seq().map(|seq| (seq, u32::MAX)));
         GrainRecordState::check_journal_after(cursor, records)
-    }
-
-    fn check_journal_replace(
-        &self,
-        epoch: u64,
-        snapshot: Option<&SnapshotRecord>,
-        journal: &[JournalRecord],
-    ) -> Result<(), StorageError> {
-        if let Some(snap) = snapshot {
-            self.check_snapshot_write(epoch, snap)?;
-        }
-        let base_seq = snapshot
-            .map(|s| s.last_turn_seq)
-            .or_else(|| self.snapshot.map(|s| s.last_turn_seq));
-        GrainRecordState::check_journal_after(base_seq.map(|s| (s, u32::MAX)), journal)
-    }
-
-    fn check_reminder_ack(
-        &self,
-        reminder_id: ReminderId,
-        next_due_ms: Option<u64>,
-    ) -> Result<bool, StorageError> {
-        let Some(existing) = self.reminders.get(&reminder_id) else {
-            return Ok(false);
-        };
-        match (next_due_ms, existing.schedule) {
-            (None, _) => Ok(true),
-            (
-                Some(next_ms),
-                ReminderSchedule::Repeating {
-                    next_due_epoch_ms, ..
-                },
-            ) => Ok(next_ms >= next_due_epoch_ms),
-            (Some(_), ReminderSchedule::OneShot { .. }) => Err(StorageError::CorruptData(
-                "cannot advance a one-shot reminder".into(),
-            )),
-        }
     }
 
     fn apply_reminder_ack(&mut self, reminder_id: ReminderId, next_due_ms: Option<u64>) {
@@ -316,6 +264,20 @@ impl FsRecordMeta {
 
     fn has_state(&self) -> bool {
         self.snapshot.is_some() || !self.journal_frames.is_empty()
+    }
+
+    /// Read the stored snapshot and the journal records no prune has dropped.
+    fn read_live(
+        &self,
+        wal_path: &Path,
+    ) -> Result<(Option<SnapshotRecord>, Vec<JournalRecord>), StorageError> {
+        if !self.has_state() {
+            return Ok((None, Vec::new()));
+        }
+        let mut file = Some(File::open(wal_path).map_err(io_err)?);
+        let snapshot = read_snapshot_opt(&mut file, self.snapshot)?;
+        let journal = read_journal_live(&mut file, &self.journal_frames, self.pruned_through)?;
+        Ok((snapshot, journal))
     }
 }
 
@@ -511,6 +473,46 @@ impl FsWalGrainStore {
         let payload_offset = original_len + WAL_HEADER_LEN as u64;
         let new_len = original_len + frame.len() as u64;
         Ok((payload_offset, new_len))
+    }
+
+    /// Append a frame holding `snapshot` at `span`, publish it with its journal prune under
+    /// the `epoch` fence, and compact the shard when that pays off.
+    #[allow(clippy::too_many_arguments)]
+    fn append_snapshot_frame(
+        &self,
+        shard: &mut FsShardState,
+        shard_idx: usize,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: &SnapshotRecord,
+        prune_through: u64,
+        payload: &[u8],
+        (span_offset, span_len): ByteSpan,
+    ) -> Result<(), StorageError> {
+        let (frame_payload_offset, wal_len) = self.append_wal_frame(shard, payload)?;
+        let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+        let snap_idx = SnapshotIndex {
+            last_turn_seq: snapshot.last_turn_seq,
+            payload_offset: frame_payload_offset + span_offset as u64,
+            payload_len: span_len as u32,
+            approx_frame_bytes: snapshot_frame_len(key_len, Some(snapshot)),
+        };
+        let rec = shard.records.get_mut(key).expect("fenced record");
+        rec.max_epoch = epoch;
+        shard.superseded_bytes += rec.apply_snapshot_index(key_len, snap_idx, Some(prune_through));
+        if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
+            // The snapshot and prune already committed in the WAL.
+            match self.compact_shard_wal(shard) {
+                Ok(()) => shard.superseded_bytes = 0,
+                Err(err) => tracing::warn!(
+                    shard = shard_idx,
+                    error = %err,
+                    recovery_required = shard.recovery_required,
+                    "grain WAL compaction failed"
+                ),
+            }
+        }
+        Ok(())
     }
 
     /// Publish a journal replacement too large for one WAL frame by rewriting the shard's
@@ -727,32 +729,90 @@ impl GrainStorageAdapter for FsWalGrainStore {
         let payload = encode_wal_fence_bump(key, next_epoch);
         self.append_wal_frame(&mut shard, &payload)?;
 
-        let (snap_idx, journal_frames, pruned_through, reminders) = {
-            let rec = shard.records.entry(key.clone()).or_default();
-            rec.max_epoch = next_epoch;
-            (
-                rec.snapshot,
-                rec.journal_frames.clone(),
-                rec.pruned_through,
-                rec.reminders.values().cloned().collect(),
-            )
-        };
-
-        let (snapshot, journal) = if snap_idx.is_none() && journal_frames.is_empty() {
-            (None, Vec::new())
-        } else {
-            let mut file = Some(File::open(&shard.wal_path).map_err(io_err)?);
-            let snapshot = read_snapshot_opt(&mut file, snap_idx)?;
-            let journal = read_journal_live(&mut file, &journal_frames, pruned_through)?;
-            (snapshot, journal)
-        };
-
+        let FsShardState {
+            records, wal_path, ..
+        } = &mut *shard;
+        let rec = records.entry(key.clone()).or_default();
+        rec.max_epoch = next_epoch;
+        let (snapshot, journal) = rec.read_live(wal_path)?;
         Ok(LoadedGrainRecord {
             epoch: next_epoch,
             snapshot,
             journal,
-            reminders,
+            reminders: rec.reminders.values().cloned().collect(),
         })
+    }
+
+    fn fence_bump_and_load_if_rewrite_needed(
+        &self,
+        key: &GrainKey,
+        target_schema: u32,
+        min_next_epoch: u64,
+    ) -> Result<RewriteLoadOutcome, StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(rec) = shard.records.get(key) else {
+            return Ok(RewriteLoadOutcome::UpToDate);
+        };
+        let (snapshot, journal) = rec.read_live(&shard.wal_path)?;
+        if let Some(refusal) =
+            GrainRecordState::rewrite_refusal(snapshot.as_ref(), &journal, target_schema)
+        {
+            return Ok(refusal);
+        }
+        let epoch = GrainRecordState::next_epoch(rec.max_epoch, min_next_epoch)?;
+        self.append_wal_frame(&mut shard, &encode_wal_fence_bump(key, epoch))?;
+        let rec = shard.records.get_mut(key).expect("checked record");
+        rec.max_epoch = epoch;
+        Ok(RewriteLoadOutcome::FencedForRewrite(LoadedGrainRecord {
+            epoch,
+            snapshot,
+            journal,
+            reminders: rec.reminders.values().cloned().collect(),
+        }))
+    }
+
+    fn fence_bump_and_snapshot_if_epoch(
+        &self,
+        key: &GrainKey,
+        expected_from_epoch: u64,
+        new_epoch: u64,
+        prune_through: u64,
+        snapshot: &SnapshotRecord,
+    ) -> Result<(), StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rec = FsRecordMeta::fenced(&mut shard.records, key, expected_from_epoch)?;
+        GrainRecordState::check_fence_and_snapshot(
+            rec.snapshot_seq(),
+            expected_from_epoch,
+            new_epoch,
+            prune_through,
+            snapshot,
+        )?;
+        let (payload, span) = encode_wal_fence_and_snapshot(
+            key,
+            expected_from_epoch,
+            new_epoch,
+            prune_through,
+            snapshot,
+        );
+        self.append_snapshot_frame(
+            &mut shard,
+            idx,
+            key,
+            new_epoch,
+            snapshot,
+            prune_through,
+            &payload,
+            span,
+        )
     }
 
     fn put_snapshot(
@@ -768,34 +828,24 @@ impl GrainStorageAdapter for FsWalGrainStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
-        rec.check_snapshot_write(epoch, snapshot)?;
+        GrainRecordState::check_snapshot_write(
+            rec.snapshot_seq(),
+            epoch,
+            snapshot,
+            prune_journal_through,
+        )?;
         let (payload, inner_offset, inner_len) =
             encode_wal_snapshot(key, epoch, snapshot, Some(prune_journal_through));
-        let (frame_payload_offset, wal_len) = self.append_wal_frame(&mut shard, &payload)?;
-
-        let key_len = key.grain_type.as_str().len() + key.grain_id.len();
-        let snap_idx = SnapshotIndex {
-            last_turn_seq: snapshot.last_turn_seq,
-            payload_offset: frame_payload_offset + inner_offset as u64,
-            payload_len: inner_len as u32,
-            approx_frame_bytes: snapshot_frame_len(key_len, Some(snapshot)),
-        };
-        let rec = shard.records.get_mut(key).expect("fenced record");
-        shard.superseded_bytes +=
-            rec.apply_snapshot_index(key_len, snap_idx, Some(prune_journal_through));
-        if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
-            // The snapshot and prune already committed in the WAL.
-            match self.compact_shard_wal(&mut shard) {
-                Ok(()) => shard.superseded_bytes = 0,
-                Err(err) => tracing::warn!(
-                    shard = idx,
-                    error = %err,
-                    recovery_required = shard.recovery_required,
-                    "grain WAL compaction failed"
-                ),
-            }
-        }
-        Ok(())
+        self.append_snapshot_frame(
+            &mut shard,
+            idx,
+            key,
+            epoch,
+            snapshot,
+            prune_journal_through,
+            &payload,
+            (inner_offset, inner_len),
+        )
     }
 
     fn replace_snapshot_and_journal(
@@ -811,7 +861,12 @@ impl GrainStorageAdapter for FsWalGrainStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
-        rec.check_journal_replace(epoch, snapshot, journal)?;
+        GrainRecordState::check_journal_replace_after(
+            rec.snapshot_seq(),
+            epoch,
+            snapshot,
+            journal,
+        )?;
         let (payload, snap_span, journal_span) =
             encode_wal_journal_replace(key, epoch, snapshot, journal);
         if payload.len() > MAX_FRAME_LEN {
@@ -916,6 +971,7 @@ impl GrainStorageAdapter for FsWalGrainStore {
         key: &GrainKey,
         epoch: u64,
         reminder_id: ReminderId,
+        expected_due_epoch_ms: u64,
         next_due_ms: Option<u64>,
     ) -> Result<bool, StorageError> {
         let idx = key.shard_index(self.shards.len());
@@ -924,13 +980,39 @@ impl GrainStorageAdapter for FsWalGrainStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
-        if !rec.check_reminder_ack(reminder_id, next_due_ms)? {
+        if !GrainRecordState::check_reminder_ack(
+            rec.reminders.get(&reminder_id),
+            expected_due_epoch_ms,
+            next_due_ms,
+        )? {
             return Ok(false);
         }
         let payload = encode_wal_reminder_ack(key, epoch, reminder_id, next_due_ms);
         self.append_wal_frame(&mut shard, &payload)?;
         let rec = shard.records.get_mut(key).expect("fenced record");
         rec.apply_reminder_ack(reminder_id, next_due_ms);
+        Ok(true)
+    }
+
+    fn cancel_reminder(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        reminder_id: ReminderId,
+    ) -> Result<bool, StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rec = FsRecordMeta::fenced(&mut shard.records, key, epoch)?;
+        if !rec.reminders.contains_key(&reminder_id) {
+            return Ok(false);
+        }
+        let payload = encode_wal_reminder_ack(key, epoch, reminder_id, None);
+        self.append_wal_frame(&mut shard, &payload)?;
+        let rec = shard.records.get_mut(key).expect("fenced record");
+        rec.reminders.remove(&reminder_id);
         Ok(true)
     }
 
@@ -1002,8 +1084,13 @@ impl GrainStorageAdapter for FsWalGrainStore {
             None => shard.records.entry(key.clone()).or_default(),
         };
         rec.check_branch_merge(merged)?;
-        if let Some((snap, _)) = snapshot {
-            rec.check_snapshot_write(epoch, snap)?;
+        if let Some((snap, prune_journal_through)) = snapshot {
+            GrainRecordState::check_snapshot_write(
+                rec.snapshot_seq(),
+                epoch,
+                snap,
+                prune_journal_through,
+            )?;
         }
         let ids: Vec<BranchId> = merged.iter().map(|b| b.branch_id).collect();
         let (payload, snap_span) = encode_wal_branch_merge(key, epoch, snapshot, &ids);
@@ -1197,10 +1284,10 @@ fn recover_shard_wal(
                 wal_path.display()
             )));
         }
-        if version != WAL_FORMAT_VERSION {
+        if !(MIN_READ_WAL_FORMAT_VERSION..=WAL_FORMAT_VERSION).contains(&version) {
             return Err(StorageError::CorruptData(format!(
-                "WAL format version {version} at offset {offset} in {} is not the supported \
-                 version {WAL_FORMAT_VERSION}",
+                "WAL format version {version} at offset {offset} in {} is not a supported \
+                 version ({MIN_READ_WAL_FORMAT_VERSION} to {WAL_FORMAT_VERSION})",
                 wal_path.display()
             )));
         }
@@ -1326,7 +1413,7 @@ fn apply_wal_payload(
                     "WAL snapshot epoch differs from its writer fence".into(),
                 ));
             }
-            rec.check_snapshot(&snapshot)?;
+            GrainRecordState::check_snapshot(rec.snapshot_seq(), &snapshot)?;
             let snap_idx = SnapshotIndex {
                 last_turn_seq: snapshot.last_turn_seq,
                 payload_offset: payload_file_offset + snap_start as u64,
@@ -1334,6 +1421,30 @@ fn apply_wal_payload(
                 approx_frame_bytes: snapshot_frame_len(key_len, Some(&snapshot)),
             };
             superseded_bytes = rec.apply_snapshot_index(key_len, snap_idx, prune_through);
+        }
+        WalTag::FenceAndSnapshot => {
+            let from_epoch = dec.read_u64()?;
+            let new_epoch = dec.read_u64()?;
+            let prune_through = dec.read_u64()?;
+            let snap_start = dec.pos;
+            let snapshot = dec.read_snapshot()?;
+            let snap_len = dec.pos - snap_start;
+            rec.check_epoch(from_epoch)?;
+            GrainRecordState::check_fence_and_snapshot(
+                rec.snapshot_seq(),
+                from_epoch,
+                new_epoch,
+                prune_through,
+                &snapshot,
+            )?;
+            rec.max_epoch = new_epoch;
+            let snap_idx = SnapshotIndex {
+                last_turn_seq: snapshot.last_turn_seq,
+                payload_offset: payload_file_offset + snap_start as u64,
+                payload_len: snap_len as u32,
+                approx_frame_bytes: snapshot_frame_len(key_len, Some(&snapshot)),
+            };
+            superseded_bytes = rec.apply_snapshot_index(key_len, snap_idx, Some(prune_through));
         }
         WalTag::JournalReplace => {
             let epoch = dec.read_u64()?;
@@ -1349,7 +1460,12 @@ fn apply_wal_payload(
             let journal = dec.read_journal_records()?;
             let j_len = dec.pos - j_start;
             rec.check_epoch(epoch)?;
-            rec.check_journal_replace(epoch, snapshot.as_ref(), &journal)?;
+            GrainRecordState::check_journal_replace_after(
+                rec.snapshot_seq(),
+                epoch,
+                snapshot.as_ref(),
+                &journal,
+            )?;
             let snap_idx = snapshot
                 .as_ref()
                 .zip(snap_span)
@@ -1383,7 +1499,12 @@ fn apply_wal_payload(
             let reminder_id = ReminderId(dec.read_u128()?);
             let next_due_ms = dec.read_opt_u64()?;
             rec.check_epoch(epoch)?;
-            if rec.check_reminder_ack(reminder_id, next_due_ms)? {
+            let applies = rec
+                .reminders
+                .get(&reminder_id)
+                .map(|stored| GrainRecordState::check_reminder_advance(stored, next_due_ms))
+                .transpose()?;
+            if applies == Some(true) {
                 rec.apply_reminder_ack(reminder_id, next_due_ms);
             }
         }
@@ -1404,7 +1525,7 @@ fn apply_wal_payload(
                         "WAL merge snapshot epoch differs from its writer fence".into(),
                     ));
                 }
-                rec.check_snapshot(&snapshot)?;
+                GrainRecordState::check_snapshot(rec.snapshot_seq(), &snapshot)?;
                 let snap_idx = SnapshotIndex {
                     last_turn_seq: snapshot.last_turn_seq,
                     payload_offset: payload_file_offset + s_start as u64,
@@ -1881,6 +2002,27 @@ fn encode_wal_snapshot(
     enc.push_snapshot(snapshot);
     let len = enc.0.len() - start;
     (enc.0, start, len)
+}
+
+/// A live handoff's fence advance and final snapshot in one frame, so recovery sees both or
+/// neither.
+fn encode_wal_fence_and_snapshot(
+    key: &GrainKey,
+    from_epoch: u64,
+    new_epoch: u64,
+    prune_through: u64,
+    snapshot: &SnapshotRecord,
+) -> (Vec<u8>, ByteSpan) {
+    let mut enc = Encoder::new();
+    enc.push_u8(WalTag::FenceAndSnapshot as u8);
+    enc.push_key(key);
+    enc.push_u64(from_epoch);
+    enc.push_u64(new_epoch);
+    enc.push_u64(prune_through);
+    let start = enc.0.len();
+    enc.push_snapshot(snapshot);
+    let len = enc.0.len() - start;
+    (enc.0, (start, len))
 }
 
 type ByteSpan = (usize, usize);

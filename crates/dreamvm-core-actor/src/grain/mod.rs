@@ -28,22 +28,26 @@ pub mod store_mem;
 pub mod types;
 
 pub use arbiter::{
-    ActivationPermit, ActivationSemaphore, ArbiterActivationResult, ArbiterShard, QuorumLease,
-    StatelessWorkerPool,
+    ActivationPermit, ActivationSemaphore, ArbiterActivationResult, ArbiterShard,
+    PublishedClusterView, QuorumLease, SharedClusterView, StatelessWorkerPool,
 };
-pub use dedup::{DedupAdmission, DedupEntry, DedupKey, InFlightDedup, RequestDedupRing};
+pub use dedup::{
+    DedupAdmission, DedupEntry, DedupKey, InFlightDedup, MAX_COALESCED_WAITERS, RequestDedupRing,
+};
 pub use directory::{DIRECTORY_SHARDS, GrainDirectory, GrainResidence};
 pub use handoff::{ForwarderReply, ForwardingBuffer, HandoffTargetBuffer, PassivationOutcome};
 pub use reentrancy::ReentrancyGate;
-pub use reminders::{DueReminder, ReminderScheduler, reminder_occurrence_id};
+pub use reminders::{
+    DueReminder, PreparedReminderAck, ReminderLeaseToken, ReminderScheduler, reminder_occurrence_id,
+};
 pub use replay::{
-    JournalReplayCursor, RecordedEffect, RehydratedGrain, ReplayTurn, build_snapshot_record,
-    filter_should_journal, wake_with_schema_upcast,
+    EffectStep, JournalReplayCursor, LiveEffect, RecordedEffect, RehydratedGrain, ReplayTurn,
+    build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
 };
 pub use storage::{
     BranchMeta, BranchRecord, GrainStorageAdapter, JournalRecord, JournalTurnKind, ListKeysPage,
-    LoadedGrainRecord, ReminderRecord, ReminderSchedule, SnapshotPayloadKind, SnapshotRecord,
-    StoreId,
+    LoadedGrainRecord, ReminderRecord, ReminderSchedule, RewriteLoadOutcome, SnapshotPayloadKind,
+    SnapshotRecord, StoreId, checked_effect_ordinal,
 };
 pub use store_fs_wal::{FS_WAL_SHARDS, FsWalConfig, FsWalGrainStore};
 pub use store_mem::{FaultAction, FaultOp, IN_MEMORY_SHARDS, InMemoryGrainStore, MemFaultInjector};

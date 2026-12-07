@@ -2353,7 +2353,7 @@ mod reconcile_commit {
     use dreamvm_core_actor::grain::{
         BranchId, BranchMeta, BranchRecord, GrainKey, GrainStorageAdapter, InMemoryGrainStore,
         JournalRecord, ListKeysPage, LoadedGrainRecord, ReminderId, ReminderRecord,
-        SnapshotPayloadKind, SnapshotRecord, StorageError,
+        RewriteLoadOutcome, SnapshotPayloadKind, SnapshotRecord, StorageError,
     };
     use dreamvm_host_runtime::grain_host::encode_grain_bytes;
     use erly_symbols::Atom;
@@ -2431,10 +2431,52 @@ mod reconcile_commit {
             key: &GrainKey,
             epoch: u64,
             reminder_id: ReminderId,
+            expected_due_epoch_ms: u64,
             next_due_ms: Option<u64>,
         ) -> Result<bool, StorageError> {
+            self.inner.ack_or_advance_reminder(
+                key,
+                epoch,
+                reminder_id,
+                expected_due_epoch_ms,
+                next_due_ms,
+            )
+        }
+
+        fn fence_bump_and_load_if_rewrite_needed(
+            &self,
+            key: &GrainKey,
+            target_schema: u32,
+            min_next_epoch: u64,
+        ) -> Result<RewriteLoadOutcome, StorageError> {
             self.inner
-                .ack_or_advance_reminder(key, epoch, reminder_id, next_due_ms)
+                .fence_bump_and_load_if_rewrite_needed(key, target_schema, min_next_epoch)
+        }
+
+        fn fence_bump_and_snapshot_if_epoch(
+            &self,
+            key: &GrainKey,
+            expected_from_epoch: u64,
+            new_epoch: u64,
+            prune_through: u64,
+            snapshot: &SnapshotRecord,
+        ) -> Result<(), StorageError> {
+            self.inner.fence_bump_and_snapshot_if_epoch(
+                key,
+                expected_from_epoch,
+                new_epoch,
+                prune_through,
+                snapshot,
+            )
+        }
+
+        fn cancel_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder_id: ReminderId,
+        ) -> Result<bool, StorageError> {
+            self.inner.cancel_reminder(key, epoch, reminder_id)
         }
 
         fn list_shard_reminders(

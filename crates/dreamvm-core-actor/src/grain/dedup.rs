@@ -153,6 +153,31 @@ impl RequestDedupRing {
             .collect()
     }
 
+    /// [`Self::snapshot_entries`] as it will read once `pending` is recorded with
+    /// `reply_bytes`, without recording it. A compacting commit stores these entries with the
+    /// snapshot that prunes the turn's journal records, so the turn's receipt is never only
+    /// in memory.
+    #[must_use]
+    pub fn snapshot_entries_with(
+        &self,
+        pending: Option<DedupKey>,
+        reply_bytes: &[u8],
+    ) -> Vec<DedupEntry> {
+        let mut entries = self.snapshot_entries();
+        let Some(key) = pending.filter(|_| self.capacity > 0) else {
+            return entries;
+        };
+        entries.retain(|entry| entry.key != key);
+        if entries.len() >= self.capacity {
+            entries.drain(..=entries.len() - self.capacity);
+        }
+        entries.push(DedupEntry {
+            key,
+            reply_bytes: Arc::from(reply_bytes),
+        });
+        entries
+    }
+
     /// Rehydrate a ring from snapshot-persisted entries.
     #[must_use]
     pub fn from_snapshot_entries(capacity: usize, entries: &[DedupEntry]) -> Self {
@@ -175,9 +200,12 @@ pub enum DedupAdmission {
     ExecutePrimary,
 }
 
+/// Most waiters, the primary included, one in-flight [`RequestId`] holds.
+pub const MAX_COALESCED_WAITERS: usize = 256;
+
 /// Coalesces concurrent call retries carrying the same in-flight [`RequestId`] onto one turn.
-/// Each enrolled waiter is retained until completion or drain, even if its
-/// caller stops waiting. The driver owns admission limits and shutdown drain.
+/// A waiter is kept until completion, drain, or a later retry that finds it cancelled, and
+/// each request holds at most [`MAX_COALESCED_WAITERS`]. The driver owns the shutdown drain.
 #[derive(Debug)]
 pub struct InFlightDedup<W> {
     active: HashMap<RequestId, Vec<W>>,
@@ -204,22 +232,34 @@ impl<W> InFlightDedup<W> {
         self.active.len()
     }
 
-    /// Check committed cache first, then coalesce against in-flight executions, or admit as primary.
-    pub fn admit_or_coalesce(
+    /// Check committed cache first, then coalesce against in-flight executions, or admit as
+    /// primary. Coalescing first drops the request's waiters that `is_cancelled` reports as
+    /// no longer waiting; the turn itself keeps running even when none are left.
+    ///
+    /// # Errors
+    ///
+    /// Returns `waiter` for the caller to refuse when the request already holds
+    /// [`MAX_COALESCED_WAITERS`] live waiters.
+    pub fn admit_or_coalesce_with(
         &mut self,
         ring: &mut RequestDedupRing,
         request_id: RequestId,
         waiter: W,
-    ) -> DedupAdmission {
+        is_cancelled: impl Fn(&W) -> bool,
+    ) -> Result<DedupAdmission, W> {
         if let Some(reply) = ring.lookup(DedupKey::Call(request_id)) {
-            return DedupAdmission::CachedHit(reply);
+            return Ok(DedupAdmission::CachedHit(reply));
         }
         if let Some(waiters) = self.active.get_mut(&request_id) {
+            waiters.retain(|w| !is_cancelled(w));
+            if waiters.len() >= MAX_COALESCED_WAITERS {
+                return Err(waiter);
+            }
             waiters.push(waiter);
-            return DedupAdmission::CoalescedInFlight;
+            return Ok(DedupAdmission::CoalescedInFlight);
         }
         self.active.insert(request_id, vec![waiter]);
-        DedupAdmission::ExecutePrimary
+        Ok(DedupAdmission::ExecutePrimary)
     }
 
     /// Complete an admitted primary and return its waiters. Cache a successful

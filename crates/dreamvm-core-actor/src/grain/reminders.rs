@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::storage::{GrainStorageAdapter, ReminderRecord, ReminderSchedule};
-use super::types::{GrainEpoch, GrainError, GrainKey, ReminderId, RequestId};
+use super::types::{GrainEpoch, GrainError, GrainKey, ReminderId, RequestId, StorageError};
 
 /// Derive the unique 128-bit deduplication key for one firing occurrence of a durable reminder.
 ///
@@ -25,21 +25,74 @@ pub fn reminder_occurrence_id(reminder_id: ReminderId, due_epoch_ms: u64) -> Req
     RequestId(((u128::from(h1) << 64) | u128::from(h2)).max(1))
 }
 
+/// Names one dispatch of one reminder occurrence. Only the holder of the latest lease can
+/// acknowledge or retry the delivery, so a late one cannot consume the next occurrence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReminderLeaseToken {
+    /// Activation epoch the reminder was scheduled under when it was dispatched.
+    pub scheduled_epoch: GrainEpoch,
+    /// Deadline of the dispatched occurrence.
+    pub due_epoch_ms: u64,
+    /// Number the scheduler gave this dispatch; it never repeats within a scheduler, and
+    /// `0` names no dispatch.
+    pub dispatch_gen: u64,
+}
+
 /// Due reminder event produced by [`ReminderScheduler::poll_due`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DueReminder {
     pub key: GrainKey,
-    pub epoch: GrainEpoch,
     pub reminder: ReminderRecord,
-    pub due_epoch_ms: u64,
+    pub lease: ReminderLeaseToken,
+}
+
+/// A delivery claimed by [`ReminderScheduler::prepare_ack`]. Write it to storage, then settle
+/// it with [`ReminderScheduler::commit_ack`]; an unsettled claim never fires again.
+#[derive(Debug)]
+#[must_use = "an unsettled acknowledgement keeps its reminder from firing again"]
+pub struct PreparedReminderAck {
+    key: GrainKey,
+    epoch: GrainEpoch,
+    reminder_id: ReminderId,
+    lease: ReminderLeaseToken,
+    next_due_ms: Option<u64>,
+}
+
+impl PreparedReminderAck {
+    /// Acknowledge the claimed occurrence in `store`. Returns `false` when the stored
+    /// reminder is gone or at some other occurrence.
+    ///
+    /// # Errors
+    ///
+    /// Returns the adapter's error.
+    pub fn write(&self, store: &dyn GrainStorageAdapter) -> Result<bool, StorageError> {
+        let ack = |expected_due_ms| {
+            store.ack_or_advance_reminder(
+                &self.key,
+                self.epoch.as_u64(),
+                self.reminder_id,
+                expected_due_ms,
+                self.next_due_ms,
+            )
+        };
+        if ack(self.lease.due_epoch_ms)? {
+            return Ok(true);
+        }
+        // An earlier attempt whose result was lost may have advanced the reminder already.
+        self.next_due_ms.map_or(Ok(false), ack)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeliveryState {
     Scheduled,
     Dispatching,
+    /// The turn committed, and its storage acknowledgement waits for a retry.
     AckPending,
+    /// [`ReminderScheduler::poll_due`] handed the acknowledgement out for a retry.
     Acknowledging,
+    /// Claimed by [`ReminderScheduler::prepare_ack`] until its storage write settles.
+    AckCommitInFlight,
 }
 
 #[derive(Debug)]
@@ -48,6 +101,8 @@ struct ScheduledEntry {
     epoch: GrainEpoch,
     record: ReminderRecord,
     delivery: DeliveryState,
+    /// The latest dispatch; `delivery` says whether it is still in flight.
+    lease: ReminderLeaseToken,
 }
 
 /// Orders durable reminders by deadline and matches acknowledgements to local deliveries.
@@ -55,6 +110,7 @@ struct ScheduledEntry {
 pub struct ReminderScheduler {
     deadlines: BTreeSet<(u64, ReminderId)>,
     entries: HashMap<ReminderId, ScheduledEntry>,
+    last_dispatch_gen: u64,
 }
 
 impl ReminderScheduler {
@@ -114,18 +170,22 @@ impl ReminderScheduler {
                 epoch,
                 record: reminder,
                 delivery: DeliveryState::Scheduled,
+                lease: ReminderLeaseToken::default(),
             },
         );
     }
 
-    /// Rearm the matching dispatch when it could not be delivered.
-    pub fn retry_dispatch(&mut self, id: ReminderId, due_ms: u64) {
+    /// Rearm the dispatch `lease` names when it could not be delivered, and retire that
+    /// lease. An acknowledgement already claimed or waiting for a storage retry stays.
+    pub fn retry_dispatch(&mut self, id: ReminderId, lease: ReminderLeaseToken) {
         if let Some(entry) = self.entries.get_mut(&id)
             && entry.delivery == DeliveryState::Dispatching
-            && entry.record.schedule.next_due_epoch_ms() == due_ms
+            && entry.lease == lease
         {
+            self.last_dispatch_gen += 1;
+            entry.lease.dispatch_gen = self.last_dispatch_gen;
             entry.delivery = DeliveryState::Scheduled;
-            self.deadlines.insert((due_ms, id));
+            self.deadlines.insert((lease.due_epoch_ms, id));
         }
     }
 
@@ -170,15 +230,22 @@ impl ReminderScheduler {
                     entry.delivery = DeliveryState::Acknowledging;
                     &mut ack_list
                 }
-                DeliveryState::Dispatching | DeliveryState::Acknowledging => {
+                DeliveryState::Dispatching
+                | DeliveryState::Acknowledging
+                | DeliveryState::AckCommitInFlight => {
                     unreachable!("in-flight reminder queued")
                 }
             };
+            self.last_dispatch_gen += 1;
+            entry.lease = ReminderLeaseToken {
+                scheduled_epoch: entry.epoch,
+                due_epoch_ms: due_ms,
+                dispatch_gen: self.last_dispatch_gen,
+            };
             list.push(DueReminder {
                 key: entry.key.clone(),
-                epoch: entry.epoch,
                 reminder: entry.record.clone(),
-                due_epoch_ms: due_ms,
+                lease: entry.lease,
             });
         }
         (due_list, ack_list)
@@ -187,76 +254,139 @@ impl ReminderScheduler {
     /// Acknowledge a delivered reminder turn after commit: deletes `OneShot` reminders or
     /// advances a repeating reminder in storage and locally. A repeating
     /// reminder with no representable next deadline is deleted after delivery.
+    ///
+    /// This runs [`Self::prepare_ack`], [`PreparedReminderAck::write`] and
+    /// [`Self::commit_ack`] in one step. A caller that must not hold the scheduler during
+    /// storage I/O runs them itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::ReminderNotFound`] when `lease` is not the reminder's delivery
+    /// in flight or the stored occurrence is gone, and the storage error otherwise.
     pub fn ack_delivery(
         &mut self,
         store: &dyn GrainStorageAdapter,
         key: &GrainKey,
         epoch: GrainEpoch,
         reminder_id: ReminderId,
+        lease: ReminderLeaseToken,
     ) -> Result<(), GrainError> {
-        let Some(existing) = self.entries.get_mut(&reminder_id) else {
-            return Err(GrainError::ReminderNotFound(reminder_id));
-        };
-        if &existing.key != key
-            || !matches!(
-                existing.delivery,
-                DeliveryState::Dispatching | DeliveryState::Acknowledging
-            )
-        {
-            return Err(GrainError::ReminderNotFound(reminder_id));
-        }
-        let due_ms = existing.record.schedule.next_due_epoch_ms();
-        if epoch < existing.epoch {
-            if existing.delivery == DeliveryState::Acknowledging {
-                existing.delivery = DeliveryState::AckPending;
-                self.deadlines.insert((due_ms, reminder_id));
+        let prepared = self.prepare_ack(key, epoch, reminder_id, lease)?;
+        let written = prepared.write(store);
+        self.commit_ack(prepared, written)
+    }
+
+    /// Claim the delivery `lease` names for a storage acknowledgement under `epoch`. Until
+    /// [`Self::commit_ack`] settles the claim, [`Self::retry_dispatch`] leaves it alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::ReminderNotFound`] when `lease` is not the reminder's delivery
+    /// in flight, and [`GrainError::StaleEpoch`] when a newer activation scheduled it.
+    pub fn prepare_ack(
+        &mut self,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        reminder_id: ReminderId,
+        lease: ReminderLeaseToken,
+    ) -> Result<PreparedReminderAck, GrainError> {
+        let entry = self
+            .entries
+            .get_mut(&reminder_id)
+            .filter(|entry| {
+                &entry.key == key
+                    && entry.lease == lease
+                    && matches!(
+                        entry.delivery,
+                        DeliveryState::Dispatching | DeliveryState::Acknowledging
+                    )
+            })
+            .ok_or(GrainError::ReminderNotFound(reminder_id))?;
+        if epoch < entry.epoch {
+            if entry.delivery == DeliveryState::Acknowledging {
+                entry.delivery = DeliveryState::AckPending;
+                self.deadlines.insert((lease.due_epoch_ms, reminder_id));
             }
             return Err(super::types::StaleEpoch {
                 attempted_epoch: epoch.as_u64(),
-                current_epoch: existing.epoch.as_u64(),
+                current_epoch: entry.epoch.as_u64(),
             }
             .into());
         }
-        let next_due = match existing.record.schedule {
-            ReminderSchedule::OneShot { .. } => None,
-            ReminderSchedule::Repeating {
-                next_due_epoch_ms,
-                interval_ms,
-            } => next_due_epoch_ms.checked_add(interval_ms.max(1)),
+        entry.delivery = DeliveryState::AckCommitInFlight;
+        Ok(PreparedReminderAck {
+            key: key.clone(),
+            epoch,
+            reminder_id,
+            lease,
+            next_due_ms: match entry.record.schedule {
+                ReminderSchedule::OneShot { .. } => None,
+                ReminderSchedule::Repeating {
+                    next_due_epoch_ms,
+                    interval_ms,
+                } => next_due_epoch_ms.checked_add(interval_ms.max(1)),
+            },
+        })
+    }
+
+    /// Settle a claim from [`Self::prepare_ack`] with the result of its storage write. A
+    /// reminder cancelled or replaced since then keeps its new local state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError::ReminderNotFound`] when storage no longer held the occurrence,
+    /// and the storage error when the write failed. A failed write that is not a fence is
+    /// retried from [`Self::poll_due`].
+    pub fn commit_ack(
+        &mut self,
+        prepared: PreparedReminderAck,
+        written: Result<bool, StorageError>,
+    ) -> Result<(), GrainError> {
+        let PreparedReminderAck {
+            epoch,
+            reminder_id,
+            lease,
+            next_due_ms,
+            ..
+        } = prepared;
+        let entry = self.entries.get_mut(&reminder_id).filter(|entry| {
+            entry.lease == lease && entry.delivery == DeliveryState::AckCommitInFlight
+        });
+        let (rearm, result) = match written {
+            Ok(true) => (
+                next_due_ms.map(|due| (due, DeliveryState::Scheduled)),
+                Ok(()),
+            ),
+            Ok(false) => (None, Err(GrainError::ReminderNotFound(reminder_id))),
+            Err(err @ StorageError::StaleEpoch(_)) => {
+                // A newer activation that scheduled the reminder meanwhile still needs it.
+                let superseded = entry.as_ref().is_some_and(|entry| entry.epoch > epoch);
+                let redeliver = (lease.due_epoch_ms, DeliveryState::Scheduled);
+                (superseded.then_some(redeliver), Err(err.into()))
+            }
+            Err(err) => (
+                Some((lease.due_epoch_ms, DeliveryState::AckPending)),
+                Err(err.into()),
+            ),
         };
-
-        match store.ack_or_advance_reminder(key, epoch.as_u64(), reminder_id, next_due) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.entries.remove(&reminder_id);
-                return Err(GrainError::ReminderNotFound(reminder_id));
-            }
-            Err(err) => {
-                if matches!(err, super::types::StorageError::StaleEpoch(_)) {
-                    self.entries.remove(&reminder_id);
-                } else {
-                    existing.epoch = epoch;
-                    existing.delivery = DeliveryState::AckPending;
-                    self.deadlines.insert((due_ms, reminder_id));
+        match (entry, rearm) {
+            (Some(entry), Some((due_ms, delivery))) => {
+                if let ReminderSchedule::Repeating {
+                    next_due_epoch_ms, ..
+                } = &mut entry.record.schedule
+                {
+                    *next_due_epoch_ms = due_ms;
                 }
-                return Err(err.into());
+                entry.epoch = entry.epoch.max(epoch);
+                entry.delivery = delivery;
+                self.deadlines.insert((due_ms, reminder_id));
             }
-        }
-
-        if let Some(new_due) = next_due {
-            if let ReminderSchedule::Repeating {
-                next_due_epoch_ms, ..
-            } = &mut existing.record.schedule
-            {
-                *next_due_epoch_ms = new_due;
+            (Some(_), None) => {
+                self.entries.remove(&reminder_id);
             }
-            existing.epoch = epoch;
-            existing.delivery = DeliveryState::Scheduled;
-            self.deadlines.insert((new_due, reminder_id));
-        } else {
-            self.entries.remove(&reminder_id);
+            (None, _) => {}
         }
-        Ok(())
+        result
     }
 
     /// Cancel an existing reminder in storage and remove any matching local delivery.
@@ -267,8 +397,18 @@ impl ReminderScheduler {
         epoch: GrainEpoch,
         reminder_id: ReminderId,
     ) -> Result<bool, GrainError> {
-        let existed_in_store =
-            store.ack_or_advance_reminder(key, epoch.as_u64(), reminder_id, None)?;
+        let existed_in_store = store.cancel_reminder(key, epoch.as_u64(), reminder_id)?;
+        Ok(self.commit_cancel(key, epoch, reminder_id) || existed_in_store)
+    }
+
+    /// Remove the local state of a reminder already cancelled in storage under `epoch`.
+    /// Returns whether one was tracked.
+    pub fn commit_cancel(
+        &mut self,
+        key: &GrainKey,
+        epoch: GrainEpoch,
+        reminder_id: ReminderId,
+    ) -> bool {
         if let Some(entry) = self.entries.get(&reminder_id)
             && &entry.key == key
             && entry.epoch <= epoch
@@ -276,9 +416,9 @@ impl ReminderScheduler {
             self.deadlines
                 .remove(&(entry.record.schedule.next_due_epoch_ms(), reminder_id));
             self.entries.remove(&reminder_id);
-            return Ok(true);
+            return true;
         }
-        Ok(existed_in_store)
+        false
     }
 
     /// Snapshot all locally tracked reminder records belonging to `key` (for live handoff transfer).

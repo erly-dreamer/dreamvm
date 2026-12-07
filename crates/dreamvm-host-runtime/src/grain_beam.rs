@@ -29,7 +29,7 @@ use dreamvm_core_actor::grain::{
     JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, PartitionPolicy, ReconcileRefusal,
     ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn, RequestDedupRing,
     RequestId, SnapshotPayloadKind, SnapshotRecord, StorageError, build_snapshot_record,
-    filter_should_journal,
+    checked_effect_ordinal, filter_should_journal,
 };
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
@@ -59,8 +59,9 @@ use crate::grain_host::slot_table::{
 };
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
-    ReplyResponder, WorkerPool, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
-    defer_failed_snapshot, encode_grain_bytes, is_fence_error, mint_128_token, wait_sync_slot,
+    ReminderDispatch, ReplyResponder, WorkerPool, activation_turn_mode, current_epoch_ms,
+    current_monotonic_ms, defer_failed_snapshot, encode_grain_bytes, is_fence_error,
+    mint_128_token, wait_sync_slot,
 };
 
 /// The first bytes of a grain ID that holds the ETF encoding of an Erlang ID: a zero tag
@@ -272,6 +273,14 @@ enum PendingCaller {
 }
 
 impl PendingCaller {
+    /// Whether the caller stopped waiting, so nobody would read the reply.
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Beam { cancelled, .. } => cancelled.load(Ordering::Acquire),
+            Self::Host(reply) => reply.is_cancelled(),
+        }
+    }
+
     fn resolve_bytes(
         self,
         host: &GrainHost,
@@ -384,7 +393,7 @@ struct BeamTurnFrame {
     journal_req_id: Option<RequestId>,
     dedup_key: Option<DedupKey>,
     caller: Option<PendingCaller>,
-    reminder_ack: Option<(ReminderId, Option<ReplyResponder>)>,
+    reminder_ack: Option<(ReminderDispatch, Option<ReplyResponder>)>,
     journal_mode: BeamTurnJournalMode,
     observed_rev: u64,
     snapshot_on_commit: bool,
@@ -6999,7 +7008,10 @@ fn impl_actor_begin_replay_turn<'call>(
         let Some(turn) = cur.begin_next_replay_turn() else {
             return BifRet::err(BifErr::BadArg);
         };
-        (turn, cur.take_recorded_effects())
+        let Ok(effects) = cur.take_recorded_effects() else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        (turn, effects)
     };
     if turn.turn_seq != seq {
         return BifRet::err(BifErr::BadArg);
@@ -7524,13 +7536,18 @@ fn impl_actor_begin_turn<'call>(
                         .dedup_ring
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    inf.admit_or_coalesce(&mut ring, req_id, c)
+                    inf.admit_or_coalesce_with(&mut ring, req_id, c, PendingCaller::is_cancelled)
                 };
                 match admission {
-                    DedupAdmission::CachedHit(_) | DedupAdmission::CoalescedInFlight => {
+                    Ok(DedupAdmission::CachedHit(_) | DedupAdmission::CoalescedInFlight) => {
                         return env.ret_atom_str("skip");
                     }
-                    DedupAdmission::ExecutePrimary => {}
+                    Ok(DedupAdmission::ExecutePrimary) => {}
+                    Err(refused) => {
+                        let full = Err(GrainError::ActivationQueueFull);
+                        refused.resolve_bytes(&host, &atoms, &dir, &nodes, full);
+                        return env.ret_atom_str("skip");
+                    }
                 }
             }
             let fw = match from_pid {
@@ -7581,13 +7598,13 @@ fn impl_actor_begin_turn<'call>(
                     let caller_pid = env.self_pid;
                     let host_spawn = Arc::clone(&host);
                     let actor_spawn = Arc::clone(&actor);
-                    let rem_id = delivery.reminder_id;
+                    let dispatch = delivery.dispatch();
                     host.spawn_blocking_io(move || {
                         let acked = host_spawn.ack_reminder_pub(
                             actor_spawn.store.as_ref(),
                             &actor_spawn.key,
                             actor_spawn.epoch,
-                            rem_id,
+                            dispatch,
                         );
                         if let Some(a) = ack {
                             a.resolve(acked.map(|()| Vec::new()));
@@ -7604,14 +7621,14 @@ fn impl_actor_begin_turn<'call>(
                     actor.store.as_ref(),
                     &actor.key,
                     actor.epoch,
-                    delivery.reminder_id,
+                    delivery.dispatch(),
                 );
                 if let Some(a) = ack {
                     a.resolve(acked.map(|()| Vec::new()));
                 }
                 return env.ret_atom_str("skip");
             }
-            let rem_id = delivery.reminder_id;
+            let dispatch = delivery.dispatch();
             let rem_name = delivery.name;
             let rem_due = delivery.due_epoch_ms;
             (
@@ -7622,7 +7639,7 @@ fn impl_actor_begin_turn<'call>(
                 delivery.payload,
                 env.intern_atom("reminder").unwrap_or(RawWord::nil()),
                 None,
-                Some((rem_id, ack)),
+                Some((dispatch, ack)),
                 Some((rem_name, rem_due)),
             )
         }
@@ -7653,7 +7670,7 @@ fn impl_actor_begin_turn<'call>(
     };
 
     let journal_payload = match (&rem_ack, &rem_meta) {
-        (Some((rem_id, _)), Some((name, due))) if should_journal => match (JournaledReminder {
+        (Some(((rem_id, _), _)), Some((name, due))) if should_journal => match (JournaledReminder {
             reminder_id: rem_id.as_u128(),
             name: name.clone(),
             due_epoch_ms: *due,
@@ -7694,7 +7711,7 @@ fn impl_actor_begin_turn<'call>(
             JournalTurnKind::Reminder => {
                 let inner_p = decode_etf_into_bif(env, &nodes, &node_name, creation, &payload_etf)
                     .map_err(|_| BifErr::BadArg)?;
-                let rid = rem_ack.as_ref().map_or(0u128, |(r, _)| r.as_u128());
+                let rid = rem_ack.as_ref().map_or(0u128, |((id, _), _)| id.as_u128());
                 let rid_w = alloc_u128_on_bif(env, rid)?;
                 let (rname, rdue) = rem_meta.as_ref().map_or(("", 0), |(n, d)| (n.as_str(), *d));
                 let rname_w = env.alloc_bytes(rname.as_bytes())?;
@@ -8006,7 +8023,10 @@ fn fail_grain_envelope(env: GrainEnvelope, err: &GrainError) {
 }
 
 /// Fail a turn's reminder acknowledgement, if it has one, with `err`.
-fn fail_reminder_ack(reminder_ack: Option<(ReminderId, Option<ReplyResponder>)>, err: &GrainError) {
+fn fail_reminder_ack(
+    reminder_ack: Option<(ReminderDispatch, Option<ReplyResponder>)>,
+    err: &GrainError,
+) {
     if let Some((_, Some(ack))) = reminder_ack {
         ack.resolve(Err(err.clone()));
     }
@@ -8529,7 +8549,7 @@ fn finish_commit_turn_io(
                     for (idx, eff) in effects.iter().enumerate() {
                         records.push(JournalRecord::EffectCompletion {
                             turn_seq,
-                            effect_idx: idx as u32,
+                            effect_idx: checked_effect_ordinal(idx)?,
                             result_bytes: eff.clone(),
                         });
                     }
@@ -8705,8 +8725,8 @@ fn finish_commit_turn_io(
         .last_active_mono_ms
         .store(current_monotonic_ms(), Ordering::Release);
 
-    if let Some((rem_id, ack_opt)) = frame.reminder_ack {
-        let acked = host.ack_reminder_pub(actor.store.as_ref(), &actor.key, actor.epoch, rem_id);
+    if let Some((dispatch, ack_opt)) = frame.reminder_ack {
+        let acked = host.ack_reminder_pub(actor.store.as_ref(), &actor.key, actor.epoch, dispatch);
         if let Some(a) = ack_opt {
             a.resolve(acked.map(|()| Vec::new()));
         }
