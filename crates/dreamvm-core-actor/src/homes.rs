@@ -3140,26 +3140,20 @@ impl ThreadTierPool {
         })
     }
 
-    /// Acquires a permit, waiting up to `timeout`. A `timeout` that cannot be
-    /// added to `Instant::now()` (unrepresentable far-future deadline) waits
-    /// without panicking until a permit becomes available.
+    /// Acquires a permit, waiting up to `timeout`.
     pub fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<ThreadPermit> {
-        let deadline = Instant::now().checked_add(timeout);
+        let deadline = crate::instant_after(timeout);
         let mut g = self.mtx.lock().unwrap_or_else(PoisonError::into_inner);
         while *g >= self.max_threads {
-            g = match deadline {
-                Some(deadline) => {
-                    let rem = time_until(deadline);
-                    if rem.is_zero() {
-                        return None;
-                    }
-                    self.cvar
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-                None => self.cvar.wait(g).unwrap_or_else(PoisonError::into_inner),
-            };
+            let rem = time_until(deadline);
+            if rem.is_zero() {
+                return None;
+            }
+            g = self
+                .cvar
+                .wait_timeout(g, rem)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         *g += 1;
         self.active.store(*g, Ordering::Release);
@@ -3820,7 +3814,7 @@ impl ThreadCtx {
         if duration.is_zero() {
             return !self.bridge.actor_killed.load(Ordering::Acquire);
         }
-        let deadline = Instant::now().checked_add(duration);
+        let deadline = crate::instant_after(duration);
         let mut g = self
             .bridge
             .to_thread
@@ -3830,27 +3824,16 @@ impl ThreadCtx {
             if self.bridge.actor_killed.load(Ordering::Acquire) {
                 return false;
             }
-            match deadline {
-                Some(dl) => {
-                    let rem = time_until(dl);
-                    if rem.is_zero() {
-                        return true;
-                    }
-                    g = self
-                        .bridge
-                        .to_thread_cvar
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
-                }
-                None => {
-                    g = self
-                        .bridge
-                        .to_thread_cvar
-                        .wait(g)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
+            let rem = time_until(deadline);
+            if rem.is_zero() {
+                return true;
             }
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait_timeout(g, rem)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -3962,7 +3945,7 @@ impl ThreadCtx {
         if timeout.is_zero() {
             return self.try_recv();
         }
-        let deadline = Instant::now().checked_add(timeout);
+        let deadline = crate::instant_after(timeout);
         {
             let mut g = self
                 .bridge
@@ -3994,25 +3977,17 @@ impl ThreadCtx {
                 g.recv_demand = false;
                 return None;
             }
-            g = match deadline {
-                Some(deadline) => {
-                    let rem = time_until(deadline);
-                    if rem.is_zero() {
-                        g.recv_demand = false;
-                        return None;
-                    }
-                    self.bridge
-                        .to_thread_cvar
-                        .wait_timeout(g, rem)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0
-                }
-                None => self
-                    .bridge
-                    .to_thread_cvar
-                    .wait(g)
-                    .unwrap_or_else(PoisonError::into_inner),
-            };
+            let rem = time_until(deadline);
+            if rem.is_zero() {
+                g.recv_demand = false;
+                return None;
+            }
+            g = self
+                .bridge
+                .to_thread_cvar
+                .wait_timeout(g, rem)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 

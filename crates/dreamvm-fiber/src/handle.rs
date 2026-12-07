@@ -1777,6 +1777,7 @@ impl<'y> Fiber<'y> {
         Args: BeamCohortEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let mfa = target.borrow();
         if Args::ARITY != mfa.arity as usize {
             return Err(FiberApplyError::ArityMismatch {
@@ -1803,7 +1804,7 @@ impl<'y> Fiber<'y> {
             module: mfa.module.as_str().to_owned(),
             function: mfa.function.as_str().to_owned(),
             args: encoded,
-            timeout,
+            deadline,
         })? {
             FiberResume::ApplyResult(Ok(slab)) => self.decode_slab_detailed(*slab),
             FiberResume::ApplyResult(Err(err)) => Err(err),
@@ -1864,6 +1865,7 @@ impl<'y> Fiber<'y> {
         A: BeamEncode,
         Resp: for<'a> BeamDecode<'a>,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         if !self.host.beam_enabled {
             return Err(FiberApplyError::BeamUnavailable);
         }
@@ -1873,7 +1875,7 @@ impl<'y> Fiber<'y> {
             module: module.to_owned(),
             function: function.to_owned(),
             args: encoded,
-            timeout,
+            deadline,
         })? {
             FiberResume::ApplyResult(Ok(slab)) => {
                 self.decode_slab(&slab).map_err(FiberApplyError::Decode)
@@ -2120,6 +2122,7 @@ impl FiberImportHost for Fiber<'_> {
         args: ImportArgPack,
         timeout: Duration,
     ) -> Result<ImportReply, ImportError> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         if !self.host.beam_enabled {
             return Err(ImportError::Unavailable);
         }
@@ -2127,7 +2130,7 @@ impl FiberImportHost for Fiber<'_> {
             module: registration.module.to_owned(),
             function: registration.function.to_owned(),
             args,
-            timeout,
+            deadline,
         }) {
             Ok(FiberResume::ApplyResult(Ok(slab))) => Ok(self.wrap_import_reply(*slab)),
             Ok(FiberResume::ApplyResult(Err(err))) => Err(self.apply_error_to_import_error(err)),

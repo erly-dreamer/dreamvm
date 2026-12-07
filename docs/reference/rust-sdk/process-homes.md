@@ -455,15 +455,16 @@ Across async, thread, fiber, and service homes:
 - Dropping `ProcessHandle` never stops the process; `ProcessHandle::wait`
   observes exit without taking ownership, and call timeouts retire only the
   caller's wait.
-- `Vm::stop` / `Vm::stop_blocking` (`ShutdownOutcome`) runs supervisor and
-  application shutdown before the core starts its drain deadline, and both
-  `Vm::stop` and `VmIsolate::shutdown(timeout)` (`VmIsolateShutdownOutcome`)
-  perform scheduler joins and resource cleanup outside that deadline. If a
-  `Thread` actor or `Thread` reentrant BIF worker remains blocked past the
-  drain and worker-join deadline, shutdown returns `ShutdownOutcome::TimedOut`
-  (or `VmIsolateShutdownOutcome::TimedOut`) and detaches the wedged worker
-  thread cleanly; the worker releases its thread-pool permit once the worker
-  body and its Rust guards finish (before OS thread-local destructors run).
+- `Vm::stop` / `Vm::stop_blocking` (`ShutdownOutcome`) has one budget,
+  `VmConfig::drain_timeout`, for supervisor and application shutdown and for
+  the remaining processes to exit. `VmIsolate::shutdown(timeout)`
+  (`VmIsolateShutdownOutcome`) likewise takes one. When the budget runs out,
+  the stop kills what is left and returns `TimedOut`.
+- Stop hooks, resource cleanup, and scheduler joins always run, even after the
+  budget. So does the join of every `thread` home: a stop waits for a thread
+  body to return, so give a blocking body a way out, such as a channel that
+  closes. Only a `schedule = "thread"` BIF still blocked at the deadline is
+  left behind; it releases its thread-pool permit once its body finishes.
 - On a VM with `VmConfig::os_signals(true)`, `trap_signal(signal)` delivers
   `Delivery::Signal` until process exit.
 - Keep normal BIFs and `HandleCall` turns short, never block OS threads inside

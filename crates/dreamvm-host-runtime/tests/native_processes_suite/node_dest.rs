@@ -397,3 +397,100 @@ call(Name, Node) -> gen_server:call({Name, Node}, echo, 2000).
         .expect("the cross-node call is answered");
     assert_eq!(reply.as_str(), "pong");
 }
+
+/// Takes longer to encode than the calls that send it allow.
+struct SlowEcho;
+
+impl BeamEncode for SlowEcho {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        std::thread::sleep(Duration::from_millis(30));
+        atom("echo").encode_beam(sink)
+    }
+}
+
+impl Request for SlowEcho {
+    type Reply = Atom;
+}
+
+struct CountingEchoer(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl TypedGenServer for CountingEchoer {
+    type Calls = Echo;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<Echo> for CountingEchoer {
+    fn handle_call(&mut self, _: Echo, _: &mut ServiceContext<'_>) -> TypedCallReply<Atom, Self> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        TypedCallReply::Reply(atom("pong"))
+    }
+}
+
+/// Encoding counts against a call's timeout, and a call that has expired by the
+/// time it could be sent never reaches the server.
+#[test]
+fn a_call_that_expires_before_it_is_sent_never_reaches_the_server() {
+    use dreamvm_host_runtime::{FiberCallError, ProcessSpec};
+
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&served);
+    let server = node
+        .spawn_service_blocking(
+            ServiceSpec::typed(move || CountingEchoer(counter.clone())).named("counting"),
+        )
+        .expect("service starts");
+    let short = Duration::from_millis(10);
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+    let results = [
+        node.call_blocking(&server, SlowEcho, short),
+        node.call_blocking(&server, Echo, Duration::ZERO),
+        server.call_blocking(Echo, Duration::ZERO),
+        runtime.block_on(node.call(&server, SlowEcho, short)),
+        runtime.block_on(server.call(SlowEcho, short)),
+        runtime.block_on(server.call(Echo, Duration::ZERO)),
+    ];
+    for result in results {
+        assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+    }
+    let dests = [NodeDest::process(server.clone())];
+    for outcome in node.multi_call_blocking(dests, SlowEcho, short) {
+        assert!(matches!(outcome.result(), Err(CallError::Timeout)));
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread_tx = tx.clone();
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.ready();
+        let result = ctx.call(atom("counting"), SlowEcho, short);
+        let _ = thread_tx.send(matches!(result, Err(CallError::Timeout)));
+        Ok(())
+    }))
+    .expect("thread starts");
+    let async_tx = tx.clone();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        ctx.ready();
+        let result = ctx.call(atom("counting"), SlowEcho, short).await;
+        let _ = async_tx.send(matches!(result, Err(CallError::Timeout)));
+        Ok(())
+    }))
+    .expect("task starts");
+    node.spawn_process_blocking(ProcessSpec::fiber(move |ctx| {
+        let result = ctx.call(atom("counting"), SlowEcho, short);
+        let _ = tx.send(matches!(result, Err(FiberCallError::Timeout)));
+        Ok(())
+    }))
+    .expect("fiber starts");
+    for _ in 0..3 {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    // The server has answered everything sent to it once it answers this.
+    let pong = server.call_blocking(Echo, Duration::from_secs(5));
+    assert_eq!(pong.expect("server is alive"), atom("pong"));
+    assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

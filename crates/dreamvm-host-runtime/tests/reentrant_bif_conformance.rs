@@ -47,8 +47,8 @@ use dreamvm_host_runtime::reentrant_bif::{
 };
 use dreamvm_host_runtime::script_sandbox::{ScriptEvalError, ScriptSandbox};
 use dreamvm_host_runtime::{
-    CoreShutdownOutcome, CoreVm, CoreVmConfig, Delivery, ProcessDest, ShutdownOutcome, Vm,
-    VmConfig, atom,
+    CallError, CoreShutdownOutcome, CoreVm, CoreVmConfig, Delivery, NodeDest, ProcessDest,
+    ShutdownOutcome, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::{
     BeamDecode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
@@ -5207,4 +5207,109 @@ async fn test_12_owner_down_bare_vm_debugger_quiescence_and_snapshot() {
         );
         assert_eq!(iso.stop(), VmIsolateShutdownOutcome::Drained);
     }
+}
+
+// --- One deadline per stop and per call ---
+
+static WEDGE_GATE: (Mutex<(bool, bool)>, Condvar) = (Mutex::new((false, false)), Condvar::new());
+
+/// Marks itself entered, then blocks until the test releases it.
+#[bif(
+    module = "reent_conf_wedge",
+    name = "wait_for_gate",
+    typed,
+    schedule = "thread"
+)]
+pub fn reent_conf_wait_for_gate(_cx: &mut BifThreadCtx<'_>) -> Atom {
+    let mut gate = WEDGE_GATE.0.lock().unwrap_or_else(PoisonError::into_inner);
+    gate.0 = true;
+    WEDGE_GATE.1.notify_all();
+    while !gate.1 {
+        gate = WEDGE_GATE
+            .1
+            .wait(gate)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    atom("released")
+}
+
+#[test]
+fn wedged_reentrant_bif_detaches_without_extending_deadline() {
+    let vm = Vm::start_blocking(VmConfig::new().drain_timeout(Duration::from_millis(40)))
+        .expect("VM boots");
+    let node = vm.node().clone();
+    let caller = std::thread::spawn(move || {
+        node.eval_blocking::<_, Atom>(
+            "reent_conf_wedge",
+            "wait_for_gate",
+            &[] as &[i64],
+            Duration::from_secs(30),
+        )
+    });
+    {
+        let gate = WEDGE_GATE.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (gate, _) = WEDGE_GATE
+            .1
+            .wait_timeout_while(gate, Duration::from_secs(10), |gate| !gate.0)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(gate.0, "the BIF starts");
+    }
+
+    let started = Instant::now();
+    let outcome = vm.stop_blocking();
+    let elapsed = started.elapsed();
+
+    WEDGE_GATE
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .1 = true;
+    WEDGE_GATE.1.notify_all();
+    assert_eq!(outcome, ShutdownOutcome::TimedOut);
+    assert!(elapsed >= Duration::from_millis(40), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(400), "took {elapsed:?}");
+    assert!(caller.join().expect("caller returns").is_err());
+}
+
+/// A `via` registry slower than the call's whole budget.
+#[bif(
+    module = "reent_conf_slow_registry",
+    name = "whereis_name",
+    typed,
+    schedule = "thread"
+)]
+pub fn reent_conf_slow_whereis_name(_cx: &mut BifThreadCtx<'_>, _name: Atom) -> Atom {
+    std::thread::sleep(Duration::from_millis(200));
+    atom("undefined")
+}
+
+#[test]
+fn a_registry_lookup_past_the_deadline_is_the_calls_timeout() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let dest = || {
+        NodeDest::via(
+            atom("reent_conf_slow_registry"),
+            OwnedTerm::from_atom(atom("anyone")),
+        )
+    };
+    let timeout = Duration::from_millis(30);
+    let called = vm
+        .node()
+        .call_blocking(dest(), ReentConfSlowRequest, timeout);
+    assert!(matches!(called, Err(CallError::Timeout)), "{called:?}");
+    for called in vm
+        .node()
+        .multi_call_blocking([dest(), dest()], ReentConfSlowRequest, timeout)
+    {
+        let result = called.into_parts().1;
+        assert!(matches!(result, Err(CallError::Timeout)), "{result:?}");
+    }
+    let _ = vm.stop_blocking();
+}
+
+#[derive(Debug, Encode)]
+struct ReentConfSlowRequest;
+
+impl Request for ReentConfSlowRequest {
+    type Reply = Atom;
 }

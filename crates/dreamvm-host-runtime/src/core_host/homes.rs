@@ -171,31 +171,32 @@ pub(crate) struct ThreadJoinEntry {
 
 /// Monotonic deadline shared across every phase of a VM or isolate shutdown.
 ///
-/// Separates `Unbounded` (no timeout supplied) from `Saturated` (a finite timeout so
-/// large that `Instant::now().checked_add(timeout)` overflowed) so a huge finite
-/// timeout never collapses into `Unbounded`.
+/// The outermost stop fixes it once, so no later phase starts a budget of its own.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShutdownDeadline {
+    /// No timeout, or [`Duration::MAX`].
     Unbounded,
     At(Instant),
-    Saturated,
 }
 
 impl ShutdownDeadline {
     pub(crate) fn from_timeout(timeout: Option<Duration>) -> Self {
         match timeout {
-            None => Self::Unbounded,
-            Some(dur) => Instant::now()
-                .checked_add(dur)
-                .map_or(Self::Saturated, Self::At),
+            None | Some(Duration::MAX) => Self::Unbounded,
+            Some(timeout) => Self::At(dreamvm_core_actor::instant_after(timeout)),
         }
     }
 
     pub(crate) fn remaining(self) -> Option<Duration> {
         match self {
-            Self::Unbounded | Self::Saturated => None,
+            Self::Unbounded => None,
             Self::At(dl) => Some(dl.saturating_duration_since(Instant::now())),
         }
+    }
+
+    /// [`Self::remaining`] for a wait that takes [`Duration::MAX`] as no limit.
+    pub(crate) fn time_left(self) -> Duration {
+        self.remaining().unwrap_or(Duration::MAX)
     }
 }
 
@@ -224,7 +225,7 @@ pub(crate) fn join_threads_with_deadline(
             }
             #[cfg(feature = "beam-core")]
             ThreadJoinKind::ReentrantBif(done) => match deadline {
-                ShutdownDeadline::Unbounded | ShutdownDeadline::Saturated => {
+                ShutdownDeadline::Unbounded => {
                     let _ = entry.handle.join();
                 }
                 ShutdownDeadline::At(dl) => {
@@ -2097,8 +2098,10 @@ impl CoreNodeInner {
         }
     }
 
-    /// Stops the VM: waits up to `drain` for processes to finish, then joins
-    /// every scheduler and host thread. When `wait_if_in_progress` is `true`,
+    /// Stops the VM: with `drain`, waits until then for processes to finish, then
+    /// joins every scheduler and host thread. Past the deadline it still runs the
+    /// stop hooks and joins every thread home, and only leaves reentrant BIF
+    /// workers behind. Without `drain` nothing is awaited but the joins. When `wait_if_in_progress` is `true`,
     /// concurrent callers await the first retirement owner and observe its
     /// terminal outcome; destructors pass `false` so a `ThreadHome` dropping a
     /// VM handle during shutdown never deadlocks with the owner joining it.
@@ -2109,7 +2112,7 @@ impl CoreNodeInner {
     /// `dreamvm-self-stop` thread and returns immediately.
     pub(crate) fn shutdown(
         self: &Arc<Self>,
-        drain: Option<Duration>,
+        drain: Option<ShutdownDeadline>,
         wait_if_in_progress: bool,
     ) -> CoreShutdownOutcome {
         self.shutdown_with_runtime(
@@ -2122,7 +2125,7 @@ impl CoreNodeInner {
 
     pub(crate) fn shutdown_with_runtime(
         self: &Arc<Self>,
-        drain: Option<Duration>,
+        drain: Option<ShutdownDeadline>,
         wait_if_in_progress: bool,
         #[cfg(feature = "tokio")] owned_runtime: Option<tokio::runtime::Runtime>,
     ) -> CoreShutdownOutcome {
@@ -2143,7 +2146,7 @@ impl CoreNodeInner {
 
     fn shutdown_from_thread_home(
         self: &Arc<Self>,
-        drain: Option<Duration>,
+        drain: Option<ShutdownDeadline>,
         #[cfg(feature = "tokio")] owned_runtime: Option<tokio::runtime::Runtime>,
     ) -> CoreShutdownOutcome {
         {
@@ -2204,7 +2207,7 @@ impl CoreNodeInner {
 
     fn shutdown_on_owner_thread(
         &self,
-        drain: Option<Duration>,
+        drain: Option<ShutdownDeadline>,
         wait_if_in_progress: bool,
         mut on_claimed: Option<std::sync::mpsc::SyncSender<()>>,
     ) -> CoreShutdownOutcome {
@@ -2274,7 +2277,7 @@ impl CoreNodeInner {
             published: false,
         };
 
-        let deadline = ShutdownDeadline::from_timeout(drain);
+        let deadline = drain.unwrap_or(ShutdownDeadline::Unbounded);
 
         // A scheduler worker that panicked is reported, like a stop hook that
         // panicked, once the stop has completed.
@@ -2287,9 +2290,7 @@ impl CoreNodeInner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(ref mut pool) = pool_opt {
-                    let idle = drain.is_none_or(|timeout| {
-                        pool.wait_until_idle(deadline.remaining().unwrap_or(timeout))
-                    });
+                    let idle = drain.is_none_or(|until| pool.wait_until_idle(until.time_left()));
                     pool.shutdown_and_join();
                     idle
                 } else {
@@ -2302,9 +2303,7 @@ impl CoreNodeInner {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(ref mut pool) = pool_opt {
-                    let idle = drain.is_none_or(|timeout| {
-                        pool.wait_until_idle(deadline.remaining().unwrap_or(timeout))
-                    });
+                    let idle = drain.is_none_or(|until| pool.wait_until_idle(until.time_left()));
                     worker_panics = pool.shutdown_and_join();
                     idle
                 } else {
@@ -2636,26 +2635,16 @@ enum CallFutureState {
     ImmediateErr(Option<CallError>),
     InFlight {
         pending: PendingRequest,
-        timeout: CallTimeout,
+        /// A host thread's own clock; its executor polls again at the deadline.
+        ///
+        /// Blocking host calls use this rather than a scheduler timer: a cancelled
+        /// scheduler timer still leaves its timer-wheel bucket's allocation behind,
+        /// so a completed blocking call would retain memory it never needed. A
+        /// Tokio timeout is no substitute, because a caller-supplied current-thread
+        /// runtime handle cannot drive timers from `Handle::block_on`.
+        host_deadline: Option<Instant>,
     },
     Done,
-}
-
-/// What ends a call that has no reply yet.
-enum CallTimeout {
-    /// Managed by `ColdSuspendedState::call_waits` on this process's `LocalTimerWheel`
-    /// (`TIMER_KIND_CALL_DEADLINE`), including OTP's post-timeout signal-drain tie-break.
-    WheelManaged,
-    /// Unbounded (`Duration::MAX` / `infinity`).
-    Infinite,
-    /// A host thread's own clock; its executor polls again at the deadline.
-    ///
-    /// Blocking host calls use this rather than [`Self::WheelManaged`]: a cancelled
-    /// scheduler timer still leaves its timer-wheel bucket's allocation behind,
-    /// so a completed blocking call would retain memory it never needed. A
-    /// Tokio timeout is no substitute, because a caller-supplied current-thread
-    /// runtime handle cannot drive timers from `Handle::block_on`.
-    Deadline(Instant),
 }
 
 impl<Resp> Future for CoreCallFuture<'_, Resp>
@@ -2672,7 +2661,10 @@ where
                 this.state = CallFutureState::Done;
                 Poll::Ready(Err(out))
             }
-            CallFutureState::InFlight { pending, timeout } => {
+            CallFutureState::InFlight {
+                pending,
+                host_deadline,
+            } => {
                 if let Poll::Ready(res) = Pin::new(pending).poll(cx) {
                     this.state = CallFutureState::Done;
                     return match res {
@@ -2692,11 +2684,7 @@ where
                         }
                     };
                 }
-                let timed_out = match timeout {
-                    CallTimeout::WheelManaged | CallTimeout::Infinite => false,
-                    CallTimeout::Deadline(deadline) => Instant::now() >= *deadline,
-                };
-                if timed_out {
+                if host_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     // Dropping `InFlight` drops `PendingRequest`, queueing `RetiredRequest`!
                     this.state = CallFutureState::Done;
                     return Poll::Ready(Err(CallError::Timeout));
@@ -3054,28 +3042,15 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        if timeout == Duration::MAX {
-            self.start_call(
-                target.into(),
-                req,
-                CallDeadline::Infinite,
-                CallTimeout::Infinite,
-            )
-        } else {
-            self.start_call(
-                target.into(),
-                req,
-                self.inner.call_deadline(timeout),
-                CallTimeout::WheelManaged,
-            )
-        }
+        let deadline = self.inner.call_deadline(timeout);
+        self.start_call(&target.into(), req, deadline, None)
     }
 
     /// [`Self::call`] bounded by a host thread's `deadline` instead of a
     /// scheduler timer, for a body its host thread polls until then.
     fn call_until<'a, Req, Resp>(
         &'a self,
-        target: ProcessDest,
+        target: &ProcessDest,
         req: &Req,
         deadline: Instant,
     ) -> CoreCallFuture<'a, Resp>
@@ -3083,71 +3058,99 @@ impl CoreAsyncCtx {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        self.start_call(
-            target,
-            req,
-            CallDeadline::Infinite,
-            CallTimeout::Deadline(deadline),
-        )
+        self.start_call(target, req, CallDeadline::Infinite, Some(deadline))
     }
 
     fn start_call<'a, Req, Resp>(
         &'a self,
-        dst: ProcessDest,
+        target: &ProcessDest,
         req: &Req,
         wheel_deadline: CallDeadline,
-        timeout: CallTimeout,
+        host_deadline: Option<Instant>,
     ) -> CoreCallFuture<'a, Resp>
     where
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return CoreCallFuture {
-                ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CallError::VmStopped)),
-                _marker: core::marker::PhantomData,
-            };
-        }
-        if let Err(err) = self.inner.check_dest_owner(&dst) {
-            return CoreCallFuture {
-                ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CallError::Destination(err))),
-                _marker: core::marker::PhantomData,
-            };
-        }
-        let Some(target_raw) = self.inner.resolve_dest(&dst) else {
-            return CoreCallFuture {
-                ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CallError::noproc())),
-                _marker: core::marker::PhantomData,
-            };
+        let state = match self.send_call(target, req, wheel_deadline, host_deadline) {
+            Ok(pending) => CallFutureState::InFlight {
+                pending,
+                host_deadline,
+            },
+            Err(err) => CallFutureState::ImmediateErr(Some(err)),
         };
-        if target_raw == self.handle.self_pid() {
-            return CoreCallFuture {
-                ctx: self,
-                state: CallFutureState::ImmediateErr(Some(CallError::CallingSelf)),
-                _marker: core::marker::PhantomData,
-            };
-        }
-        let req_payload = match self.inner.encode_detached(req) {
-            Ok(p) => p,
-            Err(e) => {
-                return CoreCallFuture {
-                    ctx: self,
-                    state: CallFutureState::ImmediateErr(Some(CallError::Encode(e))),
-                    _marker: core::marker::PhantomData,
-                };
-            }
-        };
-        let pending = self
-            .handle
-            .call_gen_server_timeout(target_raw, req_payload, wheel_deadline);
         CoreCallFuture {
             ctx: self,
-            state: CallFutureState::InFlight { pending, timeout },
+            state,
             _marker: core::marker::PhantomData,
         }
+    }
+
+    /// Resolves and encodes a call, and hands it to the scheduler unless either
+    /// deadline has passed by then.
+    fn send_call<Req: NifBeamEncode>(
+        &self,
+        target: &ProcessDest,
+        req: &Req,
+        wheel_deadline: CallDeadline,
+        host_deadline: Option<Instant>,
+    ) -> Result<PendingRequest, CallError> {
+        let check_deadline = || {
+            let now = Instant::now();
+            if wheel_deadline.is_expired(now) || host_deadline.is_some_and(|at| now >= at) {
+                return Err(CallError::Timeout);
+            }
+            Ok(())
+        };
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
+        check_deadline()?;
+        self.inner
+            .check_dest_owner(target)
+            .map_err(CallError::Destination)?;
+        let target = self
+            .inner
+            .resolve_dest(target)
+            .ok_or_else(CallError::noproc)?;
+        if target == self.handle.self_pid() {
+            return Err(CallError::CallingSelf);
+        }
+        let request = self.inner.encode_detached(req).map_err(CallError::Encode)?;
+        check_deadline()?;
+        Ok(self
+            .handle
+            .call_gen_server_timeout(target, request, wheel_deadline))
+    }
+
+    /// Calls `target` with an encoded request until `deadline`, when `expiry`
+    /// resolves.
+    async fn call_detached_until(
+        &self,
+        target: RawWord,
+        request: DetachedTerm,
+        deadline: Instant,
+        expiry: impl Future<Output = ()>,
+    ) -> Result<DetachedTerm, CallError> {
+        if target == self.handle.self_pid() {
+            return Err(CallError::CallingSelf);
+        }
+        if Instant::now() >= deadline {
+            return Err(CallError::Timeout);
+        }
+        let mut pending = self.handle.call_gen_server(target, request);
+        let mut expiry = core::pin::pin!(expiry);
+        core::future::poll_fn(|cx| match Pin::new(&mut pending).poll(cx) {
+            Poll::Ready(Ok(reply)) => Poll::Ready(Ok(reply)),
+            Poll::Ready(Err(dreamvm_core_actor::CallWaitErr::Down(reason))) => {
+                Poll::Ready(Err(CallError::ServerDown(self.inner.owned_term(&reason))))
+            }
+            Poll::Ready(Err(dreamvm_core_actor::CallWaitErr::Timeout)) => {
+                Poll::Ready(Err(CallError::Timeout))
+            }
+            Poll::Pending => expiry.as_mut().poll(cx).map(|()| Err(CallError::Timeout)),
+        })
+        .await
     }
 
     /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `ParkedNativeActivation`!
@@ -3510,6 +3513,10 @@ impl CoreThreadCtx<'_> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(CallError::VmStopped);
         }
+        let deadline = self.inner.call_deadline(timeout);
+        if deadline.is_expired(Instant::now()) {
+            return Err(CallError::Timeout);
+        }
         let dst = target.into();
         self.inner
             .check_dest_owner(&dst)
@@ -3520,8 +3527,10 @@ impl CoreThreadCtx<'_> {
         if target_raw == self.raw_ctx.self_pid() {
             return Err(CallError::CallingSelf);
         }
-        let deadline = self.inner.call_deadline(timeout);
         let req_det = self.inner.encode_detached(req).map_err(CallError::Encode)?;
+        if deadline.is_expired(Instant::now()) {
+            return Err(CallError::Timeout);
+        }
         match self.raw_ctx.call_gen_server(target_raw, req_det, deadline) {
             Some(dreamvm_core_actor::CallWaitOutcome::Reply(reply_det)) => self
                 .inner
@@ -4143,6 +4152,9 @@ impl StackfulFiberDriver {
         arity: u32,
         deadline: Instant,
     ) -> Result<FiberStep, dreamvm_fiber::FiberApplyError> {
+        if Instant::now() >= deadline {
+            return Err(dreamvm_fiber::FiberApplyError::Timeout);
+        }
         let Some(runner_pid) = self.inner.spawn_beam_mfa(spawn_mod, spawn_fun, spawn_args) else {
             return Err(dreamvm_fiber::FiberApplyError::BeamUnavailable);
         };
@@ -4967,6 +4979,10 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 continue;
                             }
                         };
+                        if deadline.is_expired(Instant::now()) {
+                            next_resume = FiberResume::CallResult(Err(FiberCallError::Timeout));
+                            continue;
+                        }
                         self.wait_state = StackfulWaitState::WaitingCallOutcome;
                         return FiberStep::StartCall {
                             target: target_raw,
@@ -5101,12 +5117,12 @@ impl FiberCoroutine for StackfulFiberDriver {
                         module,
                         function,
                         args,
-                        timeout,
+                        deadline,
                     } => {
                         self.notify_init_ready();
                         #[cfg(not(feature = "beam-core"))]
                         {
-                            let _ = (module, function, args, timeout);
+                            let _ = (module, function, args, deadline);
                             next_resume = FiberResume::ApplyResult(Err(
                                 dreamvm_fiber::FiberApplyError::BeamUnavailable,
                             ));
@@ -5123,7 +5139,6 @@ impl FiberCoroutine for StackfulFiberDriver {
                                 }
                             };
                             let arity = det_args.len() as u32;
-                            let deadline = dreamvm_core_actor::instant_after(timeout);
                             if matches!(self.inner.backend, CorePoolBackend::Native(_)) {
                                 next_resume = FiberResume::ApplyResult(Err(
                                     dreamvm_fiber::FiberApplyError::BeamUnavailable,
@@ -5926,10 +5941,9 @@ impl BirthMonitorSharedState {
 fn wait_birth_monitor_blocking(
     state: &BirthMonitorSharedState,
     inner: &CoreNodeInner,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> Result<OwnedTerm, WaitError> {
-    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     let mut guard = state
         .state
         .lock()
@@ -6241,6 +6255,7 @@ impl CoreBirthMonitorReceipt {
                 }
                 return Err(WaitError::Timeout);
             }
+            let deadline = dreamvm_core_actor::instant_after(timeout);
             let state = Arc::clone(&self.state);
             let inner = Arc::clone(&self.inner);
             let cancel = Arc::new(AtomicBool::new(false));
@@ -6255,7 +6270,7 @@ impl CoreBirthMonitorReceipt {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state_cb.cvar.notify_all();
                 },
-                move || wait_birth_monitor_blocking(&state, &inner, Some(timeout), Some(&cancel)),
+                move || wait_birth_monitor_blocking(&state, &inner, Some(deadline), Some(&cancel)),
             )
             .await
             .map_err(WaitError::from_spawn_blocking)?
@@ -6277,7 +6292,8 @@ impl CoreBirthMonitorReceipt {
     ///
     /// Returns [`WaitError::Timeout`] on deadline expiry or [`WaitError::VmStopped`] on shutdown.
     pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
-        wait_birth_monitor_blocking(&self.state, &self.inner, Some(timeout), None)
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        wait_birth_monitor_blocking(&self.state, &self.inner, Some(deadline), None)
     }
 }
 
@@ -6996,9 +7012,29 @@ impl CoreNode {
         Req: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
-        let dst = target.into();
         let deadline = dreamvm_core_actor::instant_after(timeout);
-        let call = self.with_process(async move |ctx| ctx.call_until(dst, req, deadline).await);
+        self.call_blocking_until(&target.into(), req, deadline)
+    }
+
+    /// [`Self::call_blocking`] until a `deadline` the caller fixed when its own
+    /// work began.
+    pub(crate) fn call_blocking_until<Req, Resp>(
+        &self,
+        target: &ProcessDest,
+        req: &Req,
+        deadline: Instant,
+    ) -> Result<Resp, CallError>
+    where
+        Req: NifBeamEncode,
+        Resp: for<'turn> NifBeamDecode<'turn>,
+    {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(CallError::VmStopped);
+        }
+        if Instant::now() >= deadline {
+            return Err(CallError::Timeout);
+        }
+        let call = self.with_process(async move |ctx| ctx.call_until(target, req, deadline).await);
         match block_on_host_thread(call, Some(deadline)) {
             Ok(result) => result,
             Err(CoreScopeError::Panicked(payload)) => resume_unwind(payload),
@@ -7006,17 +7042,15 @@ impl CoreNode {
         }
     }
 
-    /// Waits for `raw_pid` to exit, up to `timeout` when one is given, and
+    /// Waits for `raw_pid` to exit, until `deadline` when one is given, and
     /// returns its exit reason; `noproc` when it is already gone.
     ///
     /// Host threads only: the calling thread polls the waiting process.
-    pub fn wait_raw_blocking(
+    pub(crate) fn wait_raw_until(
         &self,
         raw_pid: RawWord,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
     ) -> Result<OwnedTerm, WaitError> {
-        // A timeout beyond the clock's range never expires, as `infinity`.
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let wait = self.with_process(async move |ctx| {
             let mon_ref = alloc_kernel_ref_id();
             ctx.effect(ProcessEffect::Monitor {
@@ -7079,31 +7113,10 @@ impl CoreNode {
             let node = self.clone();
             self.inner.tokio.spawn(async move {
                 let fut = node.with_process(async move |ctx| {
-                    if target_raw == ctx.handle.self_pid() {
-                        return Err(CallError::CallingSelf);
-                    }
-                    let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
-                    let mut sleep = Box::pin(tokio::time::sleep_until(
-                        tokio::time::Instant::from_std(deadline),
-                    ));
-                    core::future::poll_fn(|cx| {
-                        if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
-                            return Poll::Ready(match res {
-                                Ok(det) => Ok(det),
-                                Err(dreamvm_core_actor::CallWaitErr::Down(down_reason)) => {
-                                    Err(CallError::ServerDown(ctx.inner.owned_term(&down_reason)))
-                                }
-                                Err(dreamvm_core_actor::CallWaitErr::Timeout) => {
-                                    Err(CallError::Timeout)
-                                }
-                            });
-                        }
-                        if sleep.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(Err(CallError::Timeout));
-                        }
-                        Poll::Pending
-                    })
-                    .await
+                    let expiry =
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                    ctx.call_detached_until(target_raw, req_payload, deadline, expiry)
+                        .await
                 });
                 tokio::select! {
                     biased;
@@ -7147,28 +7160,16 @@ impl CoreNode {
                         return Err(CallError::Timeout);
                     }
                     let fut = node.with_process(async move |ctx| {
-                        if target_raw == ctx.handle.self_pid() {
-                            return Err(CallError::CallingSelf);
-                        }
-                        let mut pending = ctx.handle.call_gen_server(target_raw, req_payload);
-                        core::future::poll_fn(|cx| {
-                            if let Poll::Ready(res) = Pin::new(&mut pending).poll(cx) {
-                                return Poll::Ready(match res {
-                                    Ok(det) => Ok(det),
-                                    Err(dreamvm_core_actor::CallWaitErr::Down(down_reason)) => Err(
-                                        CallError::ServerDown(ctx.inner.owned_term(&down_reason)),
-                                    ),
-                                    Err(dreamvm_core_actor::CallWaitErr::Timeout) => {
-                                        Err(CallError::Timeout)
-                                    }
-                                });
-                            }
+                        // The worker polls again at the deadline.
+                        let expiry = core::future::poll_fn(|_| {
                             if Instant::now() >= deadline {
-                                return Poll::Ready(Err(CallError::Timeout));
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
                             }
-                            Poll::Pending
-                        })
-                        .await
+                        });
+                        ctx.call_detached_until(target_raw, req_payload, deadline, expiry)
+                            .await
                     });
                     match block_on_host_thread_cancellable(fut, Some(deadline), &cancel) {
                         Some(Ok(res)) => res,
@@ -7185,41 +7186,22 @@ impl CoreNode {
         }
     }
 
-    /// Evaluates a pre-packed [`dreamvm_nif::imports::ImportArgPack`] on an isolated `.beam` runner actor.
+    /// Evaluates a pre-packed [`dreamvm_nif::imports::ImportArgPack`] on an isolated
+    /// `.beam` runner actor, until a `deadline` fixed before the arguments were packed.
     #[cfg(feature = "beam-core")]
-    pub fn eval_packed_blocking(
+    pub(crate) fn eval_packed_until(
         &self,
         module: &str,
         function: &str,
         args: &dreamvm_nif::imports::ImportArgPack,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<DetachedTermSlab, EvalError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(EvalError::VmStopped);
         }
         let det_args =
             import_pack_to_detached_terms(args).map_err(|err| EvalError::Encode(err.into()))?;
-        self.eval_detached_args_blocking(module, function, &det_args, timeout)
-    }
-
-    /// Evaluates pre-encoded `DetachedTermSlab` arguments on an isolated `.beam` runner actor.
-    #[cfg(feature = "beam-core")]
-    pub fn eval_slab_blocking(
-        &self,
-        module: &str,
-        function: &str,
-        args: &[DetachedTermSlab],
-        timeout: Duration,
-    ) -> Result<DetachedTermSlab, EvalError> {
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(EvalError::VmStopped);
-        }
-        let mut det_args = Vec::with_capacity(args.len());
-        for slab in args {
-            let det = slab_to_detached_term(slab).map_err(|err| EvalError::Encode(err.into()))?;
-            det_args.push(det);
-        }
-        self.eval_detached_args_blocking(module, function, &det_args, timeout)
+        self.eval_detached_args_until(module, function, &det_args, deadline)
     }
 
     /// Resolves `module:function/arity` before spawning an isolated eval runner,
@@ -7239,6 +7221,9 @@ impl CoreNode {
         }
         if arity > 255 || self.inner.exported(module, function, arity) {
             return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Err(EvalError::Timeout);
         }
         let Some(check_args) = self.inner.ensure_exported_args(module, function, arity) else {
             return Ok(false);
@@ -7270,25 +7255,27 @@ impl CoreNode {
     }
 
     #[cfg(feature = "beam-core")]
-    fn eval_detached_args_blocking(
+    fn eval_detached_args_until(
         &self,
         module: &str,
         function: &str,
         det_args: &[DetachedTerm],
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<DetachedTermSlab, EvalError> {
         // Answer a stopped VM before the backend check: a stopped native VM
         // reports `VmStopped` like every other eval entry, not `Unavailable`.
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(EvalError::VmStopped);
         }
-        let deadline = dreamvm_core_actor::instant_after(timeout);
         if !self.ensure_eval_target_loaded(module, function, det_args.len(), deadline)? {
             return Err(EvalError::Undef {
                 module: module.to_owned(),
                 function: function.to_owned(),
                 arity: det_args.len() as u32,
             });
+        }
+        if Instant::now() >= deadline {
+            return Err(EvalError::Timeout);
         }
         let Some(runner_pid) = self.inner.spawn_beam_mfa(module, function, det_args) else {
             return Err(EvalError::VmStopped);
@@ -7504,11 +7491,12 @@ impl CoreNode {
         A: NifBeamEncode,
         Resp: for<'turn> NifBeamDecode<'turn>,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let mut det_args = Vec::with_capacity(args.len());
         for a in args {
             det_args.push(self.inner.encode_detached(a).map_err(EvalError::Encode)?);
         }
-        let reply = self.eval_detached_args_blocking(module, function, &det_args, timeout)?;
+        let reply = self.eval_detached_args_until(module, function, &det_args, deadline)?;
         let reply = slab_to_detached_term(&reply)?;
         self.inner.decode_reply(&reply)
     }
@@ -9997,8 +9985,14 @@ impl CoreVm {
     ///
     /// Once the stop has completed, resumes the first panic raised by a stop
     /// hook or a scheduler thread, after every thread has been joined.
-    pub fn stop(mut self) -> CoreShutdownOutcome {
-        self.shutdown_inner(true, true)
+    pub fn stop(self) -> CoreShutdownOutcome {
+        let deadline = ShutdownDeadline::from_timeout(Some(self.drain_timeout));
+        self.stop_until(deadline)
+    }
+
+    /// [`Self::stop`] within what is left of a stop that already began.
+    pub(crate) fn stop_until(mut self, deadline: ShutdownDeadline) -> CoreShutdownOutcome {
+        self.shutdown_inner(Some(deadline), true)
     }
 
     /// Verifies every link-time `#[beam_module]` import declaration against this VM's
@@ -10075,18 +10069,17 @@ impl CoreVm {
 
     fn shutdown_inner(
         &mut self,
-        wait_idle: bool,
+        drain: Option<ShutdownDeadline>,
         wait_if_in_progress: bool,
     ) -> CoreShutdownOutcome {
         #[cfg(feature = "grains")]
         if !self.node.inner.stopped.load(Ordering::Acquire) {
             crate::grain_host::GrainHost::shutdown_grains_if_present(
                 &self.node,
-                wait_idle,
-                self.drain_timeout,
+                drain.is_some(),
+                drain.map_or(self.drain_timeout, ShutdownDeadline::time_left),
             );
         }
-        let drain = wait_idle.then_some(self.drain_timeout);
         self.node.inner.shutdown_with_runtime(
             drain,
             wait_if_in_progress,
@@ -10098,7 +10091,7 @@ impl CoreVm {
 
 impl Drop for CoreVm {
     fn drop(&mut self) {
-        let _ = self.shutdown_inner(false, false);
+        let _ = self.shutdown_inner(None, false);
         #[cfg(feature = "tokio")]
         // A runtime cannot be dropped inside another runtime's context.
         if let Some(runtime) = self.tokio_runtime.take() {
@@ -10226,6 +10219,11 @@ mod stopped_eval_tests {
 #[cfg(test)]
 mod custody_unit_tests {
     use super::*;
+
+    /// A graceful stop's deadline `timeout` from now.
+    fn drain_within(timeout: Duration) -> Option<ShutdownDeadline> {
+        Some(ShutdownDeadline::from_timeout(Some(timeout)))
+    }
     use crate::core_host::gen_server::{
         CoreCallReply, CoreCastAction, CoreServiceCtx, CoreServiceInitCtx,
     };
@@ -10535,7 +10533,7 @@ mod custody_unit_tests {
 
         let inner = Arc::clone(&vm.node().inner);
         let panicked = catch_unwind(AssertUnwindSafe(|| {
-            inner.shutdown(Some(Duration::from_secs(1)), true)
+            inner.shutdown(drain_within(Duration::from_secs(1)), true)
         }));
         assert!(panicked.is_err(), "hook panic should propagate to caller");
         assert!(
@@ -10547,7 +10545,7 @@ mod custody_unit_tests {
             "host timers must still shut down after hook panic"
         );
         assert_eq!(
-            inner.shutdown(Some(Duration::from_secs(1)), true),
+            inner.shutdown(drain_within(Duration::from_secs(1)), true),
             CoreShutdownOutcome::Drained
         );
         let late_clone = Arc::clone(&late_hook_ran);
@@ -10558,6 +10556,63 @@ mod custody_unit_tests {
             late_hook_ran.load(Ordering::SeqCst),
             "late on_vm_stop registration must execute immediately after drain"
         );
+    }
+
+    #[test]
+    fn shutdown_deadline_saturates_a_finite_timeout_and_keeps_max_unbounded() {
+        for unbounded in [None, Some(Duration::MAX)] {
+            let deadline = ShutdownDeadline::from_timeout(unbounded);
+            assert!(matches!(deadline, ShutdownDeadline::Unbounded));
+            assert_eq!(deadline.time_left(), Duration::MAX);
+        }
+        let huge = Duration::MAX - Duration::from_secs(1);
+        let deadline = ShutdownDeadline::from_timeout(Some(huge));
+        assert!(deadline.remaining().expect("finite") > Duration::from_secs(86_400));
+        let expired = ShutdownDeadline::from_timeout(Some(Duration::ZERO));
+        assert_eq!(expired.remaining(), Some(Duration::ZERO));
+    }
+
+    /// Past the deadline a stop gives up on draining, not on its hooks or on a
+    /// thread home that only a hook can release.
+    #[test]
+    fn thread_home_unblocks_via_on_stop_hook_after_drain_timeout_and_joins() {
+        let vm = CoreVm::start_native(
+            CoreVmConfig::new()
+                .schedulers(1)
+                .drain_timeout(Duration::from_millis(40)),
+        )
+        .unwrap();
+        let _never_exits = vm
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+        let held_by_thread = Arc::new(());
+        let held = Arc::clone(&held_by_thread);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        vm.node()
+            .spawn_process(CoreProcessSpec::thread(move |_ctx| {
+                let _held = held;
+                let _ = started_tx.send(());
+                let _ = gate_rx.recv();
+                // Long enough that a detached thread would still hold `_held`.
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(())
+            }))
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&hook_ran);
+        vm.on_vm_stop(move || {
+            ran.store(true, Ordering::Release);
+            let _ = gate_tx.send(());
+        });
+
+        assert_eq!(vm.stop(), CoreShutdownOutcome::TimedOut);
+        assert!(hook_ran.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&held_by_thread), 1);
     }
 
     #[test]
@@ -10588,7 +10643,9 @@ mod custody_unit_tests {
 
         let inner1 = Arc::clone(&vm.node().inner);
         let inner2 = Arc::clone(&vm.node().inner);
-        let t1 = std::thread::spawn(move || inner1.shutdown(Some(Duration::from_millis(20)), true));
+        let t1 = std::thread::spawn(move || {
+            inner1.shutdown(drain_within(Duration::from_millis(20)), true)
+        });
         {
             let (m, cv) = &*blocker_started;
             let mut g = m.lock().unwrap();
@@ -10596,7 +10653,8 @@ mod custody_unit_tests {
                 g = cv.wait(g).unwrap();
             }
         }
-        let t2 = std::thread::spawn(move || inner2.shutdown(Some(Duration::from_secs(1)), true));
+        let t2 =
+            std::thread::spawn(move || inner2.shutdown(drain_within(Duration::from_secs(1)), true));
         std::thread::sleep(Duration::from_millis(25));
         assert!(
             !t2.is_finished(),
@@ -10705,7 +10763,7 @@ mod custody_unit_tests {
 
         let inner = Arc::clone(&vm.node().inner);
         let err = catch_unwind(AssertUnwindSafe(|| {
-            inner.shutdown(Some(Duration::from_secs(1)), true)
+            inner.shutdown(drain_within(Duration::from_secs(1)), true)
         }))
         .expect_err("first stop hook panic should propagate");
         assert_eq!(
@@ -11347,7 +11405,7 @@ mod custody_unit_tests {
             wait_birth_monitor_blocking(
                 &waiter_state,
                 &waiter_inner,
-                Some(Duration::from_secs(5)),
+                Some(Instant::now() + Duration::from_secs(5)),
                 None,
             )
         });
@@ -12714,7 +12772,7 @@ mod custody_unit_tests {
             outcome2,
             ShutdownOutcome::Drained | ShutdownOutcome::TimedOut
         ));
-        let _ = inner2_ext.shutdown(Some(Duration::from_secs(2)), true);
+        let _ = inner2_ext.shutdown(drain_within(Duration::from_secs(2)), true);
         assert!(
             worker2_done.load(Ordering::Acquire),
             "external shutdown waiter must observe completion only after self-stopping ThreadHome exits"

@@ -2,7 +2,7 @@
 //! and its scheduler-pinned host driver.
 
 use std::cell::{Cell, RefCell};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dreamvm_core_actor::CallDeadline;
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -122,7 +122,7 @@ pub enum FiberDesire {
         /// Whether BEAM exceptions return as `Err(FiberApplyError::Caught)` rather than exiting.
         catch_exceptions: bool,
     },
-    /// Execute a `.beam` `M:F(Args)` on a crash-isolated runner actor with `timeout`.
+    /// Execute a `.beam` `M:F(Args)` on a crash-isolated runner actor until `deadline`.
     EvalIsolated {
         /// Target module name.
         module: String,
@@ -130,8 +130,8 @@ pub enum FiberDesire {
         function: String,
         /// Packed argument bundle.
         args: ImportArgPack,
-        /// Bounded execution timeout.
-        timeout: Duration,
+        /// Fixed when the evaluation was requested, before its arguments were packed.
+        deadline: Instant,
     },
 }
 
@@ -188,13 +188,13 @@ impl std::fmt::Debug for FiberDesire {
                 module,
                 function,
                 args,
-                timeout,
+                deadline,
             } => f
                 .debug_struct("EvalIsolated")
                 .field("module", module)
                 .field("function", function)
                 .field("arity", &args.len())
-                .field("timeout", timeout)
+                .field("deadline", deadline)
                 .finish(),
         }
     }

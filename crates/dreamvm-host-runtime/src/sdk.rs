@@ -55,6 +55,7 @@ use erly_symbols::{Atom, Mfa, NodeName, Pid, Ref};
 use crate::boot_error::BeamBootStage;
 use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
+use crate::core_host::homes::ShutdownDeadline;
 use crate::core_host::{
     CoreAsyncCtx, CoreNode, CoreNodeInner, CoreProcessHandle, CoreProcessSpec, CoreScopeError,
     CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig, RemoteDest,
@@ -6923,7 +6924,7 @@ impl SubtreeTracker {
         let mut pids = Vec::new();
         self.take_subtree_pids(&mut pids);
         kill_all(node, &pids);
-        wait_for_exits(node, &pids);
+        wait_for_exits(node, &pids, ShutdownDeadline::Unbounded);
     }
 
     /// Moves the subtree's pids into `out`, nested subtrees before this one.
@@ -6955,9 +6956,10 @@ fn kill_all(node: &Node, pids: &[RawWord]) {
     }
 }
 
-/// Waits up to one 500 ms deadline for every process of `pids` to exit.
-fn wait_for_exits(node: &Node, pids: &[RawWord]) {
-    let deadline = Instant::now() + Duration::from_millis(500);
+/// Waits for every process of `pids` to exit, 500 ms in all and no later than
+/// the stop's `deadline`.
+fn wait_for_exits(node: &Node, pids: &[RawWord], deadline: ShutdownDeadline) {
+    let deadline = Instant::now() + deadline.time_left().min(Duration::from_millis(500));
     for pid in pids {
         while node.core.is_alive_raw(*pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_micros(100));
@@ -8857,10 +8859,14 @@ impl ProcessHandle {
     /// Returns [`WaitError::Timeout`] if it is still running at the deadline,
     /// or [`WaitError::VmStopped`].
     pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
+        self.wait_until(dreamvm_core_actor::instant_after(timeout))
+    }
+
+    fn wait_until(&self, deadline: Instant) -> Result<OwnedTerm, WaitError> {
         crate::blocking::run(|| {
             self.node
                 .core
-                .wait_raw_blocking(self.core.raw_pid(), Some(timeout))
+                .wait_raw_until(self.core.raw_pid(), Some(deadline))
         })
     }
 
@@ -8871,7 +8877,7 @@ impl ProcessHandle {
     ///
     /// Returns [`WaitError::VmStopped`] if the VM stops first.
     pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
-        crate::blocking::run(|| self.node.core.wait_raw_blocking(self.core.raw_pid(), None))
+        crate::blocking::run(|| self.node.core.wait_raw_until(self.core.raw_pid(), None))
     }
 
     /// Async [`Self::wait_timeout_blocking`].
@@ -8880,8 +8886,9 @@ impl ProcessHandle {
     ///
     /// Returns [`WaitError`] as [`Self::wait_timeout_blocking`] does.
     pub async fn wait_timeout(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let h = self.clone();
-        crate::oneshot::spawn_blocking_async(move || h.wait_timeout_blocking(timeout))
+        crate::oneshot::spawn_blocking_async(move || h.wait_until(deadline))
             .await
             .map_err(WaitError::from_spawn_blocking)?
     }
@@ -9021,6 +9028,18 @@ impl std::fmt::Debug for Node {
         f.debug_struct("Node")
             .field("name", self.core.name())
             .finish()
+    }
+}
+
+/// Why a call's destination did not resolve. One deadline covers the lookup and
+/// the call, so a lookup cut short by it is the call's timeout.
+fn call_resolve_error(error: crate::node_dest::DestError) -> CallError {
+    match CallError::from(error) {
+        CallError::Resolve(ResolveError::Eval {
+            source: EvalError::Timeout,
+            ..
+        }) => CallError::Timeout,
+        other => other,
     }
 }
 
@@ -9813,21 +9832,21 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let to = to.into_node_dest()?;
-        crate::blocking::run(|| self.call_dest(&to, &req, timeout))
+        crate::blocking::run(|| self.call_dest(&to, &req, deadline))
     }
 
-    /// Resolves `to` and calls it, all within `timeout`.
+    /// Resolves `to` and calls it, all by `deadline`.
     fn call_dest<R: Request>(
         &self,
         to: &NodeDest,
         req: &R,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<R::Reply, CallError> {
-        let deadline = dreamvm_core_actor::instant_after(timeout);
-        let dest = to.resolve(self, timeout)?;
         let left = deadline.saturating_duration_since(Instant::now());
-        self.core.call_blocking(dest, req, left)
+        let dest = to.resolve(self, left).map_err(call_resolve_error)?;
+        self.core.call_blocking_until(&dest, req, deadline)
     }
 
     /// Async [`Self::call_blocking`].
@@ -9844,18 +9863,22 @@ impl Node {
     where
         R: Request,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let to = to.into_node_dest()?;
         let inner = &self.core.inner;
         if inner.stopped.load(Ordering::Acquire) {
             return Err(CallError::VmStopped);
         }
-        let deadline = dreamvm_core_actor::instant_after(timeout);
         let req_res = {
             let encoded = inner.encode_detached(&req);
             drop(req);
             encoded
         };
-        let dest = to.resolve_async(self, timeout).await?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let dest = to
+            .resolve_async(self, left)
+            .await
+            .map_err(call_resolve_error)?;
         let req_payload = req_res.map_err(CallError::Encode)?;
         let det = self
             .core
@@ -9896,10 +9919,7 @@ impl Node {
                     .iter()
                     .map(|dest| {
                         let req = &req;
-                        scope.spawn(move || {
-                            let left = deadline.saturating_duration_since(Instant::now());
-                            self.call_dest(dest, req, left)
-                        })
+                        scope.spawn(move || self.call_dest(dest, req, deadline))
                     })
                     .collect();
                 calls
@@ -9957,7 +9977,10 @@ impl Node {
                             return Err(CallError::VmStopped);
                         }
                         let rem = deadline.saturating_duration_since(Instant::now());
-                        let resolved = dest.resolve_async(&node, rem).await?;
+                        let resolved = dest
+                            .resolve_async(&node, rem)
+                            .await
+                            .map_err(call_resolve_error)?;
                         let payload = req_res.map_err(CallError::Encode)?;
                         node.core
                             .call_raw_async_until(resolved, payload, deadline)
@@ -10000,7 +10023,7 @@ impl Node {
                         return Err(CallError::VmStopped);
                     }
                     let rem = deadline.saturating_duration_since(Instant::now());
-                    let resolved = dest.resolve(&node, rem)?;
+                    let resolved = dest.resolve(&node, rem).map_err(call_resolve_error)?;
                     let payload = req_res.map_err(CallError::Encode)?;
                     crate::core_host::homes::block_on_host_thread(
                         node.core.call_raw_async_until(resolved, payload, deadline),
@@ -10786,6 +10809,7 @@ impl Node {
         }
         #[cfg(feature = "beam-core")]
         {
+            let deadline = dreamvm_core_actor::instant_after(timeout);
             Atom::from_utf8(module.as_bytes()).map_err(|source| EvalError::InvalidModuleName {
                 name: module.to_owned(),
                 source,
@@ -10819,7 +10843,7 @@ impl Node {
             crate::blocking::run(|| {
                 let slab = self
                     .core
-                    .eval_packed_blocking(module, function, &packed, timeout)?;
+                    .eval_packed_until(module, function, &packed, deadline)?;
                 let reply = ImportReply {
                     slab,
                     atoms: Arc::clone(&n.atoms),
@@ -10855,6 +10879,7 @@ impl Node {
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let m = module.to_owned();
         let f = function.to_owned();
         let prep: Result<ImportArgPack, EvalError> = {
@@ -10902,7 +10927,7 @@ impl Node {
         async move {
             #[cfg(not(feature = "beam-core"))]
             {
-                let _ = (node, m, f, timeout);
+                let _ = (node, m, f, deadline);
                 prep.map(|_| unreachable!("unavailable returned above"))
             }
             #[cfg(feature = "beam-core")]
@@ -10910,7 +10935,7 @@ impl Node {
                 let packed = prep?;
                 crate::oneshot::spawn_blocking_async(move || {
                     let n = &node.core.inner;
-                    let slab = node.core.eval_packed_blocking(&m, &f, &packed, timeout)?;
+                    let slab = node.core.eval_packed_until(&m, &f, &packed, deadline)?;
                     let reply = ImportReply {
                         slab,
                         atoms: Arc::clone(&n.atoms),
@@ -11089,6 +11114,7 @@ impl Node {
     where
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let mfa = target.borrow().clone();
         let got = args.arity();
         let prep: Result<ImportArgPack, EvalError> = if got != mfa.arity as usize {
@@ -11130,7 +11156,7 @@ impl Node {
         async move {
             #[cfg(not(feature = "beam-core"))]
             {
-                let _ = (node, mfa, timeout);
+                let _ = (node, mfa, deadline);
                 prep.map(|_| unreachable!("unavailable returned above"))
             }
             #[cfg(feature = "beam-core")]
@@ -11138,11 +11164,11 @@ impl Node {
                 let packed = prep?;
                 crate::oneshot::spawn_blocking_async(move || {
                     let n = &node.core.inner;
-                    let slab = node.core.eval_packed_blocking(
+                    let slab = node.core.eval_packed_until(
                         mfa.module.as_str(),
                         mfa.function.as_str(),
                         &packed,
-                        timeout,
+                        deadline,
                     )?;
                     let reply = ImportReply {
                         slab,
@@ -11459,16 +11485,16 @@ impl ImportArgumentEncoder for Node {
     }
 }
 
-impl BlockingImportHost for Node {
-    fn invoke_import_blocking(
+impl Node {
+    fn invoke_import_until(
         &self,
         registration: &'static BeamModuleImportDeclaration,
-        args: ImportArgPack,
-        timeout: Duration,
+        args: &ImportArgPack,
+        deadline: Instant,
     ) -> Result<ImportReply, ImportError> {
         #[cfg(not(feature = "beam-core"))]
         {
-            let _ = (registration, args, timeout);
+            let _ = (registration, args, deadline);
             Err(ImportError::Unavailable)
         }
         #[cfg(feature = "beam-core")]
@@ -11477,12 +11503,7 @@ impl BlockingImportHost for Node {
                 let n = &self.core.inner;
                 let slab = self
                     .core
-                    .eval_packed_blocking(
-                        registration.module,
-                        registration.function,
-                        &args,
-                        timeout,
-                    )
+                    .eval_packed_until(registration.module, registration.function, args, deadline)
                     .map_err(|err| map_eval_to_import_error(err, registration))?;
                 Ok(ImportReply {
                     slab,
@@ -11497,6 +11518,21 @@ impl BlockingImportHost for Node {
     }
 }
 
+impl BlockingImportHost for Node {
+    fn invoke_import_blocking(
+        &self,
+        registration: &'static BeamModuleImportDeclaration,
+        args: ImportArgPack,
+        timeout: Duration,
+    ) -> Result<ImportReply, ImportError> {
+        self.invoke_import_until(
+            registration,
+            &args,
+            dreamvm_core_actor::instant_after(timeout),
+        )
+    }
+}
+
 impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
@@ -11504,10 +11540,11 @@ impl AsyncImportHost for Node {
         args: ImportArgPack,
         timeout: Duration,
     ) -> impl Future<Output = Result<ImportReply, ImportError>> + Send + '_ {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
         let node = self.clone();
         async move {
             crate::oneshot::spawn_blocking_async(move || {
-                node.invoke_import_blocking(registration, args, timeout)
+                node.invoke_import_until(registration, &args, deadline)
             })
             .await
             .map_err(|err| ImportError::WorkerUnavailable(err.to_string()))?
@@ -11826,7 +11863,8 @@ impl VmConfig {
         self
     }
 
-    /// Sets the graceful shutdown drain timeout.
+    /// How long [`Vm::stop`] may take to shut down supervisors, applications,
+    /// and processes before it kills them; `Duration::MAX` waits without limit.
     #[must_use]
     pub fn drain_timeout(mut self, timeout: Duration) -> Self {
         self.core = self.core.drain_timeout(timeout);
@@ -13420,7 +13458,11 @@ impl Vm {
         self.core.as_ref().expect("a live Vm owns its CoreVm")
     }
 
+    /// Stops the VM. A graceful stop runs every phase, down to the scheduler
+    /// drain, within one `drain_timeout` from here.
     fn stop_sync(&mut self, graceful: bool) -> ShutdownOutcome {
+        let drain_timeout = self.node.shutdown_track.drain_timeout;
+        let deadline = ShutdownDeadline::from_timeout(graceful.then_some(drain_timeout));
         let sups: Vec<SupervisorHandle> = core::mem::take(
             &mut *self
                 .node
@@ -13449,13 +13491,11 @@ impl Vm {
             kill_all(&self.node, &killed[first..]);
         };
         if graceful {
-            let deadline =
-                dreamvm_core_actor::instant_after(self.node.shutdown_track.drain_timeout);
             for sup in sups.into_iter().rev() {
                 if !sup.process.is_alive() {
                     continue;
                 }
-                let rem = deadline.saturating_duration_since(Instant::now());
+                let rem = deadline.time_left();
                 if rem.is_zero() {
                     sup_timed_out = true;
                     kill_tree(&sup, &mut killed);
@@ -13472,7 +13512,8 @@ impl Vm {
                         sup_timed_out = true;
                         kill_tree(&sup, &mut killed);
                     } else {
-                        let settle = Instant::now() + Duration::from_millis(100);
+                        let settle =
+                            Instant::now() + deadline.time_left().min(Duration::from_millis(100));
                         while sup.process.is_alive() && Instant::now() < settle {
                             std::thread::sleep(Duration::from_micros(100));
                         }
@@ -13484,7 +13525,7 @@ impl Vm {
                     let _ = self.node.core.exit_raw(*pid, "shutdown");
                 }
             }
-            let grace = Instant::now() + Duration::from_millis(15);
+            let grace = Instant::now() + deadline.time_left().min(Duration::from_millis(15));
             for pid in &standalone {
                 while self.node.core.is_alive_raw(*pid) && Instant::now() < grace {
                     std::thread::sleep(Duration::from_micros(250));
@@ -13503,13 +13544,17 @@ impl Vm {
                 }
             }
         }
-        wait_for_exits(&self.node, &killed);
+        wait_for_exits(&self.node, &killed, deadline);
 
         #[cfg(feature = "grains")]
         crate::grain_host::GrainHost::shutdown_grains_if_present(
             &self.node.core,
             graceful,
-            self.node.shutdown_track.drain_timeout,
+            if graceful {
+                deadline.time_left()
+            } else {
+                drain_timeout
+            },
         );
 
         // OTP's init stops last: it first shuts down the kernel processes
@@ -13517,14 +13562,15 @@ impl Vm {
         #[cfg(feature = "beam-core")]
         if let Some(init) = self.host_init.take() {
             if graceful && self.booted_applications && self.node.core.inner.halted().is_none() {
-                let timeout = self.node.shutdown_track.drain_timeout;
-                let millis = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX);
-                let res: Result<Atom, _> = self.node.eval_blocking(
-                    "dreamvm_host_init",
-                    "shutdown",
-                    &[OwnedTerm::from_i64(millis)],
-                    timeout + Duration::from_secs(1),
+                let left = deadline.time_left();
+                // `receive ... after` takes at most 32 bits of milliseconds.
+                let budget = u32::try_from(left.as_millis()).map_or_else(
+                    |_| OwnedTerm::from_atom(Atom::known("infinity")),
+                    |millis| OwnedTerm::from_i64(i64::from(millis)),
                 );
+                let res: Result<Atom, _> =
+                    self.node
+                        .eval_blocking("dreamvm_host_init", "shutdown", &[budget], left);
                 if !matches!(res, Ok(ref tag) if tag.as_str() == "ok") {
                     sup_timed_out = true;
                 }
@@ -13535,18 +13581,18 @@ impl Vm {
         if let Some(status) = self.node.core.inner.halted() {
             if let Some(core) = self.core.take() {
                 if graceful {
-                    let _ = core.stop();
+                    let _ = core.stop_until(deadline);
                 } else {
                     drop(core);
                 }
             } else if graceful {
-                let _ = self.node.core.inner.shutdown(None, true);
+                let _ = self.node.core.inner.shutdown(Some(deadline), true);
             }
             return ShutdownOutcome::Halted { status };
         }
         if let Some(core) = self.core.take() {
             if graceful {
-                let out = core.stop();
+                let out = core.stop_until(deadline);
                 if let Some(status) = self.node.core.inner.halted() {
                     ShutdownOutcome::Halted { status }
                 } else if sup_timed_out {
