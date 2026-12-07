@@ -2091,16 +2091,17 @@ pub struct PidSlot {
     inbox: Mutex<SlotInbox>,
     bif_timers: Mutex<SlotBifTimers>,
     pub cur_mfa_packed: AtomicU64,
-    /// Seqlock counter protecting full-width `(cur_mfa_mf, cur_mfa_arity)` telemetry
-    /// (even = quiescent, odd = update in progress).
-    cur_mfa_seq: AtomicU32,
+    /// Seqlock counter over the code position: every `cur_*` and `parked_*` field and
+    /// `frame_mod_bloom` (even = quiescent, odd = update in progress). Only the process's
+    /// scheduler writes them.
+    code_position_seq: AtomicU32,
     /// Full 32-bit `(module_atom << 32) | fun_atom` for `current_function` telemetry.
     cur_mfa_mf: AtomicU64,
     /// Arity for `current_function` telemetry (`0..=255` BEAM, `-1` native, `-2` unset).
     cur_mfa_arity: AtomicI32,
     /// Cached `(active_mod_id << 32) | pc` matching `cur_mfa_packed` so repeated
     /// turns parking at the same PC skip `CodeServer` lookup and binary search.
-    pub cur_mod_pc: AtomicU64,
+    cur_mod_pc: AtomicU64,
     pub total_heap_words: AtomicU64,
     pub minor_gc_count: AtomicU64,
     pub msg_queue_len: AtomicU32,
@@ -2117,14 +2118,14 @@ pub struct PidSlot {
     initial_call_arity: AtomicU32,
     /// Two-bit-per-frame 64-bit bloom summary of `caller_mod_id`s on the parked call/catch stack,
     /// allowing `< 200 µs` non-blocking `dreamvm:code_info/0,1` scans with zero `sys:get_state/2`.
-    pub frame_mod_bloom: AtomicU64,
+    frame_mod_bloom: AtomicU64,
     /// Innermost non-current `(caller_mod_id << 32) | ret_pc` on the parked call stack (`u64::MAX` if none).
-    pub parked_caller_mod_pc: AtomicU64,
+    parked_caller_mod_pc: AtomicU64,
     /// Exact up-to-8 distinct `mod_id`s on the parked call/catch stack (`u32::MAX` = empty) to
     /// eliminate bloom false positives on supervisors and worker call chains (`ADR 0066`).
-    pub parked_frame_mods: [AtomicU32; 8],
+    parked_frame_mods: [AtomicU32; 8],
     /// `true` iff the parked call/catch stack holds `> 8` distinct `mod_id`s.
-    pub parked_frame_overflow: AtomicBool,
+    parked_frame_overflow: AtomicBool,
     /// `OriginAlloc` `u16` account slot attributed to a native Rust process (`0` for BEAM).
     pub native_origin_slot: AtomicU16,
     /// Spawning parent / supervisor PID word (`0` when unlinked/root), used for `tree` freeze scope.
@@ -2146,7 +2147,7 @@ pub struct PidSlot {
     monitor_snapshot: Mutex<Option<Box<MonitorSnapshot>>>,
 }
 
-/// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`PidSlot::frame_mod_bloom`].
+/// Computes the 2-bit 64-bit bloom mask for `mod_id` published in [`ParkedFrames::bloom`].
 #[inline(always)]
 #[must_use]
 pub const fn mod_id_bloom_mask(mod_id: u32) -> u64 {
@@ -2154,6 +2155,37 @@ pub const fn mod_id_bloom_mask(mod_id: u32) -> u64 {
     let b1 = (h1 >> 58) as u32;
     let b2 = ((h1 >> 52) & 63) as u32;
     (1u64 << b1) | (1u64 << b2)
+}
+
+/// A `(mod_id << 32) | pc` position and the `(module, function, arity)` atoms it is in.
+pub type RunningCode = (u64, Option<(u32, u32, i16)>);
+
+/// The generations a process's call and catch stack returns into, as
+/// [`PidSlot::publish_code_position`] takes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkedFrames {
+    /// Every generation's [`mod_id_bloom_mask`], `0` for an empty stack.
+    pub bloom: u64,
+    /// The innermost `(mod_id << 32) | ret_pc` outside the running module, or `u64::MAX`.
+    pub caller_mod_pc: u64,
+    /// Up to eight distinct generations, `u32::MAX` for none.
+    pub mods: [u32; 8],
+    /// Whether the stack holds more than eight.
+    pub overflow: bool,
+}
+
+impl ParkedFrames {
+    pub const NONE: Self = Self {
+        bloom: 0,
+        caller_mod_pc: u64::MAX,
+        mods: [u32::MAX; 8],
+        overflow: false,
+    };
+
+    fn holds(&self, mod_id: u32) -> bool {
+        let mask = mod_id_bloom_mask(mod_id);
+        self.bloom & mask == mask && (self.overflow || self.mods.contains(&mod_id))
+    }
 }
 
 /// Published snapshot of a live process referencing a target `mod_id` (`dreamvm:code_info/1`).
@@ -2179,7 +2211,7 @@ impl PidSlot {
             }),
             bif_timers: Mutex::new(SlotBifTimers::default()),
             cur_mfa_packed: AtomicU64::new(0),
-            cur_mfa_seq: AtomicU32::new(0),
+            code_position_seq: AtomicU32::new(0),
             cur_mfa_mf: AtomicU64::new(0),
             cur_mfa_arity: AtomicI32::new(-2),
             cur_mod_pc: AtomicU64::new(u64::MAX),
@@ -2511,16 +2543,9 @@ impl PidSlot {
             (u64::from(sched_id) << 32) | u64::from(slot_idx),
             Ordering::Relaxed,
         );
-        self.set_current_mfa(None);
-        self.cur_mod_pc.store(u64::MAX, Ordering::Relaxed);
+        self.publish_code_position(Some((u64::MAX, None)), ParkedFrames::NONE);
         self.initial_call_mf.store(0, Ordering::Relaxed);
         self.initial_call_arity.store(0, Ordering::Relaxed);
-        self.frame_mod_bloom.store(0, Ordering::Relaxed);
-        self.parked_caller_mod_pc.store(u64::MAX, Ordering::Relaxed);
-        for slot in &self.parked_frame_mods {
-            slot.store(u32::MAX, Ordering::Relaxed);
-        }
-        self.parked_frame_overflow.store(false, Ordering::Relaxed);
         self.total_heap_words.store(0, Ordering::Relaxed);
         self.minor_gc_count.store(0, Ordering::Relaxed);
         self.msg_queue_len.store(0, Ordering::Relaxed);
@@ -2686,9 +2711,69 @@ impl PidSlot {
         true
     }
 
-    /// Publishes full-width `(module_atom, fun_atom, arity)` (`arity = -1` for native homes)
-    /// into tear-free telemetry alongside the legacy packed word.
-    pub fn set_current_mfa(&self, mfa: Option<(u32, u32, i16)>) {
+    /// Whether the last published position is `mod_pc`, the `(mod_id << 32) | pc` key
+    /// [`Self::publish_code_position`] took.
+    #[inline]
+    pub fn is_at_mod_pc(&self, mod_pc: u64) -> bool {
+        self.cur_mod_pc.load(Ordering::Relaxed) == mod_pc
+    }
+
+    /// Publishes where the process is and what it returns into as one observation.
+    /// `current` is its `(mod_id << 32) | pc` key and function (`arity = -1` for native
+    /// homes), or `None` when they have not changed.
+    pub fn publish_code_position(&self, current: Option<RunningCode>, frames: ParkedFrames) {
+        let is_empty = frames.bloom == 0 && self.frame_mod_bloom.load(Ordering::Relaxed) == 0;
+        let same_frames = is_empty || self.load_parked_frames() == frames;
+        if current.is_none() && same_frames {
+            return;
+        }
+        let seq = self.code_position_seq.load(Ordering::Relaxed);
+        self.code_position_seq
+            .store(seq.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        if let Some((mod_pc, mfa)) = current {
+            self.cur_mod_pc.store(mod_pc, Ordering::Relaxed);
+            self.store_current_mfa(mfa);
+        }
+        if !same_frames {
+            self.frame_mod_bloom.store(frames.bloom, Ordering::Relaxed);
+            self.parked_caller_mod_pc
+                .store(frames.caller_mod_pc, Ordering::Relaxed);
+            for (cell, mod_id) in self.parked_frame_mods.iter().zip(frames.mods) {
+                cell.store(mod_id, Ordering::Relaxed);
+            }
+            self.parked_frame_overflow
+                .store(frames.overflow, Ordering::Relaxed);
+        }
+        self.code_position_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn load_parked_frames(&self) -> ParkedFrames {
+        ParkedFrames {
+            bloom: self.frame_mod_bloom.load(Ordering::Relaxed),
+            caller_mod_pc: self.parked_caller_mod_pc.load(Ordering::Relaxed),
+            mods: core::array::from_fn(|i| self.parked_frame_mods[i].load(Ordering::Relaxed)),
+            overflow: self.parked_frame_overflow.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Runs `read` until it sees the fields of a single [`Self::publish_code_position`].
+    fn read_code_position<T>(&self, read: impl Fn(&Self) -> T) -> T {
+        loop {
+            let before = self.code_position_seq.load(Ordering::Acquire);
+            if before & 1 == 0 {
+                let seen = read(self);
+                core::sync::atomic::fence(Ordering::Acquire);
+                if self.code_position_seq.load(Ordering::Relaxed) == before {
+                    return seen;
+                }
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn store_current_mfa(&self, mfa: Option<(u32, u32, i16)>) {
         let (packed, mf, arity_i32) = match mfa {
             Some((m_atom, f_atom, arity)) => {
                 let packed = if arity < 0 {
@@ -2710,14 +2795,8 @@ impl PidSlot {
             }
             None => (0, 0, -2),
         };
-        let seq = self.cur_mfa_seq.load(Ordering::Relaxed);
-        self.cur_mfa_seq
-            .store(seq.wrapping_add(1), Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
         self.cur_mfa_mf.store(mf, Ordering::Relaxed);
         self.cur_mfa_arity.store(arity_i32, Ordering::Relaxed);
-        self.cur_mfa_seq
-            .store(seq.wrapping_add(2), Ordering::Release);
         if self.cur_mfa_packed.load(Ordering::Relaxed) != packed {
             self.cur_mfa_packed.store(packed, Ordering::Release);
         }
@@ -2727,24 +2806,13 @@ impl PidSlot {
     /// without tearing or 24-bit atom truncation.
     #[must_use]
     pub fn current_mfa(&self) -> Option<(u32, u32, i16)> {
-        loop {
-            let seq1 = self.cur_mfa_seq.load(Ordering::Acquire);
-            if (seq1 & 1) != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            let mf = self.cur_mfa_mf.load(Ordering::Relaxed);
-            let arity = self.cur_mfa_arity.load(Ordering::Relaxed);
-            core::sync::atomic::fence(Ordering::Acquire);
-            let seq2 = self.cur_mfa_seq.load(Ordering::Acquire);
-            if seq1 == seq2 {
-                return if arity < -1 {
-                    None
-                } else {
-                    Some(((mf >> 32) as u32, mf as u32, arity as i16))
-                };
-            }
-        }
+        let (mf, arity) = self.read_code_position(|slot| {
+            (
+                slot.cur_mfa_mf.load(Ordering::Relaxed),
+                slot.cur_mfa_arity.load(Ordering::Relaxed),
+            )
+        });
+        (arity >= -1).then_some(((mf >> 32) as u32, mf as u32, arity as i16))
     }
 
     pub fn push_alias_signal(&self, sig: SignalEnvelope) -> bool {
@@ -6667,7 +6735,6 @@ impl PidSlotDirectory {
     /// module or on their parked call/catch stack.
     #[must_use]
     pub fn lingering_processes_for_mod_id(&self, target_mod_id: u32) -> Vec<LingeringCodeProcess> {
-        let bloom_req = mod_id_bloom_mask(target_mod_id);
         let mut out = Vec::new();
         for shard in &self.shards {
             let slots = shard.slots.read().unwrap_or_else(|e| e.into_inner());
@@ -6675,42 +6742,33 @@ impl PidSlotDirectory {
                 let Some(generation) = slot.live_generation() else {
                     continue;
                 };
-                let mod_pc = slot.cur_mod_pc.load(Ordering::Acquire);
-                if mod_pc < u64::MAX - 2 && ((mod_pc >> 32) as u32) == target_mod_id {
-                    out.push(LingeringCodeProcess {
-                        pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
-                        pc: mod_pc as u32,
-                        cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
-                        direct_active: true,
-                    });
+                let (mod_pc, cur_mfa_packed, frames) = slot.read_code_position(|slot| {
+                    (
+                        slot.cur_mod_pc.load(Ordering::Relaxed),
+                        slot.cur_mfa_packed.load(Ordering::Relaxed),
+                        slot.load_parked_frames(),
+                    )
+                });
+                // Another process may have taken the slot meanwhile.
+                if slot.live_generation() != Some(generation) {
                     continue;
                 }
-                let caller_mod_pc = slot.parked_caller_mod_pc.load(Ordering::Acquire);
-                if caller_mod_pc != u64::MAX && ((caller_mod_pc >> 32) as u32) == target_mod_id {
-                    out.push(LingeringCodeProcess {
-                        pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
-                        pc: caller_mod_pc as u32,
-                        cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
-                        direct_active: false,
-                    });
+                let is_at = |mod_pc: u64| (mod_pc >> 32) as u32 == target_mod_id;
+                let (pc, direct_active) = if mod_pc < u64::MAX - 2 && is_at(mod_pc) {
+                    (mod_pc as u32, true)
+                } else if frames.caller_mod_pc != u64::MAX && is_at(frames.caller_mod_pc) {
+                    (frames.caller_mod_pc as u32, false)
+                } else if frames.holds(target_mod_id) {
+                    (0, false)
+                } else {
                     continue;
-                }
-                let bloom = slot.frame_mod_bloom.load(Ordering::Acquire);
-                if bloom_req != 0 && (bloom & bloom_req) == bloom_req {
-                    let exact_match = slot.parked_frame_overflow.load(Ordering::Acquire)
-                        || slot
-                            .parked_frame_mods
-                            .iter()
-                            .any(|m| m.load(Ordering::Acquire) == target_mod_id);
-                    if exact_match {
-                        out.push(LingeringCodeProcess {
-                            pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
-                            pc: 0,
-                            cur_mfa_packed: slot.cur_mfa_packed.load(Ordering::Acquire),
-                            direct_active: false,
-                        });
-                    }
-                }
+                };
+                out.push(LingeringCodeProcess {
+                    pid: RawWord::local_pid(shard.sched_id, generation, slot_idx as u32),
+                    pc,
+                    cur_mfa_packed,
+                    direct_active,
+                });
             }
         }
         out
@@ -9767,13 +9825,53 @@ mod message_copy_tests {
 
         let high_mod = 0x1234_5678u32;
         let high_fun = 0x2345_6789u32;
-        slot.set_current_mfa(Some((high_mod, high_fun, 17)));
+        slot.publish_code_position(
+            Some((0, Some((high_mod, high_fun, 17)))),
+            ParkedFrames::NONE,
+        );
         assert_eq!(slot.current_mfa(), Some((high_mod, high_fun, 17)));
 
-        slot.set_current_mfa(Some((high_mod, high_fun, -1)));
+        slot.publish_code_position(
+            Some((0, Some((high_mod, high_fun, -1)))),
+            ParkedFrames::NONE,
+        );
         assert_eq!(slot.current_mfa(), Some((high_mod, high_fun, -1)));
 
         slot.activate(2, 0, 0, None);
         assert_eq!(slot.current_mfa(), None);
+    }
+
+    /// A code scan never pairs one publication's position with another's function.
+    #[test]
+    fn a_lingering_process_row_comes_from_one_publication() {
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let (_, pid, _) = dir.reserve_pid_on(0);
+        let slot = dir.slot_for_pid(pid).unwrap();
+        let publish = |slot: &PidSlot, mod_id: u32| {
+            let other = 3 - mod_id;
+            let mod_pc = |id: u32| (u64::from(id) << 32) | u64::from(id);
+            let frames = ParkedFrames {
+                bloom: mod_id_bloom_mask(other),
+                caller_mod_pc: mod_pc(other),
+                mods: [other; 8],
+                overflow: false,
+            };
+            slot.publish_code_position(Some((mod_pc(mod_id), Some((7, mod_id, 0)))), frames);
+        };
+        publish(&slot, 1);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for turn in 0..50_000u32 {
+                    publish(&slot, turn % 2 + 1);
+                }
+            });
+            while !writer.is_finished() {
+                let [row] = dir.lingering_processes_for_mod_id(1)[..] else {
+                    panic!("the process always runs or returns into generation 1");
+                };
+                let running = if row.direct_active { 1 } else { 2 };
+                assert_eq!((row.pc, row.cur_mfa_packed & 0xFF_FFFF), (1, running));
+            }
+        });
     }
 }

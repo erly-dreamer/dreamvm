@@ -1,6 +1,5 @@
-//! A stacktrace leaves out a continuation into a module version that the
-//! multi-scheduler pool retired while a process still held it, instead of
-//! naming that position in the running module.
+//! A stacktrace leaves out a continuation into a module version that is gone,
+//! instead of naming that position in the running module.
 
 #![forbid(unsafe_code)]
 
@@ -10,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::DetachedTerm;
-use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
-use dreamvm_core_exec::MultiSchedulerPool;
+use dreamvm_core_code::{CodeLoadError, CodeServer};
+use dreamvm_core_exec::{CodeOnLoadFailure, MultiSchedulerPool};
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_test_toolchain::output_bounded;
 
@@ -88,13 +87,25 @@ fn stacktrace_omits_a_continuation_into_a_retired_caller() {
     // Let the process reach its receive inside the callee.
     std::thread::sleep(Duration::from_millis(200));
 
-    // Version 2 makes version 1 old; version 3 retires it while `pid` still
-    // holds a continuation into it.
-    for bytes in &caller[1..] {
+    // Version 2 makes version 1 old. Version 3 cannot replace it while `pid` still holds a
+    // continuation into it, so the test retires it by force.
+    let load = |bytes: &[u8]| {
         let module = load_beam_module(bytes, &atoms).unwrap();
         pool.load_beam_module(module, Duration::from_secs(5))
-            .expect("load a new caller version");
-    }
+    };
+    load(&caller[1]).expect("load a new caller version");
+    let refused = load(&caller[2]);
+    assert!(
+        matches!(
+            refused,
+            Err(CodeOnLoadFailure::Load(CodeLoadError::NotPurged))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    let name = atoms.intern("stk_caller");
+    pool.mutate_code_server(|cs| cs.purge(name, |_| 0));
+    load(&caller[2]).expect("load over the retired version");
     assert!(pool.send_external(
         pid,
         DetachedTerm::immediate(RawWord::atom(atoms.intern("go")))

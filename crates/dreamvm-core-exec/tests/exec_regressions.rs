@@ -452,13 +452,16 @@ fn refused_loading_batch_preserves_the_prepared_image() {
     let image = DetachedTerm::from_owner(&mut heap, bytes);
     let pid = sim.spawn_beam_mfa(MODULE, "load_after_refusal", &[image]);
     assert!(sim.shards[0].step_one_turn(1_000));
-    let (_, image, _, _) = sim.code_server.pop_staged_binary_load().unwrap_or_else(|| {
+    let load = sim.code_server.pop_staged_binary_load().unwrap_or_else(|| {
         panic!(
             "retry must queue an image, outcome {:?}",
             sim.completed_record(pid)
         )
     });
-    assert!(matches!(image, dreamvm_core_code::StagedImage::Decoded(_)));
+    assert!(matches!(
+        load.images.as_slice(),
+        [(_, dreamvm_core_code::StagedImage::Decoded(_))]
+    ));
 }
 
 /// An incident freezes an abnormal exit. `normal`, `shutdown`, and

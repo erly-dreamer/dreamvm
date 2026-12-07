@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,8 @@ use dreamvm_core_bif::dist_entries;
 use dreamvm_core_code::{
     CLOSURE_FLAG_HAS_MOD_ID, CodeEvent, CodeEventKind, CodeGen, CodeLoadError, CodeModule,
     CodeOpKind, CodeOpOutcome, CodeOpReceiptKey, CodeOpResult, CodeServer, FAULT_MAX_HEAP_KILLED,
-    FAULT_UNCAUGHT_EXCEPTION, MAX_ARG, NUM_F_REGS,
+    FAULT_UNCAUGHT_EXCEPTION, MAX_ARG, NUM_F_REGS, PurgeStep, StagedBinaryLoad, StagedCodeOp,
+    StagedImage,
 };
 use dreamvm_core_heap::literal_pool::ActiveLiteralArea;
 use dreamvm_core_heap::literal_release::CLA_SCAN_WORDS_PER_RED;
@@ -190,6 +191,19 @@ impl KernelTurnEvent {
     }
 }
 
+/// The code `beam`'s program counter belongs to. A spawned native call runs from a
+/// trampoline of its own, which no code server holds. The process's entry image may be
+/// another generation, so it does not stand in for code that is gone.
+fn running_code<'a>(
+    beam: &'a dreamvm_core_actor::BeamHome,
+    code_server: &'a CodeServer,
+) -> Option<&'a CodeModule> {
+    if beam.active_mod_id == u32::MAX {
+        return Some(&beam.module);
+    }
+    code_server.get_by_id(beam.active_mod_id)
+}
+
 /// The `{Module, Function, Arity}` of the function a process is in, if known
 /// (OTP's `p->current`).
 fn current_mfa(actor: &Actor, code_server: &CodeServer) -> Option<(u32, u32, u32)> {
@@ -205,9 +219,7 @@ fn current_mfa(actor: &Actor, code_server: &CodeServer) -> Option<(u32, u32, u32
     }
     match &actor.exec.home {
         ExecutionHome::Beam(beam) => {
-            let module = code_server
-                .get_by_id(beam.active_mod_id)
-                .unwrap_or(&beam.module);
+            let module = running_code(beam, code_server)?;
             module
                 .function_containing_pc(actor.hot.pc)
                 .map(|f| (module.name_atom, f.fun_atom, u32::from(f.arity)))
@@ -223,13 +235,11 @@ fn current_mfa(actor: &Actor, code_server: &CodeServer) -> Option<(u32, u32, u32
 fn never_ran(actor: &Actor, code_server: &CodeServer) -> bool {
     match &actor.exec.home {
         ExecutionHome::Beam(beam) => {
-            let module = code_server
-                .get_by_id(beam.active_mod_id)
-                .unwrap_or(&beam.module);
             actor.hot.total_reds == 0
                 && beam.call_frames.is_empty()
                 && beam.saved_words.is_empty()
-                && module.find_function_by_entry_pc(actor.hot.pc).is_some()
+                && running_code(beam, code_server)
+                    .is_some_and(|code| code.find_function_by_entry_pc(actor.hot.pc).is_some())
         }
         _ => false,
     }
@@ -4760,8 +4770,8 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
         // controllers, so that check never passes here.
         ("create_dist_channel", 3) => Some(Ok(RawWord::atom(ATOM_BADARG))),
         // `erts_internal:purge_module/2` (`beam_bif_load.c`): one module at a time is prepared,
-        // as ERTS keeps a single `purge_state`; `complete` drops its old code through the code
-        // coordinator, and the caller re-executes this call to read the outcome.
+        // as ERTS keeps a single `purge_state`. The code coordinator takes each step, and the
+        // caller re-executes this call to read the outcome.
         ("purge_module", 2) => {
             // Only the system code purger may drive a purge (`EXC_NOTSUP` otherwise).
             if kctx.dir.whereis_name(atoms.intern("erts_code_purger")) != Some(env.self_pid) {
@@ -4796,46 +4806,37 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                 )))
             };
             match atoms.resolve(op_a).as_deref() {
-                Some("prepare" | "prepare_on_load") => {
-                    if cs.purge_prepared().is_some() {
-                        return badarg(env);
-                    }
-                    // A failed `on_load` image never reaches `old` here: the coordinator
-                    // discards it, so `prepare_on_load` has nothing to purge.
-                    let has_old = atoms.resolve(op_a).as_deref() == Some("prepare")
-                        && cs.old_id_of(mod_a).is_some();
-                    if has_old {
-                        cs.set_purge_prepared(Some(mod_a));
-                    }
-                    Some(Ok(bool_word(has_old)))
-                }
-                Some("abort") => {
-                    if cs.purge_prepared() != Some(mod_a) {
-                        return badarg(env);
-                    }
-                    cs.set_purge_prepared(None);
+                // A failed `on_load` image never reaches `old`: the coordinator discards it.
+                Some("prepare_on_load") if cs.purge_prepared().is_none() => {
                     Some(Ok(RawWord::atom(ATOM_FALSE)))
                 }
-                Some("complete") => {
-                    if cs.purge_prepared() != Some(mod_a) {
-                        return badarg(env);
-                    }
+                Some(op @ ("prepare" | "abort" | "complete")) => {
+                    let step = match op {
+                        "prepare" => PurgeStep::Prepare,
+                        "abort" => PurgeStep::Abort,
+                        _ => PurgeStep::Complete,
+                    };
                     let outcome = match poll_code_op(env, cs, pc, CodeOpKind::Purge) {
                         Ok(Some(outcome)) => outcome,
                         Ok(None) => {
+                            let expected = (step != PurgeStep::Prepare).then_some(mod_a);
+                            if cs.purge_prepared() != expected {
+                                return badarg(env);
+                            }
                             let receipt = stage_code_op(env, cs, CodeOpKind::Purge, mod_a, None);
-                            cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::Purge {
+                            cs.enqueue_code_op(StagedCodeOp::Purge {
                                 module: mod_a,
                                 receipt,
+                                step,
                             });
                             return Some(Err(Err(await_code_op(env, pc, mod_a))));
                         }
                         Err(turn) => return Some(Err(Err(turn))),
                     };
-                    cs.set_purge_prepared(None);
-                    Some(Ok(bool_word(
-                        outcome == dreamvm_core_code::CodeOpOutcome::Purged,
-                    )))
+                    Some(Ok(bool_word(matches!(
+                        outcome,
+                        CodeOpOutcome::PurgePrepared | CodeOpOutcome::Purged
+                    ))))
                 }
                 _ => badarg(env),
             }
@@ -8931,8 +8932,7 @@ pub type CustomBeamFactory = Arc<dyn Fn() -> CustomBeamRunner + Send + Sync>;
 
 /// A pool scheduler's subscription to the pool's published `CodeServer`.
 struct CodePublication {
-    latest: Arc<RwLock<Arc<CodeServer>>>,
-    version: Arc<AtomicU64>,
+    coord: Arc<CodeCoordinator>,
     /// The version `SchedulerShard::code_server` holds.
     seen: u64,
 }
@@ -9292,6 +9292,15 @@ impl SchedulerShard {
         }
     }
 
+    /// Whether a process here runs or would return into generation `mod_id`. A queued or
+    /// deferred spawn holds none: it picks its code when the process starts.
+    fn holds_mod_id(&self, mod_id: u32) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|actor| actor.holds_mod_id(mod_id))
+    }
+
     /// The index here of `pid`'s process, if it runs on this scheduler.
     pub fn local_index(&self, pid: RawWord) -> Option<u32> {
         let (sched, _, idx) = pid.as_pid()?;
@@ -9322,8 +9331,12 @@ impl SchedulerShard {
     /// The scheduler the process at `slot_idx` is bound to, when that is not
     /// this one and it can move there now: a BEAM process between turns, with
     /// no timeout armed on this scheduler's timer wheel. A Rust process running
-    /// BEAM code keeps its scheduler, which its native side is attached to.
+    /// BEAM code keeps its scheduler, which its native side is attached to. No process
+    /// moves while a purge looks for users of old code ([`PurgeBarrier`]).
     fn bound_elsewhere(&self, slot_idx: u32) -> Option<u16> {
+        if self.code_server.is_purging() {
+            return None;
+        }
         let actor = self.slots.get(slot_idx as usize)?.as_ref()?;
         let bound = actor.exec.cold_suspended.as_ref()?.bound_scheduler;
         let dest = bound.checked_sub(1)?;
@@ -9355,10 +9368,12 @@ impl SchedulerShard {
                     if let Some(dest) = bound.checked_sub(1) {
                         if dest == self.sched_id || !Self::can_emigrate_actor(actor) {
                             Err(true)
+                        } else if self.code_server.is_purging() {
+                            Err(false)
                         } else {
                             Ok(dest)
                         }
-                    } else if Self::can_emigrate_actor(actor) {
+                    } else if Self::can_emigrate_actor(actor) && !self.code_server.is_purging() {
                         let dest = ((usize::from(self.sched_id) + self.rr_evacuate as usize)
                             % online) as u16;
                         self.rr_evacuate = self.rr_evacuate.wrapping_add(1);
@@ -9393,6 +9408,14 @@ impl SchedulerShard {
             self.dir.shards[self.sched_id as usize].release_guest_slot(slot_idx, generation);
         }
         self.dir.shards[dest as usize].post_immigrant(actor);
+        // Counted once posted, so a purge that starts later finds the process there.
+        if let Some(publication) = &self.code_publication {
+            publication
+                .coord
+                .barrier
+                .emigrations
+                .fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Takes in a process [`Self::emigrate`] moved here: at its pid's own index
@@ -9619,15 +9642,9 @@ impl SchedulerShard {
                 None => unreachable!("a closure spawn copied its fun above"),
             },
             SpawnTarget::BeamOnLoad {
-                mod_atom,
-                mod_id,
-                entry_pc,
+                mod_id, entry_pc, ..
             } => {
-                if let Some(mod_arc) = self
-                    .code_server
-                    .get_pending(mod_atom)
-                    .or_else(|| self.code_server.get_arc_by_id(mod_id))
-                {
+                if let Some(mod_arc) = self.code_server.get_arc_by_id(mod_id) {
                     let mut actor =
                         Actor::new_beam(req.pid, Arc::clone(mod_arc), req.young_cap, req.old_cap);
                     actor
@@ -10144,7 +10161,7 @@ impl SchedulerShard {
         } else {
             u64::MAX - 2
         };
-        if mod_pc_key == u64::MAX || ps.cur_mod_pc.load(Ordering::Relaxed) != mod_pc_key {
+        let current = (mod_pc_key == u64::MAX || !ps.is_at_mod_pc(mod_pc_key)).then(|| {
             let cur_mfa = if is_hib {
                 let erl_a = self.atoms.intern("erlang");
                 let hib_a = self.atoms.intern("hibernate");
@@ -10153,11 +10170,8 @@ impl SchedulerShard {
                 let (m_atom, f_atom, arity) = parked.trap_mfa;
                 Some((m_atom, f_atom, i16::from(arity)))
             } else if let ExecutionHome::Beam(beam) = &actor.exec.home {
-                let m = self
-                    .code_server
-                    .get_by_id(beam.active_mod_id)
-                    .unwrap_or(&beam.module);
-                m.current_mfa(actor.hot.pc)
+                running_code(beam, &self.code_server)
+                    .and_then(|code| code.current_mfa(actor.hot.pc))
                     .map(|(m_atom, f_atom, arity)| (m_atom, f_atom, i16::from(arity)))
             } else if let Some(dreamvm_core_actor::ParkedActivation::Beam(b)) =
                 cold.and_then(|c| c.caller_frames.last())
@@ -10177,14 +10191,14 @@ impl SchedulerShard {
                 });
                 Some((mod_a, fn_a, -1i16))
             };
-            ps.set_current_mfa(cur_mfa);
-            ps.cur_mod_pc.store(mod_pc_key, Ordering::Relaxed);
-        }
+            (mod_pc_key, cur_mfa)
+        });
         let has_parked_beam = cold.is_some_and(|c| {
             c.caller_frames
                 .iter()
                 .any(|f| matches!(f, dreamvm_core_actor::ParkedActivation::Beam(_)))
         });
+        let mut frames = dreamvm_core_actor::kernel::ParkedFrames::NONE;
         if matches!(actor.exec.home, ExecutionHome::Beam(_)) || has_parked_beam {
             let mut bloom = 0u64;
             let mut top_caller = u64::MAX;
@@ -10234,28 +10248,14 @@ impl SchedulerShard {
                     }
                 }
             }
-            for (i, &m) in exact_mods.iter().enumerate() {
-                if ps.parked_frame_mods[i].load(Ordering::Relaxed) != m {
-                    ps.parked_frame_mods[i].store(m, Ordering::Release);
-                }
-            }
-            if ps.parked_frame_overflow.load(Ordering::Relaxed) != overflow {
-                ps.parked_frame_overflow.store(overflow, Ordering::Release);
-            }
-            if ps.frame_mod_bloom.load(Ordering::Relaxed) != bloom {
-                ps.frame_mod_bloom.store(bloom, Ordering::Release);
-            }
-            if ps.parked_caller_mod_pc.load(Ordering::Relaxed) != top_caller {
-                ps.parked_caller_mod_pc.store(top_caller, Ordering::Release);
-            }
-        } else if ps.frame_mod_bloom.load(Ordering::Relaxed) != 0 {
-            for cell in &ps.parked_frame_mods {
-                cell.store(u32::MAX, Ordering::Release);
-            }
-            ps.parked_frame_overflow.store(false, Ordering::Release);
-            ps.frame_mod_bloom.store(0, Ordering::Release);
-            ps.parked_caller_mod_pc.store(u64::MAX, Ordering::Release);
+            frames = dreamvm_core_actor::kernel::ParkedFrames {
+                bloom,
+                caller_mod_pc: top_caller,
+                mods: exact_mods,
+                overflow,
+            };
         }
+        ps.publish_code_position(current, frames);
         let heap_words = actor.exec.heap.total_heap_words() as u64;
         if ps.total_heap_words.load(Ordering::Relaxed) != heap_words {
             ps.total_heap_words.store(heap_words, Ordering::Release);
@@ -10645,10 +10645,9 @@ impl SchedulerShard {
         let Some(publication) = &mut self.code_publication else {
             return;
         };
-        let version = publication.version.load(Ordering::Acquire);
+        let version = publication.coord.version.load(Ordering::Acquire);
         if version != publication.seen {
-            self.code_server =
-                Arc::clone(&publication.latest.read().unwrap_or_else(|e| e.into_inner()));
+            self.code_server = publication.coord.latest();
             publication.seen = version;
         }
     }
@@ -10738,13 +10737,14 @@ impl SchedulerShard {
                 cold.hibernated = None;
             }
             // A process bound to an offline scheduler waits for it, as on OTP; unbound
-            // ones keep running because a pid names its scheduler.
+            // ones keep running because a pid names its scheduler. One that a purge keeps
+            // from moving to its own scheduler runs here meanwhile.
             if self.sched_id != 0
-                && actor
-                    .exec
-                    .cold_suspended
-                    .as_ref()
-                    .is_some_and(|cold| cold.bound_scheduler != 0)
+                && actor.exec.cold_suspended.as_ref().is_some_and(|cold| {
+                    cold.bound_scheduler != 0
+                        && (cold.bound_scheduler == self.sched_id + 1
+                            || !self.code_server.is_purging())
+                })
                 && usize::from(self.sched_id) >= self.dir.online_schedulers()
             {
                 self.offline_bound.push(slot_idx);
@@ -13098,6 +13098,15 @@ impl SchedulerShard {
         {
             self.dir.shards[self.sched_id as usize].dec_dirty_waiters();
         }
+        if let Some(op) = actor
+            .exec
+            .cold_suspended
+            .as_deref()
+            .and_then(|cold| cold.pending_code_op)
+        {
+            self.code_server
+                .discard_code_op_outcome(op.receipt_key(actor.hot.pid.0));
+        }
         // A traced process's tracers stop counting for `trace/3`'s one-tracer rule.
         if actor
             .exec
@@ -14235,7 +14244,9 @@ impl SimCluster {
     }
 
     pub fn clear_halt_status(&mut self) {
-        self.halt_status = None;
+        if self.halt_status.take().is_some() {
+            self.abandon_on_loads();
+        }
         for shard in &mut self.shards {
             shard.halt_status = None;
         }
@@ -15207,25 +15218,41 @@ impl SimCluster {
     /// Follows the image [`Self::stage_beam_on_load`] just staged until `owner` has run its
     /// `on_load` function.
     fn track_on_load(&mut self, module: u32, owner: RawWord, requester: OnLoadRequester) {
+        let Some(mod_id) = self.code_server.pending_id_owned_by(module, owner) else {
+            return;
+        };
         self.active_on_loads.push(ActiveOnLoad {
             module,
-            mod_id: self.code_server.pending_id_of(module),
+            mod_id,
             owner,
             requester,
         });
     }
 
+    /// Discards the images whose `on_load` function a halt interrupted.
+    fn abandon_on_loads(&mut self) {
+        for active in core::mem::take(&mut self.active_on_loads) {
+            self.abort_call_actor(active.owner);
+            self.mutate_code_server(|cs| cs.finish_on_load(active.module, active.mod_id, false));
+            if let OnLoadRequester::Load(Some(receipt)) = active.requester {
+                active.load_answer(receipt, false).record(&self.code_server);
+            }
+            for shard in &mut self.shards {
+                shard.wake_on_load_waiters(active.module);
+                shard.wake_load_binary_waiters(active.module, false);
+            }
+        }
+    }
+
     /// Processes completed `-on_load` hooks, staged `code:load_binary/3` payloads, and lazy
     /// `.beam` autoload requests between turns (`0` locks on the hot turn path).
     pub fn service_code_traps(&mut self) -> bool {
-        if self.halt_status.is_some() {
-            return false;
+        if let Some(code) = self.shards.iter().find_map(|shard| shard.halt_status) {
+            self.halt_status.get_or_insert(code);
         }
-        for shard in &self.shards {
-            if let Some(code) = shard.halt_status {
-                self.halt_status = Some(code);
-                return false;
-            }
+        if self.halt_status.is_some() {
+            self.abandon_on_loads();
+            return false;
         }
 
         let mut progressed = false;
@@ -15234,7 +15261,7 @@ impl SimCluster {
         let mut idx = 0usize;
         while idx < self.active_on_loads.len() {
             let active = self.active_on_loads[idx];
-            if self.has_completed_record(active.owner) {
+            if self.is_completed_waiter_ready(active.owner) {
                 self.active_on_loads.swap_remove(idx);
                 let loaded = self
                     .finish_staged_on_load(active.module, active.owner)
@@ -15254,55 +15281,29 @@ impl SimCluster {
         }
 
         // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-        while let Some((mod_atom, image, receipt, defer_on_load)) =
-            self.code_server.pop_staged_binary_load()
+        while let Some(StagedBinaryLoad {
+            images,
+            receipt,
+            finish_loading,
+        }) = self.code_server.pop_staged_binary_load()
         {
             progressed = true;
-            let staged = match image.into_module(&self.atoms, self.code_server.load_options()) {
-                Ok(code_mod) => {
-                    if self.code_server.old_id_of(mod_atom).is_some() {
-                        let _ = self.soft_purge(&self.atoms.resolve(mod_atom).unwrap_or_default());
-                    }
-                    if defer_on_load && code_mod.on_load_entry_pc.is_some() {
-                        // `finish_loading/1`: the caller runs `on_load` and finishes the load.
-                        self.mutate_code_server(|cs| cs.stage_on_load(code_mod, RawWord::nil()))
-                            .map(|(pend_id, _)| (Some(pend_id), CodeOpOutcome::OnLoadPending))
-                            .map_err(refused_load_outcome)
-                    } else {
-                        match self.stage_beam_on_load(code_mod) {
-                            Ok(Some(owner_pid)) => {
-                                self.track_on_load(
-                                    mod_atom,
-                                    owner_pid,
-                                    OnLoadRequester::Load(receipt),
-                                );
-                                for shard in &mut self.shards {
-                                    shard.wake_load_binary_waiters(mod_atom, true);
-                                }
-                                continue;
-                            }
-                            Ok(None) => Ok((
-                                self.code_server.active_id_of(mod_atom),
-                                CodeOpOutcome::Loaded,
-                            )),
-                            Err(error) => Err(refused_load_outcome(error)),
-                        }
-                    }
-                }
-                Err(_) => Err(CodeOpOutcome::Refused),
+            let Some(&(first, _)) = images.first() else {
+                continue;
             };
-            if let Some(receipt) = receipt {
-                let (generation, outcome) = staged.unwrap_or_else(|refused| (None, refused));
-                CodeOpAnswer {
-                    receipt,
-                    module: mod_atom,
-                    generation,
-                    outcome,
-                }
-                .record(&self.code_server);
+            let options = self.code_server.load_options();
+            let staged = match decode_images(images, &self.atoms, options) {
+                Ok(modules) => self.install_staged(modules, receipt, finish_loading),
+                Err(refused) => Some(Err(refused)),
+            };
+            // Otherwise the caller waits for the module's `on_load` function.
+            if let Some(staged) = staged
+                && let Some(receipt) = receipt
+            {
+                CodeOpAnswer::of_load(receipt, first, staged).record(&self.code_server);
             }
             for shard in &mut self.shards {
-                shard.wake_load_binary_waiters(mod_atom, false);
+                shard.wake_load_binary_waiters(first, staged.is_none());
             }
         }
 
@@ -15310,55 +15311,20 @@ impl SimCluster {
         while let Some(op) = self.code_server.pop_staged_code_op() {
             progressed = true;
             let answer = match op {
-                dreamvm_core_code::StagedCodeOp::Delete { module, receipt } => {
-                    let outcome = self.code_server.delete_module_outcome(module);
-                    let generation = (outcome == CodeOpOutcome::Deleted)
-                        .then(|| self.code_server.active_id_of(module))
-                        .flatten();
-                    if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
-                        let _ = self.mutate_code_server(|cs| cs.delete_module(module));
-                    }
-                    CodeOpAnswer {
-                        receipt,
-                        module,
-                        generation,
-                        outcome,
-                    }
-                }
-                dreamvm_core_code::StagedCodeOp::Purge { module, receipt } => {
-                    let generation = self.code_server.old_id_of(module);
-                    let outcome = if generation.is_some() {
-                        let _ = self.mutate_code_server(|cs| cs.purge(module, |_| 0));
-                        dreamvm_core_code::CodeOpOutcome::Purged
-                    } else {
-                        dreamvm_core_code::CodeOpOutcome::NoOldCode
-                    };
-                    CodeOpAnswer {
-                        receipt,
-                        module,
-                        generation,
-                        outcome,
-                    }
-                }
-                dreamvm_core_code::StagedCodeOp::FinishOnLoad {
+                StagedCodeOp::Purge {
                     module,
                     receipt,
-                    expected_gen,
-                    keep,
-                } => {
-                    let outcome =
-                        self.mutate_code_server(|cs| cs.finish_on_load(module, expected_gen, keep));
-                    if outcome != CodeOpOutcome::Refused {
+                    step,
+                } => self.take_purge_step(module, receipt, step),
+                op => {
+                    let (answer, settled_on_load) =
+                        self.mutate_code_server(|cs| apply_code_op(cs, op));
+                    if settled_on_load {
                         for shard in &mut self.shards {
-                            shard.wake_on_load_waiters(module);
+                            shard.wake_on_load_waiters(answer.module);
                         }
                     }
-                    CodeOpAnswer {
-                        receipt,
-                        module,
-                        generation: Some(expected_gen),
-                        outcome,
-                    }
+                    answer
                 }
             };
             answer.record(&self.code_server);
@@ -15405,55 +15371,15 @@ impl SimCluster {
                 }
                 continue;
             }
-            let Some(mod_name) = self.atoms.resolve(mod_atom) else {
-                self.code_server.mark_autoload_failed(mod_atom);
-                for shard in &mut self.shards {
-                    shard.wake_autoload_waiters(mod_atom, false);
-                }
-                continue;
-            };
             let mut moved_to_on_load = false;
-            if let Some(bytes) = self.code_server.fetch_autoload_bytes(mod_atom, &mod_name) {
-                let load_opts = self.code_server.load_options();
-                let decoded = self
-                    .code_server
-                    .take_prelowered_for_bytes(&bytes, load_opts)
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        dreamvm_core_code::beam_loader::load_beam_module_with(
-                            &bytes,
-                            &self.atoms,
-                            load_opts,
-                        )
-                    });
-                match decoded {
-                    Ok(code_mod) => {
-                        if code_mod.name_atom != mod_atom {
-                            // The loaded bytes name another module: the requested
-                            // identity is a failed autoload, and nothing stages
-                            // under either name (the worker pool resolves the
-                            // same boundary exclusively).
-                            self.code_server.mark_autoload_failed(mod_atom);
-                        } else {
-                            match self.stage_beam_on_load(code_mod) {
-                                Ok(Some(owner_pid)) => {
-                                    self.track_on_load(
-                                        mod_atom,
-                                        owner_pid,
-                                        OnLoadRequester::Autoload,
-                                    );
-                                    moved_to_on_load = true;
-                                }
-                                Ok(None) => {}
-                                Err(_) => {
-                                    self.code_server.mark_autoload_failed(mod_atom);
-                                }
-                            }
-                        }
+            if let Some(module) = fetch_autoload_module(&self.code_server, &self.atoms, mod_atom) {
+                match self.stage_beam_on_load(module) {
+                    Ok(Some(owner_pid)) => {
+                        self.track_on_load(mod_atom, owner_pid, OnLoadRequester::Autoload);
+                        moved_to_on_load = true;
                     }
-                    Err(_) => {
-                        self.code_server.mark_autoload_failed(mod_atom);
-                    }
+                    Ok(None) => {}
+                    Err(_) => self.code_server.mark_autoload_failed(mod_atom),
                 }
             }
             for shard in &mut self.shards {
@@ -15796,17 +15722,27 @@ impl SimCluster {
             return Ok((name_atom, None));
         };
 
+        let owner_pid = self.stage_on_load_owner(mod_in, epc)?;
+        Ok((name_atom, Some(owner_pid)))
+    }
+
+    /// Stages `mod_in` and starts the process that runs its `on_load` function at `epc`.
+    fn stage_on_load_owner(
+        &mut self,
+        mod_in: CodeModule,
+        epc: u32,
+    ) -> Result<RawWord, CodeLoadError> {
         let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
-        self.watch_result(owner_pid);
         let staged = self.mutate_code_server(|cs| cs.stage_on_load(mod_in, owner_pid));
         let (pend_id, pend_arc) = match staged {
             Ok(pair) => pair,
             Err(e) => {
-                self.discard_completed_record(owner_pid);
                 self.dir.release_pid(owner_pid);
                 return Err(e);
             }
         };
+        // Watched once staged, so only an owner that runs leaves a record.
+        self.watch_result(owner_pid);
 
         let shard = &mut self.shards[sched_id as usize];
         shard.register_active_slot(slot_idx);
@@ -15827,7 +15763,7 @@ impl SimCluster {
         actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
         shard.slots[slot_idx as usize] = Some(actor);
         shard.run_queue.push_back(slot_idx);
-        Ok((name_atom, Some(owner_pid)))
+        Ok(owner_pid)
     }
 
     /// Consumes `owner_pid`'s completion record and verifies that `-on_load` returned `ok`.
@@ -15889,83 +15825,37 @@ impl SimCluster {
         }
         let name_atom = mod_in.name_atom;
         let Some(epc) = mod_in.on_load_entry_pc else {
-            self.mutate_code_server(|cs| {
-                cs.stage_on_load(mod_in, RawWord::nil())?;
-                cs.commit_on_load(name_atom)?;
-                Ok(())
-            })?;
+            self.mutate_code_server(|cs| cs.load_together(vec![mod_in]))?;
             for shard in &mut self.shards {
                 shard.wake_on_load_waiters(name_atom);
             }
             return Ok(None);
         };
-
-        let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
-
-        self.watch_result(owner_pid);
-        let staged = self.mutate_code_server(|cs| cs.stage_on_load(mod_in, owner_pid));
-        let (pend_id, pend_arc) = match staged {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.dir.release_pid(owner_pid);
-                return Err(e);
-            }
-        };
-
-        let shard = &mut self.shards[sched_id as usize];
-        shard.register_active_slot(slot_idx);
-        let mut actor = Actor::new_beam(
-            owner_pid,
-            pend_arc,
-            shard.default_young_cap,
-            shard.default_old_cap,
-        );
-        actor
-            .exec
-            .heap
-            .adopt_literals(&self.code_server.global_literals());
-        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
-            beam.active_mod_id = pend_id;
-        }
-        actor.hot.pc = epc;
-        actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
-        shard.slots[slot_idx as usize] = Some(actor);
-        shard.run_queue.push_back(slot_idx);
-        Ok(Some(owner_pid))
+        self.stage_on_load_owner(mod_in, epc).map(Some)
     }
 
     /// Commits or rolls back a staged `on_load` transaction based on `owner_pid`'s completion
     /// record (`ok` -> `commit_on_load`; non-`ok` or crash -> `abort_on_load`), waking any
-    /// parked first-load external callers!
+    /// parked first-load external callers! Consumes the record. An owner still running is
+    /// killed with its image.
     pub fn finish_staged_on_load(
         &mut self,
         mod_atom: u32,
         owner_pid: RawWord,
     ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
-        let Some(rec) = self.completed_record(owner_pid) else {
+        let record = self.take_completed_record(owner_pid);
+        let loaded = record.as_ref().is_some_and(on_load_returned_ok);
+        let pending = self.code_server.pending_id_owned_by(mod_atom, owner_pid);
+        let current = pending.and_then(|mod_id| {
             self.mutate_code_server(|cs| {
-                cs.abort_on_load(mod_atom);
-            });
-            for shard in &mut self.shards {
-                shard.wake_on_load_waiters(mod_atom);
-            }
-            return Err(CodeOnLoadFailure::TimedOut);
-        };
-        let res = if rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK) {
-            self.mutate_code_server(|cs| {
-                cs.commit_on_load(mod_atom).map_err(CodeOnLoadFailure::Load)
+                (cs.finish_on_load(mod_atom, mod_id, loaded) == CodeOpOutcome::Loaded)
+                    .then(|| cs.get_active(mod_atom).map(Arc::clone))?
             })
-        } else if let Some(ret) = rec.normal_return {
-            self.mutate_code_server(|cs| {
-                cs.abort_on_load(mod_atom);
-            });
-            Err(CodeOnLoadFailure::ReturnedNonOk(ret))
-        } else {
-            self.mutate_code_server(|cs| {
-                cs.abort_on_load(mod_atom);
-            });
-            Err(CodeOnLoadFailure::Crashed(rec.exit_reason))
-        };
+        });
+        if record.is_none() {
+            self.abort_call_actor(owner_pid);
+        }
+        let res = on_load_result(record, current);
         for shard in &mut self.shards {
             shard.wake_on_load_waiters(mod_atom);
         }
@@ -16038,24 +15928,115 @@ impl SimCluster {
 
     /// OTP `code:soft_purge/1`: purges `old` iff zero live actors hold `old_mod_id`.
     pub fn soft_purge(&mut self, mod_name: &str) -> bool {
+        let mod_atom = self.atoms.intern(mod_name);
+        self.soft_purge_atom(mod_atom)
+    }
+
+    fn soft_purge_atom(&mut self, mod_atom: u32) -> bool {
         for shard in &mut self.shards {
             shard.drain_spawns_and_signals();
         }
-        let mod_atom = self.atoms.intern(mod_name);
         let Some(old_id) = self.code_server.old_id_of(mod_atom) else {
             return true;
         };
-        let lingering = self.shards.iter().any(|shard| {
-            shard
-                .slots
-                .iter()
-                .flatten()
-                .any(|actor| actor.holds_mod_id(old_id))
-        });
-        if lingering {
+        if self.shards.iter().any(|shard| shard.holds_mod_id(old_id)) {
             return false;
         }
         self.mutate_code_server(|cs| cs.soft_purge(mod_atom, |_| false))
+    }
+
+    /// Installs the modules of one staged load. `None` when their `on_load` function has
+    /// started and its outcome answers `receipt`.
+    fn install_staged(
+        &mut self,
+        mut modules: Vec<CodeModule>,
+        receipt: Option<CodeOpReceiptKey>,
+        finish_loading: bool,
+    ) -> Option<Result<LoadedGeneration, CodeOpOutcome>> {
+        if let [module] = modules.as_slice() {
+            let name = module.name_atom;
+            if !finish_loading && self.code_server.load_purges(name, receipt) {
+                let _ = self.soft_purge_atom(name);
+            }
+            if module.on_load_entry_pc.is_some() {
+                let module = modules.remove(0);
+                return match if finish_loading {
+                    self.mutate_code_server(|cs| cs.stage_on_load(module, RawWord::nil()))
+                        .map(|(mod_id, _)| Some((mod_id, CodeOpOutcome::OnLoadPending)))
+                } else {
+                    self.stage_beam_on_load(module).map(|owner| {
+                        if let Some(owner) = owner {
+                            self.track_on_load(name, owner, OnLoadRequester::Load(receipt));
+                        }
+                        None
+                    })
+                } {
+                    Ok(staged) => staged.map(Ok),
+                    Err(error) => Some(Err(refused_load_outcome(error))),
+                };
+            }
+        }
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        Some(
+            match self.mutate_code_server(|cs| cs.load_together(modules)) {
+                Ok(loaded) => {
+                    for &(name, _) in &loaded {
+                        for shard in &mut self.shards {
+                            shard.wake_on_load_waiters(name);
+                        }
+                    }
+                    Ok((loaded[0].1, CodeOpOutcome::Loaded))
+                }
+                Err(error) => Err(refused_load_outcome(error)),
+            },
+        )
+    }
+
+    /// Takes one step of a purge. Every scheduler is between turns here, so each sees a
+    /// closed generation at once.
+    fn take_purge_step(
+        &mut self,
+        module: u32,
+        receipt: CodeOpReceiptKey,
+        step: PurgeStep,
+    ) -> CodeOpAnswer {
+        let generation = self.code_server.old_id_of(module);
+        let outcome = match (step, generation) {
+            (PurgeStep::Abort, _) => {
+                if let Some(old_id) = generation {
+                    self.mutate_code_server(|cs| cs.abort_purge(old_id));
+                }
+                CodeOpOutcome::NotPurged
+            }
+            (_, None) => CodeOpOutcome::NoOldCode,
+            (PurgeStep::Prepare, Some(_)) => {
+                self.mutate_code_server(|cs| cs.begin_purge(module));
+                CodeOpOutcome::PurgePrepared
+            }
+            (PurgeStep::Soft, _) if self.code_server.purge_prepared() == Some(module) => {
+                CodeOpOutcome::NotPurged
+            }
+            (PurgeStep::Complete | PurgeStep::Soft, Some(old_id)) => {
+                if self.soft_purge_atom(module) {
+                    CodeOpOutcome::Purged
+                } else {
+                    self.mutate_code_server(|cs| cs.abort_purge(old_id));
+                    CodeOpOutcome::NotPurged
+                }
+            }
+        };
+        if step != PurgeStep::Soft {
+            self.code_server
+                .set_purge_prepared((outcome == CodeOpOutcome::PurgePrepared).then_some(module));
+        }
+        CodeOpAnswer {
+            receipt,
+            module,
+            generation,
+            outcome,
+        }
     }
 
     /// OTP `code:purge/1`: kills all lingering actors holding `old_mod_id` with reason `:killed`,
@@ -16156,10 +16137,7 @@ struct PoolWorkerSpawner {
     atoms: Arc<AtomTable>,
     flight_ring: Arc<FlightRing>,
     default_gates: Arc<AtomicU32>,
-    latest_cs: Arc<RwLock<Arc<CodeServer>>>,
-    cs_version: Arc<AtomicU64>,
-    code_coord: Arc<Mutex<Vec<ActiveOnLoad>>>,
-    has_active_on_loads: Arc<AtomicBool>,
+    code: Arc<CodeCoordinator>,
     beam_factory: Arc<RwLock<Option<CustomBeamFactory>>>,
     factory_version: Arc<AtomicU64>,
     halt_status: Arc<AtomicI64>,
@@ -16183,11 +16161,11 @@ impl PoolWorkerSpawner {
         let count = self.count;
         let reduction_budget = self.reduction_budget;
         let dir_c = Arc::clone(&self.dir);
-        let init_cs = Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()));
-        let latest_cs_c = Arc::clone(&self.latest_cs);
-        let cs_ver_c = Arc::clone(&self.cs_version);
-        let coord_c = Arc::clone(&self.code_coord);
-        let has_on_loads_c = Arc::clone(&self.has_active_on_loads);
+        // Pairs with `PurgeBarrier::arm`: a purge that does not see this worker started
+        // closed its generation in the view read here.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let init_cs = self.code.latest();
+        let coord_c = Arc::clone(&self.code);
         let factory_c = Arc::clone(&self.beam_factory);
         let factory_ver_c = Arc::clone(&self.factory_version);
         let halt_c = Arc::clone(&self.halt_status);
@@ -16215,8 +16193,7 @@ impl PoolWorkerSpawner {
                 });
                 shard.done_pair = Some(Arc::clone(&done_c));
                 shard.code_publication = Some(CodePublication {
-                    latest: Arc::clone(&latest_cs_c),
-                    version: Arc::clone(&cs_ver_c),
+                    coord: Arc::clone(&coord_c),
                     seen: 0,
                 });
                 dreamvm_core_actor::kernel::scheduler_thread::enter(i as u32 + 1);
@@ -16268,6 +16245,8 @@ impl PoolWorkerSpawner {
                         }
                     }
 
+                    coord_c.barrier.acknowledge(&mut shard);
+
                     if shard.code_server.resources.pending_count() > 0 {
                         drain_resource_finalizers(&dir_c, &shard.code_server.resources);
                     }
@@ -16300,6 +16279,7 @@ impl PoolWorkerSpawner {
                             Ordering::AcqRel,
                             Ordering::Relaxed,
                         );
+                        coord_c.abandon();
                         for s in &dir_c.shards {
                             s.doorbell.notify();
                         }
@@ -16315,19 +16295,11 @@ impl PoolWorkerSpawner {
                         })
                         || shard.code_server.has_staged_binary_loads()
                         || shard.code_server.has_staged_code_ops()
-                        || has_on_loads_c.load(Ordering::Acquire);
+                        || coord_c.has_on_loads.load(Ordering::Acquire)
+                        || coord_c.barrier.ready.load(Ordering::Acquire);
 
                     if needs_code_service {
-                        pool_service_code_traps(
-                            &mut shard,
-                            &dir_c,
-                            &atoms_c,
-                            &latest_cs_c,
-                            &cs_ver_c,
-                            &coord_c,
-                            &has_on_loads_c,
-                            &results_c,
-                        );
+                        pool_service_code_traps(&mut shard, &coord_c);
                     }
 
                     if stepped || shard.has_work() {
@@ -16445,9 +16417,7 @@ pub struct MultiSchedulerPool {
     pub dir: Arc<PidSlotDirectory>,
     pub flight_ring: Arc<FlightRing>,
     pub default_gates: Arc<AtomicU32>,
-    latest_cs: Arc<RwLock<Arc<CodeServer>>>,
-    cs_version: Arc<AtomicU64>,
-    code_coord: Arc<Mutex<Vec<ActiveOnLoad>>>,
+    code: Arc<CodeCoordinator>,
     beam_factory: Arc<RwLock<Option<CustomBeamFactory>>>,
     factory_version: Arc<AtomicU64>,
     halt_status: Arc<AtomicI64>,
@@ -16477,15 +16447,20 @@ impl MultiSchedulerPool {
         let flight_ring = Arc::new(FlightRing::with_capacity_pow2(1024));
         let default_gates = Arc::new(AtomicU32::new(0));
         let latest_cs = Arc::new(RwLock::new(Arc::clone(&code_server)));
-        let cs_version = Arc::new(AtomicU64::new(1));
-        let code_coord: Arc<Mutex<Vec<ActiveOnLoad>>> = Arc::new(Mutex::new(Vec::new()));
-        let has_active_on_loads = Arc::new(AtomicBool::new(false));
         let beam_factory: Arc<RwLock<Option<CustomBeamFactory>>> = Arc::new(RwLock::new(None));
         let factory_version = Arc::new(AtomicU64::new(0));
         let halt_status = Arc::new(AtomicI64::new(NO_HALT_STATUS));
         let done_pair = Arc::new((Mutex::new(()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let results: SharedCompletedRecords = Arc::default();
+        let code = Arc::new(CodeCoordinator::new(
+            latest_cs,
+            &dir,
+            &atoms,
+            &results,
+            &done_pair,
+            Vec::new(),
+        ));
 
         let worker_spawner = Arc::new(PoolWorkerSpawner {
             count,
@@ -16494,10 +16469,7 @@ impl MultiSchedulerPool {
             atoms: Arc::clone(&atoms),
             flight_ring: Arc::clone(&flight_ring),
             default_gates: Arc::clone(&default_gates),
-            latest_cs: Arc::clone(&latest_cs),
-            cs_version: Arc::clone(&cs_version),
-            code_coord: Arc::clone(&code_coord),
-            has_active_on_loads,
+            code: Arc::clone(&code),
             beam_factory: Arc::clone(&beam_factory),
             factory_version: Arc::clone(&factory_version),
             halt_status: Arc::clone(&halt_status),
@@ -16532,9 +16504,7 @@ impl MultiSchedulerPool {
             dir,
             flight_ring,
             default_gates,
-            latest_cs,
-            cs_version,
-            code_coord,
+            code,
             beam_factory,
             factory_version,
             halt_status,
@@ -16565,14 +16535,19 @@ impl MultiSchedulerPool {
         dir.set_per_shard_threads(true);
         dir.enable_real_time_clock();
         let count = dir.num_schedulers();
-        let cs_version = Arc::new(AtomicU64::new(1));
-        let has_active_on_loads = Arc::new(AtomicBool::new(!active_on_loads.is_empty()));
-        let code_coord = Arc::new(Mutex::new(active_on_loads));
         let beam_factory: Arc<RwLock<Option<CustomBeamFactory>>> = Arc::new(RwLock::new(None));
         let factory_version = Arc::new(AtomicU64::new(0));
         let halt_status = Arc::new(AtomicI64::new(NO_HALT_STATUS));
         let done_pair = Arc::new((Mutex::new(()), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let code = Arc::new(CodeCoordinator::new(
+            latest_cs,
+            &dir,
+            &atoms,
+            &results,
+            &done_pair,
+            active_on_loads,
+        ));
 
         let mut initial_shards = Vec::with_capacity(shards.len());
         let mut eager_workers = Vec::new();
@@ -16598,10 +16573,7 @@ impl MultiSchedulerPool {
             atoms: Arc::clone(&atoms),
             flight_ring: Arc::clone(&flight_ring),
             default_gates: Arc::clone(&default_gates),
-            latest_cs: Arc::clone(&latest_cs),
-            cs_version: Arc::clone(&cs_version),
-            code_coord: Arc::clone(&code_coord),
-            has_active_on_loads,
+            code: Arc::clone(&code),
             beam_factory: Arc::clone(&beam_factory),
             factory_version: Arc::clone(&factory_version),
             halt_status: Arc::clone(&halt_status),
@@ -16638,9 +16610,7 @@ impl MultiSchedulerPool {
             dir,
             flight_ring,
             default_gates,
-            latest_cs,
-            cs_version,
-            code_coord,
+            code,
             beam_factory,
             factory_version,
             halt_status,
@@ -16662,28 +16632,21 @@ impl MultiSchedulerPool {
 
     /// Returns a snapshot of the most recently published `CodeServer`.
     pub fn latest_code_server(&self) -> Arc<CodeServer> {
-        Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()))
+        self.code.latest()
     }
 
     /// A read-only view of the current `CodeServer`, updated after every change.
     #[must_use]
     pub fn code_server_view(&self) -> CodeServerView {
-        CodeServerView(Arc::clone(&self.latest_cs))
-    }
-
-    /// Makes `working` the latest view. The caller holds `code_coord`.
-    fn publish_code_view(&self, mut working: Arc<CodeServer>) {
-        Arc::make_mut(&mut working).advance_view_version();
-        *self.latest_cs.write().unwrap_or_else(|e| e.into_inner()) = working;
-        self.cs_version.fetch_add(1, Ordering::AcqRel);
+        CodeServerView(Arc::clone(&self.code.latest))
     }
 
     /// Mutates the shared `CodeServer` snapshot and publishes the new version to all workers.
     pub fn mutate_code_server<R>(&self, f: impl FnOnce(&mut CodeServer) -> R) -> R {
-        let _coord = self.code_coord.lock().unwrap_or_else(|e| e.into_inner());
-        let mut working = Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()));
+        let _state = self.code.lock();
+        let mut working = self.code.latest();
         let out = f(Arc::make_mut(&mut working));
-        self.publish_code_view(working);
+        self.code.publish(&mut working);
         for shard in &self.dir.shards {
             shard.doorbell.notify();
         }
@@ -16749,99 +16712,86 @@ impl MultiSchedulerPool {
 
     /// Loads `mod_in` into the pool's 2-generation `CodeServer`, running any `-on_load` hook on
     /// one of the worker OS threads and committing iff it returns `ok`.
+    ///
+    /// Old code in the way is purged first. When a process still uses it, the load fails
+    /// with [`CodeLoadError::NotPurged`].
     pub fn load_beam_module(
         &self,
         mod_in: CodeModule,
         timeout: Duration,
     ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
         let mod_atom = mod_in.name_atom;
-        let maybe_owner = {
-            let _coord = self.code_coord.lock().unwrap_or_else(|e| e.into_inner());
-            let mut working = Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()));
-            if working.old_id_of(mod_atom).is_some() {
-                let _ = Arc::make_mut(&mut working).purge(mod_atom, |_| 0);
-            }
-            if let Some(epc) = mod_in.on_load_entry_pc {
-                let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_local_or_round_robin(0);
-                self.watch_result(owner_pid);
-                let staged = Arc::make_mut(&mut working).stage_on_load(mod_in, owner_pid);
-                match staged {
-                    Ok((pend_id, _)) => {
-                        self.publish_code_view(working);
-                        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-                            pid: owner_pid,
-                            slot_idx,
-                            target: SpawnTarget::BeamOnLoad {
-                                mod_atom,
-                                mod_id: pend_id,
-                                entry_pc: epc,
-                            },
-                            initial_link: None,
-                            initial_remote_link: None,
-                            initial_monitor: None,
-                            young_cap: 64,
-                            old_cap: 0,
-                            mem_opts: SpawnMemOpts::default(),
-                            group_leader: None,
-                            dictionary: Vec::new(),
-                            trace: Vec::new(),
-                            seq_token: None,
-                            spawn_reply: None,
-                        });
-                        Some(owner_pid)
-                    }
-                    Err(e) => {
-                        self.dir.release_pid(owner_pid);
-                        return Err(CodeOnLoadFailure::Load(e));
-                    }
-                }
-            } else {
-                let cs_mut = Arc::make_mut(&mut working);
-                cs_mut
-                    .stage_on_load(mod_in, RawWord::nil())
-                    .map_err(CodeOnLoadFailure::Load)?;
-                let committed = cs_mut
-                    .commit_on_load(mod_atom)
-                    .map_err(CodeOnLoadFailure::Load)?;
-                let event = on_load_event(mod_atom, cs_mut.active_id_of(mod_atom), None);
-                self.publish_code_view(working);
-                for shard in &self.dir.shards {
-                    shard.push_code_event(event);
-                }
-                return Ok(committed);
-            }
-        };
-
-        let owner_pid = maybe_owner.expect("on_load owner pid");
-        let _ = self.wait_for_target_or_halt(owner_pid, timeout);
-
-        let _coord = self.code_coord.lock().unwrap_or_else(|e| e.into_inner());
-        let mut working = Arc::clone(&self.latest_cs.read().unwrap_or_else(|e| e.into_inner()));
-        let event = on_load_event(mod_atom, working.pending_id_of(mod_atom), Some(owner_pid));
-        let res = match self.completed_record(owner_pid) {
-            None => {
-                Arc::make_mut(&mut working).abort_on_load(mod_atom);
-                Err(CodeOnLoadFailure::TimedOut)
-            }
-            Some(rec) if rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK) => {
-                Arc::make_mut(&mut working)
-                    .commit_on_load(mod_atom)
-                    .map_err(CodeOnLoadFailure::Load)
-            }
-            Some(rec) => {
-                Arc::make_mut(&mut working).abort_on_load(mod_atom);
-                if let Some(ret) = rec.normal_return {
-                    Err(CodeOnLoadFailure::ReturnedNonOk(ret))
-                } else {
-                    Err(CodeOnLoadFailure::Crashed(rec.exit_reason))
-                }
-            }
-        };
-        self.publish_code_view(working);
-        for shard in &self.dir.shards {
-            shard.push_code_event(event);
+        if self.code.latest().needs_purge(mod_atom) {
+            self.soft_purge(mod_atom, timeout)?;
         }
-        res
+
+        let mut state = self.code.lock();
+        let mut pass = CodePass::new(&self.code);
+        let Some(epc) = mod_in.on_load_entry_pc else {
+            let loaded = pass
+                .working_mut()
+                .load_together(vec![mod_in])
+                .map_err(CodeOnLoadFailure::Load)?;
+            pass.events
+                .push(on_load_event(mod_atom, Some(loaded[0].1), None));
+            let current = pass.working.get_active(mod_atom).map(Arc::clone);
+            pass.publish(&self.code, &state);
+            return current.ok_or(CodeOnLoadFailure::Load(CodeLoadError::NoPendingOnLoad));
+        };
+        let (mod_id, owner) = pass
+            .stage_owner(&self.code, 0, mod_in, epc)
+            .map_err(CodeOnLoadFailure::Load)?;
+        pass.publish(&self.code, &state);
+        drop(state);
+
+        let _ = self.wait_for_target_or_halt(owner, timeout);
+
+        state = self.code.lock();
+        let record = self.take_completed_record(owner);
+        let mut pass = CodePass::new(&self.code);
+        let loaded = record.as_ref().is_some_and(on_load_returned_ok);
+        let current = (pass.working_mut().finish_on_load(mod_atom, mod_id, loaded)
+            == CodeOpOutcome::Loaded)
+            .then(|| pass.working.get_active(mod_atom).map(Arc::clone))
+            .flatten();
+        pass.events
+            .push(on_load_event(mod_atom, Some(mod_id), Some(owner)));
+        pass.publish(&self.code, &state);
+        drop(state);
+        if record.is_none() {
+            self.code.kill_owner(owner);
+        }
+        on_load_result(record, current)
+    }
+
+    /// Removes `module`'s old code unless a process uses it, waiting until every worker
+    /// has looked.
+    fn soft_purge(&self, module: u32, timeout: Duration) -> Result<(), CodeOnLoadFailure> {
+        let code = self.code.latest();
+        let receipt = CodeOpReceiptKey {
+            caller: CodeOpReceiptKey::RUST_CALLER,
+            op_id: code.alloc_code_op_id(),
+            kind: CodeOpKind::Purge,
+        };
+        code.enqueue_code_op(StagedCodeOp::Purge {
+            module,
+            receipt,
+            step: PurgeStep::Soft,
+        });
+        self.dir.shards[0].doorbell.notify();
+        let guard = self.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.done_pair.1.wait_timeout_while(guard, timeout, |()| {
+            self.halt_status().is_none() && code.peek_code_op_outcome(receipt).is_none()
+        });
+        let result = code.take_code_op_outcome(receipt);
+        code.discard_code_op_outcome(receipt);
+        match result.map(|result| result.outcome) {
+            None => Err(CodeOnLoadFailure::TimedOut),
+            Some(CodeOpOutcome::NotPurged) => {
+                Err(CodeOnLoadFailure::Load(CodeLoadError::NotPurged))
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     pub fn set_default_gates(&self, gates: u32) {
@@ -17233,12 +17183,7 @@ impl MultiSchedulerPool {
     /// migrations. Returns whether that happened within `timeout`.
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
-        let no_on_loads = || {
-            !self
-                .worker_spawner
-                .has_active_on_loads
-                .load(Ordering::Acquire)
-        };
+        let no_on_loads = || !self.code.has_on_loads.load(Ordering::Acquire);
         let mut guard = self.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
         while !self.dir.is_idle(no_on_loads) {
             let mut wait = Duration::from_millis(1);
@@ -17269,6 +17214,7 @@ impl MultiSchedulerPool {
             self.shutdown.store(true, Ordering::Release);
             core::mem::take(&mut guard.handles)
         };
+        self.code.abandon();
         for shard in &self.dir.shards {
             shard.doorbell.notify();
         }
@@ -17308,11 +17254,115 @@ impl CodeOpAnswer {
     }
 }
 
+/// A generation a load installed or staged, and what its caller learns.
+type LoadedGeneration = (u32, CodeOpOutcome);
+
+impl CodeOpAnswer {
+    /// The answer to a load whose caller waits on `module`.
+    fn of_load(
+        receipt: CodeOpReceiptKey,
+        module: u32,
+        staged: Result<LoadedGeneration, CodeOpOutcome>,
+    ) -> Self {
+        let (generation, outcome) = match staged {
+            Ok((generation, outcome)) => (Some(generation), outcome),
+            // `Node::load_beam_bytes` takes any outcome it does not know for success.
+            Err(CodeOpOutcome::NotPurged) if RawWord(receipt.caller).as_pid().is_none() => {
+                (None, CodeOpOutcome::Refused)
+            }
+            Err(refused) => (None, refused),
+        };
+        Self {
+            receipt,
+            module,
+            generation,
+            outcome,
+        }
+    }
+}
+
 /// What the caller of a load learns when the code server did not stage its image.
 fn refused_load_outcome(error: CodeLoadError) -> CodeOpOutcome {
     match error {
         CodeLoadError::OnLoadAlreadyPending => CodeOpOutcome::OnLoadInProgress,
+        CodeLoadError::NotPurged => CodeOpOutcome::NotPurged,
         _ => CodeOpOutcome::Refused,
+    }
+}
+
+/// Decodes the images of a staged load, all of them or none.
+fn decode_images(
+    images: Vec<(u32, StagedImage)>,
+    atoms: &AtomTable,
+    options: dreamvm_core_code::beam_loader::LoadOptions,
+) -> Result<Vec<CodeModule>, CodeOpOutcome> {
+    images
+        .into_iter()
+        .map(|(_, image)| image.into_module(atoms, options))
+        .collect::<Result<_, _>>()
+        .map_err(|_| CodeOpOutcome::Refused)
+}
+
+/// Whether an `on_load` owner returned `ok`.
+fn on_load_returned_ok(record: &CompletedActorRecord) -> bool {
+    record.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK)
+}
+
+/// What a Rust loader learns from its `on_load` owner's record, `current` being the module
+/// if it became current.
+fn on_load_result(
+    record: Option<CompletedActorRecord>,
+    current: Option<Arc<CodeModule>>,
+) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
+    match (current, record) {
+        (Some(module), _) => Ok(module),
+        (None, None) => Err(CodeOnLoadFailure::TimedOut),
+        (None, Some(record)) => Err(if on_load_returned_ok(&record) {
+            CodeOnLoadFailure::Load(CodeLoadError::NoPendingOnLoad)
+        } else if let Some(value) = record.normal_return {
+            CodeOnLoadFailure::ReturnedNonOk(value)
+        } else {
+            CodeOnLoadFailure::Crashed(record.exit_reason)
+        }),
+    }
+}
+
+/// Applies a delete or the end of an `on_load` call. Also returns whether a pending image
+/// was settled. The coordinators take purge steps themselves.
+fn apply_code_op(cs: &mut CodeServer, op: StagedCodeOp) -> (CodeOpAnswer, bool) {
+    match op {
+        StagedCodeOp::Delete { module, receipt } => {
+            let outcome = cs.delete_module_outcome(module);
+            let generation = (outcome == CodeOpOutcome::Deleted)
+                .then(|| cs.active_id_of(module))
+                .flatten();
+            if outcome == CodeOpOutcome::Deleted {
+                let _ = cs.delete_module(module);
+            }
+            let answer = CodeOpAnswer {
+                receipt,
+                module,
+                generation,
+                outcome,
+            };
+            (answer, false)
+        }
+        StagedCodeOp::FinishOnLoad {
+            module,
+            receipt,
+            expected_gen,
+            keep,
+        } => {
+            let outcome = cs.finish_on_load(module, expected_gen, keep);
+            let answer = CodeOpAnswer {
+                receipt,
+                module,
+                generation: Some(expected_gen),
+                outcome,
+            };
+            (answer, outcome != CodeOpOutcome::Refused)
+        }
+        StagedCodeOp::Purge { .. } => unreachable!("a coordinator takes purge steps itself"),
     }
 }
 
@@ -17342,8 +17392,8 @@ fn code_op_event(mod_atom: u32, mod_id: Option<u32>) -> CodeEvent {
 #[derive(Clone, Copy)]
 struct ActiveOnLoad {
     module: u32,
-    /// The generation staged for `module`.
-    mod_id: Option<u32>,
+    /// The generation staged for `module`, the only one this may settle.
+    mod_id: u32,
     owner: RawWord,
     requester: OnLoadRequester,
 }
@@ -17363,17 +17413,9 @@ impl ActiveOnLoad {
     /// holds the result is published.
     fn answer(self, code: &CodeServer, loaded: bool) -> Option<CodeOpAnswer> {
         match self.requester {
-            OnLoadRequester::Load(Some(receipt)) => Some(CodeOpAnswer {
-                receipt,
-                module: self.module,
-                generation: self.mod_id,
-                outcome: if loaded {
-                    CodeOpOutcome::Loaded
-                } else {
-                    CodeOpOutcome::OnLoadFailed
-                },
-            }),
-            OnLoadRequester::Load(None) => None,
+            OnLoadRequester::Load(receipt) => {
+                receipt.map(|receipt| self.load_answer(receipt, loaded))
+            }
             // Waiters re-run their call and must not autoload the image again.
             OnLoadRequester::Autoload if !loaded => {
                 code.mark_on_load_failed(self.module);
@@ -17382,315 +17424,359 @@ impl ActiveOnLoad {
             OnLoadRequester::Autoload => None,
         }
     }
+
+    fn load_answer(self, receipt: CodeOpReceiptKey, loaded: bool) -> CodeOpAnswer {
+        CodeOpAnswer {
+            receipt,
+            module: self.module,
+            generation: Some(self.mod_id),
+            outcome: if loaded {
+                CodeOpOutcome::Loaded
+            } else {
+                CodeOpOutcome::OnLoadFailed
+            },
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pool_service_code_traps(
-    shard: &mut SchedulerShard,
-    dir: &Arc<PidSlotDirectory>,
-    atoms: &Arc<AtomTable>,
-    latest_cs: &Arc<RwLock<Arc<CodeServer>>>,
-    cs_ver: &Arc<AtomicU64>,
-    code_coord: &Arc<Mutex<Vec<ActiveOnLoad>>>,
-    has_active_on_loads: &Arc<AtomicBool>,
-    results: &SharedCompletedRecords,
-) {
-    let mut coord = code_coord.lock().unwrap_or_else(|e| e.into_inner());
-    let mut working_cs = Arc::clone(&latest_cs.read().unwrap_or_else(|e| e.into_inner()));
-    let mut cs_mutated = false;
-    let mut broadcast_events: Vec<CodeEvent> = Vec::new();
-    let mut pending_on_load_spawns: Vec<(u16, RawWord, u32, u32, u32, u32)> = Vec::new();
-    let mut local_autoload_wakes: Vec<(u32, bool)> = Vec::new();
-    // Load callers read their outcome only once the view holding it is published.
-    let mut answers: Vec<CodeOpAnswer> = Vec::new();
+/// Tells the code coordinator when every worker has passed a point between turns since a
+/// purge closed an old generation, and whether any of them found a process using it.
+///
+/// No process moves between workers while a generation is closed. One that left just
+/// before its worker saw that can miss both scans, so a changed `emigrations` count calls
+/// for another round.
+struct PurgeBarrier {
+    /// Which workers still have to look.
+    owed: Box<[AtomicBool]>,
+    /// How many workers have not finished looking.
+    acks_remaining: AtomicUsize,
+    /// The generation to look for, or `u32::MAX` when only the safe point matters.
+    target: AtomicU32,
+    has_holder: AtomicBool,
+    /// Every worker has looked, so the coordinator can finish the purge.
+    ready: AtomicBool,
+    /// Processes that moved between workers so far.
+    emigrations: AtomicU64,
+}
 
-    // 1. Finalize any completed `-on_load` owner processes.
-    let mut idx = 0usize;
-    while idx < coord.len() {
-        let active = coord[idx];
-        let (mod_atom, owner_pid) = (active.module, active.owner);
-        let rec_opt = results
+impl PurgeBarrier {
+    const SAFE_POINT_ONLY: u32 = u32::MAX;
+
+    /// Asks every started worker to look for `target`. A worker that starts later begins
+    /// with the closed generation in its view and runs no process that entered it before.
+    fn arm(&self, dir: &PidSlotDirectory, target: u32) {
+        self.target.store(target, Ordering::Relaxed);
+        self.has_holder.store(false, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let started: Vec<usize> = (0..self.owed.len())
+            .filter(|&i| dir.shards[i].is_worker_started())
+            .collect();
+        self.acks_remaining.store(started.len(), Ordering::Release);
+        for i in started {
+            self.owed[i].store(true, Ordering::Release);
+            dir.shards[i].doorbell.notify();
+        }
+    }
+
+    /// Looks for the target on this worker, which is between turns, if asked to. Processes
+    /// on their way here settle first.
+    fn acknowledge(&self, shard: &mut SchedulerShard) {
+        let owed = &self.owed[shard.sched_id as usize];
+        if !owed.load(Ordering::Relaxed) || !owed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        shard.refresh_code_view();
+        shard.drain_pending_spawns();
+        let target = self.target.load(Ordering::Relaxed);
+        if target != Self::SAFE_POINT_ONLY && shard.holds_mod_id(target) {
+            self.has_holder.store(true, Ordering::Relaxed);
+        }
+        if self.acks_remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.ready.store(true, Ordering::Release);
+            shard.dir.shards[0].doorbell.notify();
+        }
+    }
+
+    /// Withdraws the requests no worker has taken up and waits for the others, which are
+    /// about to finish.
+    fn disarm(&self) {
+        for owed in &self.owed {
+            if owed.swap(false, Ordering::AcqRel) {
+                self.acks_remaining.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        while self.acks_remaining.load(Ordering::Acquire) != 0 {
+            thread::yield_now();
+        }
+        self.ready.store(false, Ordering::Release);
+    }
+}
+
+/// A purge waiting for [`PurgeBarrier`].
+struct PendingPurge {
+    module: u32,
+    old_id: u32,
+    /// [`PurgeBarrier::emigrations`] when the workers were asked.
+    emigrations: u64,
+    goal: PurgeGoal,
+}
+
+enum PurgeGoal {
+    /// Leave the generation closed for `erts_code_purger` to check the processes.
+    Prepare(CodeOpReceiptKey),
+    /// Remove the generation unless a process uses it.
+    Remove(CodeOpReceiptKey),
+    /// The same, to load this module over it.
+    Load(DecodedLoad),
+}
+
+/// A queued load whose images are decoded.
+struct DecodedLoad {
+    /// The module its caller waits on.
+    first: u32,
+    modules: Vec<CodeModule>,
+    receipt: Option<CodeOpReceiptKey>,
+    finish_loading: bool,
+}
+
+#[derive(Default)]
+struct CoordinatorState {
+    on_loads: Vec<ActiveOnLoad>,
+    /// Queued loads and code operations wait until this purge ends.
+    purge: Option<PendingPurge>,
+    /// A worker is decoding a queued load, and the ones behind it wait.
+    decoding: bool,
+    /// The modules workers are fetching from the code path.
+    autoloading: Vec<u32>,
+}
+
+/// The worker pool's code coordinator, which decides every change to its code. Whichever
+/// worker finds work does it, holding `state` for each decision but not while it reads
+/// files or decodes modules.
+struct CodeCoordinator {
+    state: Mutex<CoordinatorState>,
+    latest: Arc<RwLock<Arc<CodeServer>>>,
+    /// Changes with every publication of `latest`.
+    version: AtomicU64,
+    /// Whether `state.on_loads` has entries.
+    has_on_loads: AtomicBool,
+    barrier: PurgeBarrier,
+    dir: Arc<PidSlotDirectory>,
+    atoms: Arc<AtomTable>,
+    results: SharedCompletedRecords,
+    done_pair: Arc<(Mutex<()>, Condvar)>,
+}
+
+impl CodeCoordinator {
+    fn new(
+        latest: Arc<RwLock<Arc<CodeServer>>>,
+        dir: &Arc<PidSlotDirectory>,
+        atoms: &Arc<AtomTable>,
+        results: &SharedCompletedRecords,
+        done_pair: &Arc<(Mutex<()>, Condvar)>,
+        on_loads: Vec<ActiveOnLoad>,
+    ) -> Self {
+        Self {
+            latest,
+            version: AtomicU64::new(1),
+            has_on_loads: AtomicBool::new(!on_loads.is_empty()),
+            state: Mutex::new(CoordinatorState {
+                on_loads,
+                ..CoordinatorState::default()
+            }),
+            barrier: PurgeBarrier {
+                owed: dir.shards.iter().map(|_| AtomicBool::new(false)).collect(),
+                acks_remaining: AtomicUsize::new(0),
+                target: AtomicU32::new(PurgeBarrier::SAFE_POINT_ONLY),
+                has_holder: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                emigrations: AtomicU64::new(0),
+            },
+            dir: Arc::clone(dir),
+            atoms: Arc::clone(atoms),
+            results: Arc::clone(results),
+            done_pair: Arc::clone(done_pair),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CoordinatorState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn latest(&self) -> Arc<CodeServer> {
+        Arc::clone(&self.latest.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Makes `working` the latest view. The caller holds `state`.
+    fn publish(&self, working: &mut Arc<CodeServer>) {
+        Arc::make_mut(working).advance_view_version();
+        *self.latest.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(working);
+        self.version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Stops an `on_load` owner whose image was discarded, and forgets its record.
+    fn kill_owner(&self, owner: RawWord) {
+        let record = self
+            .results
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(owner_pid);
-        if let Some(rec) = rec_opt {
-            coord.swap_remove(idx);
-            let cs_mut = Arc::make_mut(&mut working_cs);
-            let loaded = rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK)
-                && cs_mut.commit_on_load(mod_atom).is_ok();
-            if !loaded {
-                cs_mut.abort_on_load(mod_atom);
+            .discard(owner);
+        drop(record);
+        let _ = self.dir.send_signal(
+            owner,
+            SignalEnvelope::Exit {
+                from: RawWord::nil(),
+                reason: DetachedTerm::immediate(RawWord::atom(self.dir.atom_kill)),
+                linked: false,
+                direct_kill: true,
+                seq_token: None,
+            },
+        );
+    }
+
+    /// Ends what only running workers could finish, when the VM halts or shuts down:
+    /// images whose `on_load` function is running are discarded, and a purge under way
+    /// reopens its generation.
+    fn abandon(&self) {
+        let mut state = self.lock();
+        let mut pass = CodePass::new(self);
+        let on_loads = core::mem::take(&mut state.on_loads);
+        for active in &on_loads {
+            pass.working_mut()
+                .finish_on_load(active.module, active.mod_id, false);
+            pass.events.push(on_load_event(
+                active.module,
+                Some(active.mod_id),
+                Some(active.owner),
+            ));
+            // An autoload starts over when a call needs the module again.
+            if let OnLoadRequester::Load(Some(receipt)) = active.requester {
+                pass.answers.push(active.load_answer(receipt, false));
             }
-            cs_mutated = true;
-            broadcast_events.push(on_load_event(mod_atom, active.mod_id, Some(owner_pid)));
-            if let Some(answer) = active.answer(cs_mut, loaded) {
-                answers.push(answer);
-                // An early wake can have left the caller on the code-op list instead of
-                // the `on_load` one.
-                broadcast_events.push(code_op_event(mod_atom, active.mod_id));
-            }
-        } else {
-            idx += 1;
+        }
+        if let Some(purge) = state.purge.take() {
+            self.barrier.disarm();
+            pass.keep_old_code(purge);
+        }
+        pass.publish(self, &state);
+        drop(state);
+        for active in on_loads {
+            self.kill_owner(active.owner);
+        }
+    }
+}
+
+/// One turn at the code coordinator: a working copy of the code view, and what the others
+/// learn once it is published.
+struct CodePass {
+    working: Arc<CodeServer>,
+    changed: bool,
+    answers: Vec<CodeOpAnswer>,
+    events: Vec<CodeEvent>,
+    /// `on_load` owners to start, with their schedulers.
+    owners: Vec<(u16, PendingSpawn)>,
+}
+
+impl CodePass {
+    /// The caller holds the coordinator's state until it publishes.
+    fn new(coord: &CodeCoordinator) -> Self {
+        Self {
+            working: coord.latest(),
+            changed: false,
+            answers: Vec::new(),
+            events: Vec::new(),
+            owners: Vec::new(),
         }
     }
 
-    // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
-    while let Some((mod_atom, image, receipt, defer_on_load)) = working_cs.pop_staged_binary_load()
-    {
-        let staged = match image.into_module(atoms, working_cs.load_options()) {
-            Ok(code_mod) => {
-                if working_cs.old_id_of(mod_atom).is_some() {
-                    let _ = Arc::make_mut(&mut working_cs).purge(mod_atom, |_| 0);
-                }
-                if defer_on_load && code_mod.on_load_entry_pc.is_some() {
-                    // `finish_loading/1`: the caller runs `on_load` and finishes the load.
-                    Arc::make_mut(&mut working_cs)
-                        .stage_on_load(code_mod, RawWord::nil())
-                        .map(|(pend_id, _)| {
-                            cs_mutated = true;
-                            (Some(pend_id), CodeOpOutcome::OnLoadPending)
-                        })
-                        .map_err(refused_load_outcome)
-                } else if let Some(epc) = code_mod.on_load_entry_pc {
-                    let (sched_id, owner_pid, slot_idx) =
-                        dir.reserve_pid_local_or_round_robin(shard.sched_id);
-                    match Arc::make_mut(&mut working_cs).stage_on_load(code_mod, owner_pid) {
-                        Ok((pend_id, _)) => {
-                            // Only a staged owner runs, so only it leaves a result to collect.
-                            results
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .watch(owner_pid);
-                            pending_on_load_spawns
-                                .push((sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc));
-                            coord.push(ActiveOnLoad {
-                                module: mod_atom,
-                                mod_id: Some(pend_id),
-                                owner: owner_pid,
-                                requester: OnLoadRequester::Load(receipt),
-                            });
-                            cs_mutated = true;
-                            broadcast_events.push(CodeEvent {
-                                owner_pid: Some(owner_pid),
-                                moved_to_on_load: true,
-                                ..code_op_event(mod_atom, Some(pend_id))
-                            });
-                            continue;
-                        }
-                        Err(error) => {
-                            dir.release_pid(owner_pid);
-                            Err(refused_load_outcome(error))
-                        }
-                    }
-                } else {
-                    let cs_mut = Arc::make_mut(&mut working_cs);
-                    match cs_mut.stage_on_load(code_mod, RawWord::nil()) {
-                        Ok((mod_id, _)) => {
-                            let _ = cs_mut.commit_on_load(mod_atom);
-                            cs_mutated = true;
-                            broadcast_events.push(on_load_event(mod_atom, Some(mod_id), None));
-                            Ok((Some(mod_id), CodeOpOutcome::Loaded))
-                        }
-                        Err(error) => Err(refused_load_outcome(error)),
-                    }
-                }
-            }
-            Err(_) => Err(CodeOpOutcome::Refused),
-        };
-        let (generation, outcome) = staged.unwrap_or_else(|refused| (None, refused));
-        answers.extend(receipt.map(|receipt| CodeOpAnswer {
-            receipt,
-            module: mod_atom,
-            generation,
-            outcome,
-        }));
-        broadcast_events.push(code_op_event(mod_atom, generation));
+    fn working_mut(&mut self) -> &mut CodeServer {
+        self.changed = true;
+        Arc::make_mut(&mut self.working)
     }
 
-    // 2b. Apply staged generation changes in request order, after the loads above.
-    while let Some(op) = working_cs.pop_staged_code_op() {
-        let answer = match op {
-            dreamvm_core_code::StagedCodeOp::Delete { module, receipt } => {
-                let outcome = working_cs.delete_module_outcome(module);
-                let generation = (outcome == CodeOpOutcome::Deleted)
-                    .then(|| working_cs.active_id_of(module))
-                    .flatten();
-                if outcome == dreamvm_core_code::CodeOpOutcome::Deleted {
-                    let _ = Arc::make_mut(&mut working_cs).delete_module(module);
-                    cs_mutated = true;
-                }
-                CodeOpAnswer {
-                    receipt,
-                    module,
-                    generation,
-                    outcome,
-                }
+    /// Publishes the changes, then everything that follows from them. A caller reads its
+    /// answer only from a view that holds the result.
+    fn publish(&mut self, coord: &CodeCoordinator, state: &CoordinatorState) {
+        coord
+            .has_on_loads
+            .store(!state.on_loads.is_empty(), Ordering::Release);
+        if core::mem::take(&mut self.changed) {
+            coord.publish(&mut self.working);
+        }
+        let mut rust_waits = false;
+        for answer in self.answers.drain(..) {
+            rust_waits |= RawWord(answer.receipt.caller).as_pid().is_none();
+            answer.record(&self.working);
+        }
+        if rust_waits {
+            let _guard = coord.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            coord.done_pair.1.notify_all();
+        }
+        for (sched_id, owner) in self.owners.drain(..) {
+            coord.dir.shards[sched_id as usize].enqueue_spawn(owner);
+        }
+        for event in self.events.drain(..) {
+            for shard in &coord.dir.shards {
+                shard.push_code_event(event);
             }
-            dreamvm_core_code::StagedCodeOp::Purge { module, receipt } => {
-                let generation = working_cs.old_id_of(module);
-                let outcome = if generation.is_some() {
-                    let _ = Arc::make_mut(&mut working_cs).purge(module, |_| 0);
-                    cs_mutated = true;
-                    dreamvm_core_code::CodeOpOutcome::Purged
-                } else {
-                    dreamvm_core_code::CodeOpOutcome::NoOldCode
-                };
-                CodeOpAnswer {
-                    receipt,
-                    module,
-                    generation,
-                    outcome,
-                }
-            }
-            dreamvm_core_code::StagedCodeOp::FinishOnLoad {
-                module,
-                receipt,
-                expected_gen,
-                keep,
-            } => {
-                let outcome =
-                    Arc::make_mut(&mut working_cs).finish_on_load(module, expected_gen, keep);
-                if outcome != CodeOpOutcome::Refused {
-                    cs_mutated = true;
-                    broadcast_events.push(on_load_event(module, Some(expected_gen), None));
-                }
-                CodeOpAnswer {
-                    receipt,
-                    module,
-                    generation: Some(expected_gen),
-                    outcome,
-                }
+        }
+    }
+
+    /// Answers a code operation and wakes its caller, with any process whose fun call
+    /// waited for a purge of the module.
+    fn answer(&mut self, answer: CodeOpAnswer) {
+        self.events
+            .push(code_op_event(answer.module, answer.generation));
+        self.answers.push(answer);
+    }
+
+    /// Answers a load that is over.
+    fn answer_load(
+        &mut self,
+        module: u32,
+        receipt: Option<CodeOpReceiptKey>,
+        staged: Result<LoadedGeneration, CodeOpOutcome>,
+    ) {
+        match receipt {
+            Some(receipt) => self.answer(CodeOpAnswer::of_load(receipt, module, staged)),
+            None => self
+                .events
+                .push(code_op_event(module, staged.ok().map(|(id, _)| id))),
+        }
+    }
+
+    /// Stages `module` and prepares the process that runs its `on_load` function at `epc`.
+    /// Returns the staged generation and that process.
+    fn stage_owner(
+        &mut self,
+        coord: &CodeCoordinator,
+        sched_hint: u16,
+        module: CodeModule,
+        epc: u32,
+    ) -> Result<(u32, RawWord), CodeLoadError> {
+        let mod_atom = module.name_atom;
+        let (sched_id, owner, slot_idx) = coord.dir.reserve_pid_local_or_round_robin(sched_hint);
+        let mod_id = match Arc::make_mut(&mut self.working).stage_on_load(module, owner) {
+            Ok((mod_id, _)) => mod_id,
+            Err(error) => {
+                coord.dir.release_pid(owner);
+                return Err(error);
             }
         };
-        answers.push(answer);
-        broadcast_events.push(code_op_event(answer.module, answer.generation));
-    }
-
-    // 3. Service local lazy `.beam` autoload traps and deferred spawns.
-    let mut requested_mods: Vec<u32> = Vec::new();
-    for &(m, _) in &shard.autoload_waiters {
-        if !requested_mods.contains(&m) {
-            requested_mods.push(m);
-        }
-    }
-    for &(m, _) in &shard.deferred_spawns {
-        let waiting_on_load =
-            working_cs.get_active(m).is_none() && working_cs.has_pending_on_load(m);
-        if !waiting_on_load && !requested_mods.contains(&m) {
-            requested_mods.push(m);
-        }
-    }
-
-    for mod_atom in requested_mods {
-        if working_cs.get_active(mod_atom).is_none() && working_cs.has_pending_on_load(mod_atom) {
-            local_autoload_wakes.push((mod_atom, true));
-            continue;
-        }
-        if working_cs.get_active(mod_atom).is_some() || !working_cs.has_autoload_candidate(mod_atom)
-        {
-            local_autoload_wakes.push((mod_atom, false));
-            continue;
-        }
-        let Some(mod_name) = atoms.resolve(mod_atom) else {
-            working_cs.mark_autoload_failed(mod_atom);
-            broadcast_events.push(CodeEvent {
-                kind: CodeEventKind::Autoload,
-                ..code_op_event(mod_atom, None)
-            });
-            continue;
-        };
-        let mut on_load_owner = None;
-        if let Some(bytes) = working_cs.fetch_autoload_bytes(mod_atom, &mod_name) {
-            let load_opts = working_cs.load_options();
-            let decoded = working_cs
-                .take_prelowered_for_bytes(&bytes, load_opts)
-                .map(Ok)
-                .unwrap_or_else(|| {
-                    dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, load_opts)
-                });
-            match decoded {
-                Ok(code_mod) => {
-                    if code_mod.name_atom != mod_atom {
-                        working_cs.mark_autoload_failed(mod_atom);
-                    } else if let Some(epc) = code_mod.on_load_entry_pc {
-                        let (sched_id, owner_pid, slot_idx) =
-                            dir.reserve_pid_local_or_round_robin(shard.sched_id);
-                        match Arc::make_mut(&mut working_cs).stage_on_load(code_mod, owner_pid) {
-                            Ok((pend_id, _)) => {
-                                results
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .watch(owner_pid);
-                                pending_on_load_spawns
-                                    .push((sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc));
-                                coord.push(ActiveOnLoad {
-                                    module: mod_atom,
-                                    mod_id: Some(pend_id),
-                                    owner: owner_pid,
-                                    requester: OnLoadRequester::Autoload,
-                                });
-                                on_load_owner = Some(owner_pid);
-                                cs_mutated = true;
-                            }
-                            Err(_) => {
-                                dir.release_pid(owner_pid);
-                                working_cs.mark_autoload_failed(mod_atom);
-                            }
-                        }
-                    } else {
-                        let cs_mut = Arc::make_mut(&mut working_cs);
-                        if cs_mut.stage_on_load(code_mod, RawWord::nil()).is_ok()
-                            && cs_mut.commit_on_load(mod_atom).is_ok()
-                        {
-                            cs_mutated = true;
-                        } else {
-                            working_cs.mark_autoload_failed(mod_atom);
-                        }
-                    }
-                }
-                Err(_) => {
-                    working_cs.mark_autoload_failed(mod_atom);
-                }
-            }
-        }
-        let mod_id = if on_load_owner.is_some() {
-            working_cs.pending_id_of(mod_atom)
-        } else {
-            working_cs.active_id_of(mod_atom)
-        };
-        broadcast_events.push(CodeEvent {
-            kind: CodeEventKind::Autoload,
-            mod_atom,
-            mod_id,
-            owner_pid: on_load_owner,
-            moved_to_on_load: on_load_owner.is_some(),
-        });
-    }
-
-    has_active_on_loads.store(!coord.is_empty(), Ordering::Release);
-
-    if cs_mutated {
-        Arc::make_mut(&mut working_cs).advance_view_version();
-        *latest_cs.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&working_cs);
-        let new_ver = cs_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        shard.code_server = Arc::clone(&working_cs);
-        if let Some(publication) = &mut shard.code_publication {
-            publication.seen = new_ver;
-        }
-    } else {
-        shard.refresh_code_view();
-    }
-    for answer in answers {
-        answer.record(&working_cs);
-    }
-
-    for (sched_id, owner_pid, slot_idx, mod_atom, pend_id, epc) in pending_on_load_spawns {
-        dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
-            pid: owner_pid,
+        self.changed = true;
+        // Watched once staged and before it runs, so every owner that runs leaves a record
+        // and no other does.
+        coord
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watch(owner);
+        let spawn = PendingSpawn {
+            pid: owner,
             slot_idx,
             target: SpawnTarget::BeamOnLoad {
                 mod_atom,
-                mod_id: pend_id,
+                mod_id,
                 entry_pc: epc,
             },
             initial_link: None,
@@ -17704,17 +17790,446 @@ fn pool_service_code_traps(
             trace: Vec::new(),
             seq_token: None,
             spawn_reply: None,
+        };
+        self.owners.push((sched_id, spawn));
+        Ok((mod_id, owner))
+    }
+
+    /// Settles the images whose `on_load` function has finished.
+    fn finish_on_loads(&mut self, coord: &CodeCoordinator, state: &mut CoordinatorState) {
+        let mut idx = 0usize;
+        while idx < state.on_loads.len() {
+            let active = state.on_loads[idx];
+            let record = {
+                let mut results = coord.results.lock().unwrap_or_else(|e| e.into_inner());
+                results
+                    .is_waiter_ready(active.owner)
+                    .then(|| results.take(active.owner))
+                    .flatten()
+            };
+            let Some(record) = record else {
+                idx += 1;
+                continue;
+            };
+            state.on_loads.swap_remove(idx);
+            let loaded = self.working_mut().finish_on_load(
+                active.module,
+                active.mod_id,
+                on_load_returned_ok(&record),
+            ) == CodeOpOutcome::Loaded;
+            self.events.push(on_load_event(
+                active.module,
+                Some(active.mod_id),
+                Some(active.owner),
+            ));
+            // An early wake can have left the caller on the code-op list instead of the
+            // `on_load` one.
+            if let Some(answer) = active.answer(&self.working, loaded) {
+                self.answer(answer);
+            }
+        }
+    }
+
+    /// Installs the modules of one load, after the purge it calls for.
+    fn begin_load(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &mut CoordinatorState,
+        sched_id: u16,
+        load: DecodedLoad,
+    ) {
+        if let [module] = load.modules.as_slice()
+            && !load.finish_loading
+            && self.working.load_purges(module.name_atom, load.receipt)
+        {
+            let name = module.name_atom;
+            self.start_purge(coord, state, name, PurgeGoal::Load(load));
+        } else {
+            self.install(coord, state, sched_id, load);
+        }
+    }
+
+    /// Installs the modules of one load, or starts the `on_load` function of its module.
+    fn install(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &mut CoordinatorState,
+        sched_id: u16,
+        load: DecodedLoad,
+    ) {
+        let DecodedLoad {
+            first,
+            mut modules,
+            receipt,
+            finish_loading,
+        } = load;
+        if let [module] = modules.as_slice() {
+            let name = module.name_atom;
+            if let Some(epc) = module.on_load_entry_pc {
+                let module = modules.remove(0);
+                let staged = if finish_loading {
+                    self.working_mut()
+                        .stage_on_load(module, RawWord::nil())
+                        .map(|(mod_id, _)| (mod_id, CodeOpOutcome::OnLoadPending))
+                } else {
+                    match self.stage_owner(coord, sched_id, module, epc) {
+                        Ok((mod_id, owner)) => {
+                            state.on_loads.push(ActiveOnLoad {
+                                module: name,
+                                mod_id,
+                                owner,
+                                requester: OnLoadRequester::Load(receipt),
+                            });
+                            self.events.push(CodeEvent {
+                                owner_pid: Some(owner),
+                                moved_to_on_load: true,
+                                ..code_op_event(name, Some(mod_id))
+                            });
+                            return;
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
+                self.answer_load(first, receipt, staged.map_err(refused_load_outcome));
+                return;
+            }
+        }
+        let staged = match self.working_mut().load_together(modules) {
+            Ok(loaded) => {
+                for &(name, mod_id) in &loaded {
+                    self.events.push(on_load_event(name, Some(mod_id), None));
+                }
+                Ok((loaded[0].1, CodeOpOutcome::Loaded))
+            }
+            Err(error) => Err(refused_load_outcome(error)),
+        };
+        self.answer_load(first, receipt, staged);
+    }
+
+    /// Closes `module`'s old generation and asks the workers about it. The module has one.
+    fn start_purge(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &mut CoordinatorState,
+        module: u32,
+        goal: PurgeGoal,
+    ) {
+        let Some(old_id) = self.working_mut().begin_purge(module) else {
+            return;
+        };
+        self.publish(coord, state);
+        self.ask_workers(coord, state, module, old_id, goal);
+    }
+
+    fn ask_workers(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &mut CoordinatorState,
+        module: u32,
+        old_id: u32,
+        goal: PurgeGoal,
+    ) {
+        let target = match goal {
+            PurgeGoal::Prepare(_) => PurgeBarrier::SAFE_POINT_ONLY,
+            PurgeGoal::Remove(_) | PurgeGoal::Load(..) => old_id,
+        };
+        state.purge = Some(PendingPurge {
+            module,
+            old_id,
+            emigrations: coord.barrier.emigrations.load(Ordering::Acquire),
+            goal,
+        });
+        coord.barrier.arm(&coord.dir, target);
+    }
+
+    /// Takes one step of a purge, or starts it when the workers have to take part.
+    fn take_purge_step(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &mut CoordinatorState,
+        module: u32,
+        receipt: CodeOpReceiptKey,
+        step: PurgeStep,
+    ) {
+        let generation = self.working.old_id_of(module);
+        let prepared = self.working.purge_prepared() == Some(module);
+        let outcome = match (step, generation) {
+            (PurgeStep::Abort, _) => {
+                if let Some(old_id) = generation {
+                    self.working_mut().abort_purge(old_id);
+                }
+                CodeOpOutcome::NotPurged
+            }
+            (_, None) => CodeOpOutcome::NoOldCode,
+            (PurgeStep::Soft, Some(_)) if prepared => CodeOpOutcome::NotPurged,
+            (PurgeStep::Prepare, Some(_)) => {
+                return self.start_purge(coord, state, module, PurgeGoal::Prepare(receipt));
+            }
+            (PurgeStep::Complete | PurgeStep::Soft, Some(_)) => {
+                return self.start_purge(coord, state, module, PurgeGoal::Remove(receipt));
+            }
+        };
+        if prepared && step != PurgeStep::Soft {
+            self.working.set_purge_prepared(None);
+        }
+        self.answer(CodeOpAnswer {
+            receipt,
+            module,
+            generation,
+            outcome,
         });
     }
 
-    for (mod_atom, move_to_on_load) in local_autoload_wakes {
-        shard.wake_autoload_waiters(mod_atom, move_to_on_load);
+    /// Finishes the purge under way once every worker has looked.
+    fn finish_purge(
+        &mut self,
+        coord: &CodeCoordinator,
+        state: &mut CoordinatorState,
+        sched_id: u16,
+    ) {
+        if !coord.barrier.ready.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Some(purge) = state.purge.take() else {
+            return;
+        };
+        let PendingPurge { module, old_id, .. } = purge;
+        if let PurgeGoal::Prepare(receipt) = purge.goal {
+            self.working.set_purge_prepared(Some(module));
+            self.answer(CodeOpAnswer {
+                receipt,
+                module,
+                generation: Some(old_id),
+                outcome: CodeOpOutcome::PurgePrepared,
+            });
+            return;
+        }
+        if coord.barrier.has_holder.load(Ordering::Relaxed) {
+            match purge.goal {
+                // The old code is not in the way of this load.
+                PurgeGoal::Load(load) if !self.working.needs_purge(module) => {
+                    self.working_mut().abort_purge(old_id);
+                    self.install(coord, state, sched_id, load);
+                }
+                goal => self.keep_old_code(PendingPurge { goal, ..purge }),
+            }
+            return;
+        }
+        if coord.barrier.emigrations.load(Ordering::Acquire) != purge.emigrations {
+            self.ask_workers(coord, state, module, old_id, purge.goal);
+            return;
+        }
+        self.working_mut().purge(module, |_| 0);
+        match purge.goal {
+            PurgeGoal::Load(load) => self.install(coord, state, sched_id, load),
+            PurgeGoal::Prepare(receipt) | PurgeGoal::Remove(receipt) => {
+                self.release_prepared(module);
+                self.answer(CodeOpAnswer {
+                    receipt,
+                    module,
+                    generation: Some(old_id),
+                    outcome: CodeOpOutcome::Purged,
+                });
+            }
+        }
     }
 
-    for event in broadcast_events {
-        for s_dir in &dir.shards {
-            s_dir.push_code_event(event);
+    /// Ends a purge that cannot remove the old generation, which takes calls again.
+    fn keep_old_code(&mut self, purge: PendingPurge) {
+        let PendingPurge { module, old_id, .. } = purge;
+        self.working_mut().abort_purge(old_id);
+        match purge.goal {
+            PurgeGoal::Load(load) => {
+                self.answer_load(module, load.receipt, Err(CodeOpOutcome::NotPurged));
+            }
+            PurgeGoal::Prepare(receipt) | PurgeGoal::Remove(receipt) => {
+                self.release_prepared(module);
+                self.answer(CodeOpAnswer {
+                    receipt,
+                    module,
+                    generation: Some(old_id),
+                    outcome: CodeOpOutcome::NotPurged,
+                });
+            }
         }
+    }
+
+    /// Ends `erts_code_purger`'s claim on `module`, if it has one.
+    fn release_prepared(&self, module: u32) {
+        if self.working.purge_prepared() == Some(module) {
+            self.working.set_purge_prepared(None);
+        }
+    }
+}
+
+/// Fetches and decodes `mod_atom` from the code path, or marks its autoload failed.
+fn fetch_autoload_module(
+    code: &CodeServer,
+    atoms: &AtomTable,
+    mod_atom: u32,
+) -> Option<CodeModule> {
+    let Some(mod_name) = atoms.resolve(mod_atom) else {
+        code.mark_autoload_failed(mod_atom);
+        return None;
+    };
+    let bytes = code.fetch_autoload_bytes(mod_atom, &mod_name)?;
+    let load_opts = code.load_options();
+    let decoded = code
+        .take_prelowered_for_bytes(&bytes, load_opts)
+        .or_else(|| {
+            dreamvm_core_code::beam_loader::load_beam_module_with(&bytes, atoms, load_opts).ok()
+        })
+        // Bytes that name another module load under neither name.
+        .filter(|module| module.name_atom == mod_atom);
+    if decoded.is_none() {
+        code.mark_autoload_failed(mod_atom);
+    }
+    decoded
+}
+
+fn pool_service_code_traps(shard: &mut SchedulerShard, coord: &CodeCoordinator) {
+    let mut state = coord.lock();
+    let mut pass = CodePass::new(coord);
+
+    // 1. Finalize any completed `-on_load` owner processes, and the purge under way.
+    pass.finish_on_loads(coord, &mut state);
+    pass.finish_purge(coord, &mut state, shard.sched_id);
+
+    // 2. Commit any staged `code:load_binary/3` / `erlang:load_module/2` payloads.
+    while state.purge.is_none()
+        && !state.decoding
+        && let Some(load) = pass.working.pop_staged_binary_load()
+    {
+        let Some(&(first, _)) = load.images.first() else {
+            continue;
+        };
+        let options = pass.working.load_options();
+        let has_bytes = load
+            .images
+            .iter()
+            .any(|(_, image)| matches!(image, StagedImage::Bytes(_)));
+        let modules = if has_bytes {
+            state.decoding = true;
+            pass.publish(coord, &state);
+            drop(state);
+            let modules = decode_images(load.images, &coord.atoms, options);
+            state = coord.lock();
+            state.decoding = false;
+            pass.working = coord.latest();
+            modules
+        } else {
+            decode_images(load.images, &coord.atoms, options)
+        };
+        match modules {
+            Ok(modules) => {
+                let load = DecodedLoad {
+                    first,
+                    modules,
+                    receipt: load.receipt,
+                    finish_loading: load.finish_loading,
+                };
+                pass.begin_load(coord, &mut state, shard.sched_id, load);
+            }
+            Err(refused) => pass.answer_load(first, load.receipt, Err(refused)),
+        }
+    }
+
+    // 2b. Apply staged generation changes in request order, after the loads above.
+    while state.purge.is_none()
+        && !state.decoding
+        && let Some(op) = pass.working.pop_staged_code_op()
+    {
+        if let StagedCodeOp::Purge {
+            module,
+            receipt,
+            step,
+        } = op
+        {
+            pass.take_purge_step(coord, &mut state, module, receipt, step);
+            continue;
+        }
+        let (answer, settled_on_load) = apply_code_op(pass.working_mut(), op);
+        if settled_on_load {
+            pass.events
+                .push(on_load_event(answer.module, answer.generation, None));
+        }
+        pass.answer(answer);
+    }
+
+    // 3. Service local lazy `.beam` autoload traps and deferred spawns.
+    let mut local_autoload_wakes: Vec<(u32, bool)> = Vec::new();
+    let mut requested_mods: Vec<u32> = Vec::new();
+    let waiting_mods = shard.autoload_waiters.iter().map(|&(m, _)| m);
+    let deferred_mods = shard.deferred_spawns.iter().map(|&(m, _)| m).filter(|&m| {
+        // These start when the module's `on_load` function has finished.
+        pass.working.get_active(m).is_some() || !pass.working.has_pending_on_load(m)
+    });
+    for m in waiting_mods.chain(deferred_mods) {
+        if !requested_mods.contains(&m) {
+            requested_mods.push(m);
+        }
+    }
+
+    for mod_atom in requested_mods {
+        let is_absent = |code: &CodeServer| {
+            code.get_active(mod_atom).is_none() && !code.has_pending_on_load(mod_atom)
+        };
+        if !is_absent(&pass.working) || !pass.working.has_autoload_candidate(mod_atom) {
+            let on_load_runs = pass.working.get_active(mod_atom).is_none()
+                && pass.working.has_pending_on_load(mod_atom);
+            local_autoload_wakes.push((mod_atom, on_load_runs));
+            continue;
+        }
+        // Another worker's event wakes the processes here too.
+        if state.autoloading.contains(&mod_atom) {
+            continue;
+        }
+        state.autoloading.push(mod_atom);
+        pass.publish(coord, &state);
+        drop(state);
+        let fetched = fetch_autoload_module(&pass.working, &coord.atoms, mod_atom);
+        state = coord.lock();
+        state.autoloading.retain(|&m| m != mod_atom);
+        pass.working = coord.latest();
+
+        // A load that finished meanwhile wins over the code path.
+        let mut owner_pid = None;
+        if let Some(module) = fetched
+            && is_absent(&pass.working)
+        {
+            let installed = if let Some(epc) = module.on_load_entry_pc {
+                pass.stage_owner(coord, shard.sched_id, module, epc)
+                    .map(|(mod_id, owner)| {
+                        state.on_loads.push(ActiveOnLoad {
+                            module: mod_atom,
+                            mod_id,
+                            owner,
+                            requester: OnLoadRequester::Autoload,
+                        });
+                        owner_pid = Some(owner);
+                    })
+            } else {
+                pass.working_mut().load_together(vec![module]).map(drop)
+            };
+            if installed.is_err() {
+                pass.working.mark_autoload_failed(mod_atom);
+            }
+        }
+        let active_id = pass.working.active_id_of(mod_atom);
+        pass.events.push(CodeEvent {
+            kind: CodeEventKind::Autoload,
+            mod_atom,
+            mod_id: active_id.or_else(|| pass.working.pending_id_of(mod_atom)),
+            owner_pid,
+            moved_to_on_load: active_id.is_none() && pass.working.has_pending_on_load(mod_atom),
+        });
+    }
+
+    pass.publish(coord, &state);
+    drop(state);
+    shard.refresh_code_view();
+    for (mod_atom, move_to_on_load) in local_autoload_wakes {
+        shard.wake_autoload_waiters(mod_atom, move_to_on_load);
     }
 }
 
@@ -18839,6 +19354,56 @@ mod completed_record_tests {
             unlocked.load(Ordering::SeqCst),
             "the resource destructor ran while the results lock was held"
         );
+    }
+
+    const ON_LOAD_OK: &[u8] = include_bytes!("../../dreamvm-test-support/fixtures/on_load_ok.beam");
+
+    /// Neither a refused image nor a finished `on_load` function leaves a watch or a record.
+    #[test]
+    fn on_load_owners_leave_no_watch_or_record() {
+        let mut sim = SimCluster::new(1, 0);
+        let image = |sim: &SimCluster| {
+            dreamvm_core_code::beam_loader::load_beam_module(ON_LOAD_OK, &sim.atoms).unwrap()
+        };
+        let module = image(&sim);
+        let name = module.name_atom;
+        let owner = sim.stage_beam_on_load(module).unwrap().expect("on_load");
+        let second = image(&sim);
+        assert!(matches!(
+            sim.stage_beam_on_load(second),
+            Err(CodeLoadError::OnLoadAlreadyPending)
+        ));
+        assert_eq!(sim.results.lock().unwrap().watched.len(), 1);
+        sim.track_on_load(name, owner, OnLoadRequester::Autoload);
+        sim.run_until_quiescent(1_000, 100);
+        sim.service_code_traps();
+        assert!(sim.code_server.get_active(name).is_some());
+        let results = sim.results.lock().unwrap();
+        assert!(results.watched.is_empty() && results.done.is_empty());
+    }
+
+    /// A process whose running generation is gone is in no known function, even when its
+    /// entry image has one at that position.
+    #[test]
+    fn a_retired_generation_names_no_current_function() {
+        let sim = SimCluster::new(1, 0);
+        let module = Arc::new(
+            dreamvm_core_code::beam_loader::load_beam_module(ON_LOAD_OK, &sim.atoms).unwrap(),
+        );
+        let entry_pc = module.on_load_entry_pc.unwrap();
+        let mut actor = Actor::new_beam(RawWord::local_pid(0, 1, 1), module, 64, 0);
+        actor.hot.pc = entry_pc;
+        let mut current_in = |mod_id: u32| {
+            if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+                beam.active_mod_id = mod_id;
+            }
+            (
+                current_mfa(&actor, &sim.code_server),
+                never_ran(&actor, &sim.code_server),
+            )
+        };
+        assert_eq!(current_in(7), (None, false));
+        assert!(matches!(current_in(u32::MAX), (Some(_), true)));
     }
 }
 

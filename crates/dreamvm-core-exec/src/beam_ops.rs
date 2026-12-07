@@ -755,8 +755,8 @@ pub(crate) fn local_fun_code<'a>(
     let defining = packed as u32;
     if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
         let cs = code_server?;
-        cs.fun_generation(defining)
-            .map(|(_, module)| FunCode::Loaded(module))
+        cs.loaded_fun_code(defining)
+            .map(FunCode::Loaded)
             .or_else(|| cs.fun_code(defining))
     } else if defining == current.name_atom {
         Some(FunCode::Loaded(current))
@@ -4285,6 +4285,15 @@ pub(crate) fn await_code_op(
     }
 }
 
+/// Parks a load of `module` until the module's earlier image has run its `on_load`
+/// function. The call at `pc` then re-executes and stages its own image again.
+fn await_earlier_on_load(env: &mut InterpTurnEnv<'_, '_>, pc: usize, module: u32) -> TurnOutcome {
+    TurnOutcome {
+        payload: dreamvm_core_code::pack_on_load_trap_payload(module),
+        ..await_code_op(env, pc, module)
+    }
+}
+
 /// Consumes the answer to the `kind` operation the calling process staged before this
 /// re-execution of the call at `pc`. `Ok(None)` means that it has staged none.
 ///
@@ -5762,6 +5771,12 @@ fn exec_call_fun_impl<'code>(
         let mod_id = packed as u32;
         let generation = env.code_server.and_then(|cs| cs.fun_generation(mod_id));
         let Some((mod_id, target_mod)) = generation else {
+            // The call runs again once the purge ends: in this code if the purge was
+            // aborted, else as a call into purged code.
+            if let Some(module) = env.code_server.and_then(|cs| cs.purging_fun_module(mod_id)) {
+                *reds = 0;
+                return Err(await_code_op(env, pc, module));
+            }
             // ERTS sends a call into purged fun code to the error handler, which reloads
             // the module or raises `undef`. A module that has current code gives
             // `badfun`: `apply/2` does not call the handler again for a missing fun.
@@ -8640,6 +8655,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     dreamvm_core_code::CodeOpOutcome::Deleted => ATOM_TRUE,
                     dreamvm_core_code::CodeOpOutcome::NotLoaded => ATOM_UNDEFINED,
                     dreamvm_core_code::CodeOpOutcome::Purged
+                    | dreamvm_core_code::CodeOpOutcome::PurgePrepared
                     | dreamvm_core_code::CodeOpOutcome::NoOldCode
                     | dreamvm_core_code::CodeOpOutcome::Loaded
                     | dreamvm_core_code::CodeOpOutcome::OnLoadFailed
@@ -15584,16 +15600,22 @@ fn eval_load_binary_bif(
         *reds = 0;
         Err(turn)
     })?;
-    match outcome {
-        Some(dreamvm_core_code::CodeOpOutcome::Loaded) => {
-            let module_tag = RawWord::atom(atoms.intern("module"));
-            return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
-        }
-        Some(dreamvm_core_code::CodeOpOutcome::OnLoadFailed) => {
-            let reason = RawWord::atom(atoms.intern("on_load_failure"));
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
-        }
-        _ => {}
+    if let Some(outcome) = outcome {
+        let error = match outcome {
+            CodeOpOutcome::Loaded => {
+                let module_tag = RawWord::atom(atoms.intern("module"));
+                return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
+            }
+            CodeOpOutcome::OnLoadInProgress => {
+                *reds = 0;
+                return Err(Err(await_earlier_on_load(env, pc, mod_atom)));
+            }
+            CodeOpOutcome::OnLoadFailed => "on_load_failure",
+            CodeOpOutcome::NotPurged => "not_purged",
+            _ => "badfile",
+        };
+        let reason = RawWord::atom(atoms.intern(error));
+        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), reason]));
     }
 
     if let Err(reason_str) = cs.check_code_load_policy(mod_atom, &mod_name, &bytes) {
@@ -15642,7 +15664,6 @@ fn eval_load_binary_bif(
 /// record drops the module with its last handle.
 struct PreparedBeamCold {
     mod_atom: u32,
-    raw_sha256: [u8; 32],
     has_on_load: bool,
     consumed: core::sync::atomic::AtomicBool,
     /// The decoded module, until `finish_loading/1` hands it to the coordinator.
@@ -15718,11 +15739,9 @@ fn eval_prepare_loading_bif(
         module = %atoms.resolve(mod_atom).unwrap_or_default(),
         "module prepared"
     );
-    let raw_sha256 = loaded.raw_sha256;
     let has_on_load = loaded.on_load_entry_pc.is_some();
     let handle = cs.resources.alloc_resource(PreparedBeamCold {
         mod_atom,
-        raw_sha256,
         has_on_load,
         consumed: core::sync::atomic::AtomicBool::new(false),
         module: std::sync::Mutex::new(Some(Box::new(loaded))),
@@ -15833,39 +15852,23 @@ fn eval_finish_loading_bif(
     if ids.is_empty() {
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
-    let consume_all = |ids: &[dreamvm_core_heap::cold_resources::ColdHandleId]| {
-        for id in ids {
-            let _ = cs.resources.with_resource::<PreparedBeamCold, _>(
-                id.slot_idx,
-                id.generation,
-                |p| {
-                    p.consumed
-                        .store(true, core::sync::atomic::Ordering::Release);
-                },
-            );
-        }
-    };
     let outcome = poll_code_op(env, cs, pc, CodeOpKind::FinishLoading).map_err(|turn| {
         *reds = 0;
         Err(turn)
     })?;
 
-    type PreparedEntry = (dreamvm_core_heap::cold_resources::ColdHandleId, u32, bool);
-    let mut entries: Vec<PreparedEntry> = Vec::with_capacity(ids.len());
-    for &id in &ids {
-        let Some(info) =
-            cs.resources
-                .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
-                    // Only an `on_load` image re-executing this call after its owner ran is
-                    // recognized by content; ordinary images always install a new instance.
-                    let already_active = p.has_on_load
-                        && cs
-                            .get_active(p.mod_atom)
-                            .is_some_and(|m| m.raw_sha256 == p.raw_sha256);
-                    let was_consumed = p.consumed.load(core::sync::atomic::Ordering::Acquire);
-                    (p.mod_atom, already_active, was_consumed)
-                })
-        else {
+    let mut modules: Vec<u32> = Vec::with_capacity(ids.len());
+    let mut any_on_load = false;
+    for id in &ids {
+        // Only prepared code that was not loaded yet is an argument.
+        let prepared = cs
+            .resources
+            .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
+                (!p.consumed.load(core::sync::atomic::Ordering::Acquire))
+                    .then_some((p.mod_atom, p.has_on_load))
+            })
+            .flatten();
+        let Some((module, has_on_load)) = prepared else {
             return Err(raise_beam_error(
                 env,
                 pc,
@@ -15874,89 +15877,85 @@ fn eval_finish_loading_bif(
                 RawWord::atom(ATOM_BADARG),
             ));
         };
-        if info.2 {
-            return Err(raise_beam_error(
-                env,
-                pc,
-                *reds,
-                ATOM_ERROR,
-                RawWord::atom(ATOM_BADARG),
-            ));
+        modules.push(module);
+        any_on_load |= has_on_load;
+    }
+
+    match outcome {
+        Some(loaded @ (CodeOpOutcome::Loaded | CodeOpOutcome::OnLoadPending)) => {
+            for id in &ids {
+                let _ = cs.resources.with_resource::<PreparedBeamCold, _>(
+                    id.slot_idx,
+                    id.generation,
+                    |p| {
+                        p.consumed
+                            .store(true, core::sync::atomic::Ordering::Release);
+                    },
+                );
+            }
+            return Ok(if loaded == CodeOpOutcome::Loaded {
+                RawWord::atom(dreamvm_core_word::ATOM_OK)
+            } else {
+                // The caller runs the `on_load` function (`erlang:call_on_load_function/1`)
+                // and then `finish_after_on_load/2`.
+                finish_loading_exception(env, atoms, "on_load", &modules)
+            });
         }
-        entries.push((id, info.0, info.1));
-    }
-
-    // Check duplicate modules in the batch.
-    let mut seen = std::collections::BTreeSet::new();
-    let mut duplicated = std::collections::BTreeSet::new();
-    let mut dups = Vec::new();
-    for &(_, mod_a, _) in &entries {
-        if !seen.insert(mod_a) && duplicated.insert(mod_a) {
-            dups.push(mod_a);
+        Some(CodeOpOutcome::OnLoadInProgress) => {
+            if let Some(&busy) = modules.iter().find(|&&m| cs.has_pending_on_load(m)) {
+                *reds = 0;
+                return Err(Err(await_earlier_on_load(env, pc, busy)));
+            }
         }
-    }
-    if !dups.is_empty() {
-        let mut list = RawWord::nil();
-        for a in dups.into_iter().rev() {
-            env.saved_words.push(list);
-            let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
-            list = alloc_cons_gc(env, RawWord::atom(a), prev);
-        }
-        env.saved_words.push(list);
-        let dup_tag = RawWord::atom(atoms.intern("duplicated"));
-        let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
-        return Ok(alloc_tuple_gc(env, &[dup_tag, list_restored]));
+        // The checks below name the modules, or stage the images again if a purge
+        // finished since.
+        None | Some(CodeOpOutcome::NotPurged) => {}
+        Some(_) => return Ok(finish_loading_exception(env, atoms, "badfile", &modules)),
     }
 
-    if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
-        consume_all(&ids);
-        return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
+    // The checks of `finish_loading_1` (beam_bif_load.c), in its order.
+    if modules.len() > 1 && any_on_load {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            *reds,
+            ATOM_ERROR,
+            RawWord::atom(atoms.intern("system_limit")),
+        ));
     }
-    // The last image is staged with its `on_load` function still to run, which the caller
-    // does (`erlang:call_on_load_function/1`) before `finish_after_on_load/2`.
-    if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadPending)
-        && let Some(&(_, pending, _)) = entries.iter().rev().find(|entry| !entry.2)
-    {
-        consume_all(&ids);
-        let list = alloc_cons_gc(env, RawWord::atom(pending), RawWord::nil());
-        let tag = RawWord::atom(atoms.intern("on_load"));
-        return Ok(alloc_tuple_gc(env, &[tag, list]));
-    }
-
-    // The last image this call waited for ran an `on_load` function that did not
-    // return `ok`; `code_server` answers `{error, on_load_failure}` for it.
-    if outcome == Some(dreamvm_core_code::CodeOpOutcome::OnLoadFailed)
-        && let Some(&(_, failed, _)) = entries.iter().rev().find(|entry| !entry.2)
-    {
-        consume_all(&ids);
-        let list = alloc_cons_gc(env, RawWord::atom(failed), RawWord::nil());
-        let tag = RawWord::atom(atoms.intern("on_load_failure"));
-        return Ok(alloc_tuple_gc(env, &[tag, list]));
-    }
-
-    // `finish_loading_1`: a module that has both current and old code must be purged first.
-    let not_purged: Vec<u32> = entries
+    let mut seen = std::collections::HashSet::new();
+    let duplicated: Vec<u32> = modules
         .iter()
-        .filter(|&&(_, _, already_active)| !already_active)
-        .map(|&(_, mod_a, _)| mod_a)
-        .filter(|&mod_a| cs.active_id_of(mod_a).is_some() && cs.old_id_of(mod_a).is_some())
+        .copied()
+        .filter(|&m| !seen.insert(m))
+        .collect();
+    if !duplicated.is_empty() {
+        return Ok(finish_loading_exception(
+            env,
+            atoms,
+            "duplicated",
+            &duplicated,
+        ));
+    }
+    let not_purged: Vec<u32> = modules
+        .iter()
+        .copied()
+        .filter(|&m| cs.needs_purge(m))
         .collect();
     if !not_purged.is_empty() {
-        let mut list = RawWord::nil();
-        for a in not_purged.into_iter().rev() {
-            list = alloc_cons_gc(env, RawWord::atom(a), list);
-        }
-        env.saved_words.push(list);
-        let tag = RawWord::atom(atoms.intern("not_purged"));
-        let list_restored = env.saved_words.pop().unwrap_or(RawWord::nil());
-        return Ok(alloc_tuple_gc(env, &[tag, list_restored]));
+        return Ok(finish_loading_exception(
+            env,
+            atoms,
+            "not_purged",
+            &not_purged,
+        ));
     }
 
     // The caller's input list keeps these validated resources alive until handoff.
-    let to_install: Vec<_> = entries
-        .into_iter()
-        .filter(|&(_, _, already_active)| !already_active)
-        .map(|(id, mod_a, _)| {
+    let images: Vec<_> = ids
+        .iter()
+        .zip(&modules)
+        .map(|(id, &module)| {
             let image = cs
                 .resources
                 .with_resource::<PreparedBeamCold, _>(id.slot_idx, id.generation, |p| {
@@ -15970,23 +15969,27 @@ fn eval_finish_loading_bif(
                         )
                 })
                 .expect("validated prepared resource is rooted by the input list");
-            (mod_a, image)
+            (module, image)
         })
         .collect();
-    let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);
-    let last = to_install.len().checked_sub(1);
-    for (i, (mod_a, image)) in to_install.into_iter().enumerate() {
-        let receipt = (Some(i) == last)
-            .then(|| stage_code_op(env, cs, CodeOpKind::FinishLoading, mod_a, None));
-        cs.enqueue_finish_loading(mod_a, image, receipt);
-    }
-    if let Some(wait_mod) = wait_mod {
-        *reds = 0;
-        return Err(Err(await_code_op(env, pc, wait_mod)));
-    }
+    let first = modules[0];
+    let receipt = stage_code_op(env, cs, CodeOpKind::FinishLoading, first, None);
+    cs.enqueue_finish_loading(images, receipt);
+    *reds = 0;
+    Err(Err(await_code_op(env, pc, first)))
+}
 
-    consume_all(&ids);
-    Ok(RawWord::atom(dreamvm_core_word::ATOM_OK))
+/// `{Tag, Modules}` as `exception_list` (beam_bif_load.c) builds it, last module first.
+fn finish_loading_exception(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    tag: &str,
+    modules: &[u32],
+) -> RawWord {
+    let list = modules.iter().fold(RawWord::nil(), |list, &module| {
+        alloc_cons_gc(env, RawWord::atom(module), list)
+    });
+    alloc_tuple_gc(env, &[RawWord::atom(atoms.intern(tag)), list])
 }
 
 pub(crate) fn alloc_flatmap_gc(

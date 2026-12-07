@@ -699,9 +699,21 @@ fn code_op_receipts_belong_to_one_operation() {
         key(CodeOpKind::Delete),
     );
     assert!(abandoned.op_id < purge.op_id && purge.op_id < delete.op_id);
+    for receipt in [abandoned, delete] {
+        cs.enqueue_code_op(StagedCodeOp::Delete { module: 1, receipt });
+    }
+    cs.enqueue_code_op(StagedCodeOp::Purge {
+        module: 1,
+        receipt: purge,
+        step: PurgeStep::Complete,
+    });
 
+    // A caller that stopped waiting leaves nothing behind, whichever comes first.
+    cs.discard_code_op_outcome(abandoned);
     cs.record_code_op_outcome(abandoned, result(CodeOpOutcome::NotLoaded));
+    assert_eq!(cs.peek_code_op_outcome(abandoned), None);
     cs.record_code_op_outcome(purge, result(CodeOpOutcome::Purged));
+    assert_eq!(cs.take_code_op_outcome(delete), None);
     assert_eq!(cs.peek_code_op_outcome(delete), None);
     cs.record_code_op_outcome(delete, result(CodeOpOutcome::Deleted));
 

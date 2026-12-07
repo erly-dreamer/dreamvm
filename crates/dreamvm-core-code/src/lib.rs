@@ -2454,10 +2454,11 @@ pub enum StagedCodeOp {
         module: u32,
         receipt: CodeOpReceiptKey,
     },
-    /// `erts_internal:purge_module(Module, complete)`: drop the old generation.
+    /// One step of removing `module`'s old generation.
     Purge {
         module: u32,
         receipt: CodeOpReceiptKey,
+        step: PurgeStep,
     },
     /// `erlang:finish_after_on_load(Module, Keep)`: make the image staged by
     /// `finish_loading/1` current (`keep`) or discard it, once its `on_load` ran.
@@ -2470,10 +2471,33 @@ pub enum StagedCodeOp {
     },
 }
 
-/// A module image queued for the code coordinator, with the receipt its caller waits for when
-/// one does, and whether an `on_load` image stays pending for that caller to run its
-/// `on_load` function (`erlang:finish_loading/1`) rather than the coordinator running it.
-pub type StagedBinaryLoad = (u32, StagedImage, Option<CodeOpReceiptKey>, bool);
+/// The purge step a [`StagedCodeOp::Purge`] asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PurgeStep {
+    /// `erts_internal:purge_module(Module, prepare)`: closes the old generation to new
+    /// callers and answers once every scheduler sees that.
+    Prepare,
+    /// `purge_module(Module, abort)`: reopens the prepared generation.
+    Abort,
+    /// `purge_module(Module, complete)`: removes the prepared generation.
+    Complete,
+    /// A Rust loader's purge, all steps in one: removes the old generation unless a
+    /// process still uses it.
+    Soft,
+}
+
+/// Module images queued for the code coordinator, which installs all of them in one code
+/// view or none.
+pub struct StagedBinaryLoad {
+    /// Each module's name and image. Only `erlang:finish_loading/1` queues several.
+    pub images: Vec<(u32, StagedImage)>,
+    /// The receipt the caller waits for, when one does.
+    pub receipt: Option<CodeOpReceiptKey>,
+    /// `erlang:finish_loading/1`: old code in the way is the caller's to purge, and an
+    /// `on_load` image stays pending for the caller to run its `on_load` function. For any
+    /// other load the coordinator does both.
+    pub finish_loading: bool,
+}
 
 /// The image of a [`StagedBinaryLoad`]: the `.beam` bytes, or the module
 /// `erlang:prepare_loading/2` already decoded, which the coordinator installs without
@@ -2508,7 +2532,7 @@ pub enum CodeOpKind {
     FinishLoading,
     /// `erlang:delete_module/1`.
     Delete,
-    /// `erts_internal:purge_module(Module, complete)`.
+    /// `erts_internal:purge_module/2`, or a purge from Rust.
     Purge,
     /// `erlang:finish_after_on_load/2`.
     FinishOnLoad,
@@ -2517,11 +2541,16 @@ pub enum CodeOpKind {
 /// Identifies one code operation, so its caller never reads the answer to another.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CodeOpReceiptKey {
-    /// The requesting process's pid word, or a token outside the pid space for a Rust caller.
+    /// The requesting process's pid word, or [`Self::RUST_CALLER`].
     pub caller: u64,
     /// From [`CodeServerShared::alloc_code_op_id`].
     pub op_id: u64,
     pub kind: CodeOpKind,
+}
+
+impl CodeOpReceiptKey {
+    /// The caller of every operation a Rust thread asks for, outside the pid space.
+    pub const RUST_CALLER: u64 = 1 << 62;
 }
 
 /// The code operation a process staged and waits for, kept while its call re-executes.
@@ -2600,11 +2629,14 @@ pub enum CodeOpOutcome {
     Deleted,
     /// The module was never loaded (`undefined`).
     NotLoaded,
-    /// An old generation must be purged first (`badarg`).
+    /// The old generation stays: a load or a delete needs it purged first, or a purge was
+    /// aborted or found a process using it.
     NotPurged,
-    /// `purge_module(_, complete)` removed the old generation (`true`).
+    /// `purge_module(_, prepare)` closed the old generation to new callers (`true`).
+    PurgePrepared,
+    /// A purge removed the old generation (`true`).
     Purged,
-    /// `purge_module(_, complete)` found no old generation (`false`).
+    /// A purge found no old generation (`false`).
     NoOldCode,
     /// A staged image became the current generation, after its `on_load`
     /// function returned `ok` when it has one.
@@ -4481,7 +4513,7 @@ pub struct CodeServerShared {
     staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
     has_staged_code_ops: core::sync::atomic::AtomicBool,
     next_code_op_id: AtomicU64,
-    code_op_outcomes: std::sync::Mutex<HashMap<CodeOpReceiptKey, CodeOpResult>>,
+    code_op_receipts: std::sync::Mutex<HashMap<CodeOpReceiptKey, Option<CodeOpResult>>>,
     purge_prepared: std::sync::Mutex<Option<u32>>,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
@@ -4618,6 +4650,9 @@ pub struct CodeServer {
     /// The module each id was allocated for; it survives the id's purge.
     module_atoms_by_id: Vec<u32>,
     pending_on_load_count: usize,
+    /// Old generations a purge is checking, closed to new callers (see
+    /// [`Self::begin_purge`]).
+    purging: Vec<u32>,
     /// The literal pool version that resolves every module this version holds. Loading
     /// a module does not publish its literals; the first reader that needs them does
     /// ([`Self::global_literals`]), so loads between two turns share one publication.
@@ -4733,6 +4768,7 @@ impl CodeServer {
             modules_by_id: Vec::new(),
             module_atoms_by_id: Vec::new(),
             pending_on_load_count: 0,
+            purging: Vec::new(),
             global_lit_version,
             active_export_stubs: Arc::new(std::collections::HashSet::new()),
             shared: Arc::new(CodeServerShared {
@@ -4783,7 +4819,7 @@ impl CodeServer {
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
                 next_code_op_id: AtomicU64::new(1),
-                code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
+                code_op_receipts: std::sync::Mutex::new(HashMap::new()),
                 purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
                 init_args: std::sync::RwLock::new(Vec::new()),
@@ -5200,6 +5236,7 @@ impl CodeServer {
             modules_by_id,
             module_atoms_by_id: input.module_atoms_by_id.to_vec(),
             pending_on_load_count: 0,
+            purging: Vec::new(),
             global_lit_version,
             active_export_stubs: Arc::new(input.active_export_stubs.clone()),
             shared: Arc::new(CodeServerShared {
@@ -5249,7 +5286,7 @@ impl CodeServer {
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
                 next_code_op_id: AtomicU64::new(1),
-                code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
+                code_op_receipts: std::sync::Mutex::new(HashMap::new()),
                 purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(input.started_apps.iter().copied().collect()),
                 init_args: std::sync::RwLock::new(input.init_args),
@@ -5511,26 +5548,40 @@ impl CodeServer {
         image: StagedImage,
         receipt: Option<CodeOpReceiptKey>,
     ) {
-        self.enqueue_staged_load((mod_atom, image, receipt, false));
+        self.enqueue_staged_load(StagedBinaryLoad {
+            images: vec![(mod_atom, image)],
+            receipt,
+            finish_loading: false,
+        });
     }
 
-    /// `erlang:finish_loading/1`: an `on_load` image stays pending for the caller to run its
-    /// `on_load` function (`erlang:call_on_load_function/1`).
+    /// `erlang:finish_loading/1`: installs `images` together. An `on_load` image stays
+    /// pending for the caller to run its `on_load` function
+    /// (`erlang:call_on_load_function/1`).
     pub fn enqueue_finish_loading(
         &self,
-        mod_atom: u32,
-        image: StagedImage,
-        receipt: Option<CodeOpReceiptKey>,
+        images: Vec<(u32, StagedImage)>,
+        receipt: CodeOpReceiptKey,
     ) {
-        self.enqueue_staged_load((mod_atom, image, receipt, true));
+        self.enqueue_staged_load(StagedBinaryLoad {
+            images,
+            receipt: Some(receipt),
+            finish_loading: true,
+        });
     }
 
     fn enqueue_staged_load(&self, load: StagedBinaryLoad) {
-        let mod_atom = load.0;
-        self.failed_autoloads
+        let mut failed = self
+            .failed_autoloads
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&mod_atom);
+            .unwrap_or_else(|e| e.into_inner());
+        for (mod_atom, _) in &load.images {
+            failed.remove(mod_atom);
+        }
+        drop(failed);
+        if let Some(receipt) = load.receipt {
+            self.expect_code_op_outcome(receipt);
+        }
         self.staged_binary_loads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5548,6 +5599,10 @@ impl CodeServer {
 
     /// Queues a generation change for the code coordinator.
     pub fn enqueue_code_op(&self, op: StagedCodeOp) {
+        let (StagedCodeOp::Delete { receipt, .. }
+        | StagedCodeOp::Purge { receipt, .. }
+        | StagedCodeOp::FinishOnLoad { receipt, .. }) = op;
+        self.expect_code_op_outcome(receipt);
         self.staged_code_ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5580,30 +5635,55 @@ impl CodeServer {
         self.next_code_op_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Records the coordinator's answer to one operation, after publishing the code view
-    /// that holds its result. It stays until [`Self::take_code_op_outcome`] consumes it.
-    pub fn record_code_op_outcome(&self, key: CodeOpReceiptKey, result: CodeOpResult) {
-        self.code_op_outcomes
+    /// Makes room for the answer to `key`, which its caller now waits for.
+    fn expect_code_op_outcome(&self, key: CodeOpReceiptKey) {
+        self.code_op_receipts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, result);
+            .insert(key, None);
+    }
+
+    /// Records the coordinator's answer to one operation, after publishing the code view
+    /// that holds its result. It stays until [`Self::take_code_op_outcome`] consumes it. An
+    /// answer nobody waits for any more is dropped.
+    pub fn record_code_op_outcome(&self, key: CodeOpReceiptKey, result: CodeOpResult) {
+        if let Some(answer) = self
+            .code_op_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&key)
+        {
+            *answer = Some(result);
+        }
     }
 
     /// Reads an operation's answer, once the coordinator decided it, without consuming it.
     pub fn peek_code_op_outcome(&self, key: CodeOpReceiptKey) -> Option<CodeOpResult> {
-        self.code_op_outcomes
+        self.code_op_receipts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .copied()
+            .flatten()
     }
 
     /// Consumes an operation's answer, once the coordinator decided it.
     pub fn take_code_op_outcome(&self, key: CodeOpReceiptKey) -> Option<CodeOpResult> {
-        self.code_op_outcomes
+        let mut receipts = self
+            .code_op_receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = receipts.get(&key).copied().flatten()?;
+        receipts.remove(&key);
+        Some(result)
+    }
+
+    /// Forgets an operation whose caller stopped waiting, with any answer it already has.
+    pub fn discard_code_op_outcome(&self, key: CodeOpReceiptKey) {
+        self.code_op_receipts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key)
+            .remove(&key);
     }
 
     /// The module a `purge_module(_, prepare)` reserved, as ERTS's single `purge_state`.
@@ -6987,8 +7067,34 @@ impl CodeServer {
     /// The generation a call of a fun of entry `mod_id` runs: the newest loaded generation
     /// of its module with the entry's code, including one whose `on_load` is running, as
     /// ERTS re-binds a fun entry when the same code loads again. `None` once no loaded
-    /// generation has that code.
+    /// generation has that code, and while a purge checks the only one that has
+    /// ([`Self::purging_fun_module`]).
     pub fn fun_generation(&self, mod_id: u32) -> Option<(u32, &CodeModule)> {
+        self.newest_fun_generation(mod_id, |id| !self.purging.contains(&id))
+    }
+
+    /// The module a call of a fun of entry `mod_id` must wait for: a purge is checking the
+    /// only generation that can run the fun, as ERTS suspends such a caller on its pending
+    /// purge marker (`erts_fun_purge_prepare`, erl_fun.c).
+    pub fn purging_fun_module(&self, mod_id: u32) -> Option<u32> {
+        if self.purging.is_empty() || self.fun_generation(mod_id).is_some() {
+            return None;
+        }
+        self.loaded_fun_code(mod_id).map(|code| code.name_atom)
+    }
+
+    /// The code that names and describes a fun of entry `mod_id`: the newest loaded
+    /// generation with the entry's code, also while a purge checks it.
+    pub fn loaded_fun_code(&self, mod_id: u32) -> Option<&CodeModule> {
+        self.newest_fun_generation(mod_id, |_| true)
+            .map(|(_, code)| code)
+    }
+
+    fn newest_fun_generation(
+        &self,
+        mod_id: u32,
+        admits: impl Fn(u32) -> bool,
+    ) -> Option<(u32, &CodeModule)> {
         let code = self.fun_code(mod_id)?;
         let (module, md5) = (code.module(), code.md5());
         let slot = self.slots.get(&module)?;
@@ -6999,6 +7105,7 @@ impl CodeServer {
         ]
         .into_iter()
         .flatten()
+        .filter(|&id| admits(id))
         .filter_map(|id| {
             self.get_by_id(id)
                 .filter(|code| code.md5 == md5)
@@ -7526,6 +7633,67 @@ impl CodeServer {
         }
         Self::sync_slot_gen_epochs(slot, &self.shared.mod_gen_epochs);
         true
+    }
+
+    /// The pending generation of `name_atom` whose `on_load` function `owner` runs.
+    pub fn pending_id_owned_by(&self, name_atom: u32, owner: RawWord) -> Option<u32> {
+        let slot = self.slots.get(&name_atom)?;
+        (slot.on_load_owner_pid == Some(owner)).then(|| self.pending_id_of(name_atom))?
+    }
+
+    /// Whether loading `name_atom` needs its old generation purged first: the module has
+    /// both current and old code.
+    pub fn needs_purge(&self, name_atom: u32) -> bool {
+        self.slots
+            .get(&name_atom)
+            .is_some_and(|slot| slot.curr.is_some() && slot.old.is_some())
+    }
+
+    /// Whether the code coordinator purges `name_atom` before a load of it. A Rust caller's
+    /// load also clears the old code of a deleted module, which OTP leaves in place.
+    pub fn load_purges(&self, name_atom: u32, receipt: Option<CodeOpReceiptKey>) -> bool {
+        let is_rust = receipt.is_some_and(|key| key.caller == CodeOpReceiptKey::RUST_CALLER);
+        let has_old = is_rust && self.old_id_of(name_atom).is_some();
+        (has_old || self.needs_purge(name_atom)) && self.purge_prepared() != Some(name_atom)
+    }
+
+    /// Makes every module of `modules` current, or none of them: `erlang:finish_loading/1`
+    /// for modules without an `on_load` function. Returns each module's name and new
+    /// generation.
+    ///
+    /// # Errors
+    ///
+    /// The first module's refusal, with the code of all of them unchanged.
+    pub fn load_together(
+        &mut self,
+        modules: Vec<CodeModule>,
+    ) -> Result<Vec<(u32, u32)>, CodeLoadError> {
+        for module in &modules {
+            let name = module.name_atom;
+            if self.has_pending_on_load(name) {
+                return Err(CodeLoadError::OnLoadAlreadyPending);
+            }
+            if self.needs_purge(name) {
+                return Err(CodeLoadError::NotPurged);
+            }
+        }
+        let mut staged = Vec::with_capacity(modules.len());
+        for module in modules {
+            let name = module.name_atom;
+            match self.stage_on_load(module, RawWord::nil()) {
+                Ok((mod_id, _)) => staged.push((name, mod_id)),
+                Err(error) => {
+                    for (name, _) in staged {
+                        self.abort_on_load(name);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        for &(name, _) in &staged {
+            self.commit_on_load(name)?;
+        }
+        Ok(staged)
     }
 
     /// `erlang:finish_after_on_load/2`: makes pending generation `expected_gen` current
@@ -8171,6 +8339,31 @@ impl CodeServer {
         Ok(true)
     }
 
+    /// Closes `name_atom`'s old generation to new callers while a purge checks which
+    /// processes still use it. Calls by name already reach only current code; a fun call
+    /// that only this generation can run waits ([`Self::purging_fun_module`]). Returns the
+    /// generation, or `None` without old code.
+    pub fn begin_purge(&mut self, name_atom: u32) -> Option<u32> {
+        let old_id = self.old_id_of(name_atom)?;
+        if !self.purging.contains(&old_id) {
+            self.purging.push(old_id);
+            self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(old_id)
+    }
+
+    /// Reopens the generation [`Self::begin_purge`] closed.
+    pub fn abort_purge(&mut self, old_id: u32) {
+        self.purging.retain(|&id| id != old_id);
+        self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether a purge is checking a generation ([`Self::begin_purge`]).
+    #[inline]
+    pub fn is_purging(&self) -> bool {
+        !self.purging.is_empty()
+    }
+
     /// OTP `code:soft_purge/1`: purges `old` iff `any_lingering(old_mod_id)` returns `false`.
     pub fn soft_purge(&mut self, name_atom: u32, any_lingering: impl FnOnce(u32) -> bool) -> bool {
         self.commit_export_stubs();
@@ -8185,6 +8378,7 @@ impl CodeServer {
             return false;
         }
         slot.old = None;
+        self.purging.retain(|&id| id != old_id);
         retire_generation(&mut self.modules_by_id, &self.shared, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
@@ -8209,6 +8403,7 @@ impl CodeServer {
         };
         let killed = kill_lingering(old_id);
         slot.old = None;
+        self.purging.retain(|&id| id != old_id);
         retire_generation(&mut self.modules_by_id, &self.shared, old_id);
         self.view_stamp = NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed);
         if let Some(ge) = self.shared.mod_gen_epochs.get(old_id as usize) {
