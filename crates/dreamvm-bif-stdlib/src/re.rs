@@ -2066,6 +2066,28 @@ mod tests {
                 "BadArg badopt"
             );
             assert_eq!(call(env, impl_re_compile_1, &[Atom("a")]), "BadArg");
+            // `never_utf` is a prohibition of its own, whichever side of `unicode` it is on.
+            for options in [
+                vec![Atom("unicode"), Atom("never_utf")],
+                vec![Atom("never_utf"), Atom("unicode")],
+            ] {
+                let err = call(env, impl_re_compile_2, &[Bin(b"a"), List(options)]);
+                assert!(err.starts_with("{error,{"), "got {err}");
+            }
+            // An offset is a C `int`: one past it is a bad option, the last one a bad range.
+            let offset = |n| List(vec![pair("offset", Int(n))]);
+            assert_eq!(
+                call(env, impl_re_run_3, &[Bin(b"a"), Bin(b"a"), offset(1 << 31)]),
+                "BadArg badopt"
+            );
+            assert_eq!(
+                call(
+                    env,
+                    impl_re_run_3,
+                    &[Bin(b"a"), Bin(b"a"), offset((1 << 31) - 1)]
+                ),
+                "BadArg"
+            );
         });
     }
 

@@ -1081,3 +1081,63 @@ fn utf8_incomplete_vs_error_classification_and_chunk_splits_match_otp29() {
         vec![0x20AC]
     );
 }
+
+/// A Latin-1 output failure is reported with the bytes converted before it,
+/// even when the input has a later error or an incomplete tail. Each case is
+/// what the pinned OTP's `unicode:characters_to_binary(Input, utf8, latin1)`
+/// returns.
+#[test]
+fn latin1_output_failure_keeps_earlier_output_ahead_of_a_later_input_error() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4096, 256);
+    let utf8 = RawWord::atom(atoms.intern("utf8"));
+    let latin1 = RawWord::atom(atoms.intern("latin1"));
+    let euro: &[u8] = &[0xE2, 0x82, 0xAC];
+
+    let convert = |input: RawWord, owner: &mut RegionOwner| {
+        let res = call_uni(
+            owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[input, utf8, latin1],
+        );
+        let (_, converted, rest) = read_tuple3(owner, res);
+        (read_bin(owner, converted).expect("binary"), rest)
+    };
+
+    // <<"a", Euro, 255>>: the output failure at Euro comes before the bad byte.
+    let input = alloc_bin(&mut owner, &[b"a", euro, &[0xFF]].concat());
+    let (converted, rest) = convert(input, &mut owner);
+    assert_eq!(converted, b"a");
+    assert_eq!(read_bin(&owner, rest), Some([euro, &[0xFF]].concat()));
+
+    // <<"a", e-acute, Euro, 16#E2>>: the same with an incomplete tail.
+    let input = alloc_bin(&mut owner, &[b"a\xC3\xA9", euro, &[0xE2]].concat());
+    let (converted, rest) = convert(input, &mut owner);
+    assert_eq!(converted, [b'a', 0xE9]);
+    assert_eq!(read_bin(&owner, rest), Some([euro, &[0xE2]].concat()));
+
+    // [$a, 16#100, <<16#E2>>]: a code point above 255 given as an integer.
+    let tail = alloc_bin(&mut owner, &[0xE2]);
+    let input = alloc_list(
+        &mut owner,
+        &[RawWord::small(i64::from(b'a')), RawWord::small(0x100), tail],
+    );
+    let (converted, rest) = convert(input, &mut owner);
+    assert_eq!(converted, b"a");
+    let parts = read_list(&owner, rest);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(read_list(&owner, parts[0]), [RawWord::small(0x100)]);
+    assert_eq!(read_bin(&owner, parts[1]), Some(vec![0xE2]));
+
+    // [<<"a">>, <<255>>, 16#100]: here the input error is the earlier failure.
+    let (a, bad) = (alloc_bin(&mut owner, b"a"), alloc_bin(&mut owner, &[0xFF]));
+    let input = alloc_list(&mut owner, &[a, bad, RawWord::small(0x100)]);
+    let (converted, rest) = convert(input, &mut owner);
+    assert_eq!(converted, b"a");
+    let parts = read_list(&owner, rest);
+    assert_eq!(read_bin(&owner, parts[0]), Some(vec![0xFF]));
+    assert_eq!(parts[1], RawWord::small(0x100));
+}
