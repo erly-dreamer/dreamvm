@@ -748,8 +748,6 @@ fn cbif_erlang_split_binary_2<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
-const MAX_MAKE_TUPLE_ARITY: i64 = 1 << 24;
-
 fn cbif_erlang_make_tuple_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -757,7 +755,7 @@ fn cbif_erlang_make_tuple_2<'call>(
     let Some(arity) = args[0].as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
-    if !(0..=MAX_MAKE_TUPLE_ARITY).contains(&arity) {
+    if !(0..=MAX_ARITYVAL as i64).contains(&arity) {
         return BifRet::err(BifErr::BadArg);
     }
     let n = arity as usize;
@@ -776,7 +774,7 @@ fn cbif_erlang_make_tuple_3<'call>(
     let Some(arity) = args[0].as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
-    if !(0..=MAX_MAKE_TUPLE_ARITY).contains(&arity) {
+    if !(0..=MAX_ARITYVAL as i64).contains(&arity) {
         return BifRet::err(BifErr::BadArg);
     }
     let n = arity as usize;
@@ -1600,9 +1598,11 @@ fn cbif_string_list_to_float_1<'call>(
         return err_tup(env, "not_a_list");
     }
 
+    // Only the float token is collected, each character with the list after it: the first
+    // character no float contains ends the token, whatever its length, as in OTP.
     let mut ascii: Vec<(u8, RawWord)> = Vec::new();
     let mut cur = start;
-    while (cur.0 & TAG_MASK) == TAG_CONS && ascii.len() < 1024 {
+    while (cur.0 & TAG_MASK) == TAG_CONS {
         let Some(pair) = env
             .ctx
             .heap
@@ -1611,12 +1611,20 @@ fn cbif_string_list_to_float_1<'call>(
         else {
             break;
         };
-        let Some(ch) = pair[0].as_small().filter(|&v| (0..=127).contains(&v)) else {
+        let Some(ch) = pair[0]
+            .as_small()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|ch| matches!(ch, b'0'..=b'9' | b'+' | b'-' | b'.' | b',' | b'e' | b'E'))
+        else {
             break;
         };
-        ascii.push((ch as u8, pair[1]));
+        if ascii.try_reserve(1).is_err() {
+            return BifRet::err(BifErr::SystemLimit);
+        }
+        ascii.push((ch, pair[1]));
         cur = pair[1];
     }
+    env.ctx.charge_items(ascii.len());
 
     let mut idx = 0usize;
     if matches!(ascii.first().map(|x| x.0), Some(b'+' | b'-')) {
@@ -4502,9 +4510,13 @@ mod otp_argument_order_tests {
     use dreamvm_core_word::AtomTable;
 
     fn with_env<R>(test: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>) -> R) -> R {
+        with_env_of(4096, test)
+    }
+
+    fn with_env_of<R>(words: usize, test: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>) -> R) -> R {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
-        let mut owner = RegionOwner::with_capacity(4096, 0);
+        let mut owner = RegionOwner::with_capacity(words, 0);
         owner
             .with_bif_ctx(|ctx| {
                 let mut env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &atoms, &ets);
@@ -4575,6 +4587,69 @@ mod otp_argument_order_tests {
             assert_eq!(format(env, &[decimals, short]).as_deref(), Some("1.25"));
             assert_eq!(format(env, &[negative_decimals]), None);
             assert_eq!(format(env, &[short, negative_decimals]), None);
+        });
+    }
+
+    /// OTP's `make_tuple/2,3` admit arities up to `MAX_ARITYVAL`, `2^24 - 1`; one
+    /// more is `badarg`, as is a negative arity.
+    #[test]
+    fn make_tuple_arity_ceiling_is_exclusive_of_two_to_the_24th() {
+        with_env(|env| {
+            let filler = RawWord::small(0);
+            for arity in [1_i64 << 24, (1 << 24) + 1, -1] {
+                let args2 = [
+                    BifVal::from_raw_unchecked_call(RawWord::small(arity)),
+                    BifVal::from_raw_unchecked_call(filler),
+                ];
+                let r2 = cbif_erlang_make_tuple_2(env, &args2).into_result();
+                assert_eq!(r2.map(|_| ()), Err(BifErr::BadArg), "make_tuple/2 {arity}");
+                let args3 = [
+                    args2[0],
+                    args2[1],
+                    BifVal::from_raw_unchecked_call(RawWord::nil()),
+                ];
+                let r3 = cbif_erlang_make_tuple_3(env, &args3).into_result();
+                assert_eq!(r3.map(|_| ()), Err(BifErr::BadArg), "make_tuple/3 {arity}");
+            }
+        });
+    }
+
+    /// The float token is as long as it is; it is not cut at a fixed prefix, and the
+    /// residual list is what follows the whole token (`string:list_to_float/1` of OTP).
+    #[test]
+    fn list_to_float_reads_a_token_longer_than_a_kilobyte() {
+        with_env_of(1 << 15, |env| {
+            let tail = env
+                .ctx
+                .heap
+                .alloc_cons(RawWord::small(b'x' as i64), RawWord::nil());
+            let mut text = b"1.".to_vec();
+            text.extend(std::iter::repeat_n(b'0', 3000));
+            text.push(b'5');
+            let list = text.iter().rev().fold(tail, |acc, &c| {
+                env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
+            });
+            let result = cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
+                .into_result()
+                .unwrap()
+                .raw();
+            let parts = env.tuple_elements(result).unwrap().to_vec();
+            assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(1.0));
+            assert_eq!(parts[1], tail);
+            // An exponent after the long fraction still belongs to the token.
+            let mut text = b"2.".to_vec();
+            text.extend(std::iter::repeat_n(b'0', 1500));
+            text.extend_from_slice(b"e2");
+            let list = text.iter().rev().fold(tail, |acc, &c| {
+                env.ctx.heap.alloc_cons(RawWord::small(i64::from(c)), acc)
+            });
+            let result = cbif_string_list_to_float_1(env, &[BifVal::from_raw_unchecked_call(list)])
+                .into_result()
+                .unwrap()
+                .raw();
+            let parts = env.tuple_elements(result).unwrap().to_vec();
+            assert_eq!(read_exact_f64_in_heap(&env.ctx.heap, parts[0]), Some(200.0));
+            assert_eq!(parts[1], tail);
         });
     }
 
