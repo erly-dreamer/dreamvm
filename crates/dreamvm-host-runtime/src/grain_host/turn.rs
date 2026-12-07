@@ -239,7 +239,7 @@ impl TurnRecord {
 /// The main copy's snapshot after turn `last_turn_seq`, with the receipt of the `pending`
 /// turn it covers. The snapshot prunes that turn's journal records, so it must hold the
 /// receipt before the live ring does.
-pub(super) fn snapshot_with_receipt(
+pub(crate) fn snapshot_with_receipt(
     epoch: GrainEpoch,
     last_turn_seq: u64,
     schema: u32,

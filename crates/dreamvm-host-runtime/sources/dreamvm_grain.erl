@@ -33,6 +33,8 @@
 %% nothing, `snapshot` writes a fenced snapshot before returning, and `journal` records
 %% the call and writes the snapshot when the turn commits.
 -type call_opts() :: timeout() | map().
+%% A call whose handler returns `noreply` or `{noreply, NewState}` replies `ok`. `From` only
+%% identifies the caller: no reply can be sent to it later.
 -type call_reply() ::
     {reply, term()}
     | {reply, term(), term()}
@@ -267,7 +269,7 @@ await_reentrant_loop(
                             InitToken, Module, ReentrancyMode, ChainId, EnvId
                         )
                     of
-                        stop ->
+                        Stop when Stop =:= stop; Stop =:= stop_zombie ->
                             erlang:exit(normal);
                         _ ->
                             await_reentrant_loop(
@@ -296,7 +298,7 @@ await_reentrant_loop(
                             InitToken, Module, ReentrancyMode, ChainId, EnvId
                         )
                     of
-                        stop ->
+                        Stop when Stop =:= stop; Stop =:= stop_zombie ->
                             erlang:exit(normal);
                         _ ->
                             await_reentrant_loop(
@@ -346,6 +348,7 @@ state() ->
 put_state(NewState) ->
     case '__dreamvm_host':'__bif_put_state__'(NewState) of
         ok -> ok;
+        {error, Reason} -> erlang:error(Reason);
         bad_context -> erlang:error({bad_grain_context, put_state})
     end.
 
@@ -474,8 +477,9 @@ rewrite_loop(GrainType, Cursor, AccCount) ->
             Err
     end.
 
-%% Each item's loaded records are a resource of this process: a batch that stops, or a
-%% process that exits mid-batch, leaves the uncommitted ones to be freed with it.
+%% Each item's loaded records are a resource of this process, and its grain cannot wake
+%% until the item is committed, discarded, or freed with the process. A batch that stops
+%% discards the rest, so those grains can wake at once.
 rewrite_beam_batch(_Module, _TargetSchema, [], Acc) ->
     {ok, Acc};
 rewrite_beam_batch(Module, TargetSchema, [{Capture, SnapOpt, JournalItems} | Rest], Acc) ->
@@ -493,7 +497,14 @@ rewrite_beam_batch(Module, TargetSchema, [{Capture, SnapOpt, JournalItems} | Res
     case Committed of
         ok -> rewrite_beam_batch(Module, TargetSchema, Rest, Acc + 1);
         skipped -> rewrite_beam_batch(Module, TargetSchema, Rest, Acc);
-        {error, _} = Err -> Err
+        {error, _} = Err ->
+            lists:foreach(
+                fun({Held, _, _}) ->
+                    '__dreamvm_host':'__bif_rewrite_commit_item__'(Held, discard, [])
+                end,
+                [{Capture, SnapOpt, JournalItems} | Rest]
+            ),
+            Err
     end.
 
 %% A grain with only a journal keeps having no snapshot: its entries are upcast alone.

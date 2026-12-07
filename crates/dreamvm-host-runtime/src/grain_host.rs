@@ -16,7 +16,7 @@ mod async_turn;
 pub(crate) mod kernel;
 pub(crate) mod slot_table;
 pub(crate) mod storage_exec;
-mod turn;
+pub(crate) mod turn;
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -878,8 +878,11 @@ pub struct HotGrainSnapshot {
     pub mailbox_len: u64,
     /// Completed turns on this incarnation.
     pub turns: u64,
-    /// Approximate reductions consumed (BEAM grains only; `0` for Rust grains).
-    pub reductions: u64,
+    /// Microseconds the grain's process has spent executing (BEAM grains only; `0` for
+    /// Rust grains).
+    pub execution_us: u64,
+    /// Reductions consumed, or `None` when they are not measured, as now for every grain.
+    pub reductions: Option<u64>,
     /// Approximate process heap footprint in bytes (BEAM grains sample total
     /// heap words; `0` for Rust grains and for an actor whose slot cannot be
     /// sampled). Off-heap allocations are not included.
@@ -1083,10 +1086,6 @@ impl ReplyResponder {
     }
 }
 
-/// Settle the snapshot `written` after a committed turn. The turn is durable once its journal
-/// commit is stored, and the snapshot only compacts the journal, so a failed one leaves the
-/// turn's reply standing: `retry` is set again and the next commit writes the snapshot. A
-/// fence still fails, so the fenced activation stops.
 /// The key cluster nodes compare for a store: a shared store's own ID, or a process-local
 /// one qualified by a random number this process draws once, so the same store held by
 /// several nodes in one process matches while stores of different processes do not.
@@ -1105,6 +1104,10 @@ fn cluster_store_key(id: StoreId) -> u128 {
     }
 }
 
+/// Settle the snapshot `written` after a committed turn. The turn is durable once its journal
+/// commit is stored, and the snapshot only compacts the journal, so a failed one leaves the
+/// turn's reply standing: `retry` is set again and the next commit writes the snapshot. A
+/// fence still fails, so the fenced activation stops.
 pub(crate) fn defer_failed_snapshot(
     key: &GrainKey,
     written: Result<(), GrainError>,
@@ -1131,10 +1134,23 @@ pub(crate) fn defer_failed_snapshot(
 /// [`GrainError::CallTimedOut`]. Waits for other operations report their own deadline
 /// through [`op_timed_out`].
 fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, GrainError> {
-    let deadline = Instant::now() + timeout;
+    wait_sync_reply_for(slot, Some(timeout))
+}
+
+/// [`wait_sync_reply`], waiting for as long as it takes when `timeout` is `None` or ends
+/// past what the clock can express.
+pub(crate) fn wait_sync_reply_for(
+    slot: &SyncReplySlot,
+    timeout: Option<Duration>,
+) -> Result<Vec<u8>, GrainError> {
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
     let (lock, cvar) = &**slot;
     let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     while guard.is_none() {
+        let Some(deadline) = deadline else {
+            guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
         let now = Instant::now();
         if now >= deadline {
             return Err(GrainError::CallTimedOut);
@@ -5893,6 +5909,8 @@ impl GrainHost {
         timeout: Duration,
     ) {
         self.stopped.store(true, Ordering::Release);
+        #[cfg(feature = "beam-core")]
+        self.beam.release_awaited_calls();
         *self
             .reminders
             .lock()
@@ -6385,7 +6403,7 @@ impl GrainHost {
     }
 
     /// Snapshot top `limit` currently active single-activation grains sorted by
-    /// `(turns, mailbox_len, memory_bytes, reductions)`, each descending. Stateless worker
+    /// `(turns, mailbox_len, memory_bytes, execution_us)`, each descending. Stateless worker
     /// pools are not listed.
     #[must_use]
     pub fn top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot> {
@@ -6408,7 +6426,8 @@ impl GrainHost {
                         epoch: epoch.as_u64(),
                         mailbox_len: 0,
                         turns: driver.turns_completed(),
-                        reductions: 0,
+                        execution_us: 0,
+                        reductions: None,
                         memory_bytes: 0,
                     });
                 }
@@ -6421,7 +6440,8 @@ impl GrainHost {
                         epoch: h.epoch.as_u64(),
                         mailbox_len: 0,
                         turns: h.turns_completed.load(Ordering::Relaxed),
-                        reductions: 0,
+                        execution_us: 0,
+                        reductions: None,
                         memory_bytes: 0,
                     });
                 }
@@ -6438,7 +6458,7 @@ impl GrainHost {
                 .cmp(&a.turns)
                 .then_with(|| b.mailbox_len.cmp(&a.mailbox_len))
                 .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
-                .then_with(|| b.reductions.cmp(&a.reductions))
+                .then_with(|| b.execution_us.cmp(&a.execution_us))
         });
         out.truncate(limit);
         out
@@ -7700,6 +7720,21 @@ impl GrainHost {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>, GrainError> {
+        let (reply, slot) = ReplyResponder::new_sync();
+        self.send_sync_call(key, chain_id, request_id, payload, reply)?;
+        wait_sync_reply(&slot, timeout)
+    }
+
+    /// Run a call on the synchronous grain `key`, or leave it with the activation that will
+    /// answer `reply`.
+    pub(crate) fn send_sync_call(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        chain_id: Option<ChainId>,
+        request_id: Option<RequestId>,
+        payload: Vec<u8>,
+        reply: ReplyResponder,
+    ) -> Result<(), GrainError> {
         let cid = chain_id.unwrap_or_else(|| {
             ChainId(mint_128_token(
                 key.stable_hash(),
@@ -7708,14 +7743,13 @@ impl GrainHost {
             ))
         });
         let driver = self.resolve_or_activate_sync(key)?;
-        let (reply, slot) = ReplyResponder::new_sync();
         driver.handle_envelope(GrainEnvelope::Call {
             chain_id: cid,
             request_id,
             payload,
             reply,
         });
-        wait_sync_reply(&slot, timeout)
+        Ok(())
     }
 
     fn dispatch_sync_cast(
@@ -8238,18 +8272,6 @@ impl GrainHost {
             Some(f) => f.rewrite_stored_page(self, grain_type, cursor, limit),
             None => Err(GrainError::GrainNotFound),
         }
-    }
-
-    #[cfg(feature = "beam-core")]
-    pub(crate) fn dispatch_sync_call_pub(
-        self: &Arc<Self>,
-        key: &GrainKey,
-        chain_id: Option<ChainId>,
-        request_id: Option<RequestId>,
-        payload: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, GrainError> {
-        self.dispatch_sync_call(key, chain_id, request_id, payload, timeout)
     }
 
     #[cfg(feature = "beam-core")]
