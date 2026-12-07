@@ -1591,7 +1591,8 @@ pub(crate) fn elixir_source(
 }
 
 /// The search path `dreamvm run` resolves its module on. [`run_boot_args`] gives
-/// OTP's code server the same one.
+/// OTP's code server the same one. An OTP library directory that cannot be
+/// listed is an error here as it is for `dreamvm daemon`, not a shorter path.
 #[cfg(feature = "cli")]
 pub(crate) fn run_code_path(
     bundle: &RuntimeBundle,
@@ -1599,20 +1600,23 @@ pub(crate) fn run_code_path(
     pa: Vec<PathBuf>,
     code_paths: Vec<PathBuf>,
     pz: Vec<PathBuf>,
-) -> CodePath {
+) -> Result<CodePath, DaemonError> {
     let otp = resolve_otp_source_opt(None, config_otp_root, bundle).ok();
-    // `run_boot_args` has already refused an OTP root whose libraries cannot be
-    // listed, so only a tree that changed since is left; say so rather than
-    // resolve the module on a different inventory than the boot's.
-    let otp_lib_paths = otp
-        .as_ref()
-        .map(|otp| {
-            otp.lib_ebins().unwrap_or_else(|error| {
-                tracing::warn!("OTP library inventory changed since boot arguments: {error}");
-                Vec::new()
-            })
-        })
-        .unwrap_or_default();
+    run_code_path_from(otp, bundle, pa, code_paths, pz)
+}
+
+#[cfg(feature = "cli")]
+fn run_code_path_from(
+    otp: Option<OtpSource>,
+    bundle: &RuntimeBundle,
+    pa: Vec<PathBuf>,
+    code_paths: Vec<PathBuf>,
+    pz: Vec<PathBuf>,
+) -> Result<CodePath, DaemonError> {
+    let otp_lib_paths = match &otp {
+        Some(otp) => otp.lib_ebins()?,
+        None => Vec::new(),
+    };
     let sources = CodePathSources {
         pa,
         pz,
@@ -1623,7 +1627,7 @@ pub(crate) fn run_code_path(
         otp_lib_paths,
         ..CodePathSources::default()
     };
-    runtime_code_path(&sources, otp, bundle)
+    Ok(runtime_code_path(&sources, otp, bundle))
 }
 
 pub(super) fn discover_otp_root_auto() -> Option<PathBuf> {
@@ -2972,5 +2976,29 @@ mod tests {
         let file_root = tempfile::tempdir().unwrap();
         std::fs::write(file_root.path().join("lib"), b"").unwrap();
         assert!(otp_lib_ebins_on_disk(file_root.path()).is_err());
+    }
+
+    /// `dreamvm run` resolves its module on the inventory `dreamvm daemon`
+    /// does: an OTP root whose libraries cannot be listed fails the command.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn run_code_path_refuses_an_otp_root_whose_libraries_cannot_be_listed() {
+        let bundle = RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default());
+        let root = tempfile::tempdir().unwrap();
+        let otp = Some(OtpSource::OnDisk(root.path().to_path_buf()));
+        let error = run_code_path_from(otp, &bundle, Vec::new(), Vec::new(), Vec::new()).err();
+        let error = error
+            .expect("a root with no lib directory is an error")
+            .to_string();
+        assert!(
+            error.contains("cannot list") && error.contains("lib"),
+            "{error}"
+        );
+
+        let ebin = root.path().join("lib/kernel-1/ebin");
+        std::fs::create_dir_all(&ebin).unwrap();
+        let otp = Some(OtpSource::OnDisk(root.path().to_path_buf()));
+        let path = run_code_path_from(otp, &bundle, Vec::new(), Vec::new(), Vec::new()).unwrap();
+        assert!(path.get_path().iter().any(|dir| dir == &ebin));
     }
 }

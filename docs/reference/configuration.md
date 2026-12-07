@@ -253,10 +253,11 @@ Several `[vm]` and `[limits]` settings are resolved into
   is resolved in `dreamvm config effective` for host/SDK configuration
   consumers.
 - `[vm] shutdown_timeout` is resolved in `dreamvm config effective` for host/SDK
-  consumers; `dreamvm daemon` parses `--shutdown-time` for OTP compatibility
-  while its `SIGTERM` drain relies on `init:stop/0` and the service manager's
-  stop timeout (`TimeoutStopSec=` in `systemd`, `terminationGracePeriodSeconds`
-  in Kubernetes) as the hard wall-clock kill boundary.
+  consumers; `dreamvm daemon` does not read it. Bound the daemon's `SIGTERM`
+  drain with `--shutdown-time MS` (a positive `MS` forwards `-shutdown_time` to
+  OTP `init`; `0` is an unbounded drain) and set the service manager's stop
+  timeout (`TimeoutStopSec=` in `systemd`, `terminationGracePeriodSeconds` in
+  Kubernetes) as the hard wall-clock kill boundary.
 - `vm.dirty_cpu_schedulers` and `vm.dirty_io_schedulers` configure OTP-compatible
   readback and pool sizing (`dirty_cpu_schedulers` does not create a separate
   dirty-CPU scheduler thread pool; see [VM tuning](operations/vm-tuning.md)).

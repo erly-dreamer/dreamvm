@@ -119,14 +119,15 @@ Until the node has booted, `SIGTERM` is a boot cancellation: DREAM exits 0
 immediately and does not run the application shutdown drain. The node has
 booted once its configured applications run and `init` reports `started`.
 
-`dreamvm daemon` parses `--shutdown-time` (matching OTP's `-shutdown_time`) and
-`dreamvm.toml` resolves `[vm] shutdown_timeout` (visible in
-`dreamvm config effective` and available to host/SDK configuration consumers),
-while the daemon's `SIGTERM` drain currently relies on OTP's `init:stop/0`
-application stop order rather than enforcing an in-process hard kill timer. Set
-your service manager's stop timeout (`TimeoutStopSec=` in `systemd`,
-`terminationGracePeriodSeconds` in Kubernetes) to enforce the hard wall-clock
-kill boundary after `SIGTERM`.
+`dreamvm daemon --shutdown-time MS` bounds the `SIGTERM` drain: a positive
+`MS` is forwarded to OTP `init` as `-shutdown_time`, which forces the remaining
+processes to stop when it fires, and `0` means no deadline (the drain waits
+indefinitely). `dreamvm.toml` `[vm] shutdown_timeout` is resolved in
+`dreamvm config effective` for host/SDK configuration consumers; the daemon does
+not read it. Also set your service manager's stop timeout (`TimeoutStopSec=` in
+`systemd`, `terminationGracePeriodSeconds` in Kubernetes) as the hard wall-clock
+kill boundary after `SIGTERM`; see
+[VM tuning](vm-tuning.md#shutdown-deadline--shutdown_time-and-code-mode--mode).
 
 ### Exit status
 

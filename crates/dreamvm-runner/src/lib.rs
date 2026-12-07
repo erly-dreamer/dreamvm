@@ -2221,13 +2221,19 @@ pub(crate) fn cmd_run(
             return ExitCode::from(err.exit_code());
         }
     };
-    let code_path = daemon_cmd::run_code_path(
+    let code_path = match daemon_cmd::run_code_path(
         &code_sources.bundle,
         vm_config.toolchain_otp_root.as_deref(),
         code_sources.pa,
         vm_config.code_paths.clone(),
         code_sources.pz,
-    );
+    ) {
+        Ok(code_path) => code_path,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(err.exit_code());
+        }
+    };
 
     let resolved_target = match &target {
         Some(path) => resolve_run_target(path, &module, &code_path),

@@ -447,7 +447,7 @@ Common options:
 | `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided (`auto` embeds if free or connects externally, `embedded` always embeds, `external` requires an external EPMD). |
 | `--healthz-addr IP:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
 | `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools inherit `[vm] slice_reductions` or `DREAMVM_SLICE_REDUCTIONS`). |
-| `--shutdown-time MS` | Parsed for OTP `-shutdown_time` compatibility; daemon `SIGTERM` drains OTP applications via `init:stop/0` and relies on the service manager (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) for the hard wall-clock kill boundary. |
+| `--shutdown-time MS` | Bound the daemon's shutdown drain. A positive `MS` forwards `-shutdown_time MS` to OTP `init`, which forces the remaining processes to stop when it fires; `0` means no deadline (unbounded drain). Also set the service manager's stop timeout (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) as the hard wall-clock kill boundary. |
 | `--check` | Parse and validate `dreamvm.toml`, `vm.args`, `sys.config`, environment overrides, and node/cookie settings without booting the BEAM runtime, loading `.app` files for `start_apps`, or binding sockets. |
 
 A named noninteractive daemon without `--boot` opens distribution before
