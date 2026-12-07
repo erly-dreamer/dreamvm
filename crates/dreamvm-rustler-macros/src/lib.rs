@@ -541,6 +541,12 @@ fn lower_core_nif_call(
     original.attrs.clear();
     original.vis = syn::Visibility::Inherited;
     name_anonymous_call_lifetimes(&mut original);
+    // A decoded local must not shadow the source function it is passed to, so
+    // the prefix grows until no source name can spell `<prefix><index>`.
+    let mut arg_prefix = String::from("__rustler_arg_");
+    while user_fn.sig.ident.to_string().starts_with(&arg_prefix) {
+        arg_prefix.insert(0, '_');
+    }
     rebind_call_lifetimes(user_fn);
     let mut decode = Vec::new();
     let mut call_args = Vec::new();
@@ -560,7 +566,7 @@ fn lower_core_nif_call(
         let index = syn::Index::from(arity);
         // The original declaration receives each decoded value as a whole, so
         // its own parameter pattern binds it.
-        let argument = format_ident!("__rustler_arg_{arity}");
+        let argument = format_ident!("{arg_prefix}{arity}");
         call_args.push(quote! { #argument });
         arity += 1;
         decode.push(quote_spanned! {param.span()=>
@@ -687,26 +693,36 @@ fn lower_core_nif_call(
 /// cannot pick a source for the return when two inputs carry `'_`. Naming the
 /// brand lets the whole-function declaration state what the body means.
 fn name_anonymous_call_lifetimes(function: &mut ItemFn) {
-    struct Renamer(bool);
+    struct Renamer(Ident, bool);
     impl VisitMut for Renamer {
         fn visit_lifetime_mut(&mut self, lifetime: &mut Lifetime) {
             if lifetime.ident == "_" {
-                lifetime.ident = Ident::new("__rustler_call", lifetime.ident.span());
-                self.0 = true;
+                lifetime.ident = self.0.clone();
+                self.1 = true;
             }
         }
     }
-    let mut renamer = Renamer(false);
+    // The brand must not collide with a lifetime the signature declares.
+    let mut brand = String::from("__rustler_call");
+    while function.sig.generics.params.iter().any(|parameter| {
+        matches!(parameter, syn::GenericParam::Lifetime(declared) if declared.lifetime.ident == brand)
+    }) {
+        brand.push('_');
+    }
+    let brand = Ident::new(&brand, Span::call_site());
+    let mut renamer = Renamer(brand.clone(), false);
     for input in &mut function.sig.inputs {
         renamer.visit_fn_arg_mut(input);
     }
     renamer.visit_return_type_mut(&mut function.sig.output);
-    if renamer.0 {
-        function
-            .sig
-            .generics
-            .params
-            .insert(0, parse_quote!('__rustler_call));
+    if renamer.1 {
+        function.sig.generics.params.insert(
+            0,
+            syn::GenericParam::Lifetime(syn::LifetimeParam::new(Lifetime {
+                apostrophe: Span::call_site(),
+                ident: brand,
+            })),
+        );
     }
 }
 

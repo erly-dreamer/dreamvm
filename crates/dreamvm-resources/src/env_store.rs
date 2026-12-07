@@ -173,15 +173,12 @@ fn fold_code_units(units: impl Iterator<Item = u16>) -> Vec<u8> {
         .collect()
 }
 
-/// A code unit's single-unit lowercase form; a surrogate, or a character whose
-/// lowercase is not one BMP unit (`İ`), is its own fold.
+/// A code unit's fold in the `C` locale `_wcsnicmp` runs under at startup:
+/// ASCII `A..=Z` lower-cases and every other unit, including `Ä` and
+/// unpaired surrogates, is its own fold.
 fn fold_code_unit(unit: u16) -> u16 {
-    let Some(ch) = char::from_u32(u32::from(unit)) else {
-        return unit;
-    };
-    let mut lower = ch.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(only), None) => u16::try_from(u32::from(only)).unwrap_or(unit),
+    match unit {
+        0x41..=0x5a => unit + 0x20,
         _ => unit,
     }
 }
@@ -337,6 +334,18 @@ mod tests {
             fold(&[0x41, 0x7a]) < fold(&[0x42]),
             "code unit before length"
         );
+    }
+
+    #[test]
+    fn only_ascii_letters_fold() {
+        let fold = |units: &[u16]| super::fold_code_units(units.iter().copied());
+
+        assert_ne!(fold(&[0xc4]), fold(&[0xe4]), "Ä and ä stay distinct");
+        assert_ne!(
+            fold(&"Straße".encode_utf16().collect::<Vec<_>>()),
+            fold(&"STRASSE".encode_utf16().collect::<Vec<_>>())
+        );
+        assert_ne!(fold(&[0x130]), fold(&[0x69]), "İ is not folded");
     }
 
     #[test]

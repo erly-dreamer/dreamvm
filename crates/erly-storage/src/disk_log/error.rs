@@ -38,7 +38,9 @@ pub enum DiskLogError {
     /// word itself is untrustworthy, so the scanner does NOT consume
     /// the declared payload: it counts the entry Bad and resumes 25
     /// bytes past the entry start (8-byte header + 16-byte MD5 + 1
-    /// byte). Surfaced per-entry; the iterator continues past it.
+    /// byte). Surfaced per-entry; the iterator continues past it, except
+    /// that a mismatch with nothing after the MD5 is a truncated tail: the
+    /// iterator yields this one diagnostic and stops.
     #[error("disk_log large entry at 0x{offset:08x} has wrong MD5 (declared size {declared})")]
     EntryBadMd5 {
         /// On-disk byte offset of the corrupt large-entry header.

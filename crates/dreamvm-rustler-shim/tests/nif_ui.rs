@@ -15,6 +15,7 @@ fn nif_options_match_rustler_precedence_and_scheduling() {
     tests.pass("tests/ui/nif/nested_item_lifetime.rs");
     tests.pass("tests/ui/nif/semantic_returns.rs");
     tests.pass("tests/ui/nif/source_function_scope.rs");
+    tests.pass("tests/ui/nif/reserved_names.rs");
     tests.pass("tests/ui/nif/ordinary_helpers.rs");
     tests.pass("tests/ui/nif/dirty_semantic.rs");
     #[cfg(feature = "serde")]

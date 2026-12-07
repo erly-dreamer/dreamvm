@@ -2616,19 +2616,37 @@ mod tests {
         let registry = Arc::new(CoreResourceOwnerRegistry::new());
         let done = Arc::new(AtomicBool::new(false));
 
+        /// Stops and joins the observer however the test ends, so a failed
+        /// round never leaves it spinning.
+        struct Observer(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+        impl Drop for Observer {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                if let Some(thread) = self.1.take() {
+                    // A panic already in flight reports the first failure.
+                    let joined = thread.join();
+                    if !std::thread::panicking() {
+                        joined.expect("observer saw only whole identities");
+                    }
+                }
+            }
+        }
         let observer = {
             let (registry, done) = (Arc::clone(&registry), Arc::clone(&done));
             let identities = identities.clone();
-            std::thread::spawn(move || {
-                while !done.load(Ordering::Acquire) {
-                    let seen = registry.resolve_erly_pid(pid);
-                    let identity = (seen.node().clone(), seen.creation());
-                    assert!(
-                        identities.contains(&identity),
-                        "observed a mixed identity: {identity:?}"
-                    );
-                }
-            })
+            Observer(
+                Arc::clone(&done),
+                Some(std::thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        let seen = registry.resolve_erly_pid(pid);
+                        let identity = (seen.node().clone(), seen.creation());
+                        assert!(
+                            identities.contains(&identity),
+                            "observed a mixed identity: {identity:?}"
+                        );
+                    }
+                })),
+            )
         };
 
         for round in 0..2_000 {
@@ -2651,8 +2669,7 @@ mod tests {
                 "round {round}: delivery must follow the recorded identity"
             );
         }
-        done.store(true, Ordering::Release);
-        observer.join().expect("observer saw only whole identities");
+        drop(observer);
     }
 
     /// Owner binding, close, and owner-down sweeps racing on one resource.

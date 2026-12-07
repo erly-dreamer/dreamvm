@@ -52,10 +52,11 @@
 //! - [`DiskLogSegment::entries`] - lazy iterator yielding one
 //!   [`DiskLogEntry`] per logged term, with on-disk byte offsets.
 //!   Errors (bad magic, MD5 mismatch, ETF decode failure) surface as
-//!   `Err` items without halting, matching OTP's `read_only` chunker. A
-//!   recognized frame cut short by the end of the file yields one
-//!   `EntrySizeOverflow` and ends the scan, as OTP keeps that frame's
-//!   boundary instead of reading inside it.
+//!   `Err` items and the scan resumes after them, matching OTP's
+//!   `read_only` chunker. A frame cut short by the end of the file
+//!   (including a wrong MD5 with nothing after it) yields one diagnostic,
+//!   `EntrySizeOverflow` or `EntryBadMd5`, and ends the scan, as OTP keeps
+//!   that frame's boundary instead of reading inside it.
 //! - [`parse_index`] - parse a wrap-log `.idx` sidecar (current
 //!   segment plus per-segment counters).
 //! - [`parse_size`] - parse a wrap-log `.siz` sidecar (max segment
