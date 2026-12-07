@@ -118,25 +118,26 @@ struct DevRustlerResourceEntry {
     native_impl: &'static str,
     name: &'static str,
     register_fn: fn(&mut CoreModuleNifLoader),
-    dylib_gen: u32,
 }
 
+/// Published rows of every accepted `cdylib` load.
 #[derive(Default)]
 struct DevRustlerRegistry {
     modules: HashMap<&'static str, DevRustlerModuleEntry>,
-    /// Resources of each published module row's generation.
+    /// Resources of each published module row.
     resources: Vec<DevRustlerResourceEntry>,
-    /// Resources of a generation whose module row is not yet published.
-    staged_resources: Vec<DevRustlerResourceEntry>,
 }
 
-impl DevRustlerRegistry {
-    /// Whether `module` already has a row from a generation newer than `dylib_gen`.
-    fn is_superseded(&self, module: &str, dylib_gen: u32) -> bool {
-        self.modules
-            .get(module)
-            .is_some_and(|row| row.dylib_gen > dylib_gen)
-    }
+/// Declarations of the `cdylib` load in progress on this thread.
+#[derive(Default)]
+struct DevLoadStage {
+    modules: Vec<DevRustlerModuleEntry>,
+    resources: Vec<DevRustlerResourceEntry>,
+}
+
+thread_local! {
+    static DEV_LOAD_STAGE: core::cell::RefCell<DevLoadStage> =
+        core::cell::RefCell::new(DevLoadStage::default());
 }
 
 static HAS_DEV_RUSTLER_INITS: core::sync::atomic::AtomicBool =
@@ -303,6 +304,7 @@ pub fn dev_reload_registry(
             host_dispatch_boxed_core_nif as *const () as usize,
             register_dev_rustler_module_init as *const () as usize,
             register_dev_rustler_resource_init as *const () as usize,
+            finish_dev_rustler_load as *const () as usize,
             host_current_core_resource_domain as *const () as usize,
             host_alloc_erased_resource as *const () as usize,
         );
@@ -310,16 +312,9 @@ pub fn dev_reload_registry(
     registry
 }
 
-/// Publishes a `rustler::init!` module entry from a `dreamvm dev` `cdylib` generation
-/// together with the resources that generation staged for it, under one write guard.
-/// A generation stages its resources first, so a load sees a module row only with
-/// its complete resource list.
-///
-/// Generations are assigned in increasing order, so a publication older than the
-/// module's current row is a late arrival from superseded code and changes nothing.
-/// Otherwise the new row replaces the module as a whole: the resources of its
-/// previous generation, and of any other library that declared the same module,
-/// go with it.
+/// Stages a `rustler::init!` module entry declared by the `dreamvm dev` `cdylib`
+/// load running on this thread. Nothing is visible to a VM load until
+/// [`finish_dev_rustler_load`] accepts the load.
 #[doc(hidden)]
 pub fn register_dev_rustler_module_init(
     module: &'static str,
@@ -327,76 +322,67 @@ pub fn register_dev_rustler_module_init(
     load: Option<CoreModuleLoadFn>,
     dylib_gen: u32,
 ) {
-    let mut guard = DEV_RUSTLER_REGISTRY
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    let reg = &mut *guard;
-    if reg.is_superseded(module, dylib_gen) {
-        reg.staged_resources
-            .retain(|r| !(r.module == module && r.dylib_gen == dylib_gen));
-        return;
-    }
-    let (published, still_staged): (Vec<_>, Vec<_>) = core::mem::take(&mut reg.staged_resources)
-        .into_iter()
-        .partition(|r| {
-            r.module == module && r.native_impl == native_impl && r.dylib_gen == dylib_gen
-        });
-    // What this row replaces can no longer publish, so it is not kept staged.
-    reg.staged_resources = still_staged
-        .into_iter()
-        .filter(|r| !(r.module == module && r.dylib_gen < dylib_gen))
-        .collect();
-    reg.resources.retain(|r| {
-        r.module != module
-            || (r.native_impl == native_impl
-                && r.dylib_gen == dylib_gen
-                && !published.iter().any(|p| p.name == r.name))
-    });
-    reg.resources.extend(published);
-    reg.modules.insert(
-        module,
-        DevRustlerModuleEntry {
+    DEV_LOAD_STAGE.with_borrow_mut(|stage| {
+        stage.modules.retain(|m| m.module != module);
+        stage.modules.push(DevRustlerModuleEntry {
             module,
             native_impl,
             load,
             dylib_gen,
-        },
-    );
-    HAS_DEV_RUSTLER_INITS.store(true, Ordering::Release);
+        });
+    });
 }
 
-/// Stages a `#[rustler::resource_impl]` entry from a `dreamvm dev` `cdylib` generation;
-/// [`register_dev_rustler_module_init`] for the same generation publishes it. A
-/// generation older than its module's current row stages nothing.
+/// Stages a `#[rustler::resource_impl]` entry declared by the `dreamvm dev` `cdylib`
+/// load running on this thread; it publishes with the module row of the same load.
 #[doc(hidden)]
 pub fn register_dev_rustler_resource_init(
     module: &'static str,
     native_impl: &'static str,
     name: &'static str,
     register_fn: fn(&mut CoreModuleNifLoader),
-    dylib_gen: u32,
 ) {
+    DEV_LOAD_STAGE.with_borrow_mut(|stage| {
+        stage
+            .resources
+            .retain(|r| !(r.module == module && r.native_impl == native_impl && r.name == name));
+        stage.resources.push(DevRustlerResourceEntry {
+            module,
+            native_impl,
+            name,
+            register_fn,
+        });
+    });
+}
+
+/// Ends the `dreamvm dev` `cdylib` load running on this thread, once per load.
+///
+/// A rejected load discards its declarations, so a retry of the same generation
+/// starts from nothing. An accepted load publishes every module row it declared
+/// together with that load's complete resource list, under one write guard. Each
+/// row replaces its module as a whole, including the resources of the previous
+/// owner, which may be another library with its own generation counter: loads
+/// are accepted one at a time, and the latest acceptance is current.
+#[doc(hidden)]
+pub fn finish_dev_rustler_load(accepted: bool) {
+    let stage = DEV_LOAD_STAGE.with_borrow_mut(core::mem::take);
+    if !accepted || stage.modules.is_empty() {
+        return;
+    }
     let mut reg = DEV_RUSTLER_REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    if reg.is_superseded(module, dylib_gen) {
-        return;
+    for row in stage.modules {
+        reg.resources.retain(|r| r.module != row.module);
+        reg.resources.extend(
+            stage
+                .resources
+                .iter()
+                .filter(|r| r.module == row.module && r.native_impl == row.native_impl)
+                .cloned(),
+        );
+        reg.modules.insert(row.module, row);
     }
-    // Only this generation's declaration of the name is replaced: another
-    // generation's stays whole for its own publication.
-    reg.staged_resources.retain(|r| {
-        !(r.module == module
-            && r.native_impl == native_impl
-            && r.name == name
-            && r.dylib_gen == dylib_gen)
-    });
-    reg.staged_resources.push(DevRustlerResourceEntry {
-        module,
-        native_impl,
-        name,
-        register_fn,
-        dylib_gen,
-    });
     HAS_DEV_RUSTLER_INITS.store(true, Ordering::Release);
 }
 
@@ -1037,11 +1023,7 @@ impl CoreVmRustlerLease for AttachedCoreRustlerVm {
                 let resources: Vec<DevRustlerResourceEntry> = reg
                     .resources
                     .iter()
-                    .filter(|r| {
-                        r.module == module_name
-                            && r.native_impl == entry.native_impl
-                            && r.dylib_gen == entry.dylib_gen
-                    })
+                    .filter(|r| r.module == module_name && r.native_impl == entry.native_impl)
                     .cloned()
                     .collect();
                 (entry, resources)
@@ -1262,12 +1244,35 @@ mod tests {
         schedule: SchedulerFlags,
         body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     ) -> Result<RawWord, BifErr> {
+        run_nif_scheduled_as(
+            RawWord::pid(1, 0),
+            owner,
+            atoms,
+            resources,
+            module,
+            args,
+            schedule,
+            body,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_nif_scheduled_as(
+        caller: RawWord,
+        owner: &mut RegionOwner,
+        atoms: &AtomTable,
+        resources: &SharedColdResourceTable,
+        module: &'static str,
+        args: &[RawWord],
+        schedule: SchedulerFlags,
+        body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+    ) -> Result<RawWord, BifErr> {
         let ets = EtsRegistry::new();
         let mut out = Err(BifErr::BadArg);
         let _ = owner.with_bif_ctx(|ctx| {
             let mut core_env = CoreBifEnv {
                 ctx,
-                self_pid: RawWord::pid(1, 0),
+                self_pid: caller,
                 atoms,
                 ets: &ets,
                 resources,
@@ -1780,6 +1785,7 @@ mod tests {
         }
         const MODULE: &str = "Elixir.DevRowModeOffProbe";
         register_dev_rustler_module_init(MODULE, "dev_row_mode_off", Some(refuse), 7);
+        finish_dev_rustler_load(true);
 
         let lease = attach_for_load(false);
         let mut owner = RegionOwner::with_capacity(256, 16);
@@ -1827,103 +1833,119 @@ mod tests {
             )
         };
 
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen1_register, 1);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen1_register);
         register_dev_rustler_module_init(MODULE, IMPL, None, 1);
+        finish_dev_rustler_load(true);
         let lease = attach_for_load(true);
         assert_eq!(load(lease.as_ref()), (true, false));
 
-        // Generation 2 has staged its resource but not published its module row.
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen2_register, 2);
+        // Generation 2 has staged its declarations but its load is not accepted.
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", gen2_register);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
         assert_eq!(load(lease.as_ref()), (true, false));
 
-        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
+        finish_dev_rustler_load(true);
         assert_eq!(load(lease.as_ref()), (false, true));
     }
 
-    /// The registry's rows for `module`: its module row, then its published and
-    /// staged resources, each as `(native_impl, generation)` and, for resources, name.
+    /// The registry's rows for `module`: its module row, then its resources, each
+    /// as `(native_impl, generation)` and, for resources, `(native_impl, name)`.
     #[allow(clippy::type_complexity)]
     fn dev_rows(
         module: &str,
     ) -> (
         Option<(&'static str, u32)>,
-        Vec<(&'static str, u32, &'static str)>,
-        Vec<(&'static str, u32, &'static str)>,
+        Vec<(&'static str, &'static str)>,
     ) {
-        let reg = DEV_RUSTLER_REGISTRY.read().unwrap();
-        let rows = |v: &[DevRustlerResourceEntry]| {
-            v.iter()
-                .filter(|r| r.module == module)
-                .map(|r| (r.native_impl, r.dylib_gen, r.name))
-                .collect()
-        };
+        let reg = DEV_RUSTLER_REGISTRY
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             reg.modules
                 .get(module)
                 .map(|m| (m.native_impl, m.dylib_gen)),
-            rows(&reg.resources),
-            rows(&reg.staged_resources),
+            reg.resources
+                .iter()
+                .filter(|r| r.module == module)
+                .map(|r| (r.native_impl, r.name))
+                .collect(),
         )
     }
 
     fn no_register(_: &mut CoreModuleNifLoader) {}
 
     #[test]
-    fn a_module_another_library_declares_replaces_the_previous_librarys_resources() {
+    fn a_library_taking_over_a_module_at_a_lower_generation_replaces_its_rows() {
         const MODULE: &str = "Elixir.DevOwnerChangeProbe";
-        register_dev_rustler_resource_init(MODULE, "owner_a", "Probe", no_register, 1);
-        register_dev_rustler_module_init(MODULE, "owner_a", None, 1);
+        // Generations count per crate, so a library's first load can follow
+        // another library's seventh.
+        register_dev_rustler_resource_init(MODULE, "owner_a", "Probe", no_register);
+        register_dev_rustler_module_init(MODULE, "owner_a", None, 7);
+        finish_dev_rustler_load(true);
         assert_eq!(
             dev_rows(MODULE),
-            (Some(("owner_a", 1)), vec![("owner_a", 1, "Probe")], vec![])
+            (Some(("owner_a", 7)), vec![("owner_a", "Probe")])
         );
 
-        register_dev_rustler_resource_init(MODULE, "owner_b", "Other", no_register, 2);
-        register_dev_rustler_module_init(MODULE, "owner_b", None, 2);
+        register_dev_rustler_resource_init(MODULE, "owner_b", "Other", no_register);
+        register_dev_rustler_module_init(MODULE, "owner_b", None, 1);
+        finish_dev_rustler_load(true);
         assert_eq!(
             dev_rows(MODULE),
-            (Some(("owner_b", 2)), vec![("owner_b", 2, "Other")], vec![]),
+            (Some(("owner_b", 1)), vec![("owner_b", "Other")]),
             "the row and its resources belong to one library"
         );
     }
 
     #[test]
-    fn a_late_publication_from_a_superseded_generation_changes_nothing() {
-        const MODULE: &str = "Elixir.DevStalePublicationProbe";
-        const IMPL: &str = "stale_publication";
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register, 2);
+    fn a_rejected_load_publishes_nothing_and_its_retry_starts_clean() {
+        const MODULE: &str = "Elixir.DevRejectedLoadProbe";
+        const IMPL: &str = "rejected_load";
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Extra", no_register);
         register_dev_rustler_module_init(MODULE, IMPL, None, 2);
-        let current = dev_rows(MODULE);
-        assert_eq!(current, (Some((IMPL, 2)), vec![(IMPL, 2, "Probe")], vec![]));
+        finish_dev_rustler_load(false);
+        assert_eq!(dev_rows(MODULE), (None, vec![]));
 
-        // Generation 1 reaches the registry after generation 2 published.
-        register_dev_rustler_resource_init(MODULE, IMPL, "Late", no_register, 1);
+        // The retry reuses generation 2 and omits `Extra`.
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
+        finish_dev_rustler_load(true);
+        assert_eq!(dev_rows(MODULE), (Some((IMPL, 2)), vec![(IMPL, "Probe")]));
+    }
+
+    #[test]
+    fn a_rejected_load_leaves_the_published_generation_serving() {
+        const MODULE: &str = "Elixir.DevRejectedKeepsCurrentProbe";
+        const IMPL: &str = "rejected_keeps_current";
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register);
         register_dev_rustler_module_init(MODULE, IMPL, None, 1);
+        finish_dev_rustler_load(true);
+        let current = dev_rows(MODULE);
+
+        register_dev_rustler_resource_init(MODULE, IMPL, "Other", no_register);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
+        finish_dev_rustler_load(false);
         assert_eq!(dev_rows(MODULE), current);
     }
 
     #[test]
-    fn staging_a_name_for_an_older_generation_keeps_the_newer_generations_declaration() {
-        static NEWER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-        static OLDER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-        fn newer(_: &mut CoreModuleNifLoader) {
-            NEWER.store(true, Ordering::SeqCst);
+    fn a_name_declared_twice_in_one_load_keeps_the_last_declaration() {
+        static FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        static LAST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        fn first(_: &mut CoreModuleNifLoader) {
+            FIRST.store(true, Ordering::SeqCst);
         }
-        fn older(_: &mut CoreModuleNifLoader) {
-            OLDER.store(true, Ordering::SeqCst);
+        fn last(_: &mut CoreModuleNifLoader) {
+            LAST.store(true, Ordering::SeqCst);
         }
-        const MODULE: &str = "Elixir.DevStagingOrderProbe";
-        const IMPL: &str = "staging_order";
-        // Generation 3 stages first; generation 2's declaration of the same name
-        // arrives afterwards, and neither has published a row yet.
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", newer, 3);
-        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", older, 2);
+        const MODULE: &str = "Elixir.DevDuplicateNameProbe";
+        const IMPL: &str = "duplicate_name";
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", first);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", last);
         register_dev_rustler_module_init(MODULE, IMPL, None, 3);
-        assert_eq!(
-            dev_rows(MODULE),
-            (Some((IMPL, 3)), vec![(IMPL, 3, "Probe")], vec![]),
-            "the generation that published keeps its declaration; the older one is gone"
-        );
+        finish_dev_rustler_load(true);
+        assert_eq!(dev_rows(MODULE), (Some((IMPL, 3)), vec![(IMPL, "Probe")]));
 
         let lease = attach_for_load(true);
         let mut owner = RegionOwner::with_capacity(256, 16);
@@ -1935,8 +1957,8 @@ mod tests {
             false,
         );
         assert!(matches!(outcome, Some(Ok(()))));
-        assert!(NEWER.load(Ordering::SeqCst));
-        assert!(!OLDER.load(Ordering::SeqCst));
+        assert!(LAST.load(Ordering::SeqCst));
+        assert!(!FIRST.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1949,6 +1971,7 @@ mod tests {
         }
         const MODULE: &str = "Elixir.LoadInfoTransferProbe";
         register_dev_rustler_module_init(MODULE, "load_info_transfer", Some(accept), 1);
+        finish_dev_rustler_load(true);
 
         let lease = attach_for_load(true);
         let mut owner = RegionOwner::with_capacity(256, 16);
@@ -2043,67 +2066,220 @@ mod tests {
             f.debug_tuple("NestedRes").field(&self.0).finish()
         }
     }
+    /// An attached VM with a loaded module for dirty calls, and the receiver of
+    /// the pids its completed jobs wake.
+    struct DirtyProbe {
+        atoms: Arc<AtomTable>,
+        resources: SharedColdResourceTable,
+        vm_state: Arc<AttachedCoreVmState>,
+        wakeups: std::sync::mpsc::Receiver<RawWord>,
+        _lease: Box<dyn CoreVmRustlerLease>,
+    }
+
+    impl DirtyProbe {
+        const MODULE: &'static str = "Elixir.DirtyProbeMod";
+
+        fn attach() -> Self {
+            let atoms = Arc::new(AtomTable::with_bootstrap());
+            let resources = SharedColdResourceTable::new();
+            let res_key = resources.table_id();
+            let (woken, wakeups) = std::sync::mpsc::channel();
+            let mut callbacks = test_callbacks(Arc::clone(&atoms), resources.clone());
+            callbacks.dirty_done = Arc::new(move |pid| woken.send(pid).is_ok());
+            let lease = attach_core_rustler_vm_impl(res_key, callbacks);
+            let vm_state = lookup_attached_vm_state(res_key).expect("attached vm registered");
+
+            let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
+            CoreModuleNifLoader::new(Self::MODULE)
+                .run_on_load(
+                    &vm_state.domain,
+                    &mut host,
+                    #[allow(clippy::redundant_closure)]
+                    |env| Term::list_new_empty(env),
+                    |_, _| true,
+                )
+                .expect("on_load commits");
+            drop(host);
+            Self {
+                atoms,
+                resources,
+                vm_state,
+                wakeups,
+                _lease: lease,
+            }
+        }
+
+        /// One dirty call by `caller`; a call that parks returns an error and leaves
+        /// a pending outcome, which this takes.
+        fn call(
+            &self,
+            caller: RawWord,
+            owner: &mut RegionOwner,
+            args: &[RawWord],
+            body: impl for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
+        ) -> Result<RawWord, BifErr> {
+            let out = run_nif_scheduled_as(
+                caller,
+                owner,
+                &self.atoms,
+                &self.resources,
+                Self::MODULE,
+                args,
+                SchedulerFlags::DirtyCpu,
+                body,
+            );
+            let _ = take_pending_cold_outcome();
+            out
+        }
+
+        fn running_calls(&self) -> Vec<RawWord> {
+            let mut pids: Vec<RawWord> = self
+                .vm_state
+                .dirty_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .copied()
+                .collect();
+            pids.sort_by_key(|p| p.0);
+            pids
+        }
+
+        fn woken(&self) -> RawWord {
+            self.wakeups
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a completed job wakes its caller")
+        }
+    }
+
+    fn answer<'a>(env: Env<'a>, _: &[Term<'a>]) -> NifResult<Term<'a>> {
+        Ok(42_i64.encode(env))
+    }
+
+    /// A tuple pointer past the end of the heap, which cannot be detached.
+    fn undetachable_arg(owner: &mut RegionOwner) -> RawWord {
+        let (tuple, _) = owner
+            .with_heap_mut(|hm| hm.alloc_tuple2(RawWord::small(1), RawWord::small(2)))
+            .expect("allocate tuple");
+        RawWord::direct(tuple.tag(), tuple.ptr_space(), 1 << 40)
+    }
+
     #[test]
     fn a_dirty_pool_that_cannot_start_refuses_the_call_and_the_same_pid_retries() {
-        static TEST_MOD: &str = "Elixir.DirtyPoolStartTestMod";
-        let atoms = Arc::new(AtomTable::with_bootstrap());
-        let resources = SharedColdResourceTable::new();
-        let res_key = resources.table_id();
-        let (woken, wakeups) = std::sync::mpsc::channel();
-        let mut callbacks = test_callbacks(Arc::clone(&atoms), resources.clone());
-        callbacks.dirty_done = Arc::new(move |pid| woken.send(pid).is_ok());
-        let _lease = attach_core_rustler_vm_impl(res_key, callbacks);
-        let vm_state = lookup_attached_vm_state(res_key).expect("attached vm registered");
-
-        let mut host = SimpleCoreProcessHost::new(Arc::clone(&vm_state.domain), None, 4_000);
-        CoreModuleNifLoader::new(TEST_MOD)
-            .run_on_load(
-                &vm_state.domain,
-                &mut host,
-                #[allow(clippy::redundant_closure)]
-                |env| Term::list_new_empty(env),
-                |_, _| true,
-            )
-            .expect("on_load commits");
-        drop(host);
-
+        let probe = DirtyProbe::attach();
         let mut owner = RegionOwner::with_capacity(2048, 64);
-        let dirty = |owner: &mut RegionOwner| {
-            run_nif_scheduled(
-                owner,
-                &atoms,
-                &resources,
-                TEST_MOD,
-                &[],
-                SchedulerFlags::DirtyCpu,
-                |env, _| Ok(42_i64.encode(env)),
-            )
-        };
+        let caller = RawWord::pid(1, 0);
 
         // The pool cannot start its workers: the call fails as a system limit and
         // leaves no job recorded for the live caller.
         crate::core_rustler::runtime::FAIL_NEXT_DIRTY_POOL_START.set(true);
-        assert_eq!(dirty(&mut owner), Err(BifErr::SystemLimit));
+        assert_eq!(
+            probe.call(caller, &mut owner, &[], answer),
+            Err(BifErr::SystemLimit)
+        );
         assert!(
-            vm_state
-                .dirty_calls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty(),
+            probe.running_calls().is_empty(),
             "the refused call left a `Running` job behind"
         );
 
         // The same pid calls again: the job is submitted, not mistaken for the one
         // that never was, and its completion wakes the caller.
-        assert!(dirty(&mut owner).is_err(), "the caller parks on its job");
-        let _ = take_pending_cold_outcome();
-        assert_eq!(
-            wakeups
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .expect("the job completes and wakes its caller"),
-            RawWord::pid(1, 0)
+        assert!(probe.call(caller, &mut owner, &[], answer).is_err());
+        assert_eq!(probe.woken(), caller);
+        let resumed = probe
+            .call(caller, &mut owner, &[], answer)
+            .expect("the re-run takes the finished job");
+        assert_eq!(resumed.as_small(), Some(42));
+    }
+
+    #[test]
+    fn an_undetachable_argument_is_a_bad_arg_before_a_cold_pool_starts() {
+        let probe = DirtyProbe::attach();
+        let mut owner = RegionOwner::with_capacity(2048, 64);
+        let caller = RawWord::pid(1, 0);
+        let bad = undetachable_arg(&mut owner);
+
+        // A start failure waits for the first call that would use a worker.
+        crate::core_rustler::runtime::FAIL_NEXT_DIRTY_POOL_START.set(true);
+        assert!(
+            probe.call(caller, &mut owner, &[bad], answer).is_err(),
+            "the caller parks on its finished call"
         );
-        let resumed = dirty(&mut owner).expect("the re-run takes the finished job");
+        assert_eq!(probe.woken(), caller);
+        assert_eq!(
+            probe.call(caller, &mut owner, &[bad], answer),
+            Err(BifErr::BadArg),
+            "the malformed call fails as `badarg`, not as a failed pool start"
+        );
+        assert!(
+            crate::core_rustler::runtime::FAIL_NEXT_DIRTY_POOL_START.get(),
+            "no pool start was attempted for the malformed call"
+        );
+
+        // A well-formed call then meets the start failure.
+        assert_eq!(
+            probe.call(caller, &mut owner, &[], answer),
+            Err(BifErr::SystemLimit)
+        );
+        assert!(probe.running_calls().is_empty());
+    }
+
+    #[test]
+    fn a_saturated_dirty_pool_refuses_before_detaching_and_the_same_pid_retries() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // One worker and one queued job fill the pool.
+        crate::core_rustler::runtime::install_small_dirty_cpu_pool(1, 1);
+        let probe = DirtyProbe::attach();
+        let mut owner = RegionOwner::with_capacity(2048, 64);
+        let (busy, queued, refused) = (RawWord::pid(1, 0), RawWord::pid(2, 0), RawWord::pid(3, 0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        assert!(
+            probe
+                .call(busy, &mut owner, &[], move |env, _| {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(1_i64.encode(env))
+                })
+                .is_err(),
+            "the first caller parks on the worker"
+        );
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            probe
+                .call(queued, &mut owner, &[], |env, _| Ok(2_i64.encode(env)))
+                .is_err(),
+            "the second caller parks on the queue"
+        );
+
+        // The refused call's argument cannot be detached; seeing `system_limit`
+        // rather than `badarg` shows the queue refused it first.
+        let bad = undetachable_arg(&mut owner);
+        assert_eq!(
+            probe.call(refused, &mut owner, &[bad], |env, _| Ok(3_i64.encode(env))),
+            Err(BifErr::SystemLimit)
+        );
+        let mut held = vec![busy, queued];
+        held.sort_by_key(|p| p.0);
+        assert_eq!(
+            probe.running_calls(),
+            held,
+            "the refused caller left no `Running` entry"
+        );
+
+        // Draining the pool lets the same pid call again.
+        release_tx.send(()).unwrap();
+        let mut finished = [probe.woken(), probe.woken()];
+        finished.sort_by_key(|p| p.0);
+        assert_eq!(finished.as_slice(), held.as_slice());
+        assert!(probe.call(refused, &mut owner, &[], answer).is_err());
+        assert_eq!(probe.woken(), refused);
+        let resumed = probe
+            .call(refused, &mut owner, &[], answer)
+            .expect("the retry's job completed");
         assert_eq!(resumed.as_small(), Some(42));
     }
 }

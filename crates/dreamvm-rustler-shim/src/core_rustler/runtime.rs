@@ -2308,6 +2308,8 @@ type DirtyJob = Box<dyn FnOnce() + Send + 'static>;
 
 struct DirtyPoolQueue {
     jobs: VecDeque<DirtyJob>,
+    /// Places held by calls still preparing a job, which count against the limit.
+    reserved: usize,
     /// Set while the pool is being torn down after a failed start; idle workers exit.
     stopping: bool,
 }
@@ -2315,9 +2317,42 @@ struct DirtyPoolQueue {
 struct DirtyPoolState {
     queue: Mutex<DirtyPoolQueue>,
     ready: Condvar,
-    /// Most jobs that may wait for a worker. Running jobs are bounded by the
-    /// worker count, so together they bound the pool's outstanding work.
+    /// Most jobs that may wait for a worker, queued or reserved. Running jobs
+    /// are bounded by the worker count, so together they bound the pool's
+    /// outstanding work.
     queue_limit: usize,
+}
+
+/// A queue place held while a call prepares its job, released when dropped
+/// unless [`DirtySlot::submit`] fills it.
+struct DirtySlot<'p> {
+    state: &'p DirtyPoolState,
+}
+
+impl DirtySlot<'_> {
+    /// Queue `job` in the reserved place for a worker.
+    fn submit(self, job: DirtyJob) {
+        let state = self.state;
+        core::mem::forget(self);
+        let mut q = state
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        q.reserved -= 1;
+        q.jobs.push_back(job);
+        drop(q);
+        state.ready.notify_one();
+    }
+}
+
+impl Drop for DirtySlot<'_> {
+    fn drop(&mut self) {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserved -= 1;
+    }
 }
 
 impl DirtyPoolState {
@@ -2376,6 +2411,7 @@ impl DirtyWorkerPool {
         let state = Arc::new(DirtyPoolState {
             queue: Mutex::new(DirtyPoolQueue {
                 jobs: VecDeque::new(),
+                reserved: 0,
                 stopping: false,
             }),
             ready: Condvar::new(),
@@ -2403,30 +2439,30 @@ impl DirtyWorkerPool {
         Ok(Self { state })
     }
 
-    /// Queue `job` for a worker.
+    /// Hold a queue place for a job that is not built yet.
     ///
     /// # Errors
     ///
-    /// Refuses the job, unrun and dropped, when the pool's queue limit of jobs is
-    /// already waiting: the caller fails as `system_limit` rather
-    /// than growing the queue, and the argument slabs it holds, without bound.
-    fn submit(&self, job: DirtyJob) -> std::io::Result<()> {
+    /// Refuses with `WouldBlock` when the pool's queue limit of jobs is already
+    /// waiting or reserved: the caller fails as `system_limit` before it detaches
+    /// its arguments, rather than growing the queue, and the argument slabs it
+    /// holds, without bound.
+    fn reserve(&self) -> std::io::Result<DirtySlot<'_>> {
         let mut q = self
             .state
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if q.jobs.len() >= self.state.queue_limit {
+        if q.jobs.len() + q.reserved >= self.state.queue_limit {
             drop(q);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "dirty NIF queue is full",
             ));
         }
-        q.jobs.push_back(job);
+        q.reserved += 1;
         drop(q);
-        self.state.ready.notify_one();
-        Ok(())
+        Ok(DirtySlot { state: &self.state })
     }
 }
 
@@ -2437,16 +2473,37 @@ impl DirtyWorkerPool {
 const MAX_QUEUED_DIRTY_JOBS: usize = 1 << 16;
 
 static DIRTY_CPU_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
+/// Replaces the `DirtyCpu` pool before its first use with one whose limits a test can
+/// reach. Only a process that has not started the pool can install it.
+#[cfg(test)]
+pub(crate) fn install_small_dirty_cpu_pool(workers: usize, queue_limit: usize) {
+    let pool = DirtyWorkerPool::start(workers, queue_limit, |_, body| Ok(std::thread::spawn(body)))
+        .expect("test workers start");
+    assert!(
+        DIRTY_CPU_POOL.set(pool).is_ok(),
+        "the dirty pool already started in this process"
+    );
+}
+
 static DIRTY_IO_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
 /// Serializes pool startup, so one racing first call starts the workers and the
 /// others find them.
 static DIRTY_POOL_START: Mutex<()> = Mutex::new(());
 
-// Makes the next `dirty_worker_pool` call on this thread fail as a thread that
-// cannot start does; thread-local, so parallel tests do not trip one another.
+// Makes the next cold pool start on this thread fail as a thread that cannot
+// start does; a pool that already runs is unaffected. Thread-local, so parallel
+// tests do not trip one another.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_NEXT_DIRTY_POOL_START: Cell<bool> = const { Cell::new(false) };
+}
+
+fn pool_cell(flags: SchedulerFlags) -> (&'static OnceLock<DirtyWorkerPool>, &'static str) {
+    match flags {
+        SchedulerFlags::DirtyCpu => (&DIRTY_CPU_POOL, "dream-dirty-cpu"),
+        SchedulerFlags::DirtyIo => (&DIRTY_IO_POOL, "dream-dirty-io"),
+        SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
+    }
 }
 
 /// The pool for `flags`, started on first use.
@@ -2455,24 +2512,17 @@ thread_local! {
 ///
 /// Returns the spawn error when a worker thread cannot start. Nothing is
 /// published then, and the next call tries again.
-fn dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWorkerPool> {
-    #[cfg(test)]
-    if FAIL_NEXT_DIRTY_POOL_START.replace(false) {
-        return Err(std::io::Error::other("injected dirty pool start failure"));
-    }
-    let (cell, prefix) = match flags {
-        SchedulerFlags::DirtyCpu => (&DIRTY_CPU_POOL, "dream-dirty-cpu"),
-        SchedulerFlags::DirtyIo => (&DIRTY_IO_POOL, "dream-dirty-io"),
-        SchedulerFlags::Normal => panic!("spawn_dirty_core_nif requires DirtyCpu or DirtyIo"),
-    };
-    if let Some(pool) = cell.get() {
-        return Ok(pool);
-    }
+fn start_dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWorkerPool> {
+    let (cell, prefix) = pool_cell(flags);
     let _starting = DIRTY_POOL_START
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(pool) = cell.get() {
         return Ok(pool);
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_DIRTY_POOL_START.replace(false) {
+        return Err(std::io::Error::other("injected dirty pool start failure"));
     }
     // Only the first call sizes the pool, so steady-state submissions never ask the OS.
     let workers = match flags {
@@ -2493,13 +2543,15 @@ fn dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWor
 ///
 /// # Errors
 ///
-/// Returns the spawn error when the pool's first call cannot start its worker
-/// threads, and a `WouldBlock` error when the pool already queues its limit of
-/// jobs. Nothing was submitted and `complete` never runs, so the caller must
-/// unwind whatever it recorded for the job; the next call tries again.
+/// Returns a `WouldBlock` error when the pool already queues its limit of jobs,
+/// before any argument is detached, and the spawn error when the pool's first
+/// call cannot start its worker threads. Nothing was submitted and `complete`
+/// never runs, so the caller must unwind whatever it recorded for the job; the
+/// next call tries again.
 ///
 /// An argument that cannot be detached is the caller's error, known here: the
-/// call completes as [`DirtyCoreNifOutcome::BadArg`] without taking a worker.
+/// call completes as [`DirtyCoreNifOutcome::BadArg`] without taking a worker,
+/// and without starting a pool that is not yet running.
 ///
 /// # Panics
 ///
@@ -2517,7 +2569,13 @@ where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
     C: FnOnce(DirtyCoreNifOutcome) + Send + 'static,
 {
-    let pool = dirty_worker_pool(flags)?;
+    // A running pool refuses a call it has no room for before the call's arguments
+    // are copied; a cold pool is empty, and starts only for arguments worth running.
+    let reserved = pool_cell(flags)
+        .0
+        .get()
+        .map(DirtyWorkerPool::reserve)
+        .transpose()?;
 
     let detached_args: Result<Vec<DetachedTermSlab>, ()> = with_nif_env(
         ctx,
@@ -2549,8 +2607,12 @@ where
         return Ok(());
     };
 
+    let slot = match reserved {
+        Some(slot) => slot,
+        None => start_dirty_worker_pool(flags)?.reserve()?,
+    };
     let domain = Arc::clone(domain);
-    pool.submit(Box::new(move || {
+    slot.submit(Box::new(move || {
         struct CompleteOnUnwind<F: FnOnce(DirtyCoreNifOutcome)>(Option<F>);
         impl<F: FnOnce(DirtyCoreNifOutcome)> CompleteOnUnwind<F> {
             fn finish(mut self, outcome: DirtyCoreNifOutcome) {
@@ -2719,7 +2781,8 @@ where
             })
         });
         complete_guard.finish(outcome);
-    }))
+    }));
+    Ok(())
 }
 
 /// Resume a completed [`DirtyCoreNifOutcome`] onto `ctx` if `caller_alive` is `true`,
@@ -3312,7 +3375,7 @@ mod dirty_pool_start_tests {
     }
 
     #[test]
-    fn a_full_queue_refuses_the_job_unrun_and_keeps_the_ones_it_holds() {
+    fn a_full_queue_refuses_before_a_job_exists_and_keeps_the_ones_it_holds() {
         use std::sync::mpsc;
 
         let pool = DirtyWorkerPool::start(1, 2, |_, body| Ok(std::thread::spawn(body)))
@@ -3322,27 +3385,24 @@ mod dirty_pool_start_tests {
         let (done_tx, done_rx) = mpsc::channel();
 
         // Occupy the only worker, so what follows can only wait in the queue.
-        pool.submit(Box::new(move || {
-            running_tx.send(()).unwrap();
-            let _ = release_rx.recv();
-        }))
-        .expect("an idle pool admits a job");
+        pool.reserve()
+            .expect("an idle pool admits a job")
+            .submit(Box::new(move || {
+                running_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }));
         running_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         for n in 0..2 {
             let done_tx = done_tx.clone();
-            pool.submit(Box::new(move || done_tx.send(n).unwrap()))
-                .expect("the queue has room for its limit");
+            pool.reserve()
+                .expect("the queue has room for its limit")
+                .submit(Box::new(move || done_tx.send(n).unwrap()));
         }
-        let ran = Arc::new(AtomicBool::new(false));
-        let refused = {
-            let (ran, done_tx) = (Arc::clone(&ran), done_tx.clone());
-            pool.submit(Box::new(move || {
-                ran.store(true, Ordering::SeqCst);
-                done_tx.send(2).unwrap();
-            }))
-        };
-        let err = refused.expect_err("a full queue refuses the next job");
+        let err = pool
+            .reserve()
+            .err()
+            .expect("a full queue refuses the next job");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
 
         release_tx.send(()).unwrap();
@@ -3350,15 +3410,34 @@ mod dirty_pool_start_tests {
             .map(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect();
         assert_eq!(order, [0, 1], "the queued jobs still run, in order");
-        // The refused job's closure was dropped, and its sender with it.
-        drop(done_tx);
-        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_err());
-        assert!(!ran.load(Ordering::SeqCst), "the refused job never ran");
 
         // Draining the queue makes room again.
         let (again_tx, again_rx) = mpsc::channel();
-        pool.submit(Box::new(move || again_tx.send(()).unwrap()))
-            .expect("a drained queue admits jobs again");
+        pool.reserve()
+            .expect("a drained queue admits jobs again")
+            .submit(Box::new(move || again_tx.send(()).unwrap()));
         again_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_reserved_place_counts_against_the_limit_until_it_is_used_or_dropped() {
+        let pool = DirtyWorkerPool::start(1, 2, |_, body| Ok(std::thread::spawn(body)))
+            .expect("one worker starts");
+        let first = pool.reserve().expect("the first place is free");
+        let second = pool.reserve().expect("the second place is free");
+        assert!(pool.reserve().is_err(), "two held places fill the limit");
+
+        drop(first);
+        let third = pool.reserve().expect("a dropped place is free again");
+        assert!(pool.reserve().is_err());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        second.submit(Box::new(move || done_tx.send(()).unwrap()));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(third);
+        assert!(
+            pool.reserve().is_ok(),
+            "a used place leaves the queue once its job has run"
+        );
     }
 }

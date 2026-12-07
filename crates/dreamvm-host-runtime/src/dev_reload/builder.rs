@@ -607,13 +607,12 @@ dreamvm-resources = {{ path = {:?} }}
             unsafe { core::mem::transmute(vtable.host_rustler_alloc_erased_fn) };
         rustler::__private::install_host_resource_proxies(cur_dom, alloc_erased);
     }
-    // Resources are staged first; each module row then publishes with its
-    // complete resource list.
+    // The host publishes what is staged here once it accepts this load.
     if vtable.host_rustler_register_resource_fn != 0 {
-        let reg_res: fn(&'static str, &'static str, &'static str, fn(&mut rustler::core_rustler::runtime::CoreModuleNifLoader), u32) =
+        let reg_res: fn(&'static str, &'static str, &'static str, fn(&mut rustler::core_rustler::runtime::CoreModuleNifLoader)) =
             unsafe { core::mem::transmute(vtable.host_rustler_register_resource_fn) };
         for r in ::dreamvm_resources::inventory::iter::<rustler::__private::CoreRustlerResourceInit> {
-            reg_res(r.module, r.native_impl, r.registration.name(), r.register_fn, vtable.dylib_gen);
+            reg_res(r.module, r.native_impl, r.registration.name(), r.register_fn);
         }
     }
     if vtable.host_rustler_register_module_fn != 0 {

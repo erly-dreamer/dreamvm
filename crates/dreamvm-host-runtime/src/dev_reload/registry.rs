@@ -210,9 +210,53 @@ struct RegistryInner {
     rustler_dispatch_fn: usize,
     rustler_register_module_fn: usize,
     rustler_register_resource_fn: usize,
+    rustler_finish_load_fn: usize,
     rustler_current_domain_fn: usize,
     rustler_alloc_erased_fn: usize,
     crates: HashMap<String, CrateHistory>,
+}
+
+/// One `cdylib` load's staged Rustler declarations: discarded when dropped
+/// unless [`Self::accept`] publishes them. A zero address means no Rustler host.
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+struct RustlerLoadScope(usize);
+
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+impl RustlerLoadScope {
+    fn finish(&mut self, accepted: bool) {
+        let addr = core::mem::take(&mut self.0);
+        if addr != 0 {
+            // SAFETY: `set_rustler_host_hooks` guarantees a nonzero address is
+            // `rustler::__private::finish_dev_rustler_load`, which takes this
+            // one flag.
+            #[allow(unsafe_code)]
+            let finish: fn(bool) = unsafe { core::mem::transmute(addr) };
+            finish(accepted);
+        }
+    }
+
+    fn accept(mut self) {
+        self.finish(true);
+    }
+}
+
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+impl Drop for RustlerLoadScope {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
 }
 
 /// Process- or VM-scoped coordinator managing `RTLD_NODELETE` `cdylib` generations.
@@ -261,6 +305,7 @@ impl DevReloadRegistry {
                 rustler_dispatch_fn: 0,
                 rustler_register_module_fn: 0,
                 rustler_register_resource_fn: 0,
+                rustler_finish_load_fn: 0,
                 rustler_current_domain_fn: 0,
                 rustler_alloc_erased_fn: 0,
                 crates: HashMap::new(),
@@ -286,7 +331,7 @@ impl DevReloadRegistry {
     /// Each address is zero or the address of the matching `rustler::__private`
     /// host entry point of this executable: `host_dispatch_boxed_core_nif`,
     /// `register_dev_rustler_module_init`, `register_dev_rustler_resource_init`,
-    /// `host_current_core_resource_domain`, and `host_alloc_erased_resource`, in
+    /// `finish_dev_rustler_load`, `host_current_core_resource_domain`, and `host_alloc_erased_resource`, in
     /// that order. Those functions live for the whole process.
     #[allow(unsafe_code)]
     pub unsafe fn set_rustler_host_hooks(
@@ -294,6 +339,7 @@ impl DevReloadRegistry {
         dispatch_fn_addr: usize,
         register_module_fn_addr: usize,
         register_resource_fn_addr: usize,
+        finish_load_fn_addr: usize,
         current_domain_fn_addr: usize,
         alloc_erased_fn_addr: usize,
     ) {
@@ -301,6 +347,7 @@ impl DevReloadRegistry {
         guard.rustler_dispatch_fn = dispatch_fn_addr;
         guard.rustler_register_module_fn = register_module_fn_addr;
         guard.rustler_register_resource_fn = register_resource_fn_addr;
+        guard.rustler_finish_load_fn = finish_load_fn_addr;
         guard.rustler_current_domain_fn = current_domain_fn_addr;
         guard.rustler_alloc_erased_fn = alloc_erased_fn_addr;
     }
@@ -444,6 +491,9 @@ impl DevReloadRegistry {
             };
 
             COLLECTOR_STAGE.with(|s| *s.borrow_mut() = StagedCollector::default());
+            // Rustler module and resource declarations stay staged in the
+            // shim until this load is accepted; every rejection below drops it.
+            let rustler_load = RustlerLoadScope(guard.rustler_finish_load_fn);
             ACTIVE_COLLECTOR.with(|c| c.set(Some(collector_key)));
             let load_res = crate::dev_reload::dlopen_ffi::load_and_register_pinned_cdylib(
                 &pinned_path,
@@ -539,6 +589,8 @@ impl DevReloadRegistry {
                     touched_modules.push(r.module.to_owned());
                 }
             }
+
+            rustler_load.accept();
 
             let retirement = CoreBifRegistry::retire_dev_bifs(crate_name, next_gen);
             let owned = |rows: Vec<(&str, &str, u8)>| -> Vec<(String, String, u32)> {
