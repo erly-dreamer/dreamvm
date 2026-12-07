@@ -1,0 +1,215 @@
+//! Mailbox of an async grain activation: a bounded number of requests, and control messages
+//! that a full mailbox never refuses.
+//!
+//! The activation moves requests from its channel into its reentrancy gate as they arrive, so
+//! a channel's own capacity would not bound them. Each request instead takes a slot that it
+//! keeps until its turn finishes. Control messages take none. Passivation, merge and handoff
+//! requests keep their place among the requests sent before them; an eviction has a channel
+//! of its own, which the activation reads first.
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use dreamvm_core_actor::grain::GrainError;
+use tokio::sync::mpsc;
+
+use super::{Delivery, GrainEnvelope, ReplyResponder, abort_envelope};
+
+/// One request's place in an activation's mailbox, freed when the request is done.
+#[derive(Debug)]
+pub(crate) struct MailSlot(Arc<AtomicUsize>);
+
+impl Drop for MailSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Mail in an activation's queue. A request keeps its slot until its turn finishes.
+#[derive(Debug)]
+pub(crate) struct QueuedMail {
+    pub(crate) env: GrainEnvelope,
+    pub(crate) slot: Option<MailSlot>,
+}
+
+/// A request to stop an activation without passivating it.
+pub(crate) struct Eviction {
+    pub(crate) reason: GrainError,
+    pub(crate) done: Option<ReplyResponder>,
+}
+
+impl Eviction {
+    /// Answer an eviction of an activation that has already stopped.
+    pub(crate) fn confirm(self) {
+        if let Some(done) = self.done {
+            done.resolve(Ok(Vec::new()));
+        }
+    }
+}
+
+/// Sending half of an activation's mailbox.
+#[derive(Clone)]
+pub(crate) struct GrainMailbox {
+    mail: mpsc::UnboundedSender<QueuedMail>,
+    evictions: mpsc::UnboundedSender<Eviction>,
+    /// Requests accepted and not yet done.
+    queued: Arc<AtomicUsize>,
+    capacity: usize,
+}
+
+impl GrainMailbox {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.mail.is_closed()
+    }
+
+    /// Send `env`, refusing a request once the activation holds as many as it may.
+    pub(crate) fn send(&self, env: GrainEnvelope) -> Delivery {
+        if env.is_request() {
+            let taken = self
+                .queued
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                    (queued < self.capacity).then_some(queued + 1)
+                });
+            if taken.is_err() {
+                if self.is_closed() {
+                    return Err(env);
+                }
+                let full = GrainError::ActivationQueueFull;
+                abort_envelope(env, &full);
+                return Ok(Err(full));
+            }
+            let slot = Some(MailSlot(Arc::clone(&self.queued)));
+            return self.push(env, slot).map(Ok);
+        }
+        match env {
+            GrainEnvelope::EvictWithoutPassivate { reason, done } if !self.is_closed() => self
+                .evictions
+                .send(Eviction { reason, done })
+                .map(Ok)
+                .map_err(|mpsc::error::SendError(Eviction { reason, done })| {
+                    GrainEnvelope::EvictWithoutPassivate { reason, done }
+                }),
+            env => self.push(env, None).map(Ok),
+        }
+    }
+
+    /// [`Self::send`] for mail whose sender waits for an answer: `Err` hands the mail back
+    /// because the activation stopped, and a full mailbox has answered it.
+    pub(crate) fn deliver(&self, env: GrainEnvelope) -> Result<(), GrainEnvelope> {
+        self.send(env).map(drop)
+    }
+
+    /// Send mail an earlier activation of this grain accepted, even past the limit.
+    pub(crate) fn send_accepted(&self, env: GrainEnvelope) -> Result<(), GrainEnvelope> {
+        let slot = env.is_request().then(|| {
+            self.queued.fetch_add(1, Ordering::AcqRel);
+            MailSlot(Arc::clone(&self.queued))
+        });
+        self.push(env, slot)
+    }
+
+    /// Put `queued` mail of this activation back in its mailbox.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn requeue(&self, queued: QueuedMail) -> Result<(), GrainEnvelope> {
+        self.push(queued.env, queued.slot)
+    }
+
+    /// A new queue for the same activation, and the mailbox that fills it.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn reopened(&self) -> (Self, MailQueue) {
+        let (mail, rx) = mpsc::unbounded_channel();
+        let reopened = Self {
+            mail,
+            ..self.clone()
+        };
+        (reopened, MailQueue::new(rx))
+    }
+
+    fn push(&self, env: GrainEnvelope, slot: Option<MailSlot>) -> Result<(), GrainEnvelope> {
+        self.mail
+            .send(QueuedMail { env, slot })
+            .map_err(|mpsc::error::SendError(QueuedMail { env, .. })| env)
+    }
+}
+
+/// Receiving half of an activation's mailbox: mail it held back, then its channel.
+#[derive(Debug)]
+pub(crate) struct MailQueue {
+    held: VecDeque<QueuedMail>,
+    rx: mpsc::UnboundedReceiver<QueuedMail>,
+}
+
+impl MailQueue {
+    fn new(rx: mpsc::UnboundedReceiver<QueuedMail>) -> Self {
+        Self {
+            held: VecDeque::new(),
+            rx,
+        }
+    }
+
+    /// A queue that is empty and stays empty.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn ended() -> Self {
+        Self::new(mpsc::unbounded_channel().1)
+    }
+
+    /// Refuse new mail. Mail already sent can still be received.
+    pub(crate) fn close(&mut self) {
+        self.rx.close();
+    }
+
+    /// Keep `mail`, which arrived after everything held so far, for later.
+    pub(crate) fn hold(&mut self, mail: QueuedMail) {
+        self.held.push_back(mail);
+    }
+
+    /// Put back `mail`, taken from the front of the queue.
+    pub(crate) fn put_back(&mut self, mail: Vec<QueuedMail>) {
+        for mail in mail.into_iter().rev() {
+            self.held.push_front(mail);
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    pub(crate) fn len(&self) -> usize {
+        self.held.len() + self.rx.len()
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub(crate) fn try_next(&mut self) -> Option<QueuedMail> {
+        self.held.pop_front().or_else(|| self.rx.try_recv().ok())
+    }
+
+    /// The next mail, or `None` once every sender is gone or the closed queue is empty.
+    pub(crate) async fn next(&mut self) -> Option<QueuedMail> {
+        match self.held.pop_front() {
+            Some(mail) => Some(mail),
+            None => self.rx.recv().await,
+        }
+    }
+
+    /// The next mail to arrive, leaving held mail where it is.
+    pub(crate) async fn next_arrival(&mut self) -> Option<QueuedMail> {
+        self.rx.recv().await
+    }
+}
+
+/// Construct the mailbox of an activation holding at most `max_queued` requests, with the
+/// queue of its mail and the channel of its evictions.
+pub(crate) fn grain_mailbox(
+    max_queued: usize,
+) -> (GrainMailbox, MailQueue, mpsc::UnboundedReceiver<Eviction>) {
+    let (mail, rx) = mpsc::unbounded_channel();
+    let (evictions, evict_rx) = mpsc::unbounded_channel();
+    let mailbox = GrainMailbox {
+        mail,
+        evictions,
+        queued: Arc::default(),
+        capacity: max_queued.max(1),
+    };
+    (mailbox, MailQueue::new(rx), evict_rx)
+}

@@ -1,10 +1,12 @@
 //! Single-activation arbiter shard, quorum lease fence, activation backpressure, and stateless worker pool.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
+use erly_symbols::Atom;
 
 use super::directory::{GrainDirectory, GrainResidence};
 use super::storage::{GrainStorageAdapter, LoadedGrainRecord};
@@ -13,27 +15,40 @@ use super::types::{
     GrainKey, GrainOptions, PartitionPolicy, StorageError,
 };
 
+/// In-flight wakes, counted together so one admission checks both limits at once.
+#[derive(Debug, Default)]
+struct InFlightActivations {
+    total: u32,
+    by_type: HashMap<Atom, u32>,
+}
+
 /// Bounded per-node concurrent activation limiter preventing reactivation storms.
 #[derive(Debug)]
 pub struct ActivationSemaphore {
     limit: u32,
-    in_flight: Mutex<u32>,
+    in_flight: Mutex<InFlightActivations>,
 }
 
-/// RAII permit releasing one slot in [`ActivationSemaphore`] when dropped.
+/// RAII permit for one wake, which its owner holds until the grain is ready. Dropping it
+/// releases the wake's node-wide slot and the slot of its grain type.
 #[derive(Debug)]
-pub struct ActivationPermit<'a> {
-    sem: &'a ActivationSemaphore,
+pub struct OwnedActivationPermit {
+    sem: Arc<ActivationSemaphore>,
+    grain_type: Option<Atom>,
 }
 
-impl Drop for ActivationPermit<'_> {
+impl Drop for OwnedActivationPermit {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .sem
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *in_flight -= 1;
+        let mut in_flight = self.sem.lock();
+        in_flight.total -= 1;
+        if let Some(grain_type) = &self.grain_type
+            && let Some(count) = in_flight.by_type.get_mut(grain_type)
+        {
+            *count -= 1;
+            if *count == 0 {
+                in_flight.by_type.remove(grain_type);
+            }
+        }
     }
 }
 
@@ -49,8 +64,14 @@ impl ActivationSemaphore {
     pub fn new(limit: u32) -> Self {
         Self {
             limit: limit.max(1),
-            in_flight: Mutex::new(0),
+            in_flight: Mutex::default(),
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, InFlightActivations> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Configured concurrency limit.
@@ -62,27 +83,54 @@ impl ActivationSemaphore {
     /// Current in-flight activation count.
     #[must_use]
     pub fn in_flight(&self) -> u32 {
-        *self
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock().total
     }
 
-    /// Attempt to acquire an activation slot immediately.
-    pub fn try_acquire(&self) -> Result<ActivationPermit<'_>, GrainError> {
-        self.try_acquire_with_limit(self.limit)
+    /// Current in-flight activation count of `grain_type`.
+    #[must_use]
+    pub fn in_flight_for(&self, grain_type: &Atom) -> u32 {
+        self.lock().by_type.get(grain_type).copied().unwrap_or(0)
     }
 
-    fn try_acquire_with_limit(&self, limit: u32) -> Result<ActivationPermit<'_>, GrainError> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *in_flight >= self.limit.min(limit.max(1)) {
+    /// Attempt to acquire a node-wide activation slot immediately.
+    pub fn try_acquire(self: &Arc<Self>) -> Result<OwnedActivationPermit, GrainError> {
+        let mut in_flight = self.lock();
+        if in_flight.total >= self.limit {
             return Err(GrainError::ActivationQueueFull);
         }
-        *in_flight += 1;
-        Ok(ActivationPermit { sem: self })
+        in_flight.total += 1;
+        drop(in_flight);
+        Ok(OwnedActivationPermit {
+            sem: Arc::clone(self),
+            grain_type: None,
+        })
+    }
+
+    /// Attempt to acquire a slot for a wake of `grain_type`: one node-wide slot and, for a
+    /// single activation, one of the type's `max_concurrent_activations`.
+    pub fn try_acquire_for(
+        self: &Arc<Self>,
+        grain_type: &Atom,
+        activation: ActivationMode,
+    ) -> Result<OwnedActivationPermit, GrainError> {
+        let ActivationMode::Single {
+            max_concurrent_activations,
+        } = activation
+        else {
+            return self.try_acquire();
+        };
+        let mut in_flight = self.lock();
+        let of_type = in_flight.by_type.get(grain_type).copied().unwrap_or(0);
+        if in_flight.total >= self.limit || of_type >= max_concurrent_activations.max(1) {
+            return Err(GrainError::ActivationQueueFull);
+        }
+        in_flight.total += 1;
+        in_flight.by_type.insert(grain_type.clone(), of_type + 1);
+        drop(in_flight);
+        Ok(OwnedActivationPermit {
+            sem: Arc::clone(self),
+            grain_type: Some(grain_type.clone()),
+        })
     }
 }
 
@@ -174,71 +222,139 @@ impl QuorumLease {
     }
 }
 
-/// Local-first worker pool for `ActivationMode::StatelessWorker`, bypassing the arbiter ring,
-/// epochs, and `GrainDirectory`.
 #[derive(Debug)]
-pub struct StatelessWorkerPool {
-    max_local_workers: u32,
-    workers: Mutex<Vec<RawWord>>,
-    rr_cursor: AtomicUsize,
+struct PoolState<W> {
+    workers: Vec<W>,
+    /// Places taken by workers still being built.
+    building: usize,
+    next: usize,
+    closed: bool,
 }
 
-impl StatelessWorkerPool {
-    /// Construct an empty pool capped at `max_local_workers`.
+/// Local-first worker pool for one key of an `ActivationMode::StatelessWorker` grain type,
+/// bypassing the arbiter ring, epochs, and `GrainDirectory`.
+#[derive(Debug)]
+pub struct StatelessWorkerPool<W> {
+    max_local_workers: usize,
+    state: Mutex<PoolState<W>>,
+    /// Signalled when a worker finished building, or the pool closed.
+    changed: Condvar,
+}
+
+/// A place reserved for a worker being built, given back when building fails or unwinds.
+struct BuildingWorker<'a, W> {
+    pool: &'a StatelessWorkerPool<W>,
+}
+
+impl<W> Drop for BuildingWorker<'_, W> {
+    fn drop(&mut self) {
+        self.pool.lock().building -= 1;
+        self.pool.changed.notify_all();
+    }
+}
+
+impl<W> StatelessWorkerPool<W> {
+    /// Construct an empty pool capped at `max_local_workers`, which is at least one.
     #[must_use]
     pub fn new(max_local_workers: u32) -> Self {
         Self {
-            max_local_workers: max_local_workers.max(1),
-            workers: Mutex::new(Vec::new()),
-            rr_cursor: AtomicUsize::new(0),
+            max_local_workers: max_local_workers.max(1) as usize,
+            state: Mutex::new(PoolState {
+                workers: Vec::new(),
+                building: 0,
+                next: 0,
+                closed: false,
+            }),
+            changed: Condvar::new(),
         }
     }
 
-    /// Maximum local workers allowed in this pool.
-    #[must_use]
-    pub const fn max_local_workers(&self) -> u32 {
-        self.max_local_workers
+    fn lock(&self) -> MutexGuard<'_, PoolState<W>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Number of currently spawned local workers.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+    /// Remove and return the workers `retired` selects. It runs with the pool locked.
+    pub fn remove_workers(&self, mut retired: impl FnMut(&W) -> bool) -> Vec<W> {
+        self.lock()
+            .workers
+            .extract_if(.., |worker| retired(worker))
+            .collect()
     }
 
-    /// Returns `true` when no workers have been spawned yet.
+    /// Whether [`Self::close`] was called.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
-    /// Ensure at least `desired.min(max_local_workers)` workers exist and select one round-robin.
+    /// Refuse further selections and return the workers for the caller to stop.
+    pub fn close(&self) -> Vec<W> {
+        let workers = {
+            let mut state = self.lock();
+            state.closed = true;
+            core::mem::take(&mut state.workers)
+        };
+        self.changed.notify_all();
+        workers
+    }
+}
+
+impl<W: Clone> StatelessWorkerPool<W> {
+    /// Select a worker: a new one while the pool is below its cap, then each in turn.
     ///
-    /// The factory runs with the pool locked and must complete without reentering it.
-    pub fn select_or_spawn<F>(&self, desired: u32, mut spawn_worker: F) -> RawWord
-    where
-        F: FnMut(usize) -> RawWord,
-    {
-        let cap = self.max_local_workers.min(desired.max(1)) as usize;
-        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
-        while workers.len() < cap {
-            let idx = workers.len();
-            workers.push(spawn_worker(idx));
+    /// Workers that `is_live` rejects leave the pool first; it runs with the pool locked.
+    /// `build` runs unlocked with its worker's place reserved, so other callers use the
+    /// workers already built. It gets the number of places taken, counting its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `build`, which leaves the pool as it was, or
+    /// [`GrainError::GrainNotFound`] once the pool is closed.
+    pub fn select_or_spawn(
+        &self,
+        is_live: impl Fn(&W) -> bool,
+        build: impl FnOnce(usize) -> Result<W, GrainError>,
+    ) -> Result<W, GrainError> {
+        // Dropped after the pool unlocks: a dead worker may own callbacks.
+        let mut dead = Vec::new();
+        let place = {
+            let mut state = self.lock();
+            loop {
+                if state.closed {
+                    return Err(GrainError::GrainNotFound);
+                }
+                dead.extend(state.workers.extract_if(.., |worker| !is_live(worker)));
+                let taken = state.workers.len() + state.building;
+                if taken < self.max_local_workers {
+                    state.building += 1;
+                    break taken + 1;
+                }
+                if !state.workers.is_empty() {
+                    let worker = state.workers[state.next % state.workers.len()].clone();
+                    state.next = state.next.wrapping_add(1);
+                    return Ok(worker);
+                }
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        drop(dead);
+        let _building = BuildingWorker { pool: self };
+        let worker = build(place)?;
+        let mut state = self.lock();
+        if state.closed {
+            return Err(GrainError::GrainNotFound);
         }
-        let cursor = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        workers[cursor % workers.len()]
+        state.workers.push(worker.clone());
+        Ok(worker)
     }
 
-    /// Snapshot all active worker `Pid`s.
+    /// Snapshot the workers built so far.
     #[must_use]
-    pub fn snapshot_workers(&self) -> Vec<RawWord> {
-        self.workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub fn snapshot_workers(&self) -> Vec<W> {
+        self.lock().workers.clone()
     }
 }
 
@@ -402,6 +518,38 @@ impl<R> ArbiterShard<R> {
         self.directory.insert_or_adopt(key, residence)
     }
 
+    /// Mint the epoch of a new activation of `key` and load its stored record, publishing
+    /// nothing: check the quorum, then raise the store's fence.
+    ///
+    /// No lock is held while the store runs. The caller owns the only activation of `key` in
+    /// progress here and publishes the residence itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError`] when the partition policy refuses the activation or the store
+    /// fails.
+    pub fn provision(
+        &self,
+        key: &GrainKey,
+        options: GrainOptions,
+        store: &dyn GrainStorageAdapter,
+        now_ms: u64,
+    ) -> Result<(GrainEpoch, Option<LoadedGrainRecord>), GrainError> {
+        self.quorum.check_policy(options.partition, now_ms)?;
+        let min_epoch = self.mint_min_epoch()?;
+        // A grain without durability takes the store's next fence too, though it loads
+        // nothing: the activation it replaces may not have written a reminder yet, and must
+        // not once it is replaced. Stateless workers replace nobody.
+        Ok(match (options.durability, options.activation) {
+            (DurabilityMode::None, ActivationMode::StatelessWorker { .. }) => (min_epoch, None),
+            (durability, _) => {
+                let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
+                let epoch = GrainEpoch(rec.epoch);
+                (epoch, (durability != DurabilityMode::None).then_some(rec))
+            }
+        })
+    }
+
     /// Locate an already-resident grain or atomically fence-bump/mint an epoch and activate it.
     ///
     /// The store and PID allocator run with the directory unlocked and `key` reserved:
@@ -430,26 +578,10 @@ impl<R> ArbiterShard<R> {
             Err(reservation) => reservation,
         };
         // Dropped before the reservation, so a waiter woken by a failure can take the slot.
-        let _permit = match options.activation {
-            ActivationMode::Single {
-                max_concurrent_activations,
-            } => self
-                .semaphore
-                .try_acquire_with_limit(max_concurrent_activations)?,
-            ActivationMode::StatelessWorker { .. } => self.semaphore.try_acquire()?,
-        };
-        let min_epoch = self.mint_min_epoch()?;
-        // A grain without durability takes the store's next fence too, though it loads
-        // nothing: the activation it replaces may not have written a reminder yet, and must
-        // not once it is replaced. Stateless workers replace nobody.
-        let (epoch, loaded) = match (options.durability, options.activation) {
-            (DurabilityMode::None, ActivationMode::StatelessWorker { .. }) => (min_epoch, None),
-            (durability, _) => {
-                let rec = store.fence_bump_and_load(key, min_epoch.as_u64())?;
-                let epoch = GrainEpoch(rec.epoch);
-                (epoch, (durability != DurabilityMode::None).then_some(rec))
-            }
-        };
+        let _permit = self
+            .semaphore
+            .try_acquire_for(&key.grain_type, options.activation)?;
+        let (epoch, loaded) = self.provision(key, options, store, now_ms)?;
         let (pid, node_slot, creation) = allocate_pid(epoch);
         let residence = GrainResidence {
             pid,

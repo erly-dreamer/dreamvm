@@ -90,6 +90,7 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 | `schema` | `u32` | `1` |
 | `dedup_capacity` | `usize` | `256` |
 | `max_journal_entries_before_snapshot` | `usize` | `512` (auto-compacts `DurabilityMode::Journal` logs after this many turns since the last snapshot; `0` disables auto-compaction) |
+| `max_queued_requests` | `usize` | `8192` (calls, casts, and reminders one activation holds before it refuses more) |
 
 ### `const` builder methods on `GrainOptions`
 
@@ -106,7 +107,14 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 - `.schema(u32)`
 - `.dedup_capacity(usize)`
 - `.max_journal_entries_before_snapshot(usize)`
-- `.max_concurrent_activations(u32)` (updates `ActivationMode::Single` wake cap)
+- `.max_queued_requests(usize)`: a full activation refuses a call or cast with
+  `GrainError::ActivationQueueFull`, and the reminder it refuses is retried.
+  Passivation, eviction, moves, and branch merges are never refused. A Rust
+  grain counts the requests that wait or run, including a nested call back into
+  it; an Erlang or Elixir grain (`max_queued_requests => N`) counts those that
+  wait.
+- `.max_concurrent_activations(u32)`: how many grains of an
+  `ActivationMode::Single` type may wake at once on a node
 
 ## Asynchronous SDK (`GrainSpec`, `GrainCtx`, `GrainRef`)
 
@@ -276,7 +284,12 @@ configurations without Tokio:
 
 ### On `dreamvm::process::Node`
 
-- `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
+- `node.register_grain::<G: GrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`:
+  registers a type, as `register_sync_grain` does. Registering it again with other options, another handler type, or another
+  store passivates its resident grains to the store they ran on, once their
+  running turns finish; their queued and later calls run on the new registration. A call
+  that was starting a grain at that moment can fail with
+  `GrainError::HandoffFailed`. Registering it unchanged keeps its grains running.
 - `node.register_grain_in_memory::<G: GrainSpec>() -> Result<Arc<InMemoryGrainStore>, GrainError>`
 - `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>`
 - `node.call_dynamic_grain::<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, and blocking sibling `call_dynamic_grain_blocking`):
@@ -345,18 +358,27 @@ configurations without Tokio:
   schema newer than the code fails with `GrainError::NewerSchema`. On an error, keys rewritten before it stay rewritten and a rerun skips them, so
   retry once the cause is fixed.
 - `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
-  and `semaphore(&self) -> &Arc<ActivationSemaphore>`. Activation admission
-  checks total in-flight arbiter wakes on the node against the grain type's
-  configured `max_concurrent_activations` threshold and the shared node limit,
-  rejecting saturated wakes immediately with `GrainError::ActivationQueueFull`.
+  and `semaphore(&self) -> &Arc<ActivationSemaphore>`. A waking
+  grain counts against its type's `max_concurrent_activations` and against the
+  node's limit of 256 until it is ready to take turns, which includes loading,
+  replay, and `on_activate`. A wake over either limit fails at once with
+  `GrainError::ActivationQueueFull`.
 - `tick_due_reminders(self: &Arc<Self>, now_epoch_ms: u64) -> usize`: polls due
   reminders up to `now_epoch_ms` and dispatches them, waking cold target grains
   automatically (also driven periodically by the background host ticker).
 - `sweep_idle_grains(self: &Arc<Self>, now_mono_ms: u64)`: passivates resident
-  grains whose `idle_timeout` has elapsed.
+  grains whose `idle_timeout` has elapsed. A grain keeps the `idle_timeout` it
+  was activated with.
 - `passivate_grain_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
-  forces immediate clean passivation (invoking `on_passivate` and writing a
-  fenced snapshot when durable). Passivation needs the same admission as a
+  forces clean passivation (invoking `on_passivate` and writing a fenced
+  snapshot when durable) and returns once it is done. The running turn finishes
+  first, and so do requests a `GrainSpec` or BEAM grain queued earlier. Later
+  requests wait, so steady traffic
+  cannot hold the passivation off. A Rust `GrainSpec` grain with requests waiting
+  by then saves its state and keeps its activation to run them; a BEAM grain runs
+  them on its next activation. With `ReentrancyPolicy::Interleave`, where a turn
+  may wait for a later request, later requests still start, and the passivation
+  waits for a moment with no turn running. Passivation needs the same admission as a
   turn: a `PartitionPolicy::Consistency` grain without its quorum lease returns
   the refusal, keeps its activation, and writes nothing. A failed passivation
   returns its error and keeps the grain running with its unsaved state.
@@ -561,10 +583,10 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `MissingJournalUpcast { from_schema, target_schema }` | `upcast_entry` did not handle step `from_schema -> from_schema + 1` while migrating trailing journal records |
 | `MissingMergeHandler` | `PartitionPolicy::Availability` was registered without providing `MERGE` (`merge/3`) |
 | `CorruptSnapshot(String)` | Malformed ETF bytes, `CRC32C` mismatch, or invalid fast-lane snapshot bounds |
-| `ActivationQueueFull` | The node's in-flight activation limit, or the grain type's threshold, was reached during a wake storm |
+| `ActivationQueueFull` | Too many grains of the type, or on the node, were waking at once, or the grain already held `max_queued_requests` requests; retry after a short delay. An Erlang or Elixir caller sees `{error, activation_queue_full}` |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
-| `HandoffFailed(String)` | Unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew) |
+| `HandoffFailed(String)` | The VM's process limit left no PID for a starting grain (`process limit reached`), a type registered again while one of its grains started, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew) |
 | `NestedInEffect` | `persist`, `schedule_reminder`, or `cancel_reminder` was called inside an effect of a `DurabilityMode::Journal` grain; call it from the handler instead. An Erlang or Elixir grain sees `{error, nested_in_effect}` |
 | `CallTimedOut` | A call's own timeout passed before its reply arrived; an Erlang or Elixir caller sees `{error, timeout}` |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-character atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |

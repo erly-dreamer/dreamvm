@@ -28,7 +28,7 @@ pub mod store_mem;
 pub mod types;
 
 pub use arbiter::{
-    ActivationPermit, ActivationSemaphore, ArbiterActivationResult, ArbiterShard,
+    ActivationSemaphore, ArbiterActivationResult, ArbiterShard, OwnedActivationPermit,
     PublishedClusterView, QuorumLease, SharedClusterView, StatelessWorkerPool,
 };
 pub use dedup::{
@@ -54,7 +54,7 @@ pub use store_mem::{FaultAction, FaultOp, IN_MEMORY_SHARDS, InMemoryGrainStore, 
 pub use types::{
     ActivationMode, BranchId, ChainId, DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW,
     DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS,
-    DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT, DurabilityMode, GrainEpoch, GrainError, GrainKey,
-    GrainOptions, JournalFilter, PartitionPolicy, ReconcileRefusal, ReentrancyPolicy, ReminderId,
-    RequestId, StaleEpoch, StorageError,
+    DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT, DEFAULT_MAX_QUEUED_REQUESTS, DurabilityMode,
+    GrainEpoch, GrainError, GrainKey, GrainOptions, JournalFilter, PartitionPolicy,
+    ReconcileRefusal, ReentrancyPolicy, ReminderId, RequestId, StaleEpoch, StorageError,
 };

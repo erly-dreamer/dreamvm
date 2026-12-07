@@ -44,7 +44,7 @@ impl ResidentHandle {
         match self {
             Self::Sync { .. } => true,
             #[cfg(feature = "tokio")]
-            Self::Async(h) => !h.tx.is_closed(),
+            Self::Async(h) => !h.mail.is_closed(),
             #[cfg(feature = "beam-core")]
             Self::Beam(_) => true,
         }
@@ -85,6 +85,32 @@ impl SlotWaiter {
     }
 }
 
+/// Waiters of a finished slot transition, woken when this drops: hold it past every lock.
+#[must_use]
+pub(crate) struct SlotWaiters(Vec<SlotWaiter>);
+
+impl Drop for SlotWaiters {
+    fn drop(&mut self) {
+        for waiter in self.0.drain(..) {
+            waiter.wake();
+        }
+    }
+}
+
+/// Counts one resident, in total and for its type, until dropped. Its counters are resolved
+/// before a slot shard is locked, so no registry lock nests inside one.
+pub(crate) struct ActiveResident {
+    total: Arc<AtomicUsize>,
+    by_type: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveResident {
+    fn drop(&mut self) {
+        self.total.fetch_sub(1, Ordering::Relaxed);
+        self.by_type.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Minority-partition branch state owned per key inside [`GrainSlotTable`].
 pub(crate) struct SlotBranchState {
     pub(crate) partition_gen: u64,
@@ -102,6 +128,7 @@ pub(crate) enum GrainSlotState {
     Resident {
         epoch: GrainEpoch,
         handle: ResidentHandle,
+        _active: ActiveResident,
     },
     #[cfg(feature = "beam-core")]
     Passivating {
@@ -157,8 +184,8 @@ pub(crate) enum SlotProbe {
 
 /// Outcome of attempting to start a purge on a key without blocking.
 pub(crate) enum PurgeProbe {
-    /// Purge reservation acquired; contains the removed local resident (if any).
-    Acquired(Option<ResidentHandle>),
+    /// Purge reservation acquired; contains the removed local resident (if any) and its epoch.
+    Acquired(Option<(GrainEpoch, ResidentHandle)>),
     /// An activation or inbound migration is in flight; waiter registered.
     Waiting,
 }
@@ -170,21 +197,34 @@ pub(crate) struct SlotActivationClaim {
     key: GrainKey,
     claim_id: u64,
     published: bool,
+    /// Whether this activation replaces one that just stopped, to run the mail it left.
+    succeeds: bool,
 }
 
 impl SlotActivationClaim {
-    /// Publish `handle` at `epoch` as the slot's `Resident` if still live, and wake all waiters.
-    pub(crate) fn publish(mut self, epoch: GrainEpoch, handle: ResidentHandle) {
+    pub(crate) const fn succeeds(&self) -> bool {
+        self.succeeds
+    }
+
+    /// Publish `handle` at `epoch` as the slot's `Resident` and return the waiters to wake
+    /// once the caller holds no lock. A stopped `handle`, or a claim a moved-in grain or the
+    /// host's shutdown replaced, publishes nothing and returns `false`.
+    pub(crate) fn publish(
+        mut self,
+        epoch: GrainEpoch,
+        handle: ResidentHandle,
+    ) -> (bool, SlotWaiters) {
         self.published = true;
         self.table
-            .finish_activation_claim(&self.key, self.claim_id, Some((epoch, handle)));
+            .finish_activation_claim(&self.key, self.claim_id, Some((epoch, handle)))
     }
 }
 
 impl Drop for SlotActivationClaim {
     fn drop(&mut self) {
         if !self.published {
-            self.table
+            let _ = self
+                .table
                 .finish_activation_claim(&self.key, self.claim_id, None);
         }
     }
@@ -201,7 +241,7 @@ pub(crate) struct RewriteSlotGuard {
 pub(crate) struct GrainSlotTable {
     shards: Box<[CachePadded<Mutex<SlotShard>>]>,
     next_claim_id: AtomicU64,
-    active_total: AtomicUsize,
+    active_total: Arc<AtomicUsize>,
     active_by_type: RwLock<HashMap<Atom, Arc<AtomicUsize>>>,
 }
 
@@ -213,7 +253,7 @@ impl GrainSlotTable {
         Arc::new(Self {
             shards: shards.into_boxed_slice(),
             next_claim_id: AtomicU64::new(1),
-            active_total: AtomicUsize::new(0),
+            active_total: Arc::default(),
             active_by_type: RwLock::new(HashMap::new()),
         })
     }
@@ -241,21 +281,14 @@ impl GrainSlotTable {
         )
     }
 
-    fn inc_active(&self, grain_type: &Atom) {
+    /// Count one resident of `grain_type`. Call it with no slot shard locked.
+    fn count_active(&self, grain_type: &Atom) -> ActiveResident {
+        let by_type = self.type_counter(grain_type);
         self.active_total.fetch_add(1, Ordering::Relaxed);
-        self.type_counter(grain_type)
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn dec_active(&self, grain_type: &Atom) {
-        self.active_total.fetch_sub(1, Ordering::Relaxed);
-        if let Some(c) = self
-            .active_by_type
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(grain_type)
-        {
-            c.fetch_sub(1, Ordering::Relaxed);
+        by_type.fetch_add(1, Ordering::Relaxed);
+        ActiveResident {
+            total: Arc::clone(&self.active_total),
+            by_type,
         }
     }
 
@@ -311,7 +344,6 @@ impl GrainSlotTable {
                 }
                 let old = core::mem::replace(&mut entry.state, GrainSlotState::Cold);
                 if let GrainSlotState::Resident { handle, .. } = old {
-                    self.dec_active(&key.grain_type);
                     retired = Some(handle);
                 }
             }
@@ -342,6 +374,7 @@ impl GrainSlotTable {
                 key: key.clone(),
                 claim_id,
                 published: false,
+                succeeds: false,
             }),
             retired,
         )
@@ -380,9 +413,7 @@ impl GrainSlotTable {
                     GrainSlotState::Cold => {}
                     #[cfg(feature = "beam-core")]
                     GrainSlotState::Passivating { .. } => {}
-                    GrainSlotState::Resident { handle, .. } if !handle.is_live() => {
-                        self.dec_active(&key.grain_type);
-                    }
+                    GrainSlotState::Resident { handle, .. } if !handle.is_live() => {}
                     _ => return None,
                 }
                 stopped = Some(core::mem::replace(&mut entry.state, activating));
@@ -396,6 +427,7 @@ impl GrainSlotTable {
                 key: key.clone(),
                 claim_id,
                 published: false,
+                succeeds: false,
             },
         })
     }
@@ -405,41 +437,78 @@ impl GrainSlotTable {
         key: &GrainKey,
         claim_id: u64,
         published: Option<(GrainEpoch, ResidentHandle)>,
-    ) {
-        let waiters = {
-            let mut shard = self
-                .shard_for(key)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Some(entry) = shard.entries.get_mut(key) else {
-                return;
-            };
-            let matches_claim = matches!(
+    ) -> (bool, SlotWaiters) {
+        let resident = published
+            .filter(|(_, handle)| handle.is_live())
+            .map(|(epoch, handle)| GrainSlotState::Resident {
+                epoch,
+                handle,
+                _active: self.count_active(&key.grain_type),
+            });
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = shard.entries.get_mut(key).filter(|entry| {
+            matches!(
                 entry.state,
                 GrainSlotState::Activating { claim_id: id, .. } if id == claim_id
-            );
-            if !matches_claim {
-                return;
-            }
-            let next_state = match published {
-                Some((epoch, handle)) if handle.is_live() => {
-                    self.inc_active(&key.grain_type);
-                    GrainSlotState::Resident { epoch, handle }
-                }
-                _ => GrainSlotState::Cold,
-            };
-            let prev = core::mem::replace(&mut entry.state, next_state);
-            if entry.is_empty() {
-                shard.entries.remove(key);
-            }
-            match prev {
-                GrainSlotState::Activating { waiters, .. } => waiters,
-                _ => Vec::new(),
-            }
+            )
+        }) else {
+            // Unlocked before `resident` drops: its handle may own callbacks.
+            drop(shard);
+            return (false, SlotWaiters(Vec::new()));
         };
-        for w in waiters {
-            w.wake();
+        let was_published = resident.is_some();
+        let prev = core::mem::replace(&mut entry.state, resident.unwrap_or(GrainSlotState::Cold));
+        if entry.is_empty() {
+            shard.entries.remove(key);
         }
+        drop(shard);
+        let waiters = match prev {
+            GrainSlotState::Activating { waiters, .. } => waiters,
+            _ => Vec::new(),
+        };
+        (was_published, SlotWaiters(waiters))
+    }
+
+    /// Claim `key` for the successor of its resident if `predicate(epoch, &handle)` returns
+    /// `true`. No other activation starts in between, so the successor gets the mail its
+    /// predecessor leaves before any other.
+    #[cfg(any(feature = "beam-core", feature = "tokio"))]
+    pub(crate) fn succeed_resident(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        predicate: impl FnOnce(GrainEpoch, &ResidentHandle) -> bool,
+    ) -> Option<SlotActivationClaim> {
+        let claim_id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
+        let mut shard = self
+            .shard_for(key)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = shard.entries.get_mut(key)?;
+        let succeeds = matches!(
+            &entry.state,
+            GrainSlotState::Resident { epoch, handle, .. } if predicate(*epoch, handle)
+        );
+        if !succeeds {
+            return None;
+        }
+        let activating = GrainSlotState::Activating {
+            claim_id,
+            waiters: Vec::new(),
+        };
+        let stopped = core::mem::replace(&mut entry.state, activating);
+        // Unlocked before `stopped` drops: its handle may own callbacks.
+        drop(shard);
+        drop(stopped);
+        Some(SlotActivationClaim {
+            table: Arc::clone(self),
+            key: key.clone(),
+            claim_id,
+            published: false,
+            succeeds: true,
+        })
     }
 
     /// Look up the current resident handle for `key` without claiming or waiting.
@@ -449,7 +518,7 @@ impl GrainSlotTable {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match shard.entries.get(key).map(|e| &e.state) {
-            Some(GrainSlotState::Resident { epoch, handle }) => Some((*epoch, handle.clone())),
+            Some(GrainSlotState::Resident { epoch, handle, .. }) => Some((*epoch, handle.clone())),
             _ => None,
         }
     }
@@ -517,10 +586,7 @@ impl GrainSlotTable {
                     },
                 );
                 let removed = match prev {
-                    GrainSlotState::Resident { handle, .. } => {
-                        self.dec_active(&key.grain_type);
-                        Some(handle)
-                    }
+                    GrainSlotState::Resident { epoch, handle, .. } => Some((epoch, handle)),
                     _ => None,
                 };
                 PurgeProbe::Acquired(removed)
@@ -571,7 +637,12 @@ impl GrainSlotTable {
         epoch: GrainEpoch,
         handle: ResidentHandle,
     ) -> Option<ResidentHandle> {
-        let waiters = {
+        let resident = GrainSlotState::Resident {
+            epoch,
+            handle,
+            _active: self.count_active(&key.grain_type),
+        };
+        let prev = {
             let mut shard = self
                 .shard_for(key)
                 .lock()
@@ -583,23 +654,17 @@ impl GrainSlotTable {
                     state: GrainSlotState::Cold,
                     branch: None,
                 });
-            let prev =
-                core::mem::replace(&mut entry.state, GrainSlotState::Resident { epoch, handle });
-            let (old_resident, waiters) = match prev {
-                GrainSlotState::Resident { handle: old, .. } => {
-                    self.dec_active(&key.grain_type);
-                    (Some(old), Vec::new())
-                }
-                GrainSlotState::Activating { waiters, .. } => (None, waiters),
-                _ => (None, Vec::new()),
-            };
-            self.inc_active(&key.grain_type);
-            (old_resident, waiters)
+            core::mem::replace(&mut entry.state, resident)
         };
-        for w in waiters.1 {
-            w.wake();
+        match prev {
+            GrainSlotState::Resident { handle: old, .. } => Some(old),
+            GrainSlotState::Activating { waiters, .. }
+            | GrainSlotState::Purging { waiters, .. } => {
+                drop(SlotWaiters(waiters));
+                None
+            }
+            _ => None,
         }
-        waiters.0
     }
 
     /// Remove the resident for `key` if `predicate(epoch, &handle)` returns `true`.
@@ -618,7 +683,7 @@ impl GrainSlotTable {
         let entry = shard.entries.get_mut(key)?;
         let should_remove = matches!(
             &entry.state,
-            GrainSlotState::Resident { epoch, handle } if predicate(*epoch, handle)
+            GrainSlotState::Resident { epoch, handle, .. } if predicate(*epoch, handle)
         );
         if !should_remove {
             return None;
@@ -628,10 +693,7 @@ impl GrainSlotTable {
             shard.entries.remove(key);
         }
         match prev {
-            GrainSlotState::Resident { handle, .. } => {
-                self.dec_active(&key.grain_type);
-                Some(handle)
-            }
+            GrainSlotState::Resident { handle, .. } => Some(handle),
             _ => None,
         }
     }
@@ -724,10 +786,7 @@ impl GrainSlotTable {
             },
         );
         match prev {
-            GrainSlotState::Resident { handle, .. } => {
-                self.dec_active(&key.grain_type);
-                Some(handle)
-            }
+            GrainSlotState::Resident { handle, .. } => Some(handle),
             _ => None,
         }
     }
@@ -947,7 +1006,7 @@ impl GrainSlotTable {
         for stripe in &self.shards {
             let shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
             for (k, entry) in &shard.entries {
-                if let GrainSlotState::Resident { epoch, handle } = &entry.state {
+                if let GrainSlotState::Resident { epoch, handle, .. } = &entry.state {
                     out.push((k.clone(), *epoch, handle.clone()));
                 }
             }
@@ -956,7 +1015,7 @@ impl GrainSlotTable {
     }
 
     /// Drain all currently resident handles across all 64 shards (used on VM shutdown).
-    pub(crate) fn drain_all_residents(&self) -> Vec<(GrainKey, ResidentHandle)> {
+    pub(crate) fn drain_all_residents(&self) -> Vec<(GrainKey, GrainEpoch, ResidentHandle)> {
         let mut drained = Vec::new();
         for stripe in &self.shards {
             let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -964,9 +1023,8 @@ impl GrainSlotTable {
             for (k, entry) in &mut shard.entries {
                 if matches!(entry.state, GrainSlotState::Resident { .. }) {
                     let prev = core::mem::replace(&mut entry.state, GrainSlotState::Cold);
-                    if let GrainSlotState::Resident { handle, .. } = prev {
-                        self.dec_active(&k.grain_type);
-                        drained.push((k.clone(), handle));
+                    if let GrainSlotState::Resident { epoch, handle, .. } = prev {
+                        drained.push((k.clone(), epoch, handle));
                     }
                     if entry.is_empty() {
                         to_remove.push(k.clone());
@@ -980,26 +1038,24 @@ impl GrainSlotTable {
         drained
     }
 
-    /// Clear all slots, branches, stubs, and counters (used on shutdown teardown).
+    /// Clear all slots, branches, and stubs (used on shutdown teardown).
     pub(crate) fn clear_all(&self) {
         for stripe in &self.shards {
-            let mut shard = stripe.0.lock().unwrap_or_else(PoisonError::into_inner);
-            for (_, entry) in shard.entries.drain() {
-                let waiters = match entry.state {
-                    GrainSlotState::Activating { waiters, .. }
-                    | GrainSlotState::Purging { waiters, .. } => waiters,
-                    _ => Vec::new(),
-                };
-                for w in waiters {
-                    w.wake();
+            let cleared = core::mem::take(
+                &mut stripe
+                    .0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entries,
+            );
+            for (_, entry) in cleared {
+                if let GrainSlotState::Activating { waiters, .. }
+                | GrainSlotState::Purging { waiters, .. } = entry.state
+                {
+                    drop(SlotWaiters(waiters));
                 }
             }
         }
-        self.active_total.store(0, Ordering::Relaxed);
-        self.active_by_type
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
     }
 }
 
@@ -1008,7 +1064,7 @@ mod tests {
     use core::sync::atomic::AtomicU64;
     use std::sync::{Arc, Condvar, Mutex};
 
-    use dreamvm_core_actor::grain::{GrainEpoch, GrainKey};
+    use dreamvm_core_actor::grain::{GrainEpoch, GrainKey, GrainOptions};
 
     use super::{GrainSlotTable, ResidentHandle, SlotProbe, SlotWaiter};
     use crate::grain_host::{AsyncGrainHandle, GrainError};
@@ -1040,13 +1096,16 @@ mod tests {
         );
         assert!(matches!(waiting_probe, SlotProbe::Waiting));
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        rx.close();
+        let (mail, mut queue, _evictions) = crate::grain_host::mailbox::grain_mailbox(1);
+        queue.close();
         let handle = AsyncGrainHandle {
             epoch: GrainEpoch(1),
             branch: None,
             activation: 1,
-            tx,
+            registration: 1,
+            options: Arc::new(GrainOptions::single()),
+            mail,
+            sweeping: Arc::default(),
             last_active_mono_ms: Arc::new(AtomicU64::new(0)),
             turns_completed: Arc::new(AtomicU64::new(0)),
             finished: Arc::new((Mutex::new(true), Condvar::new())),
@@ -1056,7 +1115,9 @@ mod tests {
             }))),
         };
 
-        claim.publish(GrainEpoch(1), ResidentHandle::Async(handle));
+        let (published, waiters) = claim.publish(GrainEpoch(1), ResidentHandle::Async(handle));
+        assert!(!published);
+        drop(waiters);
 
         assert_eq!(table.active_total(), 0);
         #[cfg(feature = "beam-core")]

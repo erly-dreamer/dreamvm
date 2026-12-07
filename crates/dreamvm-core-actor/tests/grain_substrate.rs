@@ -1029,20 +1029,65 @@ fn handoff_freeze_buffer_barrier_arbiter_quorum_and_stateless_pool() {
 
     // StatelessWorkerPool round-robin without directory entries.
     let pool = StatelessWorkerPool::new(3);
-    let picks: Vec<RawWord> = (0..6)
-        .map(|_| pool.select_or_spawn(3, |idx| RawWord::small((idx + 100) as i64)))
+    let picks: Vec<usize> = (0..6)
+        .map(|_| pool.select_or_spawn(|_| true, Ok).expect("worker"))
         .collect();
-    assert_eq!(
-        picks,
-        vec![
-            RawWord::small(100),
-            RawWord::small(101),
-            RawWord::small(102),
-            RawWord::small(100),
-            RawWord::small(101),
-            RawWord::small(102),
-        ]
+    assert_eq!(picks, [1, 2, 3, 1, 2, 3]);
+}
+
+/// A worker is built with the pool unlocked and its place reserved: callers use the workers
+/// already built, a failed build gives its place back, and dead workers are replaced.
+#[test]
+fn stateless_pool_builds_unlocked_and_replaces_dead_workers() {
+    let pool = StatelessWorkerPool::new(2);
+    assert_eq!(pool.select_or_spawn(|_| true, |_| Ok(10)), Ok(10));
+    let second = pool.select_or_spawn(
+        |_| true,
+        |_| {
+            // Re-entering the pool while a worker is built reaches the built one.
+            let other = pool.select_or_spawn(|_| true, |_| panic!("the last place is reserved"));
+            assert_eq!(other, Ok(10));
+            Err(GrainError::MinorityPartition)
+        },
     );
+    assert_eq!(second, Err(GrainError::MinorityPartition));
+    assert_eq!(pool.snapshot_workers(), [10]);
+    assert_eq!(pool.select_or_spawn(|_| true, |_| Ok(20)), Ok(20));
+
+    assert_eq!(pool.select_or_spawn(|w| *w != 10, |_| Ok(30)), Ok(30));
+    assert_eq!(pool.snapshot_workers(), [20, 30]);
+    assert_eq!(pool.close(), [20, 30]);
+    assert_eq!(
+        pool.select_or_spawn(|_| true, |_| Ok(40)),
+        Err(GrainError::GrainNotFound)
+    );
+}
+
+/// A type's limit counts only that type's wakes, and the node's limit counts them all.
+#[test]
+fn activation_permits_count_each_type_and_the_node() {
+    let sem = Arc::new(ActivationSemaphore::new(2));
+    let a = GrainKey::from_static("permit_a", b"").grain_type;
+    let b = GrainKey::from_static("permit_b", b"").grain_type;
+    let one = GrainOptions::single()
+        .max_concurrent_activations(1)
+        .activation;
+    let held = sem.try_acquire_for(&a, one).expect("first wake of a");
+    let refused = sem.try_acquire_for(&a, one);
+    assert_eq!(refused.unwrap_err(), GrainError::ActivationQueueFull);
+    let other = sem.try_acquire_for(&b, one).expect("another type");
+    let c = GrainKey::from_static("permit_c", b"").grain_type;
+    let refused = sem.try_acquire_for(&c, one);
+    assert_eq!(refused.unwrap_err(), GrainError::ActivationQueueFull);
+    assert_eq!((sem.in_flight(), sem.in_flight_for(&a)), (2, 1));
+    drop(held);
+    assert_eq!((sem.in_flight(), sem.in_flight_for(&a)), (1, 0));
+    drop(
+        sem.try_acquire_for(&a, one)
+            .expect("the slot is free again"),
+    );
+    drop(other);
+    assert_eq!(sem.in_flight(), 0);
 }
 
 #[test]
@@ -1624,7 +1669,9 @@ fn arbiter_refuses_saturation_and_releases_permits() {
     let store = InMemoryGrainStore::new();
     let options = GrainOptions::single().max_concurrent_activations(1);
     let key = GrainKey::from_static("limits", b"busy");
-    let held = semaphore.try_acquire().expect("first slot");
+    let held = semaphore
+        .try_acquire_for(&key.grain_type, options.activation)
+        .expect("first slot");
     let refusal =
         arbiter.locate_or_activate(&key, options, &store, 0, |_| (RawWord::pid(1, 0), 0, 1));
     assert!(matches!(refusal, Err(GrainError::ActivationQueueFull)));

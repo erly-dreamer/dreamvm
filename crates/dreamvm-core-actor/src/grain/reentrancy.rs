@@ -58,6 +58,23 @@ impl<E> ReentrancyGate<E> {
         self.queue.len()
     }
 
+    /// Whether a request of `chain_id` re-enters a turn suspended on that chain, so the turn
+    /// may be waiting for it.
+    #[must_use]
+    pub fn reenters(&self, chain_id: Option<ChainId>) -> bool {
+        self.policy != ReentrancyPolicy::None
+            && chain_id.is_some_and(|cid| self.active_chains.contains(&cid))
+    }
+
+    /// Forget every running turn and return the queued envelopes, oldest first, for the
+    /// caller to settle.
+    pub fn drain_all(&mut self) -> Vec<E> {
+        self.active_turns = 0;
+        self.suspended_turns = 0;
+        self.active_chains.clear();
+        self.queue.drain(..).map(|item| item.envelope).collect()
+    }
+
     /// Attempt to admit an inbound `envelope` carrying optional `chain_id`.
     ///
     /// Returns `Some(envelope)` if admitted immediately, or `None` if queued.

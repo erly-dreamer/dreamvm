@@ -328,6 +328,17 @@ one waits on an outbound call:
 `SyncGrainCtx` has the same operations without `.await`, except `effect_async`
 and calls to other grains.
 
+A grain that receives requests faster than it handles them holds up to
+`max_queued_requests` (8192 by default). It refuses more with
+`GrainError::ActivationQueueFull`, which an Erlang or Elixir caller sees as
+`{error, activation_queue_full}`. Treat it as a sign to slow down, and retry
+after a short delay.
+
+On a VM, each resident Rust grain takes one place in the process table. It shows
+up in `erlang:processes/0` with the initial call `dreamvm_grain:GrainType/1` and
+counts toward the process limit. Messages sent to that PID are discarded: call
+the grain through its reference instead.
+
 ## Write a synchronous `SyncGrainSpec` in Rust
 
 For synchronous binaries built on `beam-core,grains`, implement `SyncGrainSpec`
@@ -551,7 +562,8 @@ handle_cast(passivate_now, Count) ->
   A `passivate/1` callback that calls its own grain gets `{error, calling_self}`,
   as a `gen_server` calling itself would deadlock.
 - `drain(TargetNode)`: migrate active local grains smoothly to `TargetNode`
-  without dropping queued calls or casts.
+  without dropping queued calls or casts. It returns `{error, timeout}` after 15
+  seconds. The moves then go on, and no late answer reaches the caller's mailbox.
 - `rewrite(GrainType)`: compact stored old-schema snapshots and journals to the
   current code schema in bounded batches in the calling process, returning
   `{ok, RewrittenKeys}` once every stored key has been visited. A grain stored

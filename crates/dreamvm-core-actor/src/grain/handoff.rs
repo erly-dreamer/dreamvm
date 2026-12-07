@@ -83,6 +83,23 @@ impl<E> ForwardingBuffer<E> {
         matches!(self.state, ForwarderState::Active)
     }
 
+    /// Number of envelopes this buffer holds.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        match &self.state {
+            ForwarderState::Active => 0,
+            ForwarderState::Freezing { buffered: held }
+            | ForwarderState::PassivatedStub {
+                late_envelopes: held,
+                ..
+            }
+            | ForwarderState::LiveHandoffStub {
+                outgoing_fifo: held,
+                ..
+            } => held.len(),
+        }
+    }
+
     /// Switch to `Freezing` mode before starting `put_snapshot` I/O.
     pub fn begin_freeze(&mut self) {
         if matches!(self.state, ForwarderState::Active) {

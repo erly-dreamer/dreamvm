@@ -431,16 +431,11 @@ drain(TargetNode) when is_atom(TargetNode); is_binary(TargetNode) ->
     case '__dreamvm_host':'__bif_drain__'(TargetNode, ReplyRef) of
         {immediate, Result} ->
             Result;
-        {wait, ReplyRef, TimeoutMs} ->
+        {wait, ReplyRef, TimeoutMs, CancelToken} ->
             receive
                 {'$dreamvm_grain_reply', ReplyRef, Result} -> Result
             after TimeoutMs ->
-                receive
-                    {'$dreamvm_grain_reply', ReplyRef, _Late} -> ok
-                after 0 ->
-                    ok
-                end,
-                {error, timeout}
+                cancel_and_flush_reply(ReplyRef, CancelToken)
             end
     end;
 drain(_TargetNode) ->

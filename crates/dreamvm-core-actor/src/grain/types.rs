@@ -20,6 +20,9 @@ pub const DEFAULT_DEDUP_CAPACITY: usize = 256;
 /// Default journal record count before `DurabilityMode::Journal` automatically compacts a snapshot.
 pub const DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT: usize = 512;
 
+/// Default bound on the requests one activation holds, waiting or running.
+pub const DEFAULT_MAX_QUEUED_REQUESTS: usize = 8192;
+
 /// Identity key for a virtual actor (`{GrainType, GrainId}`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GrainKey {
@@ -331,6 +334,9 @@ pub struct GrainOptions {
     /// Maximum journal records retained before `DurabilityMode::Journal` automatically compacts
     /// a fenced snapshot and prunes the journal (zero disables auto-compaction).
     pub max_journal_entries_before_snapshot: usize,
+    /// Most requests (calls, casts, and reminders) one activation holds, waiting or running.
+    /// Further ones fail with [`GrainError::ActivationQueueFull`]. Zero is treated as one.
+    pub max_queued_requests: usize,
 }
 
 impl Default for GrainOptions {
@@ -358,6 +364,7 @@ impl GrainOptions {
             schema: 1,
             dedup_capacity: DEFAULT_DEDUP_CAPACITY,
             max_journal_entries_before_snapshot: DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT,
+            max_queued_requests: DEFAULT_MAX_QUEUED_REQUESTS,
         }
     }
 
@@ -377,6 +384,7 @@ impl GrainOptions {
             schema: 1,
             dedup_capacity: DEFAULT_DEDUP_CAPACITY,
             max_journal_entries_before_snapshot: DEFAULT_MAX_JOURNAL_ENTRIES_BEFORE_SNAPSHOT,
+            max_queued_requests: DEFAULT_MAX_QUEUED_REQUESTS,
         }
     }
 
@@ -436,7 +444,17 @@ impl GrainOptions {
         self
     }
 
-    /// Set the arbiter's node-wide admission threshold for wakes of this grain type.
+    /// Set how many requests (calls, casts, and reminders) one activation holds, waiting or
+    /// running, before it refuses more with [`GrainError::ActivationQueueFull`]. A value of
+    /// zero is treated as one.
+    #[must_use]
+    pub const fn max_queued_requests(mut self, max_queued: usize) -> Self {
+        self.max_queued_requests = max_queued;
+        self
+    }
+
+    /// Set how many grains of this type may wake at once on a node, from the start of a wake
+    /// until the grain is ready. The node-wide limit applies as well.
     /// A value of zero is treated as one. Applies to single activation only.
     #[must_use]
     pub const fn max_concurrent_activations(mut self, max_concurrent: u32) -> Self {
@@ -641,7 +659,9 @@ impl fmt::Display for GrainError {
                 f.write_str("availability partition policy requires a merge handler")
             }
             Self::CorruptSnapshot(msg) => write!(f, "corrupt grain snapshot: {msg}"),
-            Self::ActivationQueueFull => f.write_str("activation concurrency limit reached"),
+            Self::ActivationQueueFull => {
+                f.write_str("grain activation or request queue limit reached")
+            }
             Self::GrainNotFound => f.write_str("grain not found"),
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),
