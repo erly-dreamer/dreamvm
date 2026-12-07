@@ -1158,7 +1158,17 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
         let iter = MapIterator::new(self.term).ok_or(Error::ExpectedMap)?;
-        visitor.visit_map(MapDeserializer::new(iter, None))
+        // As Rustler's plain map decoding, an Elixir struct's `__struct__` key is
+        // the struct's name, not one of its entries.
+        let marker = self
+            .term
+            .get_env()
+            .0
+            .bridge
+            .existing_atom("__struct__")
+            .map(RawWord::atom);
+        let entries = iter.filter(move |(key, _)| Some(key.raw) != marker);
+        visitor.visit_map(MapDeserializer::new(entries, None))
     }
 
     fn deserialize_struct<V: Visitor<'de>>(
@@ -2119,6 +2129,31 @@ mod tests {
             // `enif_make_map_from_arrays` refuses duplicate keys, so Rustler
             // reports `InvalidMap` rather than keeping either value.
             assert_eq!(to_term(env, DuplicateKeys).err(), Some(Error::InvalidMap));
+        });
+    }
+
+    #[test]
+    fn a_plain_map_decoded_from_a_struct_leaves_out_the_struct_marker() {
+        #[derive(Serialize)]
+        #[serde(rename = "Elixir.PlainMapProbe")]
+        struct PlainMapProbe {
+            a: i64,
+            b: i64,
+        }
+
+        with_serde_env(|env| {
+            let term = to_term(env, PlainMapProbe { a: 1, b: 2 }).expect("struct encodes");
+            assert_eq!(term.map_size().unwrap(), 3);
+            // Rustler skips `__struct__` while collecting a map, so only the
+            // fields remain, and a value type that cannot hold the name is fine.
+            let entries: std::collections::BTreeMap<String, i64> =
+                from_term(term).expect("a plain map decodes");
+            assert_eq!(
+                entries,
+                [("a".to_owned(), 1), ("b".to_owned(), 2)]
+                    .into_iter()
+                    .collect()
+            );
         });
     }
 

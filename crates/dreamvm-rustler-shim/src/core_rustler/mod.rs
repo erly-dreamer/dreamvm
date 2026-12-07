@@ -2974,19 +2974,38 @@ impl std::borrow::BorrowMut<[u8]> for OwnedBinary {
     }
 }
 
-/// Collects bytes into a binary sized from the iterator's hint, growing by half
-/// again when the hint is short and shrinking to the bytes received, as Rustler
-/// 0.37.4 does.
+/// The most bytes `FromIterator` reserves up front on an iterator's upper bound
+/// alone. A bound is a promise of at most, not of that many, so what it asks for
+/// beyond this is left to the growth below, which follows the bytes received.
+const MAX_COLLECT_RESERVE: usize = 1 << 20;
+
+/// The capacity to start collecting with: the lower bound, which the iterator
+/// guarantees, or the upper bound up to [`MAX_COLLECT_RESERVE`].
+fn collect_initial_capacity(lower: usize, upper: Option<usize>) -> usize {
+    lower.max(upper.unwrap_or(0).min(MAX_COLLECT_RESERVE))
+}
+
+/// The capacity after a full binary of `len` bytes receives another byte: half
+/// again, but never past the NIF binary ceiling that `len + 1` bytes may reach.
+fn collect_grown_capacity(len: usize) -> usize {
+    (len + len / 2 + 1).min(MAX_NIF_BINARY_BYTES)
+}
+
+/// Collects bytes into a binary, growing by half again as bytes arrive and
+/// shrinking to the bytes received, as Rustler 0.37.4 does. Where Rustler
+/// reserves the iterator's whole upper bound, this reserves at most
+/// 1 MiB beyond the lower bound, so a loose bound cannot refuse a collection
+/// whose actual length is within the ceiling.
 ///
 /// # Panics
 ///
-/// Panics when the binary cannot be allocated or grows past the NIF binary
-/// ceiling, matching Rustler's `"Allocation failed"` behaviour.
+/// Panics when the binary cannot be allocated or the bytes received pass the NIF
+/// binary ceiling, matching Rustler's `"Allocation failed"` behaviour.
 impl FromIterator<u8> for OwnedBinary {
     fn from_iter<T: IntoIterator<Item = u8>>(iter: T) -> Self {
         let mut iter = iter.into_iter();
         let (lower, upper) = iter.size_hint();
-        let mut bin = Self::new(upper.unwrap_or(lower)).expect("Allocation failed");
+        let mut bin = Self::new(collect_initial_capacity(lower, upper)).expect("Allocation failed");
         let mut len = 0;
         loop {
             match iter.next() {
@@ -2997,8 +3016,9 @@ impl FromIterator<u8> for OwnedBinary {
                     return bin;
                 }
                 Some(byte) => {
+                    assert!(len < MAX_NIF_BINARY_BYTES, "Allocation failed");
                     if bin.len() <= len {
-                        bin.realloc_or_copy(len + len / 2 + 1);
+                        bin.realloc_or_copy(collect_grown_capacity(len));
                     }
                     bin.as_mut_slice()[len] = byte;
                     len += 1;
@@ -4185,10 +4205,10 @@ impl<T: Encoder> Encoder for Option<T> {
                     env,
                     raw: RawWord::atom(id),
                 },
-                Err(_) => Term {
-                    env,
-                    raw: RawWord::atom(ATOM_UNDEFINED),
-                },
+                // `nil` is a distinct value from `undefined`, `ErlOption`'s absence
+                // marker, so a refused `nil` fails the call rather than decoding as
+                // a different value.
+                Err(err) => env.make_refused_term(&err),
             },
         }
     }
@@ -4852,6 +4872,68 @@ mod owned_binary_tests {
         // Simulate in-place realloc refusal on shrink.
         bin.realloc_or_copy_with(3, |_, _| false);
         assert_eq!(bin.as_slice(), b"wxy");
+    }
+
+    /// An iterator whose bounds say more than it yields.
+    struct LooseHint {
+        left: u8,
+        bounds: (usize, Option<usize>),
+    }
+
+    impl Iterator for LooseHint {
+        type Item = u8;
+
+        fn next(&mut self) -> Option<u8> {
+            self.left = self.left.checked_sub(1)?;
+            Some(self.left)
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.bounds
+        }
+    }
+
+    #[test]
+    fn collecting_ignores_an_upper_bound_past_the_ceiling_it_never_reaches() {
+        for upper in [MAX_NIF_BINARY_BYTES + 1, usize::MAX] {
+            let bin: OwnedBinary = LooseHint {
+                left: 3,
+                bounds: (0, Some(upper)),
+            }
+            .collect();
+            assert_eq!(bin.as_slice(), [2, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn collecting_reserves_the_lower_bound_and_a_bounded_share_of_the_upper() {
+        use super::{MAX_COLLECT_RESERVE, collect_initial_capacity};
+        // An exact size is reserved whole, however large.
+        assert_eq!(
+            collect_initial_capacity(5_000_000, Some(5_000_000)),
+            5_000_000
+        );
+        // A loose upper bound is trusted only up to the reserve cap.
+        assert_eq!(collect_initial_capacity(0, Some(100)), 100);
+        assert_eq!(
+            collect_initial_capacity(7, Some(usize::MAX)),
+            MAX_COLLECT_RESERVE
+        );
+        assert_eq!(collect_initial_capacity(0, None), 0);
+        assert_eq!(collect_initial_capacity(9, None), 9);
+    }
+
+    #[test]
+    fn collecting_grows_to_the_ceiling_not_past_it() {
+        assert_eq!(super::collect_grown_capacity(0), 1);
+        assert_eq!(super::collect_grown_capacity(10), 16);
+        // A binary that already holds 200 MiB may still take one more byte.
+        let len = 200 << 20;
+        assert_eq!(super::collect_grown_capacity(len), MAX_NIF_BINARY_BYTES);
+        assert_eq!(
+            super::collect_grown_capacity(MAX_NIF_BINARY_BYTES - 1),
+            MAX_NIF_BINARY_BYTES
+        );
     }
 
     #[test]

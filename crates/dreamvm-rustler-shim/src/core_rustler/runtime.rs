@@ -16,7 +16,7 @@ use dreamvm_core_heap::cold_resources::{
     ResourceArc as ColdResourceArc, ResourceLayoutMeta, ResourceMonitor, SharedColdResourceTable,
 };
 use dreamvm_core_heap::ets::EtsRegistry;
-use dreamvm_core_word::{ATOM_BADARG, ATOM_ERROR, AtomTable, RawWord};
+use dreamvm_core_word::{ATOM_BADARG, ATOM_ERROR, AtomTable, RawWord, SMALL_MAX};
 use dreamvm_resources::CaughtDispatch;
 
 use super::{
@@ -27,6 +27,17 @@ use super::{
 
 static NEXT_CORE_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CORE_MONITOR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Takes the next monitor id, or `None` once every id a small-word reference can
+/// carry is spent. The resource table identifies a monitor by that small word, so
+/// an id beyond it would name a different monitor there than in the shim's map.
+fn next_monitor_id(counter: &AtomicU64) -> Option<u64> {
+    counter
+        .try_update(AtomicOrd::Relaxed, AtomicOrd::Relaxed, |id| {
+            (id <= SMALL_MAX.unsigned_abs()).then_some(id + 1)
+        })
+        .ok()
+}
 static PROBE_DOMAIN: LazyLock<Arc<CoreResourceDomain>> =
     LazyLock::new(CoreResourceDomain::with_bootstrap_atoms);
 
@@ -1196,7 +1207,8 @@ impl CoreResourceDomain {
         pid: &LocalPid,
     ) -> Option<Monitor> {
         let handle = cold.handle()?;
-        let mon_id = NEXT_CORE_MONITOR_ID.fetch_add(1, AtomicOrd::Relaxed);
+        let mon_id = next_monitor_id(&NEXT_CORE_MONITOR_ID)?;
+        // Within the small-word domain by `next_monitor_id`.
         let ref_raw = RawWord::small(mon_id as i64);
         if !self.table.add_monitor(
             handle.slot_idx,
@@ -2303,6 +2315,9 @@ struct DirtyPoolQueue {
 struct DirtyPoolState {
     queue: Mutex<DirtyPoolQueue>,
     ready: Condvar,
+    /// Most jobs that may wait for a worker. Running jobs are bounded by the
+    /// worker count, so together they bound the pool's outstanding work.
+    queue_limit: usize,
 }
 
 impl DirtyPoolState {
@@ -2340,7 +2355,7 @@ struct DirtyWorkerPool {
 
 impl DirtyWorkerPool {
     fn new(name_prefix: &'static str, workers: usize) -> std::io::Result<Self> {
-        Self::start(workers, |idx, body| {
+        Self::start(workers, MAX_QUEUED_DIRTY_JOBS, |idx, body| {
             std::thread::Builder::new()
                 .name(format!("{name_prefix}-{idx}"))
                 .spawn(body)
@@ -2352,6 +2367,7 @@ impl DirtyWorkerPool {
     /// outlives a pool that was never published.
     fn start(
         workers: usize,
+        queue_limit: usize,
         mut spawn: impl FnMut(
             usize,
             Box<dyn FnOnce() + Send>,
@@ -2363,6 +2379,7 @@ impl DirtyWorkerPool {
                 stopping: false,
             }),
             ready: Condvar::new(),
+            queue_limit,
         });
         let mut started = Vec::with_capacity(workers);
         for idx in 0..workers {
@@ -2386,17 +2403,38 @@ impl DirtyWorkerPool {
         Ok(Self { state })
     }
 
-    fn submit(&self, job: DirtyJob) {
+    /// Queue `job` for a worker.
+    ///
+    /// # Errors
+    ///
+    /// Refuses the job, unrun and dropped, when the pool's queue limit of jobs is
+    /// already waiting: the caller fails as `system_limit` rather
+    /// than growing the queue, and the argument slabs it holds, without bound.
+    fn submit(&self, job: DirtyJob) -> std::io::Result<()> {
         let mut q = self
             .state
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if q.jobs.len() >= self.state.queue_limit {
+            drop(q);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "dirty NIF queue is full",
+            ));
+        }
         q.jobs.push_back(job);
         drop(q);
         self.state.ready.notify_one();
+        Ok(())
     }
 }
+
+/// Most dirty NIF jobs a pool queues for a worker before it refuses more. Each
+/// holds its detached arguments, so the bound caps what a flood of callers can
+/// stage; it is far above what the pool's workers ever leave waiting in
+/// ordinary use.
+const MAX_QUEUED_DIRTY_JOBS: usize = 1 << 16;
 
 static DIRTY_CPU_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
 static DIRTY_IO_POOL: OnceLock<DirtyWorkerPool> = OnceLock::new();
@@ -2456,8 +2494,12 @@ fn dirty_worker_pool(flags: SchedulerFlags) -> std::io::Result<&'static DirtyWor
 /// # Errors
 ///
 /// Returns the spawn error when the pool's first call cannot start its worker
-/// threads. Nothing was submitted and `complete` never runs, so the caller must
-/// unwind whatever it recorded for the job; the next call starts the pool again.
+/// threads, and a `WouldBlock` error when the pool already queues its limit of
+/// jobs. Nothing was submitted and `complete` never runs, so the caller must
+/// unwind whatever it recorded for the job; the next call tries again.
+///
+/// An argument that cannot be detached is the caller's error, known here: the
+/// call completes as [`DirtyCoreNifOutcome::BadArg`] without taking a worker.
 ///
 /// # Panics
 ///
@@ -2499,6 +2541,14 @@ where
         },
     );
 
+    let Ok(arg_slabs) = detached_args else {
+        // Known before submission, so it needs no worker turn. The caller has
+        // recorded the running call already, as it has for a worker that
+        // finishes before the call returns.
+        complete(DirtyCoreNifOutcome::BadArg);
+        return Ok(());
+    };
+
     let domain = Arc::clone(domain);
     pool.submit(Box::new(move || {
         struct CompleteOnUnwind<F: FnOnce(DirtyCoreNifOutcome)>(Option<F>);
@@ -2518,10 +2568,6 @@ where
         }
         let complete_guard = CompleteOnUnwind(Some(complete));
         let _caught = CaughtDispatch::new();
-        let Ok(arg_slabs) = detached_args else {
-            complete_guard.finish(DirtyCoreNifOutcome::BadArg);
-            return;
-        };
         let outcome = with_core_resource_domain(&domain, || {
             dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
                 let mut worker_arena = DetachedArena::with_atoms_and_resources(
@@ -2673,8 +2719,7 @@ where
             })
         });
         complete_guard.finish(outcome);
-    }));
-    Ok(())
+    }))
 }
 
 /// Resume a completed [`DirtyCoreNifOutcome`] onto `ctx` if `caller_alive` is `true`,
@@ -3181,10 +3226,30 @@ mod runtime_hook_tests {
 
 #[cfg(test)]
 mod dirty_pool_start_tests {
-    use super::DirtyWorkerPool;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use super::{DirtyWorkerPool, SMALL_MAX, next_monitor_id};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn monitor_ids_stop_at_the_last_small_word_instead_of_wrapping_into_it() {
+        let last = SMALL_MAX.unsigned_abs();
+        let counter = AtomicU64::new(last - 1);
+        assert_eq!(next_monitor_id(&counter), Some(last - 1));
+        assert_eq!(next_monitor_id(&counter), Some(last));
+        assert_eq!(next_monitor_id(&counter), None, "the domain is spent");
+        assert_eq!(
+            counter.load(Ordering::Relaxed),
+            last + 1,
+            "a refusal leaves the counter where it stopped"
+        );
+        assert_eq!(next_monitor_id(&counter), None, "and it stays spent");
+        // Every id handed out is one the resource table's small word recovers.
+        assert_eq!(
+            super::RawWord::small(last as i64).as_small(),
+            Some(last as i64)
+        );
+    }
 
     #[test]
     fn a_failed_worker_start_waits_for_the_workers_already_running_to_exit() {
@@ -3213,7 +3278,7 @@ mod dirty_pool_start_tests {
             })
         };
 
-        let started = DirtyWorkerPool::start(4, |idx, body| {
+        let started = DirtyWorkerPool::start(4, 8, |idx, body| {
             if idx == 2 {
                 return Err(std::io::Error::other("no more threads"));
             }
@@ -3244,5 +3309,56 @@ mod dirty_pool_start_tests {
             "both workers started before the failure have exited when start returns"
         );
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn a_full_queue_refuses_the_job_unrun_and_keeps_the_ones_it_holds() {
+        use std::sync::mpsc;
+
+        let pool = DirtyWorkerPool::start(1, 2, |_, body| Ok(std::thread::spawn(body)))
+            .expect("one worker starts");
+        let (running_tx, running_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        // Occupy the only worker, so what follows can only wait in the queue.
+        pool.submit(Box::new(move || {
+            running_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        }))
+        .expect("an idle pool admits a job");
+        running_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for n in 0..2 {
+            let done_tx = done_tx.clone();
+            pool.submit(Box::new(move || done_tx.send(n).unwrap()))
+                .expect("the queue has room for its limit");
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let refused = {
+            let (ran, done_tx) = (Arc::clone(&ran), done_tx.clone());
+            pool.submit(Box::new(move || {
+                ran.store(true, Ordering::SeqCst);
+                done_tx.send(2).unwrap();
+            }))
+        };
+        let err = refused.expect_err("a full queue refuses the next job");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        release_tx.send(()).unwrap();
+        let order: Vec<i32> = (0..2)
+            .map(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        assert_eq!(order, [0, 1], "the queued jobs still run, in order");
+        // The refused job's closure was dropped, and its sender with it.
+        drop(done_tx);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_err());
+        assert!(!ran.load(Ordering::SeqCst), "the refused job never ran");
+
+        // Draining the queue makes room again.
+        let (again_tx, again_rx) = mpsc::channel();
+        pool.submit(Box::new(move || again_tx.send(()).unwrap()))
+            .expect("a drained queue admits jobs again");
+        again_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }

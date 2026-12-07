@@ -285,3 +285,10 @@ fn serde_encoding_a_binary_the_ceiling_refuses_raises_system_limit() {
     let dirty = make();
     assert_system_limit(run_dirty(&domain, move |env, _| Ok(dirty.encode(env))));
 }
+
+#[test]
+fn encoding_none_where_the_table_refuses_nil_raises_system_limit() {
+    let domain = full_atom_domain();
+    assert_system_limit(run_normal(&domain, |env, _| Ok(None::<i32>.encode(env))));
+    assert_system_limit(run_dirty(&domain, |env, _| Ok(None::<i32>.encode(env))));
+}

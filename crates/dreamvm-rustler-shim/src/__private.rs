@@ -130,6 +130,15 @@ struct DevRustlerRegistry {
     staged_resources: Vec<DevRustlerResourceEntry>,
 }
 
+impl DevRustlerRegistry {
+    /// Whether `module` already has a row from a generation newer than `dylib_gen`.
+    fn is_superseded(&self, module: &str, dylib_gen: u32) -> bool {
+        self.modules
+            .get(module)
+            .is_some_and(|row| row.dylib_gen > dylib_gen)
+    }
+}
+
 static HAS_DEV_RUSTLER_INITS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static DEV_RUSTLER_REGISTRY: LazyLock<std::sync::RwLock<DevRustlerRegistry>> =
@@ -305,6 +314,12 @@ pub fn dev_reload_registry(
 /// together with the resources that generation staged for it, under one write guard.
 /// A generation stages its resources first, so a load sees a module row only with
 /// its complete resource list.
+///
+/// Generations are assigned in increasing order, so a publication older than the
+/// module's current row is a late arrival from superseded code and changes nothing.
+/// Otherwise the new row replaces the module as a whole: the resources of its
+/// previous generation, and of any other library that declared the same module,
+/// go with it.
 #[doc(hidden)]
 pub fn register_dev_rustler_module_init(
     module: &'static str,
@@ -316,13 +331,26 @@ pub fn register_dev_rustler_module_init(
         .write()
         .unwrap_or_else(|e| e.into_inner());
     let reg = &mut *guard;
-    let owned_by = |r: &DevRustlerResourceEntry| r.module == module && r.native_impl == native_impl;
+    if reg.is_superseded(module, dylib_gen) {
+        reg.staged_resources
+            .retain(|r| !(r.module == module && r.dylib_gen == dylib_gen));
+        return;
+    }
     let (published, still_staged): (Vec<_>, Vec<_>) = core::mem::take(&mut reg.staged_resources)
         .into_iter()
-        .partition(|r| owned_by(r) && r.dylib_gen == dylib_gen);
-    reg.staged_resources = still_staged;
+        .partition(|r| {
+            r.module == module && r.native_impl == native_impl && r.dylib_gen == dylib_gen
+        });
+    // What this row replaces can no longer publish, so it is not kept staged.
+    reg.staged_resources = still_staged
+        .into_iter()
+        .filter(|r| !(r.module == module && r.dylib_gen < dylib_gen))
+        .collect();
     reg.resources.retain(|r| {
-        !(owned_by(r) && (r.dylib_gen != dylib_gen || published.iter().any(|p| p.name == r.name)))
+        r.module != module
+            || (r.native_impl == native_impl
+                && r.dylib_gen == dylib_gen
+                && !published.iter().any(|p| p.name == r.name))
     });
     reg.resources.extend(published);
     reg.modules.insert(
@@ -338,7 +366,8 @@ pub fn register_dev_rustler_module_init(
 }
 
 /// Stages a `#[rustler::resource_impl]` entry from a `dreamvm dev` `cdylib` generation;
-/// [`register_dev_rustler_module_init`] for the same generation publishes it.
+/// [`register_dev_rustler_module_init`] for the same generation publishes it. A
+/// generation older than its module's current row stages nothing.
 #[doc(hidden)]
 pub fn register_dev_rustler_resource_init(
     module: &'static str,
@@ -350,8 +379,17 @@ pub fn register_dev_rustler_resource_init(
     let mut reg = DEV_RUSTLER_REGISTRY
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    reg.staged_resources
-        .retain(|r| !(r.module == module && r.native_impl == native_impl && r.name == name));
+    if reg.is_superseded(module, dylib_gen) {
+        return;
+    }
+    // Only this generation's declaration of the name is replaced: another
+    // generation's stays whole for its own publication.
+    reg.staged_resources.retain(|r| {
+        !(r.module == module
+            && r.native_impl == native_impl
+            && r.name == name
+            && r.dylib_gen == dylib_gen)
+    });
     reg.staged_resources.push(DevRustlerResourceEntry {
         module,
         native_impl,
@@ -1800,6 +1838,105 @@ mod tests {
 
         register_dev_rustler_module_init(MODULE, IMPL, None, 2);
         assert_eq!(load(lease.as_ref()), (false, true));
+    }
+
+    /// The registry's rows for `module`: its module row, then its published and
+    /// staged resources, each as `(native_impl, generation)` and, for resources, name.
+    #[allow(clippy::type_complexity)]
+    fn dev_rows(
+        module: &str,
+    ) -> (
+        Option<(&'static str, u32)>,
+        Vec<(&'static str, u32, &'static str)>,
+        Vec<(&'static str, u32, &'static str)>,
+    ) {
+        let reg = DEV_RUSTLER_REGISTRY.read().unwrap();
+        let rows = |v: &[DevRustlerResourceEntry]| {
+            v.iter()
+                .filter(|r| r.module == module)
+                .map(|r| (r.native_impl, r.dylib_gen, r.name))
+                .collect()
+        };
+        (
+            reg.modules
+                .get(module)
+                .map(|m| (m.native_impl, m.dylib_gen)),
+            rows(&reg.resources),
+            rows(&reg.staged_resources),
+        )
+    }
+
+    fn no_register(_: &mut CoreModuleNifLoader) {}
+
+    #[test]
+    fn a_module_another_library_declares_replaces_the_previous_librarys_resources() {
+        const MODULE: &str = "Elixir.DevOwnerChangeProbe";
+        register_dev_rustler_resource_init(MODULE, "owner_a", "Probe", no_register, 1);
+        register_dev_rustler_module_init(MODULE, "owner_a", None, 1);
+        assert_eq!(
+            dev_rows(MODULE),
+            (Some(("owner_a", 1)), vec![("owner_a", 1, "Probe")], vec![])
+        );
+
+        register_dev_rustler_resource_init(MODULE, "owner_b", "Other", no_register, 2);
+        register_dev_rustler_module_init(MODULE, "owner_b", None, 2);
+        assert_eq!(
+            dev_rows(MODULE),
+            (Some(("owner_b", 2)), vec![("owner_b", 2, "Other")], vec![]),
+            "the row and its resources belong to one library"
+        );
+    }
+
+    #[test]
+    fn a_late_publication_from_a_superseded_generation_changes_nothing() {
+        const MODULE: &str = "Elixir.DevStalePublicationProbe";
+        const IMPL: &str = "stale_publication";
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", no_register, 2);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 2);
+        let current = dev_rows(MODULE);
+        assert_eq!(current, (Some((IMPL, 2)), vec![(IMPL, 2, "Probe")], vec![]));
+
+        // Generation 1 reaches the registry after generation 2 published.
+        register_dev_rustler_resource_init(MODULE, IMPL, "Late", no_register, 1);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 1);
+        assert_eq!(dev_rows(MODULE), current);
+    }
+
+    #[test]
+    fn staging_a_name_for_an_older_generation_keeps_the_newer_generations_declaration() {
+        static NEWER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        static OLDER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        fn newer(_: &mut CoreModuleNifLoader) {
+            NEWER.store(true, Ordering::SeqCst);
+        }
+        fn older(_: &mut CoreModuleNifLoader) {
+            OLDER.store(true, Ordering::SeqCst);
+        }
+        const MODULE: &str = "Elixir.DevStagingOrderProbe";
+        const IMPL: &str = "staging_order";
+        // Generation 3 stages first; generation 2's declaration of the same name
+        // arrives afterwards, and neither has published a row yet.
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", newer, 3);
+        register_dev_rustler_resource_init(MODULE, IMPL, "Probe", older, 2);
+        register_dev_rustler_module_init(MODULE, IMPL, None, 3);
+        assert_eq!(
+            dev_rows(MODULE),
+            (Some((IMPL, 3)), vec![(IMPL, 3, "Probe")], vec![]),
+            "the generation that published keeps its declaration; the older one is gone"
+        );
+
+        let lease = attach_for_load(true);
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        let outcome = lease.on_module_load(
+            MODULE,
+            RawWord::pid(1, 0),
+            &mut owner,
+            RawWord::nil(),
+            false,
+        );
+        assert!(matches!(outcome, Some(Ok(()))));
+        assert!(NEWER.load(Ordering::SeqCst));
+        assert!(!OLDER.load(Ordering::SeqCst));
     }
 
     #[test]
