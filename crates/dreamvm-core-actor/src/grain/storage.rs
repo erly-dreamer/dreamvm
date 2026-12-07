@@ -272,9 +272,9 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     fn current_epoch(&self, key: &GrainKey) -> Result<u64, StorageError>;
 
     /// Atomically raise `max_epoch` to `epoch` unless it is there already, creating the
-    /// record if `key` has none. Stateless workers, and grains without durability that
-    /// moved here from another node, start without writing a fence, so a grain without
-    /// durability claims its epoch before it changes a reminder.
+    /// record if `key` has none. A grain without durability claims its epoch before it
+    /// starts on a node it moved to, and before it changes a reminder, since stateless
+    /// workers start without writing a fence.
     ///
     /// # Errors
     ///

@@ -7419,8 +7419,7 @@ impl GrainHost {
     }
 
     /// Make sure the store's fence is at the `epoch` of a grain without durability. Only a
-    /// stateless worker, or a grain that moved here, starts without it. A grain that was
-    /// superseded is refused here.
+    /// stateless worker starts without it. A grain that was superseded is refused here.
     fn claim_reminder_fence(
         store: &dyn GrainStorageAdapter,
         key: &GrainKey,
@@ -7543,8 +7542,7 @@ impl GrainHost {
 
     /// The epoch a grain that moves here runs at: the `offered` one, unless it has no
     /// durability and `store`, which the other node need not share, is already there. The
-    /// grain then takes the next fence. Nothing else is written before the grain runs, so if
-    /// the move fails the other node still holds its own.
+    /// grain then takes the next fence.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn moved_epoch(
         store: &dyn GrainStorageAdapter,
@@ -7561,25 +7559,17 @@ impl GrainHost {
         Ok(GrainEpoch(fenced.epoch))
     }
 
-    /// Fence a grain without durability once it runs here, so that the activation replacing
-    /// it gets a higher epoch. After a failure, its first reminder write tries again.
+    /// Hold the store's fence at the `epoch` of a grain without durability that moves here,
+    /// before it starts, so that the activation replacing it gets a higher epoch. An error
+    /// fails the move.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    async fn fence_moved(
-        &self,
-        store: &Arc<dyn GrainStorageAdapter>,
-        key: GrainKey,
+    fn fence_moved(
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
         options: GrainOptions,
         epoch: GrainEpoch,
-    ) {
-        let claim = move |s: Arc<dyn GrainStorageAdapter>| {
-            Ok(Self::claim_reminder_fence(
-                s.as_ref(),
-                &key,
-                options,
-                epoch,
-            )?)
-        };
-        let _ = self.storage_exec.run_async(store, claim).await;
+    ) -> Result<(), GrainError> {
+        Ok(Self::claim_reminder_fence(store, key, options, epoch)?)
     }
 
     fn record_passivation(&self, key: &GrainKey, epoch: GrainEpoch) {
@@ -11122,6 +11112,12 @@ impl GrainHost {
                     )
                 };
 
+            Self::fence_moved(
+                store.as_ref(),
+                &reassembled.key,
+                options,
+                reassembled.new_epoch,
+            )?;
             // Local callers find the grain through `GrainSlotTable`, so we enqueue the
             // transferred envelopes before publishing the resident: they run before any new call.
             let actor = self.install_teleported_beam_grain(
@@ -11227,12 +11223,7 @@ impl GrainHost {
                 },
             );
             let res = ClusterGrainResidence::from_local_residence(m.node.clone(), local_res);
-            let host = Arc::clone(self);
-            return Ok(Some(Box::pin(async move {
-                host.fence_moved(&store, reassembled.key, options, new_ep)
-                    .await;
-                Ok(res)
-            })));
+            return Ok(Some(Box::pin(core::future::ready(Ok(res)))));
         }
 
         let factory = self
@@ -11272,6 +11263,12 @@ impl GrainHost {
             journal: Vec::new(),
             reminders: Vec::new(),
         };
+        Self::fence_moved(
+            store.as_ref(),
+            &reassembled.key,
+            options,
+            reassembled.new_epoch,
+        )?;
         let (activated, activation_outcome) = tokio::sync::oneshot::channel();
         let handle = factory.spawn_async_actor(
             Arc::clone(self),
@@ -11377,8 +11374,6 @@ impl GrainHost {
                 host.remove_async_resident(&reassembled.key, new_ep, activation);
                 return Err(err);
             }
-            host.fence_moved(&store, reassembled.key, options, new_ep)
-                .await;
             Ok(res)
         })))
     }
@@ -12278,8 +12273,11 @@ impl GrainHost {
     /// confirmation, so a slower `on_activate` fails the move.
     /// When the target refuses the grain or the transfer fails before its final frame, a Rust
     /// grain without durability resumes here with its state, and a durable grain reactivates
-    /// from the snapshot the move stored. If the confirmation never arrives, the outcome is
-    /// unknown and the grain is not resumed here. A BEAM grain whose state cannot be prepared
+    /// from the snapshot the move stored. The target fences a grain without durability before
+    /// it starts there, so when both nodes share a store and the grain then fails to activate,
+    /// the copy resumed here stops, losing its state, at its next reminder change. If the
+    /// confirmation never arrives, the outcome is unknown and the grain is not resumed here.
+    /// A BEAM grain whose state cannot be prepared
     /// for the move keeps running here; otherwise it is not resumed: one that does not pause
     /// for the move within five seconds, or that the target refuses, reactivates from
     /// storage on its next call, so a BEAM grain without durability loses its state.

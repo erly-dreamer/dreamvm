@@ -2435,6 +2435,163 @@ release() -> held_turn ! go, ok.
         drop(epmd_lease);
     }
 
+    struct VolatileTally;
+
+    impl GrainSpec for VolatileTally {
+        const GRAIN_TYPE: &'static str = "volatile_rust_tally";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(n: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|s| {
+                *s += n;
+                *s
+            }))
+        }
+    }
+
+    /// A Rust or Erlang grain without durability does not start on the node it moves to when
+    /// that node's store cannot fence it: the move returns the store's error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_volatile_move_fails_when_the_target_cannot_fence_it() {
+        use dreamvm_core_actor::grain::{FaultAction, FaultOp, StorageError};
+
+        const _: () = assert!(matches!(
+            VolatileTally::OPTIONS.durability,
+            DurabilityMode::None
+        ));
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tally_erl = r#"
+-module(volatile_beam_tally).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, register/0]).
+
+register() -> dreamvm_grain:register_type(volatile_beam_tally, #{durability => none}).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(N, _From, S) -> {reply, S + N, S + N}.
+"#;
+        let ebin = compile_erl_batch(tmp.path(), &[("volatile_beam_tally", tally_erl)]);
+        let config = || {
+            VmConfig::new()
+                .library_dir(otp.root().join("lib"))
+                .library_dir(&ebin)
+                .with_beam_bytes(fs::read(ebin.join("volatile_beam_tally.beam")).unwrap())
+        };
+        let epmd_lease = EpmdLease::start(
+            EpmdStrategy::Private,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .expect("isolated EPMD");
+        let epmd_addr = epmd_lease.address();
+        let n1 = NodeName::parse("volatile_fence_n1@127.0.0.1").unwrap();
+        let n2 = NodeName::parse("volatile_fence_n2@127.0.0.1").unwrap();
+        let start = |name: &NodeName| {
+            NamedVm::start(
+                config(),
+                NamedNodeConfig::new(name.clone(), "volatile-fence-cookie")
+                    .epmd(EpmdStrategy::External, epmd_addr),
+            )
+        };
+        let vm1 = start(&n1).await.expect("start vm1");
+        let vm2 = start(&n2).await.expect("start vm2");
+        assert!(vm1.connect(&n2).await.unwrap());
+
+        let store = Arc::new(InMemoryGrainStore::new());
+        for m in [&vm1, &vm2] {
+            let host = m.node().grain_host();
+            host.set_default_store(store.clone());
+            m.node()
+                .register_grain::<VolatileTally>(store.clone())
+                .expect("register Rust grain");
+            let registered: Atom = m
+                .node()
+                .eval(
+                    "volatile_beam_tally",
+                    "register",
+                    Vec::<i64>::new(),
+                    Duration::from_secs(10),
+                )
+                .await
+                .expect("register Erlang grain");
+            assert_eq!(registered.as_str(), "ok");
+            m.node()
+                .enable_grain_cluster(Arc::clone(m.core_node()), [n1.clone(), n2.clone()])
+                .await
+                .expect("enable_grain_cluster");
+        }
+        for m in [&vm1, &vm2] {
+            let _ = m.node().grain_host().refresh_connected_ring_members().await;
+        }
+        let host1 = vm1.node().grain_host();
+        let host2 = vm2.node().grain_host();
+        let ring = host1.cluster_coordinator().unwrap().current_ring();
+
+        // The refused Rust grain resumes on n1 with its state; an Erlang one starts again.
+        for (grain_type, after_refusal) in
+            [(VolatileTally::GRAIN_TYPE, 6), ("volatile_beam_tally", 1)]
+        {
+            let id = (0..600)
+                .map(|i| format!("volatile-{i}"))
+                .find(|id| {
+                    let key = GrainKey::from_static(grain_type, id);
+                    ring.owner_for(&key).unwrap().node == n1
+                })
+                .expect("key owned by n1");
+            let key = GrainKey::from_static(grain_type, &id);
+            let add = async |n: i64| {
+                host1
+                    .call_dynamic_grain::<String, _, i64>(grain_type, &id, &n)
+                    .await
+            };
+            assert_eq!(add(5).await, Ok(5));
+            let fence = store.current_epoch(&key);
+            let before = host2.info();
+
+            store.faults().inject(
+                Some(FaultOp::ClaimFence),
+                Some(key.clone()),
+                1,
+                FaultAction::FailIo("no fence".into()),
+            );
+            assert_eq!(
+                host1.migrate_grain_to(&key, &n2).await,
+                Err(GrainError::Storage(StorageError::InjectedFault(
+                    "no fence".into()
+                ))),
+                "{grain_type}"
+            );
+            let after = host2.info();
+            assert_eq!(after.total_activations, before.total_activations);
+            assert_eq!(after.active_grains, before.active_grains);
+            assert_eq!(host2.directory().lookup(&key), None);
+            assert_eq!(store.current_epoch(&key), fence);
+
+            assert_eq!(add(1).await, Ok(after_refusal), "{grain_type}");
+            let moved = host1.migrate_grain_to(&key, &n2).await.expect("move");
+            assert_eq!(moved.node, n2);
+            assert_eq!(store.current_epoch(&key), moved.epoch.as_u64());
+            assert_eq!(add(1).await, Ok(after_refusal + 1), "{grain_type}");
+        }
+
+        assert_eq!(vm1.stop().await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(vm2.stop().await.unwrap(), ShutdownOutcome::Drained);
+        drop(epmd_lease);
+    }
+
     /// Who keeps an Erlang grain when its move or its process does not complete: a grain
     /// whose state cannot be packed keeps running on its node, a move whose caller stops
     /// waiting still finishes, a killed grain answers the call it was running, and a move the

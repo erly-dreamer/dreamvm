@@ -724,6 +724,10 @@ pub(crate) struct BeamGrainState {
     atoms_weak: Mutex<Option<Weak<AtomTable>>>,
     exit_watch: Mutex<Option<Arc<GrainExitWatch>>>,
     pub(crate) types: Mutex<HashMap<Atom, BeamGrainType>>,
+    /// Read while a rewrite checks its type's registration and stores a grain, and written
+    /// while a type is registered, so no registration lands between the two. Taken before
+    /// `GrainHost::registering` and `types`.
+    rewrite_commits: RwLock<()>,
     filesystem_stores: Mutex<HashMap<PathBuf, Weak<FsWalGrainStore>>>,
     worker_pools: Mutex<HashMap<GrainKey, BeamWorkerPoolEntry>>,
     actors_by_pid: Box<[BeamActorPidShard; SLOT_SHARDS]>,
@@ -745,6 +749,7 @@ impl BeamGrainState {
             atoms_weak: Mutex::new(None),
             exit_watch: Mutex::new(None),
             types: Mutex::new(HashMap::new()),
+            rewrite_commits: RwLock::new(()),
             filesystem_stores: Mutex::new(HashMap::new()),
             worker_pools: Mutex::new(HashMap::new()),
             actors_by_pid,
@@ -3345,6 +3350,27 @@ fn host_and_vm_for_bif(env: &CoreBifEnv<'_, '_, '_>) -> Option<HostAndBeamVmHand
     Some((host, atoms, dir, cs_view, nodes))
 }
 
+/// Register `beam_type` once the rewrite commits in progress are stored, and return the type
+/// it replaces, which the caller drops after the locks are released.
+fn publish_beam_type(
+    host: &GrainHost,
+    grain_type: Atom,
+    beam_type: BeamGrainType,
+) -> Result<Option<BeamGrainType>, GrainError> {
+    let _no_commits = host
+        .beam
+        .rewrite_commits
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _registering = host.claim_type_kind(&grain_type, GrainKind::Beam)?;
+    Ok(host
+        .beam
+        .types
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(grain_type, beam_type))
+}
+
 /// Register a BEAM grain type on the VM's [`GrainHost`].
 ///
 /// stability: internal
@@ -3400,21 +3426,14 @@ fn impl_bif_register_type<'call>(
         }
     };
 
-    let replaced = match host.claim_type_kind(&gt_atom, GrainKind::Beam) {
-        Ok(_registering) => host
-            .beam
-            .types
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                gt_atom,
-                BeamGrainType {
-                    module_name: mod_str,
-                    options,
-                    store,
-                    registration: host.next_seq(),
-                },
-            ),
+    let beam_type = BeamGrainType {
+        module_name: mod_str,
+        options,
+        store,
+        registration: host.next_seq(),
+    };
+    let replaced = match publish_beam_type(&host, gt_atom, beam_type) {
+        Ok(replaced) => replaced,
         Err(err) => {
             return match alloc_grain_error_term(env, &err) {
                 Ok(w) => env.ret_raw(w),
@@ -5566,7 +5585,8 @@ fn registered_again() -> GrainError {
     )
 }
 
-/// Store one converted grain, unless its type was registered again since its page loaded.
+/// Store one converted grain, unless its type was registered again since its page loaded. A
+/// registration that starts meanwhile waits until the grain is stored.
 fn commit_rewrite(
     host: &GrainHost,
     beam_type: &BeamGrainType,
@@ -5575,6 +5595,11 @@ fn commit_rewrite(
     snapshot: Option<&SnapshotRecord>,
     journal: &[JournalRecord],
 ) -> Result<(), GrainError> {
+    let _committing = host
+        .beam
+        .rewrite_commits
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     let current = host.beam.get_type(&key.grain_type);
     if current.is_none_or(|current| current.registration != beam_type.registration) {
         return Err(registered_again());
@@ -10593,7 +10618,7 @@ mod awaited_call_tests {
 
 #[cfg(test)]
 mod rewrite_commit_tests {
-    use dreamvm_core_actor::grain::InMemoryGrainStore;
+    use dreamvm_core_actor::grain::{FaultOp, InMemoryGrainStore};
 
     use super::*;
 
@@ -10635,6 +10660,59 @@ mod rewrite_commit_tests {
         assert_eq!(store.has_state(&key), Ok(false));
         assert_eq!(commit(&current), Ok(()));
         assert_eq!(store.has_state(&key), Ok(true));
+    }
+
+    /// A registration that starts while a rewrite stores a grain waits until it is stored.
+    #[test]
+    fn a_registration_waits_for_the_rewrite_commit_in_progress() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let store = grain_support::HookedStore::new(InMemoryGrainStore::new());
+        let key = GrainKey::from_static("rewritten", "k");
+        let beam_type = |registration| BeamGrainType {
+            module_name: "rewritten".into(),
+            options: GrainOptions::single(),
+            store: store.clone(),
+            registration,
+        };
+        let registration = |host: &GrainHost, key: &GrainKey| {
+            let current = host.beam.get_type(&key.grain_type);
+            current.map(|current| current.registration)
+        };
+        let loaded_for = beam_type(1);
+        publish_beam_type(&host, key.grain_type.clone(), loaded_for.clone()).expect("register");
+        let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+
+        let replacement = Mutex::new(Some(beam_type(2)));
+        let (during_tx, during) = std::sync::mpsc::channel();
+        store.hook({
+            let (host, key) = (Arc::clone(&host), key.clone());
+            move |call| {
+                if !call.is(
+                    grain_support::At::Before,
+                    FaultOp::ReplaceSnapshotAndJournal,
+                ) {
+                    return Ok(());
+                }
+                let replacement = replacement.lock().expect("replacement").take();
+                let (grain_type, to) = (key.grain_type.clone(), Arc::clone(&host));
+                let registering = std::thread::spawn(move || {
+                    publish_beam_type(&to, grain_type, replacement.expect("one commit"))
+                        .map(|replaced| replaced.map(|replaced| replaced.registration))
+                });
+                // Time for the registration to land if nothing holds it back.
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = during_tx.send((registering, registration(&host, &key)));
+                Ok(())
+            }
+        });
+        let committed = commit_rewrite(&host, &loaded_for, &key, epoch, None, &[]);
+        store.unhook();
+        let (registering, seen) = during.recv().expect("the commit reached the store");
+        assert_eq!(committed, Ok(()));
+        assert_eq!(seen, Some(1));
+        assert_eq!(registering.join().expect("join"), Ok(Some(1)));
+        assert_eq!(registration(&host, &key), Some(2));
     }
 }
 

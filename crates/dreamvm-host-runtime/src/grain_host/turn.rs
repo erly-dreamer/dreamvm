@@ -240,18 +240,26 @@ impl Drop for OwnedLiveEffectGuard {
 #[derive(Default)]
 pub(crate) struct ReminderIds {
     /// What stays the same when the turn runs again; `None` for a turn that never does.
-    turn: Option<(u64, u64)>,
+    turn: Option<RepeatableTurn>,
     scheduled: u64,
 }
 
+enum RepeatableTurn {
+    Request(RequestId),
+    Journaled(u64),
+}
+
 impl ReminderIds {
+    /// Set in the IDs of a journaled turn without a request, and clear in those of a request,
+    /// so that neither can replace the other's reminders.
+    const JOURNALED: u128 = 1 << 127;
+
     /// The IDs of a turn with `request_id`, or else of the serial turn journaled at
     /// `journaled_seq`.
     pub(crate) fn for_turn(request_id: Option<RequestId>, journaled_seq: Option<u64>) -> Self {
-        let turn = match request_id {
-            Some(RequestId(id)) => Some(((id >> 64) as u64, id as u64)),
-            None => journaled_seq.map(|seq| (u64::MAX, seq)),
-        };
+        let turn = request_id
+            .map(RepeatableTurn::Request)
+            .or(journaled_seq.map(RepeatableTurn::Journaled));
         Self { turn, scheduled: 0 }
     }
 
@@ -259,8 +267,15 @@ impl ReminderIds {
     pub(crate) fn next(&mut self, host: &GrainHost, key: &GrainKey) -> ReminderId {
         let nth = self.scheduled;
         self.scheduled += 1;
+        let grain = key.stable_hash();
         match self.turn {
-            Some((high, low)) => ReminderId(mint_128_token(key.stable_hash() ^ high, low, nth)),
+            Some(RepeatableTurn::Request(RequestId(id))) => {
+                let token = mint_128_token(grain ^ (id >> 64) as u64, id as u64, nth);
+                ReminderId((token & !Self::JOURNALED).max(1))
+            }
+            Some(RepeatableTurn::Journaled(seq)) => {
+                ReminderId(mint_128_token(grain, seq, nth) | Self::JOURNALED)
+            }
             None => host.mint_reminder_id(key),
         }
     }
@@ -336,5 +351,35 @@ pub(crate) fn snapshot_with_receipt(
         payload_kind,
         bytes,
         dedup_entries: lock(ring).snapshot_entries_with(pending, reply_bytes),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dreamvm_core_word::AtomTable;
+
+    use super::*;
+
+    /// A request whose ID ends in a journaled turn's sequence, whatever its upper bits, never
+    /// names that turn's reminders, and each turn names its own again when it runs again.
+    #[test]
+    fn requests_and_journaled_turns_name_different_reminders() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let key = GrainKey::from_static("reminder_ids", "k");
+        let ids = |request_id, journaled_seq| {
+            let mut ids = ReminderIds::for_turn(request_id, journaled_seq);
+            [(); 4].map(|()| ids.next(&host, &key))
+        };
+        for seq in [0, 1, 7, u64::MAX] {
+            let journaled = ids(None, Some(seq));
+            assert_eq!(journaled, ids(None, Some(seq)));
+            for high in [0, 1, u64::MAX] {
+                let request = RequestId((u128::from(high) << 64) | u128::from(seq));
+                let requested = ids(Some(request), Some(seq));
+                assert_eq!(requested, ids(Some(request), None));
+                assert!(requested.iter().all(|id| !journaled.contains(id)));
+            }
+        }
     }
 }

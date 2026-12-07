@@ -460,7 +460,8 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
   in one atomic step, raises the fence to `epoch`, or changes nothing when it is
   already there. It writes nothing and returns `StaleEpoch` when the fence is
   higher. A `DurabilityMode::None` grain claims its epoch before it changes a
-  reminder, so a replaced activation cannot change one.
+  reminder, so a replaced activation cannot change one. A live move claims it
+  before the grain starts on the target, and an error fails the move.
 - `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
   atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns
   `(epoch, snapshot, journal, reminders)`. Every activation calls it, except
