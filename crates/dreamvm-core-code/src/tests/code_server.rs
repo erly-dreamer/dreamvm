@@ -678,3 +678,39 @@ fn a_module_is_published_as_a_whole_or_by_function() {
         }
     }
 }
+
+#[test]
+fn code_op_receipts_belong_to_one_operation() {
+    let cs = CodeServer::new();
+    let key = |kind| CodeOpReceiptKey {
+        caller: 7,
+        op_id: cs.alloc_code_op_id(),
+        kind,
+    };
+    let result = |outcome| CodeOpResult {
+        module: 1,
+        expected_gen: None,
+        published_cs_ver: cs.view_version(),
+        outcome,
+    };
+    let (abandoned, purge, delete) = (
+        key(CodeOpKind::Delete),
+        key(CodeOpKind::Purge),
+        key(CodeOpKind::Delete),
+    );
+    assert!(abandoned.op_id < purge.op_id && purge.op_id < delete.op_id);
+
+    cs.record_code_op_outcome(abandoned, result(CodeOpOutcome::NotLoaded));
+    cs.record_code_op_outcome(purge, result(CodeOpOutcome::Purged));
+    assert_eq!(cs.peek_code_op_outcome(delete), None);
+    cs.record_code_op_outcome(delete, result(CodeOpOutcome::Deleted));
+
+    let deleted = Some(result(CodeOpOutcome::Deleted));
+    assert_eq!(cs.peek_code_op_outcome(delete), deleted);
+    assert_eq!(cs.take_code_op_outcome(delete), deleted);
+    assert_eq!(cs.take_code_op_outcome(delete), None);
+    assert_eq!(
+        cs.take_code_op_outcome(purge),
+        Some(result(CodeOpOutcome::Purged))
+    );
+}

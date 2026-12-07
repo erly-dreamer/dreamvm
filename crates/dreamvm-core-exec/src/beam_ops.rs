@@ -13,10 +13,11 @@ use dreamvm_core_bif::{
 use dreamvm_core_code::{
     BIF_IC_HOST_INTERCEPT, BIF_IC_NOT_FOUND, BIF_IC_PURE_BEAM, BIF_IC_UNRESOLVED,
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
-    CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
-    ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_MAX_HEAP_KILLED,
-    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MAX_ARG, MAX_X_REGS, MapOpDesc, NO_FAIL_PC,
-    NUM_F_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc, Reg16, TypeTestKind,
+    CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeOpKind,
+    CodeOpOutcome, CodeOpReceiptKey, CodeServer, ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN,
+    FAULT_MAX_HEAP_KILLED, FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MAX_ARG, MAX_X_REGS,
+    MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NativeRecordOp, Op16, Opcode, PendingCodeOp, RecordDefDesc,
+    Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::bigint::{
     bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
@@ -4247,6 +4248,73 @@ pub fn ensure_cold_state(
     cold_opt: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
 ) -> &mut ColdSuspendedState {
     cold_opt.get_or_insert_with(ColdSuspendedState::new_empty)
+}
+
+/// Stages a code operation for the calling process: allocates its receipt and remembers it
+/// for [`poll_code_op`].
+pub(crate) fn stage_code_op(
+    env: &mut InterpTurnEnv<'_, '_>,
+    cs: &CodeServer,
+    kind: CodeOpKind,
+    module: u32,
+) -> CodeOpReceiptKey {
+    let pending = PendingCodeOp {
+        op_id: cs.alloc_code_op_id(),
+        kind,
+        module,
+    };
+    ensure_cold_state(env.cold_suspended).pending_code_op = Some(pending);
+    pending.receipt_key(env.self_pid.0)
+}
+
+/// Parks the caller of a staged code operation on `module`. The call at `pc` re-executes
+/// when the coordinator wakes it.
+pub(crate) fn await_code_op(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    module: u32,
+) -> TurnOutcome {
+    *env.pc = pc as u32;
+    *env.reductions_left = 0;
+    TurnOutcome {
+        kind: dreamvm_core_actor::TurnKind::Trap,
+        payload: dreamvm_core_code::pack_load_binary_trap_payload(module),
+    }
+}
+
+/// Consumes the answer to the `kind` operation the calling process staged before this
+/// re-execution of the call at `pc`. `Ok(None)` means that it has staged none.
+///
+/// `Err` ends the turn: another operation on the module woke the process early, or this
+/// scheduler's code view does not hold the result yet, and the caller's next call must
+/// reach the new generation.
+pub(crate) fn poll_code_op(
+    env: &mut InterpTurnEnv<'_, '_>,
+    cs: &CodeServer,
+    pc: usize,
+    kind: CodeOpKind,
+) -> Result<Option<CodeOpOutcome>, TurnOutcome> {
+    let Some(pending) = env
+        .cold_suspended
+        .as_deref()
+        .and_then(|cold| cold.pending_code_op)
+        .filter(|pending| pending.kind == kind)
+    else {
+        return Ok(None);
+    };
+    let key = pending.receipt_key(env.self_pid.0);
+    let Some(result) = cs.peek_code_op_outcome(key) else {
+        return Err(await_code_op(env, pc, pending.module));
+    };
+    debug_assert_eq!(result.module, pending.module);
+    if result.published_cs_ver > cs.view_version() {
+        *env.pc = pc as u32;
+        *env.reductions_left = 0;
+        return Err(TurnOutcome::YIELD);
+    }
+    let _ = cs.take_code_op_outcome(key);
+    ensure_cold_state(env.cold_suspended).pending_code_op = None;
+    Ok(Some(result.outcome))
 }
 
 /// Shrinks `call_frames`, `catch_frames`, and `saved_words` slack on `hibernate/3` or
@@ -8551,18 +8619,16 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 };
-                let Some(outcome) = cs.take_code_op_outcome(env.self_pid.0) else {
+                let outcome =
+                    poll_code_op(env, cs, pc, CodeOpKind::Delete).inspect_err(|_| *reds = 0)?;
+                let Some(outcome) = outcome else {
+                    let receipt = stage_code_op(env, cs, CodeOpKind::Delete, mod_a);
                     cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::Delete {
                         module: mod_a,
-                        caller: env.self_pid.0,
+                        receipt,
                     });
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
                     *reds = 0;
-                    return Err(TurnOutcome {
-                        kind: dreamvm_core_actor::TurnKind::Trap,
-                        payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_a),
-                    });
+                    return Err(await_code_op(env, pc, mod_a));
                 };
                 *reds = reds.saturating_sub(1);
                 let result = match outcome {
@@ -8573,7 +8639,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     | dreamvm_core_code::CodeOpOutcome::Loaded
                     | dreamvm_core_code::CodeOpOutcome::OnLoadFailed
                     | dreamvm_core_code::CodeOpOutcome::OnLoadPending
-                    | dreamvm_core_code::CodeOpOutcome::OnLoadInProgress => {
+                    | dreamvm_core_code::CodeOpOutcome::OnLoadInProgress
+                    | dreamvm_core_code::CodeOpOutcome::Refused => {
                         unreachable!("a delete_module caller only receives a delete outcome")
                     }
                     dreamvm_core_code::CodeOpOutcome::NotPurged => {
@@ -8646,17 +8713,8 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         .map(Some);
                     }
                 };
-                let outcome = cs.take_code_op_outcome(env.self_pid.0);
-                // This scheduler's code view can lag the commit: yield until it has it.
-                if let Some(done) = outcome
-                    && cs.has_pending_on_load(mod_a)
-                {
-                    cs.record_code_op_outcome(env.self_pid.0, done);
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
-                    *reds = 0;
-                    return Err(TurnOutcome::YIELD);
-                }
+                let outcome = poll_code_op(env, cs, pc, CodeOpKind::FinishOnLoad)
+                    .inspect_err(|_| *reds = 0)?;
                 if outcome.is_none() {
                     if cs.pending_on_load_entry(mod_a).is_none() {
                         return raise_beam_error(
@@ -8668,18 +8726,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         )
                         .map(Some);
                     }
+                    let receipt = stage_code_op(env, cs, CodeOpKind::FinishOnLoad, mod_a);
                     cs.enqueue_code_op(dreamvm_core_code::StagedCodeOp::FinishOnLoad {
                         module: mod_a,
-                        caller: env.self_pid.0,
+                        receipt,
                         keep,
                     });
-                    *env.pc = pc as u32;
-                    *env.reductions_left = 0;
                     *reds = 0;
-                    return Err(TurnOutcome {
-                        kind: dreamvm_core_actor::TurnKind::Trap,
-                        payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_a),
-                    });
+                    return Err(await_code_op(env, pc, mod_a));
                 }
                 *reds = reds.saturating_sub(1);
                 return finish_bif_call_return(
@@ -15513,16 +15567,11 @@ fn eval_load_binary_bif(
     };
     // The coordinator installs a new instance even for identical bytes, as ERTS does, and
     // records the outcome this re-executed call reads, after any `on_load` function.
-    match cs.take_code_op_outcome(env.self_pid.0) {
-        // This scheduler's code view can lag the commit, and the caller's next call
-        // must reach the new generation: yield until the view has it.
-        Some(dreamvm_core_code::CodeOpOutcome::Loaded) if cs.has_pending_on_load(mod_atom) => {
-            cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            *reds = 0;
-            return Err(Err(TurnOutcome::YIELD));
-        }
+    let outcome = poll_code_op(env, cs, pc, CodeOpKind::LoadBinary).map_err(|turn| {
+        *reds = 0;
+        Err(turn)
+    })?;
+    match outcome {
         Some(dreamvm_core_code::CodeOpOutcome::Loaded) => {
             let module_tag = RawWord::atom(atoms.intern("module"));
             return Ok(alloc_tuple_gc(env, &[module_tag, RawWord::atom(mod_atom)]));
@@ -15565,18 +15614,14 @@ fn eval_load_binary_bif(
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_ERROR), badfile]));
     }
     // The coordinator installs the module decoded here rather than decoding the bytes again.
+    let receipt = stage_code_op(env, cs, CodeOpKind::LoadBinary, mod_atom);
     cs.enqueue_binary_load_for(
         mod_atom,
         dreamvm_core_code::StagedImage::Decoded(Box::new(loaded)),
-        Some(env.self_pid.0),
+        Some(receipt),
     );
-    *env.pc = pc as u32;
-    *env.reductions_left = 0;
     *reds = 0;
-    Err(Err(TurnOutcome {
-        kind: dreamvm_core_actor::TurnKind::Trap,
-        payload: dreamvm_core_code::pack_load_binary_trap_payload(mod_atom),
-    }))
+    Err(Err(await_code_op(env, pc, mod_atom)))
 }
 
 /// `erlang:prepare_loading/2`'s prepared code (OTP's magic binary, `beam_load.c`): the
@@ -15787,7 +15832,10 @@ fn eval_finish_loading_bif(
             );
         }
     };
-    let outcome = cs.take_code_op_outcome(env.self_pid.0);
+    let outcome = poll_code_op(env, cs, pc, CodeOpKind::FinishLoading).map_err(|turn| {
+        *reds = 0;
+        Err(turn)
+    })?;
 
     type PreparedEntry = (dreamvm_core_heap::cold_resources::ColdHandleId, u32, bool);
     let mut entries: Vec<PreparedEntry> = Vec::with_capacity(ids.len());
@@ -15848,18 +15896,6 @@ fn eval_finish_loading_bif(
     }
 
     if outcome == Some(dreamvm_core_code::CodeOpOutcome::Loaded) {
-        // This scheduler's code view can lag the commit, and the caller's next call
-        // must reach the new generation: yield until the view has it.
-        if entries
-            .iter()
-            .any(|&(_, mod_a, _)| cs.has_pending_on_load(mod_a))
-        {
-            cs.record_code_op_outcome(env.self_pid.0, dreamvm_core_code::CodeOpOutcome::Loaded);
-            *env.pc = pc as u32;
-            *env.reductions_left = 0;
-            *reds = 0;
-            return Err(Err(TurnOutcome::YIELD));
-        }
         consume_all(&ids);
         return Ok(RawWord::atom(dreamvm_core_word::ATOM_OK));
     }
@@ -15927,17 +15963,13 @@ fn eval_finish_loading_bif(
     let wait_mod = to_install.last().map(|&(mod_a, _)| mod_a);
     let last = to_install.len().checked_sub(1);
     for (i, (mod_a, image)) in to_install.into_iter().enumerate() {
-        let caller = (Some(i) == last).then_some(env.self_pid.0);
-        cs.enqueue_finish_loading(mod_a, image, caller);
+        let receipt =
+            (Some(i) == last).then(|| stage_code_op(env, cs, CodeOpKind::FinishLoading, mod_a));
+        cs.enqueue_finish_loading(mod_a, image, receipt);
     }
     if let Some(wait_mod) = wait_mod {
-        *env.pc = pc as u32;
-        *env.reductions_left = 0;
         *reds = 0;
-        return Err(Err(TurnOutcome {
-            kind: dreamvm_core_actor::TurnKind::Trap,
-            payload: dreamvm_core_code::pack_load_binary_trap_payload(wait_mod),
-        }));
+        return Err(Err(await_code_op(env, pc, wait_mod)));
     }
 
     consume_all(&ids);

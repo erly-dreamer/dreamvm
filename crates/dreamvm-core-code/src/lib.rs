@@ -2449,23 +2449,29 @@ pub enum CodeLoadError {
 /// serializes it with module loads as ERTS's code-load permission does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StagedCodeOp {
-    /// `erlang:delete_module/1` from the process whose pid word is `caller`.
-    Delete { module: u32, caller: u64 },
+    /// `erlang:delete_module/1`.
+    Delete {
+        module: u32,
+        receipt: CodeOpReceiptKey,
+    },
     /// `erts_internal:purge_module(Module, complete)`: drop the old generation.
-    Purge { module: u32, caller: u64 },
+    Purge {
+        module: u32,
+        receipt: CodeOpReceiptKey,
+    },
     /// `erlang:finish_after_on_load(Module, Keep)`: make the image staged by
     /// `finish_loading/1` current (`keep`) or discard it, once its `on_load` ran.
     FinishOnLoad {
         module: u32,
-        caller: u64,
+        receipt: CodeOpReceiptKey,
         keep: bool,
     },
 }
 
-/// A module image queued for the code coordinator, with the process (pid word) that waits for
-/// it when one does, and whether an `on_load` image stays pending for that process to run its
+/// A module image queued for the code coordinator, with the receipt its caller waits for when
+/// one does, and whether an `on_load` image stays pending for that caller to run its
 /// `on_load` function (`erlang:finish_loading/1`) rather than the coordinator running it.
-pub type StagedBinaryLoad = (u32, StagedImage, Option<u64>, bool);
+pub type StagedBinaryLoad = (u32, StagedImage, Option<CodeOpReceiptKey>, bool);
 
 /// The image of a [`StagedBinaryLoad`]: the `.beam` bytes, or the module
 /// `erlang:prepare_loading/2` already decoded, which the coordinator installs without
@@ -2491,7 +2497,90 @@ impl StagedImage {
     }
 }
 
-/// The coordinator's answer to a [`StagedCodeOp`], read back by the requesting process.
+/// The call that requested a code operation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CodeOpKind {
+    /// `code:load_binary/3`, `erlang:load_module/2`, or a load from Rust.
+    LoadBinary,
+    /// `erlang:finish_loading/1`.
+    FinishLoading,
+    /// `erlang:delete_module/1`.
+    Delete,
+    /// `erts_internal:purge_module(Module, complete)`.
+    Purge,
+    /// `erlang:finish_after_on_load/2`.
+    FinishOnLoad,
+}
+
+/// Identifies one code operation, so its caller never reads the answer to another.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CodeOpReceiptKey {
+    /// The requesting process's pid word, or a token outside the pid space for a Rust caller.
+    pub caller: u64,
+    /// From [`CodeServerShared::alloc_code_op_id`].
+    pub op_id: u64,
+    pub kind: CodeOpKind,
+}
+
+/// The code operation a process staged and waits for, kept while its call re-executes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PendingCodeOp {
+    pub op_id: u64,
+    pub kind: CodeOpKind,
+    /// The module whose [`CodeEvent`] wakes the process.
+    pub module: u32,
+}
+
+impl PendingCodeOp {
+    /// The key of this operation's receipt when `caller` staged it.
+    #[must_use]
+    pub const fn receipt_key(self, caller: u64) -> CodeOpReceiptKey {
+        CodeOpReceiptKey {
+            caller,
+            op_id: self.op_id,
+            kind: self.kind,
+        }
+    }
+}
+
+/// The coordinator's receipt for one code operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodeOpResult {
+    pub module: u32,
+    /// The id of the generation the operation installed, staged, deleted or purged.
+    pub expected_gen: Option<u32>,
+    /// The [`CodeServer::view_version`] that holds the result. A process consumes the
+    /// receipt once its scheduler's view has reached this version.
+    pub published_cs_ver: u64,
+    pub outcome: CodeOpOutcome,
+}
+
+/// What a [`CodeEvent`] reports, and so which parked processes it concerns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodeEventKind {
+    /// An autoload request was answered.
+    Autoload,
+    /// A staged load or generation change was answered.
+    CodeOp,
+    /// A module became current, or its `on_load` function finished.
+    OnLoad,
+}
+
+/// Tells every scheduler that the code coordinator decided something about a module.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodeEvent {
+    pub kind: CodeEventKind,
+    pub mod_atom: u32,
+    /// The generation concerned, when there is one.
+    pub mod_id: Option<u32>,
+    /// The process running the generation's `on_load` function, if one does or did.
+    pub owner_pid: Option<RawWord>,
+    /// The waiting processes keep waiting, now for the module's `on_load` function.
+    pub moved_to_on_load: bool,
+}
+
+/// The coordinator's answer to a [`StagedCodeOp`] or a [`StagedBinaryLoad`], which its
+/// caller reads from the [`CodeOpResult`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CodeOpOutcome {
     /// `delete_module/1` moved the current generation to old (`true`).
@@ -2516,6 +2605,9 @@ pub enum CodeOpOutcome {
     /// An earlier image of the module was still running its `on_load` function,
     /// so the staged image was discarded without loading.
     OnLoadInProgress,
+    /// The code server refused the staged image, for example because strict reload
+    /// checking found an incompatible export.
+    Refused,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4374,7 +4466,8 @@ pub struct CodeServerShared {
     has_staged_loads: core::sync::atomic::AtomicBool,
     staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
     has_staged_code_ops: core::sync::atomic::AtomicBool,
-    code_op_outcomes: std::sync::Mutex<HashMap<u64, CodeOpOutcome>>,
+    next_code_op_id: AtomicU64,
+    code_op_outcomes: std::sync::Mutex<HashMap<CodeOpReceiptKey, CodeOpResult>>,
     purge_prepared: std::sync::Mutex<Option<u32>>,
     started_apps: std::sync::RwLock<std::collections::HashSet<u32>>,
     init_args: std::sync::RwLock<Vec<(String, Vec<Vec<String>>)>>,
@@ -4505,6 +4598,7 @@ static NEXT_CS_VIEW_STAMP: AtomicU64 = AtomicU64::new(1);
 pub struct CodeServer {
     epoch: u64,
     view_stamp: u64,
+    view_version: u64,
     slots: HashMap<u32, ModuleGenerationSlot>,
     modules_by_id: Vec<Option<Arc<CodeModule>>>,
     /// The module each id was allocated for; it survives the id's purge.
@@ -4620,6 +4714,7 @@ impl CodeServer {
         Self {
             epoch: 1,
             view_stamp: NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed),
+            view_version: 1,
             slots: HashMap::new(),
             modules_by_id: Vec::new(),
             module_atoms_by_id: Vec::new(),
@@ -4673,6 +4768,7 @@ impl CodeServer {
                 has_staged_loads: core::sync::atomic::AtomicBool::new(false),
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
+                next_code_op_id: AtomicU64::new(1),
                 code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
                 purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(std::collections::HashSet::new()),
@@ -5085,6 +5181,7 @@ impl CodeServer {
         Self {
             epoch: input.epoch.max(1),
             view_stamp: NEXT_CS_VIEW_STAMP.fetch_add(1, Ordering::Relaxed),
+            view_version: 1,
             slots,
             modules_by_id,
             module_atoms_by_id: input.module_atoms_by_id.to_vec(),
@@ -5137,6 +5234,7 @@ impl CodeServer {
                 has_staged_loads: core::sync::atomic::AtomicBool::new(false),
                 staged_code_ops: std::sync::Mutex::new(std::collections::VecDeque::new()),
                 has_staged_code_ops: core::sync::atomic::AtomicBool::new(false),
+                next_code_op_id: AtomicU64::new(1),
                 code_op_outcomes: std::sync::Mutex::new(HashMap::new()),
                 purge_prepared: std::sync::Mutex::new(None),
                 started_apps: std::sync::RwLock::new(input.started_apps.iter().copied().collect()),
@@ -5391,16 +5489,26 @@ impl CodeServer {
         self.enqueue_binary_load_for(mod_atom, StagedImage::Bytes(bytes), None);
     }
 
-    /// Queues an image whose installation `caller` (a pid word) waits for: the coordinator
-    /// records [`CodeOpOutcome::Loaded`] for it once the image is current.
-    pub fn enqueue_binary_load_for(&self, mod_atom: u32, image: StagedImage, caller: Option<u64>) {
-        self.enqueue_staged_load((mod_atom, image, caller, false));
+    /// Queues an image whose installation the holder of `receipt` waits for: the coordinator
+    /// records [`CodeOpOutcome::Loaded`] under it once the image is current.
+    pub fn enqueue_binary_load_for(
+        &self,
+        mod_atom: u32,
+        image: StagedImage,
+        receipt: Option<CodeOpReceiptKey>,
+    ) {
+        self.enqueue_staged_load((mod_atom, image, receipt, false));
     }
 
-    /// `erlang:finish_loading/1`: an `on_load` image stays pending for `caller` to run its
+    /// `erlang:finish_loading/1`: an `on_load` image stays pending for the caller to run its
     /// `on_load` function (`erlang:call_on_load_function/1`).
-    pub fn enqueue_finish_loading(&self, mod_atom: u32, image: StagedImage, caller: Option<u64>) {
-        self.enqueue_staged_load((mod_atom, image, caller, true));
+    pub fn enqueue_finish_loading(
+        &self,
+        mod_atom: u32,
+        image: StagedImage,
+        receipt: Option<CodeOpReceiptKey>,
+    ) {
+        self.enqueue_staged_load((mod_atom, image, receipt, true));
     }
 
     fn enqueue_staged_load(&self, load: StagedBinaryLoad) {
@@ -5453,22 +5561,35 @@ impl CodeServer {
         op
     }
 
-    /// Records the coordinator's outcome for the process that requested an
-    /// op. The outcome is retained under its caller key until
-    /// [`Self::take_code_op_outcome`] consumes it.
-    pub fn record_code_op_outcome(&self, caller: u64, outcome: CodeOpOutcome) {
-        self.code_op_outcomes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(caller, outcome);
+    /// A new [`CodeOpReceiptKey::op_id`]. Ids increase and are never reused in this VM.
+    pub fn alloc_code_op_id(&self) -> u64 {
+        self.next_code_op_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Takes the outcome of the calling process's staged op once the coordinator decided it.
-    pub fn take_code_op_outcome(&self, caller: u64) -> Option<CodeOpOutcome> {
+    /// Records the coordinator's answer to one operation, after publishing the code view
+    /// that holds its result. It stays until [`Self::take_code_op_outcome`] consumes it.
+    pub fn record_code_op_outcome(&self, key: CodeOpReceiptKey, result: CodeOpResult) {
         self.code_op_outcomes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&caller)
+            .insert(key, result);
+    }
+
+    /// Reads an operation's answer, once the coordinator decided it, without consuming it.
+    pub fn peek_code_op_outcome(&self, key: CodeOpReceiptKey) -> Option<CodeOpResult> {
+        self.code_op_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+    }
+
+    /// Consumes an operation's answer, once the coordinator decided it.
+    pub fn take_code_op_outcome(&self, key: CodeOpReceiptKey) -> Option<CodeOpResult> {
+        self.code_op_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
     }
 
     /// The module a `purge_module(_, prepare)` reserved, as ERTS's single `purge_state`.
@@ -6172,6 +6293,19 @@ impl CodeServer {
     #[inline(always)]
     pub fn view_stamp(&self) -> u64 {
         self.view_stamp
+    }
+
+    /// Orders the code views one VM publishes: a view holds every change published at or
+    /// before its version. Compare [`CodeOpResult::published_cs_ver`] with it.
+    #[inline(always)]
+    pub fn view_version(&self) -> u64 {
+        self.view_version
+    }
+
+    /// Moves to the next [`Self::view_version`]. The publisher calls this for each view it
+    /// publishes, while it holds the right to change code.
+    pub fn advance_view_version(&mut self) {
+        self.view_version += 1;
     }
 
     /// Global trace-pattern barrier (`TraceCodeBarrier`): increments the VM-global callable epoch
@@ -6892,6 +7026,14 @@ impl CodeServer {
         self.slots
             .get(&name_atom)
             .and_then(|s| s.old.as_ref().map(|&(id, _)| id))
+    }
+
+    /// The id of the generation staged for `name_atom` and not yet committed.
+    #[inline]
+    pub fn pending_id_of(&self, name_atom: u32) -> Option<u32> {
+        self.slots
+            .get(&name_atom)
+            .and_then(|s| s.pending.as_ref().map(|&(id, _)| id))
     }
 
     /// Returns `(mod_atom, old_mod_id)` for every module currently holding an unpurged `old` generation.

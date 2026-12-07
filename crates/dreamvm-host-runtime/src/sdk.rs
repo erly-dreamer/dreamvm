@@ -9024,6 +9024,36 @@ impl std::fmt::Debug for Node {
     }
 }
 
+/// The receipt of one [`Node::load_beam_bytes`] call. Dropping it discards an answer the
+/// call no longer waits for.
+#[cfg(feature = "beam-core")]
+struct HostLoadReceipt<'a> {
+    cs: &'a dreamvm_core_code::CodeServer,
+    key: dreamvm_core_code::CodeOpReceiptKey,
+}
+
+#[cfg(feature = "beam-core")]
+impl<'a> HostLoadReceipt<'a> {
+    /// Outside the pid space, so no process shares it.
+    const CALLER: u64 = 1 << 62;
+
+    fn new(cs: &'a dreamvm_core_code::CodeServer) -> Self {
+        let key = dreamvm_core_code::CodeOpReceiptKey {
+            caller: Self::CALLER,
+            op_id: cs.alloc_code_op_id(),
+            kind: dreamvm_core_code::CodeOpKind::LoadBinary,
+        };
+        Self { cs, key }
+    }
+}
+
+#[cfg(feature = "beam-core")]
+impl Drop for HostLoadReceipt<'_> {
+    fn drop(&mut self) {
+        let _ = self.cs.take_code_op_outcome(self.key);
+    }
+}
+
 impl Node {
     /// Why `name` cannot be registered: its live owner, or OTP's `badarg` case.
     pub(crate) fn name_conflict(&self, name: &str) -> SpawnError {
@@ -10679,8 +10709,8 @@ impl Node {
     /// # Errors
     ///
     /// Returns [`EvalError::Unavailable`] without BEAM execution,
-    /// [`EvalError::Raised`] with reason `badfile` for invalid bytes,
-    /// `on_load_failure` when the module's `on_load` function refused the load
+    /// [`EvalError::Raised`] with reason `badfile` for invalid bytes or a
+    /// module the code server refuses, `on_load_failure` when the module's `on_load` function refused the load
     /// (the image is discarded, as `code:load_binary/3` does), or
     /// `pending_on_load` while an earlier image of the module still runs its
     /// `on_load` function, and [`EvalError::Timeout`] if the load does not
@@ -10705,25 +10735,19 @@ impl Node {
             .atoms
             .resolve(name_id)
             .unwrap_or_else(|| "unknown".to_owned());
-        static HOST_LOAD_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let caller_token =
-            (1u64 << 62) | HOST_LOAD_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let receipt = HostLoadReceipt::new(&cs);
         cs.enqueue_binary_load_for(
             name_id,
             dreamvm_core_code::StagedImage::Decoded(Box::new(code_mod)),
-            Some(caller_token),
+            Some(receipt.key),
         );
         for shard in &self.core.inner.dir.shards {
             shard.doorbell.notify();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let outcome = loop {
-            if let Some(outcome) = self
-                .core
-                .current_code_server()
-                .and_then(|cur| cur.take_code_op_outcome(caller_token))
-            {
-                break outcome;
+            if let Some(result) = cs.take_code_op_outcome(receipt.key) {
+                break result.outcome;
             }
             if std::time::Instant::now() >= deadline {
                 return Err(EvalError::Timeout);
@@ -10739,6 +10763,7 @@ impl Node {
             // `code:atomic_load/1` reports `pending_on_load` for such a module
             // (`code_server:abort_if_pending_on_load/2`).
             dreamvm_core_code::CodeOpOutcome::OnLoadInProgress => Some("pending_on_load"),
+            dreamvm_core_code::CodeOpOutcome::Refused => Some("badfile"),
             _ => None,
         };
         if let Some(reason) = refused {

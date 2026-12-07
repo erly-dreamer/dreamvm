@@ -19,6 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "beam")]
+use dreamvm_core_code::CodeEvent;
 use dreamvm_core_heap::cold_resources::{ColdRef, SharedColdResourceTable, cold_handle_key};
 use dreamvm_core_heap::literal_pool::{ActiveLiteralArea, LiteralBinCache, LiteralSnapshot};
 use dreamvm_core_heap::literal_release::{
@@ -2778,8 +2780,10 @@ pub struct SchedulerShardDir {
     spawn_inbox: Mutex<Vec<PendingSpawn, OriginAlloc<Processes>>>,
     has_dirty_signals: AtomicBool,
     dirty_slots: Mutex<Vec<u32, OriginAlloc<Processes>>>,
+    #[cfg(feature = "beam")]
     has_code_events: AtomicBool,
-    code_events: Mutex<Vec<(u8, u32, bool)>>,
+    #[cfg(feature = "beam")]
+    code_events: Mutex<Vec<CodeEvent>>,
     /// Trace-delivered barriers and profile changes. Posting one raises `has_spawns`, so
     /// a scheduler with no control work pays nothing new between turns.
     control: Mutex<Vec<crate::trace_registry::ShardControl>>,
@@ -3147,7 +3151,9 @@ impl SchedulerShardDir {
             spawn_inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
             has_dirty_signals: AtomicBool::new(false),
             dirty_slots: Mutex::new(Vec::new_in(OriginAlloc::new())),
+            #[cfg(feature = "beam")]
             has_code_events: AtomicBool::new(false),
+            #[cfg(feature = "beam")]
             code_events: Mutex::new(Vec::new()),
             control: Mutex::new(Vec::new()),
             immigrants: Mutex::new(Vec::new()),
@@ -3469,28 +3475,38 @@ impl SchedulerShardDir {
         core::mem::swap(&mut *guard, out);
     }
 
-    pub fn push_code_event(&self, kind: u8, mod_atom: u32, moved_to_on_load: bool) {
+    /// Delivers a code coordinator decision to this scheduler and wakes it.
+    #[cfg(feature = "beam")]
+    pub fn push_code_event(&self, event: CodeEvent) {
         if self.lazy_spawner.get().is_some() && !self.worker_started.load(Ordering::Acquire) {
             return;
         }
         {
-            let mut guard = self.code_events.lock().unwrap();
-            guard.push((kind, mod_atom, moved_to_on_load));
+            let mut guard = self
+                .code_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.push(event);
             self.has_code_events.store(true, Ordering::Release);
         }
         self.doorbell.notify();
     }
 
+    #[cfg(feature = "beam")]
     #[inline(always)]
     pub fn has_pending_code_events(&self) -> bool {
         self.has_code_events.load(Ordering::Acquire)
     }
 
-    pub fn drain_code_events(&self, out: &mut Vec<(u8, u32, bool)>) {
+    #[cfg(feature = "beam")]
+    pub fn drain_code_events(&self, out: &mut Vec<CodeEvent>) {
         if !self.has_code_events.load(Ordering::Acquire) {
             return;
         }
-        let mut guard = self.code_events.lock().unwrap();
+        let mut guard = self
+            .code_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.has_code_events.store(false, Ordering::Release);
         core::mem::swap(&mut *guard, out);
     }

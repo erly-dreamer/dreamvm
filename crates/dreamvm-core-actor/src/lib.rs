@@ -2959,6 +2959,10 @@ pub struct ColdSuspendedState {
     /// Gen 1 dirty job result on wake.
     #[cfg(feature = "beam")]
     pub parked_dirty_snapshot: Option<ParkedDirtySnapshot>,
+    /// The load, delete or purge this process staged with the code coordinator and whose
+    /// receipt its re-executed call has yet to consume.
+    #[cfg(feature = "beam")]
+    pub pending_code_op: Option<dreamvm_core_code::PendingCodeOp>,
     /// Suspender side of `suspend_process/1,2`: each suspendee and this process's
     /// outstanding suspend count on it (`ERTS_MON_TYPE_SUSPEND` origin monitors).
     pub suspendees: Vec<(RawWord, u32), OriginAlloc<Processes>>,
@@ -3069,6 +3073,8 @@ impl ColdSuspendedState {
                 dirty_slot: None,
                 #[cfg(feature = "beam")]
                 parked_dirty_snapshot: None,
+                #[cfg(feature = "beam")]
+                pending_code_op: None,
                 suspendees: Vec::new_in(OriginAlloc::new()),
                 suspended_by: Vec::new_in(OriginAlloc::new()),
                 suspend_prior_status: ActorStatus::Runnable,
@@ -3193,7 +3199,7 @@ impl ColdSuspendedState {
             && {
                 #[cfg(feature = "beam")]
                 {
-                    self.parked_dirty_snapshot.is_none()
+                    self.parked_dirty_snapshot.is_none() && self.pending_code_op.is_none()
                 }
                 #[cfg(not(feature = "beam"))]
                 {
@@ -3313,6 +3319,8 @@ impl ColdSuspendedState {
                 dirty_slot: None,
                 #[cfg(feature = "beam")]
                 parked_dirty_snapshot: None,
+                #[cfg(feature = "beam")]
+                pending_code_op: None,
                 suspendees: clone_proc_vec(&self.suspendees),
                 suspended_by: clone_proc_vec(&self.suspended_by),
                 suspend_prior_status: self.suspend_prior_status,
