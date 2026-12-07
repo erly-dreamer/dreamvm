@@ -408,6 +408,7 @@ pub struct CoreEtsTable {
     base_ets_words: u64,
     alive_in_registry: AtomicBool,
     registered_name_atom: AtomicU32,
+    rename_seq: AtomicU64,
     owner_pid_raw: AtomicU64,
     access_raw: AtomicU8,
     metadata: RwLock<CoreEtsTableMetadata>,
@@ -2336,6 +2337,8 @@ enum PageStep {
 pub enum SelectPage {
     /// The page is complete.
     Done(RawWord),
+    /// The page completed on its first ordered round with `visited` work billed.
+    DoneCharged(RawWord, u32),
     /// The scan needs more rounds.
     Paused(PausedSelect),
 }
@@ -2354,7 +2357,7 @@ impl SelectPage {
     /// The errors of the rounds still to run.
     pub fn finish(self, heap: &mut HeapMut<'_>, atoms: &AtomTable) -> Result<RawWord, HeapErr> {
         match self {
-            Self::Done(result) => Ok(result),
+            Self::Done(result) | Self::DoneCharged(result, _) => Ok(result),
             Self::Paused(PausedSelect {
                 mut page,
                 mut roots,
@@ -2372,6 +2375,10 @@ impl SelectPage {
     pub fn into_bif_ret<'call>(self, ctx: &mut BifCtx<'_>) -> BifRet<'call> {
         match self {
             Self::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(result)),
+            Self::DoneCharged(result, visited) => {
+                ctx.charge_work(visited);
+                BifRet::ok(BifVal::from_raw_unchecked_call(result))
+            }
             Self::Paused(paused) => {
                 ctx.charge_work(paused.visited);
                 yield_core_bif(Box::new(paused.page), paused.roots)
@@ -2397,7 +2404,7 @@ impl OrderedPage {
     ) -> Result<SelectPage, HeapErr> {
         let (step, visited) = self.round(heap, atoms, &mut roots, start)?;
         Ok(match step {
-            PageStep::Done(result) => SelectPage::Done(result),
+            PageStep::Done(result) => SelectPage::DoneCharged(result, visited),
             PageStep::More => SelectPage::Paused(PausedSelect {
                 page: self,
                 roots,
@@ -3014,6 +3021,7 @@ impl CoreEtsRegistry {
             } else {
                 u32::MAX
             }),
+            rename_seq: AtomicU64::new(0),
             owner_pid_raw: AtomicU64::new(owner_pid.0),
             access_raw: AtomicU8::new(access_to_u8(opts.access)),
             metadata: RwLock::new(CoreEtsTableMetadata {
@@ -3256,6 +3264,7 @@ impl CoreEtsRegistry {
             table
                 .registered_name_atom
                 .store(new_name_atom, AtomicOrdering::Release);
+            table.rename_seq.fetch_add(1, AtomicOrdering::Release);
         }
         meta.name_atom = new_name_atom;
         drop(meta);
@@ -4439,6 +4448,7 @@ impl CoreEtsRegistry {
                 } else {
                     u32::MAX
                 }),
+                rename_seq: AtomicU64::new(0),
                 owner_pid_raw: AtomicU64::new(snap.owner_pid.0),
                 access_raw: AtomicU8::new(access_to_u8(snap.access)),
                 metadata: RwLock::new(CoreEtsTableMetadata {
@@ -7151,8 +7161,11 @@ pub fn ets_bif_info_1<'call>(
     let Some(table) = env.ets.resolve_table(&env.ctx.heap, tab) else {
         return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
     };
+    let seq_before = table.rename_seq.load(AtomicOrdering::Acquire);
     let res = table.info_all_in_heap(&mut env.ctx.heap, env.atoms);
-    if !table.name_is_current(tab.as_atom()) {
+    if !table.name_is_current(tab.as_atom())
+        || (tab.as_atom().is_some() && table.rename_seq.load(AtomicOrdering::Acquire) != seq_before)
+    {
         return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(res))
@@ -7180,8 +7193,11 @@ pub fn ets_bif_info_2<'call>(
     let Some(item_name) = env.atoms.resolve(item_atom) else {
         return BifRet::err(BifErr::BadArg);
     };
+    let seq_before = table.rename_seq.load(AtomicOrdering::Acquire);
     let item = table.info_item_in_heap(&mut env.ctx.heap, env.atoms, &item_name);
-    if !table.name_is_current(tab.as_atom()) {
+    if !table.name_is_current(tab.as_atom())
+        || (tab.as_atom().is_some() && table.rename_seq.load(AtomicOrdering::Acquire) != seq_before)
+    {
         return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
     }
     match item {
