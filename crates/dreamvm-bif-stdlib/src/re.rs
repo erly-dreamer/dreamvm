@@ -2071,8 +2071,10 @@ mod tests {
                 vec![Atom("unicode"), Atom("never_utf")],
                 vec![Atom("never_utf"), Atom("unicode")],
             ] {
-                let err = call(env, impl_re_compile_2, &[Bin(b"a"), List(options)]);
-                assert!(err.starts_with("{error,{"), "got {err}");
+                assert_eq!(
+                    call(env, impl_re_compile_2, &[Bin(b"a"), List(options)]),
+                    r#"{error,{"using UTF is disabled by the application",0}}"#
+                );
             }
             // An offset is a C `int`: one past it is a bad option, the last one a bad range.
             let offset = |n| List(vec![pair("offset", Int(n))]);

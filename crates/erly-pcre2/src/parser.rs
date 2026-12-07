@@ -42,7 +42,9 @@ const ERR_DUP_NAME: i32 = 143;
 const ERR_BAD_NAME: i32 = 142;
 const ERR_NONEXISTENT_SUBPATTERN: i32 = 115;
 const ERR_PARENS_NEST_LIMIT: i32 = 119;
-const ERR_NEVER_UTF: i32 = 173;
+const ERR_NEVER_UTF: i32 = 174;
+/// PCRE2's text for `ERR74`, an early error reported at offset 0.
+const NEVER_UTF_MESSAGE: &str = "using UTF is disabled by the application";
 const ERR_INVALID_UTF: i32 = 199;
 const ERR_UNKNOWN_VERB: i32 = 160;
 const ERR_COND_TOO_MANY_BRANCHES: i32 = 127;
@@ -124,11 +126,7 @@ pub(crate) fn parse_pattern(
     mut bsr: Bsr,
 ) -> Result<ParsedPattern, CompileError> {
     if options.contains(CompileOptions::NEVER_UTF) && options.contains(CompileOptions::UTF) {
-        return Err(CompileError::new(
-            ERR_NEVER_UTF,
-            0,
-            "UTF mode is disabled by NEVER_UTF",
-        ));
+        return Err(CompileError::new(ERR_NEVER_UTF, 0, NEVER_UTF_MESSAGE));
     }
 
     // 1. Parse leading compile-time `(*VERB)` directives.
@@ -155,11 +153,7 @@ pub(crate) fn parse_pattern(
         let consumed = match verb_str {
             "UTF" | "UTF8" => {
                 if options.contains(CompileOptions::NEVER_UTF) {
-                    return Err(CompileError::new(
-                        ERR_NEVER_UTF,
-                        verb_start,
-                        "(*UTF) is forbidden by NEVER_UTF",
-                    ));
+                    return Err(CompileError::new(ERR_NEVER_UTF, 0, NEVER_UTF_MESSAGE));
                 }
                 options.insert(CompileOptions::UTF);
                 true
