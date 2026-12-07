@@ -39,7 +39,8 @@ use std::time::{Duration, Instant};
 
 use crate::net::core_inet::NetDenied;
 use crate::net::fd_custody::{
-    ClassicWatches, DonorRefused, FdCustodyTable, FdHandle, FdIdentity, PollTargetFd, WatchId,
+    ClassicWatches, DonorRefused, FdCustodyTable, FdHandle, FdIdentity, PendingWakes, PollTargetFd,
+    WatchId,
 };
 use crate::net::raw_sockopt::fd_inode_identity;
 use crate::net::{
@@ -177,6 +178,8 @@ thread_local! {
 /// and after it ([`InetHost::around_command`]).
 struct CommandScope {
     code: Arc<CodeServer>,
+    /// Reactors the command is to wake.
+    wakes: PendingWakes,
     /// Audits of what the network policy denied the command.
     denied: Vec<NetDenied>,
 }
@@ -338,7 +341,9 @@ impl InetHost {
     }
 
     /// Runs `command`, a [`PortTable::port_command`] call, with the host
-    /// callbacks it needs made outside the port table's locks.
+    /// callbacks it needs made outside the port table's locks. A command run
+    /// without this decodes tags with the code server the port opened with,
+    /// and leaves its audits to the reactor.
     pub(crate) fn around_command<R>(&self, command: impl FnOnce() -> R) -> R {
         struct Restore(Option<CommandScope>);
         impl Drop for Restore {
@@ -348,14 +353,16 @@ impl InetHost {
         }
         let scope = CommandScope {
             code: (self.code)(),
+            wakes: PendingWakes::default(),
             denied: Vec::new(),
         };
         let outer = Restore(COMMAND.replace(Some(scope)));
         let result = command();
         let scope = COMMAND.take();
         drop(outer);
-        for denied in scope.into_iter().flat_map(|scope| scope.denied) {
-            denied.report();
+        if let Some(CommandScope { wakes, denied, .. }) = scope {
+            drop(wakes);
+            denied.into_iter().for_each(NetDenied::report);
         }
         result
     }
@@ -505,6 +512,7 @@ impl InetHost {
             port,
             published: AtomicBool::new(false),
             binary_io,
+            code: (self.code)(),
             desc: Mutex::new(desc),
         });
         self.reactor.register(port.0, &inet)?;
@@ -533,6 +541,10 @@ pub(crate) struct InetPort {
     /// The port table shows the port. Until then the reactor leaves it alone.
     published: AtomicBool,
     binary_io: bool,
+    /// The code server when the port opened, for a command outside
+    /// [`InetHost::around_command`]: the host cannot be asked under the port
+    /// table's lock.
+    code: Arc<CodeServer>,
     desc: Mutex<Desc>,
 }
 
@@ -636,16 +648,17 @@ impl Selection {
         self.fd.handle.key().fd
     }
 
-    fn select(&mut self, port_key: u64, read: bool, write: bool) {
-        let claimed = self.fd.handle.custody().claim_classic(
-            self.fd.handle.key(),
-            port_key,
-            self.epoch,
-            read,
-            write,
-        );
+    /// Selects the directions asked for. The reactor they were taken from is
+    /// woken once the port's lock is released.
+    #[must_use]
+    fn select(&mut self, port_key: u64, read: bool, write: bool) -> PendingWakes {
+        let mut custody = self.fd.handle.custody();
+        let claimed =
+            custody.claim_classic(self.fd.handle.key(), port_key, self.epoch, read, write);
+        let wakes = custody.release();
         self.watches.read = claimed.read.or(self.watches.read);
         self.watches.write = claimed.write.or(self.watches.write);
+        wakes
     }
 
     fn deselect(&mut self, read: bool, write: bool) {
@@ -660,7 +673,8 @@ impl Selection {
     }
 
     /// Moves the select to the socket now installed under the same number.
-    /// Returns whether it was on another.
+    /// Returns whether it was on another. It takes nothing from anyone, so no
+    /// reactor needs waking.
     fn rebind(&mut self, fd: &EventFd, port_key: u64, epoch: u64) -> bool {
         if self.epoch == epoch {
             return false;
@@ -784,6 +798,11 @@ struct Desc {
     /// A port command left the busy state while the port table held the port;
     /// the reactor tells the table.
     deferred_unbusy: bool,
+    /// Audits of a command outside [`InetHost::around_command`], which the
+    /// reactor makes.
+    deferred_denied: Vec<NetDenied>,
+    /// Reactors to wake once the port's lock is released.
+    wakes: PendingWakes,
 }
 
 /// How the driver ends its port.
@@ -843,6 +862,8 @@ impl Desc {
             remote: None,
             timer: None,
             deferred_unbusy: false,
+            deferred_denied: Vec::new(),
+            wakes: PendingWakes::default(),
         }
     }
 
@@ -918,7 +939,8 @@ impl Desc {
         let mut changed = selection.rebind(fd, self.port_key, self.fd_epoch);
         let (read, write) = (mode & SEL_READ != 0, mode & SEL_WRITE != 0);
         if on {
-            selection.select(self.port_key, read, write);
+            self.wakes
+                .merge(selection.select(self.port_key, read, write));
         } else {
             selection.deselect(read, write);
         }
@@ -1415,7 +1437,7 @@ impl Desc {
     /// A port command left work, which the port table's locks kept it from
     /// doing, to the reactor.
     fn has_deferred(&self) -> bool {
-        self.deferred_unbusy || self.closing == Closing::Drained
+        self.deferred_unbusy || !self.deferred_denied.is_empty() || self.closing == Closing::Drained
     }
 
     /// Whether some descriptor still reports to this port when it can write.
@@ -1578,7 +1600,7 @@ impl Desc {
     /// output go on if polling recovers; only a `sendfile` ends its connection,
     /// and a closing port gives up its queue.
     fn poll_failed(&mut self, cx: &mut Ctx<'_>, err: rustix::io::Errno) {
-        if self.closing == Closing::Flushing {
+        if self.closing != Closing::No {
             self.clear_output();
         } else if self.proto == InetProto::Tcp {
             self.tcp_poll_failed(cx, err);
@@ -1713,8 +1735,8 @@ impl Desc {
         (taken_socket, taken_original)
     }
 
-    /// The driver ended the port: it selects nothing and runs no timer from
-    /// here on, while `stop` still has its socket and pending operations.
+    /// The port is ending: it selects nothing and runs no timer from here on,
+    /// while `stop` still has its socket and pending operations.
     fn exiting(&mut self) {
         self.clear_selections();
         self.event_mask = 0;
@@ -1726,6 +1748,13 @@ impl Desc {
         for op in &mut self.accepts {
             op.deadline = None;
         }
+    }
+
+    /// The port table closes the port without waiting for its output: readiness
+    /// and timers already on their way find nothing to do.
+    fn end(&mut self) {
+        self.exiting();
+        self.closing = Closing::Ending;
     }
 
     fn clear_output(&mut self) {
@@ -1921,6 +1950,17 @@ fn last_sends(words: &LastWords<'_>, sends: Vec<(Option<RawWord>, DetachedTerm)>
     }
 }
 
+/// Wakes reactors for a command the port table runs while it holds the port:
+/// once the table let go of it, if [`InetHost::around_command`] runs the
+/// command, and otherwise now.
+fn wake_after_command(wakes: PendingWakes) {
+    COMMAND.with_borrow_mut(|scope| {
+        if let Some(scope) = scope {
+            scope.wakes.merge(wakes);
+        }
+    });
+}
+
 impl InetPort {
     fn lock(&self) -> MutexGuard<'_, Desc> {
         self.desc
@@ -1947,13 +1987,6 @@ impl InetPort {
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>),
     ) -> SyncWriteOutcome {
         let ((), mut cx, wake_reactor) = self.run(caller, Some(held), f);
-        if !cx.denied.is_empty() {
-            COMMAND.with_borrow_mut(|scope| {
-                if let Some(scope) = scope {
-                    scope.denied.append(&mut cx.denied);
-                }
-            });
-        }
         match cx.exit.take() {
             Some(exit) => {
                 let sends = core::mem::take(&mut cx.sends);
@@ -1969,7 +2002,7 @@ impl InetPort {
                 // or deferred-unbusy state actually changed (skipping wakes on
                 // immediate fast-path sends).
                 if wake_reactor {
-                    self.host.reactor.wake();
+                    wake_after_command(self.host.reactor.pending_wake());
                 }
                 SyncWriteOutcome::Completed
             }
@@ -1984,11 +2017,13 @@ impl InetPort {
     ) -> (R, Ctx<'a>, bool) {
         // Host callbacks run before the descriptor is locked, and a command's
         // before the port table locked the port.
-        let code = held
-            .and_then(|_| {
-                COMMAND.with_borrow(|scope| scope.as_ref().map(|scope| Arc::clone(&scope.code)))
-            })
-            .unwrap_or_else(|| (self.host.code)());
+        let code = match held {
+            None => (self.host.code)(),
+            Some(_) => COMMAND.with_borrow(|scope| {
+                let code = scope.as_ref().map_or(&self.code, |scope| &scope.code);
+                Arc::clone(code)
+            }),
+        };
         let mut cx = Ctx {
             host: &self.host,
             port: self.port,
@@ -2027,8 +2062,23 @@ impl InetPort {
                 cx.finish_close = true;
             }
         }
+        if held.is_none() {
+            cx.denied.append(&mut desc.deferred_denied);
+        } else if !cx.denied.is_empty() {
+            COMMAND.with_borrow_mut(|scope| {
+                let later = scope
+                    .as_mut()
+                    .map_or(&mut desc.deferred_denied, |scope| &mut scope.denied);
+                later.append(&mut cx.denied);
+            });
+        }
         let wake_reactor =
             desc.reactor_sig() != before_reactor || !desc.superseded_mutes.is_empty();
+        let wakes = std::mem::take(&mut desc.wakes);
+        drop(desc);
+        if held.is_some() {
+            wake_after_command(wakes);
+        }
         (result, cx, wake_reactor)
     }
 
@@ -2202,6 +2252,10 @@ impl InetPort {
                 desc.poll_deadline(Some(now)),
                 desc.has_deferred(),
             );
+            // A kill retires the port without asking the driver to flush.
+            if desc.closing == Closing::No && !table.lookup_probe(port).is_alive() {
+                desc.end();
+            }
             desc.on_event(cx, fired, now);
             let after = (
                 desc.selections_rev,
@@ -2262,7 +2316,8 @@ impl PortDriver for InetDriver {
 
     /// `tcp_inet_flush`: queued output is written out before the port closes,
     /// unless nothing selects for writing, `{linger, {true, 0}}` discards it, or
-    /// a `sendfile` is under way.
+    /// a `sendfile` is under way. Otherwise the port ends here, before the
+    /// table gets to [`Self::close`] it.
     fn flush(&self) -> bool {
         let mut desc = self.0.lock();
         desc.port_rev = desc.port_rev.wrapping_add(1);
@@ -2276,6 +2331,8 @@ impl PortDriver for InetDriver {
             && desc.write_is_watched();
         if flushing {
             desc.closing = Closing::Flushing;
+        } else {
+            desc.end();
         }
         drop(desc);
         if flushing {
@@ -2422,7 +2479,8 @@ mod tests {
 
     use super::testing::{CALLER, Harness, connected};
     use super::*;
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    use crate::net::fd_custody::ReactorWaker;
+    use rustix::net::{AddressFamily, SocketType};
 
     #[test]
     fn fdopen_replacement_retains_superseded_socket_until_drop_without_closing_donor() {
@@ -2431,20 +2489,9 @@ mod tests {
         let mut desc = Desc::new(InetProto::Udp);
         desc.opts.active = opts::ActiveMode::True;
 
-        let first = rustix::net::socket_with(
-            AddressFamily::INET,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("first socket");
-        let second = rustix::net::socket_with(
-            AddressFamily::INET,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("second socket");
+        let first = testing::socket(AddressFamily::INET, SocketType::DGRAM).expect("first socket");
+        let second =
+            testing::socket(AddressFamily::INET, SocketType::DGRAM).expect("second socket");
 
         let make_fdopen = |raw: i32| {
             let mut buf = Vec::with_capacity(10);
@@ -2512,13 +2559,8 @@ mod tests {
 
         // Active connected TCP `FDOPEN` enters `STATE_CONNECTED` without arming
         // `SEL_READ` until `SETOPTS` / `RECV`, matching OTP `inet_ctl_fdopen`.
-        let (tcp_a1, _tcp_b1) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("tcp pair 1");
+        let (tcp_a1, _tcp_b1) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("tcp pair 1");
         let make_tcp_local_fdopen = |raw: i32| {
             let mut buf = Vec::with_capacity(10);
             buf.push(5); // INET_AF_LOCAL
@@ -2549,13 +2591,7 @@ mod tests {
             harness.host.dup_own_fd(-1).unwrap_err(),
             rustix::io::Errno::BADF
         );
-        let sock = rustix::net::socket_with(
-            AddressFamily::INET,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("socket");
+        let sock = testing::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
         let dup = harness
             .host
             .dup_own_fd(sock.as_raw_fd())
@@ -2834,6 +2870,7 @@ mod tests {
             port: testing::PORT,
             published: AtomicBool::new(true),
             binary_io: true,
+            code: (harness.host.code)(),
             desc: Mutex::new(desc),
         })
     }
@@ -3204,13 +3241,8 @@ mod tests {
 
         let harness = Harness::new();
         let mut cx = harness.ctx();
-        let (donor, _peer) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::DGRAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("unix dgram pair");
+        let (donor, _peer) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::DGRAM).expect("unix dgram pair");
         let mut fdopen_req = Vec::with_capacity(10);
         fdopen_req.push(5); // INET_AF_LOCAL
         fdopen_req.push(2); // INET_TYPE_DGRAM
@@ -3405,7 +3437,7 @@ mod tests {
             let mut d = inet_port.lock();
             for s in &mut d.selections {
                 if s.event() != last_donor.as_raw_fd() {
-                    s.select(port_word.0, false, true);
+                    drop(s.select(port_word.0, false, true));
                 }
             }
             d.selections_rev = d.selections_rev.wrapping_add(1);
@@ -3459,20 +3491,10 @@ mod tests {
         let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
         let driver = InetDriver(Arc::clone(&inet_port));
 
-        let (donor1, peer1) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("stream pair 1");
-        let (donor2, _peer2) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("stream pair 2");
+        let (donor1, peer1) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("stream pair 1");
+        let (donor2, _peer2) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("stream pair 2");
         let donor1_raw = donor1.as_raw_fd();
 
         let make_tcp_local_fdopen = |raw: i32| {
@@ -3578,7 +3600,7 @@ mod tests {
         {
             let mut d = inet_port.lock();
             if let Some(sel) = d.selections.iter_mut().find(|s| s.event() == donor1_raw) {
-                sel.select(port_word.0, false, true);
+                drop(sel.select(port_word.0, false, true));
                 d.selections_rev = d.selections_rev.wrapping_add(1);
             }
         }
@@ -3639,13 +3661,8 @@ mod tests {
         let second_dl = desc.accepts[1].deadline.expect("second accept deadline");
 
         // Replace listener with an unconnected stream socket -> `STATE_OPEN`.
-        let replacement = rustix::net::socket_with(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("unconnected stream");
+        let replacement =
+            testing::socket(AddressFamily::UNIX, SocketType::STREAM).expect("unconnected stream");
         let mut fdopen_data = Vec::with_capacity(10);
         fdopen_data.push(5); // INET_AF_LOCAL
         fdopen_data.push(1); // INET_TYPE_STREAM
@@ -3726,13 +3743,8 @@ mod tests {
         let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
         let driver = InetDriver(Arc::clone(&inet_port));
 
-        let (donor, peer) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("stream pair");
+        let (donor, peer) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("stream pair");
         let kept_dup =
             rustix::io::fcntl_dupfd_cloexec(&donor, 0).expect("dup donor keeping file_A");
         let donor_raw = donor.as_raw_fd();
@@ -3819,13 +3831,8 @@ mod tests {
         };
 
         // Case A: close + `pipe()` reuse BEFORE first reactor `EPOLL_CTL_ADD`.
-        let (donor1, _peer1) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("pair 1");
+        let (donor1, _peer1) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("pair 1");
         let donor1_raw = donor1.as_raw_fd();
         assert_eq!(
             driver.control(
@@ -3882,13 +3889,8 @@ mod tests {
         drop((p1_rx, p1_tx));
 
         // Case B: close + `pipe()` reuse BETWEEN deselection and rearming.
-        let (donor2, _peer2) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("pair 2");
+        let (donor2, _peer2) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("pair 2");
         let donor2_raw = donor2.as_raw_fd();
         assert_eq!(
             driver.control(
@@ -3966,13 +3968,8 @@ mod tests {
     fn fdopen_stale_epoch_fired_event_does_not_prune_or_trigger_reinstalled_selection() {
         let harness = Harness::new();
         let mut cx = harness.ctx();
-        let (donor1, peer1) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("pair");
+        let (donor1, peer1) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("pair");
         let donor_raw = donor1.as_raw_fd();
         assert_eq!(rustix::io::write(&peer1, b"hello"), Ok(5));
 
@@ -4045,20 +4042,10 @@ mod tests {
         let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
         let driver = InetDriver(Arc::clone(&inet_port));
 
-        let (donor1, peer1) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("pair 1");
-        let (donor2, peer2) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("pair 2");
+        let (donor1, peer1) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("pair 1");
+        let (donor2, peer2) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("pair 2");
 
         let make_tcp_local_fdopen = |raw: i32| {
             let mut buf = Vec::with_capacity(10);
@@ -4200,22 +4187,12 @@ mod tests {
         let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
         let driver = InetDriver(Arc::clone(&inet_port));
 
-        let (donor, peer) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("donor pair");
+        let (donor, peer) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("donor pair");
         let kept_dup =
             rustix::io::fcntl_dupfd_cloexec(&donor, 0).expect("dup donor keeping file_A");
-        let (live_donor, live_peer) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("live pair");
+        let (live_donor, live_peer) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("live pair");
         let donor_raw = donor.as_raw_fd();
 
         let make_tcp_local_fdopen = |raw: i32| {
@@ -4352,13 +4329,8 @@ mod tests {
 
         // 2. `FDOPEN` a connected stream donor `(donor, peer)`, plus a separate
         //    `kept_donor` pair to confirm caller-owned descriptors are never closed.
-        let (donor, peer) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("donor pair");
+        let (donor, peer) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("donor pair");
         rustix::io::ioctl_fionbio(&peer, true).expect("peer nonblock");
         let mut fdopen_buf = Vec::with_capacity(10);
         fdopen_buf.push(5); // INET_AF_LOCAL
@@ -4458,6 +4430,7 @@ mod tests {
         InetDriver(inet_port).close();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn inet_host_unrelated_exit_and_fast_path_send_trigger_zero_reactor_wakeups() {
         let harness = Harness::new();
@@ -4476,13 +4449,8 @@ mod tests {
         let inet_port = harness.host.reactor.port(port_word.0).expect("registered");
         let driver = InetDriver(Arc::clone(&inet_port));
 
-        let (donor, peer) = rustix::net::socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("socketpair");
+        let (donor, peer) =
+            testing::socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("socketpair");
         let mut fdopen_buf = Vec::with_capacity(10);
         fdopen_buf.push(5); // INET_AF_LOCAL
         fdopen_buf.push(1); // INET_TYPE_STREAM
@@ -4578,8 +4546,7 @@ mod tests {
     }
 
     fn stream_pair() -> (OwnedFd, OwnedFd) {
-        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-        rustix::net::socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).expect("pair")
+        testing::nonblocking_stream_pair()
     }
 
     /// Two ports on one donor: one reads it while the other waits to write.
@@ -4984,6 +4951,127 @@ mod tests {
         assert!(harness.host.table.port_info(port).is_none());
     }
 
+    /// A readable active port whose queue the close does not wait for reads
+    /// nothing once the table has retired it.
+    #[test]
+    fn readiness_sampled_before_a_close_without_a_flush_reads_nothing() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            NothingQueued,
+            WriteWatchTaken,
+            LingerZero,
+            Killed,
+        }
+        for case in [
+            Case::NothingQueued,
+            Case::WriteWatchTaken,
+            Case::LingerZero,
+            Case::Killed,
+        ] {
+            let harness = Harness::new();
+            let (port, inet_port, _donor, peer) = queued_port(&harness);
+            let sampled = {
+                let mut desc = inet_port.lock();
+                desc.state = STATE_CONNECTED;
+                desc.opts.active = opts::ActiveMode::True;
+                desc.sock_select(SEL_READ, true);
+                let sampled = fired(&desc);
+                match case {
+                    Case::NothingQueued => desc.clear_output(),
+                    Case::WriteWatchTaken => {
+                        let watches =
+                            desc.custody
+                                .lock()
+                                .claim_classic(sampled.key, 99, 1, false, true);
+                        assert!(watches.write.is_some());
+                        // The port still has the read side.
+                        assert!(desc.live_watches(&sampled).read.is_some());
+                    }
+                    Case::LingerZero => desc.opts.linger_zero = true,
+                    Case::Killed => {}
+                }
+                sampled
+            };
+            rustix::io::write(&peer, b"late").expect("peer writes");
+            let driver = InetDriver(Arc::clone(&inet_port));
+            if matches!(case, Case::Killed) {
+                // The table drops the port it retired, then closes its driver.
+                let (host, event) = (&harness.host, Arc::clone(&inet_port));
+                let mut ran = false;
+                host.table
+                    .exit_port_after(
+                        port,
+                        &DetachedTerm::immediate(RawWord::atom(host.atoms.normal)),
+                        false,
+                        host.trap.as_ref(),
+                        |_| {
+                            event.on_event(&[sampled], Instant::now());
+                            ran = true;
+                        },
+                    )
+                    .expect("exit");
+                assert!(ran);
+            } else {
+                assert!(!driver.flush(), "{case:?}");
+                assert_eq!(inet_port.lock().closing, Closing::Ending);
+                inet_port.on_event(&[sampled], Instant::now());
+            }
+            let desc = inet_port.lock();
+            assert_eq!(desc.stats.recv_cnt, 0, "{case:?}");
+            let nothing = rustix::io::read(&peer, &mut [0u8; 8]);
+            assert_eq!(nothing, Err(rustix::io::Errno::AGAIN), "{case:?}");
+        }
+    }
+
+    /// Selecting a descriptor a `socket` had wakes that reactor, but only once
+    /// the port's lock is released, and a command's once the port table's is.
+    #[test]
+    fn a_takeovers_wake_waits_for_the_ports_lock() {
+        let harness = Harness::new();
+        let (desc, _peer) = connected();
+        let nif = Arc::new(ReactorWaker::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        nif.start(|rx_fd| {
+            tx.send(rx_fd).expect("send");
+            Ok(())
+        })
+        .expect("start");
+        let woken_fd = rx.recv().expect("the channel");
+        let woken = || {
+            let mut byte = [0u8; 1];
+            let woken = rustix::io::read(&woken_fd, &mut byte) == Ok(1);
+            nif.drain(&woken_fd);
+            woken
+        };
+        desc.custody.lock().set_nif_waker(&nif);
+        let key = desc.event_fd.as_ref().expect("an event fd").handle.key();
+        let (_, inet_port, _, _) = held_port(&harness, InetProto::Tcp, desc);
+        let take_over = |desc: &mut Desc| {
+            desc.custody.lock().claim_nif(NIF_SOCKET, key);
+            desc.sock_select(SEL_READ, true);
+            assert!(!desc.wakes.is_empty());
+            assert!(!woken(), "woken under the port's lock");
+        };
+        inet_port.with(RawWord::NIL, |desc, _| take_over(desc));
+        assert!(woken());
+
+        let trap = harness.host.trap.as_ref();
+        let command = || {
+            let held = Held {
+                tracers: &[],
+                host: trap,
+            };
+            inet_port.with_held(CALLER, held, |desc, _| take_over(desc));
+        };
+        harness.host.around_command(|| {
+            command();
+            assert!(!woken(), "woken under the port table's lock");
+        });
+        assert!(woken());
+        command();
+        assert!(woken());
+    }
+
     #[test]
     fn a_late_fdopen_leaves_the_descriptors_new_socket_to_its_selector() {
         for selected in [true, false] {
@@ -5056,7 +5144,7 @@ mod tests {
         let harness = Harness::new();
         let mut desc = Desc::new(InetProto::Udp);
         assert_eq!(desc.open(&mut harness.ctx(), &[1, 2, 2]), ok(&[]));
-        let (port, _, owner, slot) = held_port(&harness, InetProto::Udp, desc);
+        let (port, inet_port, owner, slot) = held_port(&harness, InetProto::Udp, desc);
         let host = Arc::clone(&harness.host);
         let stat = move || {
             let trap = host.trap.as_ref();
@@ -5081,8 +5169,17 @@ mod tests {
                     .port_command(port, owner, Some(&send), 0, 0, trap)
             });
             assert!(sent.is_ok());
+
+            // Without the scope the audit waits for the reactor.
+            let sent = host
+                .table
+                .port_command(port, owner, Some(&send), 0, 0, trap);
+            assert!(sent.is_ok());
+            assert!(inet_port.lock().has_deferred());
+            assert!(inet_port.on_event(&[], Instant::now()));
+            assert!(!inet_port.lock().has_deferred());
         });
-        assert_eq!(ops, ["bind", "sendto"]);
+        assert_eq!(ops, ["bind", "sendto", "sendto"]);
         let replies = signals_of(&harness, &slot);
         assert!(
             replies.iter().any(|m| m.contains("{error,eacces}")),
@@ -5126,6 +5223,16 @@ mod tests {
             host.table
                 .port_command(port, owner, Some(&send), 0, 0, trap)
         });
+        assert!(sent.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(signals_of(&harness, &slot).len(), 1);
+
+        // A command run without the scope does not ask it.
+        let send = testing::command(b"x");
+        let trap = host.trap.as_ref();
+        let sent = host
+            .table
+            .port_command(port, owner, Some(&send), 0, 0, trap);
         assert!(sent.is_ok());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(signals_of(&harness, &slot).len(), 1);

@@ -10,6 +10,15 @@ use super::term::Term;
 /// `sizeof(sun_path)`.
 const SUN_PATH_LEN: usize = 108;
 
+/// Whether a `struct sockaddr` starts with its own length (`sa_len`).
+const SA_HAS_LEN: bool = cfg!(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+));
+
 /// The address families `prim_inet` names (`INET_AF_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -191,12 +200,22 @@ pub(crate) fn encode(addr: &Addr, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
+/// The family of a `struct sockaddr`. BSD hosts have the structure's length in
+/// the first byte and the family in the second.
+fn sa_family(bytes: &[u8]) -> Option<i32> {
+    let head = *bytes.first_chunk::<2>()?;
+    Some(if SA_HAS_LEN {
+        i32::from(head[1])
+    } else {
+        i32::from(u16::from_ne_bytes(head))
+    })
+}
+
 /// A `struct sockaddr` as the kernel reported it, cut to its reported length,
 /// or `None` for a family the drivers do not speak.
 pub(crate) fn from_sockaddr(bytes: &[u8]) -> Option<Addr> {
-    let family = i32::from(u16::from_ne_bytes(*bytes.first_chunk::<2>()?));
     let port = || bytes.get(2..4).map(|p| u16::from_be_bytes([p[0], p[1]]));
-    match family {
+    match sa_family(bytes)? {
         libc::AF_INET => {
             let ip: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
             Some(Addr::Ip(
@@ -280,7 +299,11 @@ mod tests {
 
     #[test]
     fn local_paths_abstract_names_and_the_unnamed_address_round_trip() {
-        for request in [&b"\x05\x04/tmp"[..], b"\x05\x00"] {
+        for request in [
+            &b"\x05\x04/tmp"[..],
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            b"\x05\x00",
+        ] {
             let (addr, used) = decode(Some(Family::Local), request).unwrap();
             assert_eq!(used, request.len());
             assert_eq!(encoded(&addr), request);
@@ -370,7 +393,12 @@ mod tests {
 
     /// A kernel `sockaddr` of `family` followed by `rest`.
     fn sockaddr(family: i32, rest: &[u8]) -> Vec<u8> {
-        [&(family as u16).to_ne_bytes()[..], rest].concat()
+        let head = if SA_HAS_LEN {
+            [2 + rest.len() as u8, family as u8]
+        } else {
+            (family as u16).to_ne_bytes()
+        };
+        [&head[..], rest].concat()
     }
 
     #[test]

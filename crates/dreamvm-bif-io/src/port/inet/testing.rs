@@ -163,16 +163,38 @@ impl Harness {
     }
 }
 
+fn cloexec(fd: OwnedFd) -> rustix::io::Result<OwnedFd> {
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(fd)
+}
+
+/// A blocking, close-on-exec socket. Apple hosts have no socket flags.
+pub(super) fn socket(family: AddressFamily, kind: SocketType) -> rustix::io::Result<OwnedFd> {
+    cloexec(rustix::net::socket(family, kind, None)?)
+}
+
+/// Two connected blocking, close-on-exec sockets.
+pub(super) fn socketpair(
+    family: AddressFamily,
+    kind: SocketType,
+) -> rustix::io::Result<(OwnedFd, OwnedFd)> {
+    let (a, b) = rustix::net::socketpair(family, kind, SocketFlags::empty(), None)?;
+    Ok((cloexec(a)?, cloexec(b)?))
+}
+
+/// Two connected nonblocking stream sockets.
+pub(super) fn nonblocking_stream_pair() -> (OwnedFd, OwnedFd) {
+    let (a, b) = socketpair(AddressFamily::UNIX, SocketType::STREAM).expect("socketpair");
+    for fd in [&a, &b] {
+        rustix::io::ioctl_fionbio(fd, true).expect("nonblocking");
+    }
+    (a, b)
+}
+
 /// A connected TCP descriptor over one end of a nonblocking stream socket
 /// pair, and the other end.
 pub(super) fn connected() -> (Desc, OwnedFd) {
-    let (ours, peer) = rustix::net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
-        None,
-    )
-    .expect("socketpair");
+    let (ours, peer) = nonblocking_stream_pair();
     let mut desc = Desc::new(InetProto::Tcp);
     desc.install_socket(ours);
     desc.family = Some(Family::Local);
@@ -232,8 +254,7 @@ impl Drop for LocalDir {
 /// A Unix-domain socket of `kind` bound to `path`. rustix binds a path that
 /// fills `sun_path` without a NUL, as `bind(2)` with a full `sockaddr_un` does.
 pub(super) fn bound_local(kind: SocketType, path: &[u8]) -> OwnedFd {
-    let fd = rustix::net::socket_with(AddressFamily::UNIX, kind, SocketFlags::CLOEXEC, None)
-        .expect("local socket");
+    let fd = socket(AddressFamily::UNIX, kind).expect("local socket");
     let addr = rustix::net::SocketAddrUnix::new(path).expect("a path rustix can bind");
     rustix::net::bind(&fd, &addr).expect("bind local socket");
     fd

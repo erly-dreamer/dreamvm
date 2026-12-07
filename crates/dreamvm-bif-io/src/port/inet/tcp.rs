@@ -27,12 +27,12 @@ use crate::port::inet::reactor::Ready;
 /// rest are reported again.
 const ACCEPTS_PER_EVENT: usize = 16;
 
-/// How long a packet header of unknown length may get with
-/// `{read_ahead, false}`, whatever the receive buffer holds. It arrives one
-/// byte at a time.
-const MAX_HEADER: usize = 256;
+/// How many reads one event makes with `{read_ahead, false}`, which takes a
+/// header of unknown length one byte at a time. The rest is reported again.
+const READS_PER_EVENT: usize = 64 * 1024;
 
-/// `TCP_MAX_PACKET_SIZE`.
+/// `TCP_MAX_PACKET_SIZE`. Also how long a header of unknown length may get with
+/// `{read_ahead, false}` and no `packet_size`.
 const MAX_PACKET: usize = 64 * 1024 * 1024;
 
 // Packet types beyond `pb` (`TCP_PB_*`).
@@ -102,6 +102,8 @@ pub(super) struct RecvBuf {
     bytes: Vec<u8>,
     start: usize,
     filled: usize,
+    /// How many bytes after the first are known to continue an ASN.1 tag.
+    tag_run: usize,
 }
 
 impl RecvBuf {
@@ -121,6 +123,20 @@ impl RecvBuf {
     pub(super) fn clear(&mut self) {
         self.start = 0;
         self.filled = 0;
+        self.tag_run = 0;
+    }
+
+    /// Whether the input is the beginning of an ASN.1 tag in the long format.
+    /// Each byte is looked at once, however many reads the tag takes.
+    fn in_long_tag(&mut self) -> bool {
+        let data = &self.bytes[self.start..self.filled];
+        if data.first().is_none_or(|b| b & 0x1f != 0x1f) {
+            return false;
+        }
+        let rest = &data[1 + self.tag_run..];
+        let more = rest.iter().take_while(|&b| b & 0x80 != 0).count();
+        self.tag_run += more;
+        more == rest.len()
     }
 
     /// Drops `n` delivered bytes from the front. An emptied buffer larger than
@@ -128,6 +144,7 @@ impl RecvBuf {
     /// (`tcp_clear_input`).
     fn consume(&mut self, n: usize) {
         self.start += n;
+        self.tag_run = 0;
         if self.is_empty() {
             self.clear();
             if self.bytes.len() > READ_AHEAD {
@@ -141,6 +158,7 @@ impl RecvBuf {
         self.bytes = [data, self.data()].concat();
         self.start = 0;
         self.filled = self.bytes.len();
+        self.tag_run = 0;
     }
 
     /// Moves the undelivered input to the front (`tcp_restart_input`).
@@ -831,7 +849,7 @@ impl Desc {
         let Some(fd) = self.socket.clone() else {
             return Some(0);
         };
-        loop {
+        for _ in 0..READS_PER_EVENT {
             let want = self.read_size();
             let Ok(space) = self.input.read_space(want) else {
                 self.recv_error(cx, self.grow_error());
@@ -861,6 +879,34 @@ impl Desc {
                 }
             }
         }
+        Some(0)
+    }
+
+    /// The input framed as the `packet` option says, or as a receive of
+    /// `request` bytes.
+    fn framed(&mut self, request: usize) -> Framed {
+        if request == 0 && self.opts.htype == PB_ASN1 && self.input.in_long_tag() {
+            return Framed::Unknown;
+        }
+        frame(
+            self.input.data(),
+            &self.opts,
+            self.input_cap,
+            self.http_state,
+            request,
+        )
+    }
+
+    /// How much input may leave a packet's length unknown before the buffer
+    /// has to grow to `packet_size` for it or the packet fails. Without
+    /// read-ahead the buffer grows with the header (`packet_header_length`).
+    fn unknown_limit(&self) -> usize {
+        let header = match self.opts.psize as usize {
+            _ if self.opts.read_ahead => 0,
+            0 => MAX_PACKET,
+            packet_size => packet_size,
+        };
+        self.input_cap.max(header)
     }
 
     /// The error a buffer that cannot grow fails the receive with: `enomem`
@@ -899,13 +945,7 @@ impl Desc {
         } else {
             // `packet_header_length`: enough to learn the packet's length, then
             // the rest of the packet. The next one stays in the kernel.
-            match frame(
-                self.input.data(),
-                &self.opts,
-                self.input_cap,
-                self.http_state,
-                0,
-            ) {
+            match self.framed(0) {
                 Framed::Partial(total) => total.saturating_sub(have),
                 _ => header_len(self.opts.htype).saturating_sub(have),
             }
@@ -923,13 +963,7 @@ impl Desc {
             } else {
                 0
             };
-            let packet = match frame(
-                self.input.data(),
-                &self.opts,
-                self.input_cap,
-                self.http_state,
-                request,
-            ) {
+            let packet = match self.framed(request) {
                 Framed::Packet(packet) => packet,
                 // `tcp_expand_buffer`: the buffer grows to fit the packet. Framing
                 // already bounded `total` by `packet_size` and `i32::MAX`, and
@@ -942,14 +976,7 @@ impl Desc {
                     }
                     break;
                 }
-                // `packet_header_length`: without read-ahead a header that does
-                // not tell the length yet gets another byte.
-                Framed::Unknown
-                    if self.input.len() < self.input_cap
-                        || (!self.opts.read_ahead && self.input.len() < MAX_HEADER) =>
-                {
-                    break;
-                }
+                Framed::Unknown if self.input.len() < self.unknown_limit() => break,
                 // One packet of unknown length fills the buffer: it grows to
                 // `packet_size` once, or the packet fails.
                 Framed::Unknown if self.opts.psize as usize > self.input.len() => {
@@ -2307,8 +2334,7 @@ mod tests {
         let peer = bound_local(SocketType::STREAM, &peer_path);
         let listen_addr = SocketAddrUnix::new(listen_path.as_slice()).expect("listen address");
         rustix::net::connect(&peer, &listen_addr).expect("connect");
-        let conn = rustix::net::accept_with(&listener, rustix::net::SocketFlags::NONBLOCK)
-            .expect("accept");
+        let conn = sys::accept(&listener).expect("accept");
 
         let mut desc = Desc::new(InetProto::Tcp);
         desc.install_socket(conn);
@@ -2502,6 +2528,58 @@ mod tests {
             );
             assert_eq!(unread(&desc), packet.len() as u64, "packet type {htype}");
         }
+    }
+
+    /// An ASN.1 tag may be longer than the receive buffer: the buffer grows
+    /// with it, up to `packet_size`.
+    #[test]
+    fn without_read_ahead_a_long_asn1_tag_outgrows_the_buffer() {
+        let harness = Harness::new();
+        let tag = [&[0x3f][..], &[0x81; 1000], &[0x01]].concat();
+        let packet = [&tag[..], b"\x03abc"].concat();
+        let start = |psize| {
+            let (mut desc, peer) = connected();
+            desc.opts.binary = true;
+            desc.opts.htype = PB_ASN1;
+            desc.opts.read_ahead = false;
+            desc.opts.bufsz = 1;
+            desc.opts.psize = psize;
+            (desc, peer)
+        };
+        for psize in [0, 2000] {
+            let mut cx = harness.ctx();
+            let (mut desc, peer) = start(psize);
+            // The tag arrives in two parts, and another packet follows.
+            rustix::io::write(&peer, &packet[..600]).expect("write");
+            assert_eq!(
+                desc.recv_request(&mut cx, &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0])
+                    .len(),
+                3
+            );
+            assert_eq!((desc.input.len(), cx.sends.len()), (600, 0));
+            rustix::io::write(&peer, &[&packet[600..], &packet].concat()).expect("write");
+            let data = crate::port::inet::testing::binary(&packet);
+            assert_eq!(desc.tcp_recv(&mut cx), Some(1));
+            assert_eq!(
+                harness.take_messages(&mut cx),
+                [format!("Caller ! {{inet_async,Port,0,{{ok,{data}}}}}")]
+            );
+            assert_eq!(unread(&desc), packet.len() as u64);
+            assert_eq!(desc.recv_request(&mut cx, &[0; 8]).len(), 3);
+            assert_eq!(
+                harness.take_messages(&mut cx),
+                [format!("Caller ! {{inet_async,Port,1,{{ok,{data}}}}}")]
+            );
+        }
+
+        let mut cx = harness.ctx();
+        let (mut desc, peer) = start(500);
+        rustix::io::write(&peer, &packet).expect("write");
+        desc.recv_request(&mut cx, &[0; 8]);
+        assert_eq!(
+            harness.take_messages(&mut cx),
+            ["Caller ! {inet_async,Port,0,{error,emsgsize}}"]
+        );
     }
 
     #[test]

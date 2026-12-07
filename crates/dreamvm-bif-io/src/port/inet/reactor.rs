@@ -21,7 +21,7 @@ use dreamvm_core_actor::io_port_driver::PortError;
 
 use super::InetPort;
 use crate::net::fd_custody::{
-    ClassicWatches, FdCustodyTable, FdKey, PollTargetFd, ReactorWaker, WatchId,
+    ClassicWatches, FdCustodyTable, FdKey, PendingWakes, PollTargetFd, ReactorWaker, WatchId,
 };
 #[cfg(target_os = "linux")]
 use crate::net::fd_custody::{WatchRefused, add_epoll_watch_checked, delete_epoll_watch};
@@ -309,6 +309,11 @@ impl Reactor {
     /// Makes the thread re-read every port's interest.
     pub(crate) fn wake(&self) {
         self.waker.wake();
+    }
+
+    /// [`Self::wake`] for later.
+    pub(crate) fn pending_wake(&self) -> PendingWakes {
+        PendingWakes::classic(&self.waker)
     }
 
     pub(crate) fn is_stopped(&self) -> bool {

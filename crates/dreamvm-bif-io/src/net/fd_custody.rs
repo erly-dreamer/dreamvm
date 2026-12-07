@@ -9,7 +9,8 @@
 //!
 //! Lock order: a socket's `control` lock or an inet port's descriptor lock,
 //! then the table, which is a leaf: the reactors a change concerns are woken
-//! once its lock is released ([`CustodyGuard`]).
+//! once its lock is released ([`CustodyGuard`]), and for an inet port once its
+//! descriptor lock is too ([`CustodyGuard::release`]).
 
 #![forbid(unsafe_code)]
 
@@ -96,6 +97,7 @@ struct FdLifetime {
 /// Whose selects a change of the table ended.
 #[derive(Clone, Copy, Debug, Default)]
 struct Evicted {
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only Unix reactors are woken"))]
     nif: bool,
     classic: bool,
 }
@@ -444,7 +446,7 @@ impl FdCustodyTable {
         CustodyGuard {
             inner: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
             #[cfg(unix)]
-            wakes: Wakes::default(),
+            wakes: PendingWakes::default(),
         }
     }
 }
@@ -455,7 +457,7 @@ pub(crate) struct CustodyGuard<'a> {
     // Fields drop in this order.
     inner: MutexGuard<'a, FdCustodyInner>,
     #[cfg(unix)]
-    wakes: Wakes,
+    wakes: PendingWakes,
 }
 
 impl Deref for CustodyGuard<'_> {
@@ -473,8 +475,8 @@ impl DerefMut for CustodyGuard<'_> {
 }
 
 #[cfg(unix)]
-impl Drop for CustodyGuard<'_> {
-    fn drop(&mut self) {
+impl CustodyGuard<'_> {
+    fn collect_wakes(&mut self) {
         let evicted = std::mem::take(&mut self.inner.evicted);
         if evicted.nif {
             self.wakes.0[0] = self.inner.nif_waker.upgrade();
@@ -484,15 +486,54 @@ impl Drop for CustodyGuard<'_> {
             self.wakes.0[1] = self.inner.classic_waker.upgrade();
         }
     }
+
+    /// Releases the table and leaves waking the reactors to the caller, who
+    /// holds another lock.
+    #[cfg(feature = "ports")]
+    #[must_use]
+    pub(crate) fn release(mut self) -> PendingWakes {
+        self.collect_wakes();
+        std::mem::take(&mut self.wakes)
+    }
 }
 
-/// Wakes its reactors when dropped.
+#[cfg(unix)]
+impl Drop for CustodyGuard<'_> {
+    fn drop(&mut self) {
+        self.collect_wakes();
+    }
+}
+
+/// Reactors to wake, which dropping it does.
 #[cfg(unix)]
 #[derive(Default)]
-struct Wakes([Option<std::sync::Arc<ReactorWaker>>; 2]);
+pub(crate) struct PendingWakes([Option<std::sync::Arc<ReactorWaker>>; 2]);
+
+#[cfg(all(unix, feature = "ports"))]
+impl PendingWakes {
+    /// A wake of the classic ports' reactor.
+    pub(crate) fn classic(waker: &std::sync::Arc<ReactorWaker>) -> Self {
+        Self([None, Some(std::sync::Arc::clone(waker))])
+    }
+
+    /// Takes over the wakes of `other`, which concerns the same reactors. One
+    /// wake each is enough, so nothing is woken here.
+    pub(crate) fn merge(&mut self, mut other: Self) {
+        for (slot, waker) in self.0.iter_mut().zip(&mut other.0) {
+            if let Some(waker) = waker.take() {
+                *slot = Some(waker);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+}
 
 #[cfg(unix)]
-impl Drop for Wakes {
+impl Drop for PendingWakes {
     fn drop(&mut self) {
         for waker in self.0.iter().flatten() {
             waker.wake();

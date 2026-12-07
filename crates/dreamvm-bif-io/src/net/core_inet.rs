@@ -48,9 +48,9 @@ use dreamvm_core_word::{
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::net::fd_custody::{CustodyGuard, FdCustodyInner, FdCustodyTable, FdKey, WatchId};
+use crate::net::fd_custody::{CustodyGuard, FdCustodyInner, FdCustodyTable, FdKey};
 #[cfg(unix)]
-use crate::net::fd_custody::{PollTargetFd, ReactorWaker};
+use crate::net::fd_custody::{PollTargetFd, ReactorWaker, WatchId};
 #[cfg(target_os = "linux")]
 use crate::net::fd_custody::{WatchRefused, add_epoll_watch_checked, delete_epoll_watch};
 use crate::net::net_nif::{
@@ -2915,41 +2915,36 @@ impl CoreSocketRegistry {
         }
     }
 
-    /// Acts on readiness sampled for `owner`'s watch on `key`. `valid` is
-    /// whether the polled target was examined again since and still refers to
-    /// its socket: a donor closed or reused meanwhile is invalid, not ready.
+    /// Delivers readiness sampled for `owner`'s watch on `key` to the waiters
+    /// of the handle that has the watch now, which a select may have changed
+    /// since the sample was taken (OTP resolves a polled event against the
+    /// descriptor's current select).
+    ///
+    /// `valid` is whether the polled target still refers to its socket. It is
+    /// asked as the waiters are taken: a donor closed or reused by then is
+    /// invalid, not ready.
     #[cfg(unix)]
     fn dispatch_sample(
         &self,
         key: FdKey,
         owner: (ColdHandleId, WatchId),
-        valid: bool,
+        valid: impl Fn() -> bool,
         interest: CoreIoInterest,
     ) {
-        if valid && self.armed.lock().is_current(key) {
-            self.notify_descriptor_ready(key, owner.1, interest);
-        } else {
+        let delivery = self.with_owner(
+            |armed| armed.delivery_owner(key, owner.1),
+            |arc, ctrl, armed| valid().then(|| arc.take_ready_waiters(ctrl, armed, interest)),
+        );
+        let invalid = match delivery {
+            Some((id, arc, Some(ready))) => {
+                self.emit_ready(id, arc, ready);
+                false
+            }
+            Some((_, _, None)) => true,
+            None => !self.armed.lock().is_current(key),
+        };
+        if invalid {
             self.fail_and_wake_invalid_poll(key, owner);
-        }
-    }
-
-    /// Delivers readiness sampled on descriptor `key` for watch `sampled` to
-    /// the waiters of the handle that owns it now, which a select may have
-    /// changed since the sample was taken (OTP resolves a polled event against
-    /// the descriptor's current select). Returns how many waiters fired.
-    #[cfg(unix)]
-    fn notify_descriptor_ready(
-        &self,
-        key: FdKey,
-        sampled: WatchId,
-        interest: CoreIoInterest,
-    ) -> usize {
-        match self.with_owner(
-            |armed| armed.delivery_owner(key, sampled),
-            |arc, ctrl, armed| arc.take_ready_waiters(ctrl, armed, interest),
-        ) {
-            Some((id, arc, ready)) => self.emit_ready(id, arc, ready),
-            None => 0,
         }
     }
 
@@ -3610,7 +3605,7 @@ fn run_core_socket_reactor(
             // The sample belongs to the descriptor, not the handle this watch polled
             // for: a select since the wait may have moved its ownership.
             if let Some(i) = interest {
-                reg.dispatch_sample(key, (watch.id, watch.watch), watch.fd.is_valid(), i);
+                reg.dispatch_sample(key, (watch.id, watch.watch), || watch.fd.is_valid(), i);
             }
         }
     }
@@ -3626,9 +3621,14 @@ fn run_core_socket_reactor(
     let mut watched: Vec<((ColdHandleId, WatchId), FdKey, PollTargetFd, libc::c_short)> =
         Vec::new();
     let mut poll_fds: Vec<libc::pollfd> = Vec::new();
-    // `(polled handle and watch, descriptor, donor still valid, revents)` for
-    // each sampled descriptor.
-    let mut ready: Vec<((ColdHandleId, WatchId), FdKey, bool, libc::c_short)> = Vec::new();
+    // `(polled handle and watch, descriptor, donor, revents)` for each sampled
+    // descriptor. Only a donor can turn invalid.
+    let mut ready: Vec<(
+        (ColdHandleId, WatchId),
+        FdKey,
+        Option<PollTargetFd>,
+        libc::c_short,
+    )> = Vec::new();
     loop {
         if waker.is_stopped() {
             break;
@@ -3718,8 +3718,8 @@ fn run_core_socket_reactor(
         if waker.is_stopped() {
             continue;
         }
-        // Copy out the samples and drop the snapshot's references to its
-        // descriptors before dispatch, so a notification that closes a socket
+        // Copy out the samples and drop the snapshot's references to the
+        // sockets it keeps open before dispatch, so a notification that closes a socket
         // closes it at once.
         ready.clear();
         ready.extend(
@@ -3727,7 +3727,10 @@ fn run_core_socket_reactor(
                 .iter()
                 .zip(&poll_fds[1..])
                 .filter(|(_, pfd)| pfd.revents != 0)
-                .map(|((owner, key, fd, _), pfd)| (*owner, *key, fd.is_valid(), pfd.revents)),
+                .map(|((owner, key, fd, _), pfd)| {
+                    let donor = (!fd.is_owned()).then(|| fd.clone());
+                    (*owner, *key, donor, pfd.revents)
+                }),
         );
         watched.clear();
         let Some(reg) = weak_reg.upgrade() else {
@@ -3735,7 +3738,7 @@ fn run_core_socket_reactor(
         };
         // The sample belongs to the socket, not the handle it was polled for:
         // a select during the poll may have moved its ownership.
-        for &(owner, key, valid, rev) in &ready {
+        for &(owner, key, ref donor, rev) in &ready {
             if (rev & libc::POLLNVAL) != 0
                 && (rev & (libc::POLLIN | libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) == 0
             {
@@ -3754,6 +3757,7 @@ fn run_core_socket_reactor(
                 (false, false) => None,
             };
             if let Some(i) = interest {
+                let valid = || donor.as_ref().is_none_or(PollTargetFd::is_valid);
                 reg.dispatch_sample(key, owner, valid, i);
             }
         }
@@ -11753,7 +11757,7 @@ mod tests {
         };
         reg.armed.lock().claim_classic(key, 1, 1, true, false);
         assert!(sock.register_select(read_select(2)));
-        reg.dispatch_sample(key, (id, watch), false, CoreIoInterest::Read);
+        reg.dispatch_sample(key, (id, watch), || false, CoreIoInterest::Read);
         assert_eq!(fired_selects(&notes), []);
         assert_eq!(peer.send(b"new").unwrap(), 3);
         wait_until("the new select", || !fired_selects(&notes).is_empty());
@@ -11785,7 +11789,7 @@ mod tests {
             let new = reg.get_socket(new_ref.id()).unwrap();
             assert!(new.register_select(read_select(2)));
             assert!(!reg.armed.lock().is_current(key));
-            reg.dispatch_sample(sample.0, sample.1, true, CoreIoInterest::Read);
+            reg.dispatch_sample(sample.0, sample.1, || true, CoreIoInterest::Read);
             assert!(old.control().selects.is_empty());
             assert!(!new.control().selects.is_empty());
         }
@@ -11793,6 +11797,30 @@ mod tests {
         assert_eq!(peer.send(b"new").unwrap(), 3);
         wait_until("the new select", || fired_selects(&notes).len() > 1);
         assert_eq!(fired_selects(&notes)[1..], [(new_ref.id(), 2)]);
+    }
+
+    /// A donor reused while delivery waits for the handle is found invalid,
+    /// although nobody registered the number's new socket.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_donor_replaced_before_its_waiters_are_taken_is_invalid() {
+        let (reg, notes) = recording_registry(|_| {});
+        let (donor, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (other, _other_peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut number = std::os::fd::OwnedFd::from(donor);
+        let sock_ref = publish_nodup(&reg, number.as_raw_fd());
+        let sock = reg.get_socket(sock_ref.id()).unwrap();
+        assert!(sock.register_select(read_select(1)));
+        sync_reactor(&reg);
+        {
+            let _lookup = park_reactor_at(&reg.test_hooks.lookup, || {
+                assert_eq!(peer.send(b"pkt").unwrap(), 3);
+            });
+            rustix::io::dup2(&other, &mut number).unwrap();
+        }
+        wait_until("the select", || !fired_selects(&notes).is_empty());
+        assert_eq!(fired_selects(&notes), [(sock_ref.id(), 1)]);
+        assert!(sock.poll_fd.lock().unwrap().is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -15012,6 +15040,7 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn on_process_exit_for_unrelated_pid_triggers_zero_reactor_wakeups() {
         with_socket_env(|env, reg| {
